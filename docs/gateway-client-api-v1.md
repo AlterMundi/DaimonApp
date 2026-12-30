@@ -52,6 +52,14 @@ takes effect at once.
 | `stream.events` | `GET /api/gateway/v1/stream?after=SEQ` | the paired owner's [integrator stream](#integrator-stream) |
 | `event.text` | `GET /api/gateway/v1/stream/{seq}/text` | the whole text of one event of it |
 | `file.read` | `GET /api/gateway/v1/stream/{seq}/files/{sha256}` | the bytes of one file of an event |
+| `topic.list` | `GET /api/gateway/v1/topics` | the person's conversations and how each one is (`/api/interaction/sessions`) |
+| `topic.commands` | `GET /api/gateway/v1/commands` | the commands that a conversation takes (`/api/interaction/commands`) |
+| `changes` | `GET /api/gateway/v1/changes` | notices, as SSE, that something changed (`/api/interaction/events`) |
+| `file.upload` | `POST /api/gateway/v1/files` | one file that an original will name (`/api/interaction/files`) |
+| `voice.submit` | `POST /api/gateway/v1/voice` | a recording as an original, with the voice service in use (`/api/interaction/voice/...`) |
+| `speech.read` | `POST /api/gateway/v1/speech` | a part of an answer read aloud (`/api/interaction/audio`) |
+| `request.list`, `request.read`, `request.receipt` | `GET /api/gateway/v1/requests[/{request}[/receipt]]` | what conversations ask of the person (`/api/interaction/requests`) |
+| `request.decide` | `POST /api/gateway/v1/requests/{request}` | their decision |
 | `home.read` | `GET /api/gateway/v1/topics/{topic}/home` | scoped Home publisher |
 | `home.publish` | `POST /api/gateway/v1/topics/{topic}/home/publications` | scoped Home publisher |
 | `home.set-visibility` | `POST /api/gateway/v1/topics/{topic}/home/visibility` | scoped Home publisher |
@@ -59,6 +67,11 @@ takes effect at once.
 Each v1 original route has the device permission of its interaction route;
 `original.updates` reads the receipt first and has the receipt's permission. A
 device descriptor lists only what that permission allows.
+
+The names from `topic.list` to `request.decide` are for the native app. Each is
+another name of the route beside it: the same handler and the same permission.
+The page still calls its own route; that route goes in the change that moves
+the person from the web (#1787).
 
 `original.updates` returns `daimon.gateway-original-updates/v1`
 (`originalUpdates` in the schema): the original's local `turn` (`status`,
@@ -69,20 +82,74 @@ and native thread named by the receipt's `entry_binding` and `local_turn` that
 name this original. An item is an observation, not proof of completion or
 delivery.
 
+## An app of the person
+
+The native DaimonApp becomes a device of the person with their existing login:
+
+1. The app makes a secret and keeps it. `POST /api/gateway/v1/devices/ask` with
+   `{challenge, label, device}`, where `challenge` is the SHA-256 of the secret in
+   hexadecimal, answers a six-digit `code`, the `page` to open and when it ends (ten
+   minutes; sixteen may wait at once). It gives no access.
+2. The person opens `page` (`/pair` of their Home), where they are signed in,
+   sees the label and the same code, and accepts or refuses.
+3. `POST /api/gateway/v1/devices/claim` with `{secret}` answers `waiting`, or once
+   what they decided. With `accepted` come the origin and the prefix; nothing that
+   opens a door is ever sent to the app. From then on its credential is
+   `Companion SECRET`, and its action token is the unpadded URL-safe Base64 of the SHA-256 of
+   `daimonapp-csrf:` followed by the challenge.
+
+The grant (`kind: "app"`, in the companion grants) names the device and keeps no
+permission: at each use the app can do what the person's Home session can do at that
+moment, and it speaks as them. What it submits carries the surface `daimonapp` and the
+accepted device, whatever the app says. It ends thirty days after its last use, or at
+once when the person removes it. Only the person in their own browser accepts,
+lists (`GET /api/gateway/v1/devices`) and removes (`POST .../devices/{id}/remove`).
+
+The descriptor tells an app whose it is: `client.person`, a digest of what the grant was
+accepted for (the Home, the application and the person). It is the same when that person
+connects another time and another for another person, also at one Gateway, so an app keeps
+apart what is of each. Without it, or with a new one, nothing proves who was there before.
+
 ## Client surface
 
 Every human original carries the surface it was written from, so the daimon
 always knows where the human is. `original.submit` accepts an optional
-`client`: `{"surface": "daimonapp-web" | "holodeck" | "voice" | "telegram",
+`client`: `{"surface": "daimonapp" | "daimonapp-web" | "holodeck" | "voice" | "telegram",
 "device": "phone" | "tablet" | "desktop" | "headset"}` (`device` optional).
 The web Conversation sends `daimonapp-web`, or `holodeck` when the same page is
 hosted in Holodeck, with a coarse device class from the screen and pointer;
 a dictated original sends `voice`. Gateway records it once, at first capture; an
 identical retry never replaces it. A Telegram original is `telegram` from its
-channel, and a Gateway voice capture is `voice`. Session-authored, Tribe and
+channel, and a Gateway voice capture is `voice`, with the device. What is said in the
+person's own app stays `daimonapp` with its accepted device, and `voice` is told apart. Session-authored, Tribe and
 Gateway-authored inputs have none. Holodeck's native bridge should pass
 `{"surface": "holodeck"}` to `LocalClient.submit`; an original without
 `client` keeps no surface.
+
+## When it was given
+
+A client that keeps what the person gives while it has no connection says how old
+it is when it writes the request: `given_ago_ms` in `original.submit`, and the
+header `X-Given-Ago-Ms` in `voice.submit`, in milliseconds by a steady clock of the
+device that also runs while it sleeps. It is an age and not an hour, because the
+clocks of two machines do not agree. The Gateway adds what the request took to come in.
+
+What was given more than 30 seconds ago never acts as an order: a stop that comes late
+would stop other work than the one the person was looking at. That limit is one
+number, in the Gateway (`LATE_MS`, `src/app/conversation_inputs.rs`), and the rule is one:
+
+- Only words: any of them could be read as an order, so the attempt is refused with
+  `not_submitted`, nothing is kept, and the person gives it again.
+- A recording, or words with a file or an image: they enter as content, and no order is
+  read in them. A recording is late or not when it comes in, never by what its
+  transcription takes. Only one that begins with a slash and is sent on to a selected
+  topic is refused: a harness reads its own commands.
+- An order with a route of its own (the interruption that the avatar asks for): refused.
+
+The same original sent again is answered as ever, however late, and what was taken in
+time enters whenever the journal applies it. A client that says no age is read as before.
+In `crates/daimon-client` a submission asks for the `Press` in which the person gave
+it: it is made there, once, and nobody can write it down or make it more recent.
 
 Every harness turn prompt (Claude, Codex, Antigravity, Muse and the other
 portable workers, ordinary turns, relayed packets and steers) starts with one

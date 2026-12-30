@@ -2922,6 +2922,34 @@ impl Store {
         open_requests_on(&conn, caller)
     }
 
+    /// A request that waited here for a topic of the new core to open, which a
+    /// restart of this Gateway marked as unsent, waits for its door again. The
+    /// door takes each request once. Not a scheduled one, one from before a Stop
+    /// of the human, nor what crosses by itself (`moved_requests`).
+    pub(crate) fn requeue_for_door(&self, instruction: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn.execute(
+            "UPDATE interaction_instructions
+             SET phase='queued',doc=json_set(doc,'$.phase','queued'),instance_id=?2
+             WHERE id=?1 AND phase='retained_unsent' AND instance_id!=?2
+               AND json_extract(doc,'$.local_turn') IS NULL
+               AND json_extract(doc,'$.native_turn') IS NULL
+               AND json_extract(doc,'$.native_muse_command_id') IS NULL
+               AND NOT coalesce(json_extract(doc,'$.native_input_accepted'),0)
+               AND json_type(doc,'$.moved') IS NULL
+               AND EXISTS(SELECT 1 FROM interaction_session_requests c
+                          WHERE c.target_instruction=?1 AND c.phase='requested'
+                            AND json_type(c.doc,'$.hold') IS NULL
+                            AND json_extract(c.doc,'$.epoch')=coalesce(
+                                (SELECT value FROM bot_state
+                                 WHERE key='stop_admission_epoch:'||c.human_id),'initial'))
+               AND EXISTS(SELECT 1 FROM sessions s JOIN bot_state b
+                            ON b.key='engine_flag_born:'||s.chat_id||':'||s.thread_id
+                          WHERE s.id=session_id)",
+            params![instruction, self.instance_id],
+        )? == 1)
+    }
+
     /// The open requests that a Topic left when it moved to the new core by
     /// itself, oldest first: marked by the closing act, of the current
     /// admission epoch (a Stop of the human since then withdrew the others).
@@ -5235,6 +5263,71 @@ mod tests {
     }
 
     #[test]
+    fn what_waits_for_a_topic_of_the_new_core_is_queued_again_after_a_restart() {
+        use crate::interaction::TransportPhase as P;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults).unwrap();
+        let caller = setup(&store, 7);
+        let [born, other] = [8, 9].map(|topic| setup(&store, topic).key);
+        let p = parent(&store, &caller);
+        let ask = |key: &str, target, text| {
+            store
+                .interaction_session_request(
+                    caller.key,
+                    100,
+                    "native-7",
+                    "parent-turn",
+                    &p.id,
+                    key,
+                    target,
+                    text,
+                    &Default::default(),
+                )
+                .unwrap()
+        };
+        let (_, waits, _) = ask("waits", born, "Cut the grass");
+        let (withdrawn, gone, _) = ask("withdrawn", born, "Water it");
+        let (_, elsewhere, _) = ask("elsewhere", other, "Paint it");
+        let (_, stopped, _) = ask("stopped", born, "Trim it");
+        (store.conn.lock().unwrap())
+            .execute(
+                "INSERT INTO bot_state(key,value) VALUES('engine_flag_born:100:8','1')",
+                [],
+            )
+            .unwrap();
+        assert!(!store.requeue_for_door(&waits.id).unwrap());
+        drop(store);
+
+        let store = Store::open(file.path(), &[100], &defaults).unwrap();
+        store
+            .engine_flag_reconcile_requests(&[], std::slice::from_ref(&withdrawn.id))
+            .unwrap();
+        let phase = |id: &str| {
+            store
+                .interaction_instruction(id, 100)
+                .unwrap()
+                .unwrap()
+                .phase
+        };
+        assert_eq!(phase(&waits.id), P::RetainedUnsent);
+        let again =
+            [&waits, &waits, &gone, &elsewhere].map(|i| store.requeue_for_door(&i.id).unwrap());
+        assert_eq!(again, [true, false, false, false]);
+        assert_eq!(phase(&waits.id), P::Queued);
+        assert_eq!(phase(&elsewhere.id), P::RetainedUnsent);
+        // The human stopped everything since.
+        (store.conn.lock().unwrap())
+            .execute(
+                "INSERT OR REPLACE INTO bot_state(key,value) VALUES('stop_admission_epoch:100','later')",
+                [],
+            )
+            .unwrap();
+        assert!(!store.requeue_for_door(&stopped.id).unwrap());
+        assert_eq!(phase(&stopped.id), P::RetainedUnsent);
+    }
+
+    #[test]
     fn coordination_graph_reads_retained_stages_and_scope_across_restart() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let defaults = super::super::tests::defaults();
@@ -6457,6 +6550,80 @@ mod tests {
         assert!(i.text.contains("\n\nstart ñ") && i.text.ends_with(CROSS_SHORTENED));
         let author = json!({"kind":"session_result","local_request":call.id});
         assert!(crate::interaction::portable_handoff_packet(&i, &author).is_ok());
+    }
+
+    /// The ledger has the receipt of a return as soon as this store keeps it: one
+    /// that waits to be sent when the Gateway is started again is sent then, once,
+    /// whatever harness serves whoever asked; one that may have been sent is not.
+    #[test]
+    fn a_return_that_waits_is_sent_after_a_restart() {
+        use crate::execution::Harness::{Claude, Codex};
+        for (harness, sent) in [(Codex, false), (Claude, false), (Codex, true)] {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let open =
+                || Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+            let store = open();
+            let (caller, _, parent, mut profile) = paired_codex_handoff_fixture(&store);
+            let rewrite = SessionKey::new(100, Some(10));
+            store
+                .ensure_session(rewrite, 100, &super::super::tests::defaults())
+                .unwrap();
+            let (call, _, _) = store
+                .interaction_session_request_across(
+                    caller.key,
+                    100,
+                    "native-7",
+                    "parent-turn",
+                    &parent.id,
+                    "to-rewrite",
+                    rewrite,
+                    "Check the pull request.",
+                    &Default::default(),
+                    None,
+                    &profile,
+                    None,
+                    None,
+                )
+                .unwrap();
+            store
+                .record_turn_finished(parent.local_turn.unwrap(), "completed", Some("I asked."))
+                .unwrap();
+            profile.targets[0].harness = Some(harness);
+            let applied = store
+                .engine_flag_cross_return(
+                    &call.id,
+                    "event",
+                    false,
+                    "Status.",
+                    "It was cut.",
+                    rewrite,
+                    &profile,
+                    Some(true),
+                )
+                .unwrap();
+            let CrossReturn::Applied(i, _) = applied else {
+                panic!("{applied:?}");
+            };
+            assert_eq!(i.phase, P::Queued);
+            if sent {
+                store
+                    .conn
+                    .lock()
+                    .unwrap()
+                    .execute(
+                        "UPDATE interaction_instructions SET phase='submitting' WHERE id=?1",
+                        [&i.id],
+                    )
+                    .unwrap();
+            }
+            drop(store);
+            let store = open();
+            let again = store.requeue_rollout_originals(100, 16).unwrap();
+            let again = again.iter().map(|r| r.id.as_str()).collect::<Vec<_>>();
+            let due: &[&str] = if sent { &[] } else { &[&i.id] };
+            assert_eq!(again, due, "{harness:?}");
+            assert!(store.requeue_rollout_originals(100, 16).unwrap().is_empty());
+        }
     }
 
     #[test]

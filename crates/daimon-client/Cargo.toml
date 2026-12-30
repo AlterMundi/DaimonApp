@@ -13,16 +13,25 @@ workspace = true
 [features]
 default = ["http"]
 # The client that reads and writes over HTTP. Without it only the documents.
-http = ["dep:reqwest"]
+http = ["dep:base64", "dep:bytes", "dep:getrandom", "dep:http-body", "dep:reqwest"]
 
 [dependencies]
 # All already in the lock file.
+base64 = { version = "0.22.1", optional = true }
+bytes = { version = "1.11", optional = true }
+getrandom = { version = "0.3.4", optional = true }
+http-body = { version = "1.0.1", optional = true }
 reqwest = { version = "0.12.24", optional = true, default-features = false, features = ["json", "rustls-tls"] }
 schemars = "1.2"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.10.9"
 thiserror = "2.0.18"
+tokio = { version = "1.47.1", features = ["time"] }
+
+# The clock that runs while a phone sleeps.
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+rustix = { version = "1.1.4", features = ["time"] }
 
 [dev-dependencies]
 tokio = { version = "1.47.1", features = ["io-util", "macros", "net", "rt"] }

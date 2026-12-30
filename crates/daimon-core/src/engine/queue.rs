@@ -1329,7 +1329,9 @@ impl Core {
     }
 
     /// The address a conversation's own notices and continuations go to: the
-    /// surface of its latest human original, in admission order.
+    /// surface of its latest human original, in admission order. Where nobody
+    /// has written, a being that is only in the app still has the app's one
+    /// place; a project's child has none, and its parent tells of it.
     #[must_use]
     pub fn home_address(&self, conv: &ConversationId) -> Option<ReturnAddress> {
         self.state
@@ -1340,6 +1342,10 @@ impl Core {
             .map(|o| ReturnAddress {
                 message: None,
                 ..o.return_address.clone()
+            })
+            .or_else(|| {
+                let own = self.config.app_home.is_some() && !self.state.is_child(conv);
+                own.then(|| self.home_place(conv)).flatten()
             })
     }
 

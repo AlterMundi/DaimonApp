@@ -30,6 +30,9 @@ from dashboard.provider import Provider, ProviderUnavailable
 SCHEMA = json.loads((ROOT / 'dashboard/contracts/gateway-client-v1.json').read_text())
 BINDING = 'a' * 64
 ENTRY = [100, {'chat_id': 100, 'thread_id': 1}, 1, 'entry']
+# What the native app calls by its v1 name; the page still has its own route for each.
+APP_OPERATIONS = {'topic.list', 'topic.commands', 'changes', 'file.upload', 'voice.submit',
+    'speech.read', 'request.list', 'request.read', 'request.receipt', 'request.decide'}
 ORIGINAL_OPERATIONS = {'original.list', 'original.submit', 'original.receipt', 'original.trace', 'original.updates'}
 
 RUNNING_TABLES = '''CREATE TABLE turns(id INTEGER PRIMARY KEY,status TEXT,session_id INTEGER,from_user_id INTEGER,
@@ -206,13 +209,13 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
 
     def test_descriptor_and_authorization(self):
         owner = valid('descriptor', self.client.get('/api/gateway/v1', headers=self.owner).json())
-        self.assertEqual(set(owner['operations']), {'topic.history', 'topic.events', 'stream.events', 'event.text', 'file.read'} | ORIGINAL_OPERATIONS)
+        self.assertEqual(set(owner['operations']), {'topic.history', 'topic.events', 'stream.events', 'event.text', 'file.read'} | APP_OPERATIONS | ORIGINAL_OPERATIONS)
         self.assertEqual(owner['operations']['original.updates'],
                          {'method': 'GET', 'path': '/api/gateway/v1/originals/{original}/updates'})
         device = self.device()
         limited = valid('descriptor', self.client.get('/api/gateway/v1', headers=device).json())
         self.assertEqual(limited['client'], {'kind': 'device'})
-        self.assertEqual(set(limited['operations']), ORIGINAL_OPERATIONS | {'stream.events', 'event.text'})
+        self.assertEqual(set(limited['operations']), ORIGINAL_OPERATIONS | (APP_OPERATIONS - {'topic.list', 'request.decide'}) | {'stream.events', 'event.text'})
         body = self.original()
         self.assertEqual(self.client.post('/api/gateway/v1/originals', json=body, headers=device).status_code, 200)
         self.assertEqual(self.submissions[-1][0], 'submit')  # A device never gets private host access.
@@ -297,7 +300,8 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
                                           capture_output=True, text=True, check=True, timeout=20).stdout)
         self.assertTrue(value['frozen'])
         self.assertEqual({name: [method, '/api/' + path] for name, (method, path) in value['routes'].items()},
-                         {name: [method, path] for name, (method, path, _) in OPERATIONS.items()})
+                         {name: [method, path] for name, (method, path, _) in OPERATIONS.items()
+                          if name not in APP_OPERATIONS})
         ident = '0123abcd-0000-4000-8000-000000000000'
         self.assertEqual([value[k] for k in ('list', 'page', 'submit', 'receipt', 'trace', 'updates', 'telegram')], [
             'gateway/v1/originals', 'gateway/v1/originals?before=3&direction=after&draft=text', 'gateway/v1/originals',
@@ -638,6 +642,29 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
             self.assertEqual(part(seq, digest(text), at).status_code, 409, seq)
         self.assertEqual(part(0, digest('')).status_code, 409)
         self.assertEqual(part(1, digest(visible), who=self.device()).status_code, 403, 'As the Topic itself')
+
+    def test_what_the_gateway_shows_for_the_new_core_is_read_and_heard_whole(self):
+        # A general with no native thread: the event keeps 4000 characters, and the Gateway's own row all of them.
+        whole, origin = ('ñandú 🌟 ' * 700).strip(), {'chat_id': 100, 'thread_id': 7, 'message_id': None}
+        notice = json.dumps({'kind': 'original_notice', 'notice': True, 'origin': origin})
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.executescript('''CREATE TABLE integrator_stream(seq INTEGER PRIMARY KEY AUTOINCREMENT,human_id INTEGER,
+                session_id INTEGER,kind TEXT,source TEXT,source_key TEXT,at TEXT,text TEXT,doc TEXT);
+                CREATE TABLE audit_log(id INTEGER PRIMARY KEY,action TEXT,details_json TEXT);''')
+            db.executemany('INSERT INTO audit_log VALUES(?,?,?)', [
+                (8, 'canonical_routing_notice', json.dumps({'text': whole, 'origin': origin})), (9, 'another', json.dumps({'text': whole}))])
+            db.executemany("INSERT INTO integrator_stream(human_id,session_id,kind,source,source_key,at,text,doc) VALUES(?,2,'reply','audit_log',?,'t',?,?)",
+                           [(100, '8', whole[:4000], notice), (100, '9', whole[:4000], notice), (101, '8', whole[:4000], notice)])
+        read = [self.client.get(f'/api/gateway/v1/stream/{seq}/text', headers=self.owner) for seq in (1, 2, 3)]
+        self.assertEqual(read[0].json()['text'], whole)
+        self.assertTrue(all(r.status_code >= 400 for r in read[1:]), 'No other row, and nobody else\'s')
+        revision, said, offset = hashlib.sha256(whole.encode()).hexdigest(), [], 0
+        while offset is not None:
+            value = self.client.get('/api/interaction/part', params={'source': 'stream:1', 'revision': revision, 'offset': offset}, headers=self.owner).json()
+            self.assertEqual(value['entry_binding'][1], {'chat_id': 100, 'thread_id': 7})
+            said.append(value['text'])
+            offset = value['next_offset']
+        self.assertEqual(''.join(said), whole)
 
     def test_local_topic_history_is_the_http_page(self):
         page = {'revision': 'c' * 64, 'items': [{'id': 'm', 'text': 'Retained'}], 'before': 4, 'before_scan': False,

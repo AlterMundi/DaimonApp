@@ -456,7 +456,7 @@ fn a_move_ends_with_the_last_commission_that_began_it() {
             if at == STEPS.len() - 1 {
                 went.unwrap();
                 assert_eq!(m["state"], "released");
-                assert_eq!(s.owner(&a).unwrap().engine, Engine::New);
+                assert_eq!(s.owner(&a).unwrap().engine, Some(Engine::New));
                 continue;
             }
             assert!(matches!(went, Err(FlagError::NoHandover(_))), "step {at}");
@@ -465,7 +465,7 @@ fn a_move_ends_with_the_last_commission_that_began_it() {
                 (&json!("aborted"), &json!("withdrawn")),
                 "step {at}"
             );
-            assert_eq!(s.owner(&a).unwrap().engine, Engine::Old);
+            assert_eq!(s.owner(&a).unwrap().engine, None); // it sleeps on
             // What came since waits, and begins its own.
             s.may_move(std::slice::from_ref(&a), 900).unwrap();
             let held = s.held(1).unwrap().pop().unwrap();
@@ -474,4 +474,140 @@ fn a_move_ends_with_the_last_commission_that_began_it() {
             assert_ne!(next.id, h.id);
         }
     }
+}
+
+/// What came between the look and the birth, and who owns the topic then.
+type Changed = (fn(&mut FlagStore), Option<Engine>);
+
+/// A store where a topic waits with the old engine off, and the new one takes
+/// new ones.
+fn unopened() -> (tempfile::TempDir, FlagStore) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("flag.sqlite");
+    let mut s = FlagStore::open(&path).unwrap();
+    s.old_engine_off(true).unwrap();
+    s.opener_worked(1).unwrap();
+    s.common_topic(Some("class:goal")).unwrap();
+    let report = json!({"commit": daimon_engine_flag::acceptance::commit(), "report_sha256": "r",
+        "words": {}, "until": 900, "class": "class:goal"});
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "INSERT INTO meta VALUES('class:goal', ?1)",
+            [report.to_string()],
+        )
+        .unwrap();
+    writes(&mut s, "one", 2);
+    writes(&mut s, "two", 3);
+    (dir, s)
+}
+
+/// One that the new engine could not take when its person opened it goes there
+/// with all that waits, from the first, as if it was born there; and not once
+/// anybody had anything of it, a move of it began, the old engine is on or the
+/// new one takes none.
+#[test]
+fn what_waits_goes_whole_to_the_engine_that_takes_the_topic_late() {
+    let a = ConversationKey::topic(100, 7);
+    let (_dir, mut s) = unopened();
+    // Not for another person, nor where nobody waits.
+    assert!(!s.assign_held(&a, 2, "Garden", 5).unwrap());
+    let empty = ConversationKey::topic(100, 8);
+    assert!(!s.assign_held(&empty, 1, "Meadow", 5).unwrap());
+    assert!(s.assign_held(&a, 1, "Garden", 5).unwrap());
+    assert!(s.born(&a).unwrap() && s.held(1).unwrap().is_empty());
+    let [w] = &s.waiting().unwrap()[..] else {
+        panic!("it waits for its entry")
+    };
+    assert_eq!(
+        (w.items, w.since, w.name.as_deref()),
+        (2, 2, Some("Garden"))
+    );
+    writes(&mut s, "three", 6);
+    let taken = s.claim(Engine::New, 8, 10).unwrap();
+    let dedups: Vec<_> = taken.iter().map(|e| e.dedup.as_str()).collect();
+    assert_eq!(dedups, ["one", "two", "three"]);
+    // Again is no second birth.
+    assert!(!s.assign_held(&a, 1, "Garden", 7).unwrap());
+
+    let refused: [Changed; 5] = [
+        (|s| s.old_engine_off(false).unwrap(), Some(Engine::Old)),
+        (
+            |s| {
+                s.old_engine_off(false).unwrap();
+                assert_eq!(s.claim(Engine::Old, 4, 1).unwrap().len(), 1);
+                s.old_engine_off(true).unwrap();
+            },
+            None,
+        ),
+        (
+            |s| {
+                let a = ConversationKey::topic(100, 7);
+                s.may_move(std::slice::from_ref(&a), 900).unwrap();
+                let h = s.begin_by_message(&a, 4, 100).unwrap().unwrap();
+                s.abort(&h.id, "it failed", 5).unwrap();
+            },
+            None,
+        ),
+        // What the new engine takes changed since it was looked at.
+        (|s| s.common_topic(None).unwrap(), None),
+        (
+            |s| drop(s.class_stop("class:goal", Some("it failed"), 5).unwrap()),
+            None,
+        ),
+    ];
+    for (n, (before, owner)) in refused.into_iter().enumerate() {
+        let (_dir, mut s) = unopened();
+        before(&mut s);
+        assert!(!s.assign_held(&a, 1, "Garden", 6).unwrap(), "{n}");
+        assert_eq!(s.owner(&a).unwrap().engine, owner, "{n}");
+        assert!(s.waiting().unwrap().is_empty(), "{n}");
+    }
+}
+
+/// The person stops it after somebody saw that it waits and before it is given
+/// to the new engine: it is not, whatever they write, until their `/resume`.
+#[test]
+fn a_stop_between_the_look_and_the_late_birth_holds_until_resume() {
+    let a = ConversationKey::topic(100, 7);
+    let (_dir, mut s) = unopened();
+    let [seen] = &s.held(1).unwrap()[..] else {
+        panic!("it waits")
+    };
+    assert!(seen.person && !seen.stopped);
+    let stop = json!({"x_control": {"command": "/stop", "args": ""},
+        "message": {"from": {"id": 1}, "text": "/stop"}});
+    let (_, admission) = s
+        .stop_admit(&a, Engine::Old, EntryPoint::Telegram, "stop", &stop, 4)
+        .unwrap();
+    assert!(matches!(admission, Admission::Journaled { .. }));
+    let refused = |s: &mut FlagStore, at| {
+        assert!(!s.assign_held(&a, 1, "Garden", at).unwrap());
+        assert_eq!(s.owner(&a).unwrap().engine, None);
+        assert!(s.waiting().unwrap().is_empty());
+        assert!(s.claim(Engine::New, at, 10).unwrap().is_empty());
+    };
+    refused(&mut s, 5);
+    writes(&mut s, "while stopped", 6);
+    refused(&mut s, 7);
+
+    let resume = json!({"text": "/resume", "author": 1});
+    s.journal_for_owner(
+        &a,
+        EntryPoint::Web,
+        IngressKind::Human,
+        "resume",
+        &resume,
+        8,
+    )
+    .unwrap();
+    assert!(s.assign_held(&a, 1, "Garden", 9).unwrap());
+    assert!(!s.assign_held(&a, 1, "Garden", 10).unwrap());
+    let [w] = &s.waiting().unwrap()[..] else {
+        panic!("one birth")
+    };
+    assert!(w.born_here);
+    let taken = s.claim(Engine::New, 11, 10).unwrap();
+    let dedups: Vec<_> = taken.iter().map(|e| e.dedup.as_str()).collect();
+    assert_eq!(dedups, ["one", "two", "stop", "while stopped", "resume"]);
 }

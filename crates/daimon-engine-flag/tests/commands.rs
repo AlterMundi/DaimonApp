@@ -285,3 +285,32 @@ fn a_renamed_conversation_still_takes_commands_and_the_gateway_takes_its_name_on
     s.rename_taken(conversation, "Plan C").unwrap();
     assert!(s.renames().unwrap().is_empty());
 }
+
+/// What opens the Topics of a being with no Telegram says one sentence to its
+/// person: the Gateway is given it once for its id, for the app.
+#[test]
+fn a_sentence_for_the_app_is_handed_to_the_gateway_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("flag.sqlite");
+    drop(FlagStore::open(&store).unwrap());
+    let say = |text: &str| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_daimon-engine-flag"))
+            .arg(&store)
+            .args(["say-in-app", "100:9", "100:1", "opener-1", text])
+            .status()
+            .unwrap()
+            .success()
+    };
+    assert!(say("It could not open.") && say("It could not open."));
+    assert!(!say("Something else."));
+    let given = FlagStore::open(&store)
+        .unwrap()
+        .gateway_pending(50)
+        .unwrap();
+    assert_eq!(given.len(), 1);
+    let one = serde_json::to_value(&given[0]).unwrap();
+    assert_eq!(one["conversation"], "100:9", "{one}");
+    assert_eq!(one["surface"], "web");
+    assert_eq!(one["destination"], "100:1");
+    assert_eq!(one["text"], "It could not open.");
+}

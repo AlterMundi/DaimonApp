@@ -836,8 +836,9 @@ const EVENTS: &[Event] = &[
         kind: "'reply'",
         key: "CAST(NEW.id AS TEXT)",
         text: "json_extract({doc},'$.text')",
-        doc: "json_object('kind','original_notice','notice',json('true'),\
-              'origin',json(json_extract({doc},'$.origin')))",
+        doc: "json_patch(json_object('kind','original_notice','notice',json('true'),\
+              'origin',json(json_extract({doc},'$.origin'))),\
+              json_object('files',json(json_extract({doc},'$.files'))))",
         ..event(
             "integrator_stream_original_notices_insert",
             "audit_log",
@@ -956,7 +957,31 @@ pub(super) fn init_on(conn: &Connection) -> Result<()> {
          CREATE TABLE IF NOT EXISTS integrator_stream_backfills(source TEXT PRIMARY KEY,completed_at TEXT NOT NULL);",
     )?;
     for event in EVENTS {
-        conn.execute_batch(&trigger_sql(event))
+        let wanted = trigger_sql(event);
+        // One that another release made may say less: this one's takes its place.
+        let made: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE type='trigger' AND name=?1",
+                [event.trigger],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let same = |made: &String| {
+            let made = made.trim_start_matches("CREATE TRIGGER ");
+            wanted
+                .trim_start_matches("CREATE TRIGGER IF NOT EXISTS ")
+                .trim_end_matches(';')
+                == made.trim_end_matches(';')
+        };
+        let wanted = if made.is_some_and(|made| !same(&made)) {
+            format!(
+                "SAVEPOINT stream_trigger; DROP TRIGGER {}; {wanted} RELEASE stream_trigger;",
+                event.trigger
+            )
+        } else {
+            wanted
+        };
+        conn.execute_batch(&wanted)
             .with_context(|| format!("Could not create stream trigger {}", event.trigger))?;
     }
     for source in STREAM_SOURCES {
@@ -1366,6 +1391,7 @@ mod tests {
                 crate::store::ConversationVoice {
                     transcription_profile: None,
                     avatar_interrupt: None,
+                    late: None,
                     preserve_original: None,
                     audio_sha256: "a".repeat(64),
                     mime: "audio/wav".into(),

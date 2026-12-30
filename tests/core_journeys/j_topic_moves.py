@@ -121,8 +121,11 @@ V36. its last turn was in the Gateway's own harness and the Gateway has it go on
     the other: it opens in the other, with the model chosen for it there, is told of
     its history, which is beside it word for word, and the memory looks for it where
     those of that harness are. One whose transcript is not there does not move, and
-    it says so. One that goes on where it was opens as before.
+    it says so. One that goes on where it was opens there, with its history beside it too.
 V37. the reverse: its last turn was in the other, and the Gateway has it go on in its own.
+V53. it goes on in the same harness, whose session woke by itself after its last turn and said
+    something that no turn of the Gateway has: it is told of it, word for word, and has the
+    whole history beside it. One whose transcript is not there opens too, and is told so.
 V38. with the old engine off, one that never had a turn and that the Gateway has in the
     other harness: with a model of its own that runs on another it does not open, and
     with the right one it opens there, with the model that the Gateway says, and the
@@ -143,6 +146,16 @@ V42. its only turn failed at its delivery, so the Gateway has the answer and no 
 V43. its last session is of one harness and a newer turn failed on the other before it had
     one: it opens on that other, and the new core has the session with the harness it ran on,
     which is not one to go on with there.
+V44. with the old engine off, no `moves`, and new Topics not accepted on the new core: the
+    message in one that its person opens is kept, they are told once that it could not open,
+    there is one alert, and whoever commissions something to it by its name reads that it
+    waits. A restart of the Gateway loses and repeats nothing. Once they are accepted it
+    opens by itself, with nobody writing: each thing is done once and the alert ends.
+V45. the same with `moves`, whose gate refuses it: its person is told why, once, whoever
+    repairs is woken, and a commission by its name is kept and `blocked` with why. Repaired,
+    both are done once.
+V52. V11, and the old engine is stopped when it has written down the notice of what was cut
+    and not yet sent it: whoever asked is told once it runs again, once.
 
 usage: j_topic_moves.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> [V1 ...]
 """
@@ -153,6 +166,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 
 from j_topic_open import COMMIT, REPO, cli, host, host_entry, posts, report, run_cases, validate, wait
@@ -851,7 +865,7 @@ def v16():
         wait('it is told', shut, 300)
         first = {'owner': cli(x.store, 'owner', f'{x.chat}:60')['engine'], 'kept': len(untaken(x, 60)), 'again': 'I try again by myself' in shut()[0], 'units': sorted(p.name for p in h.units.glob('daimon-t60*')),
                  'memory': h.unlisted()}
-        assert first == {'owner': 'old', 'kept': 1, 'again': True, 'units': [], 'memory': True}, first
+        assert first == {'owner': None, 'kept': 1, 'again': True, 'units': [], 'memory': True}, first
         wait('it is tried again by itself', lambda: events(x, 60).count('aborted') == 2, 300)
         wait('and told', lambda: len(shut()) == 2, 30)
         time.sleep(25)
@@ -973,29 +987,35 @@ def v20():
         report('V20 with the old engine off, the next one opens while the last one works or waits for its quota, and is told that others go first', counts)
 
 
+def gateway_alerts(x):
+    """The Gateway's own alerts, as its service takes them: (its configuration, those of Topics that do not open, the file)."""
+    took, adapter = x.root / 'gateway-alerts.jsonl', x.root / 'gateway_alerts.py'
+    # The service's own check of what it is given: one that it refuses, retained before, does not hold the ones behind it.
+    adapter.write_text(f'import json, sys\nsys.path.append({str(REPO / "dashboard")!r})\nfrom alerts_contract import validate\np = json.loads(sys.stdin.read())\n'
+                       'try:\n    validate(p, "IncidentInput")\nexcept Exception:\n    open(sys.argv[1] + ".refused", "a").write(p["incident_id"] + "\\n")\n    sys.exit(1)\n'
+                       'open(sys.argv[1], "a").write(json.dumps(p) + "\\n")\n'
+                       'print(json.dumps({"schema": "daimon-alerts/v1", **{k: p[k] for k in ("producer_id", "incident_id", "revision")}, "accepted_at": 1, "idempotent": False}))\n')
+
+    def alerts():
+        out = [json.loads(line) for line in took.read_text().splitlines()] if took.exists() else []
+        for value in out:
+            validate(value, 'IncidentInput')
+        return [(v['revision'], v['processing_state']) for v in out if v['phase'] == 'topics_not_opened']
+    more = (f'\n[goal_recovery]\ninterval_seconds = 5\n[goal_recovery.alerts]\ncommand = {json.dumps([sys.executable, "-I", str(adapter), str(took)])}\n'
+            'human_id = 100\nproducer_id = "gateway-journey"\nreceiving_scope = "fictional-human"\nresource_ref = "fictional-topics"\n')
+    return more, alerts, took
+
+
 def v21():
     with moving() as (x, h):
         topic(x, 60, 'Garden')
         h.configure(moves=h.moves)
         movable(x, h, 60)
-        took = x.root / 'gateway-alerts.jsonl'
-        adapter = x.root / 'gateway_alerts.py'
-        # The service's own check of what it is given: one that it refuses, retained before, does not hold the ones behind it.
-        adapter.write_text(f'import json, sys\nsys.path.append({str(REPO / "dashboard")!r})\nfrom alerts_contract import validate\np = json.loads(sys.stdin.read())\n'
-                           'try:\n    validate(p, "IncidentInput")\nexcept Exception:\n    open(sys.argv[1] + ".refused", "a").write(p["incident_id"] + "\\n")\n    sys.exit(1)\n'
-                           'open(sys.argv[1], "a").write(json.dumps(p) + "\\n")\n'
-                           'print(json.dumps({"schema": "daimon-alerts/v1", **{k: p[k] for k in ("producer_id", "incident_id", "revision")}, "accepted_at": 1, "idempotent": False}))\n')
+        more, alerts, took = gateway_alerts(x)
         bad = {'producer_id': 'gateway-journey', 'incident_id': 'refused', 'revision': 1, 'receiving_scope': 'fictional-human', 'resource_ref': 'fictional-topics',
                'problem_code': 'not_of_the_contract'}
         sql(x, "INSERT INTO goal_recovery_alert_outbox VALUES ('gateway-journey', 'refused', 1, ?, NULL)", json.dumps(bad))
-        since = sleeps(x, more=f'\n[goal_recovery]\ninterval_seconds = 5\n[goal_recovery.alerts]\ncommand = {json.dumps([sys.executable, "-I", str(adapter), str(took)])}\n'
-                               'human_id = 100\nproducer_id = "gateway-journey"\nreceiving_scope = "fictional-human"\nresource_ref = "fictional-topics"\n')
-
-        def alerts():
-            out = [json.loads(line) for line in took.read_text().splitlines()] if took.exists() else []
-            for value in out:
-                validate(value, 'IncidentInput')
-            return [(v['revision'], v['processing_state']) for v in out if v['phase'] == 'topics_not_opened']
+        since = sleeps(x, more=more)
         h.over.set()
         h.timer.join()
         cli(x.store, 'may-move', '0')
@@ -1169,7 +1189,7 @@ def v26():
         counts = {'was': owner and owner['engine'], 'early': early, 'answers': [len(posts(x, 62, 'the meadow is here')), len(posts(x, 63, 'the creek is here'))],
                   'owners': [cli(x.store, 'owner', f'{x.chat}:{t}')['engine'] for t in (62, 63)], 'by_hand': [len(by_hand()), len(posts(x, 62, 'moved by hand')), len(posts(x, 63, 'moved by hand'))],
                   'old_turns': turns(x, since)}
-        assert counts == {'was': 'old', 'early': 0, 'answers': [1, 1], 'owners': ['new', 'new'], 'by_hand': [1, 0, 0], 'old_turns': 0}, counts
+        assert counts == {'was': None, 'early': 0, 'answers': [1, 1], 'owners': ['new', 'new'], 'by_hand': [1, 0, 0], 'old_turns': 0}, counts
         report('V26 with the old engine off, a Topic opened while new ones are not accepted is answered, whatever `only` says', counts)
 
 
@@ -1376,11 +1396,15 @@ def obligation(x, commission):
     return sql_read(x.store, f"SELECT id, state FROM obligations WHERE json_extract(author, '$.consultation') = '{commission}'")
 
 
+def events_of(x, commission):
+    """All that was told of it, as it came: [(event, body)]."""
+    [(id, _)] = obligation(x, commission)
+    return [(e, json.loads(b)) for e, b in sql_read(x.store, f"SELECT event_id, body FROM obligation_events WHERE obligation = '{id}' ORDER BY emitted_at")]
+
+
 def told(x, commission):
     """What whoever opens the Topics told of it: [(blocked, text)]."""
-    [(id, _)] = obligation(x, commission)
-    return [(b.get('report') == {'state': 'blocked'}, b['text']) for e, b in sql_read(x.store, f"SELECT event_id, body FROM obligation_events WHERE obligation = '{id}' ORDER BY emitted_at")
-            if ':opener:' in e for b in [json.loads(b)]]
+    return [(b.get('report') == {'state': 'blocked'}, b['text']) for e, b in events_of(x, commission) if ':opener:' in e]
 
 
 def stands(x, commission):
@@ -1492,7 +1516,7 @@ def v33():
         time.sleep(5)
         counts = {'first': first, 'tried': tried, 'kept': kept, 'told': [b for b, _ in told(x, roses)], 'state': stands(x, roses), 'ran': ran(h, 60, 'roses'), 'opened': len(posts(x, 60, OPENED)),
                   'shut': len(posts(x, 60, 'I could not open')), 'woken': x.harness_read('another conversation commissioned something to') >= 1, 'withdrawn': events(x, 61), 'old_turns': turns(x, since)}
-        assert counts == {'first': [False, True, 'asked'], 'tried': 2, 'kept': 'retained_unsent', 'told': [False, True], 'state': 'done', 'ran': 1, 'opened': 1, 'shut': 0, 'woken': True, 'withdrawn': [], 'old_turns': 0}, counts
+        assert counts == {'first': [False, True, 'asked'], 'tried': 2, 'kept': 'retained_unsent', 'told': [False, True], 'state': 'done', 'ran': 1, 'opened': 1, 'shut': 0, 'woken': True, 'withdrawn': [], 'old_turns': 0}, (counts, [(e, b.get('text')) for e, b in events_of(x, roses)], stands(x, roses))
         report('V33 a move that a commission began and fails is tried again so many times, whoever asked reads it, and repaired it is done once', counts)
 
 
@@ -1617,7 +1641,7 @@ def v35():
         h.configure(moves={**h.moves, 'only': [f'{x.chat}:61']})
         second = opened(x, h, 61)
         counts = {'lacks': lacks, 'beside_its_toml': (x.j.config.parent / 'adapters').exists(), 'opened': [[o[k] for k in ('harness', 'answers', 'old', 'seeded', 'told_of_it', 'model')] for o in (first, second)]}
-        same = [host_entry.OTHER, 1, 1, True, False, ['fixture-model', 'high']]
+        same = [host_entry.OTHER, 1, 1, True, True, ['fixture-model', 'high']]
         assert counts == {'lacks': True, 'beside_its_toml': False, 'opened': [same, same]}, counts
         report('V35 what belongs to the release of the Gateway is found there, wherever gateway.toml is', counts)
 
@@ -1651,7 +1675,7 @@ def elsewhere(there, last, to, model, title):
                   'orchard': [orchard[k] for k in ('harness', 'model', 'answers', 'old', 'seeded', 'told_of_it', 'enrolled')], 'both_roots': orchard['roots'],
                   'lost': 'there' in lost or 'moves.transcripts' in lost, 'owner': cli(x.store, 'owner', f'{x.chat}:62')['engine'], 'alerts': h.told()}
         assert counts == {**first, 'word_for_word': True, 'names_the_last': [True, True],
-                          'orchard': [last, ['fixture-model', 'high'], 1, 1, True, False, True], 'both_roots': {n: [str(h.native[n])] for n in (to, last)},
+                          'orchard': [last, ['fixture-model', 'high'], 1, 1, True, True, True], 'both_roots': {n: [str(h.native[n])] for n in (to, last)},
                           'lost': True, 'owner': 'old', 'alerts': []}, counts
         report(title, counts)
 
@@ -1662,6 +1686,30 @@ def v36():
 
 def v37():
     elsewhere((61,), host_entry.OTHER, host_entry.HARNESS, ['chosen-there', 'low'], 'V37 the reverse: it opens there with its history')
+
+
+def v53():
+    with moving() as (x, h):
+        topic(x, 60, 'Garden')
+        topic(x, 61, 'Orchard')
+        both(x, h, 60)
+        shutil.copytree((REPO / host_entry.READER).parent, (h.home / 'gateway' / host_entry.READER).parent)
+        shutil.copy(OLD, h.home / 'gateway/telecodex')
+        h.conf['gateway_program'] = str(h.home / 'gateway/telecodex')
+        [(has,)] = x.j.row('SELECT t.assistant_text FROM turns t JOIN sessions s ON s.id=t.session_id WHERE s.thread_id=60')
+        session = last_turn(x, h, 60, host_entry.OTHER, has)
+        # A task in the background ended: the harness woke by itself, and nothing of the Gateway has what it said.
+        host_entry.went_on(next(h.native[host_entry.OTHER].rglob(f'{session}.jsonl')), h.home / 'before', '<task-notification>', 'The pump works again.')
+        h.configure(moves=h.moves)
+        garden, orchard = opened(x, h, 60), opened(x, h, 61)
+        quoted = garden['seed'].partition("that session's own transcript has")[2].partition('---')[0]
+        counts = {'gateway_has_it': x.j.row("SELECT count(*) FROM turns WHERE assistant_text LIKE '%pump works%'")[0][0],
+                  'opened': [[o[k] for k in ('harness', 'answers', 'old', 'seeded', 'told_of_it')] for o in (garden, orchard)],
+                  'quoted': 'The pump works again.' in quoted, 'word_for_word': 'The pump works again.' in (garden['word_for_word'] or ''),
+                  'not_found': ['was not found whole' in o['seed'] for o in (garden, orchard)], 'alerts': h.told()}
+        assert counts == {'gateway_has_it': 0, 'opened': [[host_entry.OTHER, 1, 1, True, True], [host_entry.HARNESS, 1, 1, True, False]],
+                          'quoted': True, 'word_for_word': True, 'not_found': [False, True], 'alerts': []}, counts
+        report('V53 one that goes on in the same harness knows what it said with no turn of the Gateway, and one with no transcript opens and is told so', counts)
 
 
 def v38():
@@ -1681,7 +1729,7 @@ def v38():
         chosen = dict(a.split('=', 1) for a in entry['adapter']['args'] if '=' in a)
         counts = {'refused': f'runs on {host_entry.HARNESS}' in refused, 'kept': kept, 'harness': entry['conversation']['harness'], 'model': [chosen.get('model'), chosen.get('effort')],
                   'roots': json.loads(h.profile.read_text())['inventory'][0].get('transcript_roots'), 'answers': len(posts(x, 62, 'the meadow is here'))}
-        assert counts == {'refused': True, 'kept': ['old', None], 'harness': host_entry.OTHER, 'model': ['of-the-worker', 'medium'],
+        assert counts == {'refused': True, 'kept': [None, None], 'harness': host_entry.OTHER, 'model': ['of-the-worker', 'medium'],
                           'roots': {host_entry.OTHER: [str(h.native[host_entry.OTHER])]}, 'answers': 1}, counts
         report('V38 one that never had a turn opens on the harness that the Gateway has for it, and the memory looks there', counts)
 
@@ -1732,7 +1780,7 @@ def v40():
                   'roots': json.loads(h.profile.read_text())['inventory'][0].get('transcript_roots'), 'answers': len(posts(x, 62, 'the word is tamarind')),
                   'its_message': ['Remember the word tamarind' in seed, before is not None and str(before) in seed and 'Remember the word tamarind' in before.read_text()],
                   'told_that_it_had_none': 'no turn yet' in seed}
-        assert counts == {'refused': True, 'kept': ['old', None, False], 'harness': host_entry.OTHER, 'model': ['of-the-worker', 'medium'],
+        assert counts == {'refused': True, 'kept': [None, None, False], 'harness': host_entry.OTHER, 'model': ['of-the-worker', 'medium'],
                           'roots': {host_entry.OTHER: [str(h.native[host_entry.OTHER])]}, 'answers': 1, 'its_message': [True, True], 'told_that_it_had_none': False}, counts
         report('V40 one whose only turn left no native session is not taken for one that never had a turn, and its message is not lost', counts)
 
@@ -1774,7 +1822,7 @@ def v42():
         time.sleep(5)
         counts = {'refused': 'handed over whole' in refused, 'owner': cli(x.store, 'owner', f'{x.chat}:60')['engine'], 'opened': (h.state / 'daimon-t60/core').exists(),
                   'kept': x.j.row('SELECT last_assistant_text FROM sessions WHERE thread_id=60')[0][0]}
-        assert counts == {'refused': True, 'owner': 'old', 'opened': False, 'kept': 'Only the Gateway has this.'}, counts
+        assert counts == {'refused': True, 'owner': None, 'opened': False, 'kept': 'Only the Gateway has this.'}, counts
         report('V42 an answer that only the Gateway has holds the Topic: it does not go on elsewhere without it', counts)
 
 
@@ -1806,7 +1854,109 @@ def v43():
         report('V43 the session that it had keeps the harness it ran on, whatever a newer turn failed on, and is not offered to the other', counts)
 
 
-CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13, 'V14': v14, 'V15': v15, 'V16': v16, 'V17': v17, 'V18': v18, 'V19': v19, 'V20': v20, 'V21': v21, 'V22': v22, 'V23': v23, 'V24': v24, 'V25': v25, 'V26': v26, 'V27': v27, 'V28': v28, 'V29': v29, 'V30': v30, 'V31': v31, 'V32': v32, 'V33': v33, 'V34': v34, 'V35': v35, 'V36': v36, 'V37': v37, 'V38': v38, 'V39': v39, 'V40': v40, 'V41': v41, 'V42': v42, 'V43': v43}
+def opens(x, thread, name, text):
+    """A person opens a Topic and writes in it."""
+    x.j.admit(None, topic=thread, message_fields={'forum_topic_created': {'name': name, 'icon_color': 7322096}})
+    x.j.admit(text, topic=thread)
+
+
+def again(x):
+    x.j.stop()
+    x.j.start()
+    x.j.wait_control_socket(x.j.socket)
+
+
+def v44():
+    with moving() as (x, h):
+        more, alerts, _ = gateway_alerts(x)
+        since = sleeps(x, more=more)
+        verdict = h.state / 'daimon-open-topic/common.verdict'
+        wait('new Topics are not accepted', lambda: verdict.exists() and not json.loads(verdict.read_text())['passed'], 60)
+        opens(x, 62, 'Meadow', 'Hello [fixture:reply=the meadow is here]')
+        shut = lambda: gateway(x, 62, 'I could not open this new Topic yet')  # noqa: E731
+        wait('it is told that it could not open', shut, 30)
+        x.j.admit('And the gate?', topic=62)
+        [grass] = commissions(x, h, ('Meadow', 'grass'))
+        wait('whoever asked reads that it waits', lambda: stands(x, grass) == 'blocked', 180)  # the Gateway gives the opener a minute and a half
+        wait('there is an alert', alerts, 150)
+        # Without its receipt, a restart sends the same one again.
+        wait('it has its receipt', lambda: sql_read(x.j.root / 'state.sqlite', "SELECT 1 FROM goal_recovery_alert_outbox WHERE incident LIKE 'topics-not-opened-%' AND receipt IS NOT NULL"), 30)
+        again(x)
+        time.sleep(15)
+        held = {'told': len(shut()), 'said': len(gateway(x, 62, '')), 'alerts': alerts(), 'kept': len(untaken(x, 62)), 'owner': cli(x.store, 'owner', f'{x.chat}:62')['engine'],
+                'asker': [b for b, _ in told(x, grass)], 'opened': h.record('t62')}
+        assert held == {'told': 1, 'said': 1, 'alerts': [(1, 'open')], 'kept': 2, 'owner': None, 'asker': [True], 'opened': None}, held
+        # The report of new Topics is valid again: nobody writes, and nobody moves Topics here.
+        h.configure(model='model')
+        h.do('check')
+        assert json.loads(verdict.read_text())['passed'], verdict.read_text()
+        wait('it opens by itself and answers', lambda: posts(x, 62, 'the meadow is here'), 300)
+        wait('the commission is done', lambda: x.harness_read('the grass is done'), 300)
+        wait('the alert ends', lambda: alerts() == [(1, 'open'), (2, 'resolved')], 60)
+        wait('its entry is recorded as served', lambda: h.record('t62').get('state') == 'served', 60)
+        time.sleep(5)
+        counts = {**held, 'told': len(shut()), 'alerts': alerts(), 'kept': len(untaken(x, 62)), 'owner': cli(x.store, 'owner', f'{x.chat}:62')['engine'], 'answers': len(posts(x, 62, 'the meadow is here')),
+                  'gate': len(notice(h, 62, 'And the gate?')), 'ran': ran(h, 62, 'grass'), 'state': stands(x, grass), 'events': events(x, 62), 'opened': len(h.record('t62')['opened']), 'old_turns': turns(x, since)}
+        assert counts == {**held, 'alerts': [(1, 'open'), (2, 'resolved')], 'kept': 0, 'owner': 'new', 'answers': 1, 'gate': 1, 'ran': 1, 'state': 'done', 'events': ['assigned'], 'opened': 1, 'old_turns': 0}, counts
+        report('V44 with the old engine off, a new Topic that the core does not take is held, told once and alerted, also after a restart, and opens by itself with all that waits', counts)
+
+
+def v45():
+    with moving() as (x, h):
+        h.configure(moves={**h.moves, 'models': dict.fromkeys(h.moves['models'], 'birth')})  # that one lacks a setting
+        since = sleeps(x)
+        wait('the mover looks', lambda: sql_read(x.store, "SELECT 1 FROM meta WHERE key='mover_looked_at'"), 60)
+        opens(x, 62, 'Meadow', 'Hello [fixture:reply=the meadow is here]')
+        shut = lambda: posts(x, 62, 'I could not open this Topic')  # noqa: E731
+        wait('it is told why it could not open', shut, 300)
+        [grass] = commissions(x, h, ('Meadow', 'grass'))
+        wait('whoever asked reads why', lambda: stands(x, grass) == 'blocked', 300)
+        again(x)
+        time.sleep(15)
+        held = {'told': len(shut()), 'why': 'does not have ready yet' in shut()[0], 'kept': len(untaken(x, 62)), 'begun': events(x, 62), 'asker': [(b, 'does not have ready yet' in t) for b, t in told(x, grass)],
+                'woken': x.harness_read('does not open on the new core')}
+        assert held == {'told': 1, 'why': True, 'kept': 1, 'begun': [], 'asker': [(True, True)], 'woken': 1}, held
+        h.configure(moves=h.moves)
+        wait('repaired, it opens and answers', lambda: posts(x, 62, 'the meadow is here'), 300)
+        wait('the commission is done', lambda: x.harness_read('the grass is done'), 300)
+        time.sleep(5)
+        counts = {**held, 'told': len(shut()), 'answers': len(posts(x, 62, 'the meadow is here')), 'ran': ran(h, 62, 'grass'), 'state': stands(x, grass), 'old_turns': turns(x, since)}
+        assert counts == {**held, 'answers': 1, 'ran': 1, 'state': 'done', 'old_turns': 0}, counts
+        report('V45 with the old engine off, a new Topic that the gate refuses can be asked by its name: whoever asked reads why, and repaired it answers its person and does it once', counts)
+
+
+def v52():
+    with moving() as (x, h):
+        topic(x, 60, 'Garden')
+        leaves(x)
+        h.configure(moves=h.moves)
+        movable(x, h, 60)
+        notice = lambda: x.j.row("SELECT i.phase FROM interaction_instructions i JOIN interaction_sources s ON s.id = i.input_id WHERE s.channel = 'local-session-result'"  # noqa: E731
+                                 " AND json_extract(i.doc, '$.text') LIKE '%was cut%'")
+        held, go, answers = threading.Event(), threading.Event(), x.j.handle_extra_rpc
+
+        def extra(m, send):  # the session of whoever asked is slow to come back
+            if m.get('method') == 'thread/resume' and m['params'].get('threadId') == 'native-topic-7' and not go.is_set():
+                held.set()
+                go.wait(60)
+                return True
+            return answers(m, send)
+        x.j.handle_extra_rpc = extra
+        x.j.admit('Which word? [fixture:reply=the word is tamarind]', topic=60)
+        wait('the notice is on its way', lambda: held.is_set() and notice(), 180)
+        x.j.stop()
+        on_its_way = [notice(), sql_read(x.store, "SELECT receipt IS NOT NULL FROM obligation_events WHERE event_id LIKE 'moved:cut:%'"), x.old_read('was cut')]
+        go.set()
+        x.j.start()
+        wait('the cut one is told', lambda: x.old_read('was cut'), 60)
+        wait('both answers are back', lambda: x.old_read('they are all lindens') and x.old_read('there are nine trees'), 180)
+        time.sleep(4)
+        counts = {'on_its_way': on_its_way, 'told': x.old_read('was cut'), 'answers': [x.old_read('there are nine trees'), x.old_read('they are all lindens')], 'phase': notice()}
+        assert counts == {'on_its_way': [[('queued',)], [(1,)], 0], 'told': 1, 'answers': [1, 1], 'phase': [('accepted',)]}, counts
+        report('V52 the notice of what was cut is told once, also when the old engine stops before it is sent', counts)
+
+
+CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13, 'V14': v14, 'V15': v15, 'V16': v16, 'V17': v17, 'V18': v18, 'V19': v19, 'V20': v20, 'V21': v21, 'V22': v22, 'V23': v23, 'V24': v24, 'V25': v25, 'V26': v26, 'V27': v27, 'V28': v28, 'V29': v29, 'V30': v30, 'V31': v31, 'V32': v32, 'V33': v33, 'V34': v34, 'V35': v35, 'V36': v36, 'V37': v37, 'V38': v38, 'V39': v39, 'V40': v40, 'V41': v41, 'V42': v42, 'V43': v43, 'V44': v44, 'V45': v45, 'V52': v52}
 
 if __name__ == '__main__':
-    run_cases(CASES, 2)
+    run_cases(CASES | {'V53': v53}, 2)

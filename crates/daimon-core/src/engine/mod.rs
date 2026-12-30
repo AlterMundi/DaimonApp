@@ -94,6 +94,10 @@ pub struct CoreConfig {
     /// turn (#1931): it can edit a message, and take the answer out of it.
     /// Without, each text of a running turn is a message of its own.
     pub progress_message: bool,
+    /// The one conversation where every conversation of a being is shown that
+    /// is only in the app: what a conversation of its own notices goes there.
+    /// `None`: each has its own place.
+    pub app_home: Option<String>,
     /// The one person who sees what this core's conversations show, where
     /// their host knows that nobody else does: its home is that person's own
     /// chat. `None`: others may be there.
@@ -245,6 +249,7 @@ impl Default for CoreConfig {
             require_binding: false,
             require_conformance: false,
             progress_message: false,
+            app_home: None,
             shown_to: None,
             automatic_limit: 50,
             automatic_limits: BTreeMap::new(),

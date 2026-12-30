@@ -1894,6 +1894,14 @@ impl Store {
             .ok_or_else(|| anyhow!("failed to reload newly created session"))
     }
 
+    /// The identity under which the general's duties are recorded: the native
+    /// session of the old engine it has or had, or empty when it never had
+    /// one (it began on the new core). Its owner is checked here.
+    pub(crate) fn general_identity(&self, key: SessionKey, human: i64) -> Result<String> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(presentation::entry_on(&conn, human, key)?.1)
+    }
+
     /// Exact owner/native binding for owner-local lifecycle operations.
     pub fn validate_owned_binding(&self, key: SessionKey, human: i64, native: &str) -> Result<()> {
         use crate::execution::Harness;

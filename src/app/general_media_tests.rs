@@ -229,6 +229,7 @@ async fn telegram_voice_to_claude_general_takes_the_claude_route_with_transcript
     let voice = || crate::store::ConversationVoice {
         transcription_profile: None,
         avatar_interrupt: None,
+        late: None,
         preserve_original: None,
         audio_sha256: "b".repeat(64),
         mime: "audio/ogg".into(),
@@ -316,6 +317,7 @@ async fn telegram_voice_to_claude_general_carries_its_original_clip() {
     let voice = crate::store::ConversationVoice {
         transcription_profile: None,
         avatar_interrupt: None,
+        late: None,
         preserve_original: None,
         audio_sha256: digest.clone(),
         mime: "audio/ogg".into(),
@@ -401,6 +403,7 @@ async fn app_voice_original_to_claude_general_takes_the_claude_route_after_trans
             crate::store::ConversationVoice {
                 transcription_profile: None,
                 avatar_interrupt: None,
+                late: None,
                 preserve_original: None,
                 audio_sha256: "b".repeat(64),
                 mime: "audio/webm".into(),
@@ -415,6 +418,7 @@ async fn app_voice_original_to_claude_general_takes_the_claude_route_after_trans
             Vec::new(),
             true,
             Some(&body),
+            None,
         )
         .unwrap();
     assert!(fresh && captured.phase == "preparing" && captured.portable.is_some());
@@ -723,6 +727,7 @@ fn fixture_voice() -> crate::store::ConversationVoice {
     crate::store::ConversationVoice {
         transcription_profile: None,
         avatar_interrupt: None,
+        late: None,
         preserve_original: None,
         audio_sha256: "b".repeat(64),
         mime: "audio/webm".into(),
@@ -772,6 +777,7 @@ async fn voice_clip_with_context_takes_the_claude_route_and_a_selection_does_not
             Vec::new(),
             true,
             Some(&body),
+            None,
         )
         .unwrap();
     assert!(captured.portable.is_some() && captured.playback.is_some());
@@ -797,6 +803,7 @@ async fn voice_clip_with_context_takes_the_claude_route_and_a_selection_does_not
                 Vec::new(),
                 true,
                 Some(&body),
+                None,
             )
             .is_err()
     );

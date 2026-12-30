@@ -33,6 +33,16 @@ OPERATIONS = {
     "original.updates": ("GET", "/api/gateway/v1/originals/{original}/updates", ORIGINAL_SAMPLE + "/updates"),
     "stream.events": ("GET", "/api/gateway/v1/stream", "/api/gateway/v1/stream"),
     "event.text": ("GET", "/api/gateway/v1/stream/{seq}/text", "/api/gateway/v1/stream/1/text"),
+    "topic.list": ("GET", "/api/gateway/v1/topics", "/api/gateway/v1/topics"),
+    "topic.commands": ("GET", "/api/gateway/v1/commands", "/api/gateway/v1/commands"),
+    "changes": ("GET", "/api/gateway/v1/changes", "/api/gateway/v1/changes"),
+    "file.upload": ("POST", "/api/gateway/v1/files", "/api/gateway/v1/files"),
+    "voice.submit": ("POST", "/api/gateway/v1/voice", "/api/gateway/v1/voice"),
+    "speech.read": ("POST", "/api/gateway/v1/speech", "/api/gateway/v1/speech"),
+    "request.list": ("GET", "/api/gateway/v1/requests", "/api/gateway/v1/requests"),
+    "request.read": ("GET", "/api/gateway/v1/requests/{request}", "/api/gateway/v1/requests/" + "0" * 32),
+    "request.receipt": ("GET", "/api/gateway/v1/requests/{request}/receipt", "/api/gateway/v1/requests/" + "0" * 32 + "/receipt"),
+    "request.decide": ("POST", "/api/gateway/v1/requests/{request}", "/api/gateway/v1/requests/" + "0" * 32),
     "file.read": ("GET", "/api/gateway/v1/stream/{seq}/files/{sha256}", "/api/gateway/v1/stream/1/files/" + "0" * 64),
 }
 HOME_OPERATIONS = {
@@ -79,9 +89,10 @@ def install(app, read_owned_history, db_path, authorize_async=None, home_publish
     @app.get("/api/gateway/v1")
     async def descriptor(request: Request):
         session = await authorize_async(request)
-        kind = "device" if dict(session).get("_companion_credential") else "browser"
+        app_of = {"person": session["person"]} if dict(session).get("kind") == "app" else {}
+        kind = "device" if dict(session).get("_companion_credential") or dict(session).get("kind") == "app" else "browser"
         return JSONResponse({
-            "schema": API, "api": 1, "client": {"kind": kind},
+            "schema": API, "api": 1, "client": {"kind": kind, **app_of},
             "operations": {name: {"method": OPERATIONS[name][0], "path": OPERATIONS[name][1]}
                            for name in client_operations(session)},
             "home_publisher": {"credential": "HomePublisher", "operations": {

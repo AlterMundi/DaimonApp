@@ -115,6 +115,15 @@ pub(super) fn creation_scope_for_update(
     Ok((id, control))
 }
 
+fn last_topic_on(conn: &Connection, chat: i64, reserved: &[i64]) -> Result<i64> {
+    let last: i64 = conn.query_row(
+        "SELECT MAX(value) FROM (SELECT 0 AS value UNION ALL SELECT thread_id FROM sessions WHERE chat_id=?1 UNION ALL SELECT topic FROM interaction_creations WHERE entry_chat=?1 AND topic IS NOT NULL)",
+        [chat],
+        |r| r.get(0),
+    )?;
+    Ok(last.max(reserved.iter().copied().max().unwrap_or(0)))
+}
+
 impl Store {
     pub const CREATION_CONTEXT_MAX_BYTES: usize = 48_000;
 
@@ -866,13 +875,16 @@ impl Store {
     /// Allocate a destination in this standalone receiver, without a Telegram
     /// effect. Reservation and receipt share one transaction, so a lost return
     /// resumes the same destination rather than allocating another one.
+    /// `give`: the number that others who make topics here leave free above the
+    /// last one known (`FlagStore::local_topic`); none: there are no others.
     pub fn interaction_creation_local_topic(
         &self,
         id: &str,
         human: i64,
         reserved: &[i64],
+        give: impl FnOnce(i64) -> Result<Option<i64>>,
     ) -> Result<i64> {
-        if reserved.len() > 64 || reserved.iter().any(|id| *id <= 0) {
+        if reserved.len() > 128 || reserved.iter().any(|id| *id <= 0) {
             bail!("Invalid configured destination reservations");
         }
         let mut conn = self.conn.lock().expect("store mutex poisoned");
@@ -898,19 +910,33 @@ impl Store {
         let chat = operation["intent"]["entry"]["chat_id"]
             .as_i64()
             .context("Missing entry")?;
-        let previous: i64 = tx.query_row(
-            "SELECT MAX(value) FROM (SELECT 0 AS value UNION ALL SELECT thread_id FROM sessions WHERE chat_id=?1 UNION ALL SELECT topic FROM interaction_creations WHERE entry_chat=?1 AND topic IS NOT NULL)",
-            [chat], |r| r.get(0),
-        )?;
-        let previous = previous.max(reserved.iter().copied().max().unwrap_or(0));
-        let topic = previous
+        let previous = last_topic_on(&tx, chat, reserved)?;
+        let next = previous
             .checked_add(1)
             .context("Local destination namespace exhausted")?;
+        let topic = give(previous)?.unwrap_or(next);
+        // One given before a crash is still this creation's, though others came
+        // after it.
+        let used: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE chat_id=?1 AND thread_id=?2) OR EXISTS(SELECT 1 FROM interaction_creations WHERE entry_chat=?1 AND topic=?2)",
+            params![chat, topic],
+            |r| r.get(0),
+        )?;
+        anyhow::ensure!(
+            !used && !reserved.contains(&topic),
+            "Local destination already in use"
+        );
         if tx.execute("UPDATE interaction_creations SET topic=?1,phase='topic_known' WHERE id=?2 AND human_id=?3 AND phase='prepared' AND instance_id=?4",params![topic,id,human,self.instance_id])? != 1 {
             bail!("Local destination reservation changed");
         }
         tx.commit()?;
         Ok(topic)
+    }
+
+    /// The last topic of the chat that this store or its configuration knows.
+    pub(crate) fn last_topic(&self, chat: i64, reserved: &[i64]) -> Result<i64> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        last_topic_on(&conn, chat, reserved)
     }
 
     pub fn interaction_creation_topic(&self, id: &str, human: i64, topic: i64) -> Result<()> {
@@ -2391,11 +2417,11 @@ mod tests {
             .unwrap();
         assert!(
             store
-                .interaction_creation_local_topic(id, 101, &[100])
+                .interaction_creation_local_topic(id, 101, &[100], |_| Ok(None))
                 .is_err()
         );
         let topic = store
-            .interaction_creation_local_topic(id, 100, &[100])
+            .interaction_creation_local_topic(id, 100, &[100], |_| Ok(None))
             .unwrap();
         assert_eq!(topic, 101);
         assert!(
@@ -2406,7 +2432,7 @@ mod tests {
         );
         assert_eq!(
             store
-                .interaction_creation_local_topic(id, 100, &[100])
+                .interaction_creation_local_topic(id, 100, &[100], |_| Ok(None))
                 .unwrap(),
             topic
         );
@@ -2417,7 +2443,7 @@ mod tests {
         );
         assert!(
             store
-                .interaction_creation_local_topic(id, 100, &[100])
+                .interaction_creation_local_topic(id, 100, &[100], |_| Ok(None))
                 .is_err()
         );
         let id = id.to_owned();
@@ -2430,7 +2456,7 @@ mod tests {
         assert_eq!(retained["topic"], topic);
         assert_eq!(
             store
-                .interaction_creation_local_topic(&id, 100, &[100])
+                .interaction_creation_local_topic(&id, 100, &[100], |_| Ok(None))
                 .unwrap(),
             topic
         );
@@ -2454,7 +2480,7 @@ mod tests {
         );
         assert!(
             store
-                .interaction_creation_local_topic(&id, 100, &[100])
+                .interaction_creation_local_topic(&id, 100, &[100], |_| Ok(None))
                 .is_err()
         );
         let cfg: InteractionConfig = serde_json::from_value(json!({
@@ -2564,7 +2590,7 @@ mod tests {
             first.id
         );
         let topic = store
-            .interaction_creation_local_topic(id, 100, &[100])
+            .interaction_creation_local_topic(id, 100, &[100], |_| Ok(None))
             .unwrap();
         let key = SessionKey::new(100, Some(topic));
         store.ensure_session(key, 100, &defaults).unwrap();

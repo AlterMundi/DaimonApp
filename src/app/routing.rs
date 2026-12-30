@@ -332,8 +332,10 @@ pub(super) fn explicit(text: &str) -> bool {
 }
 
 /// Whether this Gateway itself sends on a `#Topic ...` typed in the app to the
-/// general: no general of this engine reads it, and it names one other
-/// conversation.
+/// general: it names one other conversation, and no general of this engine reads
+/// it, or none will: the general moves now, or its next message begins that. A
+/// message for another conversation is never the one that moves the general, nor
+/// waits in its journal.
 pub(super) fn picked_for_gateway(app: &App, key: SessionKey, text: &str) -> Result<bool> {
     let flag = &app.shared.engine_flag;
     let Some((name, _)) = explicit_selector(text) else {
@@ -344,7 +346,10 @@ pub(super) fn picked_for_gateway(app: &App, key: SessionKey, text: &str) -> Resu
     };
     Ok(key == cfg.entry()
         && matches!(cfg.resolve(name)[..], [topic] if topic != key)
-        && (flag.old_engine_off() || flag.foreign(key)?))
+        && (flag.old_engine_off()
+            || flag.foreign(key)?
+            || flag.handover_in_progress(key)?
+            || flag.may_move(key)?))
 }
 
 fn route(message: &Message) -> ReturnRoute {
@@ -2468,6 +2473,10 @@ pub(super) async fn resend_through_doors(app: &App) {
             .store
             .engine_flag_instruction_human(&o.instruction)
         {
+            // What waited for its topic to open, and this Gateway started again.
+            if flag.old_engine_off() {
+                let _ = app.shared.store.requeue_for_door(&o.instruction);
+            }
             // Its reason is recorded, and logged once.
             let _ = dispatch(app, &o.instruction, human).await;
         }
@@ -2694,11 +2703,15 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
     // the journal (`interaction_back_from_journal`).
     let flag = &app.shared.engine_flag;
     let asleep = flag.asleep(i.target)?;
-    if request.is_none()
-        && (asleep || flag.foreign(i.target)? || flag.handover_in_progress(i.target)?)
-    {
+    if request.is_none() && flag.enabled() {
         let source = app.shared.store.interaction_source(&i.id, human)?;
-        if source.channel == "conversation" && source.origin.message_id.is_none() {
+        let of_app = source.channel == "conversation" && source.origin.message_id.is_none();
+        // It is the message that moves its topic, as one of Telegram is: from
+        // here on it waits in the journal with the move.
+        if of_app && !source.text.trim_start().starts_with('/') {
+            super::telegram_ingress::moves_from_app(app, i.target, human)?;
+        }
+        if of_app && (asleep || flag.foreign(i.target)? || flag.handover_in_progress(i.target)?) {
             let entry = SessionKey::new(source.origin.chat_id, Some(source.origin.thread_id));
             let dedup = format!("instruction:{}", i.id);
             // Its files go with it, as with a message to the general.

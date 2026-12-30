@@ -414,6 +414,9 @@ struct Received {
     attempt: AttemptId,
     via: String,
     text: String,
+    /// Whether whoever wrote it is the paired human, where the core says it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    paired: Option<bool>,
     /// The model and effort options the worker was started with (#1825).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     options: Vec<String>,
@@ -1069,6 +1072,7 @@ impl Fixture {
                 attempt: input.attempt.clone(),
                 via: "submit".into(),
                 text: input.text.clone(),
+                paired: input.speaker.as_ref().map(|s| s.paired),
                 options: self.options.clone(),
             });
             attempts.push((input.attempt.clone(), SteerAck::Incorporated));
@@ -1382,6 +1386,7 @@ impl Fixture {
             attempt: input.attempt.clone(),
             via: "steer".into(),
             text: input.text.clone(),
+            paired: input.speaker.as_ref().map(|s| s.paired),
             options: self.options.clone(),
         });
         if let Some(t) = self.record.turns.iter_mut().find(|t| &t.turn == turn) {

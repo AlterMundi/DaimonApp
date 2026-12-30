@@ -547,6 +547,18 @@ def overridden_exec(path):
 RELEASE_REF = re.compile(re.escape(str(REL_ROOT)) + r"/(gateway-[0-9.]+?)(?=/)")
 
 
+def core_file(spec, ref):
+    """Whether `ref` is a file that an installed release of the Daimon core lists as its own.
+    The core carries the same scripts and has its own update; a loose file there is a copy."""
+    root = Path(spec["home"]) / ".local/share/daimon-core/releases"
+    try:
+        release, _, inner = str(Path(ref).relative_to(root)).partition("/")
+        listed = (root / release / "release.sha256").read_text()
+    except (OSError, ValueError):
+        return False
+    return inner in (line[66:] for line in listed.splitlines())  # as sha256sum writes it
+
+
 def drift(spec, tag):
     """What the fleet update does not carry: live configuration naming another release,
     hand-installed copies of files the serving release ships, and stale console adapter
@@ -571,8 +583,9 @@ def drift(spec, tag):
             if match.group(1) != tag:
                 other_releases.setdefault(match.group(1), set()).add(short)
         for ref in CODE_REF.findall(text):
-            if not ref.startswith(str(REL_ROOT) + "/") and Path(ref).name in owned:
-                copies.setdefault(ref, set()).add(short)
+            if ref.startswith(str(REL_ROOT) + "/") or Path(ref).name not in owned or core_file(spec, ref):
+                continue
+            copies.setdefault(ref, set()).add(short)
     links = {link: target for link, target in adapter_links(spec).items()
              if not target.startswith(str(release) + "/")}
     return {"other_releases": {k: sorted(v) for k, v in sorted(other_releases.items())},

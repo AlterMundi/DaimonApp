@@ -48,7 +48,7 @@ fn obligation() -> Obligation {
 
 /// Moves the requester to the other engine (R2/R3 on the flag).
 fn move_requester(s: &mut FlagStore, now: u64) -> Result<(), FlagError> {
-    let to = match s.owner(&alpha())?.engine {
+    let to = match s.owner(&alpha())?.engine.unwrap() {
         Engine::Old => Engine::New,
         Engine::New => Engine::Old,
     };
@@ -160,7 +160,7 @@ proptest! {
                     emitted.insert(id);
                 }
                 Op::Deliver(duplicate) => {
-                    let owner = s.owner(&alpha()).unwrap().engine;
+                    let owner = s.owner(&alpha()).unwrap().engine.unwrap();
                     let other = if owner == Engine::Old { Engine::New } else { Engine::Old };
                     prop_assert!(s.pending_events(other).unwrap().is_empty(), "only the owner sees pending events");
                     for e in s.pending_events(owner).unwrap() {
@@ -179,13 +179,13 @@ proptest! {
                     }
                 }
                 Op::CrashBeforeAck => {
-                    let owner = s.owner(&alpha()).unwrap().engine;
+                    let owner = s.owner(&alpha()).unwrap().engine.unwrap();
                     if let Some(e) = s.pending_events(owner).unwrap().first() {
                         receive(&mut stores, &mut fresh, owner, &e.event_id, state == "withdrawn");
                     }
                 }
                 Op::MoveRequester => {
-                    let from = s.owner(&alpha()).unwrap().engine;
+                    let from = s.owner(&alpha()).unwrap().engine.unwrap();
                     move_requester(&mut s, now).unwrap();
                     // The bundle carries the requester's returns by event id.
                     let carried: Vec<(String, String)> = stores[slot(from)].values().cloned().collect();
@@ -209,7 +209,7 @@ proptest! {
                     }
                 }
                 Op::BeginAndStop => {
-                    let to = if s.owner(&alpha()).unwrap().engine == Engine::Old { Engine::New } else { Engine::Old };
+                    let to = if s.owner(&alpha()).unwrap().engine == Some(Engine::Old) { Engine::New } else { Engine::Old };
                     s.begin(&alpha(), to, now, LEASE).unwrap();
                     // Nobody delivers during a handover.
                     prop_assert!(s.pending_events(Engine::Old).unwrap().is_empty());
@@ -228,7 +228,7 @@ proptest! {
         }
         // Drained by whoever owns the requester: everything is received once,
         // each receipt is the requester's effect for that event.
-        let owner = s.owner(&alpha()).unwrap().engine;
+        let owner = s.owner(&alpha()).unwrap().engine.unwrap();
         for e in s.pending_events(owner).unwrap() {
             let r = receive(&mut stores, &mut fresh, owner, &e.event_id, state == "withdrawn");
             if e.kind == EventKind::Completed && state == "open" && !r.starts_with("suppressed:") {

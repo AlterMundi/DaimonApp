@@ -6,7 +6,7 @@
 
 use std::io::{BufRead, Write};
 
-use daimon_client::{Client, Error, v1};
+use daimon_client::{Client, Error, Press, v1};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -35,6 +35,7 @@ fn told<T: serde::Serialize>(answer: Result<T, Error>) -> Value {
         Error::Denied(_) => "denied",
         Error::AttemptRefused(_) => "attempt_refused",
         Error::Unconfirmed(_) => "unconfirmed",
+        Error::Unsent(_) => "unsent",
         Error::Refused(_) => "refused",
         Error::Unavailable(_) => "unavailable",
     };
@@ -62,7 +63,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let file = files.first().ok_or("the event names no file")?;
                 told(client.file(event.seq, file).await)
             }
-            Request::Submit { original } => told(client.submit(&original).await),
+            Request::Submit { original } => told(client.submit(&original, Press::new()).await),
             Request::Receipt { id } => told(client.receipt(&id).await),
             Request::Updates { id } => told(client.updates(&id).await),
         };

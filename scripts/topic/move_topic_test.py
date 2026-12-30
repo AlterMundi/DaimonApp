@@ -1,21 +1,28 @@
 """move_topic.py without a host: the enrolment in the memory, the goals, which ones get leave, and when one that moved is well.
 The move itself is tests/core_journeys/j_topic_moves.py."""
 import contextlib
+import importlib.util
 import io
 import itertools
 import json
 import os
 import pathlib
+import signal
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 from unittest import mock
 
+import app_fake
 import move_topic
 import open_topic
 from move_topic import Last, Memory, Moves, Stays
+
+sys.path.insert(0, str(move_topic.TRANSCRIPT.parent))
+import core_native_transcript  # noqa: E402
 
 KEY = '100:60'
 REPO = pathlib.Path(__file__).resolve().parents[2]
@@ -188,9 +195,14 @@ class Host:
         self.woken.append((dedup, text))
         return True
 
-    def post(self, key, text):
+    def post(self, key, text, leaves, id):  # noqa: ARG002
         self.posted.append(text)
         return 'said', None
+
+    def home(self, _):
+        return self.entry
+
+    first = {'dedup': 'tg:5', 'at': 1000, 'kind': 'human'}
 
     def flagged(self, what, *args):
         if what == 'owner':
@@ -206,7 +218,7 @@ class Host:
             self.given = list(args[1:])
         if what == 'class-stop':
             self.stops.append(args)
-        return {'owners': [[{'id': '100:9'}, {'engine': 'new'}]], 'classes': self.classes, 'journal': [{'dedup': 'tg:5', 'at': 1000, 'kind': 'human'}, *self.journal],
+        return {'owners': [[{'id': '100:9'}, {'engine': 'new'}]], 'classes': self.classes, 'journal': [self.first, *self.journal],
                 'moves': [self.begun], 'obligations': getattr(self, 'obligations', [])}.get(what)
 
     def full(self):
@@ -862,9 +874,9 @@ class Which(unittest.TestCase):
         patched.start()
         self.addCleanup(patched.stop)
         self.moves.conf['models'].update({'claude': 'theirs', 'codex': 'codexs'})
-        # The same one: its settings are those of its model, as they were, and no transcript is asked for.
+        # The same one: its settings are those of its model, as they were, and its transcript is looked for later.
         harness, model, crosses = self.crossing('claude')
-        self.assertEqual((harness, model.entry, crosses), ('claude', entry, None))
+        self.assertEqual((harness, model.entry, crosses), ('claude', entry, {'last': 'claude', 'session': 's1', 'source': None, 'seed': None, 'same': True}))
         # One that never had a turn: what the Gateway has for it, and with no model of that one, like a new one.
         self.assertEqual(self.crossing(None, None)[::2], ('claude', None))
         self.moves.off, self.host.conf['model'] = True, 'theirs'
@@ -1075,6 +1087,9 @@ class Which(unittest.TestCase):
         self.cell(('completed', True), 'codex', 'claude', True, True)
         self.assertEqual(self.moves.verdict(KEY)['last_exchange'], {'transcript': {'at': '2026-12-28T10:00:30Z', 'kind': 'answer'},
                                                                     'gateway': {'started_at': '2026-12-28T10:00:00+00:00', 'completed_at': '2026-12-28T10:01:00+00:00'}})
+        # One that goes on in the same harness says it too, and is no crossing.
+        self.assertIsNone(self.cell(('completed', True), 'claude', 'claude', True, True)[3])
+        self.assertEqual(self.moves.verdict(KEY)['last_exchange']['transcript'], {'at': '2026-12-28T10:00:30Z', 'kind': 'answer'})
 
     def test_two_copies_of_a_session_under_one_root_are_read_as_one(self):
         """By the reader of the Gateway's release itself."""
@@ -1108,6 +1123,8 @@ class Which(unittest.TestCase):
             (at / 'core').mkdir()
             (at / 'core/core.sqlite').write_text(id)
             (at / 'entry.json').write_text(id)
+            (at / 'seed').mkdir(exist_ok=True)
+            (at / 'seed/move.md').write_text(f'told {id}')
         left('hv')
         keep, self.moves.keep = self.moves.keep, mock.Mock(side_effect=KeyboardInterrupt)
         with self.assertRaises(KeyboardInterrupt):
@@ -1117,6 +1134,7 @@ class Which(unittest.TestCase):
         self.assertEqual(json.loads((at / 'move.json').read_text())['state'], 'aborted')
         self.assertEqual((at / 'aborted/handover-hv.previous.md').read_text(), 'said before hv')
         self.assertEqual((at / 'aborted/core/core.sqlite').read_text(), 'hv')
+        self.assertEqual(((at / 'seed/move.md').exists(), (at / 'aborted/move.md').read_text()), (False, 'told hv'))
         # Another one fails: its entry takes the place of that one's, and no export is lost.
         left('hw')
         self.moves.ends({**r, 'id': 'hw'}, 't60', at, None)
@@ -1145,6 +1163,162 @@ class Which(unittest.TestCase):
         for part in ('native codex session s1', 'go on in claude', f'(1 and 1), is in {out}', 'What it was doing'):
             self.assertIn(part, seed)
         self.assertNotIn('go on in', Moves.seed({'goals': []}, Last(5, 'codex', 's1')))
+
+    @staticmethod
+    def said(role, at, *parts, stop='end_turn', **more):
+        message = {'role': role, 'content': [{'type': 'text', 'text': p} for p in parts], **({'id': f'm{at}', 'model': 'fixture-model', 'stop_reason': stop} if role == 'assistant' else {})}
+        return json.dumps({'type': role, 'sessionId': NATIVE, 'timestamp': f'2026-12-28T{at}Z', 'message': message, **more}) + '\n'
+
+    def goes_on(self, text, session=NATIVE, last='claude', name='project/{}.jsonl'):
+        """What the seed of one that goes on in the same harness says, with that transcript."""
+        source = self.at / f'native-{last}' / name.format(session)
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text(text)
+        self.moves.known['transcripts'][last] = [str(self.at / f'native-{last}')]
+        self.out = self.at / 'previous.md'
+        crosses = self.moves.hands_over({'last': last, 'session': session, 'source': None, 'seed': None, 'same': True}, self.out)
+        return Moves.seed({'goals': []}, Last(6, last, session), {**crosses, 'harness': last}), crosses
+
+    KNOWN = ('10:00:30', 'Behind the barn.\nDone.')
+
+    def answered(self):
+        """A turn that the Gateway has, in the transcript."""
+        with contextlib.closing(sqlite3.connect(self.at / 'old')) as db, db:
+            db.execute("INSERT INTO turns(id, session_id, status, native_thread_id, completed_at, assistant_text) VALUES(5, 60, 'completed', ?, '2026-12-28T10:00:31+00:00', ?)", (NATIVE, self.KNOWN[1]))
+        return self.said('user', '10:00:00', 'Where is the well?') + self.said('assistant', '10:00:20', 'I look.', stop='tool_use') + self.said('assistant', *self.KNOWN)
+
+    @staticmethod
+    def quote(*all):
+        head = "\nThe last things that session's own transcript has, with their times (your complete answers); some may also be among the turns told further down:\n\n"
+        return head + '\n'.join(f'- at 2026-12-28T{at}Z:\n`````\n{text}\n`````\n' for at, text in all)
+
+    def test_the_last_answers_of_the_transcript_are_quoted_also_when_they_repeat_within_the_minute_what_the_gateway_has(self):
+        turn, said, quote, known = self.answered(), self.said, self.quote, self.KNOWN
+        seed, crosses = self.goes_on(turn)
+        self.assertTrue(seed.endswith(quote(known)), seed)
+        self.assertIn(f'(1 and 2), is in {self.out}', seed)
+        # It woke by itself within the minute, and ends with words that a turn of the Gateway has.
+        woke = turn + said('user', '10:00:35', '<task-notification>') + said('assistant', '10:00:36', 'The pump `````works.') + said('assistant', '10:00:37', 'Done.')
+        seed, crosses = self.goes_on(woke)
+        self.assertTrue(seed.endswith(quote(known, ('10:00:36', "The pump '''''works."), ('10:00:37', 'Done.'))), seed)
+        self.assertEqual(crosses['last_exchange'], {'transcript': {'at': '2026-12-28T10:00:37Z', 'kind': 'answer'}, 'gateway': {'started_at': None, 'completed_at': '2026-12-28T10:00:31+00:00'}})
+
+    def test_one_message_is_one_answer_in_as_many_parts_and_rows_as_it_has(self):
+        turn, said, quote, known = self.answered(), self.said, self.quote, self.KNOWN
+        # Also when a row is there twice. A row that does not say itself that it ends the turn is none of it, as in CompleteReplies.
+        rows = said('assistant', '11:00:00', 'I think', stop=None, uuid='c') + said('assistant', '11:00:00', 'In ', uuid='a') * 2 + said('assistant', '11:00:00', 'two ', 'parts.', uuid='b')
+        self.assertTrue(self.goes_on(turn + rows)[0].endswith(quote(known, ('11:00:00', 'In two parts.'))))
+
+    def test_an_error_of_the_api_a_subagent_a_summary_and_progress_are_not_quoted(self):
+        turn, said, quote, known = self.answered(), self.said, self.quote, self.KNOWN
+        # What is no answer of its own, or is not said to end a turn.
+        other = (said('assistant', '11:00:01', 'API Error: limit', isApiErrorMessage=True, error='rate_limit') + said('assistant', '11:00:02', 'of a subagent', isSidechain=True)
+                 + said('assistant', '11:00:03', 'meta', isMeta=True) + said('assistant', '11:00:04', 'a summary', isCompactSummary=True) + said('assistant', '11:00:05', 'half', stop=None))
+        self.assertTrue(self.goes_on(turn + other)[0].endswith(quote(known)))
+
+    def test_what_claude_code_wrote_itself_with_no_flag_takes_no_place_among_the_answers_on_either_way(self):
+        genuine = [(f'12:00:0{n}', f'word {n}') for n in range(6)]
+        text = self.answered() + ''.join(self.said('assistant', *a) for a in genuine)
+        row = json.loads(self.said('assistant', '12:00:09', 'API Error: overloaded'))
+        row['message']['model'] = '<synthetic>'
+        _, same = self.goes_on(text + json.dumps(row) + '\n')
+        source = self.at / f'native-claude/project/{NATIVE}.jsonl'
+        for way in ('same', 'another'):
+            with self.subTest(way):
+                crosses = same if way == 'same' else self.moves.hands_over({'last': 'claude', 'session': NATIVE, 'source': str(source), 'seed': None}, self.out)
+                self.assertIn('API Error: overloaded', self.out.read_text())
+                self.assertEqual([a['text'] for a in crosses['quoted']], [t for _, t in genuine])
+                self.out.unlink()
+
+    def test_what_the_row_does_not_say_is_not_a_yes(self):
+        turn = self.answered()
+        for at, lacks in (('12:00:01', 'model'), ('12:00:02', 'stop_reason')):
+            row = json.loads(self.said('assistant', at, f'no {lacks}'))
+            del row['message'][lacks]
+            turn += json.dumps(row) + '\n'
+        self.assertTrue(self.goes_on(turn)[0].endswith(self.quote(self.KNOWN)))
+
+    def test_the_cases_of_the_adapter_for_its_complete_replies_have_the_same_yes_or_no_here(self):
+        """The tests of the adapter are run as they are, and every row that they show to CompleteReplies is shown to `finals`, also of a case that is added.
+        Its rows leave the model out, which none in a transcript does: they get a name, and without it are a no here."""
+        path = REPO / 'adapters/claude/code-mode-worker-test.py'
+        spec = importlib.util.spec_from_file_location('adapter_tests', path)
+        theirs = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(theirs)
+        load, shown = theirs.load_console, []
+
+        def console():
+            module = load()
+
+            class Shown(module.CompleteReplies):
+                def observe(self, row, native):
+                    before = self.candidate
+                    out = super().observe(row, native)
+                    shown.append((row, native, self.candidate is not before and self.candidate == (row['uuid'], module.text_of(row).strip())))
+                    return out
+            module.CompleteReplies = Shown
+            return module
+        theirs.load_console = console
+        for test in unittest.TestLoader().loadTestsFromTestCase(theirs.CompleteRepliesInsideATurn):
+            result, before = unittest.TestResult(), len(shown)
+            test.run(result)
+            self.assertTrue(result.wasSuccessful() or len(shown) == before, result.failures + result.errors)  # one that shows it nothing is not of this
+        self.assertEqual({yes for *_, yes in shown}, {True, False}, 'it has both, or this says nothing')
+        for row, native, yes in shown:
+            with self.subTest(row=row['message'], more=sorted(row)):
+                self.assertEqual(row['sessionId'], native, 'of another session: a transcript is of one, and nothing here can tell; say it if the adapter has such a case')
+                named = {**row, 'message': {'model': 'fixture-model', **row['message']}}
+                self.assertEqual(bool([t for _, t in core_native_transcript.finals([named]) if t.strip()]), yes)
+                if 'model' not in row['message']:
+                    self.assertEqual(core_native_transcript.finals([row]), [])
+
+    def test_what_is_quoted_is_bounded_and_is_what_a_seed_file_may_have(self):
+        turn, said, quote, known = self.answered(), self.said, self.quote, self.KNOWN
+        # Bounded: so many, and of one that is too long its two ends; and what a seed file cannot have is told as unknown.
+        seed, _ = self.goes_on(turn + ''.join(said('assistant', f'12:00:0{n}', f'word {n}') for n in range(8)))
+        self.assertTrue(seed.endswith(quote(*((f'12:00:0{n}', f'word {n}') for n in range(2, 8)))))
+        seed, _ = self.goes_on(turn + said('assistant', '12:00:00', 'It begins' + 'ñ' * 9000 + 'it ends'))
+        self.assertEqual([part in seed for part in ('barn', 'It begins', 'it ends', 'the middle is only in the file')], [False, True, True, True])
+        self.assertLess(len(seed.encode()), 14 * 1024)
+        self.assertTrue(self.goes_on(turn + said('assistant', '12:00:00', 'a\0b'))[0].endswith(quote(known, ('12:00:00', 'a\ufffdb'))))
+
+    def test_of_codex_the_final_answers_are_quoted_and_what_cannot_be_quoted_holds_no_crossing(self):
+        said = lambda role, text, **more: json.dumps({'type': 'response_item', 'timestamp': 'T', 'payload': {'type': 'message', 'role': role, 'content': [{'text': text}], **more}}) + '\n'  # noqa: E731
+        text = said('user', 'a') + said('assistant', 'I look', phase='commentary') + said('assistant', 'Behind the barn', phase='final_answer') + said('assistant', 'of an old one')
+        seed, crosses = self.goes_on(text, last='codex', name='2026/12/28/rollout-x-{}.jsonl')
+        self.assertEqual(crosses['quoted'], [{'at': 'T', 'text': 'Behind the barn'}])
+        crossing = {'last': 'codex', 'session': NATIVE, 'source': str(next((self.at / 'native-codex').rglob('*.jsonl'))), 'seed': None}
+        self.assertEqual(self.moves.hands_over(crossing, self.out)['quoted'], crosses['quoted'])
+        run = self.moves.t.run
+        late = lambda *a, **k: run('sleep', 5, timeout=0.1) if 'last' in a else run(*a, **k)  # noqa: E731
+        with mock.patch.object(self.moves, 't', type('T', (), {'run': staticmethod(late)})):
+            crosses = self.moves.hands_over(crossing, self.out)
+        self.assertEqual((crosses['quoted'], crosses['to']), (None, str(self.out)))
+        self.assertIn(f'is in {self.out}', Moves.seed({'goals': []}, Last(6, 'codex', NATIVE), {**crosses, 'harness': 'claude'}))
+
+    def test_one_that_goes_on_where_it_was_never_stays_for_its_transcript(self):
+        turn = self.said('user', '10:00:00', 'Where is the well?') + self.said('assistant', '10:00:20', 'Behind the barn.')
+        for text, why in (('', '0 messages'), (turn.splitlines(keepends=True)[0], '1 messages and 0 answers'), (turn + '{"cut', 'its reader failed: JSONDecodeError')):
+            seed, crosses = self.goes_on(text)
+            self.assertEqual((crosses.get('to'), self.out.exists(), crosses['last_exchange']['transcript']), (None, False, None))
+            self.assertRegex(seed, f'was not found whole \\(.*{why}')
+            self.assertNotIn(str(self.out), seed)
+        for last, why in (('claude', 'neither has the other whole'), ('muse', 'nothing here reads')):
+            (self.at / 'native-claude/another').mkdir(exist_ok=True)
+            (self.at / f'native-claude/another/{NATIVE}.jsonl').write_text(self.said('user', '09:00:00', 'Another'))
+            self.assertIn(why, self.goes_on(turn, last=last)[0])
+
+    def test_a_copy_that_does_not_come_to_an_end_is_given_up_with_all_the_rest_and_the_measure_goes_on(self):
+        self.named(('of-codex', 'codex', '--option', 'model=theirs'))
+        slow = self.at / f'native-codex/another/rollout-y-{NATIVE}.jsonl'
+        slow.parent.mkdir(parents=True)
+        os.mkfifo(slow)  # nobody writes: whoever compares it waits for ever
+        signal.signal(signal.SIGALRM, lambda *_: self.fail('it waits for the copy'))
+        signal.alarm(20)
+        self.addCleanup(signal.alarm, 0)
+        with mock.patch.object(move_topic, 'READS', 2), mock.patch.object(move_topic, 'MEASURES', 2):
+            self.assertEqual(self.cell(('completed', True), 'codex', 'codex', True, True), ('codex', 'of-codex', 'model=theirs', None))
+        self.assertEqual(self.moves.verdict(KEY)['last_exchange']['why'], 'it was not read in 2 s')
 
     def claude(self, goal, code=0):
         root = self.at / 'claude/project'
@@ -1178,7 +1352,7 @@ class Which(unittest.TestCase):
 
     stop = None
 
-    phase, result, alone = None, 'completed', True
+    phase, result, alone, surface = None, 'completed', True, 'telegram'
 
     def proved(self, answers, state='open', turn='finished', delivery='published', **more):
         r = self.record(60, **more)
@@ -1196,7 +1370,7 @@ class Which(unittest.TestCase):
                 for part, state in enumerate(('published', delivery)):  # an answer in two parts is one
                     if delivery == 'uncertain' and self.alone and not part:
                         continue
-                    db.execute("INSERT INTO docs VALUES('delivery', ?, ?)", (f'd{n}{part}', json.dumps({'kind': 'answer', 'turn': f't{n}', 'covers': ['o1'], 'state': {'state': state}})))
+                    db.execute("INSERT INTO docs VALUES('delivery', ?, ?)", (f'd{n}{part}', json.dumps({'kind': 'answer', 'destination': {'surface': self.surface}, 'turn': f't{n}', 'covers': ['o1'], 'state': {'state': state}})))
         self.moves.prove(r, {'at': 1000})
         return json.loads((at / 'move.json').read_text())['scenario']
 
@@ -1209,6 +1383,31 @@ class Which(unittest.TestCase):
         r = self.record(60, **more)
         self.moves.prove(r, {'at': 1000})
         return r['scenario']
+
+    def test_what_the_person_wrote_in_the_app_is_answered_as_any_message_of_theirs(self):
+        self.host.first = {'dedup': 'tg:5', 'at': 1000, 'kind': 'return', 'payload': {'return': {'surface': 'web'}}}
+        self.surface = 'web'
+        # That the Gateway has it is not that the app shows it: each part by its receipt, and by its own.
+        self.assertEqual((self.proved(1), self.proved(1, ended=1)), ('unconfirmed',) * 2, 'the Gateway does not have it')
+        for id in ('d00', 'd01'):
+            self.receipt(id, None)
+        self.assertEqual((self.proved(1), self.proved(1, ended=1)), ('runs', 'unconfirmed'), 'it waits to be shown')
+        self.receipt('d00', 'native:1')
+        self.assertEqual(self.proved(1), 'runs', 'a part of it waits')
+        self.receipt('d01', 'native:2', '100:61')
+        self.assertEqual(self.proved(1), 'runs', 'of another Topic')
+        self.receipt('d01', 'unshown:gone')
+        self.assertEqual(self.proved(1), 'unconfirmed', 'the Gateway gave up')
+        self.receipt('d01', 'notice:2')
+        r = json.loads((self.at / 'daimon-t60/move.json').read_text())
+        self.moves.after(r, {'at': 1000})
+        self.assertEqual((r['scenario'], self.proved(1)), ('passed', 'passed'))
+        self.assertEqual(self.host.stops, [])
+
+    def receipt(self, id, value, key=KEY):
+        with contextlib.closing(sqlite3.connect(self.at / 'flag')) as db, db:
+            db.execute(app_fake.TABLE)
+            db.execute("INSERT OR REPLACE INTO gateway_answers VALUES(?, ?, '', '', ?)", (id, key, value))
 
     def test_one_that_moved_is_well_with_one_answer_and_else_its_class_stops(self):
         self.assertEqual(self.proved(1), 'passed')
@@ -1336,6 +1535,72 @@ class Which(unittest.TestCase):
         [(dedup, text)] = self.host.woken
         self.assertEqual(dedup, 'move:hv')
         self.assertIn('class-go class:a', text)
+
+    def in_the_app(self):
+        store = str(self.at / 'flag')
+        self.host.entry.update(app_home='100:1', flag_store=store)
+        app_fake.install(self.at / 'core-one')
+        self.host.post = lambda *a: open_topic.Host.post(self.host, *a)
+        patch = mock.patch.object(open_topic.releases, 'RELEASES', self.at)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return store
+
+    def test_what_is_told_in_the_app_is_there_once_whatever_was_cut(self):
+        store = self.in_the_app()
+        for how in ('before', 'after'):
+            pathlib.Path(store).unlink(missing_ok=True)
+            self.record(60)
+            path, run, kept = self.at / 'daimon-t60/move.json', subprocess.run, self.moves.keep
+            for n in range(2):  # each part is cut once
+                def dies(argv, *a, **k):
+                    if how == 'after':
+                        run(argv, *a, **k)
+                    raise KeyboardInterrupt
+                with mock.patch.object(open_topic.releases.subprocess, 'run', dies), self.assertRaises(KeyboardInterrupt):
+                    self.moves.say(json.loads(path.read_text()), 'left', ['one', 'two', 'three'])
+                # And again right before what it did is written.
+                r, times = json.loads(path.read_text()), []
+                with mock.patch.object(self.moves, 'keep', lambda r, times=times: kept(r) if 'gives' in r['said']['left'] and not times else times.append(1) or (_ for _ in ()).throw(KeyboardInterrupt)), \
+                        self.assertRaises(KeyboardInterrupt):
+                    self.moves.say(r, 'left', ['one', 'two', 'three'])
+                app_fake.cut(store, how)
+                self.moves.say(json.loads(path.read_text()), 'left', ['one', 'two', 'three'][:n + 1])
+                r = json.loads(path.read_text())
+                r['said']['left']['next'] = 0
+                self.moves.say(r, 'left', ['one', 'two', 'three'][:n + 1])
+            self.moves.say(r, 'left', ['one', 'two', 'three'])
+            self.assertEqual([t for _, t in app_fake.rows(store)], ['one', 'two', 'three'], how)
+        at = self.at / 'daimon-t60'
+        for _ in range(2):  # also the one of the wait
+            with self.moves.slow({'id': 'hv', 'state': 'begun', 'conversation': KEY, 'at': (time.time() - 60) * 1000}, at):
+                time.sleep(0.3)
+        self.assertEqual([t for _, t in app_fake.rows(store)][3:], [move_topic.MOVING['en']])
+
+    def test_an_abort_takes_away_the_secret_that_its_move_made_and_no_other(self):
+        self.host.entry['app_home'] = '100:1'
+        at = self.at / 'daimon-t60'
+        at.mkdir()
+        model = type('M', (), {'entry': self.host.entry})
+        for before in (False, True):
+            if before:
+                (at / 'control.secret').write_text('of before')
+
+            def stage(name, at, *_):
+                if not (at / 'control.secret').exists():
+                    (at / 'control.secret').write_text('made')
+                raise KeyboardInterrupt
+            r = self.record(60, state='moving', scenario=None, added=[], steps=[], why=None, tries=1, slept=False, sueno=['/s', 'w'], **{'with': self.host.conf['moves']})
+            (at / 'entry.json').unlink(missing_ok=True)
+            self.host.stage, self.host.full = stage, lambda: None
+            with mock.patch.object(self.host, 'flagged', lambda *_: None), mock.patch.object(self.moves, 'goals', lambda _: (Last(None), None, [], [])), \
+                    mock.patch.object(self.moves, 'excluded', lambda _: None), mock.patch.object(self.moves, 'opens', lambda *_: ('codex', model, None)), self.assertRaises(KeyboardInterrupt):
+                self.moves.move(r, 't60', at, None)
+            self.assertTrue((at / 'control.secret').exists())
+            self.host.begun = {'id': 'hv', 'state': 'aborted', 'reason': 'cut'}
+            with mock.patch.object(self.moves, 'after', lambda *_: None), contextlib.redirect_stdout(None):
+                self.moves.ends(json.loads((at / 'move.json').read_text()), 't60', at, None)
+            self.assertEqual((at / 'control.secret').exists() and (at / 'control.secret').read_text(), before and 'of before')
 
     def test_the_wait_is_said_once_and_only_while_it_moves(self):
         at = self.at / 'daimon-t60'

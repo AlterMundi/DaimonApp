@@ -10,6 +10,8 @@ use serde::Deserialize;
 pub struct Config {
     #[serde(default)]
     pub goal_recovery: GoalRecoveryConfig,
+    #[serde(default)]
+    pub alerts: AlertsConfig,
     pub voice: Option<crate::voice::VoiceConfig>,
     pub telegram: TelegramConfig,
     pub codex: CodexConfig,
@@ -68,6 +70,7 @@ pub struct GoalRecoveryConfig {
     pub enabled: bool,
     pub interval_seconds: u64,
     pub batch_size: usize,
+    /// The earlier place of `[alerts.service]`, still read. Not both.
     pub alerts: Option<GoalRecoveryAlerts>,
 }
 impl Default for GoalRecoveryConfig {
@@ -78,6 +81,31 @@ impl Default for GoalRecoveryConfig {
             batch_size: 4,
             alerts: None,
         }
+    }
+}
+
+/// The Gateway's alert loop (`app::alert_loop`). Without this section it reads
+/// what `[goal_recovery]` says, where both things were configured before.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AlertsConfig {
+    pub interval_seconds: Option<u64>,
+    /// Where the incidents go. Without it only the daimon's general
+    /// conversation and the topics themselves are told.
+    pub service: Option<GoalRecoveryAlerts>,
+}
+
+impl Config {
+    pub(crate) fn alert_service(&self) -> Option<&GoalRecoveryAlerts> {
+        self.alerts
+            .service
+            .as_ref()
+            .or(self.goal_recovery.alerts.as_ref())
+    }
+
+    pub(crate) fn alert_interval(&self) -> std::time::Duration {
+        let seconds = self.alerts.interval_seconds;
+        std::time::Duration::from_secs(seconds.unwrap_or(self.goal_recovery.interval_seconds))
     }
 }
 
@@ -350,7 +378,13 @@ impl Config {
         {
             bail!("Goal recovery interval must be 5..=3600 seconds and batch_size 1..=16");
         }
-        if let Some(alerts) = &self.goal_recovery.alerts {
+        if !(5..=3600).contains(&self.alert_interval().as_secs()) {
+            bail!("Alerts interval must be 5..=3600 seconds");
+        }
+        if self.alerts.service.is_some() && self.goal_recovery.alerts.is_some() {
+            bail!("Configure the Alerts service once: [alerts.service] or [goal_recovery.alerts]");
+        }
+        if let Some(alerts) = self.alert_service() {
             let safe = |s: &str| {
                 !s.is_empty()
                     && s.len() <= 128
@@ -369,7 +403,7 @@ impl Config {
                 || !safe(&alerts.receiving_scope)
                 || !safe(&alerts.resource_ref)
             {
-                bail!("Invalid scoped goal-recovery Alerts configuration");
+                bail!("Invalid scoped Alerts configuration");
             }
         }
         if let Some(publisher) = &self.codex.home_publisher {
@@ -881,6 +915,41 @@ mod tests {
         assert!(!Config::load(path.clone()).unwrap().telegram.enabled);
         fs::write(&path, raw.replace("enabled = false", "enabled = true")).unwrap();
         assert!(Config::load(path).is_err());
+    }
+
+    #[test]
+    fn alerts_are_read_from_their_own_section_or_from_where_they_were() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("backend.toml");
+        let service = "command = ['adapter']\nhuman_id = 100\nproducer_id = 'PLACE'\nreceiving_scope = 'human'\nresource_ref = 'gateway'\n";
+        let load = |sections: &str| {
+            let raw = format!(
+                "[telegram]\nenabled = false\n[codex]\nbinary = {}\ndefault_cwd = {}\n{sections}",
+                serde_json::to_string(&std::env::current_exe().unwrap()).unwrap(),
+                serde_json::to_string(&root.path()).unwrap(),
+            );
+            fs::write(&path, raw).unwrap();
+            Config::load(path.clone()).map(|c| {
+                let service = c.alert_service().map(|s| s.producer_id.clone());
+                (service, c.alert_interval().as_secs())
+            })
+        };
+        let earlier = format!(
+            "[goal_recovery]\nenabled = false\ninterval_seconds = 30\n[goal_recovery.alerts]\n{}",
+            service.replace("PLACE", "earlier")
+        );
+        let own = format!(
+            "[alerts]\ninterval_seconds = 45\n[alerts.service]\n{}",
+            service.replace("PLACE", "own")
+        );
+        assert_eq!(load("").unwrap(), (None, 60));
+        assert_eq!(load(&earlier).unwrap(), (Some("earlier".into()), 30));
+        assert_eq!(load(&own).unwrap(), (Some("own".into()), 45));
+        let mixed = format!("{own}[goal_recovery]\ninterval_seconds = 30\n");
+        assert_eq!(load(&mixed).unwrap(), (Some("own".into()), 45));
+        assert!(load(&format!("{own}{earlier}")).is_err(), "one service");
+        assert!(load(&own.replace("45", "4")).is_err());
+        assert!(load(&own.replace("human_id = 100", "human_id = 0")).is_err());
     }
 
     #[test]

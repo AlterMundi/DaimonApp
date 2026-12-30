@@ -1245,7 +1245,7 @@ impl Relay {
     const SILENT: Duration = Duration::from_secs(60);
 
     fn of(config: &Config) -> Self {
-        let url = config.telegram.strip_prefix("http://");
+        let url = (config.telegram.as_deref()).and_then(|u| u.strip_prefix("http://"));
         let at = url.and_then(|u| u.split('/').next()?.parse().ok());
         Self { at, since: None }
     }

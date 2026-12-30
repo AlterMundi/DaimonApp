@@ -1,6 +1,8 @@
 //! What the client makes of answers that the conformance test cannot force.
 
-use daimon_client::{Client, Device, Error, v1};
+use std::time::Duration;
+
+use daimon_client::{Client, Device, Error, Press, v1};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -59,6 +61,7 @@ fn original() -> v1::OriginalSubmit {
         id: v1::OriginalId("12345678-1234-4234-8234-123456789012".into()),
         text: "Hello".into(),
         client: None,
+        given_ago_ms: None,
         more: serde_json::Map::new(),
     }
 }
@@ -91,7 +94,7 @@ async fn a_submission_without_an_answer_is_unconfirmed() {
         }),
     ] {
         let (client, asked) = served(answer.clone()).await;
-        let error = client.submit(&original()).await.unwrap_err();
+        let error = client.submit(&original(), Press::new()).await.unwrap_err();
         assert!(
             matches!(error, Error::Unconfirmed(_)),
             "{answer:?}: {error}"
@@ -104,13 +107,27 @@ async fn a_submission_without_an_answer_is_unconfirmed() {
 }
 
 #[tokio::test]
+async fn a_submission_that_finds_nobody_did_not_leave() {
+    let at = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", at.local_addr().unwrap());
+    drop(at);
+    let client = Client::at(&base, device()).unwrap();
+    let error = client.submit(&original(), Press::new()).await.unwrap_err();
+    assert!(matches!(error, Error::Unsent(_)), "{error}");
+    let error = client.originals().await.unwrap_err();
+    assert!(matches!(error, Error::Unavailable(_)), "{error}");
+}
+
+#[tokio::test]
 async fn an_original_is_retained_by_either_engine() {
     let mut unread = receipt();
     unread.as_object_mut().unwrap().remove("instructions");
     for answer in [receipt(), unread] {
         let named = answer.get("instructions").is_some();
         let (client, _asked) = served(http("200 OK", &answer.to_string())).await;
-        let v1::OriginalSubmitted::Receipt(told) = client.submit(&original()).await.unwrap() else {
+        let v1::OriginalSubmitted::Receipt(told) =
+            client.submit(&original(), Press::new()).await.unwrap()
+        else {
             panic!("{answer}")
         };
         // Where its instructions stand could not be read: that is not none.
@@ -119,7 +136,7 @@ async fn an_original_is_retained_by_either_engine() {
     let journaled = json!({"id": original().id, "binding": "b".repeat(64), "phase": "journaled",
         "entry_binding": [100]});
     let (client, _asked) = served(http("200 OK", &journaled.to_string())).await;
-    let told = client.submit(&original()).await.unwrap();
+    let told = client.submit(&original(), Press::new()).await.unwrap();
     assert!(matches!(&told, v1::OriginalSubmitted::Journaled(_)));
     assert_eq!(serde_json::to_value(&told).unwrap(), journaled);
 }
@@ -129,7 +146,7 @@ async fn a_refused_attempt_is_told_as_that() {
     let body =
         r#"{"detail":"Why","code":"not_submitted","reason":"R","submission_attempted":false}"#;
     let (client, _asked) = served(http("409 Conflict", body)).await;
-    let error = client.submit(&original()).await.unwrap_err();
+    let error = client.submit(&original(), Press::new()).await.unwrap_err();
     assert!(
         matches!(&error, Error::AttemptRefused(reason) if reason == "R"),
         "{error}"
@@ -145,21 +162,58 @@ async fn a_submission_is_sent_whole() {
         "client": {"surface": "holodeck"}});
     let read: v1::OriginalSubmit = serde_json::from_value(given.clone()).unwrap();
     let (client, asked) = served(http("200 OK", &receipt().to_string())).await;
-    client.submit(&read).await.unwrap();
+    client.submit(&read, Press::new()).await.unwrap();
     let asked = asked.await.unwrap();
-    let sent: serde_json::Value =
+    let mut sent: serde_json::Value =
         serde_json::from_str(asked.split_once("\r\n\r\n").unwrap().1).unwrap();
+    // and when it was given, which only the press says
+    let ago = sent.as_object_mut().unwrap().remove("given_ago_ms");
+    assert!(ago.unwrap().as_u64().unwrap() < 5000);
     assert_eq!(sent, given);
+}
+
+/// What is said of the age is that of the press, also when it is tried again
+/// or the document names another.
+#[tokio::test]
+async fn a_submission_says_how_long_ago_it_was_given() {
+    let press = Press::new().earlier(Duration::from_secs(40));
+    let mut written = original();
+    written.given_ago_ms = Some(0);
+    let voice = v1::VoiceOriginal {
+        binding: written.binding.clone(),
+        id: written.id.clone(),
+        media_type: "audio/ogg;codecs=opus".into(),
+        reply: None,
+    };
+    for spoken in [false, true, false] {
+        let (client, asked) = served(http("200 OK", &receipt().to_string())).await;
+        if spoken {
+            client.speak(&voice, vec![1, 2, 3], press).await.unwrap();
+        } else {
+            client.submit(&written, press).await.unwrap();
+        }
+        let asked = asked.await.unwrap();
+        let (head, body) = asked.split_once("\r\n\r\n").unwrap();
+        let ago: u64 = if spoken {
+            let line = head.lines().find(|l| l.starts_with("x-given-ago-ms: "));
+            line.unwrap()[16..].parse().unwrap()
+        } else {
+            let sent: serde_json::Value = serde_json::from_str(body).unwrap();
+            sent["given_ago_ms"].as_u64().unwrap()
+        };
+        assert!((40_000..45_000).contains(&ago), "{ago}");
+        assert!(head.contains("content-length: "), "{head}");
+    }
 }
 
 /// A field said twice would be retained with either value.
 #[tokio::test]
 async fn a_submission_that_says_a_field_twice_is_not_sent() {
-    for name in ["binding", "id", "text", "client"] {
+    for name in ["binding", "id", "text", "client", "given_ago_ms"] {
         let mut twice = original();
         twice.more.insert(name.into(), json!("Another"));
         let (client, asked) = served(http("200 OK", &receipt().to_string())).await;
-        let error = client.submit(&twice).await.unwrap_err();
+        let error = client.submit(&twice, Press::new()).await.unwrap_err();
         assert!(matches!(error, Error::Refused(_)), "{name}: {error}");
         assert!(!asked.is_finished(), "{name}");
         asked.abort();
@@ -174,7 +228,7 @@ async fn an_ended_access_is_known_by_its_status() {
     let error = client.stream_after(0).await.unwrap_err();
     assert!(matches!(error, Error::AccessEnded(_)), "{error}");
     let (client, _asked) = served(cut.into()).await;
-    let error = client.submit(&original()).await.unwrap_err();
+    let error = client.submit(&original(), Press::new()).await.unwrap_err();
     assert!(matches!(error, Error::AccessEnded(_)), "{error}");
 }
 
@@ -274,4 +328,59 @@ async fn a_whole_text_is_of_the_event_asked_for() {
 fn the_credential_is_not_shown() {
     let shown = format!("{:?}", Client::new(device()).unwrap());
     assert!(shown.contains("example.test") && !shown.contains("fixture-"));
+}
+
+#[tokio::test]
+async fn what_changes_is_heard_until_it_ends() {
+    let said =
+        ": keepalive\n\ndata: {\"changes\": [\"conversation\", \"stream\"]}\n\ndata: {\"cut\":";
+    let (client, asked) = served(http("200 OK", said)).await;
+    let mut changes = client.changes().await.unwrap();
+    assert_eq!(changes.next().await.unwrap(), Some(vec![]));
+    assert_eq!(
+        changes.next().await.unwrap(),
+        Some(vec!["conversation".into(), "stream".into()])
+    );
+    assert_eq!(changes.next().await.unwrap(), None);
+    assert!(
+        asked
+            .await
+            .unwrap()
+            .starts_with("GET /api/gateway/v1/changes ")
+    );
+
+    let (client, _) = served(http("200 OK", "event: expired\ndata: {}\n\n")).await;
+    let ended = client.changes().await.unwrap().next().await;
+    assert!(matches!(ended, Err(Error::AccessEnded(_))));
+
+    let (client, _) = served(http("401 Unauthorized", r#"{"detail":"Gone"}"#)).await;
+    assert!(matches!(client.changes().await, Err(Error::AccessEnded(why)) if why == "Gone"));
+}
+
+#[tokio::test]
+async fn the_conversations_keep_what_is_not_known() {
+    let one = json!({"id": "a".repeat(24), "title": "Tema", "last_activity_at": 1.5,
+        "execution": "working", "human_action_pending": null, "engine": "new",
+        "destination": {"source": "session:1", "revision": "b".repeat(64)}});
+    let (client, _) = served(http("200 OK", &json!({"sessions": [one]}).to_string())).await;
+    let all = client.conversations().await.unwrap().sessions;
+    assert_eq!(all[0].title, "Tema");
+    assert_eq!(all[0].more["engine"], "new");
+    assert_eq!(all[0].destination.as_ref().unwrap().source, "session:1");
+}
+
+#[tokio::test]
+async fn an_app_knows_whose_it_is_without_naming_them() {
+    let said = |client: serde_json::Value| {
+        json!({"schema": "daimon.gateway-client/v1", "api": 1, "client": client, "operations": {},
+            "home_publisher": {"credential": "HomePublisher", "operations": {}, "surfaces": []}})
+        .to_string()
+    };
+    let app = json!({"kind": "device", "person": "c".repeat(64)});
+    let (client, asked) = served(http("200 OK", &said(app))).await;
+    assert_eq!(client.person().await.unwrap(), Some("c".repeat(64)));
+    let asked = asked.await.unwrap();
+    assert!(asked.starts_with("GET /api/gateway/v1 "), "{asked}");
+    let (client, _asked) = served(http("200 OK", &said(json!({"kind": "device"})))).await;
+    assert_eq!(client.person().await.unwrap(), None);
 }

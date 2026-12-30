@@ -484,3 +484,131 @@ fn what_goes_on_beside_an_answer_is_said() {
         "Trabajo de fondo y lo que no se pudo confirmar (/stop en ese Topic termina sus subagentes, no un comando de fondo)",
     );
 }
+
+/// A being with no Telegram has only the app: there the person orders it, reads
+/// how it stands and ends it, and reads there what came of it. The same message
+/// sent again is the same order. With Telegram the app orders nothing.
+#[tokio::test]
+async fn without_telegram_the_person_orders_it_in_the_app() {
+    let (mut app, db, _dir, flag) = app(true);
+    app.shared
+        .store
+        .ensure_session(
+            SessionKey::new(100, Some(1)),
+            100,
+            &app.shared.session_defaults,
+        )
+        .unwrap();
+    let give = |app: &App, human: bool, n: u8, text: &str, ago: u64| {
+        let binding = (app.shared.store)
+            .conversation_request_binding(100, SessionKey::new(100, Some(1)))
+            .unwrap()["binding"]
+            .clone();
+        let id = format!("019b0000-0000-7000-8000-0000000000{n:02}");
+        let body = json!({"binding": binding, "id": id, "text": text, "given_ago_ms": ago});
+        let verb = if human { "submit-human" } else { "submit" };
+        let command = format!("{verb} {body}");
+        let app = app.clone();
+        async move { conversation_inputs::command_input(&app, 100, &command).await }
+    };
+    let send = |app: &App, human: bool, n: u8, text: &str| give(app, human, n, text, 0);
+    let shown = || -> Vec<String> {
+        let conn = rusqlite::Connection::open(db.path()).unwrap();
+        let mut rows = conn
+            .prepare("SELECT text FROM integrator_stream WHERE source='audit_log' ORDER BY seq")
+            .unwrap();
+        let rows = rows.query_map([], |r| r.get(0)).unwrap();
+        rows.map(|r| r.unwrap()).collect()
+    };
+    let refused = send(&app, true, 1, "/stop all").await.unwrap_err();
+    assert!(refused.to_string().contains("in Telegram"), "{refused}");
+    Arc::get_mut(&mut app.shared)
+        .unwrap()
+        .config
+        .telegram
+        .enabled = false;
+    let refused = send(&app, false, 1, "/stop all").await.unwrap_err();
+    assert!(refused.to_string().starts_with("Only"), "{refused}");
+    assert!(flag.pause().unwrap().is_none() && shown().is_empty());
+
+    let taken = send(&app, true, 1, "/stop all").await.unwrap();
+    assert_eq!(taken["phase"], "journaled");
+    let row = flag.pause().unwrap().unwrap();
+    assert!(row.holds(crate::engine_flag::now()) && row.person == "100");
+    assert!(shown()[0].contains("until"), "{:?}", shown());
+    send(&app, true, 1, "/stop all").await.unwrap();
+    assert_eq!(flag.pause().unwrap(), Some(row.clone()));
+    // What came of it is told once, there too.
+    watch(&app).await;
+    watch(&app).await;
+    let told = |shown: &[String]| shown.iter().filter(|t| t.contains("0 stopped")).count();
+    assert_eq!(told(&shown()), 1, "{:?}", shown());
+    // That it was told is kept apart from what the page still has of it.
+    (rusqlite::Connection::open(db.path()).unwrap())
+        .execute(
+            "DELETE FROM audit_log WHERE json_extract(details_json,'$.new_core_delivery') LIKE 'all-told-%'",
+            [],
+        )
+        .unwrap();
+    let left = shown().len();
+    watch(&app).await;
+    assert_eq!(shown().len(), left, "{:?}", shown());
+    send(&app, true, 2, "/stop all status").await.unwrap();
+    assert!(shown().last().unwrap().contains("Paused until"));
+    send(&app, true, 3, "/resume all").await.unwrap();
+    assert!(shown().last().unwrap().contains("go on"), "{:?}", shown());
+    let ended = flag.pause().unwrap().unwrap();
+    assert!(!ended.holds(crate::engine_flag::now()));
+    // The first one again, after it ended, does not begin it again.
+    send(&app, true, 1, "/stop all").await.unwrap();
+    assert_eq!(flag.pause().unwrap(), Some(ended.clone()));
+    // Nor however much they asked meanwhile, also if nobody was answered then.
+    for n in 10..30 {
+        send(&app, true, n, "/stop all status").await.unwrap();
+    }
+    send(&app, true, 1, "/stop all").await.unwrap();
+    let conn = rusqlite::Connection::open(db.path()).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE kept AS SELECT * FROM audit_log WHERE json_extract(details_json,'$.new_core_delivery') LIKE '%01';
+         DELETE FROM audit_log WHERE id IN (SELECT id FROM kept);",
+    )
+    .unwrap();
+    let answers = shown().len();
+    send(&app, true, 1, "/stop all").await.unwrap();
+    assert_eq!(flag.pause().unwrap(), Some(ended.clone()));
+    assert_eq!(shown().len(), answers + 1);
+    assert!(shown().last().unwrap().contains("had counted already"));
+    let other = send(&app, true, 1, "/resume all").await.unwrap_err();
+    assert!(other.to_string().contains("immutable"), "{other}");
+    // One whose answer cannot be kept is not taken as done, however often.
+    conn.execute_batch(
+        "CREATE TRIGGER full BEFORE INSERT ON audit_log WHEN NEW.action='canonical_routing_notice'
+         BEGIN SELECT RAISE(ABORT, 'full'); END",
+    )
+    .unwrap();
+    for _ in 0..2 {
+        send(&app, true, 31, "/resume all").await.unwrap_err();
+    }
+    conn.execute_batch("DROP TRIGGER full").unwrap();
+    let answers = shown().len();
+    send(&app, true, 31, "/resume all").await.unwrap();
+    assert_eq!(shown().len(), answers + 1);
+    // A new one does.
+    send(&app, true, 4, "/stop all").await.unwrap();
+    let another = flag.pause().unwrap().unwrap();
+    assert!(another.holds(crate::engine_flag::now()) && another.id != ended.id);
+    // #1788: one that waited too long to be an order changes nothing and is not
+    // kept, so the same one is a new one when the person gives it; and one that
+    // was taken is answered as ever, however late it comes again.
+    let answers = shown().len();
+    for text in ["/resume all", "/stop all", "/stop all status"] {
+        let late = give(&app, true, 40, text, 30_001).await.unwrap_err();
+        assert!(late.to_string().contains("waited too long"), "{late}");
+    }
+    give(&app, true, 4, "/stop all", 600_000).await.unwrap();
+    assert_eq!(flag.pause().unwrap(), Some(another));
+    assert_eq!(shown().len(), answers);
+    give(&app, true, 40, "/resume all", 30_000).await.unwrap();
+    let over = flag.pause().unwrap().unwrap();
+    assert!(!over.holds(crate::engine_flag::now()));
+}

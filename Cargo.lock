@@ -333,7 +333,12 @@ dependencies = [
 name = "daimon-client"
 version = "0.1.0"
 dependencies = [
+ "base64",
+ "bytes",
+ "getrandom 0.3.4",
+ "http-body",
  "reqwest",
+ "rustix",
  "schemars",
  "serde",
  "serde_json",

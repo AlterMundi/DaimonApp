@@ -117,12 +117,12 @@ def control(path, nonce=None, command=None, *, envelope=None, extra=None, timeou
     """One bounded connect-only request; a lost acknowledgement is not retried.
 
     The command is always explicit, never a default. A Stop of everything is none:
-    only the person orders it, with `/stop all` in Telegram.
+    only the person orders it, with their own `/stop all`.
     """
     if envelope is None and not (isinstance(command, str) and command.strip()):
         raise ValueError('Control command required')
     if envelope is None and command.strip() in ('all', 'stop all'):
-        raise ValueError('Everything is stopped only by /stop all in Telegram. Nothing was sent.')
+        raise ValueError('Everything is stopped only by /stop all, as a message of the person. Nothing was sent.')
     with socket.socket(socket.AF_UNIX) as stream:
         stream.settimeout(timeout)
         try:
@@ -1227,6 +1227,10 @@ class Provider:
         with closing(readonly(self.receiver['db_path'])) as db:
             row, doc = self.stream_event(seq, db)
             text, whole = row['text'] or '', row.get('whole')
+            if row['source'] == 'audit_log':  # what the Gateway shows on its own is whole in its own row
+                kept = db.execute("SELECT json_extract(details_json,'$.text') FROM audit_log WHERE id=? AND action='canonical_routing_notice'",
+                                  (row['source_key'],)).fetchone()
+                whole = kept[0] if kept else None
             if whole is None and (doc.get('cut') or len(text) >= 4000):
                 raise LookupError('The whole text is not here')
         return {'schema': self.STREAM, 'seq': seq, 'text': text if whole is None else whole}
@@ -1245,15 +1249,20 @@ class Provider:
         try:
             with closing(readonly(self.receiver['db_path'])) as db:
                 row, doc = self.stream_event(seq, db)
-            if row['kind'] != 'reply' or row['source'] != 'core_deliveries' or doc.get('kind') not in ('answer', 'progress'):
+            # Where the general has no native thread, what the new core says is a notice of the Gateway.
+            noticed = row['source'] == 'audit_log' and doc.get('kind') == 'original_notice'
+            if row['kind'] != 'reply' or not noticed and (row['source'] != 'core_deliveries' or doc.get('kind') not in ('answer', 'progress')):
                 raise ProviderUnavailable('Selected reply has nothing to hear')
             text = _conversation_answer(self.stream_text(seq)['text'])
         except (LookupError, sqlite3.Error):
             raise ProviderUnavailable('Selected reply is unavailable') from None
         if hashlib.sha256(text.encode()).hexdigest() != revision or offset >= len(text):
             raise ProviderUnavailable('Selected reply changed')
-        chat, _, thread = row['source_key'].split('/')[1].rpartition(':')
-        chat, thread = int(chat), int(thread) if thread else None
+        if noticed:
+            chat, thread = doc['origin']['chat_id'], doc['origin']['thread_id']
+        else:
+            chat, _, thread = row['source_key'].split('/')[1].rpartition(':')
+            chat, thread = int(chat), int(thread) if thread else None
         title = next((r['session_title'] for r in self.bindings() if (r['chat_id'], r['thread_id']) == (chat, thread)), None)
         said = text[offset:offset + 1600]
         end = offset + len(said)
@@ -1620,9 +1629,10 @@ class Provider:
         return value
 
     def conversation_input_submit(self, body, *, private_host_access=False):
-        if not isinstance(body, dict) or not {'binding','id','text'} <= set(body) or set(body)-{'binding','id','text','reply','visual','playback','files','target','client'}:
+        if not isinstance(body, dict) or not {'binding','id','text'} <= set(body) or set(body)-{'binding','id','text','reply','visual','playback','files','target','client','given_ago_ms'}:
             raise ValueError('Select the conversation and provide one original message')
         self.check_client(body.get('client'))
+        self.check_given_ago(body)
         if 'target' in body and (body['target'] != 'claude'
                 or set(body) & {'reply', 'visual', 'playback', 'files'}):
             raise ValueError('Claude currently accepts plain text')
@@ -1657,8 +1667,15 @@ class Provider:
             raise
         return self.input_now(value)
 
-    CLIENT_SURFACES = ('telegram', 'daimonapp-web', 'holodeck', 'voice')
+    CLIENT_SURFACES = ('telegram', 'daimonapp', 'daimonapp-web', 'holodeck', 'voice')
     CLIENT_DEVICES = ('phone', 'tablet', 'desktop', 'headset')
+
+    LONGEST_AGO = 10 ** 15
+
+    def check_given_ago(self, original):
+        """How long ago the person gave it. The Gateway decides what that means."""
+        if 'given_ago_ms' in original and (type(original['given_ago_ms']) is not int or not 0 <= original['given_ago_ms'] <= 2 * self.LONGEST_AGO):
+            raise ValueError('Say in milliseconds how long ago it was given')
 
     def check_client(self, value):
         """Client surface and device class reported with an original (context, not authority)."""
@@ -1896,7 +1913,7 @@ class Provider:
     def conversation_voice_submit(self, metadata, data, *, foreground_dialogue=None,
                                   defer_foreground=False, paired=False):
         import re
-        if not isinstance(metadata,dict) or not {'binding','id','audio_sha256','mime'} <= set(metadata) or set(metadata)-{'binding','id','audio_sha256','mime','reply','visual','playback','capture_questions','files','capture_stop','transcription_profile','avatar_interrupt'}:
+        if not isinstance(metadata,dict) or not {'binding','id','audio_sha256','mime'} <= set(metadata) or set(metadata)-{'binding','id','audio_sha256','mime','reply','visual','playback','capture_questions','files','capture_stop','transcription_profile','avatar_interrupt','client','given_ago_ms'}:
             raise ValueError('Select one original voice recording')
         if metadata.get('transcription_profile') not in (None,'openai','previous','openai-live','previous-live'):
             raise ValueError('Unknown transcription profile; no fallback')
@@ -1913,6 +1930,8 @@ class Provider:
             raise ValueError('Deferred completion requires a foreground capture')
         if defer_foreground:metadata={**metadata,'defer_foreground':True}
         if metadata.get('capture_stop') not in (None,'duration_limit','audio_flush_unconfirmed'):raise ValueError('Invalid recording stop reason')
+        self.check_client(metadata.get('client'))
+        self.check_given_ago(metadata)
         self.check_reply(metadata.get('reply'))
         self.check_playback(metadata.get('playback'))
         self.check_capture_questions(metadata.get('capture_questions'))
@@ -2255,7 +2274,8 @@ class Provider:
                 raise ProviderUnavailable('Session bindings changed; refresh again')
             result = {'schema': 'telecodex.sessions-dashboard/v1', 'observed_at': time.time(),
                       'provider': self.config.get('label', 'This receiving bot'), 'sessions': sessions,
-                      'host': self.host.sample(), 'stop': {**self.stop_status(), 'global_stop': self.global_stop()}, '_scope': scope}
+                      'host': self.host.sample(), 'stop': {**self.stop_status(), 'global_stop': self.global_stop(),
+                          'stop_in_app': self.receiver.get('telegram', {}).get('enabled') is False}, '_scope': scope}
             self.cache = result
             self.readers = {key: reader for key, reader in self.readers.items()
                             if key in {row['codex_thread_id'] for row in rows}}

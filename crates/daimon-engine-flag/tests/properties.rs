@@ -75,7 +75,7 @@ proptest! {
                     let in_handover = s.handover(&key).unwrap().is_some();
                     match s.admit(&key, engine(by_new), EntryPoint::Telegram, kind, &dedup, &json!({}), now).unwrap() {
                         Admission::Direct { engine: e, id: admission } => {
-                            prop_assert_eq!(e, before.engine);
+                            prop_assert_eq!(Some(e), before.engine);
                             prop_assert!(!in_handover);
                             direct.push((dedup, e));
                             s.release_direct(admission).unwrap();
@@ -89,14 +89,14 @@ proptest! {
                     let current = s.owner(&key).unwrap();
                     let in_handover = s.handover(&key).unwrap().is_some();
                     for item in s.claim(e, now, 3).unwrap() {
-                        prop_assert_eq!(current.engine, e, "taken by a non-owner");
+                        prop_assert_eq!(current.engine, Some(e), "taken by a non-owner");
                         prop_assert!(!in_handover, "taken during a handover");
                         prop_assert!(taken.insert(item.dedup.clone(), e).is_none(), "taken twice");
                         s.ack(e, item.seq).unwrap();
                     }
                 }
                 Op::Begin => {
-                    let to = s.owner(&key).unwrap().engine.other();
+                    let to = s.owner(&key).unwrap().engine.unwrap().other();
                     if let Ok(h) = s.begin(&key, to, now, 300) { handover = Some(h.id); }
                 }
                 Op::Advance => {
@@ -129,7 +129,7 @@ proptest! {
             let current = s.owner(&key).unwrap();
             if current != owner {
                 prop_assert_eq!(current.revision, owner.revision + 1);
-                prop_assert_eq!(current.engine, owner.engine.other());
+                prop_assert_eq!(current.engine, owner.engine.map(Engine::other));
                 let flips = s.history(&key).unwrap().iter().filter(|e| e["event"] == "flipped").count();
                 prop_assert_eq!(flips as u64, current.revision);
                 owner = current;
@@ -137,7 +137,7 @@ proptest! {
         }
         // Liveness: end any handover, let the owner take.
         s.recover(now + 1).unwrap();
-        let final_owner = s.owner(&key).unwrap().engine;
+        let final_owner = s.owner(&key).unwrap().engine.unwrap();
         for item in s.claim(final_owner, now + 2, 10_000).unwrap() {
             prop_assert!(taken.insert(item.dedup.clone(), final_owner).is_none(), "taken twice");
         }

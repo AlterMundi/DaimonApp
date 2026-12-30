@@ -1248,8 +1248,10 @@ thread and turn. Restart preserves accepted evidence, retains known-unsent work
 and marks in-flight submissions uncertain. For portable topics, a queued Telegram
 original with no native submission is eligible for automatic recovery on startup
 when its original selection and admission generation still match. It keeps the
-same instruction ID and order. An uncertain submission stays available for
-inspection. It is never replayed automatically.
+same instruction ID and order. What returns to a session that asked (an answer,
+or the notice that there will be none) and was still queued is sent after the
+restart on every harness, with the same checks. An uncertain submission stays
+available for inspection. It is never replayed automatically.
 
 An instruction's transport state is not a task-completion flag. Canonical native
 outputs are recorded separately. Worker coverage and correction-aware publication
@@ -3025,8 +3027,8 @@ A file edited some other way is still guarded (#1602). When it is invalid,
 every turn is served the last valid revision instead of being refused, the
 preview reports `"served_from": "last_valid"` with the fault, and the Gateway
 raises one incident per invalid revision: an Alerts incident for the human
-(phase `standing_identity`, when `[goal_recovery.alerts]` is configured) and
-an attributed notice to the daimon's Claude-served general. The recovery tick
+(phase `standing_identity`, when `[alerts.service]` is configured) and
+an attributed notice to the daimon's Claude-served general. The alert loop
 reads the file even when no turn runs, so a bad edit is found within one
 interval, and a turn that finds a new fault wakes it at once. Both are resolved
 when the file is valid again. Only when no valid revision was ever kept are

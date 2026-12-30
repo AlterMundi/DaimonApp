@@ -64,7 +64,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
     application = application_identity(config, provider)
     telegram_launch = 'application_id' not in config
     companions = CompanionGrants(config, provider)
-    home_auth = HomeAuth(config, provider)
+    home_auth = companions.home = HomeAuth(config, provider)
     only_openai = config.get('voice_services_only') == 'openai'
     if config.get('voice_services_only') not in (None, 'openai') or only_openai and config.get('voice_services_default') != 'openai':
         raise ValueError('Select a coherent OpenAI-only voice configuration')
@@ -197,6 +197,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
             except HTTPException as exc:
                 return JSONResponse({'detail':exc.detail}, status_code=exc.status_code)
         if request.method == 'POST':
+            request.state.came = time.monotonic()  # given_ago adds what the body takes
             allowed = launcher_origins if request.url.path == '/api/alerts/attention' else [origin, *additional_origins]
             # A worker's scoped Home publisher call is not a browser request: it
             # carries only its per-topic credential and no ambient session.
@@ -204,7 +205,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
             if request.headers.get('origin') not in allowed and not home_publisher_request(request):
                 return JSONResponse({'detail': 'Wrong request origin'}, status_code=403)
             # Bound chunked bodies as well as Content-Length before parsing them.
-            if request.url.path in ('/api/interaction/voice','/api/interaction/voice/limited','/api/interaction/voice/openai','/api/interaction/voice/openai/limited','/api/interaction/voice/previous','/api/interaction/voice/previous/limited','/api/interaction/voice/openai-live','/api/interaction/voice/openai-live/limited','/api/interaction/voice/openai-live/interrupt','/api/interaction/voice/previous-live','/api/interaction/voice/previous-live/limited','/api/interaction/voice/recover','/api/interaction/visual','/api/interaction/files'):
+            if request.url.path in ('/api/interaction/voice','/api/interaction/voice/limited','/api/interaction/voice/openai','/api/interaction/voice/openai/limited','/api/interaction/voice/previous','/api/interaction/voice/previous/limited','/api/interaction/voice/openai-live','/api/interaction/voice/openai-live/limited','/api/interaction/voice/openai-live/interrupt','/api/interaction/voice/previous-live','/api/interaction/voice/previous-live/limited','/api/interaction/voice/recover','/api/interaction/visual','/api/interaction/files','/api/gateway/v1/voice','/api/gateway/v1/files'):
                 try:
                     selected = await authorize_async(request)
                     if not secrets.compare_digest(request.headers.get('x-dashboard-csrf', ''), selected['csrf']):
@@ -214,7 +215,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
                 bound = 2*1024*1024 if request.url.path.endswith('/visual') else 20*1024*1024
             else:
                 bound = (1048576 if request.url.path=='/api/interaction/avatars' else
-                    262144 if (request.url.path in ('/api/interaction/inputs','/api/interaction/draft','/api/gateway/v1/originals') or re.fullmatch(r'/api/interaction/(?:internal/)?requests/[a-f0-9]{32}',request.url.path)) else 16384)
+                    262144 if (request.url.path in ('/api/interaction/inputs','/api/interaction/draft','/api/gateway/v1/originals') or re.fullmatch(r'/api/(?:interaction/(?:internal/)?|gateway/v1/)requests/[a-f0-9]{32}',request.url.path)) else 16384)
             # Native capture-only uploads own their fresh-auth/CSRF checks,
             # two upload slots and bounded streaming body. Do not
             # buffer them before that admission in the general JSON middleware.
@@ -253,9 +254,12 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
                 grant = companions.authenticate(device.group(1))
                 if grant is None:
                     raise HTTPException(401, 'Companion access is unavailable; operator enrollment required')
-                if not companion_permitted(request.method, request.url.path, grant['scope'], grant.get('artifact_access', False), coordination_access=grant.get('coordination_access', False), coordination_control_access=grant.get('coordination_control_access', False), workspace_access=grant.get('workspace_access', False)):
+                own = grant.get('kind') == 'app'  # An app of the person: it speaks as them.
+                if not companion_permitted(request.method, request.url.path, grant['scope'], grant.get('artifact_access', False),
+                        alerts_access=own and grant['alerts_access'], native_decision_access=own and grant['native_decision_access'],
+                        coordination_access=grant.get('coordination_access', False), coordination_control_access=grant.get('coordination_control_access', False), workspace_access=grant.get('workspace_access', False)):
                     raise HTTPException(403, 'Companion access is limited to the integrating conversation')
-                return {**grant, 'native_decision_access': False, '_companion_credential': True}
+                return grant if own else {**grant, 'native_decision_access': False, '_companion_credential': True}
             # A restricted WebView may omit cookies. Never downgrade an invalid
             # explicit credential to a different ambient cookie session.
             if len(headers) != 1 or not (match := re.fullmatch(
@@ -414,6 +418,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         return value
 
     @app.get('/api/interaction/events')
+    @app.get('/api/gateway/v1/changes')
     async def interaction_events(request: Request):
         session = await authorize_async(request)
         from starlette.concurrency import run_in_threadpool
@@ -421,6 +426,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         paths = [Path(provider.receiver['db_path'])]
         if config.get('activity_state_dir'):
             paths.append(Path(config['activity_state_dir']) / 'topics.json')
+        device = bool(request.headers.getlist('authorization'))
         alert_reads = dict(session).get('scope') is None or dict(session).get('alerts_access') is True
         subscriptions = {'conversation': app.state.native_history.subscribe}
         alert_subscribe = getattr(alerts, 'subscribe', None) if alert_reads else None
@@ -432,15 +438,6 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
             try:
                 async for changed in changes(paths, subscriptions=subscriptions):
                     if await request.is_disconnected():
-                        break
-                    try:
-                        if time.monotonic() - checked >= 15 or time.time() >= session['expires']:
-                            current = await authorize_async(request)
-                            checked = time.monotonic()
-                            if current['human'] != session['human']:
-                                break
-                    except HTTPException:
-                        yield 'event: expired\ndata: {}\n\n'
                         break
                     if look:
                         # Only a notice that names the stream has something of it
@@ -456,6 +453,17 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
                             if latest != newest:
                                 changed.add('stream')
                             commits, newest = seen, latest
+                    try:
+                        # Nothing is written to a device without looking at its grant right before,
+                        # and nothing is waited for between this and what is told.
+                        if device or time.monotonic() - checked >= 15 or time.time() >= session['expires']:
+                            current = await authorize_async(request)
+                            checked = time.monotonic()
+                            if current['human'] != session['human']:
+                                break
+                    except HTTPException:
+                        yield 'event: expired\ndata: {}\n\n'
+                        break
                     if changed:
                         yield f'data: {json.dumps({"changes": sorted(changed)})}\n\n'
                     else:
@@ -481,7 +489,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
             computer_health.assert_binding()
             data, media = computer_health.assets[name]
             return Response(data, media_type=media)
-        if name not in ('health-live.js', 'live.js', 'interaction-192.png', 'interaction-512.png', 'app.js', 'requests.js', 'gateway-client.js', 'interface-appearance.js', 'microphone.js', 'voice-stream.js', 'voice-session.js', 'native-conversation.js', 'codex-conversation.js', 'openai-live.js', 'live-usage.js', 'webrtc-native-audio.js', 'voice-output-pcm.js', 'voice-pcm.js', 'visual.js', 'files.js', 'routing_graph.js', 'companion.js', 'avatar-workshop.js', 'voice-studio.js', 'sonic.js', 'pcm-speech.js', 'speech-stream.js', 'live-speech.js', 'markdown-it.min.js', 'markdown.js', 'conversation.js', 'conversation-surface.js', 'conversation-header.js', 'reply-listen.js', 'integrator-stream.js', 'session-workspace.js', 'heartbeat.js', 'timing.js', 'attention.js', 'voice-mode.js', 'style.css', 'markdown-it.LICENSE', 'markdown-it.SOURCE', 'space-grotesk-latin.woff2', 'OFL.txt'):
+        if name not in ('health-live.js', 'live.js', 'pair.js', 'pair.css', 'interaction-192.png', 'interaction-512.png', 'app.js', 'requests.js', 'gateway-client.js', 'interface-appearance.js', 'microphone.js', 'voice-stream.js', 'voice-session.js', 'native-conversation.js', 'codex-conversation.js', 'openai-live.js', 'live-usage.js', 'webrtc-native-audio.js', 'voice-output-pcm.js', 'voice-pcm.js', 'visual.js', 'files.js', 'routing_graph.js', 'companion.js', 'avatar-workshop.js', 'voice-studio.js', 'sonic.js', 'pcm-speech.js', 'speech-stream.js', 'live-speech.js', 'markdown-it.min.js', 'markdown.js', 'conversation.js', 'conversation-surface.js', 'conversation-header.js', 'reply-listen.js', 'integrator-stream.js', 'session-workspace.js', 'heartbeat.js', 'timing.js', 'attention.js', 'voice-mode.js', 'style.css', 'markdown-it.LICENSE', 'markdown-it.SOURCE', 'space-grotesk-latin.woff2', 'OFL.txt'):
             raise HTTPException(404)
         version = hashlib.sha256((public / name).read_bytes()).hexdigest()[:16]
         immutable = list(request.query_params.multi_items()) == [('v',version)]
@@ -943,6 +951,12 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         await authorize_async(request)
         return result
 
+    def given_ago(request, said):
+        """How long ago the person gave it: what their client said when it wrote the request, and what the request took to come in."""
+        if type(said) is not int or not 0 <= said <= Provider.LONGEST_AGO:
+            raise ValueError('Say in milliseconds how long ago it was given')
+        return said + int((time.monotonic() - request.state.came) * 1000)
+
     @app.post('/api/interaction/inputs')
     @app.post('/api/gateway/v1/originals')
     async def conversation_input_submit(request: Request):
@@ -953,6 +967,11 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
             body = await request.json()
             from starlette.concurrency import run_in_threadpool
             require_pin_grant(session,body.get('reply') if isinstance(body,dict) else None)
+            if isinstance(body, dict) and dict(session).get('kind') == 'app':
+                # Where it was written is what the person accepted, not what the app says.
+                body = {**body, 'client': {'surface': 'daimonapp', 'device': session['device']}}
+            if isinstance(body, dict) and 'given_ago_ms' in body:
+                body = {**body, 'given_ago_ms': given_ago(request, body['given_ago_ms'])}
             result = await run_in_threadpool(
                 provider.conversation_input_submit, body,
                 private_host_access=not dict(session).get('_companion_credential', False))
@@ -1018,6 +1037,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         return result
 
     @app.post('/api/interaction/files')
+    @app.post('/api/gateway/v1/files')
     async def conversation_file_upload(request: Request):
         session=await authorize_async(request)
         if not secrets.compare_digest(request.headers.get('x-dashboard-csrf',''),session['csrf']):raise HTTPException(403,'Action token missing')
@@ -1111,6 +1131,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         return result
 
     @app.post('/api/interaction/voice')
+    @app.post('/api/gateway/v1/voice')
     @app.post('/api/interaction/voice/limited')
     @app.post('/api/interaction/voice/openai')
     @app.post('/api/interaction/voice/openai/limited')
@@ -1128,8 +1149,15 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         metadata = {key:request.headers.get(header, '') for key, header in
                     (('binding', 'x-input-binding'), ('id', 'x-input-id'),
                      ('audio_sha256', 'x-audio-sha256'), ('mime', 'content-type'))}
-        selected_profile=request.url.path.split('/voice/',1)[-1].split('/')[0]
+        selected_profile=(services_default if request.url.path=='/api/gateway/v1/voice'
+            else request.url.path.split('/voice/',1)[-1].split('/')[0])
         profile=selected_profile if selected_profile in ('openai','previous','openai-live','previous-live') else None
+        if dict(session).get('kind')=='app':
+            metadata['client']={'surface':'daimonapp','device':session['device']}
+        ago=request.headers.get('x-given-ago-ms')
+        if ago is not None:
+            try:metadata['given_ago_ms']=given_ago(request,int(ago) if re.fullmatch('[0-9]{1,15}',ago) else ago)
+            except ValueError:raise HTTPException(400,'Say in milliseconds how long ago it was given') from None
         if profile:
             if profile not in getattr(provider,'receiver',{}).get('voice',{}).get('transcription_profiles',{}):
                 raise HTTPException(409,'Selected transcription is unavailable; no fallback')
@@ -1207,6 +1235,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
             raise HTTPException(403,'This device has no session destination permission')
 
     @app.get('/api/interaction/sessions')
+    @app.get('/api/gateway/v1/topics')
     async def conversation_session_workspace(request: Request, projection: str|None=None, room: str|None=None):
         session=await authorize_async(request)
         if not workspace_granted(session):
@@ -1230,6 +1259,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         return {**result,'default_filter':'all' if config.get('session_workspace',{}).get('default_filter')=='all' else 'recent'}
 
     @app.get('/api/interaction/commands')
+    @app.get('/api/gateway/v1/commands')
     async def conversation_commands(request: Request, source: str|None=None, revision: str|None=None):
         session = await authorize_async(request)
         if (source is None) != (revision is None):
@@ -1268,6 +1298,15 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
 
     from .gateway_client import install as install_gateway_client
     from .home_publisher import HomePublisher
+    from .devices import Devices, install as install_devices
+    install_devices(app, Devices(companions), authorize_async, lambda request, session:
+        secrets.compare_digest(request.headers.get('x-dashboard-csrf', ''), session['csrf']))
+
+    @app.get('/pair')
+    def pair():
+        """Where the person accepts an app as their device."""
+        return FileResponse(public / 'pair.html', media_type='text/html')
+
     install_gateway_client(app, conversation_selected_session, lambda: Path(provider.receiver['db_path']),
                            authorize_async, HomePublisher(config, provider))
 
@@ -1462,6 +1501,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         return result
 
     @app.get('/api/interaction/requests')
+    @app.get('/api/gateway/v1/requests')
     async def conversation_requests(request: Request, after: int = 0):
         session = await authorize_async(request)
         try:
@@ -1475,6 +1515,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         return {**result, 'csrf':session['csrf']}
 
     @app.get('/api/interaction/requests/{ident}')
+    @app.get('/api/gateway/v1/requests/{ident}')
     async def conversation_request_detail(request: Request, ident: str, offset: int = 0, revision: str | None = None):
         await authorize_async(request)
         try:
@@ -1488,6 +1529,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         return result
 
     @app.get('/api/interaction/requests/{ident}/receipt')
+    @app.get('/api/gateway/v1/requests/{ident}/receipt')
     async def conversation_decision_receipt(request: Request, ident: str, revision: str):
         await authorize_async(request)
         try:
@@ -1501,6 +1543,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         return result
 
     @app.post('/api/interaction/requests/{ident}')
+    @app.post('/api/gateway/v1/requests/{ident}')
     async def conversation_request_decide(request: Request, ident: str):
         session = await authorize_async(request)
         if not secrets.compare_digest(request.headers.get('x-dashboard-csrf', ''), session['csrf']):
@@ -1530,6 +1573,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         return result
 
     @app.post('/api/interaction/audio')
+    @app.post('/api/gateway/v1/speech')
     async def interaction_audio(request: Request):
         session = await authorize_async(request)
         if not secrets.compare_digest(request.headers.get('x-dashboard-csrf', ''), session['csrf']):
@@ -1706,7 +1750,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
     @app.post('/api/resume')
     async def resume(request: Request):
         """Resumes what a Stop of an earlier release left stopped. Nothing here stops anything:
-        everything is stopped only by the person's own `/stop all` in Telegram."""
+        everything is stopped only by the person's own message `/stop all`."""
         session = await authorize_async(request)
         if not secrets.compare_digest(request.headers.get('x-dashboard-csrf', ''), session['csrf']):
             raise HTTPException(403, 'Action token missing')

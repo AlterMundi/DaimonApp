@@ -45,6 +45,7 @@
 //! daimon-engine-flag STORE stop KEY
 //! daimon-engine-flag STORE admit KEY old|new ENTRY human|return|control DEDUP PAYLOAD_JSON
 //! daimon-engine-flag STORE alert KEY DEDUP TEXT
+//! daimon-engine-flag STORE say-in-app KEY HOME ID TEXT
 //! daimon-engine-flag STORE recover
 //! ```
 //!
@@ -316,6 +317,24 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
             daimon_engine_flag::IngressKind::Return,
             arg(args, 2)?,
             &json!({"module": "alerts", "kind": "alert", "dedup": arg(args, 2)?, "text": arg(args, 3)?}),
+            t,
+        )),
+        // Of a being with no Telegram, by who opens and starts its Topics:
+        // one sentence of a conversation, which the Gateway shows in the app
+        // conversation HOME once for each ID.
+        "say-in-app" => value(store.hand_to_gateway(
+            &daimon_engine_flag::GatewayDelivery {
+                id: arg(args, 3)?.to_string(),
+                conversation: key()?,
+                surface: "web".to_string(),
+                destination: arg(args, 2)?.to_string(),
+                message: None,
+                text: arg(args, 4)?.to_string(),
+                part: 0,
+                parts: 1,
+                receipt: None,
+                file: None,
+            },
             t,
         )),
         "recover" => value(store.recover(t)),

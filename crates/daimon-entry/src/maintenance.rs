@@ -78,7 +78,8 @@ fn tell(
     conv: &ConversationId,
     text: String,
 ) -> Result<(), CoreError> {
-    core.notify(now, ingress::home_of(conv), text)
+    let home = ingress::home_of(core, conv);
+    core.notify(now, home, text)
 }
 
 /// What the operator asked.

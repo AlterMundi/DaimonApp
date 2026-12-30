@@ -335,27 +335,60 @@ pub(super) fn staged_files(
     Ok(staged)
 }
 
-/// Journals an app original (a transcribed voice capture, or a message whose
-/// selection named no other session) for the new core, with its files.
-pub(super) fn journal_input(app: &App, input: &crate::store::ConversationInput) -> Result<()> {
+/// The files that go with an app original, ready before it is admitted. Whoever
+/// has the conversation then is only known by its admission, and without them
+/// what came with a file would be read as words alone, which may be an order
+/// (SabioAstra on #1788): so also while it is this engine's, whenever the flag
+/// may journal it. What nobody takes goes with the sweep of the staged ones.
+pub(super) fn files_to_hand(
+    app: &App,
+    entry: SessionKey,
+    files: &[crate::files::FileReference],
+    visual: Option<&crate::visual::VisualSelection>,
+) -> Result<Vec<Value>> {
+    if !app.shared.engine_flag.engaged(entry)? {
+        return Ok(Vec::new());
+    }
+    staged_files(app, files, visual)
+}
+
+/// Admits an app original that is not a typed request (a transcribed voice
+/// capture, or a message whose selection named no other session) as the typed
+/// one is: in the order of the conversation's journal, which it may begin the
+/// move of. `Journaled`: with its files, for the engine that has it, or will.
+/// Else it is this engine's, under the admission returned.
+pub(super) fn admit_input(app: &App, input: &crate::store::ConversationInput) -> Result<Route> {
+    super::telegram_ingress::moves_from_app(app, input.entry, input.human)?;
+    hand_input(app, input)
+}
+
+fn hand_input(app: &App, input: &crate::store::ConversationInput) -> Result<Route> {
     let (human, entry, id) = (input.human, input.entry, input.id.as_str());
-    let files = staged_files(app, &input.files, input.visual.as_ref())?;
+    let flag = &app.shared.engine_flag;
+    let files = files_to_hand(app, entry, &input.files, input.visual.as_ref())?;
     let dedup = format!("web:{id}");
-    let route =
-        app.shared
-            .engine_flag
-            .admit(entry, EntryPoint::Web, IngressKind::Human, &dedup, || {
-                json!({"text": input.text, "client_id": id, "author": human,
-                   "voice": input.voice.is_some(), "files": files,
-                   "client": input.client_surface(),
-                   "return": web_return(entry, id)})
-            })?;
+    let route = flag.admit(entry, EntryPoint::Web, IngressKind::Human, &dedup, || {
+        json!({"text": input.text, "client_id": id, "author": human,
+               "voice": input.voice.is_some(), "files": files,
+               "client": input.client_surface(),
+               "return": web_return(entry, id)})
+    })?;
+    if route == Route::Journaled {
+        app.shared.store.conversation_input_journaled(human, id)?;
+        say_asleep(app, entry, id, None);
+    }
+    Ok(route)
+}
+
+/// The same, of one that is only for the new core.
+pub(super) fn journal_input(app: &App, input: &crate::store::ConversationInput) -> Result<()> {
+    let route = hand_input(app, input)?;
     let _confirm = app.shared.engine_flag.confirm_on_drop(route);
     anyhow::ensure!(
         route == Route::Journaled,
         "The conversation is this engine's again; the original stays retained"
     );
-    app.shared.store.conversation_input_journaled(human, id)
+    Ok(())
 }
 
 /// The app's explicit interruption of the new core's turn (a spoken
@@ -363,12 +396,14 @@ pub(super) fn journal_input(app: &App, input: &crate::store::ConversationInput) 
 /// (`asked_at`, ms) is interrupted, that turn alone, and the request is
 /// journaled after it, so it is the next turn (SabioAstra r6 #1797-2). No
 /// Stop or Resume of the conversation: nothing is paused, and a Stop the
-/// person gives, before or after, stays theirs.
-pub(super) fn journal_interruption(
+/// person gives, before or after, stays theirs. In the conversation's order, as
+/// every message: `Journaled` also while it moves; else it is this engine's,
+/// under the admission returned.
+pub(super) fn admit_interruption(
     app: &App,
     input: &crate::store::ConversationInput,
     asked_at: u64,
-) -> Result<()> {
+) -> Result<Route> {
     let flag = &app.shared.engine_flag;
     let route = flag.admit(
         input.entry,
@@ -377,12 +412,10 @@ pub(super) fn journal_interruption(
         &format!("web:{}:interrupt", input.id),
         || json!({"op": "interrupt", "asked_at": asked_at, "client_id": input.id, "author": input.human}),
     )?;
-    let _confirm = flag.confirm_on_drop(route);
-    anyhow::ensure!(
-        route == Route::Journaled,
-        "The conversation is this engine's again; the original stays retained"
-    );
-    journal_input(app, input)
+    if route == Route::Journaled {
+        journal_input(app, input)?;
+    }
+    Ok(route)
 }
 
 /// Queues a command typed in the app for the conversation of the new core it
@@ -502,7 +535,8 @@ const OPENING_SAID_MS: u64 = 10 * 60 * 1_000;
 /// What a person is told of a message to a conversation of the switched-off
 /// old engine (`old_engine_off`): kept, not running, and when it will. Where
 /// its topics open by themselves on the new one, that this one is being opened,
-/// once for the messages that come together.
+/// once for the messages that come together. Of a new topic that nobody ever
+/// served and that nobody opens, once, that it could not be opened yet.
 pub(super) fn asleep_text(
     app: &App,
     k: SessionKey,
@@ -512,14 +546,15 @@ pub(super) fn asleep_text(
     let shared = &app.shared;
     let flag = &shared.engine_flag;
     let spanish = super::silence::spanish(shared);
-    let opens = flag.opens_asleep().unwrap_or(false)
-        && k.thread_id > 0
+    let theirs = k.thread_id > 0
         && shared
             .config
             .interaction
             .as_ref()
             .is_some_and(|cfg| cfg.human_id == human && cfg.chat_id == k.chat_id);
-    if opens {
+    let opens = theirs && flag.opens_asleep().unwrap_or(false);
+    let unborn = theirs && !opens && super::unopened::unborn(shared, k).unwrap_or(false);
+    if opens || unborn {
         if stop {
             return Some(if spanish {
                 "Listo: no abro este Topic. Lo que escribiste queda guardado. Para seguir, mandá /resume y lo abro."
@@ -530,8 +565,13 @@ pub(super) fn asleep_text(
         let id = crate::engine_flag::key(k);
         let held = flag.held(human).unwrap_or_default();
         if let Some(held) = held.iter().find(|h| h.conversation == id) {
-            let together = |before| held.at.saturating_sub(before) < OPENING_SAID_MS;
-            if held.before.is_some_and(together) {
+            // One that nobody opens was told so with the first that came since.
+            let nobody = (flag.nobody_opens_since().ok().flatten()).filter(|_| unborn);
+            let told = |before| match nobody {
+                Some(since) => before >= since,
+                None => held.at.saturating_sub(before) < OPENING_SAID_MS,
+            };
+            if held.before.is_some_and(told) {
                 return None;
             }
             if held.stopped {
@@ -539,6 +579,13 @@ pub(super) fn asleep_text(
                     "Este Topic está detenido. Tu mensaje está guardado y no se contesta hasta que mandes /resume. No hace falta reenviarlo."
                 } else {
                     "This Topic is stopped. Your message is kept and is not answered until you send /resume. You need not send it again."
+                });
+            }
+            if unborn {
+                return Some(if spanish {
+                    "Todavía no pude abrir este Topic nuevo, así que nadie lo atiende por ahora. Tu mensaje está guardado y se contesta acá, en orden, cuando se abra. No hace falta reenviarlo."
+                } else {
+                    "I could not open this new Topic yet, so nothing is working on it yet. Your message is kept and is answered here, in order, when it opens. You need not send it again."
                 });
             }
             return Some(if spanish {
@@ -580,6 +627,33 @@ pub(super) fn say_asleep(app: &App, k: SessionKey, client: &str, at: Option<Sess
     if let Err(error) = said {
         tracing::warn!("Could not say that the old engine is off: {error:#}");
     }
+}
+
+/// Says something of this Gateway's own, about `k`, where its person is: in the
+/// conversation's place in Telegram, or, without Telegram, in the app's general,
+/// once per `id`.
+pub(super) async fn say_where_they_are(
+    app: &App,
+    k: SessionKey,
+    id: &str,
+    text: &str,
+) -> Result<()> {
+    if app.shared.config.telegram.enabled {
+        let thread = (k.thread_id != 0).then_some(k.thread_id);
+        return app.send_plain_status(k.chat_id, thread, text).await;
+    }
+    let key = crate::engine_flag::key(k);
+    answer_at(app, id, &key, None, None, text.to_owned())
+}
+
+/// Whether the app already shows what [`say_where_they_are`] said to `k` under
+/// this `id`. That is the only word on it for a being with no Telegram: a mark
+/// apart from it could be left by a cut with nothing said.
+pub(super) fn said_in_app(app: &App, k: SessionKey, id: &str) -> Result<bool> {
+    let conversation = crate::engine_flag::key(k);
+    app.shared
+        .store
+        .new_core_answer_shown(conversation.as_str(), id)
 }
 
 /// Shows an answer of `conversation` in the app, once per `id`: at the app
@@ -726,29 +800,18 @@ fn show_answer(
             .unwrap_or_else(|| from.to_owned());
         format!("#{title}: {}", d.text)
     };
-    // A file travels with its answer: retained as an artifact of it, or,
-    // where this Gateway keeps no files for the app, said so in the text.
-    let (text, carried) = match (&d.file, &cfg.artifact_store) {
-        (Some(file), None) => (
-            format!(
-                "{text}\n[file {}: this Gateway keeps no files for the app; it is not shown here]",
-                file.name
-            ),
-            None,
-        ),
-        (Some(file), Some(store)) => (text, Some((file, store))),
-        (None, _) => (text, None),
-    };
+    // A file travels with its answer: named by the notice, or retained as an
+    // artifact of the thread's answer.
     let receipt = app.shared.store.new_core_answer_show(
         cfg.human_id,
         to,
         &d.id,
         from,
         &text,
-        carried.map(|(file, _)| file.name.as_str()),
+        d.file.as_ref(),
+        cfg.artifact_store.is_some(),
     )?;
-    // A notice said the file is not shown: its delivery is over.
-    if let Some((file, store)) = carried
+    if let (Some(file), Some(store)) = (&d.file, &cfg.artifact_store)
         && receipt.starts_with("native:")
     {
         retain_file(app, cfg.human_id, store, d, file)?;
