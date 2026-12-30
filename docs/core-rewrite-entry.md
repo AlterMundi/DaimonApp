@@ -1214,6 +1214,9 @@ whose name Codex's configuration also defines is left out (the two would be merg
 refuses the start. Without a list nothing changes. The owner's selection also
 approves the listed tools (`approval_mode`): under `never`, the default, stock
 Codex refuses every tool that declares no annotations (#1633).
+The same `url` alone does not make a server the same one: the two definitions have to be
+compatible, and each tool list that a layer of Codex's configuration names (`enabled_tools`,
+`disabled_tools`, when not null) has to be the one in effect. Any other is left out.
 
 **Antigravity** (#1629) has no setting that turns off its own servers: in `agy`
 1.5.30 `--gemini-dir DIR` hides the user's, but the first turn still starts those
