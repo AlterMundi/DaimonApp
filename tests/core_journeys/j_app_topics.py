@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""The Topics of a being with no Telegram open and move by themselves: the real
+Gateway with Telegram off, the real dashboard, scripts/topic/open_topic.py, move_topic.py
+and deploy-topic.sh as on a host (j_topic_open.py says what is not real there), and
+the production entry with `app_home`. No relay is made, and a fake Bot API has to
+be asked nothing.
+
+T1. the person asks for a Topic in the app: it is created, opens by itself, and
+    answers them there, once.
+T2. its general is the first conversation to move (the one of `moves.repairs` was
+    born there): the engine before answers in it, the next message from the app
+    moves it, and that one is answered once, by the new core, which knows what
+    was said before. Then a Topic moves the same way.
+T3. its release cannot serve a being with no Telegram: a Topic that the person
+    asked for does not open, they are told so once, in the app, and what they
+    wrote to it waits; repaired, it opens and answers.
+
+usage: j_app_topics.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> [T1 ...]
+"""
+import contextlib
+import json
+import pathlib
+import sqlite3
+import sys
+import tempfile
+import types
+
+from j_app_only import GENERAL, OLD, TOPIC, App, cli, report, wait
+from j_topic_open import Host, host_entry, run_cases
+from j_topic_moves import KIT, move_of
+
+
+class Being(Host):
+    """A host whose being has no Telegram: its model has no relay, and says so."""
+
+    def __init__(self, x, home, accepted):
+        super().__init__(x, home, accepted)
+        for relay in self.units.glob('*-relay.service'):
+            relay.unlink()
+        for unit in self.units.glob('*.service'):
+            unit.write_text(''.join(line for line in unit.read_text().splitlines(True) if 'relay' not in line))
+        for of in ('telegram', 'telegram_pacing_ms', 'relay_secret'):
+            del self.entry[of]
+        self.entry['app_home'] = GENERAL
+        host_entry.private(pathlib.Path(self.entry['human_identity']), {'name': 'Person', 'identifiers': [{'client': 'web', 'id': '100'}]})
+        self.model()
+
+
+@contextlib.contextmanager
+def being(new, accepted=True, before=lambda h: None):
+    short = tempfile.TemporaryDirectory(prefix='o-', dir='/tmp')
+    home = pathlib.Path(short.name)
+    h = None
+    with App(new, f'{home}/.local/state/daimon-t{{thread}}/door/door.sock') as x:
+        host = types.SimpleNamespace(root=home / 'host', j=x.j, store=x.store, chat='100', rewrite=TOPIC, bot=types.SimpleNamespace(api='http://127.0.0.1:1/bot0:none'))
+        try:
+            h = Being(host, home, accepted)
+            before(h)
+            h.start_timer()
+            yield x, h
+            report('no Telegram', {'asked': x.j.telegram_methods, 'sent': x.j.messages, 'relays': [p.name for p in h.units.glob('*relay*')]}, {'asked': [], 'sent': [], 'relays': []})
+        except BaseException:
+            print(h.tail() if h else '', *(e.tail() for e in x.entries), sep='\n', file=sys.stderr)
+            raise
+        finally:
+            if h:
+                h.close()
+            short.cleanup()
+
+
+def accepted(x):
+    with contextlib.closing(sqlite3.connect(x.store)) as db:
+        return db.execute("SELECT 1 FROM meta WHERE key = 'common_topic'").fetchone()
+
+
+def garden(x):
+    """The Topic that the person asks for in the general: its key."""
+    x.write('Open it [fixture:create_topic=Garden]')
+    key = wait('the Topic', lambda: next((k for k in x.listed() if k not in (GENERAL, TOPIC, '100:7')), None))
+    wait('it is the new core\'s', lambda: cli(x.store, 'owner', key)['engine'] == 'new')
+    return key
+
+
+def t1():
+    with being((GENERAL, TOPIC), before=lambda h: h.configure()) as (x, h):
+        x.entry(GENERAL, 'General')
+        wait('such a Topic is accepted', lambda: accepted(x), 90)
+        key = garden(x)
+        ident = x.write('#Garden Good morning [fixture:reply=A-in-the-garden]')
+        wait('it answers', lambda: x.answers('A-in-the-garden', key), 120)
+        name = f't{key.split(":")[1]}'
+        wait('it is open', lambda: h.record(name)['state'] == 'open', 60)
+        entry = json.loads((h.state / f'daimon-{name}/entry.json').read_text())
+        report('T1 a Topic that the person asks for in the app opens by itself and answers there', {
+            'home': entry['app_home'], 'of Telegram': sorted({'telegram', 'relay_secret'} & entry.keys()), 'answers': len(x.answers('A-in-the-garden', key)),
+            'alerts': h.told()}, {'home': GENERAL, 'of Telegram': [], 'answers': 1, 'alerts': []})
+        assert ident
+
+
+def t2():
+    def moves(h):
+        kit = h.home / 'kit'
+        kit.mkdir()
+        (kit / 'session_harvest.py').write_text(KIT)
+        (kit / 'profile.json').write_text(json.dumps({'inventory': [{'kind': 'core-entries', 'owner': 'test-being', 'entries': [{'entry': '/x/entry.json', 'name': 'x', 'conversation': '100:1000'}]}],
+                                                      'budget': {'initial_lookback_days': 30}}))
+        (kit / 'sueno.json').write_text(json.dumps({'runtime': str(kit), 'profile': str(kit / 'profile.json'), 'watch': {'entries': ['/x/entry.json']}}))
+        [(kind,)] = h.x.j.row('SELECT DISTINCT execution_harness FROM turns WHERE execution_harness IS NOT NULL')
+        h.configure(gateway_program=OLD, moves={'allow': [GENERAL], 'only': [GENERAL, '100:7'], 'stay': [], 'models': {kind: 'model'}, 'transcripts': {kind: [str(kit)]}, 'sueno': str(kit / 'sueno.json'),
+                                                'writes': 'the person of this test', 'repairs': TOPIC})
+    with being((TOPIC,), accepted=False) as (x, h):
+        x.write('Remember the word tamarind')
+        wait('the engine before has it', lambda: x.j.web_turn)
+        x.j.finish(x.j.web_thread, x.j.web_turn)
+        wait('the engine before answers', lambda: x.j.row("SELECT 1 FROM turns t JOIN sessions s ON s.id = t.session_id WHERE s.thread_id = 1 AND t.status = 'completed'"), 60)
+        moves(h)
+
+        def leave(key=GENERAL):
+            with contextlib.closing(sqlite3.connect(x.store)) as db:
+                return db.execute("SELECT 1 FROM meta WHERE key = ?", (f'may_move:{key}',)).fetchone()
+        try:
+            wait('it may move', leave, 120)
+        except AssertionError:
+            print(h.do('moves').stdout, file=sys.stderr)
+            raise
+        ident = x.write('Which word? [fixture:reply=A-tamarind]')
+        wait('its answer', lambda: x.answers('A-tamarind'), 150)
+        wait('it moved', lambda: move_of(h, 1)['state'] == 'moved' and move_of(h, 1)['scenario'] == 'passed', 90)
+        wait('the page has it answered', lambda: x.message(ident).get('receipt') == 'done')
+        again = x.write('And now? [fixture:reply=A-and-now]')
+        wait('it goes on', lambda: x.answers('A-and-now'), 60)
+        # And a Topic that is selected there, which the Gateway sends the message on to.
+        wait('the Topic may move', lambda: leave('100:7'), 120)
+        x.write('#Alpha And here? [fixture:reply=A-in-the-topic]')
+        wait('the Topic answers', lambda: x.answers('A-in-the-topic', '100:7'), 150)
+        wait('it is known to be well', lambda: move_of(h, 7)['scenario'] == 'passed', 90)
+        seeds = [json.loads(p.read_text()).get('seed') or '' for p in (h.state / 'daimon-t1/core/adapter').glob('native-*.json')]
+        report('T2 the general of a being with no Telegram is the first to move, at a message from the app', {
+            'owner': cli(x.store, 'owner', GENERAL)['engine'], 'answers': [len(x.answers(t)) for t in ('A-tamarind', 'A-and-now')],
+            'knows': 'Remember the word tamarind' in seeds[0], 'messages': bool(x.message(again)),
+            'in the topic': [cli(x.store, 'owner', '100:7')['engine'], len(x.answers('A-in-the-topic', '100:7'))], 'alerts': h.told()},
+            {'owner': 'new', 'answers': [1, 1], 'knows': True, 'messages': True, 'in the topic': ['new', 1], 'alerts': []})
+
+
+def t3():
+    with being((GENERAL, TOPIC), before=lambda h: h.configure()) as (x, h):
+        x.entry(GENERAL, 'General')
+        wait('such a Topic is accepted', lambda: accepted(x), 90)
+        # As the entry of a release from before `app_home`, whatever it is asked.
+        h.instead('core-one', '''case "$*" in *daimon-t*) echo '{"ok":false,"state":0,"incompatible":true,"error":"the configuration: unknown field `app_home`"}'; exit 1;; esac''')
+        key = garden(x)
+        x.write('#Garden Good morning [fixture:reply=A-in-the-garden]')
+        # Where the app has its person, under the name of the Topic.
+        told = lambda: x.answers('could not be opened')  # noqa: E731
+        wait('the person is told', told, 400)
+        early = len(x.answers('A-in-the-garden', key))
+        bad = h.releases / 'core-one/bin'
+        (bad / 'the-daimon-entry').rename(bad / 'daimon-entry')
+        h.sums('core-one')
+        name = f't{key.split(":")[1]}'
+        assert h.do('retry', name).returncode == 0, h.said[-1:]
+        wait('it answers', lambda: x.answers('A-in-the-garden', key), 120)
+        wait('the alert ends', lambda: h.told()[-1][2] == 'resolved', 60)
+        report('T3 one that cannot open is told in the app, once, and answers when it is repaired', {
+            'told': [t['text'].startswith('#Garden: ') for t in told()], 'early': early, 'answers': len(x.answers('A-in-the-garden', key)), 'alerts': len({c for c, *_ in h.told()})},
+            {'told': [True], 'early': 0, 'answers': 1, 'alerts': 1})
+
+
+if __name__ == '__main__':
+    run_cases({'T1': t1, 'T2': t2, 'T3': t3}, 3)

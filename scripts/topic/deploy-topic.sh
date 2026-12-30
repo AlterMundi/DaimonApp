@@ -36,6 +36,8 @@ OPEN= CLOSE=
 case "${1:-}" in --open) OPEN=1;; --close) CLOSE=1;; --halt|--again|--stopped|--let-go) ;; *) sed -n '2,/^set -u/p' "$0" | grep '^#'; exit 2;; esac
 N=$2
 S=$HOME/.local/state/daimon-$N
+# A being that is only in the app (`app_home`) has no relay.
+RELAY=daimon-$N-relay; grep -qs '"app_home"' "$S/entry.json" "$S/entry.json.next" && RELAY=
 main_pid() { systemctl --user show -p MainPID --value daimon-$N; }
 log() { echo "$(date -u +%FT%TZ) $N: $*" | tee -a $LOG; }
 . "$HERE/topic-switch.sh"
@@ -79,7 +81,7 @@ all_stopped() {
 hold() { [ -e "$HELD/closing.conf" ] || { mkdir -p "$HELD" && printf '[Service]\nExecCondition=/bin/false\n' >"$HELD/closing.conf" && systemctl --user daemon-reload; }; }
 # By its file or by what systemd has loaded. One that does not say is held.
 held() { local d; [ -e "$HELD/closing.conf" ] || ! d=$(systemctl --user show -p DropInPaths --value daimon-$N) || [[ "$d" = *closing.conf* ]]; }
-both_up() { [ "$(is daimon-$N) $(is daimon-$N-relay)" = "up up" ]; }
+both_up() { [ "$(is daimon-$N)" = up ] && { [ -z "$RELAY" ] || [ "$(is $RELAY)" = up ]; }; }
 # PID: it was told to end and has not yet: the signal waits for it (TERM, or the KILL that the kernel makes of it), or it is on its way out.
 ending() {
   local k v s
@@ -145,7 +147,7 @@ unfinished() {
   echo "${n:-99}"
 }
 session() { python3 -I "$HERE/owed.py" $S/core/core.sqlite session "$CONV" 2>/dev/null; }
-down() { [ "$(is daimon-$N)" = down ] && [ "$(is daimon-$N-relay)" = down ]; }
+down() { [ "$(is daimon-$N)" = down ] && { [ -z "$RELAY" ] || [ "$(is $RELAY)" = down ]; }; }
 # Work under the native harness that is not its MCP servers or helpers: a shell command or a background terminal.
 native_busy() { # PID: below it; without one, below the entry
   local main n=0 p all
@@ -166,15 +168,15 @@ busy() { echo $(( $(turns_busy) + $(procs_busy) + $(native_busy) + $(unfinished)
 state() { obs | python3 -c "import json,sys;d=json.load(sys.stdin);print(next((c.get('session_state') for c in d['conversations'] if c['id']=='$CONV'),'missing'))" 2>/dev/null || echo unreachable; }
 [ "${BUSY_ONLY:-}" = 1 ] && { echo "turns+deliveries=$(turns_busy) processes=$(procs_busy) native=$(native_busy) unfinished=$(unfinished)"; exit 0; }
 need=
-[ -n "$OPEN" ] && [ -z "$RUNS" ] && need="$S/entry.json.next $S/daimon-$N.service.next $S/daimon-$N-relay.service.next"
+[ -n "$OPEN" ] && [ -z "$RUNS" ] && need="$S/entry.json.next $S/daimon-$N.service.next ${RELAY:+$S/$RELAY.service.next}"
 for f in $need; do [ -f $f ] || { log "missing $f; nothing changed"; exit 2; }; done
 unknown() { log "not known how it is: $*. The next act on it, or the next tick of open_topic.py, goes on with it"; exit 5; }
 # enabled|disabled: whether none of the two is the other thing (one with no [Install] is neither).
-both_are() { local said; said=$(systemctl --user is-enabled daimon-$N daimon-$N-relay 2>/dev/null); [ "$(wc -w <<<"$said")" = 2 ] && [[ "$said" != *$([ $1 = enabled ] && echo disabled || echo enabled)* ]]; }
+both_are() { local said; said=$(systemctl --user is-enabled daimon-$N $RELAY 2>/dev/null); [ "$(wc -w <<<"$said")" = "$(wc -w <<<"daimon-$N $RELAY")" ] && [[ "$said" != *$([ $1 = enabled ] && echo disabled || echo enabled)* ]]; }
 # Only with what closes it down: after the recovery above, or after quiet_stop. One that was told to end and did not yet is not started: that is still owed.
 go_on() {
-  owe restart && systemctl --user enable daimon-$N-relay daimon-$N 2>/dev/null; both_are enabled || unknown "it could not be made to start with the host"
-  systemctl --user start daimon-$N-relay daimon-$N
+  owe restart && systemctl --user enable $RELAY daimon-$N 2>/dev/null; both_are enabled || unknown "it could not be made to start with the host"
+  systemctl --user start $RELAY daimon-$N
   for _ in {1..10}; do
     runs && nothing_owed && { log "it goes on"; return 0; }
     sleep 0.5
@@ -257,7 +259,7 @@ quiet_stop() {
   done
   [ $code = 0 ] || return $code
   [ "$(is daimon-$N)" = down ] || return 5
-  systemctl --user stop daimon-$N-relay 2>/dev/null  # an opening that failed took its unit away
+  [ -z "$RELAY" ] || systemctl --user stop $RELAY 2>/dev/null  # an opening that failed took its unit away
   down || return 5
 }
 if [ -n "$CLOSE" ]; then
@@ -271,7 +273,7 @@ if [ -n "$CLOSE" ]; then
   # One that ended by itself meanwhile may have left something.
   left=$(owed) || unknown "it stopped, and what it keeps could not be read"
   [ "$left" = 0 ] || { log "not closed: it ended by itself with something that it did not finish"; go_on; exit 3; }
-  systemctl --user disable daimon-$N daimon-$N-relay 2>/dev/null; both_are disabled || unknown "it stopped, and would start with the host"
+  systemctl --user disable daimon-$N $RELAY 2>/dev/null; both_are disabled || unknown "it stopped, and would start with the host"
   nothing_owed || unknown "it stopped, and what it owed could not be taken away"
   log "closed: its state and units stay"; exit 0
 fi
@@ -290,7 +292,7 @@ else
   quiet_stop in_hand 1; code=$?
   [ $code = 0 ] || { log "the entry did not stop; nothing written"; [ $code = 5 ] || code=1; exit $code; }
   nothing_owed || unknown "what it owed could not be taken away, and nothing was written"
-  systemctl --user reset-failed daimon-$N daimon-$N-relay 2>/dev/null  # one that systemd gave up on starts again
+  systemctl --user reset-failed daimon-$N $RELAY 2>/dev/null  # one that systemd gave up on starts again
   log "open with $(basename "$(readlink -f "$R/current")")"
   installed=1; mkdir -p $U
   for f in $S/*.next; do
@@ -316,16 +318,16 @@ while :; do
 done
 [ "$st" = open ] && ! settled && st=did-not-stay-open
 [ "$st" = open ] && { adapter_up || st=adapter-does-not-stay; }
-log "$(systemctl --user is-active daimon-$N daimon-$N-relay | tr '\n' ' ') session=$st exe=$(readlink /proc/$(systemctl --user show -p MainPID --value daimon-$N)/exe) health=$(curl -s --max-time 5 http://127.0.0.1:$P/v1/health | head -c 300)"
+log "$(systemctl --user is-active daimon-$N $RELAY | tr '\n' ' ') session=$st exe=$(readlink /proc/$(systemctl --user show -p MainPID --value daimon-$N)/exe) health=$(curl -s --max-time 5 http://127.0.0.1:$P/v1/health | head -c 300)"
 if [ "$st" = open ]; then
-  systemctl --user enable daimon-$N-relay daimon-$N 2>/dev/null; both_are enabled || unknown "it is open, and would not start with the host"
+  systemctl --user enable $RELAY daimon-$N 2>/dev/null; both_are enabled || unknown "it is open, and would not start with the host"
   [ ! -e "$OWED" ] || { runs && nothing_owed; } || unknown "it is open, and a stop of before is not settled"
 fi
 if [ "$st" != open ]; then
   quiet_stop in_hand 10; code=$?
   [ $code = 0 ] || { log "FAIL: session=$st; not open, and left as it is: $([ $code = 3 ] && echo "it has work in hand" || { [ $code = 5 ] && echo "it is not known whether it stopped" || echo "it did not stop"; })"; exit $code; }
   nothing_owed || unknown "session=$st; it stopped, and what it owed could not be taken away"
-  systemctl --user disable daimon-$N daimon-$N-relay 2>/dev/null
+  systemctl --user disable daimon-$N $RELAY 2>/dev/null
   rm -f $U/daimon-$N.service $U/daimon-$N-relay.service; systemctl --user daemon-reload
   [ ! -e $U/daimon-$N.service ] && [ ! -e $U/daimon-$N-relay.service ] || unknown "session=$st; it stopped, and its units could not be removed"
   log "FAIL: session=$st; not open: stopped, and its units removed"

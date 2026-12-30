@@ -121,6 +121,10 @@ class Silent(Exception):
     """Not known: a release gave no answer in time, could not run or look, or said what is none. It is no refusal, and is asked again."""
 
 
+NO_TELEGRAM = 'unknown field `app_home`'  # how a release from before a being with no Telegram refuses the configuration of one
+IN_APP = 'this being has no Telegram, and {} cannot serve a being without it'
+
+
 def says(release, what, at, *args, tmp=None):
     """(why not, or None; its answer): one question to a release about a Topic, whose answer is whole or none. That a release
     could not look is not known: only what it proved says no, which is `incompatible` with its error, or the list of what it left there."""
@@ -130,6 +134,9 @@ def says(release, what, at, *args, tmp=None):
         problem = said.get('error') or 'what it says is no answer'
         if what == 'takes-over':
             no = said['ok'] is False
+            # Its own word that it does not know this setting is a no of whatever release.
+            if no and NO_TELEGRAM in said['error']:
+                return IN_APP.format(release), said
             left, known = [said['error']] if no else [], type(said['state']) is int and (said.get('incompatible') is True if no else not said.get('error'))
             if no and 'incompatible' not in said:
                 # A bridge: releases from before that field give a busy store and a real no alike. It goes away when none that is installed is older
@@ -151,7 +158,7 @@ def takes(release, at, wrote=None, tmp=None):
     everything), it is waited for: that is no reason to give up a release."""
     why, said = says(release, 'takes-over', at, tmp=tmp)
     if why:
-        return f'{release} does not read this Topic: {why}', release
+        return why if why == IN_APP.format(release) else f'{release} does not read this Topic: {why}', release
     if wrote and wrote != release:
         why, left = says(wrote, 'rollback-check', at, '--for', said['state'], tmp=tmp)
         while 'until' in left:  # also one that is over by now: that is another answer
@@ -168,6 +175,14 @@ def not_taken(release, at, tmp=None):
         return takes(release, at, tmp=tmp)[0]
     except Silent as e:
         return str(e)
+
+
+def say_in_app(entry, text, id, release=None):
+    """Says this in the app, where a being with no Telegram has its person: the Gateway shows it, in the name of the Topic, once for each `id`. Whether
+    the flag store took it, which is known: it is of this host."""
+    done = subprocess.run([str(RELEASES / (release or current()[0]) / 'bin/daimon-engine-flag'), entry['flag_store'], 'say-in-app', entry['conversation']['id'],
+                           entry['app_home'], id, text], capture_output=True, text=True, timeout=60)
+    return done.returncode == 0
 
 
 def not_begun(code, body):

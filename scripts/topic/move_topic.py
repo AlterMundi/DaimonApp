@@ -1135,13 +1135,13 @@ class Moves:
             withdrawn = now['reason'] == WITHDRAWN
             r['why'] = now['reason'] if withdrawn else r['why'] or now['reason']
             # Only what this move put there, and it never served.
-            units = [f'daimon-{name}', f'daimon-{name}-relay']
-            if r['steps'] and any((self.t.UNITS / f'{u}.service').exists() for u in units):
+            units = [u for u in (f'daimon-{name}', f'daimon-{name}-relay') if (self.t.UNITS / f'{u}.service').exists()]
+            if r['steps'] and units:
                 if (done := h.deploy('--halt', name, lock=lock)).returncode:  # the next tick ends it
                     raise self.t.Broken(f'what the move of {name} opened did not stop: {done.stdout.strip()[-200:]}')
                 self.t.systemctl('disable', *units)
                 for u in units:
-                    (self.t.UNITS / f'{u}.service').unlink(missing_ok=True)
+                    (self.t.UNITS / f'{u}.service').unlink()
                 self.t.systemctl('daemon-reload')
             (at / 'aborted').mkdir(mode=0o700, exist_ok=True)
             # Each by itself: one that cannot be undone holds back none of the others.
@@ -1305,7 +1305,9 @@ class Moves:
         if not r.get('person', True):  # what opened it is answered in the ledger, to whoever asked: the first word of the new core on it, and on nothing else
             opened = {a['id'] for a in r['asked']}
             return came, int(any(e['emitted_by'] == 'new' and e['obligation']['id'] in opened for e in self.host.flagged('obligations', r['conversation']))), ''
-        first = r.get('dedup') or next(e['dedup'] for e in came if e['kind'] == 'human')
+        # What the person sent to it from the app is no `human` item: the Gateway routed it, and says where it is answered.
+        app = lambda e: ((e['payload'] or {}).get('return') or {}).get('surface') == 'web'  # noqa: E731
+        first = r.get('dedup') or next(e['dedup'] for e in came if e['kind'] == 'human' or app(e))
         # Every part of an answer has the same turn and covers the same: it is known to have arrived when each one is, or somebody settled it. Not
         # one that waits, is on its way or was dismissed.
         parts = self.host.read(core, "SELECT json_extract(d.body, '$.turn'), json_extract(d.body, '$.state.state'), json_extract(d.body, '$.state.action'),"

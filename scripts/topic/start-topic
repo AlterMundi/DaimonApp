@@ -31,6 +31,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+import uuid
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import releases  # noqa: E402
@@ -175,10 +176,15 @@ def tell(at, text):
     surely was not said, and may be with the next start."""
     try:
         value = json.loads((at / 'entry.json').read_text())
+        if 'app_home' in value:
+            sent = releases.say_in_app(value, text, f'start-{uuid.uuid4()}')
+            if not sent:
+                say('it was not said in the app')
+            return sent
         chat, thread = map(int, value['conversation']['id'].split(':'))
         ask = urllib.request.Request(f'{value["telegram"]}/sendMessage', data=json.dumps({'chat_id': chat, 'message_thread_id': thread, 'text': text}).encode(),
                                      headers={'Content-Type': 'application/json'})
-    except (OSError, ValueError, KeyError) as e:
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as e:
         say(f'it was not said in the Topic: {type(e).__name__}')
         return False
     sent, code, _ = releases.send(ask, relay=value['telegram'].startswith('http://127.0.0.1:'))

@@ -192,6 +192,8 @@ class Host:
         self.posted.append(text)
         return 'said', None
 
+    first = {'dedup': 'tg:5', 'at': 1000, 'kind': 'human'}
+
     def flagged(self, what, *args):
         if what == 'owner':
             return {'engine': 'new' if args[0] == '100:9' else 'old'}
@@ -206,7 +208,7 @@ class Host:
             self.given = list(args[1:])
         if what == 'class-stop':
             self.stops.append(args)
-        return {'owners': [[{'id': '100:9'}, {'engine': 'new'}]], 'classes': self.classes, 'journal': [{'dedup': 'tg:5', 'at': 1000, 'kind': 'human'}, *self.journal],
+        return {'owners': [[{'id': '100:9'}, {'engine': 'new'}]], 'classes': self.classes, 'journal': [self.first, *self.journal],
                 'moves': [self.begun], 'obligations': getattr(self, 'obligations', [])}.get(what)
 
     def full(self):
@@ -1209,6 +1211,10 @@ class Which(unittest.TestCase):
         r = self.record(60, **more)
         self.moves.prove(r, {'at': 1000})
         return r['scenario']
+
+    def test_what_the_person_wrote_in_the_app_is_answered_as_any_message_of_theirs(self):
+        self.host.first = {'dedup': 'tg:5', 'at': 1000, 'kind': 'return', 'payload': {'return': {'surface': 'web'}}}
+        self.assertEqual(self.proved(1), 'passed')
 
     def test_one_that_moved_is_well_with_one_answer_and_else_its_class_stops(self):
         self.assertEqual(self.proved(1), 'passed')

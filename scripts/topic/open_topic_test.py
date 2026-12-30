@@ -136,6 +136,41 @@ class Case(unittest.TestCase):
         for secret in ('relay.secret', 'control.secret', 'entry.json.next'):
             self.assertEqual((at / secret).stat().st_mode & 0o777, 0o600)
 
+    def in_the_app(self):
+        """The model of a being with no Telegram: no relay, and the app as its home."""
+        for gone in ('telegram', 'relay_secret'):
+            self.entry.pop(gone, None)
+        self.entry['app_home'] = '100:77001'  # the general, which may be the model itself
+        (self.units / 'daimon-model-relay.service').unlink()
+        (self.units / 'daimon-model.service').write_text(UNIT.replace('After=daimon-model-relay.service\n', '').format(r=self.releases, s=self.model))
+
+    def test_a_topic_of_a_being_with_no_telegram_has_no_relay(self):
+        self.in_the_app()
+        at, host = self.at(), self.host()
+        host.stage('t60', at, NEW('100:60', 'Garden'))
+        self.assertEqual(sorted(p.name for p in at.glob('*.next')), ['daimon-t60.service.next', 'entry.json.next', 'mcp-servers.json.next'])
+        entry = json.loads((at / 'entry.json.next').read_text())
+        self.assertEqual((entry['app_home'], entry['conversation']['id'], 'telegram' in entry), ('100:77001', '100:60', False))
+        self.assertNotIn('18802', entry['status'])
+        self.assertEqual([(at / f).exists() for f in ('relay.env', 'relay.secret', 'control.secret')], [False, False, True])
+        # It is whole with its entry alone.
+        host.units = lambda: {'daimon-t60'}
+        self.assertTrue(host.up('t60'))
+        self.assertEqual(host.running(), set())  # not known here: it has no live entry.json yet
+
+    def test_what_is_said_of_such_a_topic_goes_to_the_app(self):
+        self.in_the_app()
+        host, ran = self.host(), []
+        with mock.patch.object(releases.subprocess, 'run', lambda a, **_: ran.append(a) or mock.Mock(returncode=len(ran) == 2)), \
+                mock.patch.object(releases.urllib.request, 'urlopen', side_effect=AssertionError('Telegram was asked')):
+            left = []
+            self.assertEqual(host.post('100:60', 'It waits', lambda: left.append(1)), ('said', None))
+            self.assertEqual(host.post('100:60', 'It waits'), (None, 60))
+        self.assertEqual(left, [1])
+        flag, store, what, key, home, one, text = ran[0]
+        self.assertEqual((flag, store, what, key, home, text), (f'{self.releases}/core-new/bin/daimon-engine-flag', self.entry['flag_store'], 'say-in-app', '100:60', '100:77001', 'It waits'))
+        self.assertNotEqual(one, ran[1][5])
+
     def test_a_new_topic_on_another_harness_than_the_owner_gives_is_said(self):
         host = self.host()
         host.of_the_owner()

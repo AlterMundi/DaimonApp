@@ -399,6 +399,26 @@ class Answers(unittest.TestCase):
             with self.subTest(left=n), self.assertRaises(releases.Silent):
                 releases.takes('core-old', self.at, 'core-new')
 
+    def test_one_that_cannot_serve_a_being_with_no_telegram_says_so_in_one_sentence(self):
+        """By its own word on the setting, also where it is of before a release said whether a no is for good."""
+        want = 'this being has no Telegram, and core-old cannot serve a being without it'
+        for more in ({}, {'incompatible': True}):
+            no = json.dumps({'ok': False, 'state': 1, 'error': 'bad config: unknown field `app_home`, expected one of `dir`', **more})
+            self.instead = {('core-old', 'takes-over'): lambda no=no: mock.Mock(returncode=1, stdout=no, stderr='')}
+            self.assertEqual(releases.takes('core-old', self.at), (want, 'core-old'))
+            topics = [('t60', self.at), ('t61', self.at)]
+            with mock.patch.object(releases, 'topics', lambda topics=topics: topics), self.assertRaises(SystemExit) as end:
+                serves.use('core-old')
+            self.assertEqual(end.exception.code, f'{want[0].upper()}{want[1:]}\nNothing changed')
+
+    def test_what_a_start_says_of_a_being_with_no_telegram_goes_to_the_app(self):
+        (self.at / 'entry.json').write_text(json.dumps({'conversation': {'id': '100:60'}, 'app_home': '100:1', 'flag_store': '/f'}))
+        ran = []
+        with mock.patch.object(releases.subprocess, 'run', lambda a, **_: ran.append(a) or mock.Mock(returncode=len(ran) - 1)):
+            self.assertEqual([start.tell(self.at, 'It waits') for _ in range(2)], [True, False])
+        self.assertEqual((ran[0][1:5], ran[0][6]), (['/f', 'say-in-app', '100:60', '100:1'], 'It waits'))
+        self.posts.assert_not_called()
+
     def paused(self, *ends):
         """core-new says that everything is paused, to each question until one of `ends` (seconds from now), and then no more."""
         left = [int((releases.time.time() + s) * 1000) for s in ends]

@@ -167,6 +167,9 @@ def use(release):
     with tempfile.TemporaryDirectory(prefix='.reads-', dir=releases.RELEASES) as tmp, concurrent.futures.ThreadPoolExecutor(4) as pool:
         said = pool.map(lambda t: releases.not_taken(release, t[1], tmp=tmp), all_of_them)
         wrong = [f'{name}: {why}' for (name, _), why in zip(all_of_them, said, strict=True) if why]
+    if no := [w for w in wrong if w.endswith(releases.IN_APP.format(release))]:  # of the being, not of each Topic
+        sentence = releases.IN_APP.format(release)
+        wrong = [sentence[0].upper() + sentence[1:], *(w for w in wrong if w not in no)]
     if wrong:
         sys.exit('\n'.join(wrong) + '\nNothing changed')
     stays = {unit: text for name, at in all_of_them for unit, text in releases.half(name, at).items()}
