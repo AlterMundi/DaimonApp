@@ -110,7 +110,14 @@ pub(super) fn claimed_on(conn: &Connection, id: &str) -> Result<()> {
 
 /// Preserve the predecessor's queue classification before startup changes it to
 /// retained_unsent. A reservation or a native receipt excludes automatic recovery.
-pub(super) fn preserve_restart_queue_on(conn: &Connection, writer: &str) -> Result<()> {
+/// What returns to whoever asked (an answer, or the notice that there is none) is
+/// preserved whatever the harness, and with no resident worker too: its sender
+/// holds the receipt already, so nobody else delivers it again.
+pub(super) fn preserve_restart_queue_on(
+    conn: &Connection,
+    writer: &str,
+    recover_resident: bool,
+) -> Result<()> {
     let installed: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='interaction_session_requests' AND type='table')",
         [],
@@ -125,20 +132,25 @@ pub(super) fn preserve_restart_queue_on(conn: &Connection, writer: &str) -> Resu
          JOIN interaction_sources s ON s.id=i.input_id
          WHERE i.instance_id<>?2 AND i.phase='queued'
            AND (
-               (s.channel GLOB 'telegram:*' AND s.update_id IS NOT NULL)
-               OR (s.channel='local-session' AND EXISTS (
-                   SELECT 1 FROM interaction_session_requests r
-                   WHERE r.target_instruction=i.id AND r.human_id=s.human_id
-                     AND r.phase='requested' AND json_extract(r.doc,'$.hold') IS NULL
-               ))
+               (s.channel='local-session-result'
+                -- Codex admission records its bound thread: no attempt yet.
+                AND (json_extract(i.doc,'$.native_thread') IS NULL
+                     OR json_extract(i.doc,'$.native_thread')
+                        =json_extract(i.doc,'$.target_execution.native_session')))
+               OR (?3 AND json_extract(i.doc,'$.target_execution.harness')<>'codex'
+                   AND json_extract(i.doc,'$.native_thread') IS NULL
+                   AND ((s.channel GLOB 'telegram:*' AND s.update_id IS NOT NULL)
+                        OR (s.channel='local-session' AND EXISTS (
+                            SELECT 1 FROM interaction_session_requests r
+                            WHERE r.target_instruction=i.id AND r.human_id=s.human_id
+                              AND r.phase='requested' AND json_extract(r.doc,'$.hold') IS NULL
+                        ))))
            )
-           AND json_extract(i.doc,'$.target_execution.harness')<>'codex'
            AND json_extract(i.doc,'$.local_turn') IS NULL
-           AND json_extract(i.doc,'$.native_thread') IS NULL
            AND json_extract(i.doc,'$.native_turn') IS NULL
            AND json_extract(i.doc,'$.native_muse_command_id') IS NULL
            AND NOT coalesce(json_extract(i.doc,'$.native_input_accepted'), 0)",
-        params![DEFERRED, writer],
+        params![DEFERRED, writer, recover_resident],
     )?;
     Ok(())
 }
@@ -926,7 +938,7 @@ mod tests {
                 "claude",
             ),
             (
-                "other-source",
+                "return",
                 "old",
                 "queued",
                 "local-session-result",
@@ -975,6 +987,46 @@ mod tests {
                 false,
                 "codex",
             ),
+            (
+                "return-codex",
+                "old",
+                "queued",
+                "local-session-result",
+                false,
+                None,
+                false,
+                "codex",
+            ),
+            (
+                "return-reserved",
+                "old",
+                "queued",
+                "local-session-result",
+                false,
+                Some(9),
+                false,
+                "codex",
+            ),
+            (
+                "return-accepted",
+                "old",
+                "queued",
+                "local-session-result",
+                false,
+                None,
+                true,
+                "claude",
+            ),
+            (
+                "return-submitting",
+                "old",
+                "submitting",
+                "local-session-result",
+                false,
+                None,
+                false,
+                "codex",
+            ),
         ] {
             db.execute(
                 "INSERT INTO interaction_instructions VALUES (?1,?1,?2,?3,?4)",
@@ -1010,21 +1062,24 @@ mod tests {
                 ],
             )?;
         }
-        preserve_restart_queue_on(&db, "next")?;
-        preserve_restart_queue_on(&db, "next")?;
-        let mut markers = db.prepare("SELECT key,value FROM bot_state ORDER BY key")?;
-        let rows = markers
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        assert_eq!(
-            rows,
-            vec![
-                (format!("{DEFERRED}queue"), "old".into()),
-                (format!("{DEFERRED}telegram"), "old".into()),
-            ]
-        );
+        for (resident, kept) in [
+            // Without a resident worker, only what returns to whoever asked.
+            (false, &["return", "return-codex"][..]),
+            (true, &["queue", "return", "return-codex", "telegram"][..]),
+        ] {
+            preserve_restart_queue_on(&db, "next", resident)?;
+            preserve_restart_queue_on(&db, "next", resident)?;
+            let mut markers = db.prepare("SELECT key,value FROM bot_state ORDER BY key")?;
+            let rows = markers
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let kept = kept
+                .iter()
+                .map(|id| (format!("{DEFERRED}{id}"), "old".to_string()));
+            assert_eq!(rows, kept.collect::<Vec<_>>());
+        }
         Ok(())
     }
 }

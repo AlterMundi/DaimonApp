@@ -6552,6 +6552,80 @@ mod tests {
         assert!(crate::interaction::portable_handoff_packet(&i, &author).is_ok());
     }
 
+    /// The ledger has the receipt of a return as soon as this store keeps it: one
+    /// that waits to be sent when the Gateway is started again is sent then, once,
+    /// whatever harness serves whoever asked; one that may have been sent is not.
+    #[test]
+    fn a_return_that_waits_is_sent_after_a_restart() {
+        use crate::execution::Harness::{Claude, Codex};
+        for (harness, sent) in [(Codex, false), (Claude, false), (Codex, true)] {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let open =
+                || Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+            let store = open();
+            let (caller, _, parent, mut profile) = paired_codex_handoff_fixture(&store);
+            let rewrite = SessionKey::new(100, Some(10));
+            store
+                .ensure_session(rewrite, 100, &super::super::tests::defaults())
+                .unwrap();
+            let (call, _, _) = store
+                .interaction_session_request_across(
+                    caller.key,
+                    100,
+                    "native-7",
+                    "parent-turn",
+                    &parent.id,
+                    "to-rewrite",
+                    rewrite,
+                    "Check the pull request.",
+                    &Default::default(),
+                    None,
+                    &profile,
+                    None,
+                    None,
+                )
+                .unwrap();
+            store
+                .record_turn_finished(parent.local_turn.unwrap(), "completed", Some("I asked."))
+                .unwrap();
+            profile.targets[0].harness = Some(harness);
+            let applied = store
+                .engine_flag_cross_return(
+                    &call.id,
+                    "event",
+                    false,
+                    "Status.",
+                    "It was cut.",
+                    rewrite,
+                    &profile,
+                    Some(true),
+                )
+                .unwrap();
+            let CrossReturn::Applied(i, _) = applied else {
+                panic!("{applied:?}");
+            };
+            assert_eq!(i.phase, P::Queued);
+            if sent {
+                store
+                    .conn
+                    .lock()
+                    .unwrap()
+                    .execute(
+                        "UPDATE interaction_instructions SET phase='submitting' WHERE id=?1",
+                        [&i.id],
+                    )
+                    .unwrap();
+            }
+            drop(store);
+            let store = open();
+            let again = store.requeue_rollout_originals(100, 16).unwrap();
+            let again = again.iter().map(|r| r.id.as_str()).collect::<Vec<_>>();
+            let due: &[&str] = if sent { &[] } else { &[&i.id] };
+            assert_eq!(again, due, "{harness:?}");
+            assert!(store.requeue_rollout_originals(100, 16).unwrap().is_empty());
+        }
+    }
+
     #[test]
     fn arbiter_topic_cannot_start_requests_or_goal_loops() {
         let file = tempfile::NamedTempFile::new().unwrap();

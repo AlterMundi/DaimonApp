@@ -121,8 +121,11 @@ V36. its last turn was in the Gateway's own harness and the Gateway has it go on
     the other: it opens in the other, with the model chosen for it there, is told of
     its history, which is beside it word for word, and the memory looks for it where
     those of that harness are. One whose transcript is not there does not move, and
-    it says so. One that goes on where it was opens as before.
+    it says so. One that goes on where it was opens there, with its history beside it too.
 V37. the reverse: its last turn was in the other, and the Gateway has it go on in its own.
+V53. it goes on in the same harness, whose session woke by itself after its last turn and said
+    something that no turn of the Gateway has: it is told of it, word for word, and has the
+    whole history beside it. One whose transcript is not there opens too, and is told so.
 V38. with the old engine off, one that never had a turn and that the Gateway has in the
     other harness: with a model of its own that runs on another it does not open, and
     with the right one it opens there, with the model that the Gateway says, and the
@@ -151,6 +154,8 @@ V44. with the old engine off, no `moves`, and new Topics not accepted on the new
 V45. the same with `moves`, whose gate refuses it: its person is told why, once, whoever
     repairs is woken, and a commission by its name is kept and `blocked` with why. Repaired,
     both are done once.
+V52. V11, and the old engine is stopped when it has written down the notice of what was cut
+    and not yet sent it: whoever asked is told once it runs again, once.
 
 usage: j_topic_moves.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> [V1 ...]
 """
@@ -161,6 +166,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 
 from j_topic_open import COMMIT, REPO, cli, host, host_entry, posts, report, run_cases, validate, wait
@@ -1631,7 +1637,7 @@ def v35():
         h.configure(moves={**h.moves, 'only': [f'{x.chat}:61']})
         second = opened(x, h, 61)
         counts = {'lacks': lacks, 'beside_its_toml': (x.j.config.parent / 'adapters').exists(), 'opened': [[o[k] for k in ('harness', 'answers', 'old', 'seeded', 'told_of_it', 'model')] for o in (first, second)]}
-        same = [host_entry.OTHER, 1, 1, True, False, ['fixture-model', 'high']]
+        same = [host_entry.OTHER, 1, 1, True, True, ['fixture-model', 'high']]
         assert counts == {'lacks': True, 'beside_its_toml': False, 'opened': [same, same]}, counts
         report('V35 what belongs to the release of the Gateway is found there, wherever gateway.toml is', counts)
 
@@ -1665,7 +1671,7 @@ def elsewhere(there, last, to, model, title):
                   'orchard': [orchard[k] for k in ('harness', 'model', 'answers', 'old', 'seeded', 'told_of_it', 'enrolled')], 'both_roots': orchard['roots'],
                   'lost': 'there' in lost or 'moves.transcripts' in lost, 'owner': cli(x.store, 'owner', f'{x.chat}:62')['engine'], 'alerts': h.told()}
         assert counts == {**first, 'word_for_word': True, 'names_the_last': [True, True],
-                          'orchard': [last, ['fixture-model', 'high'], 1, 1, True, False, True], 'both_roots': {n: [str(h.native[n])] for n in (to, last)},
+                          'orchard': [last, ['fixture-model', 'high'], 1, 1, True, True, True], 'both_roots': {n: [str(h.native[n])] for n in (to, last)},
                           'lost': True, 'owner': 'old', 'alerts': []}, counts
         report(title, counts)
 
@@ -1676,6 +1682,30 @@ def v36():
 
 def v37():
     elsewhere((61,), host_entry.OTHER, host_entry.HARNESS, ['chosen-there', 'low'], 'V37 the reverse: it opens there with its history')
+
+
+def v53():
+    with moving() as (x, h):
+        topic(x, 60, 'Garden')
+        topic(x, 61, 'Orchard')
+        both(x, h, 60)
+        shutil.copytree((REPO / host_entry.READER).parent, (h.home / 'gateway' / host_entry.READER).parent)
+        shutil.copy(OLD, h.home / 'gateway/telecodex')
+        h.conf['gateway_program'] = str(h.home / 'gateway/telecodex')
+        [(has,)] = x.j.row('SELECT t.assistant_text FROM turns t JOIN sessions s ON s.id=t.session_id WHERE s.thread_id=60')
+        session = last_turn(x, h, 60, host_entry.OTHER, has)
+        # A task in the background ended: the harness woke by itself, and nothing of the Gateway has what it said.
+        host_entry.went_on(next(h.native[host_entry.OTHER].rglob(f'{session}.jsonl')), h.home / 'before', '<task-notification>', 'The pump works again.')
+        h.configure(moves=h.moves)
+        garden, orchard = opened(x, h, 60), opened(x, h, 61)
+        quoted = garden['seed'].partition("that session's own transcript has")[2].partition('---')[0]
+        counts = {'gateway_has_it': x.j.row("SELECT count(*) FROM turns WHERE assistant_text LIKE '%pump works%'")[0][0],
+                  'opened': [[o[k] for k in ('harness', 'answers', 'old', 'seeded', 'told_of_it')] for o in (garden, orchard)],
+                  'quoted': 'The pump works again.' in quoted, 'word_for_word': 'The pump works again.' in (garden['word_for_word'] or ''),
+                  'not_found': ['was not found whole' in o['seed'] for o in (garden, orchard)], 'alerts': h.told()}
+        assert counts == {'gateway_has_it': 0, 'opened': [[host_entry.OTHER, 1, 1, True, True], [host_entry.HARNESS, 1, 1, True, False]],
+                          'quoted': True, 'word_for_word': True, 'not_found': [False, True], 'alerts': []}, counts
+        report('V53 one that goes on in the same harness knows what it said with no turn of the Gateway, and one with no transcript opens and is told so', counts)
 
 
 def v38():
@@ -1891,7 +1921,38 @@ def v45():
         report('V45 with the old engine off, a new Topic that the gate refuses can be asked by its name: whoever asked reads why, and repaired it answers its person and does it once', counts)
 
 
-CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13, 'V14': v14, 'V15': v15, 'V16': v16, 'V17': v17, 'V18': v18, 'V19': v19, 'V20': v20, 'V21': v21, 'V22': v22, 'V23': v23, 'V24': v24, 'V25': v25, 'V26': v26, 'V27': v27, 'V28': v28, 'V29': v29, 'V30': v30, 'V31': v31, 'V32': v32, 'V33': v33, 'V34': v34, 'V35': v35, 'V36': v36, 'V37': v37, 'V38': v38, 'V39': v39, 'V40': v40, 'V41': v41, 'V42': v42, 'V43': v43, 'V44': v44, 'V45': v45}
+def v52():
+    with moving() as (x, h):
+        topic(x, 60, 'Garden')
+        leaves(x)
+        h.configure(moves=h.moves)
+        movable(x, h, 60)
+        notice = lambda: x.j.row("SELECT i.phase FROM interaction_instructions i JOIN interaction_sources s ON s.id = i.input_id WHERE s.channel = 'local-session-result'"  # noqa: E731
+                                 " AND json_extract(i.doc, '$.text') LIKE '%was cut%'")
+        held, go, answers = threading.Event(), threading.Event(), x.j.handle_extra_rpc
+
+        def extra(m, send):  # the session of whoever asked is slow to come back
+            if m.get('method') == 'thread/resume' and m['params'].get('threadId') == 'native-topic-7' and not go.is_set():
+                held.set()
+                go.wait(60)
+                return True
+            return answers(m, send)
+        x.j.handle_extra_rpc = extra
+        x.j.admit('Which word? [fixture:reply=the word is tamarind]', topic=60)
+        wait('the notice is on its way', lambda: held.is_set() and notice(), 180)
+        x.j.stop()
+        on_its_way = [notice(), sql_read(x.store, "SELECT receipt IS NOT NULL FROM obligation_events WHERE event_id LIKE 'moved:cut:%'"), x.old_read('was cut')]
+        go.set()
+        x.j.start()
+        wait('the cut one is told', lambda: x.old_read('was cut'), 60)
+        wait('both answers are back', lambda: x.old_read('they are all lindens') and x.old_read('there are nine trees'), 180)
+        time.sleep(4)
+        counts = {'on_its_way': on_its_way, 'told': x.old_read('was cut'), 'answers': [x.old_read('there are nine trees'), x.old_read('they are all lindens')], 'phase': notice()}
+        assert counts == {'on_its_way': [[('queued',)], [(1,)], 0], 'told': 1, 'answers': [1, 1], 'phase': [('accepted',)]}, counts
+        report('V52 the notice of what was cut is told once, also when the old engine stops before it is sent', counts)
+
+
+CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13, 'V14': v14, 'V15': v15, 'V16': v16, 'V17': v17, 'V18': v18, 'V19': v19, 'V20': v20, 'V21': v21, 'V22': v22, 'V23': v23, 'V24': v24, 'V25': v25, 'V26': v26, 'V27': v27, 'V28': v28, 'V29': v29, 'V30': v30, 'V31': v31, 'V32': v32, 'V33': v33, 'V34': v34, 'V35': v35, 'V36': v36, 'V37': v37, 'V38': v38, 'V39': v39, 'V40': v40, 'V41': v41, 'V42': v42, 'V43': v43, 'V44': v44, 'V45': v45, 'V52': v52}
 
 if __name__ == '__main__':
-    run_cases(CASES, 2)
+    run_cases(CASES | {'V53': v53}, 2)
