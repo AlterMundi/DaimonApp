@@ -144,6 +144,9 @@ pub(crate) enum Only {
     Always,
     /// Not if one of these is there: the same words, shown while the turn ran.
     Without(Vec<String>),
+    /// Not if the Gateway already shows this message of the app here, as it
+    /// does with what was said by voice.
+    Unless(String),
     /// Only if this one is there: the end of a turn that was told to run. The
     /// same row comes later as `Always` when the turn has something to show.
     With(String),
@@ -244,6 +247,24 @@ pub(crate) fn stamp(ms: u64) -> String {
     format!("{}Z", full.get(..23).unwrap_or(&full))
 }
 
+/// What the app calls a message that `human` wrote in it, and the field that
+/// says it: the app's own id, or that of the instruction the Gateway made of it
+/// for the Topic that was selected. None for what anybody else wrote.
+fn asked_in_app<'a>(
+    o: &'a daimon_core::observe::OriginalView,
+    human: &str,
+) -> Option<(&'static str, &'a str)> {
+    if !matches!(&o.author, Author::Human { id } if id.0 == human) {
+        return None;
+    }
+    let (door, id) = o.dedup.as_deref()?.split_once(':')?;
+    match door {
+        "web" => Some(("event_id", id)),
+        "instruction" => Some(("instruction", id)),
+        _ => None,
+    }
+}
+
 /// The phase name the app's stream reader knows for a core outcome.
 fn phase(outcome: &str) -> &str {
     match outcome {
@@ -335,16 +356,22 @@ fn peers(o: &OriginalView, home: &str) -> Vec<Row> {
 /// projected: no module, session or consultation original, no return to a
 /// conversation, no part for another human, no turn that serves only those
 /// (#1849 review).
+///
+/// `in_app`: the being is only in the app, where what the person wrote is
+/// part of the conversation as in a topic. One that is on Telegram too leaves
+/// that to the Gateway.
 pub(crate) fn rows(
     obs: &Observation,
     home: &str,
     space: &str,
     human: &str,
     now: Timestamp,
+    in_app: bool,
 ) -> Vec<Row> {
     let mut out = Vec::new();
     let mut received = std::collections::HashMap::new();
     let mut seen_turns = HashSet::new();
+    let mut of_app = HashSet::new();
     for o in &obs.originals {
         // A person's message in the topic itself: everyone there saw it.
         // On Matrix, a member of the tribe: never the paired human, whatever
@@ -358,7 +385,12 @@ pub(crate) fn rows(
         if matches!(&o.author, Author::Module { name } if name == PEER_MESSAGES) {
             out.extend(peers(o, home));
         }
-        if !posted {
+        let asked = (in_app && o.surface == Surface::Web)
+            .then(|| asked_in_app(o, human))
+            .flatten();
+        if asked.is_some() {
+            of_app.extend(o.attempts.iter().map(|a| &a.turn));
+        } else if !posted {
             continue;
         }
         let at = o.receipts.reception.0;
@@ -380,6 +412,19 @@ pub(crate) fn rows(
             (doc["channel"], doc["role"]) = ("matrix".into(), "peer".into());
             doc["author"] = TRIBE_MEMBER.into();
         }
+        // What the app calls it is in every row of it.
+        let of = |mut doc: Value| {
+            if let Some((name, id)) = &asked {
+                doc[*name] = (*id).into();
+            }
+            doc
+        };
+        let mut only = Only::Always;
+        if let Some((_, id)) = &asked {
+            doc["channel"] = "conversation".into();
+            doc = of(doc);
+            only = Only::Unless((*id).to_owned());
+        }
         let files = o.attachments.iter();
         let files = files.map(|f| (&f.name, &f.media_type, f.bytes, &f.digest));
         // The note of a kept file is for the model, and the file is listed.
@@ -390,16 +435,20 @@ pub(crate) fn rows(
                 .map_or(said, |(words, _)| words);
         }
         let (text, whole) = message(said, files, &mut doc);
-        out.push(Row {
-            kind: "original",
-            source: "core_originals",
-            key: o.id.0.clone(),
-            at,
-            text,
-            whole,
-            doc,
-            only: Only::Always,
-        });
+        // What was sent on to this Topic is here already: the Gateway shows it
+        // under the Topic it was sent to.
+        if !matches!(asked, Some(("instruction", _))) {
+            out.push(Row {
+                kind: "original",
+                source: "core_originals",
+                key: o.id.0.clone(),
+                at,
+                text,
+                whole,
+                doc,
+                only,
+            });
+        }
         seen_turns.extend(o.attempts.iter().map(|a| a.turn.clone()));
         // Every attempt keeps its own rows: a retry in a later turn is a new
         // status of the original, never the earlier turn's again.
@@ -413,7 +462,7 @@ pub(crate) fn rows(
                 at: t.0,
                 text: None,
                 whole: None,
-                doc: json!({"input_id": o.id.0, "native_accepted": true, "local_turn": turn}),
+                doc: of(json!({"input_id": o.id.0, "native_accepted": true, "local_turn": turn})),
                 only: Only::Always,
             });
         }
@@ -428,8 +477,8 @@ pub(crate) fn rows(
             let Some((hand, last)) = by_hand(obs, &o.id) else {
                 continue;
             };
-            let mut doc = json!({"input_id": o.id.0, "phase": "uncertain", "local_turn": turn,
-                "by_hand": hand});
+            let mut doc = of(json!({"input_id": o.id.0, "phase": "uncertain",
+                "local_turn": turn, "by_hand": hand}));
             if hand == "settled" {
                 (doc["phase"], doc["published"]) = (name.into(), true.into());
             }
@@ -458,11 +507,11 @@ pub(crate) fn rows(
             at,
             text: None,
             whole: None,
-            doc: if name == "answered" {
+            doc: of(if name == "answered" {
                 json!({"input_id": o.id.0, "phase": name, "local_turn": turn, "published": true})
             } else {
                 json!({"input_id": o.id.0, "phase": name, "local_turn": turn})
-            },
+            }),
             only: Only::Always,
         });
     }
@@ -551,7 +600,8 @@ pub(crate) fn rows(
         // A step of the goal is this conversation's own, and is told while it
         // runs though nothing of it was shown yet. The end of any turn that has
         // nothing to show is told only if it was told to run.
-        let shown = seen_turns.contains(&t.id);
+        let asked = of_app.contains(&t.id);
+        let shown = asked || seen_turns.contains(&t.id);
         let status = turn_status(&t.state, t.result.as_ref());
         if !shown && !t.continuation && status == "running" {
             continue;
@@ -569,7 +619,7 @@ pub(crate) fn rows(
         }
         if status != "running" {
             let ended = (answered.get(&t.id).copied())
-                .or(t.finished_at.filter(|_| !shown).map(|at| at.0))
+                .or(t.finished_at.filter(|_| asked || !shown).map(|at| at.0))
                 .unwrap_or(started)
                 .max(started);
             statuses.push((status, ended));
@@ -814,6 +864,15 @@ impl Writer {
                 let write = match &r.only {
                     Only::Always => true,
                     Only::With(key) => has(key)?,
+                    Only::Unless(id) => !tx
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM integrator_stream
+                             WHERE session_id=?1 AND kind='original'
+                             AND source='conversation_inputs' AND source_key=?2)",
+                            params![session, id],
+                            |x| x.get::<_, bool>(0),
+                        )
+                        .map_err(failed)?,
                     Only::Without(keys) => {
                         let mut none = true;
                         for key in keys {
@@ -976,6 +1035,7 @@ pub(crate) fn run(
     let mut seen = wake.seen();
     let mut after = None;
     let human = writer.human.to_string();
+    let in_app = config.app_home.is_some();
     let mut from = None;
     loop {
         let Ok(point) = switch.ready(handle, || writer.told()) else {
@@ -994,7 +1054,7 @@ pub(crate) fn run(
         let told = call(handle, move |core, now| {
             news(core, after).map(|(at, mut obs)| {
                 start.keep(&mut obs);
-                (at, rows(&obs, &h, &s, &p, now))
+                (at, rows(&obs, &h, &s, &p, now, in_app))
             })
         });
         if let Some(Some((_, rows))) = &told {

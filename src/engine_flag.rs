@@ -392,6 +392,21 @@ impl EngineFlag {
         Ok(())
     }
 
+    /// The number of a topic of a being with no Telegram, `wanted` by this
+    /// name: one counter with the entries of the new engine, that also give
+    /// some. `highest`: the last that this Gateway knows. `None`: no flag, and
+    /// nobody else gives any.
+    pub(crate) fn local_topic(&self, chat: i64, wanted: &str, highest: i64) -> Result<Option<i64>> {
+        let given = self.with(|s| s.local_topic(chat, wanted, Some(highest)))?;
+        Ok(given.flatten())
+    }
+
+    /// Says to the new engine up to which number this Gateway knows topics.
+    pub(crate) fn local_topics_until(&self, chat: i64, highest: i64) -> Result<()> {
+        self.with(|s| s.local_topics_until(chat, highest))?;
+        Ok(())
+    }
+
     /// [`Self::born_there`] of one that was opened while the new engine did not
     /// take it, with this engine switched off: what waits there goes with it.
     /// False when this engine served anything of it, a move of it began, or the
@@ -610,6 +625,13 @@ impl EngineFlag {
             })?
             .flatten();
         Ok(begun.is_some())
+    }
+
+    /// Whether the next message to the conversation may begin its move
+    /// ([`Self::moves_by_message`]), whatever runs in it now.
+    pub(crate) fn may_move(&self, k: SessionKey) -> Result<bool> {
+        Ok(self.waits_for_new_topics()
+            && self.with(|s| s.moves_now(&key(k), now()))?.unwrap_or(false))
     }
 
     /// What this person said, or other conversations commissioned, to

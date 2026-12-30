@@ -261,6 +261,26 @@ impl Crossing {
         ))
     }
 
+    /// Why the release that is wanted is not to come: this being is only in the
+    /// app, and it does not say that it serves such a one, by its number. Until
+    /// it says one, it is not known, and this one goes on.
+    fn only_in_app(&self) -> Option<String> {
+        let body = std::fs::read(&self.config).ok()?;
+        let config: Value = serde_json::from_slice(&body).ok()?;
+        config.get("app_home").filter(|home| !home.is_null())?;
+        let of = self.current().filter(|(to, _)| *to != self.own)?;
+        let to = name(&of.0);
+        match self.state_of(of) {
+            Some(n) if n >= u64::from(rollback::APP_HOME) => None,
+            Some(_) => Some(format!(
+                "this being has no Telegram, and {to} cannot serve a being without it: it stays on this release"
+            )),
+            None => Some(format!(
+                "this being has no Telegram, and {to} has not said yet whether it can serve it"
+            )),
+        }
+    }
+
     /// Which stores that release reads, by its own word ([`STATE`]). It is
     /// asked apart from the core, once each time that `current` is set, and
     /// again some time after it did not say.
@@ -485,7 +505,9 @@ impl daimon_core::Successor for Crossing {
 
     fn waits(&self, resumed: Option<Order>) -> Option<String> {
         let reads = (intake().0 > 0).then(|| "a file that came is being read".into());
-        reads.or_else(|| self.paused(resumed))
+        reads
+            .or_else(|| self.only_in_app())
+            .or_else(|| self.paused(resumed))
     }
 
     fn closes(&self) -> bool {

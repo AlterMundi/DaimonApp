@@ -3,6 +3,8 @@
 //! never for somebody else, and never what the person paused or stopped.
 
 mod common;
+#[path = "common/place.rs"]
+mod place;
 
 use common::{Sim, c, caps, config, human};
 use daimon_core::contract::{
@@ -13,8 +15,8 @@ use daimon_core::engine::{HumanGoal, Incoming};
 use daimon_core::events::EventKind;
 use daimon_core::ids::{HumanId, OriginalId, RequestId, SessionId, Timestamp, TurnId};
 use daimon_core::model::{
-    Audience, Author, ConsultScope, Consultation, GoalStatus, InputKind, PersonAsked, Phase,
-    Report, ReportState, ReturnAddress, Surface, Visibility, WakeClass, WordsOf,
+    Audience, Author, ConsultScope, Consultation, DeliveryKind, GoalStatus, InputKind, PersonAsked,
+    Phase, Report, ReportState, ReturnAddress, Surface, Visibility, WakeClass, WordsOf,
 };
 use daimon_core::provenance::{Born, Provenance};
 use daimon_core::{CoreConfig, Store};
@@ -80,8 +82,19 @@ fn take_from(
     author: Author,
     person: Option<&PersonAsked>,
 ) -> OriginalId {
+    take_in(s, "c1", n, change, author, person)
+}
+
+fn take_in(
+    s: &mut Sim,
+    conversation: &str,
+    n: u32,
+    change: &TopicGoalChange,
+    author: Author,
+    person: Option<&PersonAsked>,
+) -> OriginalId {
     let incoming = Incoming {
-        conversation: c("c1"),
+        conversation: c(conversation),
         author,
         surface: Surface::Internal,
         kind: InputKind::Text,
@@ -1027,5 +1040,72 @@ fn a_later_pause_of_theirs_holds() {
         let said = report(&s, &o);
         assert!(said.text.contains("after they asked"), "{}", said.text);
         assert_eq!(s.core.goal(&c("c1")).unwrap().status, GoalStatus::Paused);
+    }
+}
+
+/// A being that is only in the app has one place for all its conversations:
+/// what one of them shows on its own goes there, and not to its own key, where
+/// nobody would see it.
+#[test]
+fn without_telegram_it_is_shown_in_the_one_place_of_the_app() {
+    let config = CoreConfig {
+        app_home: Some("100:1".into()),
+        ..config()
+    };
+    let mut s = Sim::with(config, Store::memory().unwrap(), caps());
+    s.conversation("c1", "alpha");
+    let t = s.t();
+    s.core.set_home_surface(t, &c("c1"), Surface::Web).unwrap();
+    s.drain();
+    take(&mut s, 1, &set("ship it"));
+    let shown: Vec<_> = (s.obs().deliveries.iter())
+        .map(|d| (d.destination.surface, d.destination.conversation.clone()))
+        .collect();
+    assert_eq!(shown, [(Surface::Web, "100:1".to_string())]);
+}
+
+/// So does what that goal makes: nobody has written there, and its text and its
+/// file have the app's one place. What a person wrote from keeps its own.
+#[test]
+fn without_telegram_a_goal_that_nobody_wrote_to_gives_its_answers_in_the_app() {
+    for written in [false, true] {
+        let mut p = place::place_of(caps(), false, |config| {
+            config.app_home = Some("100:1".into());
+        });
+        let t = p.s.t();
+        p.s.core.set_home_surface(t, &c("a"), Surface::Web).unwrap();
+        p.s.drain();
+        if written {
+            p.run(place::done("before", Vec::new()));
+        }
+        take_in(&mut p.s, "a", 1, &set("ship it"), alpha(), None);
+        let had = p.s.obs().deliveries.len();
+        // After a turn, the time that the hook of its harness has to ask first.
+        p.s.advance(2_000);
+        let turn = p.s.take_core_continuation(&p.sid);
+        let turn = turn.unwrap_or_else(|| panic!("written: {written}, {:?}", p.s.sent));
+        let file = place::file_at(&p.ws().join("report.txt"), b"a report");
+        p.s.outcome(
+            &p.sid,
+            &turn,
+            place::done("The first part is done.", vec![file]),
+        );
+        let new: Vec<_> = (p.s.obs().deliveries.into_iter().skip(had))
+            .map(|d| (d.kind, d.destination))
+            .collect();
+        let place = ReturnAddress {
+            surface: if written {
+                Surface::Telegram
+            } else {
+                Surface::Web
+            },
+            conversation: if written { "a@Telegram" } else { "100:1" }.into(),
+            message: None,
+        };
+        assert_eq!(
+            new,
+            [DeliveryKind::Answer, DeliveryKind::File].map(|k| (k, place.clone())),
+            "written: {written}"
+        );
     }
 }

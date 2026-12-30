@@ -61,13 +61,15 @@ pub(crate) fn check(config: &Config) -> Result<(), String> {
     }
     if let Some(file) = &config.human_identity {
         let human = described(file)?;
-        let telegram = human
-            .identifiers
-            .iter()
-            .any(|c| c.client == "telegram" && c.id == config.human);
-        if !telegram {
+        let client = if config.app_home.is_some() {
+            "web"
+        } else {
+            "telegram"
+        };
+        let given = (human.identifiers.iter()).any(|c| c.client == client && c.id == config.human);
+        if !given {
             eprintln!(
-                "daimon-entry: the human identity {} does not give the paired human's telegram identifier {}: their Telegram messages are said to be from someone not known",
+                "daimon-entry: the human identity {} does not give the paired human's {client} identifier {}: their {client} messages are said to be from someone not known",
                 file.display(),
                 config.human
             );
@@ -83,6 +85,7 @@ fn paired(config: &Config) -> Option<Box<PairedHuman>> {
     let Some(file) = &config.human_identity else {
         let identifiers = ["telegram", "web", "matrix"]
             .into_iter()
+            .filter(|client| *client != "telegram" || config.app_home.is_none())
             .map(|client| ClientIdentifier {
                 client: client.into(),
                 id: config.human.clone(),
@@ -102,6 +105,15 @@ fn paired(config: &Config) -> Option<Box<PairedHuman>> {
             None
         }
     }
+}
+
+/// How a publication names the paired human: `human:CLIENT:ID`.
+pub(crate) fn references(config: &Config) -> Vec<String> {
+    let human = paired(config).map(|human| human.identifiers);
+    let known = human.into_iter().flatten();
+    known
+        .map(|c| format!("human:{}:{}", c.client, c.id))
+        .collect()
 }
 
 /// Each described human, read once and kept: the start validates it, and

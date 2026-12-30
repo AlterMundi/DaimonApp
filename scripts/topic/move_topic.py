@@ -88,6 +88,9 @@ import threading
 import time
 import tomllib
 import typing
+import uuid
+
+import releases
 
 from owed import owed
 
@@ -744,7 +747,7 @@ class Moves:
             if self.host.wake(dedup, (
                 f'[Topic that does not open · t{key.split(":")[1]}]\nAttribution: open_topic.py, which moves the Topics of this host to the new core. This is not human speech, and this text was not sent to the person.\n\n'
                 f'The old engine is switched off, {"the person wrote in" if person else "another conversation commissioned something to"} the Topic {key}, and it does not open on the new core: {why}\n\n'
-                f'Nothing of it changed, and {"what the person wrote is kept in the journal. They read" if person else "the commission is kept. Whoever asked reads"} that it did not open. {again}')[:3500], self.known['repairs']):
+                f'Nothing of it changed, and {"what the person wrote is kept in the journal. " + ("The app tells them" if self.in_app(key) else "They read") if person else "the commission is kept. Whoever asked reads"} that it did not open. {again}')[:3500], self.known['repairs']):
                 called.append(dedup)
             self.keep(r)
 
@@ -1106,7 +1109,7 @@ class Moves:
     @contextlib.contextmanager
     def slow(self, m, at):
         """While it moves: one sentence in the Topic, SLOW seconds after its message came. The bot says it, not the core: it is no answer to it."""
-        over, told = threading.Event(), at / f'handover-{m["id"]}.told'
+        over, told, app = threading.Event(), at / f'handover-{m["id"]}.told', self.in_app(m['conversation'])
 
         def says():
             wait = m['at'] / 1000 + SLOW - time.time()
@@ -1114,11 +1117,12 @@ class Moves:
                 try:
                     if next(n['state'] for n in self.host.flagged('moves') if n['id'] == m['id']) in ('flipped', 'released', 'aborted'):
                         return
-                    told.touch(exist_ok=False)  # before it is said: never twice
-                    end, wait = self.host.post(m['conversation'], MOVING.get(self.language, MOVING['en']))
+                    if not app:
+                        told.touch(exist_ok=False)  # before it is said: never twice. In the app its id does it
+                    end, wait = self.host.post(m['conversation'], MOVING.get(self.language, MOVING['en']), lambda: None, f'move-{m["id"]}-slow')
                     if end or wait is None:
                         return
-                    told.unlink()  # Telegram takes nothing now
+                    told.unlink(missing_ok=True)  # Telegram takes nothing now
                 except (OSError, self.t.Broken, subprocess.SubprocessError, StopIteration):
                     return
         teller = threading.Thread(target=says)
@@ -1153,7 +1157,9 @@ class Moves:
             harness, model, crosses = self.opens(key, last)
             seed, bundle = at / 'seed/move.md', at / f'handover-{id}.json.gz'
             seed.parent.mkdir(mode=0o700, exist_ok=True)
-            self.step(r, 'report')
+            # Written before they are there: an abort takes away the ones of this move, and none of before.
+            made = [f for f in ('control.secret',) if releases.in_app(model.entry) and not (at / f).exists()]
+            self.step(r, 'report', made=made)
             h.stage(name, at, {'conversation': key, 'name': r['name'], 'opened': []}, model, {'bundle': str(bundle), 'seed_file': str(seed), 'left': self.language})
             if asleep:  # beside the bundle: `entry.json` outlives the move, and an earlier release refuses there what it does not know
                 self.t.private(at / f'handover-{id}.asleep.json', json.dumps({'closed': 'moves.stay'} if r.get('closed') else {}))
@@ -1275,13 +1281,13 @@ class Moves:
             withdrawn = now['reason'] == WITHDRAWN
             r['why'] = now['reason'] if withdrawn else r['why'] or now['reason']
             # Only what this move put there, and it never served.
-            units = [f'daimon-{name}', f'daimon-{name}-relay']
-            if r['steps'] and any((self.t.UNITS / f'{u}.service').exists() for u in units):
+            units = [u for u in (f'daimon-{name}', f'daimon-{name}-relay') if (self.t.UNITS / f'{u}.service').exists()]
+            if r['steps'] and units:
                 if (done := h.deploy('--halt', name, lock=lock)).returncode:  # the next tick ends it
                     raise self.t.Broken(f'what the move of {name} opened did not stop: {done.stdout.strip()[-200:]}')
                 self.t.systemctl('disable', *units)
                 for u in units:
-                    (self.t.UNITS / f'{u}.service').unlink(missing_ok=True)
+                    (self.t.UNITS / f'{u}.service').unlink()
                 self.t.systemctl('daemon-reload')
             (at / 'aborted').mkdir(mode=0o700, exist_ok=True)
             # Each by itself: one that cannot be undone holds back none of the others.
@@ -1297,6 +1303,8 @@ class Moves:
             for path in [at / 'core', at / 'release.json', at / 'entry.json', at / 'pending.json', at / 'mcp-servers.json', at / 'projects.json', at / 'seed/move.md', *at.glob('*.next'), *at.glob('handover-*')]:
                 if path.exists() and not path.name.endswith('.closed.json'):
                     self.puts_away(path, at / 'aborted')
+            for f in r.get('made', ()):
+                (at / f).unlink(missing_ok=True)
             r.update(state='aborted', ended=int(time.time()), silent=r.get('silent') or withdrawn or now['reason'] == 'human stop')
             print(f'{name}: not moved: {r["why"]}')
         else:
@@ -1472,11 +1480,20 @@ class Moves:
                 f'the message is answered then, once. {others}'.rstrip())
 
     def say(self, r, what, texts):
-        """Each text once; one that Telegram does not take now, on a later tick."""
+        """Each text once; one that Telegram does not take now, on a later tick. In the app each has its id and its words kept before it is given: one that
+        was cut there is given again as it was, and is the same one."""
         said = r['said'].setdefault(what, {'next': 0, 'n': 0, 'refused': 0})
+        app = self.in_app(r['conversation'])
         while said['n'] < len(texts) and time.time() >= said['next'] and said['refused'] < self.t.POSTS:
-            end, wait = self.host.post(r['conversation'], texts[said['n']])
+            text, id = texts[said['n']], None
+            if app:
+                if 'gives' not in said:
+                    said['gives'] = [f'move-{uuid.uuid4()}', text]
+                    self.keep(r)
+                id, text = said['gives']
+            end, wait = self.host.post(r['conversation'], text, lambda: None, id)
             if end:
+                said.pop('gives', None)
                 said['n'] += 1
                 if end == 'unknown':  # it may have arrived: not sent again, and no text says that it was read
                     said['unknown'] = said.get('unknown', 0) + 1
@@ -1484,6 +1501,10 @@ class Moves:
                 said['refused'] += wait is None
                 said['next'] = int(time.time() + (wait or self.t.AGAIN))
             self.keep(r)
+
+    def in_app(self, key):
+        """Whether this Topic has its person only in the app."""
+        return releases.in_app(self.host.home(key))
 
     def answers(self, r, m):
         """(what came since it moved, how many answers of the new core what moved it has, and '' when every part of
@@ -1493,13 +1514,19 @@ class Moves:
         if not r.get('person', True):  # what opened it is answered in the ledger, to whoever asked: the first word of the new core on it, and on nothing else
             opened = {a['id'] for a in r['asked']}
             return came, int(any(e['emitted_by'] == 'new' and e['obligation']['id'] in opened for e in self.host.flagged('obligations', r['conversation']))), ''
-        first = r.get('dedup') or next(e['dedup'] for e in came if e['kind'] == 'human')
+        # What the person sent to it from the app is no `human` item: the Gateway routed it, and says where it is answered.
+        app = lambda e: ((e['payload'] or {}).get('return') or {}).get('surface') == 'web'  # noqa: E731
+        first = r.get('dedup') or next(e['dedup'] for e in came if e['kind'] == 'human' or app(e))
+        # Where the core hands a part to the Gateway for the app, it is published once that has it; it arrived when the Gateway says that the app shows it.
         # Every part of an answer has the same turn and covers the same: it is known to have arrived when each one is, or somebody settled it. Not
         # one that waits, is on its way or was dismissed.
-        parts = self.host.read(core, "SELECT json_extract(d.body, '$.turn'), json_extract(d.body, '$.state.state'), json_extract(d.body, '$.state.action'),"
+        parts = self.host.read(core, "SELECT d.id, json_extract(d.body, '$.destination.surface'), json_extract(d.body, '$.turn'), json_extract(d.body, '$.state.state'), json_extract(d.body, '$.state.action'),"
                                  " (SELECT json_extract(t.body, '$.state.result.result') FROM docs t WHERE t.kind = 'turn' AND t.id = json_extract(d.body, '$.turn')) = 'completed'"
                                  " FROM docs d WHERE d.kind = 'delivery' AND json_extract(d.body, '$.kind') IN ('answer', 'file') AND EXISTS(SELECT 1 FROM json_each(d.body, '$.covers') c"
                                  " WHERE c.value IN (SELECT id FROM docs WHERE kind = 'original' AND json_extract(body, '$.dedup') = ?))", first)  # not a join: over a long history it takes minutes, and every tick waits
+        receipts = releases.receipts(self.host.flag[1], r['conversation']) if any(surface == 'web' for _, surface, *_ in parts) else {}
+        seen = lambda id: 'published' if releases.shown(it := receipts.get(id, '')) else 'sending' if it is None else 'not shown'  # noqa: E731
+        parts = [(turn, seen(id) if (surface, state) == ('web', 'published') else state, *rest) for id, surface, turn, state, *rest in parts]
         arrived = lambda state, action: state == 'published' or state == 'resolved' and action == 'settled'  # noqa: E731
         turns = {turn for turn, state, action, completed in parts if completed or arrived(state, action)}
         left = {state for turn, state, action, _ in parts if turn in turns and not arrived(state, action)}

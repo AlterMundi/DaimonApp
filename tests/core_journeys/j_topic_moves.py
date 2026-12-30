@@ -1424,11 +1424,15 @@ def obligation(x, commission):
     return sql_read(x.store, f"SELECT id, state FROM obligations WHERE json_extract(author, '$.consultation') = '{commission}'")
 
 
+def events_of(x, commission):
+    """All that was told of it, as it came: [(event, body)]."""
+    [(id, _)] = obligation(x, commission)
+    return [(e, json.loads(b)) for e, b in sql_read(x.store, f"SELECT event_id, body FROM obligation_events WHERE obligation = '{id}' ORDER BY emitted_at")]
+
+
 def told(x, commission):
     """What whoever opens the Topics told of it: [(blocked, text)]."""
-    [(id, _)] = obligation(x, commission)
-    return [(b.get('report') == {'state': 'blocked'}, b['text']) for e, b in sql_read(x.store, f"SELECT event_id, body FROM obligation_events WHERE obligation = '{id}' ORDER BY emitted_at")
-            if ':opener:' in e for b in [json.loads(b)]]
+    return [(b.get('report') == {'state': 'blocked'}, b['text']) for e, b in events_of(x, commission) if ':opener:' in e]
 
 
 def stands(x, commission):
@@ -1540,7 +1544,7 @@ def v33():
         time.sleep(5)
         counts = {'first': first, 'tried': tried, 'kept': kept, 'told': [b for b, _ in told(x, roses)], 'state': stands(x, roses), 'ran': ran(h, 60, 'roses'), 'opened': len(posts(x, 60, OPENED)),
                   'shut': len(posts(x, 60, 'I could not open')), 'woken': x.harness_read('another conversation commissioned something to') >= 1, 'withdrawn': events(x, 61), 'old_turns': turns(x, since)}
-        assert counts == {'first': [False, True, 'asked'], 'tried': 2, 'kept': 'retained_unsent', 'told': [False, True], 'state': 'done', 'ran': 1, 'opened': 1, 'shut': 0, 'woken': True, 'withdrawn': [], 'old_turns': 0}, counts
+        assert counts == {'first': [False, True, 'asked'], 'tried': 2, 'kept': 'retained_unsent', 'told': [False, True], 'state': 'done', 'ran': 1, 'opened': 1, 'shut': 0, 'woken': True, 'withdrawn': [], 'old_turns': 0}, (counts, [(e, b.get('text')) for e, b in events_of(x, roses)], stands(x, roses))
         report('V33 a move that a commission began and fails is tried again so many times, whoever asked reads it, and repaired it is done once', counts)
 
 

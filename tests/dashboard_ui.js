@@ -308,6 +308,11 @@ const hung = (options) => new Promise((resolve, reject) => {
       ["recovered", state(true), true], ["an old observation", state(true, 60), false], ["a fresh one", state(true), true]])
       assert.deepEqual(await read(next), [!offered, offered], `${name}: ${page.nodes.get("#feedback").textContent}`);
     assert.equal(page.nodes.get("#feedback").textContent, "");
+    // A daimon with no Telegram is told so in its conversation.
+    const words = () => page.nodes.get("#stop-all").textContent;
+    assert.doesNotMatch(String(words()), /in the conversation/);
+    vm.runInContext('offerStop({ global_stop: true, stop_in_app: true })', page.context);
+    assert.match(words(), /Send \/stop all in the conversation/);
     // Back after a while: not offered while the state is being read again.
     vm.runInContext("snapshot.observed_at -= 60", page.context);
     let release; answer = () => new Promise((done) => { release = () => done(state(true)()); });

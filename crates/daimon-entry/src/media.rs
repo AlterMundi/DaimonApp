@@ -1184,7 +1184,9 @@ impl Reader {
         if b.bytes > most {
             return Err(large());
         }
-        let url = format!("{}/downloadFile", self.config.telegram);
+        let relay = self.config.telegram.as_deref();
+        let relay = relay.ok_or("this being has no Telegram")?;
+        let url = format!("{relay}/downloadFile");
         let ask = json!({ "file_id": b.file_id }).to_string();
         // The relay gives files only to who has the same secret.
         let secret = self.config.relay_secret.as_deref().map(secret).transpose();

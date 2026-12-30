@@ -1,7 +1,9 @@
 //! `/stop all`: the person pauses every conversation of this host for a time
 //! (ruling of 26 December 2026; it replaces the Stop of everything of #1454
 //! and #1544). This is the only place that orders or ends one, and only by the
-//! person's own message as Telegram itself gave it. Here one row is written,
+//! person's own message as Telegram itself gave it; for a being with no
+//! Telegram, as their own session of the app gave it, which is all the word
+//! there is of them. Here one row is written,
 //! who and until when; each entry reads it and applies it to its conversation
 //! (`crates/daimon-entry/src/pause.rs`), and it ends by its date, also with
 //! nobody here.
@@ -55,12 +57,18 @@ fn exact(text: &str, bot: Option<&str>) -> bool {
         && of.is_none_or(ours)
 }
 
-/// Whether a message of the app asks for it: there nobody can tell that the
-/// person wrote it, so it is told where to send it.
+/// Whether a message of the app asks for it.
 pub(super) fn typed_in_app(command: Option<&(String, String)>) -> bool {
     command.is_some_and(|(name, args)| read(name, args).is_some())
 }
 
+/// Whether the app is where the person orders it: only for a being with no
+/// Telegram, which has no better word that it is they.
+pub(super) fn ordered_in_app(shared: &AppShared) -> bool {
+    !shared.config.telegram.enabled
+}
+
+/// What a being with Telegram says to one: where to send it.
 pub(super) fn in_app_text(shared: &AppShared) -> &'static str {
     if silence::spanish(shared) {
         "Para parar todo, o seguir, mandá /stop all o /resume all por Telegram: desde acá no puedo comprobar que sos vos. No cambié nada."
@@ -77,6 +85,78 @@ struct Kept {
     /// The last one whose outcome was told, or that was not of this Gateway
     /// and was told as such.
     told: Option<String>,
+    /// When the last order of the app came.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    app: Option<u64>,
+}
+
+/// One order of the app, kept for good by the app's own id: sent again, however
+/// late, it is the same one.
+#[derive(Debug, Serialize, Deserialize)]
+struct InApp {
+    /// When it came first.
+    at: u64,
+    text: String,
+}
+
+/// One order of the app is decided at a time.
+static IN_APP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// One message of the person that orders something.
+struct Sent {
+    /// The row's id, if it makes one.
+    id: String,
+    /// When they sent it, in milliseconds.
+    at: Option<u64>,
+    /// Which of those of one moment it is.
+    number: u64,
+    /// The topic of their private chat where they wrote it, if there.
+    thread: Option<i64>,
+}
+
+impl Sent {
+    fn in_telegram(update: &Update, human: i64) -> Self {
+        let message = update.message.as_ref();
+        let at = message.and_then(|m| m.date);
+        let at = at.and_then(|at| u64::try_from(at).ok());
+        let thread = message.and_then(|m| asked_in_private(human, m));
+        Self {
+            id: format!("tg:{}", update.update_id),
+            at: at.map(|at| at.saturating_mul(1000)),
+            number: u64::try_from(update.update_id).unwrap_or_default(),
+            thread: thread.flatten(),
+        }
+    }
+
+    fn in_app(shared: &AppShared, id: &str, text: &str) -> Result<Self> {
+        let by_id = format!("{KEPT}:app:{id}");
+        let known = shared.store.bot_state_value(&by_id)?;
+        let at = if let Some(known) = known {
+            let known: InApp = serde_json::from_str(&known)?;
+            anyhow::ensure!(
+                known.text == text,
+                "Original conversation input identity is immutable"
+            );
+            known.at
+        } else {
+            // Each after the one before it, also within a millisecond.
+            let mut kept = kept(shared)?;
+            let at = crate::engine_flag::now().max(kept.app.map_or(0, |last| last + 1));
+            kept.app = Some(at);
+            keep(shared, &kept)?;
+            let text = text.to_owned();
+            let order = serde_json::to_string(&InApp { at, text })?;
+            shared.store.save_bot_state(&by_id, &order)?;
+            at
+        };
+        // The store names a row by its number (`decide_pause`): that moment.
+        Ok(Self {
+            id: format!("tg:{at}"),
+            at: Some(at),
+            number: at,
+            thread: None,
+        })
+    }
 }
 
 fn kept(shared: &AppShared) -> Result<Kept> {
@@ -196,6 +276,39 @@ pub(super) async fn take(app: &App, update: &Update) -> bool {
     true
 }
 
+/// Takes one that the person wrote in the app, where their being is, and
+/// answers it there.
+pub(super) fn from_app(app: &App, human: i64, id: &str, text: &str) -> Result<()> {
+    let shared = &app.shared;
+    let cfg = shared.config.interaction.as_ref();
+    anyhow::ensure!(
+        ordered_in_app(shared) && cfg.is_some_and(|cfg| cfg.human_id == human),
+        in_app_text(shared)
+    );
+    let command = normalize_command(text, None);
+    let asked = command.and_then(|(name, args)| read(&name, &args));
+    let asked = asked.filter(|_| exact(text, None));
+    let _one = IN_APP.lock().expect("app order mutex poisoned");
+    let sent = Sent::in_app(shared, id, text)?;
+    let (answer, general) = (format!("all-{id}"), general(shared)?);
+    // What it was answered stands. Only that says that it was taken: one whose
+    // answer was not kept is answered now, as the same order.
+    if (shared.store).new_core_answer_shown(general.as_str(), &answer)? {
+        return Ok(());
+    }
+    tell_in_app(app, &answer, Some(id), settled(app, &sent, human, asked))
+}
+
+fn general(shared: &AppShared) -> Result<daimon_engine_flag::ConversationKey> {
+    let cfg = shared.config.interaction.as_ref();
+    let cfg = cfg.context("Missing integrating entry")?;
+    Ok(crate::engine_flag::key(cfg.entry()))
+}
+
+fn tell_in_app(app: &App, id: &str, client: Option<&str>, text: String) -> Result<()> {
+    new_core::answer_at(app, id, &general(&app.shared)?, None, client, text)
+}
+
 /// What is answered to someone who is allowed here; none: nothing. `asked`:
 /// none where it is not written exactly.
 fn reply(app: &App, update: &Update, human: Option<i64>, asked: Option<Asked>) -> Option<String> {
@@ -210,14 +323,23 @@ fn reply(app: &App, update: &Update, human: Option<i64>, asked: Option<Asked>) -
             )
         });
     };
-    Some(answer(app, update, human, asked).unwrap_or_else(|error| {
+    Some(settled(
+        app,
+        &Sent::in_telegram(update, human),
+        human,
+        asked,
+    ))
+}
+
+fn settled(app: &App, sent: &Sent, human: i64, asked: Option<Asked>) -> String {
+    answer(app, sent, human, asked).unwrap_or_else(|error| {
         tracing::error!("The pause of everything was not written: {error:#}");
         say(
-            shared,
+            &app.shared,
             "No pude escribir la orden: no cambié nada. Para parar un Topic, mandá /stop ahí.",
             "The order could not be written: nothing was changed. To stop one Topic, send /stop there.",
         )
-    }))
+    })
 }
 
 fn say(shared: &AppShared, spanish: &str, english: &str) -> String {
@@ -238,7 +360,7 @@ fn proven(app: &App, update: &Update) -> Option<i64> {
 }
 
 /// What comes of the person's message, and what they are told.
-fn answer(app: &App, update: &Update, human: i64, asked: Option<Asked>) -> Result<String> {
+fn answer(app: &App, sent: &Sent, human: i64, asked: Option<Asked>) -> Result<String> {
     let shared = &app.shared;
     let flag = &shared.engine_flag;
     let now = crate::engine_flag::now();
@@ -248,8 +370,8 @@ fn answer(app: &App, update: &Update, human: i64, asked: Option<Asked>) -> Resul
             "No cambié nada: no puedo asegurar que esa orden sea para mí. Mandala exactamente así: /stop all o /resume all",
             "Nothing was changed: I cannot be sure that order is for me. Send it exactly like this: /stop all or /resume all",
         )),
-        Some(Asked::Order) => order(app, update, human, now),
-        Some(Asked::End) => end(shared, update, now),
+        Some(Asked::Order) => order(app, sent, human, now),
+        Some(Asked::End) => end(shared, sent, now),
         Some(Asked::Status) => match flag.pause()?.filter(|p| p.holds(now)) {
             Some(p) => Ok(format!(
                 "{} {}",
@@ -288,12 +410,9 @@ fn as_it_is(shared: &AppShared, now: u64) -> Result<String> {
 
 /// Decides it by the order they wrote it in: Telegram dates each message to the
 /// second and numbers them.
-fn decided(shared: &AppShared, update: &Update, asks: &PauseAsk, now: u64) -> Result<PauseCame> {
-    let sent = update.message.as_ref().and_then(|m| m.date);
-    let sent = sent.and_then(|at| u64::try_from(at).ok());
-    let sent = sent.map_or(now, |at| at.saturating_mul(1000));
-    let number = u64::try_from(update.update_id).unwrap_or_default();
-    shared.engine_flag.decide_pause((sent, number), asks, now)
+fn decided(shared: &AppShared, sent: &Sent, asks: &PauseAsk, now: u64) -> Result<PauseCame> {
+    let order = (sent.at.unwrap_or(now), sent.number);
+    shared.engine_flag.decide_pause(order, asks, now)
 }
 
 /// It counted already, or what was taken from the person already is later:
@@ -310,11 +429,11 @@ fn before(shared: &AppShared, now: u64) -> Result<String> {
     ))
 }
 
-fn end(shared: &AppShared, update: &Update, now: u64) -> Result<String> {
+fn end(shared: &AppShared, sent: &Sent, now: u64) -> Result<String> {
     if !shared.engine_flag.enabled() {
         return as_it_is(shared, now);
     }
-    Ok(match decided(shared, update, &PauseAsk::End, now)? {
+    Ok(match decided(shared, sent, &PauseAsk::End, now)? {
         PauseCame::Ended => {
             tracing::info!("The person ended the pause of everything");
             let host = host();
@@ -372,29 +491,26 @@ fn off(shared: &AppShared, why: &GlobalStop) -> String {
     say(shared, &spanish, &english)
 }
 
-fn order(app: &App, update: &Update, human: i64, now: u64) -> Result<String> {
+fn order(app: &App, sent: &Sent, human: i64, now: u64) -> Result<String> {
     let shared = &app.shared;
     let flag = &shared.engine_flag;
     if !is_on(shared) {
         if flag.enabled() {
-            decided(shared, update, &PauseAsk::Refused, now)?;
+            decided(shared, sent, &PauseAsk::Refused, now)?;
         }
         return Ok(off(shared, flag.global_stop()));
     }
-    let message = update.message.as_ref().context("No message")?;
     // From when the person sent it: read late, what is left of it counts.
-    let sent = message.date.and_then(|at| u64::try_from(at).ok());
-    let at = sent.map_or(0, |at| at.saturating_mul(1000).min(now));
+    let at = sent.at.map_or(0, |at| at.min(now));
     let until = at + WINDOW_MS;
-    let id = format!("tg:{}", update.update_id);
+    let id = sent.id.clone();
     let asks = if until <= now {
         PauseAsk::Refused
     } else {
         // This Gateway's word that the row is its own goes first.
         let mut kept = kept(shared)?;
         if !kept.own.iter().any(|(own, _)| *own == id) {
-            let thread = asked_in_private(human, message).flatten();
-            kept.own.push((id.clone(), thread));
+            kept.own.push((id.clone(), sent.thread));
             // The last ones, and the one that stands, however old it is.
             let stands = flag.pause()?.map(|p| p.id);
             let old = |(own, _): &(String, _)| Some(own) != stands.as_ref();
@@ -407,7 +523,7 @@ fn order(app: &App, update: &Update, human: i64, now: u64) -> Result<String> {
         }
         PauseAsk::Stand(human.to_string(), until)
     };
-    match decided(shared, update, &asks, now)? {
+    match decided(shared, sent, &asks, now)? {
         PauseCame::Stands => tracing::info!(id, "The person paused everything on this host"),
         PauseCame::Nothing => {
             return Ok(say(
@@ -651,6 +767,12 @@ async fn watched(app: &App) -> Result<()> {
             ),
         )
     };
+    if ordered_in_app(shared) {
+        // Kept by its id: said again after a crash, it is the same answer.
+        tell_in_app(app, &format!("all-told-{}", p.id), None, text)?;
+        kept.told = Some(p.id);
+        return keep(shared, &kept);
+    }
     // Once: a lost receipt is not sent again.
     kept.told = Some(p.id);
     keep(shared, &kept)?;

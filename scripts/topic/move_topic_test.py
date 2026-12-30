@@ -17,6 +17,7 @@ import time
 import unittest
 from unittest import mock
 
+import app_fake
 import move_topic
 import open_topic
 from move_topic import Last, Memory, Moves, Stays
@@ -240,9 +241,14 @@ class Host:
         self.woken.append((dedup, text))
         return True
 
-    def post(self, key, text):
+    def post(self, key, text, leaves, id):  # noqa: ARG002
         self.posted.append(text)
         return 'said', None
+
+    def home(self, _):
+        return self.entry
+
+    first = {'dedup': 'tg:5', 'at': 1000, 'kind': 'human'}
 
     def flagged(self, what, *args):
         if what == 'owner':
@@ -258,7 +264,7 @@ class Host:
             self.given = list(args[1:])
         if what == 'class-stop':
             self.stops.append(args)
-        return {'owners': [[{'id': '100:9'}, {'engine': 'new'}]], 'classes': self.classes, 'journal': [{'dedup': 'tg:5', 'at': 1000, 'kind': 'human'}, *self.journal],
+        return {'owners': [[{'id': '100:9'}, {'engine': 'new'}]], 'classes': self.classes, 'journal': [self.first, *self.journal],
                 'moves': [self.begun], 'obligations': getattr(self, 'obligations', [])}.get(what)
 
     def full(self):
@@ -1393,9 +1399,7 @@ class Which(unittest.TestCase):
 
     stop = None
 
-    phase, result, alone = None, 'completed', True
-
-    opener, surface = 'tg:5', 'telegram'
+    phase, result, alone, surface, opener = None, 'completed', True, 'telegram', 'tg:5'
 
     def proved(self, answers, state='open', turn='finished', delivery='published', **more):
         r = self.record(60, **more)
@@ -1427,6 +1431,31 @@ class Which(unittest.TestCase):
         self.moves.prove(r, {'at': 1000})
         return r['scenario']
 
+    def test_what_the_person_wrote_in_the_app_is_answered_as_any_message_of_theirs(self):
+        self.host.first = {'dedup': 'tg:5', 'at': 1000, 'kind': 'return', 'payload': {'return': {'surface': 'web'}}}
+        self.surface = 'web'
+        # That the Gateway has it is not that the app shows it: each part by its receipt, and by its own.
+        self.assertEqual((self.proved(1), self.proved(1, ended=1)), ('unconfirmed',) * 2, 'the Gateway does not have it')
+        for id in ('d00', 'd01'):
+            self.receipt(id, None)
+        self.assertEqual((self.proved(1), self.proved(1, ended=1)), ('runs', 'unconfirmed'), 'it waits to be shown')
+        self.receipt('d00', 'native:1')
+        self.assertEqual(self.proved(1), 'runs', 'a part of it waits')
+        self.receipt('d01', 'native:2', '100:61')
+        self.assertEqual(self.proved(1), 'runs', 'of another Topic')
+        self.receipt('d01', 'unshown:gone')
+        self.assertEqual(self.proved(1), 'unconfirmed', 'the Gateway gave up')
+        self.receipt('d01', 'notice:2')
+        r = json.loads((self.at / 'daimon-t60/move.json').read_text())
+        self.moves.after(r, {'at': 1000})
+        self.assertEqual((r['scenario'], self.proved(1)), ('passed', 'passed'))
+        self.assertEqual(self.host.stops, [])
+
+    def receipt(self, id, value, key=KEY):
+        with contextlib.closing(sqlite3.connect(self.at / 'flag')) as db, db:
+            db.execute(app_fake.TABLE)
+            db.execute("INSERT OR REPLACE INTO gateway_answers VALUES(?, ?, '', '', ?)", (id, key, value))
+
     def test_one_that_moved_is_well_with_one_answer_and_else_its_class_stops(self):
         self.assertEqual(self.proved(1), 'passed')
         self.assertEqual(self.proved(0), 'runs')
@@ -1441,6 +1470,8 @@ class Which(unittest.TestCase):
         """No Telegram in it: the answer to that original, wherever it goes."""
         self.surface, app = 'web', {'dedup': 'instruction:i', 'at': 1500, 'kind': 'return', 'payload': {'text': 'Which word?'}}
         self.opener, self.host.journal = 'instruction:i', [app]
+        for id in ('d00', 'd01'):
+            self.receipt(id, 'native:1')
         self.assertEqual(self.proved(1, dedup='instruction:i'), 'passed')
         self.assertEqual(self.proved(0, dedup='instruction:i', ended=1), 'failed')
         self.host.journal = [{**app, 'payload': {'text': '/status'}}]
@@ -1655,6 +1686,72 @@ class Which(unittest.TestCase):
         [(dedup, text)] = self.host.woken
         self.assertEqual(dedup, 'move:hv')
         self.assertIn('class-go class:a', text)
+
+    def in_the_app(self):
+        store = str(self.at / 'flag')
+        self.host.entry.update(app_home='100:1', flag_store=store)
+        app_fake.install(self.at / 'core-one')
+        self.host.post = lambda *a: open_topic.Host.post(self.host, *a)
+        patch = mock.patch.object(open_topic.releases, 'RELEASES', self.at)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return store
+
+    def test_what_is_told_in_the_app_is_there_once_whatever_was_cut(self):
+        store = self.in_the_app()
+        for how in ('before', 'after'):
+            pathlib.Path(store).unlink(missing_ok=True)
+            self.record(60)
+            path, run, kept = self.at / 'daimon-t60/move.json', subprocess.run, self.moves.keep
+            for n in range(2):  # each part is cut once
+                def dies(argv, *a, **k):
+                    if how == 'after':
+                        run(argv, *a, **k)
+                    raise KeyboardInterrupt
+                with mock.patch.object(open_topic.releases.subprocess, 'run', dies), self.assertRaises(KeyboardInterrupt):
+                    self.moves.say(json.loads(path.read_text()), 'left', ['one', 'two', 'three'])
+                # And again right before what it did is written.
+                r, times = json.loads(path.read_text()), []
+                with mock.patch.object(self.moves, 'keep', lambda r, times=times: kept(r) if 'gives' in r['said']['left'] and not times else times.append(1) or (_ for _ in ()).throw(KeyboardInterrupt)), \
+                        self.assertRaises(KeyboardInterrupt):
+                    self.moves.say(r, 'left', ['one', 'two', 'three'])
+                app_fake.cut(store, how)
+                self.moves.say(json.loads(path.read_text()), 'left', ['one', 'two', 'three'][:n + 1])
+                r = json.loads(path.read_text())
+                r['said']['left']['next'] = 0
+                self.moves.say(r, 'left', ['one', 'two', 'three'][:n + 1])
+            self.moves.say(r, 'left', ['one', 'two', 'three'])
+            self.assertEqual([t for _, t in app_fake.rows(store)], ['one', 'two', 'three'], how)
+        at = self.at / 'daimon-t60'
+        for _ in range(2):  # also the one of the wait
+            with self.moves.slow({'id': 'hv', 'state': 'begun', 'conversation': KEY, 'at': (time.time() - 60) * 1000}, at):
+                time.sleep(0.3)
+        self.assertEqual([t for _, t in app_fake.rows(store)][3:], [move_topic.MOVING['en']])
+
+    def test_an_abort_takes_away_the_secret_that_its_move_made_and_no_other(self):
+        self.host.entry['app_home'] = '100:1'
+        at = self.at / 'daimon-t60'
+        at.mkdir()
+        model = type('M', (), {'entry': self.host.entry})
+        for before in (False, True):
+            if before:
+                (at / 'control.secret').write_text('of before')
+
+            def stage(name, at, *_):
+                if not (at / 'control.secret').exists():
+                    (at / 'control.secret').write_text('made')
+                raise KeyboardInterrupt
+            r = self.record(60, state='moving', scenario=None, added=[], steps=[], why=None, tries=1, slept=False, sueno=['/s', 'w'], **{'with': self.host.conf['moves']})
+            (at / 'entry.json').unlink(missing_ok=True)
+            self.host.stage, self.host.full = stage, lambda: None
+            with mock.patch.object(self.host, 'flagged', lambda *_: None), mock.patch.object(self.moves, 'goals', lambda _: (Last(None), None, [], [])), \
+                    mock.patch.object(self.moves, 'excluded', lambda *_, **__: None), mock.patch.object(self.moves, 'opens', lambda *_: ('codex', model, None)), self.assertRaises(KeyboardInterrupt):
+                self.moves.move(r, 't60', at, None)
+            self.assertTrue((at / 'control.secret').exists())
+            self.host.begun = {'id': 'hv', 'state': 'aborted', 'reason': 'cut'}
+            with mock.patch.object(self.moves, 'after', lambda *_: None), contextlib.redirect_stdout(None):
+                self.moves.ends(json.loads((at / 'move.json').read_text()), 't60', at, None)
+            self.assertEqual((at / 'control.secret').exists() and (at / 'control.secret').read_text(), before and 'of before')
 
     def test_the_wait_is_said_once_and_only_while_it_moves(self):
         at = self.at / 'daimon-t60'

@@ -7,12 +7,14 @@ import json
 import pathlib
 import socket
 import sqlite3
+import subprocess
 import tempfile
 import time
 import unittest
 import urllib.error
 from unittest import mock
 
+import app_fake
 import open_topic
 import releases
 from owed import owed
@@ -136,6 +138,87 @@ class Case(unittest.TestCase):
         self.assertEqual((at / 'relay.env').read_text(), 'THREAD=60\n')
         for secret in ('relay.secret', 'control.secret', 'entry.json.next'):
             self.assertEqual((at / secret).stat().st_mode & 0o777, 0o600)
+
+    def in_the_app(self):
+        """The model of a being with no Telegram: no relay, and the app as its home."""
+        for gone in ('telegram', 'relay_secret'):
+            self.entry.pop(gone, None)
+        self.entry['app_home'] = '100:77001'  # the general, which may be the model itself
+        (self.units / 'daimon-model-relay.service').unlink()
+        (self.units / 'daimon-model.service').write_text(UNIT.replace('After=daimon-model-relay.service\n', '').format(r=self.releases, s=self.model))
+
+    def test_a_topic_of_a_being_with_no_telegram_has_no_relay(self):
+        self.in_the_app()
+        at, host = self.at(), self.host()
+        host.stage('t60', at, NEW('100:60', 'Garden'))
+        self.assertEqual(sorted(p.name for p in at.glob('*.next')), ['daimon-t60.service.next', 'entry.json.next', 'mcp-servers.json.next'])
+        entry = json.loads((at / 'entry.json.next').read_text())
+        self.assertEqual((entry['app_home'], entry['conversation']['id'], 'telegram' in entry), ('100:77001', '100:60', False))
+        self.assertNotIn('18802', entry['status'])
+        self.assertEqual([(at / f).exists() for f in ('relay.env', 'relay.secret', 'control.secret')], [False, False, True])
+        # It is whole with its entry alone.
+        host.units = lambda: {'daimon-t60'}
+        self.assertTrue(host.up('t60'))
+        self.assertEqual(host.running(), set())  # not known here: it has no live entry.json yet
+
+    def test_each_topic_is_what_its_own_settings_say(self):
+        """The model is of a being with Telegram whose setting of the app is null, and is called as that setting is."""
+        self.entry.update(app_home=None, conversation={**self.entry['conversation'], 'name': 'app_home'})
+        host, at = self.host(), self.at()
+        host.stage('t60', at, NEW('100:60', 'app_home'))
+        self.assertTrue((at / 'daimon-t60-relay.service.next').exists() and (at / 'relay.env').exists())
+        self.assertNotIn('app_home', json.loads((at / 'entry.json.next').read_text()))
+        both = {'daimon-t60', 'daimon-t60-relay'}
+        self.assertEqual(host.whole('t60'), both)
+        (at / 'entry.json.next').rename(at / 'entry.json')
+        (at / 'entry.json.next').write_text('{"app_home": "100:1"}')  # of an attempt that was cut
+        self.assertEqual(host.whole('t60'), both)
+        (at / 'entry.json').write_text('{"app_home": "100:1", "conversation": {"id": "100:60"}}')
+        (at / 'daimon-t60.service.next').write_text('')
+        self.assertEqual((host.whole('t60'), host.whole('t61')), ({'daimon-t60'}, {'daimon-t61', 'daimon-t61-relay'}))
+        # It opens again with what is its own, which has no relay.
+        for f in at.glob('daimon-t60-relay*'):
+            f.unlink()
+        (at / 'mcp-servers.json').write_text('{}')
+        host.stage('t60', at, {**NEW('100:60', 'Garden'), 'opened': [1]})
+        self.assertFalse((at / 'daimon-t60-relay.service.next').exists())
+        # What cannot be read is told by `entries`, and holds no other.
+        (at / 'entry.json').write_text('{')
+        (at / 'entry.json.next').write_text('[]')
+        self.assertEqual(host.whole('t60'), both)
+
+    def test_what_is_said_of_such_a_topic_goes_to_the_app_once(self):
+        self.in_the_app()
+        self.entry['alerts'] = ALERTS
+        host, at, store = self.host(), self.at(), self.entry['flag_store']
+        app_fake.install(self.releases / 'core-new')
+
+        def tells(record):
+            record['said']['full']['next'] = 0
+            host.tell(at, record, 'full', {'es': 'poco', 'en': 'another cause'})
+            return record['said']['full']['end'], record['alert']['value']['summary']
+        with mock.patch.object(releases.urllib.request, 'urlopen', side_effect=AssertionError('Telegram was asked')), mock.patch.object(open_topic, 'publish', return_value=True):
+            for how in ('before', 'after'):
+                with self.subTest(cut=how):
+                    pathlib.Path(store).unlink(missing_ok=True)
+                    run = subprocess.run
+
+                    def dies(argv, *a, how=how, run=run, **k):
+                        if how == 'after':
+                            run(argv, *a, **k)
+                        raise KeyboardInterrupt
+                    with mock.patch.object(releases.subprocess, 'run', dies), self.assertRaises(KeyboardInterrupt):
+                        host.tell(at, NEW('100:60', 'Garden'), 'full', {'es': 'poco', 'en': 'the limit'})
+                    record = json.loads((at / 'opening.json').read_text())
+                    app_fake.cut(store, how)  # an answer that is lost, too
+                    for _ in range(2):
+                        end, words = tells(record)
+                    self.assertIn('the app tells the person as soon as', words)
+                    [(_, text)] = app_fake.rows(store)
+                    self.assertTrue(end == 'queued' and 'the limit' in text and 'another' not in text, (end, text))
+                    app_fake.receipt(store, 'native:7' if how == 'before' else 'unshown:gone')
+                    self.assertIn('the person was ' + ('told in the app' if how == 'before' else 'NOT told: the app'), tells(record)[1])
+                    self.assertEqual(len(app_fake.rows(store)), 1)
 
     def test_a_new_topic_on_another_harness_than_the_owner_gives_is_said(self):
         host = self.host()
@@ -263,7 +346,7 @@ class Case(unittest.TestCase):
 
     def test_what_start_topic_said_of_it_is_not_said_again(self):
         """One that no release can take is neither opened again nor told as one that does not answer: its own start asks again. Also with its relay down."""
-        for told, says in ((True, 0), ('unknown', 0), (False, 1)):
+        for told, says in ((True, 0), ('unknown', 0), ('queued', 0), (False, 1)):
             host, at, record = self.host(), self.at(), {**NEW('100:60', 'Garden'), 'state': 'served', 'seen': 1}
             (at / 'opening.json').write_text(json.dumps(record))
             (at / 'release.json').write_text(json.dumps({'opened': 'core-old', 'silent': {'no': True, 'told': told}}))

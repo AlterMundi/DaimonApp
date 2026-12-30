@@ -35,6 +35,7 @@ mod gateway;
 mod handover;
 mod intent;
 mod journal;
+mod local_topics;
 mod obligation;
 mod pauses;
 // The `<daimon-result>` contract the core reads too (cross-check item 8):

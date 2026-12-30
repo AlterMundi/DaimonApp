@@ -2125,6 +2125,33 @@ async fn claude_general_goal_rearms_are_deduplicated_and_guarded_from_any_turn()
         .filter(|d| d["kind"] == "goal")
         .count();
     assert_eq!(sets, 5, "a tripped re-arm queues nothing");
+    // The person is told once in the app, also when this Gateway was cut before
+    // it wrote down that it told them.
+    let conn = rusqlite::Connection::open(fixture._root.path().join("general.sqlite")).unwrap();
+    let told = || -> i64 {
+        conn.query_row(
+            "SELECT count(*) FROM integrator_stream WHERE text LIKE 'I held back a goal re-arm%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(told(), 1);
+    let marks = "DELETE FROM bot_state WHERE key LIKE 'goal_rearm_guard:%'";
+    assert_eq!(conn.execute(marks, []).unwrap(), 1);
+    let again = session_goal::plan(
+        &app,
+        &cfg,
+        entry,
+        HUMAN,
+        "native-turn-8",
+        Some("parent-8".into()),
+        json!({"action":"set","condition":"Goal number 8"}),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(again, session_goal::Plan::Done(v) if v["rule"] == "velocity"));
+    assert_eq!(told(), 1);
     // A status read is never guarded.
     let planned = session_goal::plan(
         &app,
@@ -2341,7 +2368,11 @@ async fn claude_general_runs_goal_controls_of_claude_topics() {
             "input_ref":"$INPUT","plan":{"action":action,"expected":{"revision":"$GOAL_REVISION"}},
             "reason":"The paired human asked for this change"}])
     };
-    fixture.script(json!([
+    // The topic's own round waits, and only this turn follows the script: what
+    // the round returns is a later input to the general, which would change the
+    // revision of its goal between an inspection and its control.
+    flag(&fixture.path("hold-goal"), true);
+    fixture.script(json!({"when":"Set the release goal","calls":[
         ["inputs", {}],
         ["goal_inspect", {"selector":"t5"}],
         start(None),
@@ -2363,7 +2394,7 @@ async fn claude_general_runs_goal_controls_of_claude_topics() {
             "plan":{"action":"start","expected":{"revision":"r1"},"objective":"Codex work"},
             "reason":"Codex topics keep the native path"}],
         ["goal_inspect", {"selector":"t7"}]
-    ]));
+    ]}));
     let id = human_original(&app, entry, "Set the release goal on the work topic").await;
     reply(&app, &id).await;
     let replies = fixture.replies();
@@ -2464,7 +2495,10 @@ async fn claude_general_runs_goal_controls_of_claude_topics() {
     assert!(app.shared.store.gateway_goals_pending().unwrap().is_empty());
 
     // A later turn with another original cannot execute the earlier control.
-    fixture.script(json!([["goal_execute", {"id":clear_id}]]));
+    flag(&fixture.path("hold-goal"), false);
+    fixture.script(json!({"when":"Something else entirely","calls":[
+        ["goal_execute", {"id":clear_id}]
+    ]}));
     let later = human_original(&app, entry, "Something else entirely").await;
     reply(&app, &later).await;
     let replies = fixture.replies();
