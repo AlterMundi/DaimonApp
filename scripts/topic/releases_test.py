@@ -17,6 +17,7 @@ import unittest
 import urllib.error
 from unittest import mock
 
+import app_fake
 import releases
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -266,6 +267,21 @@ class Case(unittest.TestCase):
             (self.root / 'daimon-t61/opening.json').write_text('{"state": "failed"}')  # its opener took its units away
             self.assertEqual([n for n, _ in releases.topics()], ['t60', 't61', 't63'])
 
+    def test_what_a_topic_needs_is_by_its_settings_and_not_by_what_is_there(self):
+        at, unit = self.root / 'daimon-t60', self.root / 'units'
+        at.mkdir(exist_ok=True)
+        unit.mkdir()
+        (at / 'entry.json').write_text('{"conversation": {"name": "app_home"}, "app_home": null}')
+        (at / 'entry.json.next').write_text('{"app_home": "100:1"}')
+        with mock.patch.object(releases, 'UNITS', unit):
+            self.assertEqual(releases.lacks('t60', at), [f'{unit}/daimon-t60.service', f'{unit}/daimon-t60-relay.service'])
+            self.assertEqual(releases.lacks('t60', at, staged=True), [f'{at}/daimon-t60.service.next'])
+            (unit / 'daimon-t60.service').write_text('[Service]\nEnvironmentFile=-/not/needed\n')
+            (unit / 'daimon-t60-relay.service').write_text(f'[Service]\nEnvironmentFile={at}/relay.env\n')
+            self.assertEqual(releases.lacks('t60', at), [f'{at}/relay.env'])
+            (at / 'relay.env').write_text('')
+            self.assertEqual(releases.lacks('t60', at), [])
+
     def test_the_copies_are_what_a_release_writes_and_of_the_last_ones(self):
         for d in ('core/adapter', 'core/workspace', 'backup-1-core-x'):
             (self.at / d).mkdir()
@@ -317,6 +333,20 @@ class Case(unittest.TestCase):
         self.assertEqual(self.chosen(), 'core-new')
 
 
+def reads(_, what, file, **__):
+    """How an entry from before `app_home` reads its configuration: field by field, as they come, and it ends at the first that it cannot take."""
+    assert what == 'takes-over'
+    for name, value in json.loads(pathlib.Path(file).read_text(), object_pairs_hook=list):
+        if name not in ('conversation', 'telegram'):
+            return mock.Mock(returncode=1, stdout=json.dumps({'ok': False, 'state': 4, 'incompatible': True, 'error': f'bad config: unknown field `{name}`, expected one of `dir`'}))
+        if name == 'telegram' and value is None:
+            return mock.Mock(returncode=1, stdout=json.dumps({'ok': False, 'state': 4, 'incompatible': True, 'error': 'bad config: invalid type: null, expected a string'}))
+    return mock.Mock(returncode=0, stdout=json.dumps({'ok': True, 'state': 4, 'error': None}))
+
+
+BEFORE = os.environ.get('DAIMON_RELEASE_BEFORE_APP_HOME')  # the folder of an installed release that does not know `app_home`
+
+
 class Answers(unittest.TestCase):
     """What the releases say is yes, no, or not known. `core-old` is from before something that `core-new` keeps open. Only their programs are stood in for."""
 
@@ -330,6 +360,8 @@ class Answers(unittest.TestCase):
         for d in ('core-old', 'core-new'):
             (self.root / d).mkdir()
         self.points('core-new', 100)
+        self.relays = start.relay_runs
+        self.states = {'core-old': 1, 'core-new': 2}
         self.instead, self.open, self.asked = {}, False, []  # what one says in place of its answer; whether something is open; what was asked
         self.posts = mock.MagicMock()
         for of, name, value in ((releases, 'RELEASES', self.root), (releases, 'STATE', self.root), (releases, 'topics', lambda: [('t60', self.at)]),
@@ -345,7 +377,7 @@ class Answers(unittest.TestCase):
         self.asked.append((release, what, *args))
         if instead := self.instead.get((release, what)):
             return instead()
-        said = {'takes-over': {'ok': True, 'state': 1 + (release == 'core-new'), 'error': None},
+        said = {'takes-over': {'ok': True, 'state': self.states[release], 'error': None},
                 'rollback-check': {'ok': not self.open, 'blockers': ['open work'] * self.open}}.get(what, {'ok': True})
         return mock.Mock(returncode=int(not said['ok']), stdout=releases.json.dumps(said), stderr='')
 
@@ -398,6 +430,146 @@ class Answers(unittest.TestCase):
             self.instead = {('core-new', 'rollback-check'): instead}
             with self.subTest(left=n), self.assertRaises(releases.Silent):
                 releases.takes('core-old', self.at, 'core-new')
+
+    def test_one_that_cannot_serve_a_being_with_no_telegram_says_so_in_one_sentence(self):
+        """By its number, also where it is of before a release said whether a no is for good."""
+        (self.at / 'entry.json').write_text(json.dumps({'conversation': {'id': '100:60'}, 'app_home': '100:1'}))
+        want = 'this being has no Telegram, and core-old cannot serve a being without it'
+        for more in ({}, {'incompatible': True}):
+            no = json.dumps({'ok': False, 'state': 1, 'error': 'bad config: unknown field `app_home`, expected one of `dir`', **more})
+            self.instead = {('core-old', 'takes-over'): lambda no=no: mock.Mock(returncode=1, stdout=no, stderr='')}
+            self.assertEqual(releases.takes('core-old', self.at), (want, 'core-old'))
+            topics = [('t60', self.at), ('t61', self.at)]
+            with mock.patch.object(releases, 'topics', lambda topics=topics: topics), self.assertRaises(SystemExit) as end:
+                serves.use('core-old')
+            self.assertEqual(end.exception.code, f'{want[0].upper()}{want[1:]}\nNothing changed')
+
+    def test_a_topic_that_did_not_open_yet_holds_back_a_release_that_cannot_serve_its_being(self):
+        """Nothing opened, so it is no Topic of `topics`: its entry ran once, or is only staged."""
+        no = json.dumps({'ok': False, 'state': 1, 'error': 'bad config: unknown field `app_home`, expected one of `dir`'})
+        entry = json.dumps({'conversation': {'id': '100:60', 'name': 'app_home'}, 'app_home': '100:1'})
+        for file in ('entry.json', 'entry.json.next'):
+            with self.subTest(file), mock.patch.object(releases, 'topics', list):
+                (self.at / 'entry.json').unlink(missing_ok=True)
+                (self.at / file).write_text(entry)
+                releases.keep(self.at, {'ran': 'core-new'})
+                self.instead = {('core-old', 'takes-over'): lambda: mock.Mock(returncode=1, stdout=no, stderr='')}
+                self.assertRegex(self.use('core-old'), 'core-old cannot serve a being without it\nNothing changed$')
+                self.instead = {('core-old', 'takes-over'): self.times_out}
+                self.assertRegex(self.use('core-old'), 'does not answer(.|\n)*Nothing changed$')
+                self.assertEqual((self.root / 'current').resolve().name, 'core-new')
+                # Its number is its word on it: one that is less, or no number, is no yes, whatever it says besides, or does not.
+                for said in ('{"ok": false, "state": 4, "error": "no store"}', '{"ok": true, "state": 4, "error": null}', '{"ok": true, "error": null}', '{"ok": true, "state": "5"}',
+                             '{"ok": true, "state": true}', '[]', ''):
+                    self.instead = {('core-old', 'takes-over'): lambda said=said: mock.Mock(returncode=1, stdout=said, stderr='')}
+                    self.assertRegex(self.use('core-old'), '(cannot serve|does not answer)(.|\n)*Nothing changed$')
+                    self.assertEqual((self.root / 'current').resolve().name, 'core-new')
+                # One that serves such a being may have another reason not to take what is no Topic yet.
+                self.instead = {('core-old', 'takes-over'): lambda: mock.Mock(returncode=1, stdout='{"ok": false, "state": 5, "error": "no store"}', stderr='')}
+                self.assertIn('core-old serves now', self.use('core-old'))
+                # Where there is Telegram nobody is asked, whatever its name is.
+                (self.at / file).write_text(json.dumps({'conversation': {'id': '100:60', 'name': 'app_home'}, 'app_home': None}))
+                self.asked.clear()
+                self.assertIn('core-new serves now', self.use('core-new'))
+                self.assertEqual(self.asked, [])
+            (self.at / file).unlink()
+
+    ORDERS = ({'app_home': '100:1', 'telegram': None}, {'telegram': None, 'app_home': '100:1'}, {'app_home': '100:1'})
+
+    def test_what_holds_a_release_back_is_not_the_order_of_the_fields(self):
+        """An older one ends at a null `telegram`, and says nothing of the setting after it. Its number is the same in every order."""
+        for topics in ([], [('t60', self.at)]):
+            for more in self.ORDERS:
+                for file in ('entry.json', 'entry.json.next'):
+                    with self.subTest(more=more, file=file, topics=len(topics)), mock.patch.object(releases, 'topics', lambda topics=topics: topics), mock.patch.object(releases, 'entry', reads):
+                        for f in self.at.glob('entry.json*'):
+                            f.unlink()
+                        (self.at / 'entry.json').write_text(json.dumps({'conversation': {'id': '100:60'}, 'telegram': 'http://127.0.0.1:9/bot'}))
+                        (self.at / file).write_text(json.dumps({'conversation': {'id': '100:60'}, **more}))
+                        self.assertRegex(self.use('core-old'), 'core-old cannot serve a being without it\n(.|\n)*Nothing changed$')
+                        self.assertEqual((self.root / 'current').resolve().name, 'core-new')
+
+    @unittest.skipUnless(BEFORE, 'no release from before `app_home` is given')
+    def test_a_real_release_from_before_is_held_back(self):
+        old = pathlib.Path(BEFORE)
+        for more in self.ORDERS:
+            with self.subTest(more=more), mock.patch.object(releases, 'topics', list), mock.patch.object(releases, 'entry', ENTRY):
+                (self.root / old.name).unlink(missing_ok=True)
+                (self.root / old.name).symlink_to(old)
+                (self.at / 'entry.json').unlink(missing_ok=True)
+                (self.at / 'entry.json.next').write_text(json.dumps({'conversation': {'id': '100:60'}, **more}))
+                self.assertRegex(self.use(old.name), 'cannot serve a being without it\nNothing changed$')
+                self.assertEqual((self.root / 'current').readlink().name, 'core-new')
+
+    def in_the_app(self):
+        """Its being has no Telegram: the store of what the Gateway shows."""
+        store = str(self.root / 'flag')
+        (self.at / 'entry.json').write_text(json.dumps({'conversation': {'id': '100:60'}, 'app_home': '100:1', 'flag_store': store}))
+        app_fake.install(self.root / 'core-new')
+        self.states['core-new'] = releases.APP_HOME
+        return store
+
+    def test_what_a_start_says_of_a_being_with_no_telegram_goes_to_the_app_once(self):
+        store = self.in_the_app()
+        self.instead = {('core-new', 'takes-over'): self.times_out}
+        for how in ('before', 'after'):
+            with self.subTest(cut=how):
+                pathlib.Path(store).unlink(missing_ok=True)
+                releases.keep(self.at, {'opened': 'core-new', 'ran': 'core-old'})
+                self.started(4)
+                run = subprocess.run
+
+                def dies(argv, *a, how=how, run=run, **k):
+                    if how == 'after' and 'say-in-app' in argv:
+                        run(argv, *a, **k)
+                    raise KeyboardInterrupt if 'say-in-app' in argv else AssertionError(argv)
+                with mock.patch.object(releases.subprocess, 'run', dies), self.assertRaises(KeyboardInterrupt):
+                    self.started()
+                self.started(2)
+                self.assertEqual([t for _, t in app_fake.rows(store)], [start.DOWN])
+                self.assertEqual(releases.record(self.at)['silent']['told'], 'queued')
+                self.assertNotIn('was told', releases.TOLD['queued'])
+                # A receipt says how it ended.
+                app_fake.receipt(store, 'unshown:gone' if how == 'before' else 'notice:9')
+                self.started()
+                self.assertEqual((releases.record(self.at)['silent']['told'], len(app_fake.rows(store))), ('not shown' if how == 'before' else True, 1))
+        self.posts.assert_not_called()
+
+    def test_a_relay_that_lacks_what_it_needs_opens_no_release_and_leaves_a_topic_that_opened_to_serve(self):
+        unit, relays, name = self.root / 'units', self.relays, 't60'
+        unit.mkdir()
+        (unit / 'daimon-t60.service').write_text('')
+        (self.at / 'entry.json').write_text('{"conversation": {"id": "100:60"}}')
+        with mock.patch.object(releases, 'UNITS', unit), mock.patch.object(start, 'relay_runs', relays), \
+                mock.patch.object(start.subprocess, 'run', side_effect=AssertionError('nothing to start')):
+            for lacks in ('daimon-t60-relay.service', 'relay.env'):
+                releases.keep(self.at, {'ran': 'core-new'})
+                self.assertEqual(self.started(), [1])
+                self.assertIn(lacks, str(start.say.call_args_list[-2]))
+                releases.keep(self.at, {'opened': 'core-new', 'ran': 'core-new'})
+                self.assertEqual(self.started(), ['core-new'])
+                (unit / f'daimon-{name}-relay.service').write_text(f'[Service]\nEnvironmentFile={self.at}/relay.env\n')
+            # A being with no Telegram has none.
+            self.in_the_app()
+            releases.keep(self.at, {'ran': 'core-new'})
+            self.assertEqual(self.started(), ['core-new'])
+
+    def test_what_was_said_under_an_id_is_not_said_again_with_the_words_of_another_release(self):
+        store = self.in_the_app()
+        entry = json.loads((self.at / 'entry.json').read_text())
+        app_fake.cut(store, 'before')
+        self.assertIs(releases.say_in_app(entry, 'It waits', 'one'), False)
+        app_fake.cut(store, 'after')
+        self.assertEqual([releases.say_in_app(entry, words, 'one') for words in ('It waits', 'It is waiting')], ['queued'] * 2)
+        self.assertEqual(app_fake.rows(store), [('one', 'It waits')])
+
+    def test_a_silence_that_comes_again_after_it_opened_is_said_again(self):
+        store = self.in_the_app()
+        for n in (1, 2):
+            releases.keep(self.at, {'opened': 'core-new', 'ran': 'core-old'})  # its entry, once open, takes away what was said
+            self.instead = {('core-new', 'takes-over'): self.says('no adapter of a')}
+            self.started(2)
+            self.assertEqual(len(app_fake.rows(store)), n)
 
     def paused(self, *ends):
         """core-new says that everything is paused, to each question until one of `ends` (seconds from now), and then no more."""
@@ -825,7 +997,7 @@ class Use(unittest.TestCase):
             self.step('before')
             replace(path, to)
             self.step('after')
-        for of, name, value in ((releases, 'RELEASES', self.root), (releases, 'topics', lambda: [('t60', self.root)]), (releases, 'not_taken', lambda *_, **__: None),
+        for of, name, value in ((releases, 'RELEASES', self.root), (releases, 'STATE', self.root / 'state'), (releases, 'topics', lambda: [('t60', self.root)]), (releases, 'not_taken', lambda *_, **__: None),
                                 (releases, 'half', lambda *_: {self.unit: 'of core-old'}), (serves, 'whole', lambda _: None), (serves, 'no_longer_move', self.sleeping),
                                 (serves.subprocess, 'run', reload), (pathlib.Path, 'replace', renames)):
             patch = mock.patch.object(of, name, value)

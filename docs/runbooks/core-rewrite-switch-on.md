@@ -303,6 +303,24 @@ to before the move and a memory can be written twice.
 To take it out, remove the pair from the profile (`entries`). Its answers
 stay, and its items not applied yet are held until it is there again.
 
+### 4e. A being with no Telegram
+
+Its person has DaimonApp alone, so in steps 3 and 4:
+
+- `entry.json` has `"app_home": "CHAT:THREAD"`, the general of the app, and neither `telegram` nor
+  `relay_secret`; `human_identity` names the person with a `web` identifier. There is no relay unit,
+  `relay.env` or token file, and the entry's unit has no `After=` of a relay. An entry with both homes,
+  or with none, does not start and says so.
+- The model Topic of `open-topic.json` is made the same way: what is opened from it has its `app_home`,
+  gets no relay, and what the opener has to say to the person is said in the app. `ports` stays as it is.
+  Its alerts say that the person was told only once the Gateway says that the app shows it.
+- In `gateway.toml`: `[telegram] enabled = false` with no token file; `topics` and `new_topic_door` in
+  `[engine_flag]`, without which nothing opens or moves by itself; `global_stop` for `/stop all`.
+- Its general can be the first to move: with its name in `moves.allow`, its next message from the app
+  moves it. A move passes only with the Gateway's receipt that the app shows each part of the answer: with
+  the Gateway down it is `answered, delivery not confirmed`. Only the Topic of `moves.repairs` has to be on the new core before, born there. The other
+  Topics move at theirs.
+
 ## 5. Verify the requirements
 
 **1. One writer, one entry.**
@@ -357,7 +375,10 @@ does not keep it down, as the opener starts one that has unfinished work. Rules:
 **A being with no Telegram** (`app_home` in its entries' configuration) has no release to go
 back to from before that setting: such a release does not know how to serve it. An entry whose
 `current` is set to one stays on the release it has, keeps serving, and its health says "this
-being has no Telegram, and REL cannot serve a being without it"; `rollback-check` says it too.
+being has no Telegram, and REL cannot serve a being without it"; `rollback-check` says it too. `use REL` asks
+first, says that same sentence once, and changes nothing: also while none of its Topics has opened yet.
+A release says it by its number (`state` of `takes-over`, 5 or more), and by nothing else: with less, or no answer, `current` stays.
+The release that brought `app_home` itself says 4, so it is not one to go back to either.
 To take a change back there, publish a later release without it. Never add `telegram` to go
 back: the being has no bot, and its person would read nothing.
 

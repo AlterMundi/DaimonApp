@@ -135,7 +135,10 @@ class Entry:
 
 
 class App:
-    """The Gateway without Telegram, and the person's page."""
+    """The Gateway without Telegram, and the person's page. `new`: what the new core serves already; `door`: where a new Topic has its own."""
+
+    def __init__(self, new=(GENERAL, TOPIC), door=None):
+        self.new, self.door = new, door
 
     def __enter__(self):
         self.j = j = ColdEntry(OLD)
@@ -145,18 +148,23 @@ class App:
         config = re.sub(r'^bot_token_file=.*\n', '', j.config.read_text(), flags=re.M)
         config = config.replace('[telegram]\n', '[telegram]\nenabled=false\n')
         j.config.write_text(f'{config}\n[engine_flag]\nstore = "{self.store}"\ncross_engine = false\ntopics = ["*"]\n'
-                            f'new_topic_door = "{j.root}/door-{{thread}}.sock"\n{releases(j.root)}')
+                            f'new_topic_door = "{self.door or f"{j.root}/door-{{thread}}.sock"}"\n{releases(j.root)}')
         (j.root / 'bot.token').unlink()
-        for key in (GENERAL, TOPIC):
+        for key in self.new:
             assert cli(self.store, 'assign', key, 'new')['engine'] == 'new'
         j.telegram_methods.clear()
         j.messages.clear()
         j.start()
         j.wait_control_socket(j.socket)
         self.b, self.entries = Browser(j), []
-        ids = {row['thread_id']: self.b.provider.identity(row) for row in self.b.provider.bindings()}
-        self.topics = {GENERAL: ids[1], TOPIC: ids[8]}
+        self.topics = {}
+        self.listed()
         return self
+
+    def listed(self):
+        """The Topics that the page has, each by its key."""
+        self.topics = {f'100:{row["thread_id"]}': self.b.provider.identity(row) for row in self.b.provider.bindings()}
+        return self.topics
 
     def __exit__(self, *_):
         for e in getattr(self, 'entries', []):
@@ -181,7 +189,8 @@ class App:
             if not page['earlier']:
                 break
             before = page['before']
-        mine = [e for e in events if e['topic'] == self.topics[key]]
+        topic = self.listed()[key]  # another one once it has a native thread
+        mine = [e for e in events if e['topic'] == topic]
         done = subprocess.run(['node', '-e', RENDER, str(HERE.parents[1] / 'dashboard/web/integrator-stream.js')],
                               input=json.dumps(mine), capture_output=True, text=True, timeout=60, check=True)
         return json.loads(done.stdout)

@@ -273,6 +273,34 @@ class Case(unittest.TestCase):
         self.assertEqual(self.deploy('--close')[0], 0)
         self.down()
 
+    def test_which_units_it_has_is_what_its_live_settings_say(self):
+        """Not a word in them, nor what an opening that was cut left staged."""
+        entry = json.loads((self.at / 'entry.json').read_text())
+        for live in ({'conversation': {'id': 'c', 'name': '"app_home"'}}, {'app_home': None}):
+            (self.at / 'entry.json').write_text(json.dumps({**entry, **live}))
+            (self.at / 'entry.json.next').write_text(json.dumps({**entry, 'app_home': '100:1'}))
+            with self.subTest(live):
+                code, said = self.deploy('--halt')
+                self.assertEqual(code, 0, said)
+                self.down()
+                self.start()
+        # Of a being with no Telegram the relay of another is not touched, and is not waited for.
+        (self.at / 'entry.json').write_text(json.dumps({**entry, 'app_home': '100:1'}))
+        (self.at / 'entry.json.next').write_text(json.dumps(entry))
+        code, said = self.deploy('--halt')
+        self.assertEqual((code, self.pids()[0], self.pids()[1] == '0'), (0, '0', False), said)
+
+    def test_what_is_staged_without_what_it_requires_opens_nothing(self):
+        self.assertEqual(self.deploy('--halt')[0], 0)
+        shutil.copy(self.at / 'entry.json', self.at / 'entry.json.next')
+        shutil.copy(UNITS / f'{self.unit}.service', self.at / f'{self.unit}.service.next')
+        code, said = self.deploy('--open')
+        self.assertTrue(code == 2 and f'{self.relay}.service.next' in said, said)
+        (self.at / f'{self.relay}.service.next').write_text(f'[Service]\nEnvironmentFile={self.at}/relay.env\nExecStart=/bin/sleep 1000\n')
+        code, said = self.deploy('--open')
+        self.assertTrue(code == 2 and f'missing {self.at}/relay.env' in said, said)
+        self.assertEqual(self.pids(), ['0', '0'])
+
     # ---- who asked ends, or never had it ------------------------------------
 
     def tool(self, name, text):

@@ -46,11 +46,39 @@ fn the_base_context_settings_block_a_downgrade() {
 /// that, and says so in one sentence: there is nothing to remove.
 #[test]
 fn a_being_only_in_the_app_has_no_earlier_release() {
-    let blockers = refused_settings(&json!({"dir": "/x", "human": "1", "app_home": "1:1"}));
-    assert_eq!(
-        blockers,
-        ["this being is only in DaimonApp (`app_home`), which no earlier release serves"]
-    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("entry.json");
+    let back = |home: &Value, reads| {
+        let mut config = json!({
+            "dir": dir.path(), "adapter": {"program": "a", "profile": "p"},
+            "conversation": {"id": "1:8", "name": "n", "harness": "h"},
+            "flag_store": dir.path().join("flag"), "status": "127.0.0.1:0", "ready_file": "/r",
+            "human": "1", "being": "b", "embodiment": "e", "app_stream": {"store": "/s"}
+        });
+        config
+            .as_object_mut()
+            .unwrap()
+            .extend(home.as_object().unwrap().clone());
+        std::fs::write(&path, config.to_string()).unwrap();
+        check(&path, reads, true)
+    };
+    let no = "this being is only in DaimonApp (`app_home`), which no earlier release serves";
+    for home in [
+        json!({"app_home": "1:1"}),
+        json!({"app_home": "1:1", "telegram": null}),
+    ] {
+        for reads in PROJECTS..APP_HOME {
+            assert_eq!(back(&home, reads).unwrap().blockers, [no], "{reads}");
+        }
+        assert_eq!(back(&home, APP_HOME), Ok(Found::default()));
+    }
+    // One with Telegram goes back to any of them, as before.
+    for reads in PROJECTS..=APP_HOME {
+        assert_eq!(
+            back(&json!({"telegram": "http://x"}), reads),
+            Ok(Found::default())
+        );
+    }
     let with = refused_settings(&json!({"dir": "/x", "human": "1", "telegram": "http://x"}));
     assert!(with.is_empty(), "{with:?}");
     // Not set, and still a key that an earlier release refuses.
@@ -254,6 +282,41 @@ fn a_release_that_reads_the_pause_is_not_kept_by_it() {
     assert!(paused(nothing, 1).is_err());
     assert_eq!(check(nothing, STATE, false), Ok(Found::default()));
     assert!(check(nothing, PROJECTS, false).is_err());
+}
+
+/// The bindings of DMK v4 keep a Topic only from what does not read them: a
+/// later number for something else takes no way back from it.
+#[test]
+fn a_release_that_reads_dmk_v4_is_not_kept_by_its_bindings() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str, body: Value| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, body.to_string()).unwrap();
+        path
+    };
+    let v4 = at(
+        "v4",
+        json!({"schema": RECALL_V4, "being_ref": "b", "body_ref": "x", "pools": [{"name": "main"}]}),
+    );
+    let list = at(
+        "list",
+        json!({"servers": [{"name": "m", "custody": {"kind": "dmk_recall", "binding": v4,
+            "being_ref": "b", "body_ref": "x"}}]}),
+    );
+    let entry = at(
+        "entry.json",
+        json!({
+            "dir": dir.path(), "adapter": {"program": "a", "profile": "p", "mcp_servers": list},
+            "conversation": {"id": "1:8", "name": "n", "harness": "h"},
+            "flag_store": dir.path().join("flag"), "status": "127.0.0.1:0", "ready_file": "/r",
+            "human": "1", "being": "b", "embodiment": "e", "telegram": "http://x"
+        }),
+    );
+    let blockers = |reads| check(&entry, reads, true).unwrap().blockers;
+    assert!(matches!(&blockers(PROJECTS)[..], [one] if one.contains("DMK v4")));
+    for reads in MEMORIES..=STATE {
+        assert!(blockers(reads).is_empty(), "{reads}");
+    }
 }
 
 /// An earlier release reads only v3's binding: with v4's its sessions would
