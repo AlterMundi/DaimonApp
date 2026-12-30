@@ -146,13 +146,14 @@ mod tests {
     /// A device that slept between writing the request and having a connection:
     /// what the request says is no longer so, and nothing of it leaves.
     #[tokio::test]
-    async fn what_waited_for_its_connection_does_not_go() {
-        let at = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let to = format!("http://{}", at.local_addr().unwrap());
+    async fn what_waited_for_its_connection_does_not_go() -> std::io::Result<()> {
+        let at = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let to = format!("http://{}", at.local_addr()?);
         let press = Press::new();
         let slept = press.earlier(BEHIND + Duration::from_secs(1));
         let body = reqwest::Body::wrap(Going::new(slept, 0, vec![1, 2, 3]));
         let error = reqwest::Client::new().post(to).body(body).send().await;
-        assert!(waited(&error.unwrap_err()));
+        assert!(error.is_err_and(|error| waited(&error)));
+        Ok(())
     }
 }
