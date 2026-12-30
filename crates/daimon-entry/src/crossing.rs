@@ -104,6 +104,8 @@ struct Next {
     of: Option<(PathBuf, i64)>,
     /// None until it answered, and where it did not say.
     state: Option<u64>,
+    /// Why it does not take this Topic, where it proved it.
+    no: Option<String>,
     asks: bool,
     asked: Option<Instant>,
 }
@@ -261,6 +263,28 @@ impl Crossing {
         ))
     }
 
+    /// Why the release that is wanted is not to come: this being is only in the
+    /// app, and it does not know how to serve such a one, by its own word.
+    /// Until it says, it is not known, and this one goes on.
+    fn only_in_app(&self) -> Option<String> {
+        let body = std::fs::read(&self.config).ok()?;
+        let config: Value = serde_json::from_slice(&body).ok()?;
+        config.get("app_home").filter(|home| !home.is_null())?;
+        let of = self.current().filter(|(to, _)| *to != self.own)?;
+        let to = name(&of.0);
+        if self.state_of(of).is_none() {
+            return Some(format!(
+                "this being has no Telegram, and {to} has not said yet whether it can serve it"
+            ));
+        }
+        let no = lock(&self.next).no.clone()?;
+        no.contains("app_home").then(|| {
+            format!(
+                "this being has no Telegram, and {to} cannot serve a being without it: it stays on this release"
+            )
+        })
+    }
+
     /// Which stores that release reads, by its own word ([`STATE`]). It is
     /// asked apart from the core, once each time that `current` is set, and
     /// again some time after it did not say.
@@ -290,13 +314,16 @@ impl Crossing {
             // Also of one that does not take this Topic, and so ends badly.
             let said = media::ran(ask, SAYS_AT_MOST, within, &media::Stopped::default());
             let said = said.and_then(|(said, _)| serde_json::from_slice::<Value>(&said).ok());
-            let state = said.and_then(|said| said["state"].as_u64());
+            let state = said.as_ref().and_then(|said| said["state"].as_u64());
+            let proved = said.filter(|said| said["incompatible"] == json!(true));
+            let no = proved.and_then(|said| Some(said["error"].as_str()?.to_string()));
             if state.is_none() {
                 eprintln!("daimon-entry: the next release does not say which stores it reads");
             }
             let mut next = lock(&known);
             if next.of.as_ref() == Some(&of) {
-                (next.state, next.asks, next.asked) = (state, false, Some(Instant::now()));
+                (next.state, next.no) = (state, no);
+                (next.asks, next.asked) = (false, Some(Instant::now()));
             }
         });
         None
@@ -485,7 +512,9 @@ impl daimon_core::Successor for Crossing {
 
     fn waits(&self, resumed: Option<Order>) -> Option<String> {
         let reads = (intake().0 > 0).then(|| "a file that came is being read".into());
-        reads.or_else(|| self.paused(resumed))
+        reads
+            .or_else(|| self.only_in_app())
+            .or_else(|| self.paused(resumed))
     }
 
     fn closes(&self) -> bool {

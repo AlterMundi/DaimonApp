@@ -1,4 +1,9 @@
-use super::*;
+use super::{rows as rows_of, *};
+
+/// As a being that is on Telegram has them.
+fn rows(obs: &Observation, home: &str, space: &str, human: &str, now: Timestamp) -> Vec<Row> {
+    rows_of(obs, home, space, human, now, false)
+}
 
 fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
     r.unwrap_or_else(|e| panic!("{e:?}"))
@@ -901,6 +906,44 @@ fn an_answer_settled_by_hand_ends_as_the_person_said() {
     assert_eq!(told(gone), (false, Some((key, end))));
 }
 
+/// A message as the core has it, given at `door` (its dedup key).
+fn asked(author: &str, surface: Surface, door: &str) -> daimon_core::observe::OriginalView {
+    use daimon_core::ids::{ConversationId, HumanId};
+    use daimon_core::model::{Attempt, AttemptState, AttemptVia, InputKind, Phase, Receipts};
+    daimon_core::observe::OriginalView {
+        id: OriginalId::new("o-e0000000001"),
+        conversation: ConversationId::new("-1001:8"),
+        author: Author::Human {
+            id: HumanId::new(author),
+        },
+        surface,
+        kind: InputKind::Text,
+        text: "Hello".into(),
+        attachments: Vec::new(),
+        outcome: "in_flight".into(),
+        phase: Phase::Accepted,
+        obligation: None,
+        refers_to: None,
+        attempts: vec![Attempt {
+            id: daimon_core::ids::AttemptId::new("a-e0000000003"),
+            original: OriginalId::new("o-e0000000001"),
+            turn: daimon_core::ids::TurnId::new("t-e0000000002"),
+            via: AttemptVia::Submit,
+            state: AttemptState::Pending,
+            evidence: Vec::new(),
+        }],
+        answers: 0,
+        receipts: Receipts {
+            reception: Timestamp(3),
+            ..Receipts::default()
+        },
+        dedup: Some(door.into()),
+        commission: None,
+        again: None,
+        project: None,
+    }
+}
+
 // ---- what peers wrote over Matrix ------------------------------------
 
 fn written(id: &str, author: Author, surface: Surface, text: &str) -> OriginalView {
@@ -923,6 +966,97 @@ fn written(id: &str, author: Author, surface: Surface, text: &str) -> OriginalVi
         commission: None,
         again: None,
         project: None,
+    }
+}
+
+/// A being that is only in the app: what its person wrote there is in the
+/// conversation, under the app's own id, with the turn that works on it from
+/// its start and the end once the app has the answer. Neither what somebody
+/// else wrote nor, on a being with Telegram, anything of the app is.
+#[test]
+fn what_the_person_wrote_in_the_app_is_in_its_stream() {
+    let mut obs = observed(Vec::new());
+    obs.originals = vec![asked("100", Surface::Web, "web:in-1")];
+    obs.turns = vec![turn(2, false, None)];
+    let seen = |obs: &Observation, human: &str, in_app: bool| {
+        rows_of(obs, "-1001:8", "e", human, Timestamp(20), in_app)
+    };
+    let kinds = |rows: &[Row]| -> Vec<(String, Value)> {
+        let short = |r: &Row| (format!("{}/{}", r.source, r.key), r.doc["event_id"].clone());
+        rows.iter().map(short).collect()
+    };
+    let first = seen(&obs, "100", true);
+    assert_eq!(
+        kinds(&first),
+        [
+            ("core_originals/o-e0000000001".to_string(), json!("in-1")),
+            (
+                "core_originals/o-e0000000001:accepted:t-e0000000002".into(),
+                json!("in-1")
+            ),
+            ("core_turns/t-e0000000002:running".into(), Value::Null),
+        ]
+    );
+    assert_eq!(first[0].doc["channel"], "conversation");
+    assert_eq!(first[0].text.as_deref(), Some("Hello"));
+    // Answered: the Gateway has the answer, whose place is the general.
+    obs.originals[0].outcome = "settled".into();
+    obs.originals[0].receipts.publication = Some(Timestamp(12));
+    obs.turns = vec![turn(
+        2,
+        false,
+        Some(TurnResult::Completed {
+            parts: Vec::new(),
+            files: Vec::new(),
+        }),
+    )];
+    let end = seen(&obs, "100", true);
+    let answered = end.iter().find(|r| r.doc["published"] == true).unwrap();
+    assert_eq!(answered.doc["event_id"], "in-1");
+    let over = end.iter().find(|r| r.doc["status"] == "completed").unwrap();
+    assert_eq!(over.at, 15, "it ends when it ended, not when it began");
+
+    // On Telegram too, or by somebody else: as it was.
+    assert!(
+        seen(&obs, "100", false)
+            .iter()
+            .all(|r| r.source != "core_originals")
+    );
+    obs.originals = vec![asked("200", Surface::Web, "web:in-1")];
+    assert!(
+        seen(&obs, "100", true)
+            .iter()
+            .all(|r| r.source != "core_originals")
+    );
+    // One sent on to this Topic is there by the Gateway: only what becomes of it.
+    obs.originals = vec![asked("100", Surface::Web, "instruction:i-1")];
+    let sent = seen(&obs, "100", true);
+    assert!(sent.iter().all(|r| r.kind != "original"));
+    assert!(sent.iter().any(|r| r.doc["instruction"] == "i-1"));
+}
+
+/// What was said by voice is there by the Gateway, which has its words: it is
+/// not there twice.
+#[test]
+fn what_the_gateway_shows_itself_is_not_written_again() {
+    let dir = ok(tempfile::tempdir());
+    let path = store(dir.path(), true);
+    let there = |id: &str, session: i64| {
+        let conn = ok(Connection::open(&path));
+        ok(conn.execute(
+            "INSERT INTO integrator_stream(human_id,session_id,kind,source,source_key,at)
+             VALUES(100,?2,'original','conversation_inputs',?1,'x')",
+            params![id, session],
+        ));
+    };
+    there("in-1", 5);
+    // Of another conversation: that is not this one.
+    there("in-2", 3);
+    let mut w = ok(Writer::new(&path, "100", "-1001:8"));
+    for (id, new) in [("in-1", 0), ("in-2", 1)] {
+        let mut row = row("original", &format!("o-{id}"), 10);
+        row.only = Only::Unless(id.into());
+        assert_eq!(ok(w.write(&[row])).map(|d| d.new), Some(new), "{id}");
     }
 }
 

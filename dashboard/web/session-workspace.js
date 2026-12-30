@@ -714,15 +714,15 @@
         // A page of the new core may hold only statuses, which this timeline does
         // not draw: its messages are further back. Where a whole page has what an
         // older engine answered and nothing of the new core, there are none.
-        const core=()=>stream.events(entry).filter(event=>event.source.startsWith('core_'));
-        const older=()=>!core().length&&stream.events(entry).some(event=>event.kind==='reply'&&event.source==='interaction_native_messages');
-        void fill(entry,()=>entryId()===entry,n=>core().filter(event=>event.kind!=='status').length>=STREAM_MAX||n>0&&older());
+        const core=()=>stream.events(entry).some(event=>event.source.startsWith('core_'));
+        const older=()=>!core()&&stream.events(entry).some(event=>event.kind==='reply'&&event.source==='interaction_native_messages');
+        void fill(entry,()=>entryId()===entry,n=>stream.core(entry,STREAM_MAX).length>=STREAM_MAX||n>0&&older());
       }
       const topic=streamTopic,seen=()=>!!topic&&!!expanded&&expanded.id===topic&&streamTopic===topic&&!view.hidden&&!technical;
       if(seen())void fill(topic,seen,()=>stream.thread(topic).length>=STREAM_WINDOW,()=>stream.thread(topic).length>0);
     }
     // The integrating conversation keeps its own timeline: it is told what the
-    // new core wrote there, when the newest of it or how far back it goes changes.
+    // new core wrote there, and what Gateway shows there, when the newest of it or how far back it goes changes.
     let entryTold;
     function tellEntry(changed){
       const id=entryId();
