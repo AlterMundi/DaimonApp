@@ -208,6 +208,25 @@ class How(Case):
         status = self.s.status()
         self.assertEqual((status['text'], status['old_commissions']['open'], status['over']), ({'history': 1}, 1, False))
 
+    def test_one_half_way_is_not_done_until_its_move_ends(self):
+        """Cut before the flip or after it: whoever has it by then, it is counted once, and its goal is told."""
+        self.s.looks = lambda: None
+        r = {'id': 'hv', 'by': 'sweep', 'conversation': '100:7', 'name': 'Garden', 'state': 'moving', 'scenario': None, 'class': 'a', 'cleared': True, 'began': 5000, 'steps': [],
+             'goals': [{'status': 'active', 'objective': 'Plant every tree'}]}
+        self.s.moves.last, self.s.moves.moment, self.moved[:] = lambda k: r, lambda r: 5, [r]
+        for self.verdicts in ({'100:7': {'moves': True, 'class': 'a'}}, {}):  # still of the old engine, and flipped
+            status, words = self.s.status(), self.s.report().read_text()
+            self.assertEqual((status.get('not_yet'), status.get('asleep'), status['over']), ({'moves': 1}, None, False))
+            self.assertIn('## Not done yet (1)', words)
+            self.assertIn('### #Garden (100:7): its move is half way\n\nA goal that was taken off (active):\n\nPlant every tree', words)
+        r.update(state='moved', scenario='asleep')  # the next tick ended it
+        status, words = self.s.status(), self.s.report().read_text()
+        self.assertEqual((status.get('not_yet'), status.get('asleep'), status['over']), (None, {'asleep': 1}, True))
+        self.assertEqual((words.count('Plant every tree'), 'half way' in words), (1, False))
+        r['state'], self.verdicts = 'aborted', {'100:7': {'moves': True, 'class': 'a'}}  # or it did not move
+        status = self.s.status()
+        self.assertEqual((status.get('not_yet'), status['over'], 'Plant every tree' in self.s.report().read_text()), ({'turn': 1}, False, False))
+
     def test_with_no_ports_for_all_and_twenty_more_it_does_not_start(self):
         self.verdicts = {'100:64': {'moves': True}}
         self.s.looks = lambda: None

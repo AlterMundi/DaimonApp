@@ -107,6 +107,12 @@ LOOKS = 1800  # seconds that a refusal holds for one that sleeps while its perso
 READS = 30  # seconds for all that is read of a transcript and that a move does without
 SOON = 15  # seconds that a refusal holds which may pass by itself; twice as long each time, up to LOOKS
 KEPT = 50  # times without room that leave.json keeps, the last ones
+# In the journal: what the person said from the app with this Topic selected (src/app/routing.rs). It comes as a return, and is their original: who says it, and
+# that nobody asks it, tell it from a result, an alert or a request (`says` of daimon-engine-flag, store.rs). And whether that is a command.
+FILES = "COALESCE(json_array_length(payload, '$.files'), 0) > 0"
+ROUTED = ("kind = 'return' AND entry = 'session_request' AND json_extract(payload, '$.author') = ? AND json_extract(payload, '$.obligation') IS NULL"
+          f" AND json_extract(payload, '$.op') IS NULL AND (trim(COALESCE(json_extract(payload, '$.text'), '')) <> '' OR {FILES})")
+TYPED = f"ltrim(COALESCE(json_extract(payload, '$.text'), '')) LIKE '/%' AND NOT {FILES}"
 RESTS = 90  # seconds that one with leave may take to be at rest before its person is told
 STAYS = ('Quise pasar este Topic al motor nuevo y no se pudo; sigue como estaba y respondo acá, no hace falta repetir nada.',
          'I tried to move this Topic to the new engine and could not; it goes on as it was and I answer here, there is no need to repeat anything.')
@@ -1395,8 +1401,9 @@ class Moves:
         """One that moved asleep: whether something came since. That opens it like any other (open_topic.py), and is the scenario of its class. Until then its
         entry is closed, and one that moved closed goes on so until its person opens it. The words that waited there and went along with it came since too. A commission may be done before this looks."""
         key, at = r['conversation'], self.state / f'daimon-t{r["conversation"].split(":")[1]}'
-        wrote = self.host.read(self.host.flag[1], "SELECT seq, dedup, json_extract(payload, '$.x_control') IS NOT NULL FROM journal WHERE conversation = ? AND kind = 'human' AND (at >= ? OR taken_by = 'new')"
-                               " AND COALESCE(json_extract(payload, '$.message.forum_topic_created'), json_extract(payload, '$.message.forum_topic_edited')) IS NULL ORDER BY 3, seq", key, m['at'])
+        wrote = self.host.read(self.host.flag[1], f"SELECT seq, dedup, json_extract(payload, '$.x_control') IS NOT NULL OR kind = 'return' AND {TYPED} FROM journal"
+                               f" WHERE conversation = ? AND (kind = 'human' OR {ROUTED}) AND (at >= ? OR taken_by = 'new')"
+                               " AND COALESCE(json_extract(payload, '$.message.forum_topic_created'), json_extract(payload, '$.message.forum_topic_edited')) IS NULL ORDER BY 3, seq", key, self.human, m['at'])
         asked = [] if wrote else self.host.read(self.host.flag[1], "SELECT o.id, o.requester, c.name, o.created_at FROM obligations o LEFT JOIN conversations c ON c.id = o.requester"
                                                 " WHERE o.executor = ? AND o.requester <> o.executor AND o.state <> 'withdrawn' AND o.created_at >= ? ORDER BY o.created_at", key, m['at'])
         came = bool(wrote or asked)
@@ -1535,7 +1542,8 @@ class Moves:
             runs += self.host.read(core, waits.format('retained_unsent', "json_extract(body, '$.phase.reason') = 'quota'"))[0][0]
             spent = self.host.read(core, waits.format('reconciliation', "json_extract(body, '$.phase.cause.cause') = 'quota_after_work'"))[0][0]
             asked = [(e['payload'] or {}).get('x_control') or {} for e in came if e['kind'] == 'control']
-            order = next((c for e in self.host.flagged('journal', r['conversation']) if e['dedup'] == r.get('dedup') and (c := (e['payload'] or {}).get('x_control'))), None)
+            order = next((c for e in self.host.flagged('journal', r['conversation']) if e['dedup'] == r.get('dedup') and (c := (p := e['payload'] or {}).get('x_control') or
+                          e['kind'] == 'return' and not p.get('files') and (p.get('text') or '').strip().startswith('/'))), None)
             stopped = any(c.get('command') in ('/stop', '/interrupt') or c.get('stop_phrase') for c in asked) or bool(self.host.read(
                 core, "SELECT 1 FROM docs WHERE kind = 'conversation' AND json_extract(body, '$.stop.by.kind') = 'human' AND json_extract(body, '$.stop.at') >= ?", m['at']))
             rests = self.host.rests(at, {'conversation': r['conversation']})

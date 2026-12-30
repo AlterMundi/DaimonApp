@@ -115,6 +115,7 @@ class Learns(Kit):
             rests = staticmethod(lambda at, record: False)
             flagged = staticmethod(lambda what: [[{'id': k}, {'engine': 'old' if k == '100:64' else 'new'}] for k in case.there])
         self.moves = Moves.__new__(Moves)
+        self.moves.human = 7
         self.moves.host, self.moves.memory, self.moves.state = Asked, self.m, self.at
         self.moves.t = type('T', (), {'run': staticmethod(lambda *a, **k: (case.asked.append(a), done(case.code, err='no'))[1])})
         self.moves.conf = {'transcripts': {'codex': ['/t'], 'claude': ['/c']}, 'not_harvested': {'100:63': 'no model answers there'}}
@@ -1394,6 +1395,8 @@ class Which(unittest.TestCase):
 
     phase, result, alone = None, 'completed', True
 
+    opener, surface = 'tg:5', 'telegram'
+
     def proved(self, answers, state='open', turn='finished', delivery='published', **more):
         r = self.record(60, **more)
         at = self.at / 'daimon-t60'
@@ -1402,7 +1405,7 @@ class Which(unittest.TestCase):
         with contextlib.closing(sqlite3.connect(at / 'core/core.sqlite')) as db, db:
             db.execute('DROP TABLE IF EXISTS docs')
             db.execute('CREATE TABLE docs(kind, id, body)')
-            db.execute("INSERT INTO docs VALUES('original', 'o1', ?)", (json.dumps({'dedup': 'tg:5', 'phase': self.phase}),))
+            db.execute("INSERT INTO docs VALUES('original', 'o1', ?)", (json.dumps({'dedup': self.opener, 'phase': self.phase}),))
             for t in ('t0', 't1'):
                 db.execute("INSERT INTO docs VALUES('turn', ?, ?)", (t, json.dumps({'state': {'state': turn, **({'result': {'result': self.result}} if turn == 'finished' else {})}})))
             db.execute("INSERT INTO docs VALUES('conversation', '100:60', ?)", (json.dumps({'stop': self.stop}),))
@@ -1410,7 +1413,7 @@ class Which(unittest.TestCase):
                 for part, state in enumerate(('published', delivery)):  # an answer in two parts is one
                     if delivery == 'uncertain' and self.alone and not part:
                         continue
-                    db.execute("INSERT INTO docs VALUES('delivery', ?, ?)", (f'd{n}{part}', json.dumps({'kind': 'answer', 'turn': f't{n}', 'covers': ['o1'], 'state': {'state': state}})))
+                    db.execute("INSERT INTO docs VALUES('delivery', ?, ?)", (f'd{n}{part}', json.dumps({'kind': 'answer', 'turn': f't{n}', 'covers': ['o1'], 'destination': {'surface': self.surface, 'conversation': '100:60'}, 'state': {'state': state}})))
         self.moves.prove(r, {'at': 1000})
         return json.loads((at / 'move.json').read_text())['scenario']
 
@@ -1433,6 +1436,15 @@ class Which(unittest.TestCase):
         self.assertEqual(self.proved(2), 'failed')
         self.assertEqual(self.proved(0, state='failed'), 'failed')
         self.assertEqual({s[0] for s in self.host.stops}, {'class:a'})
+
+    def test_what_was_asked_from_the_app_is_answered_there(self):
+        """No Telegram in it: the answer to that original, wherever it goes."""
+        self.surface, app = 'web', {'dedup': 'instruction:i', 'at': 1500, 'kind': 'return', 'payload': {'text': 'Which word?'}}
+        self.opener, self.host.journal = 'instruction:i', [app]
+        self.assertEqual(self.proved(1, dedup='instruction:i'), 'passed')
+        self.assertEqual(self.proved(0, dedup='instruction:i', ended=1), 'failed')
+        self.host.journal = [{**app, 'payload': {'text': '/status'}}]
+        self.assertEqual(self.proved(0, dedup='instruction:i', ended=1), 'untested', 'a command has no turn')
 
     def test_an_answer_whose_delivery_is_not_confirmed_holds_no_class_and_is_not_passed(self):
         for self.alone in (True, False):  # the whole answer, or a part of it
@@ -1685,18 +1697,22 @@ GOAL_ = 'Plant every tree of the garden along the wall and behind the house, in 
 WORDS = {'text': 'x', 'forum_topic_edited': None}
 
 
+APP = ('session_request', {'instruction': 'i', 'text': 'Which word?', 'author': 7, 'files': [], 'return': {'surface': 'web', 'conversation': KEY, 'message': 'm'}})  # src/app/routing.rs
+
+
 class Roused(unittest.TestCase):
     """One that moved asleep, at the next look."""
 
-    def look(self, *commissions, wrote=(), stopped_=False, moved=(), queued=0):
+    def look(self, *commissions, wrote=(), stopped_=False, moved=(), queued=0, returns=()):
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
         at, stopped = pathlib.Path(d.name), []
         with contextlib.closing(sqlite3.connect(at / 'flag')) as db, db:
-            db.executescript('CREATE TABLE journal(seq, dedup, payload, conversation, kind, at, taken_by); CREATE TABLE conversations(id, name); CREATE TABLE obligations(id, requester, executor, state, created_at);')
+            db.executescript('CREATE TABLE journal(seq, dedup, payload, conversation, kind, at, taken_by, entry); CREATE TABLE conversations(id, name); CREATE TABLE obligations(id, requester, executor, state, created_at);')
             db.executemany("INSERT INTO obligations VALUES(?, '100:8', ?, ?, ?)", [(i, KEY, *c) for i, c in enumerate(commissions)])
-            db.executemany("INSERT INTO journal VALUES(1, 'd', ?, ?, 'human', ?, ?)", [(json.dumps({'message': {'forum_topic_edited': None}}), KEY, w, 'new' if w >= 100 else None) for w in wrote])
-            db.executemany("INSERT INTO journal VALUES(1, 'd', ?, ?, 'human', 50, 'new')", [(json.dumps({'message': m}), KEY) for m in moved])
+            db.executemany("INSERT INTO journal VALUES(1, 'd', ?, ?, 'human', ?, ?, 'telegram')", [(json.dumps({'message': {'forum_topic_edited': None}}), KEY, w, 'new' if w >= 100 else None) for w in wrote])
+            db.executemany("INSERT INTO journal VALUES(1, 'd', ?, ?, 'human', 50, 'new', 'telegram')", [(json.dumps({'message': m}), KEY) for m in moved])
+            db.executemany("INSERT INTO journal VALUES(?, ?, ?, ?, 'return', 200, NULL, ?)", [(2 + n, f'instruction:{n}', json.dumps(p), KEY, entry) for n, (entry, p) in enumerate(returns)])
         (at / 'daimon-t60/core').mkdir(parents=True)
         with contextlib.closing(sqlite3.connect(at / 'daimon-t60/core/core.sqlite')) as db, db:
             db.execute('CREATE TABLE docs(kind, id, body)')
@@ -1706,11 +1722,12 @@ class Roused(unittest.TestCase):
             with contextlib.closing(sqlite3.connect(path)) as db:
                 return db.execute(text, args).fetchall()
         m = Moves.__new__(Moves)
-        m.state, m.keep, m.opening = at, lambda r: None, lambda r: 'open'
+        m.human, m.state, m.keep, m.opening = 7, at, lambda r: None, lambda r: 'open'
         m.host = mock.Mock(read=read, flag=(None, at / 'flag'), troubles=[], stop=lambda *a: stopped.append(a) or done(), rests=lambda at, record: stopped_)
         r = {'conversation': KEY, 'name': 'x', 'scenario': 'asleep', 'closed': False}
         out = m.roused(r, {'at': 100}), r['scenario'], len(stopped)
-        self.assertEqual(r.get('waits', False), bool(stopped_ and (wrote or commissions or WORDS in moved or queued)))
+        self.assertEqual(r.get('waits', False), bool(stopped_ and (wrote or commissions or WORDS in moved or queued or APP in returns)))
+        self.record = r
         return out
 
     def test_one_that_is_stopped_is_silent_whatever_comes(self):
@@ -1733,6 +1750,22 @@ class Roused(unittest.TestCase):
 
     def test_what_is_of_before_or_withdrawn_does_not(self):
         self.assertEqual(self.look(('returned', 50), ('withdrawn', 200), wrote=[50]), (False, 'asleep', 1))
+
+    def test_what_its_person_said_from_the_app_opens_it_and_no_other_return_does(self):
+        entry, p = APP
+        for one in (p, {**p, 'text': '', 'files': [{'path': '/f'}]}):
+            self.assertEqual(self.look(returns=[(entry, one)]), (True, 'runs', 0))
+            self.assertEqual((self.record['person'], self.record['dedup'], self.record['seq']), (True, 'instruction:0', 2))
+        for other in ({**p, 'obligation': 'o', 'from': '100:8'}, {**p, 'author': 8}, {**p, 'author': None}, {**p, 'op': 'stop'}, {**p, 'text': '  '}):
+            self.assertEqual(self.look(returns=[(entry, other)]), (False, 'asleep', 1), other)
+        self.assertEqual(self.look(returns=[('alert', p)]), (False, 'asleep', 1))
+        self.assertEqual(self.look(returns=[(entry, {**p, 'text': ' /status'}), (entry, {**p, 'text': '/f', 'files': [{'path': '/f'}]}), APP])[0], True)
+        self.assertEqual(self.record['dedup'], 'instruction:1', 'words, or a file, go before a command')
+
+    def test_what_its_person_said_from_the_app_waits_for_the_end_of_a_stop(self):
+        self.assertEqual(self.look(returns=[APP], stopped_=True), (False, 'asleep', 0))
+        self.assertEqual(self.look(returns=[(APP[0], {**APP[1], 'text': '/resume'}), APP]), (True, 'runs', 0))
+        self.assertEqual(self.record['dedup'], 'instruction:1')
 
 
 if __name__ == '__main__':

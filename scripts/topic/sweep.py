@@ -51,8 +51,9 @@ TEXT = {'history': 'its history cannot be handed over whole', 'lacks': 'it uses 
 WAITS = {'by_word': 'nobody said yet whether it moves or stays as text', 'by_its_step': 'it moves by its own step, not here', 'only': 'it is not in moves.only',
          'commission': 'a commission of before holds it', 'opens': 'somebody waits for it: it opens as always', 'class': 'its class failed, and waits for `sweep start` or class-go',
          'measure': 'it was not measured yet', 'runs': 'something of it still runs or waits', 'room': 'the machine has no room', 'host': 'something of this host is not ready',
-         'failed': 'it could not be measured or begun', 'turn': 'its turn did not come yet'}
+         'moves': 'its move is half way, and the next ticks end it', 'failed': 'it could not be measured or begun', 'turn': 'its turn did not come yet'}
 OPEN = 'open'  # of a consultation in the core of whoever asked, and of a commission in the ledger
+ENDED = ('moved', 'aborted')  # a record in any other state is of a move that goes on, or that a cut left half way
 SWEPT = 'swept'  # what the ledger, as the receipt of its last word, and the old engine say of one that the sweep closed
 
 
@@ -267,9 +268,11 @@ class Sweep:
 
     def all(self):
         """[(conversation, name, how, reason, the whole of it)] of every one that sleeps, or that the sweep moved. `closed`: its person stopped it, or it is of `moves.stay`."""
-        out = [(key, title, *self.how(key)) for key, title in self.moves.topics()]
-        for r in self.moves.records():
-            if r.get('by') == 'sweep' and r['state'] == 'moved':
+        mine = [r for r in self.moves.records() if r.get('by') == 'sweep']
+        half = {r['conversation']: r['name'] for r in mine if r['state'] not in ENDED}  # whoever has it by now: it is not done until its record says so
+        out = [(key, title, *self.how(key)) for key, title in self.moves.topics() if key not in half] + [(key, name, 'not_yet', 'moves', '') for key, name in half.items()]
+        for r in mine:
+            if r['state'] == 'moved':
                 out.append((r['conversation'], r['name'], 'asleep', 'closed' if r['scenario'] == 'asleep' and self.host.rests(self.at(r), {'conversation': r['conversation']}) else r['scenario'], ''))
         return out
 
@@ -338,7 +341,7 @@ class Sweep:
     def failed(self):
         """What became of the last moves of the sweep: one that failed stops its class here, once. It is in the report, for whoever started the sweep: nobody is woken."""
         for r in self.moves.records():
-            if r.get('by') != 'sweep' or r['state'] not in ('aborted', 'moved') or r['id'] in self.kept['counted']:
+            if r.get('by') != 'sweep' or r['state'] not in ENDED or r['id'] in self.kept['counted']:
                 continue
             self.kept['counted'] = [*self.kept['counted'], r['id']][-500:]
             later = r['state'] == 'aborted' and (r.get('passes') or r['why'] == 'human stop')
@@ -420,11 +423,11 @@ class Sweep:
         out += ['', '## Classes that a move that failed stopped', '', 'Nobody was told. Repair the cause, and then run `open_topic.py sweep start`. A message opens any of them as before.', '', *(rows or ['None.'])]
         out += ['', '## What their people were not told', '', 'The daimon of each has it in its seed, to say in its first answer.', '']
         for r in self.moves.records():
-            if r.get('by') == 'sweep' and r['state'] == 'moved':
+            if r.get('by') == 'sweep' and (r['state'] == 'moved' or r['state'] not in ENDED and r['cleared']):
                 words = self.at(r) / f'core/handover/{r["id"]}.left-person.txt'
                 goals, left = [g for g in r['goals'] if g['status'] not in ('complete', 'native')], words.read_text() if words.exists() else ''
                 if goals or left:
-                    out += [f'### #{r["name"]} ({r["conversation"]})', '', *(f'A goal that was taken off ({g["status"]}):\n\n{g["objective"]}\n' for g in goals), left, '']
+                    out += [f'### #{r["name"]} ({r["conversation"]}){"" if r["state"] == "moved" else ": its move is half way"}', '', *(f'A goal that was taken off ({g["status"]}):\n\n{g["objective"]}\n' for g in goals), left, '']
         names, foreign, unknown = {key: title for key, title, *_ in all_}, [], []
         out += ['', '## Old commissions that were closed and not carried out, by Topic', '', 'What is needed today is asked again, today. None of these is done by itself.', '']
         for path in sorted(self.work.glob('*.json')):
