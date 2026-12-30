@@ -1633,6 +1633,7 @@ class Which(unittest.TestCase):
         self.host.stage, self.host.stop = lambda *a: staged.append(a[-1]), lambda *a: done()
         self.host.deploy = lambda what, name, lock: (launches(json.loads((kit / 'sueno.json').read_text())['asleep']), moves.update(state='released'), done())[2]
         m.goals, m.found, m.clear = lambda key: (Last(None, None, None), [], list(goals), []), {}, lambda key: []
+        m.next = lambda key: {'harness': 'codex'}
         self.watched = lambda: json.loads((kit / 'sueno.json').read_text())['watch']['entries']
         m.opens = lambda key, last: ('codex', type('M', (), {'entry': {'being': 'b'}}), None)
         m.report, m.continuity, m.bundle, m.closes = lambda *a: {'class': 'class:a'}, lambda *a: {'crosses': True}, lambda *a: {}, lambda *a: {}
@@ -1852,7 +1853,7 @@ class Which(unittest.TestCase):
             opened, seen, flagged = [], [], self.host.flagged
             r = self.record(60, state='moving', scenario=None, added=[], steps=[], why=None, tries=1, slept=False, **{'with': self.host.conf['moves']})
             with mock.patch.object(open_topic, 'Model', lambda name: type('M', (), {'name': name, 'entry': entry})()), \
-                    mock.patch.multiple(self.moves, goals=lambda _: (Last(5, 'claude', 's1'), None, [], []), excluded=lambda _: None, lives=lambda _: False, report=lambda *_: {'class': 'c'},
+                    mock.patch.multiple(self.moves, goals=lambda _: (Last(5, 'claude', 's1'), None, [], []), excluded=lambda *_: None, lives=lambda _: False, report=lambda *_: {'class': 'c'},
                                         continuity=lambda *_: {'crosses': True}, bundle=lambda *_: None, closes=lambda *_: {}, hands_over=lambda c, _: c, seed=lambda *_: 'seed',
                                         movable=lambda _: done(0, '{"pending": 0, "goal": null, "sha256": "s"}'), next=mock.Mock(side_effect=[said, last])), \
                     mock.patch.object(self.host, 'flagged', lambda what, *a: (seen.append(what), flagged(what, *a))[1]):
@@ -1879,7 +1880,7 @@ class Which(unittest.TestCase):
             self.host.full, self.host.stage = lambda: None, lambda name, at, record, model, _, staged=staged: staged.append(model.entry['conversation']['harness'])
             self.host.deploy = lambda *_, opened=opened, **__: (opened.append(1), done(0))[1]
             r = self.record(60, state='moving', scenario=None, added=[], steps=[], why=None, tries=1, slept=False, **{'with': self.host.conf['moves']})
-            with mock.patch.multiple(self.moves, goals=lambda _: (Last(None), None, [], []), excluded=lambda _: None, lives=lambda _: False, report=lambda *_: {'class': 'c'}, continuity=lambda *_: {'crosses': True},
+            with mock.patch.multiple(self.moves, goals=lambda _: (Last(None), None, [], []), excluded=lambda *_: None, lives=lambda _: False, report=lambda *_: {'class': 'c'}, continuity=lambda *_: {'crosses': True},
                                      bundle=lambda *_: None, closes=lambda *_: {}, seed=lambda *_: 'seed', movable=lambda _: done(0, '{"pending": 0, "goal": null, "sha256": "s"}'), next=mock.Mock(side_effect=[first, last])), \
                     mock.patch.object(self.host, 'flagged', lambda what, *a: (seen.append(what), flagged(what, *a))[1]):
                 self.moves.move(r, 't60', at, None)
