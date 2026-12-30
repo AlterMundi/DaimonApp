@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use tokio::time::sleep;
 
 #[cfg(unix)]
+pub(crate) mod delivery;
+#[cfg(unix)]
 pub(crate) mod projection;
 
 use crate::config::TelegramConfig;
@@ -763,8 +765,10 @@ pub(crate) async fn run_external(config: crate::config::TelegramPollConfig) -> R
         .repeat_while_unavailable(|| gateway.projection_ready())
         .await?;
     let bot_id = gateway.identity.id;
-    tokio::select! {
+    let mut deliveries = delivery::Receiver::new(socket, &client);
+    let result = tokio::select! {
         result = projection::serve(listener, client.clone(), bot_id) => result,
+        result = deliveries.run() => result,
         result = poll(
             &client,
             &menu,
@@ -773,7 +777,9 @@ pub(crate) async fn run_external(config: crate::config::TelegramPollConfig) -> R
             crate::app::shutdown_signal(),
             |_| async {},
         ) => result,
-    }
+    };
+    deliveries.finish().await;
+    result
 }
 
 #[cfg(not(unix))]

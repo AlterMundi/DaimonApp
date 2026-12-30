@@ -378,6 +378,7 @@ impl FlagStore {
         let mut total: u64 = files.iter().map(|f| f.1).sum();
         let mut owed = self.conn.prepare(
             "SELECT EXISTS(SELECT 1 FROM gateway_answers WHERE receipt IS NULL AND file_sha256 = ?1)
+                 OR EXISTS(SELECT 1 FROM outbox WHERE state <> 'settled' AND instr(document, ?1))
                  OR EXISTS(SELECT 1 FROM journal WHERE applied = 0 AND instr(payload, ?1))",
         )?;
         for (old, bytes, path) in files {

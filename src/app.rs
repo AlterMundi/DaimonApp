@@ -39,6 +39,8 @@ pub(crate) mod controller;
 mod conversation_inputs;
 mod conversation_requests;
 mod creation;
+#[cfg(unix)]
+mod delivery;
 mod dialogue;
 mod execution_status;
 mod foreground;

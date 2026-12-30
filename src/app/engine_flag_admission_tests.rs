@@ -20,7 +20,7 @@ const B: SessionKey = SessionKey {
 
 /// An app whose engine flag engages every conversation, and the handover
 /// driver's view of the same flag store.
-fn flagged_app() -> (App, NamedTempFile, TempDir, FlagStore) {
+pub(super) fn flagged_app() -> (App, NamedTempFile, TempDir, FlagStore) {
     flagged_app_cross(false)
 }
 

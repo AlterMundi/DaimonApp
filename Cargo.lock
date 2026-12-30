@@ -384,6 +384,7 @@ dependencies = [
 name = "daimon-engine-flag"
 version = "0.1.0"
 dependencies = [
+ "daimon-client",
  "proptest",
  "rusqlite",
  "rustix",
@@ -2322,6 +2323,7 @@ dependencies = [
  "base64",
  "chrono",
  "daimon-a2a",
+ "daimon-client",
  "daimon-engine-flag",
  "daimon-publication",
  "dotenvy",

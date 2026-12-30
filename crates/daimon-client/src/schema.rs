@@ -3,7 +3,7 @@
 use schemars::{JsonSchema, SchemaGenerator, generate::SchemaSettings};
 use serde_json::{Value, json};
 
-use crate::v1;
+use crate::{delivery, v1};
 
 /// The JSON Schema of every document of the API, under `$defs`.
 ///
@@ -28,6 +28,11 @@ pub fn schema() -> Value {
     root::<v1::HomeToolInput>(&mut generator);
     root::<v1::HomeResult>(&mut generator);
     root::<v1::Refusal>(&mut generator);
+    root::<delivery::Open>(&mut generator);
+    root::<delivery::Next>(&mut generator);
+    root::<delivery::Item>(&mut generator);
+    root::<delivery::Receipt>(&mut generator);
+    root::<delivery::Close>(&mut generator);
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "$id": "https://github.com/AlterMundi/DaimonApp/dashboard/contracts/gateway-client-v1.json",

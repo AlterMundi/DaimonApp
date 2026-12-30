@@ -1263,7 +1263,9 @@ async fn serve_control_socket(
                 // what cannot be served does not wait for one.
                 let mut place = None;
                 if let Some(Ok(request)) = &request {
-                    place = if control_places::of_transport(request) {
+                    place = if control_places::of_delivery(request) {
+                        places.delivery().await
+                    } else if control_places::of_transport(request) {
                         places.transport().await
                     } else {
                         places.work().await
@@ -1274,6 +1276,12 @@ async fn serve_control_socket(
                     }
                 }
                 control_places::settle(&stream);
+                let asked = match &request {
+                    Some(Ok(request)) if control_places::of_delivery(request) => {
+                        Some(request.clone())
+                    }
+                    _ => None,
+                };
                 let reply = match request {
                     Some(Ok(_)) if place.is_none() => control_places::busy(),
                     Some(request) => {
@@ -1297,6 +1305,9 @@ async fn serve_control_socket(
                                     Ok(value) => json!({"ok":true,"result":value}),
                                     Err(error) => json!({"ok":false,"error":error.to_string()}),
                                 }
+                            }
+                            Ok(v) if control_places::of_delivery(&v) => {
+                                super::delivery::answer(&app, &v).await
                             }
                             // The owner-socket binding of daimon.gateway-client/v1.
                             // Its answer is the bare v1 receipt or typed refusal.
@@ -1387,7 +1398,12 @@ async fn serve_control_socket(
                 }
                 bytes.push(b'\n');
                 drop(place);
-                let _ = tokio::time::timeout(TRANSFER, stream.write_all(&bytes)).await;
+                let written = tokio::time::timeout(TRANSFER, stream.write_all(&bytes)).await;
+                if let Some(asked) = asked
+                    && !matches!(written, Ok(Ok(())))
+                {
+                    super::delivery::not_handed(&app, &asked, &reply);
+                }
             });
         }
     });

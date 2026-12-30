@@ -28,7 +28,8 @@ use crate::{ConversationKey, Engine, FlagError, Owner, Waiting};
 /// later in 3, the `conversations` the new engine's entries name (#1778), a
 /// table of its own that no earlier reader touches; later still in 3, the
 /// `gateway_answers` an entry hands to the old Gateway (#1785), likewise, and
-/// the `commands` of the app with who takes them (#1922).
+/// the `commands` of the app with who takes them (#1922), and the `outbox` of the
+/// clients (#1787).
 const SCHEMA_VERSION: &str = "3";
 
 /// How long one act of the opener speaks for it ([`FlagStore::opener_works`]):
@@ -753,6 +754,7 @@ impl FlagStore {
         tx.execute_batch(crate::bot::BOT_BUDGET)?;
         tx.execute_batch(crate::gateway::GATEWAY_DELIVERIES)?;
         tx.execute_batch(crate::gateway::JOURNAL_OUTCOMES)?;
+        tx.execute_batch(crate::outbox::OUTBOX)?;
         tx.execute_batch(crate::commands::COMMANDS)?;
         tx.execute_batch(crate::pauses::PAUSES)?;
         for (column, definition) in crate::gateway::GATEWAY_COLUMNS {
