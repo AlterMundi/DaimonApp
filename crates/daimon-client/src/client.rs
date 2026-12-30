@@ -13,6 +13,9 @@ use crate::v1;
 
 /// How long one request may take.
 const DEADLINE: Duration = Duration::from_secs(20);
+/// How long a connection takes at most. What a person says is said now: without a way to the
+/// Gateway it is not sent, also when its own time is long, as that of a file.
+const CONNECT_DEADLINE: Duration = Duration::from_secs(4);
 /// The same for the list of conversations: the Gateway asks each one how it is.
 const LIST_DEADLINE: Duration = Duration::from_secs(60);
 /// The same for a part read aloud: the voice is made while it waits.
@@ -403,6 +406,7 @@ impl fmt::Debug for Spoken {
 pub(crate) fn agent() -> Result<reqwest::Client, Error> {
     reqwest::Client::builder()
         .timeout(DEADLINE)
+        .connect_timeout(CONNECT_DEADLINE)
         // The credential goes only where it was given.
         .redirect(reqwest::redirect::Policy::none())
         .build()
