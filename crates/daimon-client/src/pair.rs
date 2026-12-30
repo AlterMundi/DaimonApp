@@ -194,8 +194,10 @@ fn address(said: &str) -> Result<String, Error> {
 mod tests {
     use super::*;
 
+    type Done = Result<(), Box<dyn std::error::Error>>;
+
     #[test]
-    fn a_home_is_named_as_a_person_does() {
+    fn a_home_is_named_as_a_person_does() -> Done {
         let same = "https://ada.example/interaction";
         for said in [
             "ada.example",
@@ -203,10 +205,10 @@ mod tests {
             "https://ada.example",
             "https://ada.example/interaction/",
         ] {
-            assert_eq!(address(said).unwrap(), same, "{said}");
+            assert_eq!(address(said)?, same, "{said}");
         }
         assert_eq!(
-            address("http://127.0.0.1:8794/x").unwrap(),
+            address("http://127.0.0.1:8794/x")?,
             "http://127.0.0.1:8794/x"
         );
         for bad in [
@@ -218,10 +220,11 @@ mod tests {
         ] {
             assert!(address(bad).is_err(), "{bad}");
         }
+        Ok(())
     }
 
     #[test]
-    fn both_sides_work_out_the_same_and_the_secret_is_not_shown() {
+    fn both_sides_work_out_the_same_and_the_secret_is_not_shown() -> Done {
         let asking = Asking {
             home: "https://ada.example/interaction".into(),
             secret: "A".repeat(43),
@@ -231,14 +234,15 @@ mod tests {
         let device = asking.device(asking.home.clone(), String::new(), 7);
         assert_eq!(device.origin, "https://ada.example");
         assert_eq!(device.prefix, "/interaction");
-        let kept = serde_json::to_value(&device).unwrap();
+        let kept = serde_json::to_value(&device)?;
         assert_eq!(kept["csrf"], "bwzv2oHKg11w1lqA8STd5n5EFuCcLc21dYYgXGOxUU0");
         assert_eq!(
             kept["authorization"],
             format!("Companion {}", "A".repeat(43))
         );
         assert!(!format!("{asking:?}{device:?}").contains("AAAA"));
-        let again: Device = serde_json::from_value(kept).unwrap();
+        let again: Device = serde_json::from_value(kept)?;
         assert_eq!(again.origin, device.origin);
+        Ok(())
     }
 }
