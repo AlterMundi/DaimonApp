@@ -179,6 +179,8 @@ V52. V11, and the old engine is stopped when it has written down the notice of w
 V54. the sweep moves one whose Stop waits in its journal after words, one with a Stop of long before that
     never ended, and one that stays closed and has words: none runs anything nor says anything, also
     when their people write, and that is no failure of their class. Each answers after its /resume.
+V55. what moves it is cut once its goal is off, before the flip and after it, also in the sweep, and the
+    openers are then of an earlier release: the goal is back as it was, or is told once.
 
 usage: j_topic_moves.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> [V1 ...]
 """
@@ -2149,6 +2151,67 @@ def copied(path, table, id, column='id', /, **change):
         db.execute(f'INSERT INTO {table} VALUES({",".join("?" * len(names))})', [change.get(n, v) for n, v in zip(names, row, strict=True)])
 
 
+def ends_as_before(h):
+    """The openers from here on are of an earlier release. Without one here, this one with the `ends` that they have."""
+    scripts = h.releases / 'core-one/scripts/topic'
+    if PREVIOUS:
+        shutil.rmtree(scripts)
+        shutil.copytree(f'{PREVIOUS}/scripts/topic', scripts)
+        return
+    path, now = scripts / 'move_topic.py', "cleared=r['cleared'] and not self.takes_off(r).exists())"
+    text = path.read_text()
+    assert text.count(now) == 1
+    path.unlink()
+    path.write_text(text.replace(now, "cleared=r['cleared'])"))
+
+
+def v55():
+    counts = {}
+    for name in ('before', 'after', 'asleep'):
+        with moving() as (x, h):
+            topic(x, 60, 'Garden')
+            kept = goal(x, 60, 'Plant every tree', 'paused')
+            if name == 'asleep':
+                sleeps(x)
+                sweeping(x, h, 60)
+            else:
+                h.configure(moves=h.moves)
+                movable(x, h, 60)
+            if name == 'before':  # the export is what comes once the goal is off
+                real = replaced(h, 'bin/daimon-engine-flag', '#!/bin/sh\ncase "$*" in *" exported "*) sleep 60;; esac\nexec REAL "$@"\n')
+            if name == 'asleep':
+                starts(h)
+            else:
+                x.j.admit('Which word? [fixture:reply=the word is tamarind]', topic=60)
+            at = lambda: move_of(h, 60)  # noqa: E731
+            if name == 'before':
+                wait('its goal is off', lambda: 'export' in [s for s, _ in at()['steps']] and kept() is None, 120)
+            else:
+                wait('the new core has it and its move goes on', lambda: at()['state'] == 'moving' and 'flipped' in events(x, 60), 200)
+            h.crash(units=name == 'asleep')
+            half = at()
+            if name == 'before':
+                real()
+            if name == 'after':  # its core works, and what is to be told waits for whoever ends the move
+                wait('it answers', lambda: posts(x, 60, 'the word is tamarind'), 150)
+                time.sleep(5)
+            queued = [] if name == 'before' else sql_read(h.state / 'daimon-t60/core/core.sqlite', "SELECT id FROM docs WHERE kind = 'delivery' AND id LIKE 'd-moved-%'")
+            assert (half['state'], half['cleared'], queued, posts(x, 60, 'Plant every tree')) == ('moving', True, [], []), (half, queued)
+            ends_as_before(h)
+            h.over.clear()
+            h.start_timer()
+            r = ended(h, 60, 'aborted' if name == 'before' else 'moved')
+            if name == 'asleep':
+                x.j.admit('Which word? [fixture:reply=the word is tamarind]', topic=60)
+            wait('one answer', lambda: old(x, 60) == 2 or posts(x, 60, 'the word is tamarind'), 200)
+            if name != 'before':
+                wait('its goal is told', lambda: posts(x, 60, 'Plant every tree'), 200)
+            time.sleep(15)
+            counts[name] = {'state': r['state'], 'answers': old(x, 60) - 1 + len(posts(x, 60, 'the word is tamarind')), 'told': ''.join(posts(x, 60)).count('Plant every tree'), 'goal': kept()}
+    assert counts == {'before': {'state': 'aborted', 'answers': 1, 'told': 0, 'goal': ('Plant every tree', 'paused')}, **{name: {'state': 'moved', 'answers': 1, 'told': 1, 'goal': None} for name in ('after', 'asleep')}}, counts
+    report('V55 a move that is cut and ended by the opener of an earlier release: its goal is back, or told once', counts)
+
+
 def v47():
     with moving() as (x, h):
         names = {60: 'Garden', 61: 'Orchard', 62: 'Meadow', 63: 'Quarry', 64: 'Hill'}
@@ -2481,7 +2544,7 @@ def v52():
         report('V52 the notice of what was cut is told once, also when the old engine stops before it is sent', counts)
 
 
-CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13, 'V14': v14, 'V15': v15, 'V16': v16, 'V17': v17, 'V18': v18, 'V19': v19, 'V20': v20, 'V21': v21, 'V22': v22, 'V23': v23, 'V24': v24, 'V25': v25, 'V26': v26, 'V27': v27, 'V28': v28, 'V29': v29, 'V30': v30, 'V31': v31, 'V32': v32, 'V33': v33, 'V34': v34, 'V35': v35, 'V36': v36, 'V37': v37, 'V38': v38, 'V39': v39, 'V40': v40, 'V41': v41, 'V42': v42, 'V43': v43, 'V44': v44, 'V45': v45, 'V46': v46, 'V47': v47, 'V48': v48, 'V49': v49, 'V50': v50, 'V51': v51, 'V52': v52, 'V54': v54}
+CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13, 'V14': v14, 'V15': v15, 'V16': v16, 'V17': v17, 'V18': v18, 'V19': v19, 'V20': v20, 'V21': v21, 'V22': v22, 'V23': v23, 'V24': v24, 'V25': v25, 'V26': v26, 'V27': v27, 'V28': v28, 'V29': v29, 'V30': v30, 'V31': v31, 'V32': v32, 'V33': v33, 'V34': v34, 'V35': v35, 'V36': v36, 'V37': v37, 'V38': v38, 'V39': v39, 'V40': v40, 'V41': v41, 'V42': v42, 'V43': v43, 'V44': v44, 'V45': v45, 'V46': v46, 'V47': v47, 'V48': v48, 'V49': v49, 'V50': v50, 'V51': v51, 'V52': v52, 'V54': v54, 'V55': v55}
 
 if __name__ == '__main__':
     run_cases(CASES | {'V53': v53}, 2)

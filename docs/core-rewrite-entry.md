@@ -2035,7 +2035,9 @@ What crosses is of its session, never the person's word: it does not lift the br
 accounts. The message that moved the topic is answered first; what it left is told after that
 answer. The goal that a move takes off is told by the core itself, in the topic, at the first turn
 that it has there, whoever opens it: a fixed text with the goal word for word, once, under the id of
-the move (`crates/daimon-entry/src/moved.rs`; the text comes in `handover-ID.taken-off.txt`). That
+the move (`crates/daimon-entry/src/moved.rs`; the text comes in `handover-ID.taken-off.txt`). If
+an opener of an earlier release ended the move, that one tells it and the core does not: `cleared`
+in `move.json`, in the write that ends the move, says which, and until then the core waits. That
 it was told is what its delivery says, and in the app that it was shown; no answer of the model is
 read to know it. The Gateway has to be one that hands these over (`prepare-r2` says
 `crosses`): with an older one no topic moves.

@@ -366,7 +366,9 @@ class Memory:
     def reads_asleep(self, run):
         """Whether the kit that is installed says that it reads `asleep` by the rule of `woke`. Any other answer, or none, is no."""
         try:
-            done = run(sys.executable, '-I', pathlib.Path(json.loads(self.sueno.read_text())['runtime']) / 'sueno_watch.py', 'rules')
+            runtime = pathlib.Path(json.loads(self.sueno.read_text())['runtime'])  # the programs, or what they are in
+            there = runtime / 'scripts/sueno_watch.py'
+            done = run(sys.executable, '-I', there if there.exists() else runtime / 'sueno_watch.py', 'rules')
             return done.returncode == 0 and json.loads(done.stdout)['asleep'] == WOKE
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
             return False
@@ -1267,12 +1269,21 @@ class Moves:
         return self.state / f'daimon-t{r["conversation"].split(":")[1]}/handover-{r["id"]}.taken-off.txt'
 
     def goal_told(self, r):
-        """Whether its person was shown what the move took off: by what became of the notice of its core, where the app shows it by the word of the Gateway."""
+        """Whether its person was shown what the move took off: by what became of the notice of its core, where the app shows it by the word of the Gateway.
+        With `cleared` it is an opener who tells it, and what it said is in the record."""
+        if r['cleared']:
+            return bool(texts := self.of_goal(r)) and r['said'].get('goal', {}).get('n', 0) >= len(texts)
         name = f'd-moved-{r["id"]}'
         parts = self.host.read(self.state / f'daimon-t{r["conversation"].split(":")[1]}/core/core.sqlite', "SELECT id, json_extract(body, '$.destination.surface'), json_extract(body, '$.state.state'),"
                                " json_extract(body, '$.state.action') FROM docs WHERE kind = 'delivery' AND (id = ? OR id LIKE ?)", name, f'{name}-p%')
         receipts = releases.receipts(self.host.flag[1], r['conversation']) if any(surface == 'web' for _, surface, *_ in parts) else {}
         return bool(parts) and all((surface != 'web' or bool(releases.shown(receipts.get(id)))) if state == 'published' else state == 'resolved' and action == 'settled' for id, surface, state, action in parts)
+
+    @classmethod
+    def of_goal(cls, r):
+        """What an opener says of it, one message each."""
+        parts = [t[i:i + PART] for t in cls.taken_off(r) for i in range(0, len(t), PART)]
+        return ['\n\n'.join(GOAL), *parts] if parts else []
 
     @staticmethod
     def taken_off(r):
@@ -1364,7 +1375,7 @@ class Moves:
             if not asleep and not Memory.good(facts):
                 h.troubles.append(f'{name} moved and its enrolment in the memory is not whole any more')
             r.update(state='moved', ended=int(time.time()), memory=facts, scenario='asleep' if asleep else 'runs',
-                     cleared=r['cleared'] and not self.takes_off(r).exists())  # `cleared` is what this program, of any release, tells by itself: not what the core of it does
+                     cleared=r['cleared'] and not self.takes_off(r).exists())  # with `cleared` an opener tells it and the core does not (moved.rs); one of an earlier release that ends this leaves it
             print(f'{name}: moved{", asleep" if asleep else ""}')
         self.keep(r)
         self.after(r, now)
@@ -1430,9 +1441,7 @@ class Moves:
         # The message that moved it is answered first.
         first = r['state'] == 'aborted' or r['scenario'] in ('passed', 'untested', 'unconfirmed') or r.get('let_go') or r['scenario'] == 'failed' and self.answered(r, m)
         if r['cleared'] and first:  # one that did not move and could not have it back; or that moved before its core told it
-            goals = self.taken_off(r)
-            parts = [t[i:i + PART] for t in goals for i in range(0, len(t), PART)]
-            self.say(r, 'goal', ['\n\n'.join(GOAL), *parts] if parts else [])
+            self.say(r, 'goal', self.of_goal(r))
         left = at / f'core/handover/{r["id"]}.left-person.txt'
         if r['state'] == 'moved' and first and left.exists() and (text := left.read_text()):  # not there for one of the sweep: it is in its seed and in the report
             self.say(r, 'left', self.parts(text))

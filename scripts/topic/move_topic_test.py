@@ -209,6 +209,13 @@ class Learns(Kit):
             run = mock.Mock(side_effect=[said])
             self.assertEqual(self.m.reads_asleep(run), reads, said)
             self.assertEqual([str(a) for a in run.call_args.args[1:]], ['-I', '/kit/sueno_watch.py', 'rules'])
+        with tempfile.TemporaryDirectory() as kit:  # `runtime` may be what its programs are in
+            (pathlib.Path(kit) / 'scripts').mkdir()
+            (pathlib.Path(kit) / 'scripts/sueno_watch.py').touch()
+            self.sueno.write_text(json.dumps({**json.loads(self.sueno.read_text()), 'runtime': kit}))
+            run = mock.Mock(side_effect=[done(out=word)])
+            self.assertTrue(self.m.reads_asleep(run))
+            self.assertEqual(str(run.call_args.args[2]), f'{kit}/scripts/sueno_watch.py')
 
     def test_a_move_of_the_sweep_that_is_undone_leaves_no_key(self):
         for how in ({'state': 'moving', 'scenario': None, 'steps': [['report', 5]]}, {'state': 'aborted', 'scenario': None}, {'by': 'message', 'scenario': 'passed'}):
@@ -1692,6 +1699,10 @@ class Which(unittest.TestCase):
         self.assertFalse(self.shown(here, surface='web'), 'it waits to be shown')
         self.receipt('d-moved-hv', 'notice:1')
         self.assertTrue(self.shown(here, surface='web'))
+
+    def test_one_that_an_opener_of_before_ended_is_told_by_the_openers(self):
+        goals = [{'whose': 'codex', 'status': 'paused', 'objective': GOAL_}]
+        self.assertEqual([self.moves.goal_told(self.record(60, cleared=True, goals=goals, said=said)) for said in ({}, {'goal': {'n': 1}}, {'goal': {'n': 2}})], [False, False, True])
 
     def test_no_answer_is_read_to_know_what_its_person_was_told(self):
         """One that moved before its core told it: whoever moved it says it, once, whatever the answer says. Their words are told so too, but not of one of the sweep."""

@@ -5,11 +5,16 @@
 //! an answer to know whether it was said: it is a notice of the core like any
 //! other, and that it arrived is what its delivery says.
 //!
+//! One of the two tells it, and the record of the move (`move.json`) says
+//! which, in the write that ends it: with `cleared` the opener does, as those
+//! of an earlier release do when they end a move that this one began and left
+//! half way. Until it ended nobody knows, and this waits.
+//!
 //! The file outlives the notice. Whether it is due is read again on every
 //! change, and that it was queued is kept by the commit that queues it: a cut
 //! on either side neither loses it nor tells it twice.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use daimon_core::host::HostHandle;
@@ -33,6 +38,37 @@ struct TakenOff {
     since: Timestamp,
     /// What its person reads.
     text: String,
+    /// The record of the move, of its opener.
+    record: PathBuf,
+}
+
+/// Who tells it.
+#[derive(Debug, PartialEq, Eq)]
+enum Teller {
+    Core,
+    Opener,
+    /// The move is half way, or its record cannot be read now.
+    NotKnown,
+}
+
+fn teller(taken: &TakenOff) -> Teller {
+    let body = match std::fs::read(&taken.record) {
+        Ok(body) => body,
+        // Whoever moved it keeps none: it has nothing to tell it by.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Teller::Core,
+        Err(_) => return Teller::NotKnown,
+    };
+    let Ok(r) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return Teller::NotKnown;
+    };
+    if r["id"] != taken.id.as_str() {
+        return Teller::Core; // of a later move: this one ended, and was not of the opener
+    }
+    match (r["state"].as_str(), r["cleared"].as_bool()) {
+        (Some("moved"), Some(false)) => Teller::Core,
+        (Some("moved"), Some(true)) => Teller::Opener,
+        _ => Teller::NotKnown,
+    }
 }
 
 /// Keeps with this core what the move took off, if it took something. Before
@@ -48,6 +84,7 @@ pub(crate) fn keep(config: &Config, h: &Handover, bundle: &Path) -> Result<(), S
         id: h.id.clone(),
         since: Timestamp(h.started_at),
         text,
+        record: bundle.with_file_name("move.json"),
     };
     let body = serde_json::to_vec(&kept).map_err(|e| e.to_string())?;
     write_whole(&files(config).join(format!("{}{KEPT}", h.id)), &body)
@@ -97,6 +134,21 @@ pub(crate) fn run(handle: &HostHandle, config: &Config) {
     while !left.is_empty() {
         let mut waits = Vec::new();
         for taken in left {
+            match teller(&taken) {
+                Teller::Core => {}
+                Teller::Opener => {
+                    // For good, whatever that record says of a later move.
+                    let of_this = files(config).join(format!("{}{KEPT}", taken.id));
+                    if let Err(e) = std::fs::remove_file(&of_this) {
+                        eprintln!("daimon-entry: {}: {e}", of_this.display());
+                    }
+                    continue;
+                }
+                Teller::NotKnown => {
+                    waits.push(taken);
+                    continue;
+                }
+            }
             let conv = ConversationId::new(&config.conversation.id);
             let (home, this) = (ingress::home(config, None), taken.clone());
             match call(handle, move |core, now| {

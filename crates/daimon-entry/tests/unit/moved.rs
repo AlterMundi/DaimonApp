@@ -140,6 +140,29 @@ fn a_long_one_is_told_whole_and_a_turn_of_before_does_not_count() {
     assert_eq!(all.matches("every day ").count(), 900);
 }
 
+/// One tells it, by the write that ends the move: the core, or an opener of
+/// an earlier release that ended it. Half way it is nobody yet.
+#[test]
+fn the_record_of_the_move_says_who_tells_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, all) = moved(dir.path(), GOAL);
+    let record = dir.path().join("move.json");
+    assert_eq!(teller(&all[0]), Teller::Core, "no record");
+    for (id, state, cleared, is) in [
+        ("h1", "moving", false, Teller::NotKnown),
+        ("h1", "moving", true, Teller::NotKnown),
+        ("h1", "moved", true, Teller::Opener),
+        ("h1", "moved", false, Teller::Core),
+        ("h2", "moving", true, Teller::Core),
+    ] {
+        let r = json!({"id": id, "state": state, "cleared": cleared});
+        std::fs::write(&record, r.to_string()).unwrap();
+        assert_eq!(teller(&all[0]), is, "{r}");
+    }
+    std::fs::write(&record, "{").unwrap();
+    assert_eq!(teller(&all[0]), Teller::NotKnown);
+}
+
 /// A move that took nothing off leaves nothing to tell.
 #[test]
 fn with_nothing_taken_off_there_is_nothing_to_tell() {
