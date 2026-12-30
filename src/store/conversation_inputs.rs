@@ -198,6 +198,10 @@ pub struct ConversationVoice {
     /// Device-reported stop, not proof that the human intended to continue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_stop: Option<String>,
+    /// It had waited when it came in (#1788): its words are content, never an
+    /// order. The first capture decides it; a retry does not change it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub late: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcription: Option<crate::voice::TranscriptSource>,
 }
@@ -3390,6 +3394,7 @@ mod tests {
         spoken.voice = Some(ConversationVoice {
             transcription_profile: None,
             avatar_interrupt: None,
+            late: None,
             preserve_original: None,
             audio_sha256: "a".repeat(64),
             mime: "audio/webm".into(),
@@ -3955,6 +3960,7 @@ mod tests {
         let voice = ConversationVoice {
             transcription_profile: None,
             avatar_interrupt: None,
+            late: None,
             preserve_original: None,
             audio_sha256: "a".repeat(64),
             mime: "audio/wav".into(),
@@ -4306,6 +4312,7 @@ mod tests {
         ConversationVoice {
             transcription_profile: None,
             avatar_interrupt: None,
+            late: None,
             preserve_original: None,
             audio_sha256: "a".repeat(64),
             mime: "audio/wav".into(),

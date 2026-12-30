@@ -523,6 +523,14 @@ pub struct OriginalSubmit {
     /// Where it was written from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client: Option<ClientSurface>,
+    /// How long ago the person gave it, in milliseconds, by the steady clock of
+    /// their device, when the request was written. The Gateway adds what the
+    /// request took to come in, and what is late is not an order. [`Client`]
+    /// writes it from the press that a submission asks for.
+    ///
+    /// [`Client`]: crate::Client
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub given_ago_ms: Option<u64>,
     /// The other fields. None is dropped: what they select or attach is part of
     /// what the person sends, and the Gateway refuses one that it does not take.
     /// One that this type has already is said twice ([`Self::said_twice`]).
@@ -541,9 +549,10 @@ impl OriginalSubmit {
             id: _,
             text: _,
             client: _,
+            given_ago_ms: _,
             more,
         } = self;
-        ["binding", "id", "text", "client"]
+        ["binding", "id", "text", "client", "given_ago_ms"]
             .into_iter()
             .find(|name| more.contains_key(*name))
     }

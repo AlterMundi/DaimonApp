@@ -141,6 +141,40 @@ class Devices(unittest.TestCase):
         self.assertEqual(self.client.post('/api/gateway/v1/voice', content=sound, headers={**self.browser, **spoken}).status_code, 200)
         self.assertNotIn('client', calls[1][0])
 
+    def test_how_long_ago_it_was_given_counts_what_the_request_took_to_come_in(self):
+        self.pair()
+        calls = []
+        self.provider.conversation_input_submit = lambda body, **how: calls.append(body) or {'phase': 'queued'}
+        self.provider.conversation_voice_submit = lambda metadata, data, **how: calls.append(metadata) or {'phase': 'preparing'}
+
+        def slow(data):
+            yield data[:5]
+            time.sleep(0.3)
+            yield data[5:]
+        body = {'id': str(uuid.uuid4()), 'text': 'Synthetic', 'given_ago_ms': 1000}
+        sound = b'OggS synthetic'
+        spoken = {'X-Input-Binding': 'a' * 64, 'X-Input-Id': str(uuid.uuid4()), 'Content-Type': 'audio/ogg',
+                  'X-Audio-Sha256': hashlib.sha256(sound).hexdigest()}
+
+        def write(ago):
+            data = json.dumps({**body, 'given_ago_ms': ago}).encode()
+            return self.client.post('/api/gateway/v1/originals', content=slow(data), headers={**self.app, 'Content-Type': 'application/json'})
+
+        def say(ago):
+            return self.client.post('/api/gateway/v1/voice', content=slow(sound), headers={**self.app, **spoken, 'X-Given-Ago-Ms': ago})
+        for given in (write(1000), say('1000')):
+            self.assertEqual(given.status_code, 200, given.text)
+            self.assertIn(calls[-1]['given_ago_ms'], range(1300, 20000))
+        for wrong in (-1, 1.5, True, '1000', None):
+            self.assertEqual(write(wrong).status_code, 400, wrong)
+        for wrong in ('-1', '1.5', 'now', '', '٣'.encode()):
+            self.assertEqual(say(wrong).status_code, 400, wrong)
+        self.assertEqual(len(calls), 2)
+        # A client that does not say it adds nothing.
+        del body['given_ago_ms']
+        self.assertEqual(self.client.post('/api/gateway/v1/originals', json=body, headers=self.app).status_code, 200)
+        self.assertNotIn('given_ago_ms', calls[-1])
+
     def test_a_removed_one_hears_nothing_more_in_what_it_had_open(self):
         self.pair()
         self.provider.receiver = {'db_path': str(self.fixture.root / 'source.db')}

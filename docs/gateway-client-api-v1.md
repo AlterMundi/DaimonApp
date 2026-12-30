@@ -126,6 +126,31 @@ Gateway-authored inputs have none. Holodeck's native bridge should pass
 `{"surface": "holodeck"}` to `LocalClient.submit`; an original without
 `client` keeps no surface.
 
+## When it was given
+
+A client that keeps what the person gives while it has no connection says how old
+it is when it writes the request: `given_ago_ms` in `original.submit`, and the
+header `X-Given-Ago-Ms` in `voice.submit`, in milliseconds by a steady clock of the
+device that also runs while it sleeps. It is an age and not an hour, because the
+clocks of two machines do not agree. The Gateway adds what the request took to come in.
+
+What was given more than 30 seconds ago never acts as an order: a stop that comes late
+would stop other work than the one the person was looking at. That limit is one
+number, in the Gateway (`LATE_MS`, `src/app/conversation_inputs.rs`), and the rule is one:
+
+- Only words: any of them could be read as an order, so the attempt is refused with
+  `not_submitted`, nothing is kept, and the person gives it again.
+- A recording, or words with a file or an image: they enter as content, and no order is
+  read in them. A recording is late or not when it comes in, never by what its
+  transcription takes. Only one that begins with a slash and is sent on to a selected
+  topic is refused: a harness reads its own commands.
+- An order with a route of its own (the interruption that the avatar asks for): refused.
+
+The same original sent again is answered as ever, however late, and what was taken in
+time enters whenever the journal applies it. A client that says no age is read as before.
+In `crates/daimon-client` a submission asks for the `Press` in which the person gave
+it: it is made there, once, and nobody can write it down or make it more recent.
+
 Every harness turn prompt (Claude, Codex, Antigravity, Muse and the other
 portable workers, ordinary turns, relayed packets and steers) starts with one
 short line with fixed labels, for example `From: DaimonApp web (phone)` or
