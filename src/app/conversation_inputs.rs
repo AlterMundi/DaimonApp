@@ -1207,7 +1207,19 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
         None,
     )
     .filter(|_| plain && control.is_none() && (selector.is_some() || !answers));
+    // What waited never acts as an order (SabioFable on #1788): a word about
+    // what ran then would stop what runs now. Where an order could be read,
+    // which is what `web_control` looks at, it is refused and nothing is kept;
+    // the person says it again. What was taken in time is not looked at again:
+    // one sent again is answered from where it was taken, in each of the places
+    // that know it, and the journal applies what it accepted.
+    let late =
+        plain && is_late(request.given_ago_ms) && !crate::engine_flag::EngineFlag::applying_one();
     if super::stop_all::typed_in_app(command.as_ref()) {
+        anyhow::ensure!(
+            !late || super::stop_all::known_in_app(&app.shared, &request.id)?,
+            WAITED
+        );
         anyhow::ensure!(
             super::stop_all::ordered_in_app(&app.shared),
             super::stop_all::in_app_text(&app.shared)
@@ -1261,14 +1273,8 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
     {
         return Ok(journaled_receipt(app, human, cfg, &request, None));
     }
-    // What waited never acts as an order (SabioFable on #1788): a word about
-    // what ran then would stop what runs now. Where an order could be read,
-    // which is what `web_control` looks at, it is refused and nothing is kept;
-    // the person says it again. What was taken in time is not looked at again:
-    // a resend was answered above, and the journal applies what it accepted.
-    if plain
-        && is_late(request.given_ago_ms)
-        && !crate::engine_flag::EngineFlag::applying_one()
+    // Nor is it one of those that this conversation has already.
+    if late
         && !retained
         && app
             .shared
@@ -1430,10 +1436,10 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
         // The files go with the journal item as files (SabioAstra r4
         // #1797-3): the new core reads no reference into this store. The same
         // while it moves there.
-        let files = if !plain && (flag.foreign(entry)? || flag.handover_in_progress(entry)?) {
-            super::new_core::staged_files(app, &request.files, request.visual.as_ref())?
-        } else {
+        let files = if plain {
             Vec::new()
+        } else {
+            super::new_core::files_to_hand(app, entry, &request.files, request.visual.as_ref())?
         };
         app.shared.engine_flag.admit(
             cfg.entry(),

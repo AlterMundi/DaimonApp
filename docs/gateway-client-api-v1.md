@@ -142,7 +142,8 @@ number, in the Gateway (`LATE_MS`, `src/app/conversation_inputs.rs`), and the ru
   `not_submitted`, nothing is kept, and the person gives it again.
 - A recording, or words with a file or an image: they enter as content, and no order is
   read in them. A recording is late or not when it comes in, never by what its
-  transcription takes.
+  transcription takes. Only one that begins with a slash and is sent on to a selected
+  topic is refused: a harness reads its own commands.
 - An order with a route of its own (the interruption that the avatar asks for): refused.
 
 The same original sent again is answered as ever, however late, and what was taken in

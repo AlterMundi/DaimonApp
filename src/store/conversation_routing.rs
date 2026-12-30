@@ -893,6 +893,7 @@ impl Store {
         let interrupt = order
             && crate::telegram::normalize_command(body, None)
                 .is_some_and(|(name, args)| name == "/interrupt" && args.is_empty());
+        // Not taken here also as content: a harness reads its own commands in it.
         if body.starts_with('/')
             && !interrupt
             && !(route.is_some_and(|(engine, _, _)| {

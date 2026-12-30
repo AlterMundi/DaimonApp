@@ -129,7 +129,7 @@ impl Sent {
     }
 
     fn in_app(shared: &AppShared, id: &str, text: &str) -> Result<Self> {
-        let by_id = format!("{KEPT}:app:{id}");
+        let by_id = by_id(id);
         let known = shared.store.bot_state_value(&by_id)?;
         let at = if let Some(known) = known {
             let known: InApp = serde_json::from_str(&known)?;
@@ -157,6 +157,15 @@ impl Sent {
             thread: None,
         })
     }
+}
+
+fn by_id(id: &str) -> String {
+    format!("{KEPT}:app:{id}")
+}
+
+/// Whether an order of the app about everything is one that was taken already.
+pub(super) fn known_in_app(shared: &AppShared, id: &str) -> Result<bool> {
+    Ok(shared.store.bot_state_value(&by_id(id))?.is_some())
 }
 
 fn kept(shared: &AppShared) -> Result<Kept> {
