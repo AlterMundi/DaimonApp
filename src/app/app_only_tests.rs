@@ -125,24 +125,91 @@ async fn a_message_for_a_topic_does_not_move_the_general() {
     }
 }
 
+/// A turn that runs here in `A`, and a Codex that writes down which one it was
+/// asked to interrupt: where it does.
+#[cfg(unix)]
+async fn a_turn_runs(f: &mut FailedClip) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let (binary, asked) = (f.dir.path().join("codex"), f.dir.path().join("interrupted"));
+    std::fs::write(
+        &binary,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    said = json.loads(line)
+    if said.get("method") == "turn/interrupt":
+        open({:?}, "a").write(said["params"]["turnId"])
+    if "id" in said:
+        print(json.dumps({{"id": said["id"], "result": {{}}}}), flush=True)
+"#,
+            asked.display().to_string()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    Arc::get_mut(&mut f.app.shared).unwrap().codex = CodexRunner::new(binary);
+    let store = &f.app.shared.store;
+    let request = TurnRequest {
+        session_key: A,
+        from_user_id: 100,
+        prompt: "running".into(),
+        runtime_instructions: None,
+        attachments: vec![],
+        review_mode: None,
+        override_search_mode: None,
+    };
+    let session = store.get_session(A).unwrap().unwrap().id;
+    let turn_id = store.record_turn_started(session, &request).unwrap();
+    store
+        .record_turn_native_thread(turn_id, "native-entry")
+        .unwrap();
+    let steer = ActiveTurnSteerHandle {
+        harness: crate::execution::Harness::Codex,
+        turn_id,
+        attributed_root: false,
+        claude_goal_clear: Default::default(),
+        physical_turn: Arc::new(StdMutex::new(Some("this-turn".into()))),
+        sender: mpsc::unbounded_channel().0,
+        attachments: Arc::new(SteeredFiles::default()),
+        controller_hint: None,
+        steer_gate: Default::default(),
+        steer_modes: Default::default(),
+    };
+    let workers = f.app.workers.lock().await;
+    *workers[&A].steer.lock().unwrap() = Some(steer);
+    asked
+}
+
 /// A recorded message whose words come while the general moves waits behind what
 /// was typed before, for the engine that has the general in the end: also this
 /// one again, which then goes on with it. One for a topic that was selected goes
-/// there, and an interruption stays one.
+/// there, and an interruption stays one, that ends the turn that runs.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_voice_that_comes_while_the_general_moves_waits_its_turn() {
     #[derive(Debug, PartialEq)]
     enum Says {
         ToTheGeneral,
+        ToAGeneralOnClaude,
         ToBee,
         Interrupt,
+        InterruptOnClaude,
     }
-    for says in [Says::ToTheGeneral, Says::ToBee, Says::Interrupt] {
+    let interrupts = |says: &Says| matches!(says, Says::Interrupt | Says::InterruptOnClaude);
+    let on_claude =
+        |says: &Says| matches!(says, Says::ToAGeneralOnClaude | Says::InterruptOnClaude);
+    for says in [
+        Says::ToTheGeneral,
+        Says::ToAGeneralOnClaude,
+        Says::ToBee,
+        Says::Interrupt,
+        Says::InterruptOnClaude,
+    ] {
         let mut f = FailedClip::new(None).await;
         let (go, words) = (
             f.dir.path().join("go"),
-            if says == Says::Interrupt {
+            if interrupts(&says) {
                 "/interrupt and say this"
             } else {
                 "said aloud"
@@ -160,29 +227,49 @@ async fn a_voice_that_comes_while_the_general_moves_waits_its_turn() {
                     "transcription_command": ["/bin/sh", "-c", script, "voice"]}}}))
             .unwrap(),
         );
-        shared.config.interaction.as_mut().unwrap().targets =
+        let interaction = shared.config.interaction.as_mut().unwrap();
+        interaction.targets =
             serde_json::from_value(json!([{"name": "Bee", "topic_id": B.thread_id}])).unwrap();
+        if on_claude(&says) {
+            interaction.general_harness = Some(crate::execution::Harness::Claude);
+            interaction.claude_foreground = Some(
+                serde_json::from_value(json!({"interaction_direct": true,
+                    "worker_command": ["/bin/false"], "transport": {"command": ["/bin/false"],
+                        "source": {"kind": "body", "embodiment_id": "fixture",
+                            "being_ref": format!("dm:being:v1:{}", "A".repeat(43))},
+                        "timeout_seconds": 5}}))
+                .unwrap(),
+            );
+        }
         let store = &f.app.shared.store;
         let defaults = &f.app.shared.session_defaults;
         store.ensure_session(B, 100, defaults).unwrap();
         store.set_session_codex_thread(B, "native-bee").unwrap();
+        let mut here = worker(&f.app, A, true).await.unwrap();
+        let interrupted = a_turn_runs(&mut f).await;
         let id = uuid::Uuid::now_v7().to_string();
         std::fs::copy(&f.clip, f.clip.with_file_name(&id)).unwrap();
         let mut clip = json!({"binding": page_binding(&f.app), "id": id, "mime": "audio/wav",
             "audio_sha256": f.request["audio_sha256"]});
         match says {
-            Says::ToTheGeneral => {}
+            Says::ToTheGeneral | Says::ToAGeneralOnClaude => {}
             Says::ToBee => clip["reply"] = selected(&f.app, B),
-            Says::Interrupt => {
+            Says::Interrupt | Says::InterruptOnClaude => {
                 clip["avatar_interrupt"] = json!(true);
                 clip["transcription_profile"] = json!("openai-live");
             }
         }
         f.request["id"] = json!(id);
-        f.command(format!("voice submit {clip}")).await.unwrap();
+        // Claude has the general for the paired person themself.
+        let by = if on_claude(&says) {
+            "submit-human"
+        } else {
+            "submit"
+        };
+        f.command(format!("voice {by} {clip}")).await.unwrap();
         let move_ = f.driver.begin(&key(A), Engine::New, now(), 60_000).unwrap();
         let typed = web_submit(&f.app, "typed first", Value::Null);
-        f.command(typed).await.unwrap();
+        f.command(typed.replacen("submit", by, 1)).await.unwrap();
         std::fs::write(&go, "").unwrap();
         let heard = f.settled().await;
         let journal = f.driver.journal(&key(A)).unwrap();
@@ -191,10 +278,21 @@ async fn a_voice_that_comes_while_the_general_moves_waits_its_turn() {
             .map(Option::unwrap)
             .collect();
         match says {
-            Says::ToTheGeneral => assert_eq!(waits, ["typed first", words], "{heard}"),
+            Says::ToTheGeneral | Says::ToAGeneralOnClaude => {
+                assert_eq!(waits, ["typed first", words], "{heard}");
+            }
             Says::ToBee => assert_eq!(waits, ["typed first"], "{heard}"),
-            Says::Interrupt => {
+            Says::Interrupt | Says::InterruptOnClaude => {
                 assert_eq!(waits, ["typed first", "interrupt", words], "{heard}");
+                let mut ended = String::new();
+                for _ in 0..200 {
+                    ended = std::fs::read_to_string(&interrupted).unwrap_or_default();
+                    if !ended.is_empty() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                assert_eq!(ended, "this-turn", "The turn that runs here ends");
             }
         }
         if says == Says::ToBee {
@@ -202,21 +300,82 @@ async fn a_voice_that_comes_while_the_general_moves_waits_its_turn() {
             continue;
         }
         assert_eq!(heard["phase"], "journaled", "{heard}");
+        assert!(queued(&mut here).is_empty(), "Nothing of it begins here");
         f.driver.abort(&move_.id, "test", now()).unwrap();
         telegram_ingress::engine_flag_pass(&f.app).await;
         let after = f.settled().await;
         assert_ne!(after["phase"], "journaled", "It goes on here: {after}");
+        let went = queued(&mut here);
+        assert!(
+            matches!(&went[..], [first, second]
+                if first.contains("typed first") && second.contains(words)),
+            "{says:?}, each once and in their order: {went:?}, {after}"
+        );
+        // Given back again, as after a cut, it is not sent twice; and no turn
+        // but the one that ran when the person spoke is ever ended.
+        telegram_ingress::engine_flag_pass(&f.app).await;
+        assert!(queued(&mut here).is_empty());
+        let ended = std::fs::read_to_string(&interrupted).unwrap_or_default();
+        assert_eq!(ended, if interrupts(&says) { "this-turn" } else { "" });
         assert_eq!(after["voice"], heard["voice"]);
         let left = f.driver.unapplied(Engine::Old).unwrap();
         assert!(left.is_empty(), "{left:?}");
     }
 }
 
+/// One that this engine does not admit when it is given back is no return that
+/// is done: the person reads once that it was not, and what to do. A cut before
+/// that is told gives it back again.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_voice_given_back_that_does_not_go_in_is_told_once() {
+    let mut f = FailedClip::new(None).await;
+    let script = r#"echo '{"text":"said aloud","final":true}'"#;
+    Arc::get_mut(&mut f.app.shared).unwrap().config.voice = Some(
+        serde_json::from_value(json!({"transcriber_label": "fixture",
+            "transcription_command": ["/bin/sh", "-c", script, "voice"]}))
+        .unwrap(),
+    );
+    let mut here = worker(&f.app, A, true).await.unwrap();
+    let id = uuid::Uuid::now_v7().to_string();
+    std::fs::copy(&f.clip, f.clip.with_file_name(&id)).unwrap();
+    f.request["id"] = json!(id);
+    let move_ = f.driver.begin(&key(A), Engine::New, now(), 60_000).unwrap();
+    let clip = json!({"binding": page_binding(&f.app), "id": id, "mime": "audio/wav",
+        "audio_sha256": f.request["audio_sha256"]});
+    f.command(format!("voice submit {clip}")).await.unwrap();
+    assert_eq!(f.settled().await["phase"], "journaled");
+    let conn = rusqlite::Connection::open(f._db.path()).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER no_queue BEFORE UPDATE ON conversation_inputs WHEN NEW.phase='queued'
+         BEGIN SELECT RAISE(ABORT, 'refused'); END;
+         CREATE TRIGGER no_answer BEFORE INSERT ON turns
+         BEGIN SELECT RAISE(ABORT, 'cut'); END;",
+    )
+    .unwrap();
+    f.driver.abort(&move_.id, "test", now()).unwrap();
+    telegram_ingress::engine_flag_pass(&f.app).await;
+    let left = f.driver.unapplied(Engine::Old).unwrap();
+    assert_eq!(left.len(), 1, "Not told yet, so not done");
+    conn.execute_batch("DROP TRIGGER no_answer").unwrap();
+    for _ in 0..2 {
+        telegram_ingress::engine_flag_pass(&f.app).await;
+    }
+    assert!(f.driver.unapplied(Engine::Old).unwrap().is_empty());
+    let told = shown(&f.app);
+    assert!(
+        matches!(&told[..], [one] if one.contains("Tell me again")),
+        "{told:?}"
+    );
+    assert!(queued(&mut here).is_empty());
+    assert_eq!(f.settled().await["phase"], "retained_unsent");
+}
+
 /// With this engine off, one who was told that their topic opens is told once in
 /// the app that it does not, when who opens it stopped meanwhile.
 #[tokio::test]
 async fn who_waits_is_told_in_the_app_that_nobody_opens_the_topic() {
-    let (mut app, _db, dir, driver) = general_on(Engine::New);
+    let (mut app, db, dir, driver) = general_on(Engine::New);
     let store = &app.shared.store;
     let defaults = &app.shared.session_defaults;
     store.ensure_session(B, 100, defaults).unwrap();
@@ -251,6 +410,16 @@ async fn who_waits_is_told_in_the_app_that_nobody_opens_the_topic() {
     flag.admit(B, EntryPoint::Web, IngressKind::Human, "web:one", payload)
         .unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    // Cut before the app has it, with a mark that it was told: that is no word
+    // on it, and it is told when this runs again.
+    let marks = rusqlite::Connection::open(db.path()).unwrap();
+    let since = flag.nobody_opens_since().unwrap().unwrap();
+    marks
+        .execute(
+            "INSERT INTO unopened_told VALUES(?1,'100:8')",
+            [since as i64],
+        )
+        .unwrap();
     let long_ago = tokio::time::Instant::now().checked_sub(std::time::Duration::from_secs(91));
     for _ in 0..2 {
         unopened::run(&app, 100, None, &mut long_ago.clone())
@@ -261,6 +430,12 @@ async fn who_waits_is_told_in_the_app_that_nobody_opens_the_topic() {
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(told[0].starts_with("#Garden: "), "{told:?}");
     assert!(told[0].contains("could not open this Topic"), "{told:?}");
+    // Cut after: it was told, whatever else is written down or is not.
+    marks.execute("DELETE FROM unopened_told", []).unwrap();
+    unopened::run(&app, 100, None, &mut long_ago.clone())
+        .await
+        .unwrap();
+    assert_eq!(shown(&app), told);
 }
 
 /// The general, too, with the files of the message as the new engine reads them.

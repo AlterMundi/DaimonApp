@@ -634,6 +634,16 @@ pub(super) async fn say_where_they_are(
     answer_at(app, id, &key, None, None, text.to_owned())
 }
 
+/// Whether the app already shows what [`say_where_they_are`] said to `k` under
+/// this `id`. That is the only word on it for a being with no Telegram: a mark
+/// apart from it could be left by a cut with nothing said.
+pub(super) fn said_in_app(app: &App, k: SessionKey, id: &str) -> Result<bool> {
+    let conversation = crate::engine_flag::key(k);
+    app.shared
+        .store
+        .new_core_answer_shown(conversation.as_str(), id)
+}
+
 /// Shows an answer of `conversation` in the app, once per `id`: at the app
 /// conversation given, else at the general's, to the message `client`.
 pub(super) fn answer_at(
