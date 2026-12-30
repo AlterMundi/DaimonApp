@@ -117,14 +117,8 @@ pub(super) async fn run(
         } else {
             "I could not open this Topic yet: what opens it on the new engine stopped working. Your message is kept and is handled when that works again. You need not send it again."
         };
-        if let Err(error) = app
-            .send_plain_status(
-                key.chat_id,
-                (key.thread_id != 0).then_some(key.thread_id),
-                text,
-            )
-            .await
-        {
+        let said = format!("unopened-{since}");
+        if let Err(error) = super::new_core::say_where_they_are(app, key, &said, text).await {
             shared.store.unopened_not_told(since, id)?;
             tracing::warn!("Could not say that nobody opens a topic: {error:#}");
         }

@@ -42,6 +42,22 @@ fn the_base_context_settings_block_a_downgrade() {
     assert!(refused_settings(&json!({"dir": "/x", "human": "1"})).is_empty());
 }
 
+/// A being that is only in the app cannot go back to a release from before
+/// that, and says so in one sentence: there is nothing to remove.
+#[test]
+fn a_being_only_in_the_app_has_no_earlier_release() {
+    let blockers = refused_settings(&json!({"dir": "/x", "human": "1", "app_home": "1:1"}));
+    assert_eq!(
+        blockers,
+        ["this being is only in DaimonApp (`app_home`), which no earlier release serves"]
+    );
+    let with = refused_settings(&json!({"dir": "/x", "human": "1", "telegram": "http://x"}));
+    assert!(with.is_empty(), "{with:?}");
+    // Not set, and still a key that an earlier release refuses.
+    let null = refused_settings(&json!({"telegram": "http://x", "app_home": null}));
+    assert_eq!(null, ["remove `app_home` from the configuration"]);
+}
+
 /// Whatever a file of the Topic names of its release has to be there.
 #[test]
 fn what_a_release_lacks_is_named() {

@@ -1355,7 +1355,7 @@ fn receive_event(
     // What it had asked of itself (before it moved here) has no other asker:
     // the person reads what it says of it (#2010).
     if e.obligation.executor == e.obligation.requester {
-        incoming.return_address = crate::ingress::home_of(&incoming.conversation);
+        incoming.return_address = crate::ingress::home_of(core, &incoming.conversation);
     }
     receive(core, now, (&by, incoming), of, Some(text), why)
 }

@@ -1242,18 +1242,20 @@ async fn a_new_core_file_without_a_thread_ends_with_a_notice() {
         first.as_deref().is_some_and(|r| r.starts_with("notice:")),
         "{first:?}"
     );
+    // The text is the answer's own, and the notice names the file, which the
+    // app opens from where the new core left it.
     let said: String = rusqlite::Connection::open(db.path())
         .unwrap()
         .query_row(
-            "SELECT json_extract(details_json,'$.text') FROM audit_log WHERE action='canonical_routing_notice' AND json_extract(details_json,'$.new_core_delivery')='e-f10'",
+            "SELECT details_json FROM audit_log WHERE action='canonical_routing_notice' AND json_extract(details_json,'$.new_core_delivery')='e-f10'",
             [],
             |r| r.get(0),
         )
         .unwrap();
-    assert!(
-        said.contains("report.txt") && said.contains("not shown"),
-        "{said}"
-    );
+    let said: Value = serde_json::from_str(&said).unwrap();
+    assert!(!said["text"].to_string().contains("not shown"), "{said}");
+    assert_eq!(said["files"][0]["name"], "report.txt");
+    assert_eq!(said["files"][0]["sha256"], sha);
     app.shared
         .store
         .set_session_codex_thread(entry, "native-entry")
@@ -3656,3 +3658,6 @@ fn what_this_engine_served_of_a_topic_is_its_history() {
     assert!(kept.contains("\"forum_topic_edited\":null"), "{kept}");
     assert_eq!(history(), 1);
 }
+
+#[path = "app_only_tests.rs"]
+mod app_only;

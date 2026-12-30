@@ -1207,10 +1207,18 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
         None,
     )
     .filter(|_| plain && control.is_none() && (selector.is_some() || !answers));
-    anyhow::ensure!(
-        !super::stop_all::typed_in_app(command.as_ref()),
-        super::stop_all::in_app_text(&app.shared)
-    );
+    if super::stop_all::typed_in_app(command.as_ref()) {
+        anyhow::ensure!(
+            super::stop_all::ordered_in_app(&app.shared),
+            super::stop_all::in_app_text(&app.shared)
+        );
+        anyhow::ensure!(
+            private_host_access,
+            "Only this daimon's own person stops or resumes everything, in their own session of the app. Nothing was changed"
+        );
+        super::stop_all::from_app(app, human, &request.id, &request.text)?;
+        return Ok(journaled_receipt(app, human, cfg, &request, None));
+    }
     let flag = &app.shared.engine_flag;
     let capturing = !crate::engine_flag::EngineFlag::applying_one() && flag.enabled();
     // An original this engine already retained is its own: answered below
@@ -1313,6 +1321,7 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
     let own = command
         .clone()
         .filter(|_| !retained && selected.is_some_and(|topic| topic != cfg.entry()));
+    let commands = command.is_some();
     let queued = command.filter(|(name, _)| {
         !retained
             && (selected.is_some()
@@ -1349,7 +1358,12 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
     if let Some((name, args)) = own.filter(|(name, _)| name != "/goal") {
         anyhow::ensure!(
             OWN_COMMANDS.contains(&name.as_str()),
-            "{name} is not available from the app for this Topic: send it there in Telegram. Nothing was changed"
+            "{name} is not available from the app for this Topic{}. Nothing was changed",
+            if app.shared.config.telegram.enabled {
+                ": send it there in Telegram"
+            } else {
+                ""
+            }
         );
         // A Topic of this engine has `/clear` as `/new` with no name.
         let command = if name == "/clear" {
@@ -1409,9 +1423,14 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
             || super::telegram_ingress::at_rest(app, cfg.entry()),
         )?
     } else {
+        let entry = cfg.entry();
+        if !commands {
+            super::telegram_ingress::moves_from_app(app, entry, human)?;
+        }
         // The files go with the journal item as files (SabioAstra r4
-        // #1797-3): the new core reads no reference into this store.
-        let files = if !plain && app.shared.engine_flag.foreign(cfg.entry())? {
+        // #1797-3): the new core reads no reference into this store. The same
+        // while it moves there.
+        let files = if !plain && (flag.foreign(entry)? || flag.handover_in_progress(entry)?) {
             super::new_core::staged_files(app, &request.files, request.visual.as_ref())?
         } else {
             Vec::new()
@@ -2289,11 +2308,13 @@ async fn apply_route(
         return Ok(());
     }
     // A selection that named no other session leaves the original to its
-    // own conversation: the new core's, when it owns it (SabioAstra r4
-    // #1797-3), never this engine's native thread.
-    if super::new_core::owned_by_new(app, current.entry) {
-        return super::new_core::journal_input(app, &current);
+    // own conversation: the new core's, when it owns it or is to (SabioAstra
+    // r4 #1797-3), never this engine's native thread.
+    let route = super::new_core::admit_input(app, &current)?;
+    if route == crate::engine_flag::Route::Journaled {
+        return Ok(());
     }
+    let _confirm = app.shared.engine_flag.confirm_on_drop(route);
     // A Claude-served general never hands an original the router could not
     // place to the retained Codex thread: no cross-provider turn.
     let profile = super::routing::profile(&app.shared)?;
@@ -2573,6 +2594,76 @@ async fn avatar_interrupt_snapshot(
     })
 }
 
+/// Delivers a committed transcript in the order of its conversation: where the
+/// person selected, else as its text would go.
+async fn deliver_transcript(app: &App, ready: ConversationInput) -> Result<()> {
+    use crate::engine_flag::Route;
+    let selects = ready
+        .reply
+        .as_ref()
+        .is_some_and(crate::store::ConversationReply::routes_by_gateway)
+        || (ready.portable.is_none()
+            && super::routing::picked_for_gateway(app, ready.entry, &ready.text)?);
+    let route = if selects {
+        Route::Here(None)
+    } else {
+        super::new_core::admit_input(app, &ready)?
+    };
+    if route == Route::Journaled {
+        return Ok(());
+    }
+    let _confirm = app.shared.engine_flag.confirm_on_drop(route);
+    if ready.portable.is_some() {
+        admit_portable(app, &ready).await
+    } else {
+        deliver(app, ready, None).await
+    }
+}
+
+/// The spoken interruption and its request, for the engine that has the
+/// conversation, or will: the turn that still runs here ends either way.
+async fn avatar_interruption(
+    app: &App,
+    input: &ConversationInput,
+    target: Option<AvatarInterruptTarget>,
+    asked_at: u64,
+) -> Result<()> {
+    let route = super::new_core::admit_interruption(app, input, asked_at)?;
+    let _confirm = app.shared.engine_flag.confirm_on_drop(route);
+    if route == crate::engine_flag::Route::Journaled {
+        interrupt_avatar_target(app, input, target).await;
+        return Ok(());
+    }
+    enqueue_avatar_interruption(app, input, target).await
+}
+
+/// An original of the app that waited in the journal and is this engine's in
+/// the end: it goes on from its own row, as it would have. `None`: this engine
+/// never retained it.
+pub(super) async fn taken_back(app: &App, human: i64, id: &str) -> Option<Result<()>> {
+    let store = &app.shared.store;
+    let input = match store.conversation_input_back(human, id) {
+        Ok(input) => input?,
+        Err(error) => return Some(Err(error)),
+    };
+    if input.phase != "retained" {
+        return Some(Ok(()));
+    }
+    let done = if input.portable.is_some() {
+        admit_portable(app, &input).await
+    } else {
+        deliver(app, input, None).await
+    };
+    // What cannot go on is told as not sent, on its own card.
+    Some(done.or_else(|error| {
+        tracing::warn!(
+            input_id = id,
+            "An original taken back was not sent: {error:#}"
+        );
+        store.conversation_input_finish(human, id)
+    }))
+}
+
 async fn enqueue_avatar_interruption(
     app: &App,
     input: &ConversationInput,
@@ -2585,8 +2676,17 @@ async fn enqueue_avatar_interruption(
             .conversation_input_event(input.human, &input.id, E::Queue)?;
     }
     enqueue(app, input, worker.sender)?;
-    // Only the exact active execution selected at ingress can be interrupted.
     // The original stays queued if that execution ended or its ACK is uncertain.
+    interrupt_avatar_target(app, input, target).await;
+    Ok(())
+}
+
+/// Only the exact active execution selected at ingress can be interrupted.
+async fn interrupt_avatar_target(
+    app: &App,
+    input: &ConversationInput,
+    target: Option<AvatarInterruptTarget>,
+) {
     if let Some(target) = target
         && avatar_interrupt_snapshot(app, input.entry, input.human)
             .await
@@ -2600,7 +2700,6 @@ async fn enqueue_avatar_interruption(
     {
         tracing::warn!(%error, "Avatar interruption acknowledgement unavailable");
     }
-    Ok(())
 }
 
 fn enqueue(
@@ -2999,11 +3098,9 @@ async fn voice_submit(
                 // The persisted capture, not a later retry's policy argument,
                 // owns this hold. Python may retire it only after exact archive
                 // handoff. Process restart/ASR completion cannot drop that fence.
-                if captured
-                    .voice
-                    .as_ref()
-                    .is_none_or(|v| v.preserve_original != Some(true) && v.avatar_interrupt != Some(true))
-                    && crate::voice::retire_transcribed_clip(&path, expected).is_err()
+                if captured.voice.as_ref().is_none_or(|v| {
+                    v.preserve_original != Some(true) && v.avatar_interrupt != Some(true)
+                }) && crate::voice::retire_transcribed_clip(&path, expected).is_err()
                 {
                     // Durable text is already committed. A later client read
                     // can finish exact cleanup without repeating ASR or work.
@@ -3017,39 +3114,20 @@ async fn voice_submit(
                     // the core's Stop and Resume before the request; the
                     // second goes where it selects, through the routing that
                     // resolves that session's owner.
-                    let new_owned = super::new_core::owned_by_new(&worker, entry);
+                    // While the conversation moves it is the same: it waits
+                    // behind what was said before it, as typed text does.
                     let avatar = ready
                         .voice
                         .as_ref()
                         .is_some_and(|v| v.avatar_interrupt == Some(true));
-                    let selects = ready
-                        .reply
-                        .as_ref()
-                        .is_some_and(crate::store::ConversationReply::routes_by_gateway);
-                    let outcome = if new_owned && avatar {
-                        if foreground_interrupt_requested(&ready.text) {
-                            super::new_core::journal_interruption(&worker, &ready, asked_at)
-                        } else {
-                            Err(anyhow!("Prepared transcript does not confirm the explicit Avatar interruption"))
-                        }
-                    } else if new_owned && !selects {
-                        super::new_core::journal_input(&worker, &ready)
-                    } else if new_owned {
-                        deliver(&worker, ready, None).await
-                    } else if ready
-                        .voice
-                        .as_ref()
-                        .is_some_and(|v| v.avatar_interrupt == Some(true))
-                    {
-                        if foreground_interrupt_requested(&ready.text) {
-                            enqueue_avatar_interruption(&worker, &ready, avatar_target).await
-                        } else {
-                            Err(anyhow!("Prepared transcript does not confirm the explicit Avatar interruption"))
-                        }
-                    } else if ready.portable.is_some() {
-                        admit_portable(&worker, &ready).await
+                    let outcome = if avatar && !foreground_interrupt_requested(&ready.text) {
+                        Err(anyhow!(
+                            "Prepared transcript does not confirm the explicit Avatar interruption"
+                        ))
+                    } else if avatar {
+                        avatar_interruption(&worker, &ready, avatar_target, asked_at).await
                     } else {
-                        deliver(&worker, ready, None).await
+                        deliver_transcript(&worker, ready).await
                     };
                     if let Err(error) = outcome {
                         worker

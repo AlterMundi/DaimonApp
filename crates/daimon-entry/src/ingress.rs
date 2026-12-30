@@ -994,8 +994,17 @@ fn visible(request: &SessionRequest) -> String {
     format!("← Request from #{from}\n\n{text}")
 }
 
-/// The conversation's Telegram home, replying to this message.
+/// The conversation's home, replying to this message of it: its Topic on
+/// Telegram, or the one conversation of a being that is only in the app, where
+/// no message of Telegram is.
 pub(crate) fn home(config: &Config, message: Option<i64>) -> ReturnAddress {
+    if let Some(app) = &config.app_home {
+        return ReturnAddress {
+            surface: Surface::Web,
+            conversation: app.clone(),
+            message: None,
+        };
+    }
     ReturnAddress {
         surface: Surface::Telegram,
         conversation: config.conversation.id.clone(),
@@ -1003,13 +1012,13 @@ pub(crate) fn home(config: &Config, message: Option<i64>) -> ReturnAddress {
     }
 }
 
-/// The Telegram home of the served conversation, by its id.
-pub(crate) fn home_of(conv: &ConversationId) -> ReturnAddress {
-    ReturnAddress {
+/// The home of a conversation of this entry, by its id.
+pub(crate) fn home_of(core: &daimon_core::Core, conv: &ConversationId) -> ReturnAddress {
+    core.home_place(conv).unwrap_or_else(|| ReturnAddress {
         surface: Surface::Telegram,
         conversation: conv.0.clone(),
         message: None,
-    }
+    })
 }
 
 /// The message of a Telegram update, new or edited.
@@ -2104,7 +2113,7 @@ fn incoming(
     }
 }
 
-/// An original of the conversation; its answer goes to the Telegram home
+/// An original of the conversation; its answer goes to its home
 /// (replying to `message` when given), except an attributed request, whose
 /// answer stays internal and returns through the ledger.
 fn original(
@@ -2124,14 +2133,14 @@ fn original(
         kind: InputKind::Text,
         text: text.to_string(),
         attachments: Vec::new(),
-        return_address: ReturnAddress {
-            surface: if internal {
-                Surface::Internal
-            } else {
-                Surface::Telegram
-            },
-            conversation: id.clone(),
-            message: message.map(|m| m.to_string()),
+        return_address: if internal {
+            ReturnAddress {
+                surface: Surface::Internal,
+                conversation: id.clone(),
+                message: message.map(|m| m.to_string()),
+            }
+        } else {
+            home(config, message)
         },
         audience: Audience::Everyone,
         dedup: Some(dedup),

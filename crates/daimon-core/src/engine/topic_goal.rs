@@ -627,18 +627,26 @@ impl Core {
 
     /// Shown in the conversation's topic, also where no person has written yet.
     pub(super) fn notice_topic(&mut self, conversation: &ConversationId, text: String) {
-        let conv = self.state.conversations.get(conversation);
-        let surface = conv.and_then(|c| c.home_surface);
+        let place = self.home_place(conversation);
         if !self.notice_home(conversation, Vec::new(), text.clone())
-            && let Some(surface) = surface
+            && let Some(place) = place
         {
-            let topic = ReturnAddress {
-                surface,
-                conversation: conversation.0.clone(),
-                message: None,
-            };
-            self.notice(Some(conversation), topic, Vec::new(), text);
+            self.notice(Some(conversation), place, Vec::new(), text);
         }
+    }
+
+    /// Where the conversation lives, as its host configured it: its own place
+    /// on that surface, or the one where a being that is only in the app has
+    /// them all.
+    #[must_use]
+    pub fn home_place(&self, conversation: &ConversationId) -> Option<ReturnAddress> {
+        let surface = self.state.conversations.get(conversation)?.home_surface?;
+        let app = self.config.app_home.clone();
+        Some(ReturnAddress {
+            surface,
+            conversation: app.unwrap_or_else(|| conversation.0.clone()),
+            message: None,
+        })
     }
 
     /// Applies the change to the conversation's goal and shows it there. What
