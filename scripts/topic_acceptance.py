@@ -258,7 +258,7 @@ def evidence(db, terms, entry, human, chat, topic):
 # own there, is a tool of the foundation's. Codex's own `matrix` is another
 # one: it carries the messages of the tribe, and only `matrix_chat` does. So
 # does the `tribe_chat` that a console has: the same server of the body.
-RENAMED = {'gateway': None, 'hmk': ('hmk', 'dmk', 'dmk_recall'), 'dmk': ('dmk', 'dmk_recall'), 'matrix': ('matrix', 'matrix_foundation'),
+RENAMED = {'gateway': None, 'hmk': ('hmk', 'dmk', 'dmk_recall'), 'matrix': ('matrix', 'matrix_foundation'),
            'matrix (messages)': ('matrix_chat',), 'tribe_chat': ('matrix_chat',),
            'home_publisher': ('home_publisher', 'home'), 'hmk (writing)': ('dmk_curate',)}
 # The fields of a worker's profile that give a server, with its name. The old
@@ -628,9 +628,21 @@ def opted_in(server, entry):
         return False
 
 
-def lost(old, new):
-    """The servers of `old` that nothing in `new` stands for."""
-    return sorted(n for n in old if (same := RENAMED.get(n, (n,))) and not set(same) & set(new))
+def recalls(entry):
+    """Whether the entry gives its harness the being's own memory by the name `dmk_recall`, which it has where Codex has another `dmk` of its own: not any
+    server with that name, but the one whose custody names a binding, and the binding is of that being and body, as the adapter asks when it starts."""
+    try:
+        listed = json.loads(pathlib.Path(entry['adapter']['mcp_servers']).read_text())['servers']
+        [custody] = [s['custody'] for s in listed if s['name'] == 'dmk_recall' and entry['conversation'].get('harness') in s.get('harnesses', [entry['conversation'].get('harness')])]
+        binding = json.loads(pathlib.Path(custody['binding']).read_text())
+        return custody['kind'] == 'dmk_recall' and all(custody[k] == binding[k] for k in ('being_ref', 'body_ref'))
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def lost(old, new, recalled=False):
+    """The servers of `old` that nothing in `new` stands for. `recalled`: `dmk_recall` there is the being's memory (`recalls`), so its `dmk` is not lost."""
+    return sorted(n for n in old if not (recalled and n == 'dmk') and (same := RENAMED.get(n, (n,))) and not set(same) & set(new))
 
 
 def is_arbiter(gateway, chat, topic):
@@ -891,7 +903,7 @@ def make(key, entry, store, gateway, wanted, record, given=(), now=None, replace
             to = seen_there if own_tools.get(n) else refused
             to[n] = to.get(n, 0) + calls
         had |= {n for n, calls in seen_there.items() if calls and n != 'daimon'}
-        missing = lost(had, listed(entry))
+        missing = lost(had, listed(entry), recalls(entry))
         # The echo of the deploys had no server, and needs no list.
         config = tomllib.loads(pathlib.Path(gateway).read_text())
         echo = all(only_echo(db, config, *place) for place in measured)

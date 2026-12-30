@@ -451,9 +451,23 @@ class Report(unittest.TestCase):
         self.assertEqual(lost('matrix_foundation', 'matrix'), ['matrix (messages)'])
         self.assertEqual(lost('matrix_chat'), ['matrix_foundation'])
         self.assertEqual(lost('matrix_foundation', 'matrix_chat'), [])
-        # Where Codex has another `dmk` of its own, the entry's goes by the other name (`thread_params` leaves out the same one).
-        self.assertEqual(report.lost({'dmk'}, ['dmk_recall']), [])
-        self.assertEqual(report.lost({'dmk'}, ['dmk_curate']), ['dmk'])
+
+    def test_only_the_memory_of_the_being_stands_for_the_dmk_of_codex(self):
+        """Where Codex has another `dmk` of its own, the entry's goes by the name `dmk_recall` (`thread_params` leaves out one with the same name)."""
+        (self.dir / 'codex/config.toml').write_text('[mcp_servers.dmk]\ncommand = "x"\n')
+        self.db.execute("INSERT INTO turns(session_id, execution_harness, native_thread_id) VALUES(1, 'codex', 'one')")
+        servers, binding = self.dir / 'mcp.json', self.dir / 'binding.json'
+        self.entry['adapter'] = {'mcp_servers': str(servers)}
+        custody = {'kind': 'dmk_recall', 'binding': str(binding), 'being_ref': 'B', 'body_ref': 'codex:b'}
+
+        def lost(name='dmk_recall', bound='B', **more):
+            binding.write_text(json.dumps({'being_ref': bound, 'body_ref': 'codex:b'}))
+            servers.write_text(json.dumps({'servers': [{'name': name, 'custody': custody, **more}]}))
+            return self.make()['mcp_servers']['lost']
+        self.assertEqual(lost(), [])
+        self.assertEqual(lost(harnesses=['codex']), [])
+        for other in ({'custody': None}, {'custody': {'kind': 'private_file', 'path': '/x'}}, {'custody': {**custody, 'binding': '/none'}}, {'bound': 'another'}, {'harnesses': ['claude']}, {'name': 'dmk_curate'}):
+            self.assertEqual(lost(**other), ['dmk'], other)
 
     def test_the_tribe_chat_of_a_console_is_the_matrix_chat_of_an_entry(self):
         """A console gives the body's own messages under another name: they are not lost with `matrix_chat`, and nothing else stands for them."""
