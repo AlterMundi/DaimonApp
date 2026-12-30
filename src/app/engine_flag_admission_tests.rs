@@ -3342,7 +3342,7 @@ async fn a_topic_the_human_opens_is_born_on_the_new_engine_only_with_the_switch(
         let k = SessionKey::new(100, Some(88));
         let owner = driver.owner(&key(k)).unwrap();
         assert_eq!(
-            owner.engine == Engine::New,
+            owner.engine == Some(Engine::New),
             born,
             "{on} {opener} {class:?} {entry}"
         );
