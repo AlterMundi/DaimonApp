@@ -290,7 +290,7 @@ pub(super) async fn tool(
                 .strip_prefix("/self#")
                 .or_else(|| selected.strip_prefix('#'))
                 .unwrap_or(selected);
-            let targets = super::goals::resolve_goal_target(&cfg, selected);
+            let targets = super::goal_inspection::resolve_goal_target(&cfg, selected);
             if targets.len() != 1
                 || super::goals::portable_goal_unavailable(&app.shared, targets[0]).is_none()
             {

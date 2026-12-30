@@ -201,7 +201,7 @@ fn a_report_that_ended_meanwhile_does_not_flip_and_never_holds_a_flipped_one() {
     assert!(s.unaccepted(&a, 100).unwrap().is_none());
     assert!(s.unaccepted(&a, 101).unwrap().unwrap().contains("24 hours"));
     assert!(matches!(s.flip(&a, || 101), Err(FlagError::Unaccepted(..))));
-    assert_eq!(s.owner(&late).unwrap().engine, Engine::Old);
+    assert_eq!(s.owner(&late).unwrap().engine, Some(Engine::Old));
     s.abort(&a, "over", 102).unwrap();
 
     s.flip(&b, || 100).unwrap();
@@ -214,7 +214,7 @@ fn a_report_that_ended_meanwhile_does_not_flip_and_never_holds_a_flipped_one() {
     assert_eq!(left, std::slice::from_ref(&c));
     assert!(matches!(s.release(&c, 503), Err(FlagError::NoHandover(_))));
     for key in [&good, &cut] {
-        assert_eq!(s.owner(key).unwrap().engine, Engine::New);
+        assert_eq!(s.owner(key).unwrap().engine, Some(Engine::New));
         assert!(s.handover(key).unwrap().is_none());
     }
     // And the way back asks for none.
@@ -275,7 +275,7 @@ fn the_time_spent_waiting_for_the_store_counts() {
         });
     }
     for key in [&moved, &created] {
-        assert_eq!(s.owner(key).unwrap().engine, Engine::Old);
+        assert_eq!(s.owner(key).unwrap().engine, Some(Engine::Old));
     }
     s.abort(&h.id, "over", 102).unwrap();
 }
@@ -370,7 +370,7 @@ fn a_word_lets_go_of_one_row_of_one_conversation() {
             s.abort(&id, "no", 11).unwrap();
             assert_eq!(
                 s.owner(&ConversationKey::new(key)).unwrap().engine,
-                Engine::Old
+                Some(Engine::Old)
             );
         }
         for (key, accepted) in &others {
@@ -446,7 +446,7 @@ fn a_used_word_is_used_under_any_spelling() {
         .unwrap();
     assert!(matches!(s.flip(&id, || 9), Err(FlagError::Unaccepted(..))));
     let owner = s.owner(&ConversationKey::new("+100:9")).unwrap();
-    assert_eq!(owner.engine, Engine::Old);
+    assert_eq!(owner.engine, Some(Engine::Old));
     s.abort(&id, "no", 9).unwrap();
 
     db.execute_batch("UPDATE history SET conversation = '+100:8' WHERE conversation = '100:8'")
@@ -604,7 +604,7 @@ fn only_a_birth_passes_with_rows_not_shown() {
     flag.verified(&h.id, true, 7).unwrap();
     flag.flip(&h.id, || 8).unwrap();
     flag.release(&h.id, 9).unwrap();
-    assert_eq!(flag.owner(&key).unwrap().engine, Engine::New);
+    assert_eq!(flag.owner(&key).unwrap().engine, Some(Engine::New));
     refused("100:22");
 }
 

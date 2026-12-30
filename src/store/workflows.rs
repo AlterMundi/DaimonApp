@@ -883,7 +883,7 @@ impl Store {
         id: &str,
     ) -> Result<Value> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        if owner_on(&conn, human, entry)?.1 != native {
+        if super::presentation::entry_on(&conn, human, entry)?.1 != native {
             bail!("Entry binding changed");
         }
         view_on(&conn, &load_on(&conn, human, entry, id)?)
@@ -1236,7 +1236,7 @@ impl Store {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
         let mut w = load_on(&tx, human, entry, id)?;
-        if native != w.native || owner_on(&tx, human, entry)?.1 != native {
+        if native != w.native || super::presentation::entry_on(&tx, human, entry)?.1 != native {
             bail!("Workflow entry binding changed");
         }
         if w.phase == "completed" {
@@ -1273,7 +1273,7 @@ impl Store {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
         let mut w = load_on(&tx, human, entry, id)?;
-        if native != w.native || owner_on(&tx, human, entry)?.1 != native {
+        if native != w.native || super::presentation::entry_on(&tx, human, entry)?.1 != native {
             bail!("Entry binding changed");
         }
         if w.phase == "superseded"
@@ -1322,7 +1322,7 @@ impl Store {
             bail!("Question offset outside bound");
         }
         let conn = self.conn.lock().expect("store mutex poisoned");
-        if owner_on(&conn, human, entry)?.1 != native {
+        if super::presentation::entry_on(&conn, human, entry)?.1 != native {
             bail!("Entry binding changed");
         }
         let mut q=conn.prepare("SELECT doc FROM interaction_workflows WHERE human_id=?1 AND entry_chat=?2 AND entry_topic=?3 AND phase='active' AND julianday(json_extract(doc,'$.plan.expires_at'))>julianday('now') ORDER BY rowid DESC LIMIT 16")?;
@@ -1378,7 +1378,7 @@ impl Store {
             bail!("Result offset outside bound");
         }
         let conn = self.conn.lock().expect("store mutex poisoned");
-        if owner_on(&conn, human, actor)?.1 != native {
+        if super::presentation::entry_on(&conn, human, actor)?.1 != native {
             bail!("Actor binding changed");
         }
         let raw: String = conn.query_row(
