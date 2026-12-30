@@ -591,7 +591,7 @@ async fn portfolio_inspection(
 ) -> Result<serde_json::Value> {
     // Reuse goal_inspect's binding, native snapshot/activity and historical
     // failure observations instead of inventing another live-status reader.
-    let live = super::goals::inspect_shared(&shared, human, key).await?;
+    let live = super::goal_inspection::inspect_shared(&shared, human, key).await?;
     let o = shared
         .store
         .interaction_observation(key, human)?
@@ -734,6 +734,14 @@ pub(super) fn tool_owner(
     let cfg = routing::profile(shared)?;
     if cfg.entry() != key || cfg.human_id != human {
         bail!("Tool is outside the integrating conversation");
+    }
+    if native.is_empty() && shared.engine_flag.foreign(key)? {
+        // The new core serves it and it never had a session of this engine.
+        anyhow::ensure!(
+            shared.store.general_identity(key, human)?.is_empty(),
+            "Selected session owner or native binding changed"
+        );
+        return Ok(());
     }
     shared.store.validate_owned_binding(key, human, native)?;
     Ok(())

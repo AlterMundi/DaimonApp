@@ -1702,6 +1702,160 @@ async fn a_new_core_general_reaches_the_gateway_duties() {
     assert!(refused.contains("consult"), "{refused}");
 }
 
+/// A general that began on the new core has no native session of this engine,
+/// and every duty answers it as it answers one that had a session.
+#[tokio::test]
+async fn a_general_with_no_native_session_reaches_the_same_duties() {
+    let id = "018f0000-0000-7000-8000-000000000001";
+    let calls = [
+        ("heartbeat_control", json!({"action": "status"})),
+        (
+            "heartbeat_source",
+            json!({"return_id": id, "source": id, "revision": "r", "offset": 0}),
+        ),
+        ("matrix_response", json!({"action": "pending"})),
+        ("matrix_status", json!({"message_id": id})),
+        (
+            "matrix_reported",
+            json!({"message_id": id, "revision": "r"}),
+        ),
+        ("workflow_status", json!({"workflow": id})),
+        ("workflow_attention", json!({})),
+        ("workflow_advance", json!({"workflow": id, "revision": "r"})),
+        (
+            "workflow_question",
+            json!({"question": id, "revision": "r", "offset": 0}),
+        ),
+        (
+            "workflow_supersede",
+            json!({"workflow": id, "revision": "r", "input_ref": id}),
+        ),
+        (
+            "workflow_finish",
+            json!({"workflow": id, "revision": "r", "checkpoint": "done"}),
+        ),
+        (
+            "workflow_result",
+            json!({"workflow": id, "step": "s", "revision": "r", "offset": 0}),
+        ),
+        (
+            "attention_source",
+            json!({"return_id": id, "revision": "r", "offset": 0}),
+        ),
+        (
+            "attention_reported",
+            json!({"return_id": id, "revision": "r"}),
+        ),
+        ("goal_inspect", json!({"selector": "self"})),
+        ("coordination_graph", json!({})),
+        (
+            "live_context",
+            json!({"action": "read", "dialogue": id, "full": true}),
+        ),
+    ];
+    let mut answers = Vec::new();
+    for had_one in [true, false] {
+        let (mut app, db, _dir, _driver) = general_on(Engine::New);
+        let body = json!({"kind": "body", "being_ref": format!("dm:being:v1:{}", "A".repeat(43)), "embodiment_id": id});
+        Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(
+            serde_json::from_value(json!({"human_id": 100, "chat_id": 100, "topic_id": A.thread_id,
+                "matrix_inbox_channel": "tribe",
+                "matrix_transport": {"command": ["/bin/false"], "source": body, "timeout_seconds": 5}}))
+            .unwrap(),
+        );
+        if !had_one {
+            let sql = rusqlite::Connection::open(db.path()).unwrap();
+            // As a topic is made: nothing of a native session, no generation spent.
+            sql.execute_batch(
+                "DROP TRIGGER conversation_entry_replaced;
+                 UPDATE sessions SET codex_thread_id=NULL WHERE thread_id=7;",
+            )
+            .unwrap();
+        }
+        let mut said = Vec::new();
+        for (operation, arguments) in &calls {
+            let call =
+                json!({"conversation": "100:7", "operation": operation, "arguments": arguments});
+            let answer =
+                stopping::command(&app, 100, &format!("new-core controller {call}"), None).await;
+            let answer = match answer {
+                Ok(value) => format!(
+                    "{:?}",
+                    value.as_object().map(|v| v.keys().collect::<Vec<_>>())
+                ),
+                Err(error) => {
+                    let error = format!("{error:#}");
+                    let refused = error.contains("binding") || error.contains("identity");
+                    assert!(!refused, "{operation}: {error}");
+                    error
+                }
+            };
+            said.push((*operation, answer));
+        }
+        answers.push(said);
+    }
+    assert_eq!(answers[0], answers[1]);
+    // They were reached: what can be read with nothing there is read.
+    let read: Vec<_> = (answers[1].iter())
+        .filter(|(_, answer)| answer.starts_with("Some("))
+        .map(|(operation, _)| *operation)
+        .collect();
+    assert_eq!(
+        read,
+        [
+            "heartbeat_control",
+            "matrix_response",
+            "workflow_attention",
+            "goal_inspect",
+            "coordination_graph"
+        ]
+    );
+}
+
+/// The goal of a topic of the new core is that core's: reading it here says
+/// so, and asks nothing of the old engine's native server.
+#[tokio::test]
+async fn the_goal_of_a_new_core_topic_is_read_without_the_old_engines_harness() {
+    let (mut app, _db, dir, mut driver) = general_on(Engine::New);
+    let (binary, asked) = (dir.path().join("codex"), dir.path().join("asked"));
+    std::fs::write(
+        &binary,
+        format!("#!/bin/sh\necho x >> {}\n", asked.display()),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let shared = Arc::get_mut(&mut app.shared).unwrap();
+    shared.codex = CodexRunner::new(binary);
+    shared.config.interaction = Some(
+        serde_json::from_value(
+            json!({"human_id": 100, "chat_id": 100, "topic_id": A.thread_id,
+            "targets": [{"topic_id": B.thread_id, "name": "Garden"}]}),
+        )
+        .unwrap(),
+    );
+    app.shared
+        .store
+        .set_session_codex_thread(B, "native-garden")
+        .unwrap();
+    let call = json!({"conversation": "100:7", "operation": "goal_inspect",
+        "arguments": {"selector": "t8"}});
+    let call = format!("new-core controller {call}");
+    // Of the old engine still: its native server is asked, as always.
+    let old = stopping::command(&app, 100, &call, None).await.unwrap();
+    assert_eq!(old["availability"], "unknown", "{old}");
+    assert!(asked.exists());
+    std::fs::remove_file(&asked).unwrap();
+    driver.assign(&key(B), Engine::New, now()).unwrap();
+    let new = stopping::command(&app, 100, &call, None).await.unwrap();
+    assert_eq!(new["availability"], "new_core", "{new}");
+    assert_eq!(new["target_binding"], old["target_binding"]);
+    assert_eq!(new["native_thread"], old["native_thread"]);
+    assert!(!asked.exists(), "the old engine's harness was asked");
+}
+
 /// #1785: only this Gateway's general, only while the new core owns it, and
 /// only for its owner.
 #[tokio::test]
