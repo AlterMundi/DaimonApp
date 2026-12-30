@@ -46,6 +46,7 @@ mod forum;
 mod general;
 mod general_quota;
 mod goal_controls;
+mod goal_inspection;
 mod goal_recovery;
 mod goals;
 #[cfg(unix)]
