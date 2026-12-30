@@ -121,8 +121,11 @@ V36. its last turn was in the Gateway's own harness and the Gateway has it go on
     the other: it opens in the other, with the model chosen for it there, is told of
     its history, which is beside it word for word, and the memory looks for it where
     those of that harness are. One whose transcript is not there does not move, and
-    it says so. One that goes on where it was opens as before.
+    it says so. One that goes on where it was opens there, with its history beside it too.
 V37. the reverse: its last turn was in the other, and the Gateway has it go on in its own.
+V53. it goes on in the same harness, whose session woke by itself after its last turn and said
+    something that no turn of the Gateway has: it is told of it, word for word, and has the
+    whole history beside it. One whose transcript is not there opens too, and is told so.
 V38. with the old engine off, one that never had a turn and that the Gateway has in the
     other harness: with a model of its own that runs on another it does not open, and
     with the right one it opens there, with the model that the Gateway says, and the
@@ -1634,7 +1637,7 @@ def v35():
         h.configure(moves={**h.moves, 'only': [f'{x.chat}:61']})
         second = opened(x, h, 61)
         counts = {'lacks': lacks, 'beside_its_toml': (x.j.config.parent / 'adapters').exists(), 'opened': [[o[k] for k in ('harness', 'answers', 'old', 'seeded', 'told_of_it', 'model')] for o in (first, second)]}
-        same = [host_entry.OTHER, 1, 1, True, False, ['fixture-model', 'high']]
+        same = [host_entry.OTHER, 1, 1, True, True, ['fixture-model', 'high']]
         assert counts == {'lacks': True, 'beside_its_toml': False, 'opened': [same, same]}, counts
         report('V35 what belongs to the release of the Gateway is found there, wherever gateway.toml is', counts)
 
@@ -1668,7 +1671,7 @@ def elsewhere(there, last, to, model, title):
                   'orchard': [orchard[k] for k in ('harness', 'model', 'answers', 'old', 'seeded', 'told_of_it', 'enrolled')], 'both_roots': orchard['roots'],
                   'lost': 'there' in lost or 'moves.transcripts' in lost, 'owner': cli(x.store, 'owner', f'{x.chat}:62')['engine'], 'alerts': h.told()}
         assert counts == {**first, 'word_for_word': True, 'names_the_last': [True, True],
-                          'orchard': [last, ['fixture-model', 'high'], 1, 1, True, False, True], 'both_roots': {n: [str(h.native[n])] for n in (to, last)},
+                          'orchard': [last, ['fixture-model', 'high'], 1, 1, True, True, True], 'both_roots': {n: [str(h.native[n])] for n in (to, last)},
                           'lost': True, 'owner': 'old', 'alerts': []}, counts
         report(title, counts)
 
@@ -1679,6 +1682,30 @@ def v36():
 
 def v37():
     elsewhere((61,), host_entry.OTHER, host_entry.HARNESS, ['chosen-there', 'low'], 'V37 the reverse: it opens there with its history')
+
+
+def v53():
+    with moving() as (x, h):
+        topic(x, 60, 'Garden')
+        topic(x, 61, 'Orchard')
+        both(x, h, 60)
+        shutil.copytree((REPO / host_entry.READER).parent, (h.home / 'gateway' / host_entry.READER).parent)
+        shutil.copy(OLD, h.home / 'gateway/telecodex')
+        h.conf['gateway_program'] = str(h.home / 'gateway/telecodex')
+        [(has,)] = x.j.row('SELECT t.assistant_text FROM turns t JOIN sessions s ON s.id=t.session_id WHERE s.thread_id=60')
+        session = last_turn(x, h, 60, host_entry.OTHER, has)
+        # A task in the background ended: the harness woke by itself, and nothing of the Gateway has what it said.
+        host_entry.went_on(next(h.native[host_entry.OTHER].rglob(f'{session}.jsonl')), h.home / 'before', '<task-notification>', 'The pump works again.')
+        h.configure(moves=h.moves)
+        garden, orchard = opened(x, h, 60), opened(x, h, 61)
+        quoted = garden['seed'].partition("that session's own transcript has")[2].partition('---')[0]
+        counts = {'gateway_has_it': x.j.row("SELECT count(*) FROM turns WHERE assistant_text LIKE '%pump works%'")[0][0],
+                  'opened': [[o[k] for k in ('harness', 'answers', 'old', 'seeded', 'told_of_it')] for o in (garden, orchard)],
+                  'quoted': 'The pump works again.' in quoted, 'word_for_word': 'The pump works again.' in (garden['word_for_word'] or ''),
+                  'not_found': ['was not found whole' in o['seed'] for o in (garden, orchard)], 'alerts': h.told()}
+        assert counts == {'gateway_has_it': 0, 'opened': [[host_entry.OTHER, 1, 1, True, True], [host_entry.HARNESS, 1, 1, True, False]],
+                          'quoted': True, 'word_for_word': True, 'not_found': [False, True], 'alerts': []}, counts
+        report('V53 one that goes on in the same harness knows what it said with no turn of the Gateway, and one with no transcript opens and is told so', counts)
 
 
 def v38():
@@ -1928,4 +1955,4 @@ def v52():
 CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13, 'V14': v14, 'V15': v15, 'V16': v16, 'V17': v17, 'V18': v18, 'V19': v19, 'V20': v20, 'V21': v21, 'V22': v22, 'V23': v23, 'V24': v24, 'V25': v25, 'V26': v26, 'V27': v27, 'V28': v28, 'V29': v29, 'V30': v30, 'V31': v31, 'V32': v32, 'V33': v33, 'V34': v34, 'V35': v35, 'V36': v36, 'V37': v37, 'V38': v38, 'V39': v39, 'V40': v40, 'V41': v41, 'V42': v42, 'V43': v43, 'V44': v44, 'V45': v45, 'V52': v52}
 
 if __name__ == '__main__':
-    run_cases(CASES, 2)
+    run_cases(CASES | {'V53': v53}, 2)
