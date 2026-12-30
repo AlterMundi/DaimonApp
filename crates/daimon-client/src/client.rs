@@ -1,6 +1,6 @@
 //! The HTTP binding of the API with a device grant.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::time::Duration;
 
 use reqwest::{Method, StatusCode, header};
@@ -416,7 +416,7 @@ fn escaped(said: &str) -> String {
         if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
             out.push(char::from(byte));
         } else {
-            out.push_str(&format!("%{byte:02X}"));
+            let _ = write!(out, "%{byte:02X}"); // a String takes all
         }
     }
     out
