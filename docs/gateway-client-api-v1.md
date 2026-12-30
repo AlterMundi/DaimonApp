@@ -299,10 +299,13 @@ readers are not switched yet.
   an internal request, a return to a conversation or a part for another
   human. Its web originals and answers stay the Gateway's rows. What a peer
   wrote over Matrix is written with role `peer` and its `author`, never as
-  the human's: each mail that the heartbeat brings, once, under the message's
-  own id (`HUMAN/CHAT:THREAD/matrix:MESSAGE`, with no status, since nothing
-  waits for it there), and a Tribu request (`author` `tribe-member`), with its
-  statuses.
+  the human's: each mail, and each answer to a request the human made there,
+  once, whether the heartbeat brings it or the conversation reads it itself,
+  under the message's own id (`HUMAN/CHAT:THREAD/matrix:MESSAGE`, with no
+  status, since nothing waits for it there). `doc.message_id` is the id under
+  which the presentation has the same message (`matrix-inbox:MESSAGE` or
+  `matrix:MESSAGE`): a client that reads both shows it once. A
+  Tribu request (`author` `tribe-member`) is written with its statuses.
 - **Events.** Each row has `seq` (capture order), `human_id`, `session_id`
   (the topic, or the integrating entry session for a Conversation original),
   `kind` (`original`, `reply` or `status`), `source` and `source_key` (the

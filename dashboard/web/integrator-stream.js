@@ -178,8 +178,9 @@
       // completes it (daimon-entry app_stream).
       if (event.source === "core_originals") item.core = true;
       item.from = from(d);
-      // What a peer's mail came to is not told: nothing waits for it here.
-      if (item.core && item.from && d.message_id) item.told = true;
+      // What a peer wrote over Matrix, by the id of its message: the same one that
+      // Gateway presents. What it came to is not told: nothing waits for it here.
+      if (item.core && item.from && key(d.message_id)) item.matrix_event = key(d.message_id);
       const id = inputId(event, d);
       if (id) item.input_id = id;
       originals.set(key(d.input_id ?? event.key), item);
@@ -285,7 +286,7 @@
       // not told here.
       const sent = phase === "taken" || phase === "carried";
       const running = turn !== undefined && turnStatus.get(turn) === "running";
-      if (original.told) continue;
+      if (original.matrix_event) continue;
       if (original.core) {
         // Completion is this original's own publication receipt, never a
         // later reply, a shared turn or a notice; nothing else clears its

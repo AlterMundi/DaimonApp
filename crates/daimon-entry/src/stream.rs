@@ -21,9 +21,12 @@
 //! - **What a peer wrote over Matrix is the peer's.** The mail that the
 //!   Gateway's messaging lane brings (one batch, an internal original, with
 //!   every message and its author) is written message by message, each with
-//!   role `peer` and its author, never the batch nor its policy. Its key is
-//!   the message's own id, so one that is brought again in another batch, or
-//!   by a restart, is there once. A Tribu request is a peer's original with
+//!   role `peer` and its author, never the batch nor its policy. The answer
+//!   to a request that the person made here is one more, also when the
+//!   conversation read it with its own tools and no batch brought it: then it
+//!   is read from the Gateway's store. The key is the message's own id, so one
+//!   that comes by several of these ways, in another batch, or by a restart,
+//!   is there once. A Tribu request is a peer's original with
 //!   its phases, since it is answered in the topic. What another body asks
 //!   (`/we`) is a request: it is shown where the person wrote it.
 //! - **Only what this core made.** An original, turn or delivery a handover
@@ -274,13 +277,36 @@ pub(crate) fn visible_to(audience: &Audience, human: &str) -> bool {
 }
 
 /// Where the Gateway's note for the model starts, after the words of a Tribu
-/// request (`tribe_text`, `src/app/new_core.rs`): the app shows the words.
+/// request (`tribe_text`, `src/app/new_core.rs`): the app shows the words. It
+/// is the last one: words that quote it are before, and the record inside the
+/// note is JSON, with no line break as it is.
 const TRIBE_NOTE: &str = "\n\n[This is the paired human's own deliberate @ request";
+
+/// What a peer wrote over Matrix, by whichever way it came: the same row, under
+/// the message's own id. Without its words, or its author, it is none.
+fn peer(id: &str, author: &Value, said: &Value, at: u64, home: &str) -> Option<Row> {
+    let said = said.as_str().filter(|t| !t.trim().is_empty())?;
+    let author = author["being_ref"].as_str()?;
+    // Nothing of how it came: the same message can come in another way.
+    let mut doc = json!({"channel": "matrix", "role": "peer", "author": author,
+        "message_id": id, "conversation": home, "engine": "new"});
+    let (text, whole) = message(said, std::iter::empty(), &mut doc);
+    Some(Row {
+        kind: "original",
+        source: "core_originals",
+        key: format!("matrix:{id}"),
+        at,
+        text,
+        whole,
+        doc,
+        only: Only::Always,
+    })
+}
 
 /// What peers wrote over Matrix in a batch of the messaging lane, a row for
 /// each message. The batch is the Gateway's (`batch_text`, `src/app/new_core.rs`):
-/// a heading, its policy and one JSON object, whose offers of the inbox have
-/// their source inlined. One without its words, or its author, is not here.
+/// a heading, its policy and one JSON object, whose offers have their source
+/// inlined: a mail of the inbox, or the answer to a request.
 fn peers(o: &OriginalView, home: &str) -> Vec<Row> {
     let batch = (o.text.match_indices("\n\n{\n"))
         .filter_map(|(at, _)| {
@@ -291,24 +317,11 @@ fn peers(o: &OriginalView, home: &str) -> Vec<Row> {
     let offers = batch.as_ref().and_then(|b| b["offers"].as_array());
     (offers.into_iter().flatten())
         .filter_map(|offer| {
-            let id = offer["key"].as_str()?.strip_prefix("matrix-inbox:")?;
+            let key = offer["key"].as_str()?;
+            let id = (key.strip_prefix("matrix-inbox:")).or_else(|| key.strip_prefix("matrix:"))?;
             let source = &offer["source"];
-            let said = source["text"].as_str().filter(|t| !t.trim().is_empty())?;
-            let author = source["author"]["being_ref"].as_str()?;
-            // Nothing of the batch: the same message can come in another.
-            let mut doc = json!({"channel": "matrix", "role": "peer", "author": author,
-                "message_id": id, "conversation": home, "engine": "new"});
-            let (text, whole) = message(said, std::iter::empty(), &mut doc);
-            Some(Row {
-                kind: "original",
-                source: "core_originals",
-                key: format!("matrix:{id}"),
-                at: o.receipts.reception.0,
-                text,
-                whole,
-                doc,
-                only: Only::Always,
-            })
+            let at = o.receipts.reception.0;
+            peer(id, &source["author"], &source["text"], at, home)
         })
         .collect()
 }
@@ -371,7 +384,9 @@ pub(crate) fn rows(
         // The note of a kept file is for the model, and the file is listed.
         let mut said = media::without_note(&o.text, &o.attachments);
         if tribe {
-            said = said.split_once(TRIBE_NOTE).map_or(said, |(words, _)| words);
+            said = said
+                .rsplit_once(TRIBE_NOTE)
+                .map_or(said, |(words, _)| words);
         }
         let (text, whole) = message(said, files, &mut doc);
         out.push(Row {
@@ -710,6 +725,57 @@ impl Writer {
         read(self.conn()?).map_err(|e| e.to_string())
     }
 
+    /// The answers of peers to what a person asked them from here, as the
+    /// Gateway keeps them: `asked` has the dedup keys of the originals. No
+    /// batch brings one that the conversation said it had taken in, or whose
+    /// request was amended. What another body asks (`/we`) is not here.
+    fn answers(&mut self, asked: &HashSet<String>) -> Result<Vec<Row>, String> {
+        let (human, chat, thread) = (self.human, self.chat, self.thread);
+        let home = format!(
+            "{chat}:{}",
+            thread.map(|t| t.to_string()).unwrap_or_default()
+        );
+        let failed = |e: rusqlite::Error| e.to_string();
+        let conn = self.conn()?;
+        let tables = "SELECT count(*)=2 FROM sqlite_master WHERE type='table'
+             AND name IN ('interaction_matrix_requests','interaction_matrix_results')";
+        if asked.is_empty() || !conn.query_row(tables, [], |r| r.get(0)).map_err(failed)? {
+            return Ok(Vec::new());
+        }
+        let mut kept = conn
+            .prepare(
+                "SELECT r.message_id, r.doc,
+                    CAST(round((julianday(r.created_at)-2440587.5)*86400000) AS INTEGER),
+                    CASE WHEN m.telegram_update IS NULL THEN 'web:'||m.source_event
+                         ELSE 'tg:'||m.telegram_update END
+                 FROM interaction_matrix_results r
+                 JOIN interaction_matrix_requests m ON m.id=r.request_id
+                 JOIN sessions s ON s.id=m.entry_session
+                 WHERE r.human_id=?1 AND m.human_id=?1 AND s.chat_id=?2 AND s.thread_id IS ?3
+                    AND m.source_channel<>'/we' ORDER BY r.rowid",
+            )
+            .map_err(failed)?;
+        let read = |r: &rusqlite::Row<'_>| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        };
+        let kept = kept.query_map(params![human, chat, thread], read);
+        let kept: Vec<_> = (kept.map_err(failed)?.collect::<Result<_, _>>()).map_err(failed)?;
+        Ok(kept
+            .into_iter()
+            .filter(|(.., request)| asked.contains(request))
+            .filter_map(|(id, doc, at, _)| {
+                let doc: Value = serde_json::from_str(&doc).ok()?;
+                let at = u64::try_from(at?).ok()?;
+                peer(&id, &doc["author"], &doc["text"], at, &home)
+            })
+            .collect())
+    }
+
     fn unwritten<'a>(&self, rows: &'a [Row]) -> Vec<&'a Row> {
         rows.iter()
             .filter(|r| !self.written.contains(&r.id()) && !self.conflicts.contains(&r.id()))
@@ -978,16 +1044,31 @@ pub(crate) fn run(
         let told = call(handle, move |core, now| {
             news(core, after).map(|(at, mut obs)| {
                 start.keep(&mut obs);
-                (at, rows(&obs, &h, &s, &p, now))
+                let asked: HashSet<_> = obs
+                    .originals
+                    .iter()
+                    .filter_map(|o| o.dedup.clone())
+                    .collect();
+                (at, rows(&obs, &h, &s, &p, now), asked)
             })
         });
-        if let Some(Some((_, rows))) = &told {
+        // With the answers of peers, each in its place.
+        let told = told.map(|told| {
+            told.map(|(at, mut rows, asked)| {
+                let more = writer.answers(&asked).map(|more| {
+                    rows.extend(more);
+                    rows.sort_by_key(|r| r.at);
+                });
+                (at, more.map(|()| rows))
+            })
+        });
+        if let Some(Some((_, Ok(rows)))) = &told {
             stage_files(config, &writer.unwritten(rows));
         }
         match told {
             None => return,
             Some(None) => {}
-            Some(Some((at, rows))) => match writer.write(&rows) {
+            Some(Some((at, rows))) => match rows.and_then(|rows| writer.write(&rows)) {
                 Ok(Some(_)) => {
                     after = Some(at);
                     switch.waits(None);
