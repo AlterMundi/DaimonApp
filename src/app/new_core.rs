@@ -335,6 +335,23 @@ pub(super) fn staged_files(
     Ok(staged)
 }
 
+/// The files that go with an app original, ready before it is admitted. Whoever
+/// has the conversation then is only known by its admission, and without them
+/// what came with a file would be read as words alone, which may be an order
+/// (SabioAstra on #1788): so also while it is this engine's, whenever the flag
+/// may journal it. What nobody takes goes with the sweep of the staged ones.
+pub(super) fn files_to_hand(
+    app: &App,
+    entry: SessionKey,
+    files: &[crate::files::FileReference],
+    visual: Option<&crate::visual::VisualSelection>,
+) -> Result<Vec<Value>> {
+    if !app.shared.engine_flag.engaged(entry)? {
+        return Ok(Vec::new());
+    }
+    staged_files(app, files, visual)
+}
+
 /// Admits an app original that is not a typed request (a transcribed voice
 /// capture, or a message whose selection named no other session) as the typed
 /// one is: in the order of the conversation's journal, which it may begin the
@@ -348,12 +365,7 @@ pub(super) fn admit_input(app: &App, input: &crate::store::ConversationInput) ->
 fn hand_input(app: &App, input: &crate::store::ConversationInput) -> Result<Route> {
     let (human, entry, id) = (input.human, input.entry, input.id.as_str());
     let flag = &app.shared.engine_flag;
-    let files =
-        if flag.foreign(entry)? || flag.handover_in_progress(entry)? || flag.asleep(entry)? {
-            staged_files(app, &input.files, input.visual.as_ref())?
-        } else {
-            Vec::new()
-        };
+    let files = files_to_hand(app, entry, &input.files, input.visual.as_ref())?;
     let dedup = format!("web:{id}");
     let route = flag.admit(entry, EntryPoint::Web, IngressKind::Human, &dedup, || {
         json!({"text": input.text, "client_id": id, "author": human,

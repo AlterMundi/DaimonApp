@@ -96,6 +96,7 @@ fn originals(root: &Path, db: &Path, thread: i64) -> Originals {
     let clip = ConversationVoice {
         transcription_profile: None,
         avatar_interrupt: None,
+        late: None,
         preserve_original: None,
         audio_sha256: sha(CLIP),
         mime: "audio/wav".into(),
@@ -678,6 +679,7 @@ fn a_missing_untranscribed_voice_clip_fails_and_a_failed_read_is_inconclusive() 
     let clip = ConversationVoice {
         transcription_profile: None,
         avatar_interrupt: None,
+        late: None,
         preserve_original: None,
         audio_sha256: sha(CLIP),
         mime: "audio/wav".into(),

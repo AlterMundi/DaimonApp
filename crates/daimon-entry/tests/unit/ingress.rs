@@ -429,6 +429,18 @@ fn a_typed_app_control_is_a_control() {
     assert_eq!(ask(" /stop "), Item::Control("stop".into()));
     assert_eq!(ask("/interrupt"), Item::Control("stop".into()));
     assert!(matches!(ask("siguiente"), Item::Original(_)));
+    // With a file, or said in a recording, it is what it says.
+    for more in [
+        json!({"files": [{"name": "plan.pdf", "media_type": "application/pdf", "unread": "gone"}]}),
+        json!({"voice": true}),
+    ] {
+        let mut p = json!({"text": "/interrupt", "client_id": "c", "author": 100});
+        p.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        let read = item(&config(), &entry(EntryPoint::Web, IngressKind::Human, p));
+        assert!(matches!(read, Item::Original(_)), "{read:?}");
+    }
     assert!(matches!(
         item(
             &config(),
