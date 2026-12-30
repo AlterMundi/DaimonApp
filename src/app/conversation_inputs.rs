@@ -2633,6 +2633,9 @@ fn enqueue(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct VoiceSubmit {
+    /// Where the person spoke, when their app says it.
+    #[serde(default)]
+    client: Option<crate::client_surface::ClientSurface>,
     #[serde(default)]
     transcription_profile: Option<String>,
     #[serde(default)]
@@ -2869,6 +2872,7 @@ async fn voice_submit(
             request.files,
             paired_actor,
             portable.as_ref(),
+            request.client,
         )?
     };
     if let VoiceMode::Again { asked } = mode {
