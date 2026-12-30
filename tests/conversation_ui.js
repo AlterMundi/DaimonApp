@@ -2971,13 +2971,15 @@ function boot(readOnly=false,standalone=false,options={}) {
   const core=(seq,key,doc,text=words)=>({seq,kind:'original',source:'core_originals',key,at:`2024-01-01T00:02:0${seq}.000Z`,text,doc:{channel:'matrix',role:'peer',engine:'new',...doc}});
   const mail=n=>core(n,'matrix:'+uuid(n),{author:'dm:being:v1:'+'B'.repeat(43),message_id:uuid(n)});
   const events=[mail(1),mail(2),mail(3),core(4,'o-1',{author:'tribe-member',input_id:'o-1'})];
-  const alone=['stream:3','stream:4'],both=[inbox.id,result.id,...alone].sort();
+  // An answer that the general read with its own tools: Gateway has it, the stream has no row of it.
+  const unwritten={...result,id:'matrix:'+uuid(5),label:'#only its card',revision:'c'.repeat(64)};
+  const alone=['stream:3','stream:4'],both=[inbox.id,result.id,unwritten.id,...alone].sort();
   for(const first of ['the presentation','the stream','the stream alone']){
     const options={workspace:{refresh(){},reset(){},syncAudio(){},pinState(){},capture(){}}},f=boot(false,true,options);
     const lane=f.nodes.get('#conversation-timeline'),drawn=()=>lane.children.map(box=>box.dataset.event??box.dataset.sourceId).filter(id=>/^(stream|matrix)/.test(id)).sort();
-    const present=()=>{f.overrideSource(8,inbox);f.overrideSource(7,result);return f.ui.refresh();};
+    const present=()=>{f.overrideSource(8,inbox);f.overrideSource(7,result);f.overrideSource(6,unwritten);return f.ui.refresh();};
     const told=()=>options.workspace.hooks.onEntry(IntegratorStream.thread(events));
-    if(first==='the presentation'){await present();assert.deepEqual(drawn(),[inbox.id,result.id].sort());told();}
+    if(first==='the presentation'){await present();assert.deepEqual(drawn(),[inbox.id,result.id,unwritten.id].sort());told();}
     else{
       if(first==='the stream alone')await f.ui.refresh();
       told();
@@ -2987,9 +2989,9 @@ function boot(readOnly=false,standalone=false,options={}) {
     assert.deepEqual(drawn(),both,first+' first');
     // Read again, on both sides.
     told();await f.ui.refresh();assert.deepEqual(drawn(),both,first+' first, read again');
-    for(const source of [inbox,result]){
+    for(const source of [inbox,result,unwritten]){
       const card=lane.children.find(box=>box.dataset.sourceId===source.id),reply=card.children[3].children[2];
-      assert.equal(reply.hidden,false,'It is answered from its card');await reply.handlers.click();
+      assert.equal(card.children[0].textContent,source.label,'Its card says whose it is');assert.equal(reply.hidden,false,'It is answered from its card');await reply.handlers.click();
       f.nodes.get('#conversation-message').value='Let us discuss it';await f.nodes.get('#conversation-compose').handlers.submit({preventDefault(){}});
       const sent=[...f.originals.values()].at(-1);assert.deepEqual([sent.reply.source,sent.reply.context_only],[source.id,true]);
     }

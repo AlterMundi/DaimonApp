@@ -22,11 +22,12 @@
 //!   Gateway's messaging lane brings (one batch, an internal original, with
 //!   every message and its author) is written message by message, each with
 //!   role `peer` and its author, never the batch nor its policy. The answer
-//!   to a request that the person made here is one more, also when the
-//!   conversation read it with its own tools and no batch brought it: then it
-//!   is read from the Gateway's store. The key is the message's own id, so one
-//!   that comes by several of these ways, in another batch, or by a restart,
-//!   is there once. A Tribu request is a peer's original with
+//!   to a request, in a batch, is one more. The key is the message's own id,
+//!   so one that comes as both, in another batch, or by a restart, is there
+//!   once. An answer that the conversation reads with its own tools never
+//!   reaches the core as an original: it has no row, and the Gateway's card
+//!   shows it. This entry reads nothing of the Gateway's store for it: the
+//!   stream says what reached the core (#1787). A Tribu request is a peer's original with
 //!   its phases, since it is answered in the topic. What another body asks
 //!   (`/we`) is a request: it is shown where the person wrote it.
 //! - **Only what this core made.** An original, turn or delivery a handover
@@ -725,57 +726,6 @@ impl Writer {
         read(self.conn()?).map_err(|e| e.to_string())
     }
 
-    /// The answers of peers to what a person asked them from here, as the
-    /// Gateway keeps them: `asked` has the dedup keys of the originals. No
-    /// batch brings one that the conversation said it had taken in, or whose
-    /// request was amended. What another body asks (`/we`) is not here.
-    fn answers(&mut self, asked: &HashSet<String>) -> Result<Vec<Row>, String> {
-        let (human, chat, thread) = (self.human, self.chat, self.thread);
-        let home = format!(
-            "{chat}:{}",
-            thread.map(|t| t.to_string()).unwrap_or_default()
-        );
-        let failed = |e: rusqlite::Error| e.to_string();
-        let conn = self.conn()?;
-        let tables = "SELECT count(*)=2 FROM sqlite_master WHERE type='table'
-             AND name IN ('interaction_matrix_requests','interaction_matrix_results')";
-        if asked.is_empty() || !conn.query_row(tables, [], |r| r.get(0)).map_err(failed)? {
-            return Ok(Vec::new());
-        }
-        let mut kept = conn
-            .prepare(
-                "SELECT r.message_id, r.doc,
-                    CAST(round((julianday(r.created_at)-2440587.5)*86400000) AS INTEGER),
-                    CASE WHEN m.telegram_update IS NULL THEN 'web:'||m.source_event
-                         ELSE 'tg:'||m.telegram_update END
-                 FROM interaction_matrix_results r
-                 JOIN interaction_matrix_requests m ON m.id=r.request_id
-                 JOIN sessions s ON s.id=m.entry_session
-                 WHERE r.human_id=?1 AND m.human_id=?1 AND s.chat_id=?2 AND s.thread_id IS ?3
-                    AND m.source_channel<>'/we' ORDER BY r.rowid",
-            )
-            .map_err(failed)?;
-        let read = |r: &rusqlite::Row<'_>| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<i64>>(2)?,
-                r.get::<_, String>(3)?,
-            ))
-        };
-        let kept = kept.query_map(params![human, chat, thread], read);
-        let kept: Vec<_> = (kept.map_err(failed)?.collect::<Result<_, _>>()).map_err(failed)?;
-        Ok(kept
-            .into_iter()
-            .filter(|(.., request)| asked.contains(request))
-            .filter_map(|(id, doc, at, _)| {
-                let doc: Value = serde_json::from_str(&doc).ok()?;
-                let at = u64::try_from(at?).ok()?;
-                peer(&id, &doc["author"], &doc["text"], at, &home)
-            })
-            .collect())
-    }
-
     fn unwritten<'a>(&self, rows: &'a [Row]) -> Vec<&'a Row> {
         rows.iter()
             .filter(|r| !self.written.contains(&r.id()) && !self.conflicts.contains(&r.id()))
@@ -1044,31 +994,16 @@ pub(crate) fn run(
         let told = call(handle, move |core, now| {
             news(core, after).map(|(at, mut obs)| {
                 start.keep(&mut obs);
-                let asked: HashSet<_> = obs
-                    .originals
-                    .iter()
-                    .filter_map(|o| o.dedup.clone())
-                    .collect();
-                (at, rows(&obs, &h, &s, &p, now), asked)
+                (at, rows(&obs, &h, &s, &p, now))
             })
         });
-        // With the answers of peers, each in its place.
-        let told = told.map(|told| {
-            told.map(|(at, mut rows, asked)| {
-                let more = writer.answers(&asked).map(|more| {
-                    rows.extend(more);
-                    rows.sort_by_key(|r| r.at);
-                });
-                (at, more.map(|()| rows))
-            })
-        });
-        if let Some(Some((_, Ok(rows)))) = &told {
+        if let Some(Some((_, rows))) = &told {
             stage_files(config, &writer.unwritten(rows));
         }
         match told {
             None => return,
             Some(None) => {}
-            Some(Some((at, rows))) => match rows.and_then(|rows| writer.write(&rows)) {
+            Some(Some((at, rows))) => match writer.write(&rows) {
                 Ok(Some(_)) => {
                     after = Some(at);
                     switch.waits(None);

@@ -1016,60 +1016,27 @@ fn reply(id: &str, author: &str, text: &str) -> Value {
 }
 
 #[test]
-fn an_answer_to_a_request_is_the_same_row_by_whichever_way_it_comes() {
-    let home = "-1001:8";
+fn an_answer_to_a_request_is_the_same_row_as_its_mail() {
     let dir = ok(tempfile::tempdir());
     let path = store(dir.path(), true);
-    let mut w = ok(Writer::new(&path, "100", home));
-    let asked = |keys: &[&str]| {
-        keys.iter()
-            .map(|k| (*k).to_string())
-            .collect::<HashSet<_>>()
-    };
-    // A store that has none of its tables says nothing.
-    assert_eq!(ok(w.answers(&asked(&["tg:7"]))), []);
-    let conn = ok(Connection::open(&path));
-    ok(conn.execute_batch(
-        "CREATE TABLE interaction_matrix_requests(id TEXT, human_id INTEGER, entry_session INTEGER,
-            source_channel TEXT, source_event TEXT, telegram_update INTEGER);
-         CREATE TABLE interaction_matrix_results(message_id TEXT, request_id TEXT, human_id INTEGER,
-            doc TEXT, created_at TEXT);
-         INSERT INTO interaction_matrix_requests VALUES
-            ('q1',100,5,'telegram:1','7',7),('q2',100,5,'conversation','c1',NULL),
-            ('q3',100,5,'telegram:1','8',8),('q4',100,3,'telegram:1','9',9),
-            ('q5',300,5,'telegram:1','9',9),('q6',100,5,'/we','c2',NULL);",
-    ));
-    for n in 1..=6 {
-        let doc = json!({"author": {"being_ref": "dm:being:v1:B", "embodiment_id": "embodiment:x"},
-            "text": format!("Answer {n}")});
-        let human = if n == 5 { 300 } else { 100 };
-        ok(conn.execute(
-            "INSERT INTO interaction_matrix_results VALUES(?1,?2,?3,?4,'1970-01-01T00:00:01.5+00:00')",
-            params![format!("r{n}"), format!("q{n}"), human, doc.to_string()],
-        ));
-    }
-    // Not what was asked before this core (8), in another conversation or by
-    // another person (9), nor what another body asks (c2).
-    let kept = ok(w.answers(&asked(&["tg:7", "web:c1", "tg:9", "web:c2"])));
-    let keys: Vec<_> = kept.iter().map(|r| (r.key.as_str(), r.at)).collect();
-    assert_eq!(keys, [("matrix:r1", 1500), ("matrix:r2", 1500)]);
-    let done = ok(w.write(&kept)).unwrap_or_default();
-    assert_eq!((done.new, done.conflicting), (2, 0));
-    // The heartbeat brings one as an answer, and the other as a mail; also after a restart.
-    let offers = json!([
-        reply("r1", "dm:being:v1:B", "Answer 1"),
-        mail("r2", "dm:being:v1:B", "Answer 2"),
-        reply("r3", "dm:being:v1:B", "Answer 3"),
+    let ana = "dm:being:v1:B";
+    let one = json!([mail("r1", ana, "Answer 1"), reply("r2", ana, "Answer 2")]);
+    let two = json!([reply("r1", ana, "Answer 1"), mail("r2", ana, "Answer 2")]);
+    let told = projected(vec![
+        batch("o-e0000000001", "messaging", &one),
+        batch("o-e0000000002", "messaging", &two),
     ]);
-    let told = projected(vec![batch("o-e0000000001", "messaging", &offers)]);
-    let mut restarted = ok(Writer::new(&path, "100", home));
-    let done = ok(restarted.write(&told)).unwrap_or_default();
-    assert_eq!((done.new, done.replayed, done.conflicting), (1, 2, 0));
-    let rows: Vec<String> = {
-        let mut read = ok(conn.prepare("SELECT text FROM integrator_stream ORDER BY seq"));
-        ok(ok(read.query_map([], |r| r.get(0))).collect())
-    };
-    assert_eq!(rows, ["Answer 1", "Answer 2", "Answer 3"]);
+    for (new, replayed) in [(2, 2), (0, 4)] {
+        // The second time, after a restart.
+        let mut w = ok(Writer::new(&path, "100", "-1001:8"));
+        let done = ok(w.write(&told)).unwrap_or_default();
+        assert_eq!(
+            (done.new, done.replayed, done.conflicting),
+            (new, replayed, 0)
+        );
+    }
+    let keys: Vec<_> = told.iter().map(|r| r.key.as_str()).collect();
+    assert_eq!(keys, ["matrix:r1", "matrix:r2", "matrix:r1", "matrix:r2"]);
 }
 
 #[test]

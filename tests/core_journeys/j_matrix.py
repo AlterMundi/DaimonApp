@@ -25,9 +25,13 @@ X3. one disposition for each original: a reply is sent once however often it
 X4. a request goes to a member of the tribe as it is now: with the exact words
     the person wrote to the general, once; its answer comes back under that
     request and is given to the general once. In the person's stream that answer
-    is the peer's, one row, brought by a batch or taken in by the conversation
-    itself, also after a restart, under the id by which the Gateway presents it. To one who left, or with words
+    is the peer's, one row, with no other message needed, under the id by which
+    the Gateway presents it. To one who left, or with words
     the person did not write or only forwarded, nothing is sent.
+X9. the limit of that: an answer that the general reads and takes in with its
+    own tools never reaches the core as an original. The Gateway presents it,
+    once and with its author; the stream has no row of it, also after one more
+    message and after a restart of the entry (#1787).
 X5. `/we`: a body of the being is a conversation of the new core (a second
     production entry, on a real adapter, with that body's messaging grant). What the
     person writes to it in the app is signed by the sending body, run once by
@@ -322,15 +326,18 @@ def restart_entry(x):
     x.start_entry()
 
 
-def one_of_each(x, *messages):
+def one_of_each(x, *messages, card_only=()):
     """Each of these messages of a peer is one row, and what the Gateway
     presents of it has the same id: the app shows one card
-    (tests/conversation_ui.js)."""
+    (tests/conversation_ui.js). Those of `card_only` have no row. The items
+    that the Gateway presents, by that id."""
     ids = [m for *_, m in written(stream(x)) if m]
     assert sorted(ids) == sorted(messages), (ids, messages)
     items = x.j.read('presentation', 'list', '0', '0', '0', '0', '0', '0')['result']['items']
-    shown = {i['id'].split(':', 1)[1] for i in items if i['kind'] in ('matrix_inbox', 'matrix_result')}
-    assert shown == set(messages), (shown, messages)
+    items = [i for i in items if i['kind'] in ('matrix_inbox', 'matrix_result')]
+    shown = {i['id'].split(':', 1)[1]: i for i in items}
+    assert len(items) == len(shown) and set(shown) == {*messages, *card_only}, (items, messages)
+    return shown
 
 
 def in_the_app(x, first, second):
@@ -371,7 +378,8 @@ def main():
         batch(x, first)
         in_the_app(x, first, second)
         disposed(x, first, second)
-        requested(x, first, second)
+        request, answered = requested(x, first, second)
+        read_by_itself(x, request, first, second, answered)
         with conversation_of(x) as (t, grant):
             another_body(x, t, grant)
             told_late(x, t, grant)
@@ -417,26 +425,11 @@ def requested(x, *mail):
     wait('the general is given the answer', lambda: x.harness_read('Twelve metres'), 150)
     given = x.originals(lambda o: 'Twelve metres' in o.get('text', ''))
     assert [o['author']['name'] for o in given] == ['heartbeat messages'] and x.native_starts() == x.old_starts, given
-    # Its answer is a peer's in the app too, once, also after a restart.
+    # Its answer is a peer's in the app too, with nothing more said to the general.
     answered = str(uuid.uuid5(uuid.NAMESPACE_URL, 'Twelve metres'))
     row = ('Twelve metres', 'peer', ANA, answered)
     wait('the answer is in the stream', lambda: written(stream(x))[-1] == row)
-    # One that the conversation read and took in by itself: no batch brings it.
-    x.j.read('heartbeat', 'pause')
-    x.put('returns.json', [{'n': 1, 'text': 'Twelve metres'}, {'n': 2, 'text': 'And a half'}])
-    x.ask('matrix_status', request_id=request['id'], receive_after=1)
-    late = str(uuid.uuid5(uuid.NAMESPACE_URL, 'And a half'))
-    [taken] = [e for e in x.ask('workflow_attention')['matrix']['envelopes'] if e['source'] == f'matrix:{late}']
-    x.ask('matrix_reported', **taken['after_incorporation']['arguments'])
-    x.j.admit('Did she say more?', topic=1)
-    wait('that one too', lambda: written(stream(x))[-1] == ('And a half', 'peer', ANA, late), 60)
-    assert not x.originals(lambda o: 'And a half' in o.get('text', ''))
-    before = written(stream(x))
-    restart_entry(x)
-    x.j.admit('And after?', topic=1)
-    wait('it goes on', lambda: any(e['text'] == 'And after?' for e in stream(x)), 60)
-    assert written(stream(x)) == before, written(stream(x))
-    one_of_each(x, *mail, answered, late)
+    one_of_each(x, *mail, answered)
     # Leo leaves the tribe.
     x.put('members.json', [m for m in json.loads((x.tribe / 'members.json').read_text()) if m['being_ref'] != LEO])
     update = x.j.admit('Tell Leo as well', topic=1)
@@ -451,6 +444,35 @@ def requested(x, *mail):
         assert unsaid.startswith("0 of the person's latest messages"), unsaid
     assert len(x.calls('--send')) == 1, gone
     report('X4 a request goes once to a member of now, and its answer comes back under it', sent=1, answer=1, refused=gone[:80])
+    return request['id'], answered
+
+
+def read_by_itself(x, request, *rows):
+    """The limit of `orig-integrator-stream` (#1787)."""
+    x.j.read('heartbeat', 'pause')
+    late = str(uuid.uuid5(uuid.NAMESPACE_URL, 'And a half'))
+    x.put('returns.json', [{'n': 1, 'text': 'Twelve metres'}, {'n': 2, 'text': 'And a half'}])
+    before = written(stream(x))
+    assert 'And a half' in json.dumps(x.ask('matrix_status', request_id=request, receive_after=1))
+    [taken] = [e for e in x.ask('workflow_attention')['matrix']['envelopes'] if e['source'] == f'matrix:{late}']
+    x.ask('matrix_reported', **taken['after_incorporation']['arguments'])
+
+    def seen_in_its_card():
+        card = one_of_each(x, *rows, card_only=(late,))[late]
+        assert (card['id'], card['kind'], card['preview']) == (f'matrix:{late}', 'matrix_result', 'And a half'), card
+        assert card['source_author']['being_ref'] == ANA and card['label'] and card['revision'], card
+        assert written(stream(x)) == before and not [e for e in stream(x) if late in json.dumps(e)], stream(x)
+    time.sleep(6)
+    seen_in_its_card()
+    for text, again in (('Did she say more?', False), ('And after?', True)):
+        if again:
+            restart_entry(x)
+        x.j.admit(text, topic=1)
+        wait('it goes on', lambda text=text: any(e['text'] == text for e in stream(x)), 60)
+        time.sleep(2)
+        seen_in_its_card()
+    assert not x.originals(lambda o: 'And a half' in o.get('text', ''))
+    report("X9 an answer that the general reads with its own tools is in the Gateway's card, and has no row", cards=1, rows=0)
 
 
 @contextlib.contextmanager
