@@ -555,6 +555,8 @@ def drift(spec, tag):
     if not tag:
         return {}
     release = REL_ROOT / tag
+    # The Daimon core's releases carry the same scripts and have their own update.
+    core = str(Path(spec["home"]) / ".local/share/daimon-core/releases") + "/"
     owned = {p.name for tree in ("adapters", "scripts") if (release / tree).is_dir()
              for p in (release / tree).rglob("*") if p.is_file() and p.suffix in (".py", ".mjs", ".sh")}
     other_releases, copies = {}, {}
@@ -571,7 +573,7 @@ def drift(spec, tag):
             if match.group(1) != tag:
                 other_releases.setdefault(match.group(1), set()).add(short)
         for ref in CODE_REF.findall(text):
-            if not ref.startswith(str(REL_ROOT) + "/") and Path(ref).name in owned:
+            if not ref.startswith((str(REL_ROOT) + "/", core)) and Path(ref).name in owned:
                 copies.setdefault(ref, set()).add(short)
     links = {link: target for link, target in adapter_links(spec).items()
              if not target.startswith(str(release) + "/")}

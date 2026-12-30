@@ -1118,6 +1118,8 @@ class FleetPropagation(unittest.TestCase):
             (units / "a.service.d").mkdir(parents=True)
             (units / "a.service").write_text(f"ExecStart=/usr/bin/python3 {home}/libexec/matrix_operator.py\n")
             (units / "a.service.d/50-release.conf").write_text(f"[Service]\nExecStart=\nExecStart={release}/scripts/matrix_operator.py\n")
+            (units / "open.service").write_text(
+                f"ExecStart={home}/.local/share/daimon-core/releases/current/scripts/matrix_operator.py\n")
             (units / "bridge.service").write_text(f"ExecStart={home}/bridge/console-hook.py\n")
             state = home / "consoles"
             (state / "53").mkdir(parents=True)
