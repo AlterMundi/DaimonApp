@@ -393,7 +393,8 @@ def all_paused(x, general, topic):
     report('A9 everything is paused from the app', {
         'refused to another door': 'own person' in (refusal or ''), 'pauses before': before,
         'orders told': len(x.answers('I am stopping')), 'outcomes told': came()},
-        {'refused to another door': True, 'pauses before': 0, 'orders told': 1, 'outcomes told': ['2 stopped']})
+        {'refused to another door': True, 'pauses before': 0, 'orders told': 1,
+         'outcomes told': ['3 stopped']})  # the general, the topic and the one born in A5, that A11 wrote to
 
 
 def begins_a_move(x):
