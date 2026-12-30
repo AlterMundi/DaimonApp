@@ -277,9 +277,10 @@ pub(super) async fn goal_rearm_guard(
         store.save_bot_state(&notice_key, &chrono::Utc::now().to_rfc3339())?;
         let _ = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            app.send_plain_status(
-                entry.chat_id,
-                Some(entry.thread_id),
+            super::new_core::say_where_they_are(
+                app,
+                entry,
+                &format!("goal-rearm-{since}"),
                 "I held back a goal re-arm: the goal was set again too many times in a few minutes with no change. Your messages get through as usual.",
             ),
         )

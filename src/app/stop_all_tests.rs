@@ -551,6 +551,37 @@ async fn without_telegram_the_person_orders_it_in_the_app() {
     // The first one again, after it ended, does not begin it again.
     send(&app, true, 1, "/stop all").await.unwrap();
     assert_eq!(flag.pause().unwrap(), Some(ended.clone()));
+    // Nor however much they asked meanwhile, also if nobody was answered then.
+    for n in 10..30 {
+        send(&app, true, n, "/stop all status").await.unwrap();
+    }
+    send(&app, true, 1, "/stop all").await.unwrap();
+    let conn = rusqlite::Connection::open(db.path()).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE kept AS SELECT * FROM audit_log WHERE json_extract(details_json,'$.new_core_delivery') LIKE '%01';
+         DELETE FROM audit_log WHERE id IN (SELECT id FROM kept);",
+    )
+    .unwrap();
+    let answers = shown().len();
+    send(&app, true, 1, "/stop all").await.unwrap();
+    assert_eq!(flag.pause().unwrap(), Some(ended.clone()));
+    assert_eq!(shown().len(), answers + 1);
+    assert!(shown().last().unwrap().contains("had counted already"));
+    let other = send(&app, true, 1, "/resume all").await.unwrap_err();
+    assert!(other.to_string().contains("immutable"), "{other}");
+    // One whose answer cannot be kept is not taken as done, however often.
+    conn.execute_batch(
+        "CREATE TRIGGER full BEFORE INSERT ON audit_log WHEN NEW.action='canonical_routing_notice'
+         BEGIN SELECT RAISE(ABORT, 'full'); END",
+    )
+    .unwrap();
+    for _ in 0..2 {
+        send(&app, true, 31, "/resume all").await.unwrap_err();
+    }
+    conn.execute_batch("DROP TRIGGER full").unwrap();
+    let answers = shown().len();
+    send(&app, true, 31, "/resume all").await.unwrap();
+    assert_eq!(shown().len(), answers + 1);
     // A new one does.
     send(&app, true, 4, "/stop all").await.unwrap();
     let another = flag.pause().unwrap().unwrap();

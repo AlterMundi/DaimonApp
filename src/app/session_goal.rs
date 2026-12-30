@@ -221,15 +221,20 @@ pub(super) fn status_line(shared: &AppShared, target: SessionKey) -> Option<Stri
 }
 
 /// Record the change and announce it in the target topic, in call order. The
-/// announcement is best effort and bounded: a topic without a Telegram
-/// projection keeps the record and /status line.
+/// announcement is best effort and bounded: the record and the /status line are
+/// kept without it.
 async fn announce(app: &App, note: &Note) -> Value {
     let record = record_session(&app.shared, note);
     let text = line(&app.shared, note);
     let target = note.target;
     match tokio::time::timeout(
         Duration::from_secs(5),
-        app.send_plain_status(target.chat_id, Some(target.thread_id), &text),
+        super::new_core::say_where_they_are(
+            app,
+            target,
+            &format!("goal-{}", uuid::Uuid::now_v7()),
+            &text,
+        ),
     )
     .await
     {

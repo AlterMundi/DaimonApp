@@ -335,27 +335,48 @@ pub(super) fn staged_files(
     Ok(staged)
 }
 
-/// Journals an app original (a transcribed voice capture, or a message whose
-/// selection named no other session) for the new core, with its files.
-pub(super) fn journal_input(app: &App, input: &crate::store::ConversationInput) -> Result<()> {
+/// Admits an app original that is not a typed request (a transcribed voice
+/// capture, or a message whose selection named no other session) as the typed
+/// one is: in the order of the conversation's journal, which it may begin the
+/// move of. `Journaled`: with its files, for the engine that has it, or will.
+/// Else it is this engine's, under the admission returned.
+pub(super) fn admit_input(app: &App, input: &crate::store::ConversationInput) -> Result<Route> {
+    super::telegram_ingress::moves_from_app(app, input.entry, input.human)?;
+    hand_input(app, input)
+}
+
+fn hand_input(app: &App, input: &crate::store::ConversationInput) -> Result<Route> {
     let (human, entry, id) = (input.human, input.entry, input.id.as_str());
-    let files = staged_files(app, &input.files, input.visual.as_ref())?;
+    let flag = &app.shared.engine_flag;
+    let files =
+        if flag.foreign(entry)? || flag.handover_in_progress(entry)? || flag.asleep(entry)? {
+            staged_files(app, &input.files, input.visual.as_ref())?
+        } else {
+            Vec::new()
+        };
     let dedup = format!("web:{id}");
-    let route =
-        app.shared
-            .engine_flag
-            .admit(entry, EntryPoint::Web, IngressKind::Human, &dedup, || {
-                json!({"text": input.text, "client_id": id, "author": human,
-                   "voice": input.voice.is_some(), "files": files,
-                   "client": input.client_surface(),
-                   "return": web_return(entry, id)})
-            })?;
+    let route = flag.admit(entry, EntryPoint::Web, IngressKind::Human, &dedup, || {
+        json!({"text": input.text, "client_id": id, "author": human,
+               "voice": input.voice.is_some(), "files": files,
+               "client": input.client_surface(),
+               "return": web_return(entry, id)})
+    })?;
+    if route == Route::Journaled {
+        app.shared.store.conversation_input_journaled(human, id)?;
+        say_asleep(app, entry, id, None);
+    }
+    Ok(route)
+}
+
+/// The same, of one that is only for the new core.
+pub(super) fn journal_input(app: &App, input: &crate::store::ConversationInput) -> Result<()> {
+    let route = hand_input(app, input)?;
     let _confirm = app.shared.engine_flag.confirm_on_drop(route);
     anyhow::ensure!(
         route == Route::Journaled,
         "The conversation is this engine's again; the original stays retained"
     );
-    app.shared.store.conversation_input_journaled(human, id)
+    Ok(())
 }
 
 /// The app's explicit interruption of the new core's turn (a spoken
@@ -363,12 +384,14 @@ pub(super) fn journal_input(app: &App, input: &crate::store::ConversationInput) 
 /// (`asked_at`, ms) is interrupted, that turn alone, and the request is
 /// journaled after it, so it is the next turn (SabioAstra r6 #1797-2). No
 /// Stop or Resume of the conversation: nothing is paused, and a Stop the
-/// person gives, before or after, stays theirs.
-pub(super) fn journal_interruption(
+/// person gives, before or after, stays theirs. In the conversation's order, as
+/// every message: `Journaled` also while it moves; else it is this engine's,
+/// under the admission returned.
+pub(super) fn admit_interruption(
     app: &App,
     input: &crate::store::ConversationInput,
     asked_at: u64,
-) -> Result<()> {
+) -> Result<Route> {
     let flag = &app.shared.engine_flag;
     let route = flag.admit(
         input.entry,
@@ -377,12 +400,10 @@ pub(super) fn journal_interruption(
         &format!("web:{}:interrupt", input.id),
         || json!({"op": "interrupt", "asked_at": asked_at, "client_id": input.id, "author": input.human}),
     )?;
-    let _confirm = flag.confirm_on_drop(route);
-    anyhow::ensure!(
-        route == Route::Journaled,
-        "The conversation is this engine's again; the original stays retained"
-    );
-    journal_input(app, input)
+    if route == Route::Journaled {
+        journal_input(app, input)?;
+    }
+    Ok(route)
 }
 
 /// Queues a command typed in the app for the conversation of the new core it
@@ -594,6 +615,23 @@ pub(super) fn say_asleep(app: &App, k: SessionKey, client: &str, at: Option<Sess
     if let Err(error) = said {
         tracing::warn!("Could not say that the old engine is off: {error:#}");
     }
+}
+
+/// Says something of this Gateway's own, about `k`, where its person is: in the
+/// conversation's place in Telegram, or, without Telegram, in the app's general,
+/// once per `id`.
+pub(super) async fn say_where_they_are(
+    app: &App,
+    k: SessionKey,
+    id: &str,
+    text: &str,
+) -> Result<()> {
+    if app.shared.config.telegram.enabled {
+        let thread = (k.thread_id != 0).then_some(k.thread_id);
+        return app.send_plain_status(k.chat_id, thread, text).await;
+    }
+    let key = crate::engine_flag::key(k);
+    answer_at(app, id, &key, None, None, text.to_owned())
 }
 
 /// Shows an answer of `conversation` in the app, once per `id`: at the app

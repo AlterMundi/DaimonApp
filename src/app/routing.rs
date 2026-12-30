@@ -332,8 +332,10 @@ pub(super) fn explicit(text: &str) -> bool {
 }
 
 /// Whether this Gateway itself sends on a `#Topic ...` typed in the app to the
-/// general: no general of this engine reads it, and it names one other
-/// conversation.
+/// general: it names one other conversation, and no general of this engine reads
+/// it, or none will: the general moves now, or its next message begins that. A
+/// message for another conversation is never the one that moves the general, nor
+/// waits in its journal.
 pub(super) fn picked_for_gateway(app: &App, key: SessionKey, text: &str) -> Result<bool> {
     let flag = &app.shared.engine_flag;
     let Some((name, _)) = explicit_selector(text) else {
@@ -344,7 +346,10 @@ pub(super) fn picked_for_gateway(app: &App, key: SessionKey, text: &str) -> Resu
     };
     Ok(key == cfg.entry()
         && matches!(cfg.resolve(name)[..], [topic] if topic != key)
-        && (flag.old_engine_off() || flag.foreign(key)?))
+        && (flag.old_engine_off()
+            || flag.foreign(key)?
+            || flag.handover_in_progress(key)?
+            || flag.may_move(key)?))
 }
 
 fn route(message: &Message) -> ReturnRoute {

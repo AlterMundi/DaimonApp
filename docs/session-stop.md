@@ -41,7 +41,7 @@ for 17 hours (#1454); and the transaction of #1544, which never ran.
   all its person has: by their own signed-in session, never by a device they enrolled, and
   with the same words. The answers, and what came of it, are in the app's general. Its order
   is the moment the Gateway first took the message, by the app's own id for it: the same one
-  sent again is the same order. The word that it is they is the app's sign-in and not
+  sent again, however late, is the same order, and it is taken only once its answer is kept. The word that it is they is the app's sign-in and not
   Telegram's: a process of the same user on the host could forge it, as it can any of their
   messages there. Where there is Telegram, the app still orders nothing.
 - **Who reads it:** the person alone. Every answer that names topics or says how
