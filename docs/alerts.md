@@ -144,6 +144,9 @@ Each successful observation also writes the owner-only
 `state_dir/alerts/daimon-report.json` (`telecodex.daimon-alert-report/v1`): the
 open daimon-handled incidents of this scope with their producer summary, action,
 codes and whether the human was told, bounded to 40 with explicit truncation.
+When they are more, it takes the gravest of every producer, then the second of each, and
+the newest among equals, so a producer with many open ones never hides another's. Their
+order is fixed, so an unchanged selection does not wake the daimon again.
 It is a producer projection, not an instruction. Select it as a heartbeat Reports
 source with the pointer `/incidents` (see interaction-heartbeat.md) so changes
 reach the daimon's general conversation through the existing finite producer; no
