@@ -32,6 +32,11 @@
                 "device"
               ],
               "type": "string"
+            },
+            "person": {
+              "description": "Of an app only: a name without a meaning for whose it is, by what the person's\nHome accepted it for. Two people of one Gateway have two.",
+              "pattern": "^[a-f0-9]{64}$",
+              "type": "string"
             }
           },
           "required": [

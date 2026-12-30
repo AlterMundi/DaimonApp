@@ -89,9 +89,10 @@ def install(app, read_owned_history, db_path, authorize_async=None, home_publish
     @app.get("/api/gateway/v1")
     async def descriptor(request: Request):
         session = await authorize_async(request)
+        app_of = {"person": session["person"]} if dict(session).get("kind") == "app" else {}
         kind = "device" if dict(session).get("_companion_credential") or dict(session).get("kind") == "app" else "browser"
         return JSONResponse({
-            "schema": API, "api": 1, "client": {"kind": kind},
+            "schema": API, "api": 1, "client": {"kind": kind, **app_of},
             "operations": {name: {"method": OPERATIONS[name][0], "path": OPERATIONS[name][1]}
                            for name in client_operations(session)},
             "home_publisher": {"credential": "HomePublisher", "operations": {

@@ -316,14 +316,17 @@ async fn the_conversations_keep_what_is_not_known() {
 }
 
 #[tokio::test]
-async fn an_access_says_whose_it_is_without_naming_them() {
-    let page = json!({"schema": "telecodex.conversation-input-list/v1", "binding": "b".repeat(64),
-        "items": [], "more": false,
-        "conversation_draft": {"revision": 0, "text": "", "owner": "c".repeat(64)}});
-    let (client, asked) = served(http("200 OK", &page.to_string())).await;
+async fn an_app_knows_whose_it_is_without_naming_them() {
+    let said = |client: Value| {
+        json!({"schema": "daimon.gateway-client/v1", "api": 1, "client": client, "operations": {},
+            "home_publisher": {"credential": "HomePublisher", "operations": {}, "surfaces": []}})
+        .to_string()
+    };
+    let app = json!({"kind": "device", "person": "c".repeat(64)});
+    let (client, asked) = served(http("200 OK", &said(app))).await;
     assert_eq!(client.person().await.unwrap(), Some("c".repeat(64)));
     let asked = asked.await.unwrap();
-    assert!(asked.starts_with("GET /api/gateway/v1/originals?draft=text "));
-    let (client, _asked) = served(http("200 OK", "{}")).await;
+    assert!(asked.starts_with("GET /api/gateway/v1 "), "{asked}");
+    let (client, _asked) = served(http("200 OK", &said(json!({"kind": "device"})))).await;
     assert_eq!(client.person().await.unwrap(), None);
 }

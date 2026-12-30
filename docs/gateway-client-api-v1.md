@@ -105,6 +105,11 @@ accepted device, whatever the app says. It ends thirty days after its last use, 
 once when the person removes it. Only the person in their own browser accepts,
 lists (`GET /api/gateway/v1/devices`) and removes (`POST .../devices/{id}/remove`).
 
+The descriptor tells an app whose it is: `client.person`, a digest of what the grant was
+accepted for (the Home, the application and the person). It is the same when that person
+connects another time and another for another person, also at one Gateway, so an app keeps
+apart what is of each. Without it, or with a new one, nothing proves who was there before.
+
 ## Client surface
 
 Every human original carries the surface it was written from, so the daimon

@@ -205,7 +205,8 @@ class Grants:
                     return None
                 grant['expires'] = int(time.time()) + APP_LIFE
                 write_json(path, grant)
-        return {'kind': 'app', 'label': grant['label'], 'device': grant['device'], 'csrf': grant['csrf'],
+        person = hashlib.sha256(('daimonapp-person:' + grant['authority']).encode()).hexdigest()
+        return {'kind': 'app', 'person': person, 'label': grant['label'], 'device': grant['device'], 'csrf': grant['csrf'],
                 'expires': grant['expires'], **self.home.standing()}
 
     def enroll(self, label, output, seconds, *, scope='interaction_only', profile=None, artifact_access=False, coordination_access=False, workspace_access=False):

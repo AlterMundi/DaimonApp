@@ -141,6 +141,11 @@ pub struct Caller {
     /// `browser` or `device`.
     #[schemars(extend("enum" = ["browser", "device"]))]
     pub kind: String,
+    /// Of an app only: a name without a meaning for whose it is, by what the person's
+    /// Home accepted it for. Two people of one Gateway have two.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String", regex(pattern = "^[a-f0-9]{64}$"))]
+    pub person: Option<String>,
 }
 
 /// The scoped publisher of a topic's being.

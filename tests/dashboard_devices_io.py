@@ -89,6 +89,30 @@ class Devices(unittest.TestCase):
         self.assertEqual(self.decide().status_code, 404, 'nor is it accepted twice')
         self.assertEqual(self.ask().status_code, 400, 'nor does it ask again')
 
+    def test_an_app_knows_whose_it_is_and_two_people_of_one_gateway_are_two(self):
+        def whose():
+            self.secret = secrets.token_urlsafe(32)
+            self.challenge = hashlib.sha256(self.secret.encode()).hexdigest()
+            self.app['Authorization'] = 'Companion ' + self.secret
+            self.pair()
+            said = self.client.get('/api/gateway/v1', headers=self.app).json()['client']
+            self.assertEqual(set(said), {'kind', 'person'})
+            self.assertRegex(said['person'], '^[a-f0-9]{64}$')
+            self.assertNotEqual(said['person'], json.loads(self.path().read_text())['authority'])
+            return said['person']
+        ada = whose()
+        self.assertEqual(whose(), ada, 'the same person who connects again')
+        # Another person of the same Gateway: the same number there, another one at the Home.
+        self.config['shared_auth']['human_ref'] = 'human:local:berta'
+        self.identity['actor']['ref'] = 'human:local:berta'
+        self.fixture.client.close()
+        self.client = self.again()
+        self.browser['X-Dashboard-CSRF'] = self.client.get(
+            '/api/interaction/access', headers=self.browser).json()['csrf']
+        self.assertNotEqual(whose(), ada)
+        operator = self.client.get('/api/gateway/v1', headers=self.headers).json()['client']
+        self.assertEqual(operator, {'kind': 'device'}, 'an enrolled device is of the operator')
+
     def test_what_it_writes_is_the_persons_with_the_app_and_its_device(self):
         self.pair()
         calls = []
