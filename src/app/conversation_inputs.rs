@@ -2581,10 +2581,24 @@ async fn deliver_transcript(app: &App, ready: ConversationInput) -> Result<()> {
         return Ok(());
     }
     let _confirm = app.shared.engine_flag.confirm_on_drop(route);
-    if ready.portable.is_some() {
-        admit_portable(app, &ready).await
+    goes_on(app, ready, None).await
+}
+
+/// What this engine does with a retained original of the app once it is its
+/// own, when it comes and when it is given back alike. `target`: the turn that
+/// an interruption ends, which is only one that ran when the person spoke.
+async fn goes_on(
+    app: &App,
+    input: ConversationInput,
+    target: Option<AvatarInterruptTarget>,
+) -> Result<()> {
+    let voice = input.voice.as_ref();
+    if voice.is_some_and(|v| v.avatar_interrupt == Some(true)) {
+        enqueue_avatar_interruption(app, &input, target).await
+    } else if input.portable.is_some() {
+        admit_portable(app, &input).await
     } else {
-        deliver(app, ready, None).await
+        deliver(app, input, None).await
     }
 }
 
@@ -2592,44 +2606,64 @@ async fn deliver_transcript(app: &App, ready: ConversationInput) -> Result<()> {
 /// conversation, or will: the turn that still runs here ends either way.
 async fn avatar_interruption(
     app: &App,
-    input: &ConversationInput,
+    input: ConversationInput,
     target: Option<AvatarInterruptTarget>,
     asked_at: u64,
 ) -> Result<()> {
-    let route = super::new_core::admit_interruption(app, input, asked_at)?;
+    let route = super::new_core::admit_interruption(app, &input, asked_at)?;
     let _confirm = app.shared.engine_flag.confirm_on_drop(route);
     if route == crate::engine_flag::Route::Journaled {
-        interrupt_avatar_target(app, input, target).await;
+        interrupt_avatar_target(app, &input, target).await;
         return Ok(());
     }
-    enqueue_avatar_interruption(app, input, target).await
+    goes_on(app, input, target).await
 }
 
 /// An original of the app that waited in the journal and is this engine's in
-/// the end: it goes on from its own row, as it would have. `None`: this engine
-/// never retained it.
+/// the end. It is the same one: it goes on from its own row, by what it was
+/// kept as when it came, and ends as admitted, or kept with a sentence that
+/// says so to the person. `None`: this engine never retained it. An error is
+/// no end: it is given back again.
 pub(super) async fn taken_back(app: &App, human: i64, id: &str) -> Option<Result<()>> {
     let store = &app.shared.store;
     let input = match store.conversation_input_back(human, id) {
         Ok(input) => input?,
         Err(error) => return Some(Err(error)),
     };
-    if input.phase != "retained" {
-        return Some(Ok(()));
-    }
-    let done = if input.portable.is_some() {
-        admit_portable(app, &input).await
-    } else {
-        deliver(app, input, None).await
-    };
-    // What cannot go on is told as not sent, on its own card.
-    Some(done.or_else(|error| {
+    let entry = input.entry;
+    if input.phase == "retained"
+        && let Err(error) = goes_on(app, input, None).await
+    {
         tracing::warn!(
             input_id = id,
-            "An original taken back was not sent: {error:#}"
+            "An original taken back was not admitted: {error:#}"
         );
-        store.conversation_input_finish(human, id)
-    }))
+        if let Err(error) = store.conversation_input_finish(human, id) {
+            return Some(Err(error));
+        }
+    }
+    let told = store
+        .conversation_input_read(human, entry, id)
+        .and_then(|now| {
+            if now.phase != "retained_unsent" {
+                return Ok(());
+            }
+            let text = if super::silence::spanish(&app.shared) {
+                "No hice lo que me pediste en este mensaje: llegó mientras la conversación cambiaba de motor y después no pudo entrar. Está guardado. Decímelo de nuevo."
+            } else {
+                "I did not do what this message asks: it came while the conversation was changing engines, and could not go in afterwards. It is kept. Tell me again."
+            };
+            // Once for this message, also when it is given back again after a cut.
+            super::new_core::answer_at(
+                app,
+                &format!("not-back-{id}"),
+                &crate::engine_flag::key(entry),
+                None,
+                Some(id),
+                text.to_owned(),
+            )
+        });
+    Some(told)
 }
 
 async fn enqueue_avatar_interruption(
@@ -3072,7 +3106,7 @@ async fn voice_submit(
                             "Prepared transcript does not confirm the explicit Avatar interruption"
                         ))
                     } else if avatar {
-                        avatar_interruption(&worker, &ready, avatar_target, asked_at).await
+                        avatar_interruption(&worker, ready, avatar_target, asked_at).await
                     } else {
                         deliver_transcript(&worker, ready).await
                     };

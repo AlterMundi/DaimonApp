@@ -109,7 +109,11 @@ pub(super) async fn run(
         if !waits()?.iter().any(still) {
             continue;
         }
-        if !shared.store.unopened_tells(since, id)? {
+        let said = format!("unopened-{since}");
+        let in_app = !shared.config.telegram.enabled;
+        if in_app && super::new_core::said_in_app(app, key, &said)?
+            || !in_app && !shared.store.unopened_tells(since, id)?
+        {
             continue;
         }
         let text = if super::silence::spanish(shared) {
@@ -117,9 +121,10 @@ pub(super) async fn run(
         } else {
             "I could not open this Topic yet: what opens it on the new engine stopped working. Your message is kept and is handled when that works again. You need not send it again."
         };
-        let said = format!("unopened-{since}");
         if let Err(error) = super::new_core::say_where_they_are(app, key, &said, text).await {
-            shared.store.unopened_not_told(since, id)?;
+            if !in_app {
+                shared.store.unopened_not_told(since, id)?;
+            }
             tracing::warn!("Could not say that nobody opens a topic: {error:#}");
         }
     }
