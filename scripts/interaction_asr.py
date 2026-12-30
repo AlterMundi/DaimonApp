@@ -44,8 +44,11 @@ RECOGNITION = 'e4a58a7db96fd71349ea3ad92bfa4bbf0f3768c4809e6711f66a604d5065a5f4'
 # The Gateway sets this for one call, when the person asked for a new
 # transcription of the clip. It never overrides a completed-only reader.
 NEW_ATTEMPT = 'DAIMON_VOICE_NEW_ATTEMPT'
+# One recognition of one finished clip. Changing the provider is changing the
+# binding; each has exactly one model, and none stands in for another.
+FILE_MODELS = {'openai': 'gpt-transcribe', 'gemini': 'gemini-transcribe-1'}
 LIVE_MODELS = ('qwen-audio-3.0-realtime-plus', 'gemini-3.5-transcribe-live',
-               'gemini-3.8-live', 'gpt-live-transcribe')
+               'gemini-transcribe-live-1', 'gemini-3.8-live', 'gpt-live-transcribe')
 
 
 def digest(data):
@@ -80,14 +83,15 @@ def probe_duration(source):
     return duration, pcm
 
 
-def config(binding):
-    value = json.loads(private_bytes(binding, 16384))
+def config(binding, data=None):
+    """`data` is the binding already read: what is validated is what is hashed."""
+    value = json.loads(private_bytes(binding, 16384) if data is None else data)
     if (not isinstance(value, dict)
-            or set(value) - {'schema', 'helper', 'route_binding', 'cache_root', 'max_cache_bytes', 'streaming_cache_root', 'provider', 'key_file', 'model', 'models', 'completed_only'}
+            or set(value) - {'schema', 'helper', 'route_binding', 'cache_root', 'max_cache_bytes', 'streaming_cache_root', 'provider', 'key_file', 'model', 'models', 'languages', 'completed_only'}
             or type(value.get('completed_only',False)) is not bool
             or value.get('schema') != 'telecodex.interaction-asr/v1'
             or any(not isinstance(value.get(k), str) or not Path(value[k]).is_absolute()
-                   for k in (('cache_root','streaming_cache_root') if value.get('provider')=='live-result' else ('key_file', 'cache_root') if value.get('provider') == 'openai' else ('helper', 'route_binding', 'cache_root')))
+                   for k in (('cache_root','streaming_cache_root') if value.get('provider')=='live-result' else ('key_file', 'cache_root') if value.get('provider') in FILE_MODELS else ('helper', 'route_binding', 'cache_root')))
             or type(value.get('max_cache_bytes', DEFAULT_BUDGET)) is not int
             or not MAX_JOB <= value.get('max_cache_bytes', DEFAULT_BUDGET) <= 1024**3):
         raise RenderError('invalid-interaction-asr-binding')
@@ -101,11 +105,16 @@ def config(binding):
                 or any(k in value for k in ('helper','route_binding','key_file','model'))):
             raise RenderError('live-result-reader-cannot-run-another-recognizer')
     elif value.get('provider') is not None:
-        if (value['provider'] != 'openai' or value.get('model') != 'gpt-transcribe'
+        if (value['provider'] not in FILE_MODELS or value.get('model') != FILE_MODELS[value['provider']]
                 or any(k in value for k in ('helper', 'route_binding', 'streaming_cache_root','models'))):
             raise RenderError('invalid-explicit-openai-route-no-fallback')
-    elif any(k in value for k in ('key_file', 'model','models')):
+    elif any(k in value for k in ('key_file', 'model','models','languages')):
         raise RenderError('invalid-explicit-openai-route-no-fallback')
+    languages = value.get('languages', [])
+    if (value.get('provider') == 'live-result' and 'languages' in value
+            or not isinstance(languages, list) or len(languages) > 8
+            or any(not isinstance(tag, str) or not re.fullmatch(r'[a-z]{2,3}(?:-[A-Za-z0-9]{2,4})?', tag) for tag in languages)):
+        raise RenderError('invalid-transcription-languages')
     if 'streaming_cache_root' in value and (not isinstance(value['streaming_cache_root'],str) or not Path(value['streaming_cache_root']).is_absolute()):
         raise RenderError('invalid-streaming-cache-binding')
     return value
@@ -324,10 +333,10 @@ def reserve(root, job, state, limit):
                     in_flight = True
             actual = payload_bytes(other)
             # A running helper job occupies its maximum reservation. An explicit
-            # OpenAI or live-result job never writes media there (the PCM stays
+            # OpenAI, Gemini or live-result job never writes media there (the PCM stays
             # in memory), so its retained bytes are its whole cost even while
             # its call is outstanding.
-            protected = in_flight and previous.get('preparation_kind') not in ('openai', 'streaming')
+            protected = in_flight and previous.get('preparation_kind') not in (*FILE_MODELS, 'streaming')
             used += max(actual, MAX_JOB) if protected else actual
         if used + MAX_JOB > limit:
             raise RenderError('asr-cache-capacity-text-remains-available')
@@ -373,16 +382,21 @@ def retire_preparation(job, state):
         sync_directory(path.parent)
 
 
-def openai_recognizer(key_file):
+def openai_recognizer(key_file, languages=()):
     # Same custody reader and single-attempt HTTP implementation as Avatar.
     # Imports are deferred so the unchanged legacy CLI keeps its dependencies.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from dashboard.openai_live_transcription import OriginalTranscription
-    return OriginalTranscription(key_file)
+    return OriginalTranscription(key_file, languages=languages)
 
 
-def process_openai(source, binding, cfg, include_retention, completed_only, new_attempt=False):
-    binding_bytes = private_bytes(binding, 16384)
+def gemini_recognizer(key_file, languages=()):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from dashboard.gemini_transcription import GeminiTranscription
+    return GeminiTranscription(key_file, languages=languages)
+
+
+def process_file(source, binding, binding_bytes, cfg, include_retention, completed_only, new_attempt=False):
     source_hash = digest(private_bytes(source, MAX_SOURCE))
     identity = {'schema': 'telecodex.interaction-asr-result/v1',
                 'source_sha256': source_hash, 'route_sha256': digest(binding_bytes),
@@ -395,7 +409,8 @@ def process_openai(source, binding, cfg, include_retention, completed_only, new_
         if state is None:
             if completed_only:
                 raise RenderError('no-completed-transcript-no-asr-attempted')
-            recognizer = openai_recognizer(cfg['key_file'])
+            select = openai_recognizer if cfg['provider'] == 'openai' else gemini_recognizer
+            recognizer = select(cfg['key_file'], cfg.get('languages', ()))
             _, pcm = probe_duration(source)
             if pcm is None:
                 pcm = subprocess.check_output(['ffmpeg', '-v', 'error', '-nostdin', '-i', str(source),
@@ -409,7 +424,7 @@ def process_openai(source, binding, cfg, include_retention, completed_only, new_
                 audio.writeframes(pcm)
             # No derivative audio is written. Preserve the caller's exact raw
             # original, its intent and outcome under the existing cache quota.
-            state = {**identity, 'phase': 'intent', 'preparation_kind': 'openai',
+            state = {**identity, 'phase': 'intent', 'preparation_kind': cfg['provider'],
                      'model': cfg['model'], 'audio_millis': len(pcm)*1000//32000,
                      **earlier_attempts(state_path)}
             reserve(root, job, state, cfg.get('max_cache_bytes', DEFAULT_BUDGET))
@@ -432,13 +447,12 @@ def process_openai(source, binding, cfg, include_retention, completed_only, new_
         return final_result(state, True, include_retention)
 
 
-def process_live_result(source, binding, cfg, include_retention):
+def process_live_result(source, binding, binding_bytes, cfg, include_retention):
     """Read one completed live recognition; no key/helper/provider/fallback API.
 
     Missing or uncertain completion stays held. A later exact receipt can be
     adopted on a status/retry read without retranscribing any acoustic original.
     """
-    binding_bytes=private_bytes(binding,16384)
     source_hash=digest(private_bytes(source,MAX_SOURCE))
     identity={'schema':'telecodex.interaction-asr-result/v1',
               'source_sha256':source_hash,'route_sha256':digest(binding_bytes),
@@ -461,15 +475,16 @@ def process_live_result(source, binding, cfg, include_retention):
 
 
 def process(source, binding, include_retention=False, completed_only=False, new_attempt=False):
-    cfg = config(binding)
+    binding_bytes = private_bytes(binding, 16384)
+    cfg = config(binding, binding_bytes)
     # Hot owner retirement preserves the same cache identity and source bytes.
     # It can only restrict the existing completed-only reader, never re-enable
     # a legacy recognizer through a caller flag or manufacture a missing result.
     completed_only = completed_only or cfg.get('completed_only',False)
     if cfg.get('provider')=='live-result':
-        return process_live_result(source,binding,cfg,include_retention)
-    if cfg.get('provider') == 'openai':
-        return process_openai(source, binding, cfg, include_retention, completed_only, new_attempt)
+        return process_live_result(source,binding,binding_bytes,cfg,include_retention)
+    if cfg.get('provider') in FILE_MODELS:
+        return process_file(source, binding, binding_bytes, cfg, include_retention, completed_only, new_attempt)
     source_hash = digest(private_bytes(source, MAX_SOURCE))
     route_bytes = private_bytes(cfg['route_binding'], 16384)
     selected_route = json.loads(route_bytes)

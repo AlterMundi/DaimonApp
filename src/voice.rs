@@ -503,7 +503,10 @@ pub async fn transcribe_committed(
         None => None,
         Some(model) => match model.as_str() {
             Some(
-                "gemini-3.8-live" | "gemini-3.5-transcribe-live" | "qwen-audio-3.0-realtime-plus",
+                "gemini-3.8-live"
+                | "gemini-transcribe-live-1"
+                | "gemini-3.5-transcribe-live"
+                | "qwen-audio-3.0-realtime-plus",
             ) => model.as_str().map(str::to_owned),
             _ => bail!(VoiceFailureStage::TranscriptValidation),
         },

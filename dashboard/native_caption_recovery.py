@@ -205,7 +205,7 @@ class CaptionRecovery:
                 or value.get('partial') is True or not isinstance(value.get('text'), str)
                 or not value['text'].strip() or len(value['text'].encode()) > 16000 or '\0' in value['text']):
             raise ValueError('No complete bounded ASR draft')
-        if 'streaming_model' in value and value['streaming_model'] not in ('gemini-3.8-live','gemini-3.5-transcribe-live','qwen-audio-3.0-realtime-plus'):
+        if 'streaming_model' in value and value['streaming_model'] not in ('gemini-3.8-live','gemini-transcribe-live-1','gemini-3.5-transcribe-live','qwen-audio-3.0-realtime-plus'):
             raise ValueError('ASR result provider provenance is unsupported')
         return {k: value[k] for k in ('text', 'final', 'streaming_model') if k in value}
 

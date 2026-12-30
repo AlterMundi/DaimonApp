@@ -876,6 +876,37 @@ class Companion(unittest.TestCase):
         self.assertEqual(seen[0][1]['id'],self.body['source'])
         self.assertEqual(self.speech.calls,[])
 
+    def test_a_gemini_route_serves_the_current_voice_and_never_the_openai_one(self):
+        from dashboard.speech import Speech
+        binding=self.root/'gemini-route.json'
+        binding.write_text(json.dumps({'schema':renderer.SCHEMA,'provider':'gemini-tts',
+            'model':'gemini-3.8-flash-tts','voice':'Charon','language':'es-AR',
+            'credential_file':str(self.root/'unused-key'),'cache_root':str(self.root/'gemini-cache')}))
+        binding.chmod(0o600)
+        self.config['speech']={'binding':str(binding),'streaming_output':True}
+        self.client.close();self.client=self.client_for()
+        async def stream(engine,source):
+            self.assertEqual(engine.binding,binding)
+            yield {'type':'end','audio_bytes':4,'audio_sha256':'synthetic'}
+        with patch.object(Speech,'stream',stream):
+            response=self.client.post('/api/interaction/audio',json={**self.body,'stream':True},headers=self.headers)
+            self.assertEqual(response.status_code,200,response.text)
+            self.assertEqual((response.headers['x-audio-encoding'],response.headers['x-speech-provider']),('pcm_s16le','current'))
+            asked=self.client.post('/api/interaction/audio',json={**self.body,'stream':True,'speech_provider':'openai'},headers=self.headers)
+        self.assertEqual(asked.status_code,409)
+        openai=self.root/'openai-route.json'
+        openai.write_text(json.dumps({'schema':renderer.SCHEMA,'provider':'openai-realtime',
+            'model':'gpt-realtime-2.1-mini','voice':'cedar','language':'es-AR',
+            'credential_file':str(self.root/'unused-key'),'cache_root':str(self.root/'openai-cache')}));openai.chmod(0o600)
+        self.config['speech_openai']={'binding':str(openai),'streaming_output':True}
+        self.client.close();self.client=self.client_for()
+        openai.write_text(binding.read_text())  # The file changes after the start.
+        for body in ({},{'stream':True}):
+            asked=self.client.post('/api/interaction/audio',json={**self.body,**body,'speech_provider':'openai'},headers=self.headers)
+            self.assertEqual(asked.status_code,409,asked.text)
+        with self.assertRaisesRegex(ValueError,'Realtime route'):
+            create_app({**self.config,'speech_openai':{'binding':str(binding)}},self.provider,lambda raw,bot:int(raw))
+
     def test_conversation_speech_respects_web_maintenance_before_any_provider_attempt(self):
         from dashboard.voice_admission import maintenance_guard
         with maintenance_guard(self.config['state_dir']):

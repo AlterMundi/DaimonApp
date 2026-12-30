@@ -190,7 +190,7 @@ pub(crate) struct LiveAssistantSource {
 /// GPT-Live models whose transcripts may be attributed context. gpt-live-1 is
 /// deprecated but its recorded transcripts remain readable history.
 fn is_live_model(model: &str) -> bool {
-    matches!(model, "gpt-live-1.1" | "gpt-live-1")
+    matches!(model, "gpt-live-1.2" | "gpt-live-1.1" | "gpt-live-1")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2361,7 +2361,7 @@ mod tests {
     #[test]
     fn public_transcripts_accept_current_and_recorded_live_models_only() {
         let f = Fixture::new();
-        for model in ["gpt-live-1.1", "gpt-live-1"] {
+        for model in ["gpt-live-1.2", "gpt-live-1.1", "gpt-live-1"] {
             let mut fragment = transcript(&f, "input", model);
             fragment["assistant"][0]["live_transcript"]["model"] = json!(model);
             assert_eq!(

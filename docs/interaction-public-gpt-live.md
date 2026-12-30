@@ -71,6 +71,11 @@ Both use the same `v1/live/sessions` endpoint, session fields and context
 events; the guide states no configuration or voice difference. They have
 separate concurrent-session rate limits.
 
+`gpt-live-1.2` is accepted by explicit configuration. It costs the same and adds
+live video, which this client does not send; in Spanish calls it answered later
+than 1.1 ([measures](interaction-voice-models.md)). Install a Gateway that accepts
+its transcripts before a web that selects it.
+
 `model = "gpt-live-1"` is accepted only by explicit configuration and refuses
 startup from 2027-06-01 (UTC). Unknown models refuse startup;
 `session_options.model` remains rejected. One value selects the creation request,

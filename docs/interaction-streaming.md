@@ -64,6 +64,10 @@ The adapter also accepts `provider = "gemini"` with the exact endpoint shown in
 `VERBATIM` transcription and disabled automatic activity detection. After setup,
 one manual activity starts; explicit Send ends it. Interim hypotheses replace
 previous text; only a final input transcript after Send can prepare trusted text.
+`model = "gemini-transcribe-live-1"` selects the newer model. A `live-result`
+reader accepts only the models its binding names, and its binding is part of the
+identity of every result it retained. So add another profile with its own reader
+for the newer model; do not edit the binding of the one in use.
 Generated answers, tools and output audio are rejected. Text and binary UTF-8 JSON
 frames share the same event-size bound. Original audio binding, authentication,
 receipt persistence and file-ASR fallback are the existing shared path.

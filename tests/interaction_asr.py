@@ -636,4 +636,33 @@ class OpenAIOriginal(unittest.TestCase):
         self.cfg['streaming_cache_root']=str(self.root/'legacy');self.write_config()
         with self.assertRaisesRegex(asr.RenderError,'no-fallback'):self.run_asr()
 
+class GeminiOriginal(OpenAIOriginal):
+    """The same owner path; only the binding differs."""
+    test_a_result_of_the_installed_release_is_found_under_its_own_job=None
+    def setUp(self):
+        super().setUp()
+        self.cfg.update(provider='gemini',model='gemini-transcribe-1',languages=['es','es-419'])
+        self.write_config()
+        self.enterContext(patch.object(asr,'gemini_recognizer',lambda *a:asr.openai_recognizer(*a)))
+
+    def test_a_binding_replaced_while_it_is_read_never_lends_its_identity(self):
+        from unittest.mock import Mock
+        gemini=self.binding.read_bytes();openai={**self.cfg,'provider':'openai','model':'gpt-transcribe'}
+        self.binding.write_text(json.dumps(openai));before=self.binding.read_bytes()
+        recognizer=Mock();recognizer.transcribe.return_value='Palabras de OpenAI.';read=asr.config
+        def swap(*args):
+            value=read(*args);self.binding.write_bytes(gemini);return value
+        with patch.object(asr,'openai_recognizer',return_value=recognizer),patch.object(asr,'config',swap), \
+             patch.object(asr,'probe_duration',return_value=(1,b'\1\0'*16000)),self.assertRaises(asr.RenderError):self.run_asr()
+        states=[json.loads(p.read_text()) for p in (self.root/'cache').glob('*/state.json')]
+        self.assertEqual([(s['route_sha256'],s['phase']) for s in states],[(asr.digest(before),'unconfirmed')])
+
+    def test_a_binding_names_its_own_model_and_bounded_languages(self):
+        for change in ({'model':'gpt-transcribe'},{'provider':'openai'},{'languages':'es'},{'languages':['spanish language']},{'languages':['es']*9}):
+            with self.subTest(change=change):
+                good=dict(self.cfg);self.cfg={**good,**change};self.write_config()
+                with self.assertRaises(asr.RenderError):asr.config(self.binding)
+                self.cfg=good
+
+
 if __name__=='__main__':unittest.main()

@@ -146,6 +146,15 @@ class GeminiStreamingTranscription(unittest.TestCase):
         self.socket.events.append(value)
         return self.stream.receive()
 
+    def test_a_newer_model_is_chosen_by_name(self):
+        connect=lambda *a,**k:self.socket
+        self.stream=TranscriptionStream(self.endpoint,self.key,connect,provider='gemini',model='gemini-transcribe-live-1')
+        self.assertEqual(self.socket.sent[-1]['setup']['model'],'models/gemini-transcribe-live-1')
+        self.assertEqual(self.stream.model,'gemini-transcribe-live-1')
+        for provider,model in (('gemini','gemini-live-1'),('openai','gemini-transcribe-live-1')):
+            with self.subTest(provider=provider),self.assertRaisesRegex(ValueError,'supported live transcription model'):
+                TranscriptionStream(self.endpoint,self.key,connect,provider=provider,model=model)
+
     def test_manual_transcription_replaces_interim_and_commits_once(self):
         setup = self.socket.sent[0]['setup']
         self.assertEqual(setup['model'], 'models/gemini-3.5-transcribe-live')

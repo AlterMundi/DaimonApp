@@ -33,7 +33,7 @@ from dashboard_io import Receiver
 class Stream:
     opened = []
     def __init__(self,*args,**kwargs):
-        self.selected_provider=kwargs.get('provider','qwen')
+        self.selected_provider=kwargs.get('provider','qwen');self.selected_model=kwargs.get('model')
         self.events=queue.Queue();self.events.put({'type':'ready'})
         self.pcm=b'';self.finished=False;self.closed=False;self.closed_event=threading.Event()
         self.opened.append(self)
@@ -47,7 +47,7 @@ class Stream:
         if value is None:raise TranscriptionUnavailable('closed')
         return value
     def result(self):
-        return {'text':'Final words','final':True,'model':{'openai':'gpt-live-transcribe','gemini':'gemini-3.5-transcribe-live'}.get(self.selected_provider,'qwen-audio-3.0-realtime-plus'),
+        return {'text':'Final words','final':True,'model':{'openai':'gpt-live-transcribe','gemini':self.selected_model or 'gemini-3.5-transcribe-live'}.get(self.selected_provider,'qwen-audio-3.0-realtime-plus'),
                 'pcm_sha256':hashlib.sha256(self.pcm).hexdigest(),
                 'audio_millis':len(self.pcm)*1000//32000}
     def close(self):self.closed=True;self.events.put(None);self.closed_event.set()
@@ -335,9 +335,13 @@ class LiveTranscription(unittest.TestCase):
         self.assertEqual(receipt['text'],'Final words')
         self.assertEqual(self.provider.resumes,[])
 
-    def test_selected_gemini_prepares_exact_original_with_no_dispatch(self):
+    def test_the_newer_gemini_model_is_an_explicit_choice(self):
+        self.test_selected_gemini_prepares_exact_original_with_no_dispatch('gemini-transcribe-live-1')
+
+    def test_selected_gemini_prepares_exact_original_with_no_dispatch(self,model=None):
         self.client.__exit__(None,None,None)
         self.config['streaming_transcription']['provider']='gemini'
+        if model:self.config['streaming_transcription']['model']=model
         self.client=TestClient(create_app(self.config,self.provider,lambda raw,bot:int(raw)),base_url='https://example.test');self.client.__enter__()
         self.client.post('/api/session',json={'init_data':'100'},headers={'origin':'https://example.test'})
         self.client.cookies.set('telecodex_dashboard',self.client.cookies.get('telecodex_dashboard'),path='/')
@@ -350,7 +354,7 @@ class LiveTranscription(unittest.TestCase):
         original=self.root/self.ident;original.write_bytes(wav_bytes(pcm));original.chmod(0o600)
         value=streaming_result({'streaming_cache_root':str(self.root/'prepared')},original,
                                hashlib.sha256(original.read_bytes()).hexdigest())
-        self.assertEqual(value,{'text':'Final words','streaming_model':'gemini-3.5-transcribe-live'})
+        self.assertEqual(value,{'text':'Final words','streaming_model':model or 'gemini-3.5-transcribe-live'})
         self.assertEqual(Stream.opened[0].selected_provider,'gemini')
         self.assertEqual(self.provider.resumes,[])
 

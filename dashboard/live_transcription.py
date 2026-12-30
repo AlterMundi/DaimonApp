@@ -20,7 +20,7 @@ from starlette.websockets import WebSocketDisconnect
 from .voice_admission import admit_voice, admission_failure
 from .private_state import private_directory, read_json, write_json
 from .provider import OwnerControlReplyUnavailable
-from .transcription import TranscriptionStream, TranscriptionUnavailable
+from .transcription import GEMINI_LIVE_MODELS, TranscriptionStream, TranscriptionUnavailable
 from .turn_detection import Detector, DetectionUnavailable, analyze_capture, command as detection_command
 from scripts.speech_render import lock, RenderError
 
@@ -274,13 +274,15 @@ def install(app, config, provider, authorize, origins, *, configuration='streami
     mode=selected.get('mode','prepared')
     if (mode not in ('prepared','captions')
             or selected.get('provider','qwen') not in (('openai',) if openai else ('qwen','gemini'))
-            or set(selected)-({'enabled','endpoint','credential_file','cache_root','mode','provider','transcription_options','turn_detection'} if openai else {'enabled','endpoint','credential_file','cache_root','mode','provider','fallback','turn_detection','native_dialogue','native_activity_mode','native_identity_file','native_voice_name','native_caption_recovery','native_session_seconds','native_provider','native_credential_file'})
+            or set(selected)-({'enabled','endpoint','credential_file','cache_root','mode','provider','transcription_options','turn_detection'} if openai else {'enabled','endpoint','credential_file','cache_root','mode','provider','model','fallback','turn_detection','native_dialogue','native_activity_mode','native_identity_file','native_voice_name','native_caption_recovery','native_session_seconds','native_provider','native_credential_file'})
             or not {'enabled','endpoint','credential_file','cache_root'}<=set(selected)
             or any(not isinstance(selected[k], str) for k in ('endpoint','credential_file','cache_root'))
             or not all(Path(selected[k]).is_absolute() for k in ('credential_file','cache_root'))):
         raise ValueError('Explicit private streaming-transcription binding required')
     if openai and selected['endpoint']!='wss://api.openai.com/v1/realtime?intent=transcription':
         raise ValueError('Select the exact OpenAI transcription-only endpoint')
+    if 'model' in selected and (selected.get('provider')!='gemini' or selected['model'] not in GEMINI_LIVE_MODELS):
+        raise ValueError('Select a supported live transcription model')
     native_provider=selected.get('native_provider','gemini')
     if native_provider not in ('gemini','qwen'):
         raise ValueError('Select a supported native conversation provider')
@@ -423,6 +425,7 @@ def install(app, config, provider, authorize, origins, *, configuration='streami
                         try:
                             value=TranscriptionStream(choice['endpoint'],Path(choice['credential_file']),
                                                       provider=choice.get('provider','qwen'),
+                                                      **({'model':choice['model']} if 'model' in choice else {}),
                                                       **({'transcription_options':choice.get('transcription_options')} if openai else {}))
                         except (OSError,ValueError,TranscriptionUnavailable):
                             if index+1==len(candidates):raise
