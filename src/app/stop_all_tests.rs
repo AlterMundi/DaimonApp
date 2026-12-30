@@ -500,18 +500,19 @@ async fn without_telegram_the_person_orders_it_in_the_app() {
             &app.shared.session_defaults,
         )
         .unwrap();
-    let send = |app: &App, human: bool, n: u8, text: &str| {
+    let give = |app: &App, human: bool, n: u8, text: &str, ago: u64| {
         let binding = (app.shared.store)
             .conversation_request_binding(100, SessionKey::new(100, Some(1)))
             .unwrap()["binding"]
             .clone();
         let id = format!("019b0000-0000-7000-8000-0000000000{n:02}");
-        let body = json!({"binding": binding, "id": id, "text": text});
+        let body = json!({"binding": binding, "id": id, "text": text, "given_ago_ms": ago});
         let verb = if human { "submit-human" } else { "submit" };
         let command = format!("{verb} {body}");
         let app = app.clone();
         async move { conversation_inputs::command_input(&app, 100, &command).await }
     };
+    let send = |app: &App, human: bool, n: u8, text: &str| give(app, human, n, text, 0);
     let shown = || -> Vec<String> {
         let conn = rusqlite::Connection::open(db.path()).unwrap();
         let mut rows = conn
@@ -597,4 +598,18 @@ async fn without_telegram_the_person_orders_it_in_the_app() {
     send(&app, true, 4, "/stop all").await.unwrap();
     let another = flag.pause().unwrap().unwrap();
     assert!(another.holds(crate::engine_flag::now()) && another.id != ended.id);
+    // #1788: one that waited too long to be an order changes nothing and is not
+    // kept, so the same one is a new one when the person gives it; and one that
+    // was taken is answered as ever, however late it comes again.
+    let answers = shown().len();
+    for text in ["/resume all", "/stop all", "/stop all status"] {
+        let late = give(&app, true, 40, text, 30_001).await.unwrap_err();
+        assert!(late.to_string().contains("waited too long"), "{late}");
+    }
+    give(&app, true, 4, "/stop all", 600_000).await.unwrap();
+    assert_eq!(flag.pause().unwrap(), Some(another));
+    assert_eq!(shown().len(), answers);
+    give(&app, true, 40, "/resume all", 30_000).await.unwrap();
+    let over = flag.pause().unwrap().unwrap();
+    assert!(!over.holds(crate::engine_flag::now()));
 }

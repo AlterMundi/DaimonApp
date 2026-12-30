@@ -614,14 +614,11 @@ async fn what_they_wrote_is_closed_only_once_they_were_told() {
     assert!(driver.held(100).unwrap().is_empty());
 }
 
-/// The general, too, with the files of the message as the new engine reads them.
-#[tokio::test]
-async fn a_message_from_the_app_begins_the_move_of_the_general() {
-    let (mut app, _db, dir, mut driver) = general_on(Engine::Old);
-    with_door(&mut app, &dir, false);
+/// A file of a message of the app, as the Gateway keeps it.
+fn kept_file(app: &App, dir: &TempDir) -> crate::files::FileReference {
     let download = dir.path().join("plan.pdf");
     std::fs::write(&download, b"%PDF-1.4\nfixture\n%%EOF").unwrap();
-    let file = crate::files::retain_downloads(
+    crate::files::retain_downloads(
         &app.shared.config.db_path,
         &[crate::models::LocalAttachment {
             path: download,
@@ -632,7 +629,15 @@ async fn a_message_from_the_app_begins_the_move_of_the_general() {
         }],
     )
     .unwrap()
-    .remove(0);
+    .remove(0)
+}
+
+/// The general, too, with the files of the message as the new engine reads them.
+#[tokio::test]
+async fn a_message_from_the_app_begins_the_move_of_the_general() {
+    let (mut app, _db, dir, mut driver) = general_on(Engine::Old);
+    with_door(&mut app, &dir, false);
+    let file = kept_file(&app, &dir);
     driver.may_move(&[key(A)], now() + 60_000).unwrap();
     let id = uuid::Uuid::now_v7().to_string();
     let request =
@@ -646,6 +651,50 @@ async fn a_message_from_the_app_begins_the_move_of_the_general() {
         panic!("not journaled once");
     };
     assert_eq!(item.payload["files"][0]["name"], "plan.pdf");
+}
+
+/// SabioAstra on #1788: what comes with a file is content, whatever it says and
+/// whoever has the general by then. It waits in the journal with its file: words
+/// alone would be an order there.
+#[tokio::test]
+async fn words_like_an_order_keep_their_file_when_they_wait_in_the_journal() {
+    for asleep in [false, true] {
+        let (mut app, _db, dir, mut driver) = general_on(Engine::Old);
+        with_door(&mut app, &dir, true);
+        let file = kept_file(&app, &dir);
+        if asleep {
+            let shared = Arc::get_mut(&mut app.shared).unwrap();
+            shared.engine_flag = EngineFlag::open(Some(&EngineFlagConfig {
+                store: dir.path().join("flag.sqlite"),
+                topics: vec!["*".into()],
+                cross_engine: false,
+                doors: Default::default(),
+                new_topic_door: None,
+                old_engine_off: true,
+                global_stop: None,
+            }))
+            .unwrap()
+            .into();
+        } else {
+            driver.begin(&key(A), Engine::New, now(), 60_000).unwrap();
+        }
+        let id = uuid::Uuid::now_v7().to_string();
+        let request = json!({"binding": page_binding(&app), "id": id, "text": "/interrupt",
+            "files": [file], "given_ago_ms": 60_000});
+        let answer = conversation_inputs::command_input(&app, 100, &format!("submit {request}"))
+            .await
+            .unwrap();
+        assert_eq!(answer["phase"], "journaled", "{answer}");
+        let [item] = &driver.journal(&key(A)).unwrap()[..] else {
+            panic!("not journaled once");
+        };
+        assert_eq!(item.kind, IngressKind::Human);
+        assert_eq!(
+            item.payload["files"][0]["name"], "plan.pdf",
+            "asleep: {asleep}"
+        );
+        assert!(item.payload["files"][0]["sha256"].is_string());
+    }
 }
 
 /// The new engine, which numbers some topics too, is told the last one of this

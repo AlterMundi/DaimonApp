@@ -1629,9 +1629,10 @@ class Provider:
         return value
 
     def conversation_input_submit(self, body, *, private_host_access=False):
-        if not isinstance(body, dict) or not {'binding','id','text'} <= set(body) or set(body)-{'binding','id','text','reply','visual','playback','files','target','client'}:
+        if not isinstance(body, dict) or not {'binding','id','text'} <= set(body) or set(body)-{'binding','id','text','reply','visual','playback','files','target','client','given_ago_ms'}:
             raise ValueError('Select the conversation and provide one original message')
         self.check_client(body.get('client'))
+        self.check_given_ago(body)
         if 'target' in body and (body['target'] != 'claude'
                 or set(body) & {'reply', 'visual', 'playback', 'files'}):
             raise ValueError('Claude currently accepts plain text')
@@ -1668,6 +1669,13 @@ class Provider:
 
     CLIENT_SURFACES = ('telegram', 'daimonapp', 'daimonapp-web', 'holodeck', 'voice')
     CLIENT_DEVICES = ('phone', 'tablet', 'desktop', 'headset')
+
+    LONGEST_AGO = 10 ** 15
+
+    def check_given_ago(self, original):
+        """How long ago the person gave it. The Gateway decides what that means."""
+        if 'given_ago_ms' in original and (type(original['given_ago_ms']) is not int or not 0 <= original['given_ago_ms'] <= 2 * self.LONGEST_AGO):
+            raise ValueError('Say in milliseconds how long ago it was given')
 
     def check_client(self, value):
         """Client surface and device class reported with an original (context, not authority)."""
@@ -1905,7 +1913,7 @@ class Provider:
     def conversation_voice_submit(self, metadata, data, *, foreground_dialogue=None,
                                   defer_foreground=False, paired=False):
         import re
-        if not isinstance(metadata,dict) or not {'binding','id','audio_sha256','mime'} <= set(metadata) or set(metadata)-{'binding','id','audio_sha256','mime','reply','visual','playback','capture_questions','files','capture_stop','transcription_profile','avatar_interrupt','client'}:
+        if not isinstance(metadata,dict) or not {'binding','id','audio_sha256','mime'} <= set(metadata) or set(metadata)-{'binding','id','audio_sha256','mime','reply','visual','playback','capture_questions','files','capture_stop','transcription_profile','avatar_interrupt','client','given_ago_ms'}:
             raise ValueError('Select one original voice recording')
         if metadata.get('transcription_profile') not in (None,'openai','previous','openai-live','previous-live'):
             raise ValueError('Unknown transcription profile; no fallback')
@@ -1923,6 +1931,7 @@ class Provider:
         if defer_foreground:metadata={**metadata,'defer_foreground':True}
         if metadata.get('capture_stop') not in (None,'duration_limit','audio_flush_unconfirmed'):raise ValueError('Invalid recording stop reason')
         self.check_client(metadata.get('client'))
+        self.check_given_ago(metadata)
         self.check_reply(metadata.get('reply'))
         self.check_playback(metadata.get('playback'))
         self.check_capture_questions(metadata.get('capture_questions'))

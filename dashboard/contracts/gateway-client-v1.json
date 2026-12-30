@@ -627,6 +627,15 @@
             "null"
           ]
         },
+        "given_ago_ms": {
+          "description": "How long ago the person gave it, in milliseconds, by the steady clock of\ntheir device, when the request was written. The Gateway adds what the\nrequest took to come in, and what is late is not an order. [`Client`]\nwrites it from the press that a submission asks for.\n\n[`Client`]: crate::Client",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "id": {
           "$ref": "#/$defs/original",
           "description": "Its identity. The same one with the same words is the same original."

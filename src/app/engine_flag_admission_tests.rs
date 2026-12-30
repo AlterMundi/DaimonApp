@@ -2246,6 +2246,82 @@ async fn a_message_routed_to_a_new_core_topic_says_what_it_was_written_with() {
     assert_eq!(item.payload["client"], said, "{:?}", item.payload);
 }
 
+/// #1788: what waited never acts as an order. It is refused before anything is
+/// read in it, and nothing is kept; what was taken in time is answered as ever
+/// when it comes again, however late.
+#[tokio::test]
+async fn what_waited_too_long_to_be_an_order_is_refused_and_nothing_is_kept() {
+    let (app, _db, _dir, driver) = general_on(Engine::New);
+    let give = |id: &str, text: &str, ago: Value| {
+        let mut request = json!({"binding": page_binding(&app), "id": id, "text": text});
+        if !ago.is_null() {
+            request["given_ago_ms"] = ago;
+        }
+        format!("submit {request}")
+    };
+    let new = || uuid::Uuid::now_v7().to_string();
+    // An order, a command, a word that is one in its place, and any other.
+    for text in [
+        "para ya",
+        "/stop",
+        "/resume",
+        "/goal pause",
+        "/status",
+        "dale",
+    ] {
+        let error =
+            conversation_inputs::command_input(&app, 100, &give(&new(), text, json!(30_001)))
+                .await
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("waited too long"), "{text}: {error}");
+    }
+    assert!(driver.journal(&key(A)).unwrap().is_empty());
+    // Not a number of milliseconds: refused, and not taken as just given.
+    for wrong in [json!(-1), json!("1"), json!(1.5)] {
+        let sent = give(&new(), "dale", wrong);
+        assert!(
+            conversation_inputs::command_input(&app, 100, &sent)
+                .await
+                .is_err()
+        );
+    }
+    // In time, or by a client that does not say it: as ever, and once.
+    for (text, ago) in [
+        ("para ya", json!(30_000)),
+        ("dale", json!(0)),
+        ("/stop", Value::Null),
+    ] {
+        let id = new();
+        let before = driver.journal(&key(A)).unwrap().len();
+        for ago in [ago, json!(600_000)] {
+            let answer = conversation_inputs::command_input(&app, 100, &give(&id, text, ago)).await;
+            assert_eq!(answer.unwrap()["phase"], "journaled", "{text}");
+        }
+        assert_eq!(driver.journal(&key(A)).unwrap().len(), before + 1, "{text}");
+    }
+}
+
+/// #1788: the moment is looked at when it comes in, once. What was accepted and
+/// is applied later, as when the general is on its way from one engine to the
+/// other, enters.
+#[tokio::test]
+async fn what_was_accepted_in_time_enters_whenever_it_is_applied() {
+    let (app, _db, _dir, _driver) = general_on(Engine::Old);
+    let id = uuid::Uuid::now_v7().to_string();
+    let request = json!({"binding": page_binding(&app), "id": id, "text": "dale",
+        "given_ago_ms": 3_600_000});
+    let command = format!("submit {request}");
+    let submit = || conversation_inputs::command_input(&app, 100, &command);
+    assert!(submit().await.is_err());
+    let read = || app.shared.store.conversation_input_read(100, A, &id);
+    assert!(read().is_err());
+    crate::engine_flag::applying(A, submit()).await.unwrap();
+    assert_eq!(read().unwrap().text, "dale");
+    // This engine has it now: sent again, it is answered from there.
+    submit().await.unwrap();
+}
+
 /// A voice capture's transcript: voice, with the device its client said.
 #[tokio::test]
 async fn a_voice_capture_for_the_new_core_says_what_it_was_spoken_into() {
@@ -2267,6 +2343,7 @@ async fn a_voice_capture_for_the_new_core_says_what_it_was_spoken_into() {
         input.voice = Some(crate::store::ConversationVoice {
             transcription_profile: None,
             avatar_interrupt: None,
+            late: None,
             preserve_original: None,
             audio_sha256: "b".repeat(64),
             mime: "audio/webm".into(),

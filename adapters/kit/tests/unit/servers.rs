@@ -555,6 +555,18 @@ fn the_standing_text_follows_the_final_offer() {
     assert!(theirs.curates());
     assert_eq!(composer.standing(&theirs), text);
 
+    // The report says what the harness's own definition limits, and only there.
+    let limit = serde_json::json!(["read"]);
+    theirs.kept_with("dmk", "enabled_tools", &limit);
+    theirs.kept_with("dmk", "disabled_tools", &serde_json::Value::Null);
+    let said = |offer: &Offer| offer.report.iter().find(|e| e["name"] == "dmk").cloned();
+    let entry = said(&theirs).unwrap();
+    assert_eq!(entry["enabled_tools"], limit);
+    assert!(entry.get("disabled_tools").is_none());
+    let mut ours = offer();
+    ours.kept_with("dmk", "enabled_tools", &limit);
+    assert!(said(&ours).unwrap().get("enabled_tools").is_none());
+
     let mut recall_taken = offer();
     recall_taken.leave_out("dmk", "taken");
     assert!(

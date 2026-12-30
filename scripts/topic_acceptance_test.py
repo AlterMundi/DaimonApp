@@ -312,6 +312,7 @@ class Report(unittest.TestCase):
         self.db.execute("INSERT INTO turns(session_id, execution_harness, native_thread_id) VALUES(1, 'claude', 'one')")
         servers = self.dir / 'mcp.json'
         servers.write_text(json.dumps({'servers': [{'name': 'dmk'}]}))
+        self.entry['conversation']['harness'] = 'claude'
         self.entry['adapter'] = {'mcp_servers': str(servers)}
         file, no = self.dir / 'one.jsonl', 'Incompatible auth server: does not support dynamic client registration'
 
@@ -365,6 +366,7 @@ class Report(unittest.TestCase):
         (self.dir / 'topics.json').write_text('{}')
         servers = self.dir / 'mcp.json'
         servers.write_text(json.dumps({'servers': [{'name': 'dmk'}, {'name': 'matrix_foundation'}]}))
+        self.entry['conversation']['harness'] = 'claude'
         self.entry['adapter'] = {'mcp_servers': str(servers)}
 
         def put(where, logs, written=None):
@@ -424,6 +426,7 @@ class Report(unittest.TestCase):
         (self.dir / 'topics.json').write_text('{}')
         servers = self.dir / 'mcp.json'
         servers.write_text(json.dumps({'servers': [{'name': 'dmk'}]}))
+        self.entry['conversation']['harness'] = 'claude'
         self.entry['adapter'] = {'mcp_servers': str(servers)}
 
         def judge(*kept):
@@ -562,6 +565,7 @@ class Report(unittest.TestCase):
         self.db.execute(add, ('claude', None))
         servers = self.dir / 'mcp.json'
         servers.write_text(json.dumps({'servers': [{'name': 'dmk'}]}))
+        self.entry['conversation']['harness'] = 'claude'
         self.entry['adapter'] = {'mcp_servers': str(servers)}
         self.wanted['rows'].append({'used': ['mcp:home'], 'settings': ['mcp_servers'], 'surfaces': {}})
         paths = {n: self.dir / f'{n}.jsonl' for n in ('console', 'worker')}
@@ -590,6 +594,7 @@ class Report(unittest.TestCase):
         self.db.execute("INSERT INTO turns(session_id, execution_harness) VALUES(1, 'antigravity')")
         servers = self.dir / 'mcp.json'
         servers.write_text(json.dumps({'servers': [{'name': 'home'}, {'name': 'dmk'}]}))
+        self.entry['conversation']['harness'] = 'antigravity'
         self.entry['adapter'] = {'mcp_servers': str(servers)}
         self.wanted['rows'].append({'used': ['mcp:home'], 'settings': [], 'surfaces': {}})
         r = self.make()
@@ -612,6 +617,7 @@ class Report(unittest.TestCase):
         self.gateway.write_text(before + route)
         servers = self.dir / 'mcp.json'
         servers.write_text(json.dumps({'servers': [{'name': n} for n in ('drive', 'dmk', 'matrix_chat', 'matrix_foundation')]}))
+        self.entry['conversation']['harness'] = 'antigravity'
         self.entry['adapter'] = {'mcp_servers': str(servers)}
 
         def judge():
@@ -667,6 +673,7 @@ class Report(unittest.TestCase):
         self.db.execute("INSERT INTO turns(session_id, execution_harness, native_thread_id, status) VALUES(1, 'codex', 'c', 'failed')")
         self.db.execute("INSERT INTO turns(session_id, execution_harness, native_thread_id) VALUES(1, 'goose', 'n')")
         before = self.gateway.read_text()
+        self.entry['conversation']['harness'] = 'reference'  # as the one that serves the canary: it starts no server
 
         def judge(command, slot='goose'):
             self.gateway.write_text(f'{before}[interaction.{slot}_foreground]\nworker_command = {json.dumps(command)}\n')
@@ -677,18 +684,17 @@ class Report(unittest.TestCase):
         self.assertEqual(judge(real), ([], True, 'never'), 'and its entry has no list')
         self.assertEqual(judge(['python3.13', echo]), ([], True, 'never'))
         # Any other command of that slot, or the echo in the slot of another harness, is not that.
-        held = (['home', 'mail', f'{report.UNKNOWN}the own list of goose'], False, 'had')
+        held = ([f'{report.UNKNOWN}the own list of reference'], False, 'had')
         for command in (['goose', 'acp'], ['/usr/bin/python3', '-B', '/r/canary_worker.py'], ['goose', echo], [*real, '--profile'],
                         ['/usr/bin/python3', '/r/other.py', echo], [echo], [], 'python3'):
             self.assertEqual(judge(command), held, command)
         self.assertEqual(judge(real, 'qwen'), held)
         # Once Codex answered there, or said something, or is what it has now, its servers count.
-        codex = (['home', 'mail'], False, 'had')
         for change, back in (("UPDATE turns SET status = 'completed' WHERE id = 1", "UPDATE turns SET status = 'failed' WHERE id = 1"),
                              ("UPDATE turns SET assistant_text = 'a' WHERE id = 1", 'UPDATE turns SET assistant_text = NULL WHERE id = 1'),
                              ("INSERT INTO new_topic_harness VALUES(1, 'codex')", 'DELETE FROM new_topic_harness')):
             self.db.execute(change)
-            self.assertEqual(judge(real), codex, change)
+            self.assertEqual(judge(real), held, change)
             self.db.execute(back)
         self.assertEqual(judge(real), ([], True, 'never'))
         # One of a real harness that was in that slot before has its scope: what it had is not known.
@@ -698,19 +704,98 @@ class Report(unittest.TestCase):
         self.assertEqual(judge(real), held, 'nor when the echo came after it')
         # The same in a slot whose harness has a profile, which the echo has not.
         self.db.execute("UPDATE turns SET execution_harness = 'muse' WHERE execution_harness = 'goose'")
-        self.assertEqual(judge(real, 'muse')[0][-1], f'{report.UNKNOWN}the own list of muse')
+        self.assertEqual(judge(real, 'muse'), held)
         self.db.execute('DELETE FROM turns WHERE id = 9')
         self.assertEqual(judge(real, 'muse'), ([], True, 'never'))
+        # Whatever answered before, an entry of Codex has the servers of Codex to keep.
+        self.entry['conversation']['harness'] = 'codex'
+        self.assertEqual(judge(real, 'muse'), (['home', 'mail'], False, 'had'))
         # Any other topic needs a list.
         self.db.execute('DELETE FROM turns')
         self.assertFalse(judge(real)[1])
 
+    def test_the_servers_asked_for_are_those_of_the_harness_of_the_entry(self):
+        """Codex has `pallyy`, and the owner's Claude has `cad`. The entry's list has neither."""
+        (self.dir / 'codex/config.toml').write_text('[mcp_servers.pallyy]\nurl = "https://p.example/mcp"\n')
+        self.owner.write_text(json.dumps({'mcpServers': {'cad': {}}}))
+        (self.dir / 'topics.json').write_text('{}')
+        servers, quiet = self.dir / 'mcp.json', self.dir / 'one.jsonl'
+        servers.write_text(json.dumps({'servers': [{'name': 'dmk'}]}))
+        quiet.write_text(json.dumps({'message': {'content': [{'type': 'tool_use', 'name': 'mcp__mail__send'}]}}))
+        self.entry['adapter'] = {'mcp_servers': str(servers)}
+
+        def judge(harness, *turns, **more):
+            self.db.execute('DELETE FROM turns')
+            self.db.executemany("INSERT INTO turns(session_id, execution_harness, native_thread_id) VALUES(1, ?, ?)", turns)
+            self.entry['conversation']['harness'] = harness
+            r = self.make(**{'sessions': [quiet] if ('claude', 'one') in turns else [], **more})
+            return r['mcp_servers']['lost'], r['settings']['mcp_servers'], r['mcp_servers']['elsewhere']
+        codex, claude = ('codex', 'c'), ('claude', 'one')
+        # What the harness of its entry has today is asked for, whatever it ran on, and also if it never ran.
+        self.assertEqual(judge('codex'), (['pallyy'], False, {}))
+        self.assertEqual(judge('claude'), (['cad'], False, {}))
+        self.assertEqual(judge('codex', codex), (['pallyy'], False, {}))
+        self.assertEqual(judge('codex', claude), (['pallyy'], False, {'claude': ['cad', 'mail']}))
+        self.assertEqual(judge('codex', codex, claude), (['pallyy'], False, {'claude': ['cad', 'mail']}))
+        self.assertEqual(judge('claude', codex, claude), (['cad', 'mail'], False, {'codex': ['pallyy']}))
+        # With those, what it had in the other one is named and holds nothing.
+        servers.write_text(json.dumps({'servers': [{'name': n} for n in ('dmk', 'cad', 'mail')]}))
+        self.assertEqual(judge('claude', codex, claude), ([], True, {'codex': ['pallyy']}))
+        self.assertEqual(judge('claude', claude, codex), ([], True, {'codex': ['pallyy']}), 'also where its last turn was there')
+        servers.write_text(json.dumps({'servers': [{'name': 'pallyy'}]}))
+        self.assertEqual(judge('codex', claude), ([], True, {'claude': ['cad', 'mail']}))
+        # A session of Claude that nobody can read holds only one that goes on in Claude.
+        unread = f'{report.UNKNOWN}the claude session one, not given with --session'
+        self.assertEqual(judge('codex', claude, sessions=[]), ([], True, {'claude': ['cad', unread]}))
+        self.assertEqual(self.make()['home_publisher']['old_engine'], 'unknown', 'whether it ever had one is another question')
+        self.assertEqual(judge('claude', claude, sessions=[])[:2], (['cad', unread], False))
+        # One that both have is of the one it goes on in.
+        (self.dir / 'codex/config.toml').write_text('[mcp_servers.pallyy]\nurl = "https://p.example/mcp"\n[mcp_servers.cad]\ncommand = "c"\n')
+        servers.write_text(json.dumps({'servers': [{'name': 'dmk'}]}))
+        self.assertEqual(judge('claude', codex, claude), (['cad', 'mail'], False, {'codex': ['pallyy']}))
+        # One of which the old store has nothing at all has the servers of the owner's Claude.
+        self.db.execute('DELETE FROM sessions WHERE id = 1')
+        self.assertEqual(judge('claude'), (['cad'], False, {}))
+        self.db.execute('INSERT INTO sessions VALUES(1, 100, 8, 100, NULL)')
+        # Nor does what cannot be read of the other one.
+        servers.write_text(json.dumps({'servers': [{'name': n} for n in ('pallyy', 'cad')]}))
+        self.owner.unlink()
+        self.assertEqual(judge('codex', claude), ([], True, {'claude': ['mail', f'{report.UNKNOWN}the configuration of claude']}))
+        # One that is born had nothing.
+        servers.write_text(json.dumps({'servers': [{'name': 'drive'}]}))
+        for given_to in ('birth', 'common'):
+            self.assertEqual(judge('codex', given_to=given_to), ([], True, {}), given_to)
+
+    def test_what_the_topic_it_replaces_had_is_kept_whatever_the_harness(self):
+        (self.dir / 'codex/config.toml').write_text('[mcp_servers.pallyy]\nurl = "https://p.example/mcp"\n')
+        self.db.execute("INSERT INTO turns(session_id, execution_harness, native_thread_id) VALUES(2, 'codex', 'c')")
+        servers = self.dir / 'mcp.json'
+        servers.write_text(json.dumps({'servers': [{'name': 'dmk'}]}))
+        self.entry.update(conversation={'id': '100:8', 'harness': 'claude'}, adapter={'mcp_servers': str(servers)})
+        self.assertEqual([self.make(**m)['mcp_servers']['lost'] for m in ({}, {'replaces': '100:9'})], [[], ['pallyy']])
+        # What a session of Claude called too: a transcript does not say of which of the two it is.
+        self.db.execute("UPDATE turns SET execution_harness = 'claude', native_thread_id = 'one'")
+        (self.dir / 'topics.json').write_text('{}')
+        (self.dir / 'one.jsonl').write_text(json.dumps({'message': {'content': [{'type': 'tool_use', 'name': 'mcp__mail__send'}]}}))
+        servers.write_text(json.dumps({'servers': [{'name': n} for n in ('dmk', 'pallyy', 'cad')]}))
+        self.entry['conversation']['harness'] = 'codex'
+        self.assertEqual(self.make(replaces='100:9', sessions=[self.dir / 'one.jsonl'])['mcp_servers']['lost'], ['mail'])
+
     def test_a_host_with_no_codex_configuration_cannot_say_what_codex_had(self):
         (self.dir / 'codex/config.toml').unlink()
-        self.assertEqual(self.make()['mcp_servers']['lost'], [], 'a topic that never ran Codex is not held')
-        self.db.execute("INSERT INTO turns(session_id, execution_harness) VALUES(1, 'codex')")
-        r = self.make()
-        self.assertEqual((r['settings']['mcp_servers'], r['mcp_servers']['lost']), (False, ['unreadable: the Codex configuration of this host']))
+        servers = self.dir / 'mcp.json'
+        servers.write_text(json.dumps({'servers': [{'name': 'dmk'}]}))
+        self.entry['adapter'] = {'mcp_servers': str(servers)}
+        unread = ['unreadable: the Codex configuration of this host']
+        for ran in (False, True):
+            if ran:
+                self.db.execute("INSERT INTO turns(session_id, execution_harness) VALUES(1, 'codex')")
+            self.entry['conversation']['harness'] = 'codex'
+            r = self.make()
+            self.assertEqual((r['settings']['mcp_servers'], r['mcp_servers']['lost']), (False, unread))
+            self.entry['conversation']['harness'] = 'claude'  # it only had it before, if it did
+            r = self.make()
+            self.assertEqual((r['settings']['mcp_servers'], r['mcp_servers']['lost'], r['mcp_servers']['elsewhere']), (True, [], {'codex': unread} if ran else {}))
 
     def test_a_word_is_a_message_the_person_wrote(self):
         mine, theirs = self.say(topic=9, text='x'), self.say(who=7, text='x')

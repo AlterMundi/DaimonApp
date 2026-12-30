@@ -130,6 +130,7 @@ pub(super) async fn handle(
                 let voice = crate::store::ConversationVoice {
                     transcription_profile: None,
                     avatar_interrupt: None,
+                    late: None,
                     preserve_original: None,
                     audio_sha256: proof.audio_sha256.clone(),
                     mime: "audio/ogg".into(),

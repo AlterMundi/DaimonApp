@@ -7,7 +7,8 @@ DRAFT is the open-topic.json as it would be, with its `moves` (move_topic.py); i
 to come: daimon-engine-flag, daimon-entry and telecodex, of one commit. `gateway_program` in DRAFT is what exports, if not that telecodex. One line for each Topic, with its thread only and no text of anybody:
 
   passes       it would get leave
-  why, lacks   why it would not, and the rows of the catalog that its report lacks, with the use that asks for each. servers_lost: what `mcp-per-topic` is about
+  why, lacks   why it would not, and the rows of the catalog that its report lacks, with the use that asks for each. servers_lost: what `mcp-per-topic` is about,
+               and servers_elsewhere: what it had in a harness that is not the one of its entry, by harness: named, and held by none
   goals        whose they are and in what state, never what they say. goal_off: its next message would take off one that is at work.
                goal_at_work, at the end, has every Topic with one, also of those that stay
 
@@ -48,7 +49,7 @@ class Host(open_topic.Host):
         super().__init__({**conf, 'disk_gb': 1})  # of the exports it deletes at once
         self.live, self.binaries, self.work = self.entry['flag_store'], binaries, work
         self.wanted = gate.flag(binaries / 'daimon-engine-flag')[1]
-        self.lost, self.doors = [], {'on': True, 'gateway': True}
+        self.lost, self.elsewhere, self.doors = [], {}, {'on': True, 'gateway': True}
 
     def flagged(self, what, *args):
         if what == 'owners':
@@ -73,7 +74,7 @@ class Host(open_topic.Host):
         try:
             made = gate.make(key, gate.read_entry(entry), self.conf['old_store'], self.conf['gateway'], self.wanted, self.wanted, sessions=sessions, new_topics=self.doors, mcp_logs=logs)
             open_topic.private(out, json.dumps(made))
-            self.lost = made['mcp_servers']['lost']
+            self.lost, self.elsewhere = made['mcp_servers']['lost'], made['mcp_servers']['elsewhere']
             code, said = gate.judge(self.binaries / 'daimon-engine-flag', key, out, None, None)
         except (ValueError, KeyError) as e:
             code, said = 1, {'error': f'no report: {e}'}
@@ -168,7 +169,7 @@ class Dry(Moves):
 
     def said(self, key, title):
         at = self.work / key.split(':')[1]
-        self.host.lost, self.lacked = [], None
+        self.host.lost, self.host.elsewhere, self.lacked = [], {}, None
         self.measure(key, title)
         v, held = self.verdict(key), self.excluded(key)
         lacks = re.findall(r'^- (\S+) \(used: ([^)]*)\)', v['why'] or '', re.M)
@@ -185,7 +186,7 @@ class Dry(Moves):
         for path in at.iterdir():
             path.unlink()
         goals, passes = v.get('goals') or [], v['moves'] and not held
-        return {'topic': key.split(':')[1], 'passes': passes, 'why': why, 'lacks': {row: used for row, used in lacks}, 'servers_lost': self.host.lost, 'seconds': v['seconds'], 'harness': v.get('harness'), 'class': v.get('class'), 'goals': goals, 'earlier_goals': v.get('earlier_goals'), 'earlier_goals_unread': v.get('earlier_goals_unread'), 'left': v.get('left'), 'last_exchange': v.get('last_exchange'), 'exports': self.lacked is not None, 'missing': self.lacked,
+        return {'topic': key.split(':')[1], 'passes': passes, 'why': why, 'lacks': {row: used for row, used in lacks}, 'servers_lost': self.host.lost, 'servers_elsewhere': self.host.elsewhere, 'seconds': v['seconds'], 'harness': v.get('harness'), 'class': v.get('class'), 'goals': goals, 'earlier_goals': v.get('earlier_goals'), 'earlier_goals_unread': v.get('earlier_goals_unread'), 'left': v.get('left'), 'last_exchange': v.get('last_exchange'), 'exports': self.lacked is not None, 'missing': self.lacked,
                 # It ends with its next message, or would if the rest did not hold it.
                 'goal_off': passes and any(g['status'] == 'active' for g in goals)}
 
