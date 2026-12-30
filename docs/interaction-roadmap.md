@@ -45,6 +45,13 @@ says something later in it from any place; reading it elsewhere without answerin
 nothing. It is built when a person who uses two clients is bothered by old notices, or when
 the web moves to the same contract, whichever comes first.
 
+**Gap, known and not a commitment (DaimonApp, in #1787, with Rewrite's word where it touches
+`routing.rs`):** an original does not say when the person gave it, or that it waited. The Gateway
+reads Stop in ordinary words, so a message that waited for a connection could stop a later turn.
+Until the original carries that fact, and the Gateway never takes one that waited for a control,
+the native app sends only when the person presses: what could not go says "not sent" and goes with
+another press. With it, messages can wait again, and Telegram and the web gain the same.
+
 ## One release for every Topic —25December2026
 
 The Topics of the new core are updated together: one pointer names the release
