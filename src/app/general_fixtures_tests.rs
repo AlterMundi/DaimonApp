@@ -63,7 +63,16 @@ if script is not None:
     review = re.search(r'"after_review":\{"arguments":\{"return_id":"([^"]+)","revision":"([^"]+)"', first["text"])
     if review:
         memo["RETURN"], memo["REVISION"] = review.group(1), review.group(2)
-    for call, (operation, arguments) in enumerate(script, 1):
+    call = 0
+    for operation, arguments in script:
+        # Not a call: the script goes on once the round of a goal is held.
+        if operation == "until_goal_held":
+            limit = time.time() + 60
+            while not os.path.exists(os.path.join(state, "goal-held")):
+                assert time.time() < limit, "no round of a goal is held"
+                time.sleep(0.05)
+            continue
+        call += 1
         text = json.dumps(arguments)
         for k, v in raw.items():
             text = text.replace('"$' + k + '"', v)
@@ -103,6 +112,7 @@ while os.path.exists(os.path.join(state, "hang")):
 while first["humanOriginal"] and os.path.exists(os.path.join(state, "hold")):
     time.sleep(0.05)
 while first.get("nativeGoalCommand") and os.path.exists(os.path.join(state, "hold-goal")):
+    open(os.path.join(state, "goal-held"), "w").close()
     time.sleep(0.05)
 answer = "Reviewed: " + first["text"][:60]
 # While `declare` exists, a routed handoff is answered as complete.
@@ -2370,7 +2380,9 @@ async fn claude_general_runs_goal_controls_of_claude_topics() {
     };
     // The topic's own round waits, and only this turn follows the script: what
     // the round returns is a later input to the general, which would change the
-    // revision of its goal between an inspection and its control.
+    // revision of its goal between an inspection and its control. That round is
+    // with its worker before the topic is inspected again: its way there is part
+    // of the revision too.
     flag(&fixture.path("hold-goal"), true);
     fixture.script(json!({"when":"Set the release goal","calls":[
         ["inputs", {}],
@@ -2381,6 +2393,7 @@ async fn claude_general_runs_goal_controls_of_claude_topics() {
         ["goal_status", {"id":"$CONTROL"}],
         ["goal_execute", {"id":"$CONTROL"}],
         ["goal_execute", {"id":"$CONTROL"}],
+        ["until_goal_held", {}],
         ["goal_inspect", {"selector":"t5"}],
         control("clear"),
         control("resume"),
