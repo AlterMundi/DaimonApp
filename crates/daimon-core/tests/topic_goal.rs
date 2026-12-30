@@ -1080,7 +1080,10 @@ fn without_telegram_a_goal_that_nobody_wrote_to_gives_its_answers_in_the_app() {
         }
         take_in(&mut p.s, "a", 1, &set("ship it"), alpha(), None);
         let had = p.s.obs().deliveries.len();
-        let turn = p.s.take_core_continuation(&p.sid).unwrap();
+        // After a turn, the time that the hook of its harness has to ask first.
+        p.s.advance(2_000);
+        let turn = p.s.take_core_continuation(&p.sid);
+        let turn = turn.unwrap_or_else(|| panic!("written: {written}, {:?}", p.s.sent));
         let file = place::file_at(&p.ws().join("report.txt"), b"a report");
         p.s.outcome(
             &p.sid,
@@ -1096,7 +1099,7 @@ fn without_telegram_a_goal_that_nobody_wrote_to_gives_its_answers_in_the_app() {
             } else {
                 Surface::Web
             },
-            conversation: if written { "a" } else { "100:1" }.into(),
+            conversation: if written { "a@Telegram" } else { "100:1" }.into(),
             message: None,
         };
         assert_eq!(
