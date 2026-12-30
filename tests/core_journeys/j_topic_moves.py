@@ -2033,9 +2033,9 @@ def goes_back(h, *threads):
 
 
 def old_opener(x, h, *threads):
-    """The program of an earlier release opens the Topics for some ticks, over the ones that sleep. (whether it enrolled them)"""
+    """The program of an earlier release opens the Topics for some ticks, over the ones that sleep: all that it does is to enrol them."""
     if not PREVIOUS:
-        return None
+        return
     scripts, look = h.releases / 'core-one/scripts/topic', lambda: [(move_of(h, t), h.record(f't{t}'), h.running(f't{t}'), its_turns(h, t), posts(x, t)) for t in threads]
     was = look()
     aside = scripts.rename(scripts.with_name('topic-of-now'))
@@ -2049,8 +2049,7 @@ def old_opener(x, h, *threads):
         time.sleep(4)
         shutil.rmtree(scripts)
         aside.rename(scripts)
-    assert look() == was, (was, look())
-    return found
+    assert look() == was and all(found), (found, was, look())  # it enrolled them, and nothing else changed
 
 
 def v46():
@@ -2090,7 +2089,7 @@ def v46():
                   'open': old_open(x, 60), 'runs': [h.running(f't{t}') for t in (60, 61, 62)], 'owner': [cli(x.store, 'owner', f'{x.chat}:{t}')['engine'] for t in (60, 61, 62)],
                   'memory': [sorted(sueno['asleep']), 'daimon-t6' in h.profile.read_text(), woke(h, 60, 61, 62)], 'goals': [x.j.goals.get(g) for g, in x.j.row('SELECT codex_thread_id FROM sessions WHERE thread_id IN (60, 61)')],
                   'mode': oct(report_.stat().st_mode & 0o777), 'report': [t in words for t in ('Plant every tree', 'Prune the plum', 'Water the roses', 'Tie up the vine', 'Count the trees', 'Cut the hedge', 'Paint the fence')],
-                  'counts_only': [t in json.dumps(status) for t in ('Garden', f'{x.chat}:60', 'tree')], 'seed': [t in seed for t in ('OLD REQUESTS THAT WERE NOT CARRIED OUT', 'Count the trees', 'Cut the hedge', '<<< NOT TOLD TO THE PERSON YET')]}
+                  'counts_only': [t in json.dumps(status) for t in ('Garden', f'{x.chat}:60', 'tree')], 'seed': [t in seed for t in ('OLD REQUESTS THAT WERE NOT CARRIED OUT', 'Count the trees', 'Cut the hedge', 'by the system and not by you')]}
         assert asleep == {'asleep': {'asleep': 2, 'closed': 1}, 'old': {'not_done': 4, 'done_before': 0, 'open': 0, 'open_to_one_moved': 0}, 'turns': 0, 'really': [0, 0, 0], 'old_turns': 0,
                           'quiet': {'posts': [[], [], []], 'alerts': [], 'untold': 0}, 'open': [0, 0], 'runs': [False] * 3, 'owner': ['new'] * 3, 'memory': [[f'{x.chat}:{t}' for t in (60, 61, 62)], False, [False] * 3], 'goals': [None, None],
                           'mode': '0o600', 'report': [True] * 7, 'counts_only': [False] * 3, 'seed': [True] * 4}, (asleep, words, seed)

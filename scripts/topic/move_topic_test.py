@@ -1637,6 +1637,7 @@ class Which(unittest.TestCase):
         seen = []
         r, after, staged = self.launch(lambda there: seen.append(there) or self.assertEqual(self.watched(), [str(self.at / 'daimon-t60/entry.json')]))
         moment = next(t for s, t in r['steps'] if s == 'entry')
+        self.assertTrue(r.get('person', True), 'nobody commissioned it: what an opener of before reads must not say so')
         self.assertEqual((r['state'], seen, after), ('moved', [{'100:61': 5, '100:60': moment}], {'100:61': 5, '100:60': moment}), r['why'])
         # What an earlier release reads after the move has nothing that it does not know.
         self.assertEqual([set(s) for s in staged], [{'bundle', 'seed_file', 'left'}])

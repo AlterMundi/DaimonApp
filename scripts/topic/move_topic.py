@@ -1120,7 +1120,7 @@ class Moves:
                     r = {'id': m['id'], 'conversation': key, 'name': self.verdict(key).get('name') or name, 'state': 'moving', 'began': m['at'], 'release': self.host.release, 'steps': [], 'goals': [],
                          'with': self.conf, 'cleared': False, 'added': [], 'memory': None, 'class': None, 'why': None, 'scenario': None, 'said': {},
                          # One that slept: what came last is what has to be answered, and how many times it was tried for that.
-                         'slept': self.off, **({k: held[k] for k in ('seq', 'dedup', 'person', 'asked') if k in held} if held else {} if known and not asleep else {'person': False, 'asked': []}),
+                         'slept': self.off, **({k: held[k] for k in ('seq', 'dedup', 'person', 'asked') if k in held} if held else {} if known else {'person': False, 'asked': []}),  # nothing of one of the sweep: an opener of before says who commissioned it
                          **({'by': 'sweep', 'closed': key in (self.conf or self.known)['stay'], 'carries': m.get('carries', [])} if asleep else {})}
                     r['tries'] = (before.get('tries') or 0) + 1 if before.get('state') == 'aborted' and not (self.newer(held, before) if held else before.get('seq')) else 1
                     # One that ended by itself long ago, with nobody here: its message has its answer, and a word about it now would only confuse.
