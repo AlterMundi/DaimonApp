@@ -38,6 +38,13 @@ transcribing a clip change provider with their route file (#2118), and the nativ
 the same two pieces. Trying Gemini as the voice is noted for later in #302, with no date.
 The live conversation stays with OpenAI until the continuous voice of the native app.
 
+**Gap, known and not a commitment (DaimonApp, in #1787, after its step 3):** no one keeps up
+to where a person read. The Gateway has no such fact, and neither the web nor Telegram tells
+it. So a notice of the native app goes when the person opens that conversation in the app, or
+says something later in it from any place; reading it elsewhere without answering clears
+nothing. It is built when a person who uses two clients is bothered by old notices, or when
+the web moves to the same contract, whichever comes first.
+
 ## One release for every Topic —25December2026
 
 The Topics of the new core are updated together: one pointer names the release
