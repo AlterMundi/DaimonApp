@@ -4943,6 +4943,82 @@ mod worker_refusal_tests {
             .phase
     }
 
+    /// With the old engine on, a message to a conversation that stays, whose
+    /// earlier session is not there: where it goes on in another one it ends
+    /// unsent and its person reads where to write; where it does not, it is
+    /// still tried and they read once that nothing is sure. Any other gets the
+    /// ordinary notice.
+    #[test]
+    fn a_message_that_a_staying_conversation_cannot_take_is_told_the_truth() {
+        let (mut app, db) = super::super::tests::sample_app();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flag.sqlite");
+        let shared = Arc::get_mut(&mut app.shared).unwrap();
+        shared.config.interaction = Some(
+            serde_json::from_value(serde_json::json!({"human_id":100,"chat_id":100,"topic_id":1}))
+                .unwrap(),
+        );
+        shared.config.telegram.human_request_language = crate::config::HumanRequestLanguage::En;
+        shared.engine_flag =
+            crate::engine_flag::EngineFlag::open(Some(&crate::engine_flag::EngineFlagConfig {
+                store: path.clone(),
+                topics: vec!["*".into()],
+                cross_engine: false,
+                doors: Default::default(),
+                new_topic_door: None,
+                old_engine_off: false,
+                global_stop: None,
+                goes_on: [("100:9".into(), "100:10".into())].into(),
+            }))
+            .unwrap()
+            .into();
+        let driver = daimon_engine_flag::FlagStore::open(&path).unwrap();
+        driver.say_stays(&["100:9".into(), "100:8".into()]).unwrap();
+        session(&app, 10);
+        let store = &app.shared.store;
+        store
+            .set_explicit_session_title(SessionKey::new(100, Some(10)), "Orchard")
+            .unwrap();
+        let told = || -> Vec<(String, bool)> {
+            let conn = rusqlite::Connection::open(db.path()).unwrap();
+            let mut read = conn
+                .prepare(
+                    "SELECT json_extract(details_json,'$.text'),json_extract(details_json,'$.visible')
+                     FROM audit_log WHERE action='canonical_routing_notice' ORDER BY id",
+                )
+                .unwrap();
+            let rows = read.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+        for (topic, times, ends, says) in [
+            (9, 1, P::Cancelled, "it goes on in “Orchard”"),
+            (
+                8,
+                2,
+                P::Queued,
+                "It is not certain that it can be recovered",
+            ),
+            (7, 1, P::Queued, "te lo va a entregar apenas pueda"),
+        ] {
+            let before = told().len();
+            let input = original(&app, &session(&app, topic), "And the garden?");
+            for _ in 0..times {
+                notice_native_session_unavailable(
+                    app.shared.clone(),
+                    &input,
+                    1,
+                    "topic_native_session_unavailable",
+                );
+            }
+            let told = told().split_off(before);
+            assert_eq!(told.len(), 1, "{topic}: {told:?}");
+            assert!(told[0].0.contains(says), "{topic}: {told:?}");
+            // The ordinary one is shown only while what it says is so.
+            assert_eq!(told[0].1, topic != 7, "{topic}: shown");
+            assert_eq!(phase(&app, &input), ends, "{topic}");
+        }
+    }
+
     #[tokio::test]
     async fn a_refused_stale_root_leaves_a_fresh_request_behind_it_for_the_end_of_turn_pass() {
         // Review of #1772, round 6: a stale root waits in its worker while a

@@ -3382,6 +3382,44 @@ impl Asked {
 #[cfg(unix)]
 use crate::store::NewEngineStanding;
 
+/// Whoever commissions something to a conversation that stays with the old
+/// engine, which is off, reads once that nobody answers there and where to
+/// send it. It never runs, and it is theirs to withdraw.
+#[cfg(unix)]
+#[tokio::test]
+async fn who_asks_a_conversation_that_stays_reads_where_to_send_it() {
+    let mut x = Asked::new().await;
+    let database = x.fixture._root.path().join("general.sqlite");
+    for (consultation, goes_on, says) in [
+        ("c-in", true, "It goes on in topic 6: send it there."),
+        ("c-nowhere", false, "It does not go on in another one."),
+    ] {
+        x.app.shared.shutdown.cancel();
+        rusqlite::Connection::open(&database)
+            .unwrap()
+            .execute("DELETE FROM app_instance_lock", [])
+            .unwrap();
+        let flag = x.fixture.config.engine_flag.as_mut().unwrap();
+        flag.old_engine_off = true;
+        flag.goes_on = (goes_on.then(|| (format!("{HUMAN}:5"), format!("{HUMAN}:6"))))
+            .into_iter()
+            .collect();
+        x.ledger.say_stays(&[format!("{HUMAN}:5")]).unwrap();
+        x.app = App::bootstrap(x.fixture.config.clone()).await.unwrap();
+        x.asks(consultation).await;
+        x.looks(std::time::Duration::from_secs(3600));
+        assert!(x.events(consultation).is_empty());
+        x.looks(std::time::Duration::ZERO);
+        let told = x.events(consultation);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0].0, daimon_engine_flag::EventKind::Progress);
+        for part in ["is blocked", "Nobody answers in that topic", says] {
+            assert!(told[0].1.contains(part), "{part}: {told:?}");
+        }
+        assert_eq!(x.runs(consultation), 0);
+    }
+}
+
 /// Review of #1882, blocker 3: a request admitted here that the ledger did
 /// not take is bound to its target, whatever its selector names later; and
 /// one refused meanwhile never runs, through no recovery and no restart.
