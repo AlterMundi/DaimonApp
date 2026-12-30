@@ -104,6 +104,18 @@ async fn a_submission_without_an_answer_is_unconfirmed() {
 }
 
 #[tokio::test]
+async fn a_submission_that_finds_nobody_did_not_leave() {
+    let at = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", at.local_addr().unwrap());
+    drop(at);
+    let client = Client::at(&base, device()).unwrap();
+    let error = client.submit(&original()).await.unwrap_err();
+    assert!(matches!(error, Error::Unsent(_)), "{error}");
+    let error = client.originals().await.unwrap_err();
+    assert!(matches!(error, Error::Unavailable(_)), "{error}");
+}
+
+#[tokio::test]
 async fn an_original_is_retained_by_either_engine() {
     let mut unread = receipt();
     unread.as_object_mut().unwrap().remove("instructions");

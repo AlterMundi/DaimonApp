@@ -91,6 +91,10 @@ pub enum Error {
     /// the same identity; never send it again with another.
     #[error("unconfirmed: {0}")]
     Unconfirmed(String),
+    /// A submission found no way to the Gateway: nothing of this attempt left. It says
+    /// nothing of an earlier one with the same identity.
+    #[error("not sent: {0}")]
+    Unsent(String),
     /// The request is not valid as it is. On a submission it says nothing of an
     /// earlier one with the same identity.
     #[error("refused: {0}")]
@@ -426,6 +430,7 @@ async fn submitted(
     let submitted: v1::OriginalSubmitted = match answered(request).await {
         Ok(submitted) => submitted,
         Err(Answer::Failed(status, body)) => return Err(not_submitted(status, body)),
+        Err(Answer::Unsent(detail)) => return Err(Error::Unsent(detail)),
         Err(Answer::Unread(detail)) => return Err(Error::Unconfirmed(detail)),
     };
     if submitted.id() == id {
@@ -439,7 +444,12 @@ pub(crate) async fn answered<T: DeserializeOwned>(
     request: reqwest::RequestBuilder,
 ) -> Result<T, Answer> {
     let unread = |e: reqwest::Error| Answer::Unread(e.without_url().to_string());
-    let response = request.send().await.map_err(unread)?;
+    let unsent = |e: reqwest::Error| match e.is_connect() {
+        // there was no connection to write in
+        true => Answer::Unsent(e.without_url().to_string()),
+        false => unread(e),
+    };
+    let response = request.send().await.map_err(unsent)?;
     let status = response.status();
     if status.is_success() {
         let body = response.bytes().await.map_err(unread)?;
@@ -499,7 +509,7 @@ impl Changes {
 pub(crate) fn unread(answer: Answer) -> Error {
     match answer {
         Answer::Failed(status, body) => failure(status, body),
-        Answer::Unread(detail) => Error::Unavailable(detail),
+        Answer::Unsent(detail) | Answer::Unread(detail) => Error::Unavailable(detail),
     }
 }
 
@@ -518,6 +528,8 @@ fn of(asked: &v1::OriginalId, answered: &v1::OriginalId) -> Result<(), Error> {
 pub(crate) enum Answer {
     /// The Gateway said no.
     Failed(StatusCode, v1::Failure),
+    /// The Gateway was not reached: it was not asked.
+    Unsent(String),
     /// There is none, or it could not be read.
     Unread(String),
 }
