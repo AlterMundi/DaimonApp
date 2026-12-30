@@ -155,7 +155,10 @@ async fn a_voice_that_comes_while_the_general_moves_waits_its_turn() {
         let shared = Arc::get_mut(&mut f.app.shared).unwrap();
         shared.config.voice = Some(
             serde_json::from_value(json!({"transcriber_label": "fixture",
-                "transcription_command": ["/bin/sh", "-c", script, "voice"]}))
+                "transcription_command": ["/bin/sh", "-c", script, "voice"],
+                "transcription_profiles": {"openai-live": {"transcriber_label": "live",
+                    "transcription_command": ["/bin/false"],
+                    "completed_transcription_command": ["/bin/sh", "-c", script, "voice"]}}}))
             .unwrap(),
         );
         shared.config.interaction.as_mut().unwrap().targets =
@@ -171,7 +174,10 @@ async fn a_voice_that_comes_while_the_general_moves_waits_its_turn() {
         match says {
             Says::ToTheGeneral => {}
             Says::ToBee => clip["reply"] = selected(&f.app, B),
-            Says::Interrupt => clip["avatar_interrupt"] = json!(true),
+            Says::Interrupt => {
+                clip["avatar_interrupt"] = json!(true);
+                clip["transcription_profile"] = json!("openai-live");
+            }
         }
         f.request["id"] = json!(id);
         f.command(format!("voice submit {clip}")).await.unwrap();
