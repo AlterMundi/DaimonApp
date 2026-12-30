@@ -1289,11 +1289,11 @@ class Moves:
 
     def roused(self, r, m):
         """One that moved asleep: whether something came since. That opens it like any other (open_topic.py), and is the scenario of its class. Until then its
-        entry is closed, and one that moved closed goes on so until its person opens it."""
+        entry is closed, and one that moved closed goes on so until its person opens it. A commission may be done before this looks."""
         key, at = r['conversation'], self.state / f'daimon-t{r["conversation"].split(":")[1]}'
         wrote = self.host.read(self.host.flag[1], "SELECT seq, dedup, json_extract(payload, '$.x_control') IS NOT NULL FROM journal WHERE conversation = ? AND kind = 'human' AND at >= ? ORDER BY 3, seq", key, m['at'])
         asked = [] if wrote else self.host.read(self.host.flag[1], "SELECT o.id, o.requester, c.name, o.created_at FROM obligations o LEFT JOIN conversations c ON c.id = o.requester"
-                                                " WHERE o.executor = ? AND o.requester <> o.executor AND o.state = 'open' AND o.created_at >= ? ORDER BY o.created_at", key, m['at'])
+                                                " WHERE o.executor = ? AND o.requester <> o.executor AND o.state <> 'withdrawn' AND o.created_at >= ? ORDER BY o.created_at", key, m['at'])
         if (wrote or asked) and not (r.get('closed') and self.host.rests(at, {'conversation': key})):
             r.update(scenario='runs', ended=int(time.time()), roused=int(time.time()), person=bool(wrote), **({'seq': wrote[0][0], 'dedup': wrote[0][1]} if wrote else {}),
                      asked=[dict(zip(('id', 'requester', 'name', 'at'), a, strict=True)) for a in asked])

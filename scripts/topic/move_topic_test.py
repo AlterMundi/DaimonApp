@@ -1381,5 +1381,35 @@ class Which(unittest.TestCase):
         self.assertEqual(len(move_topic.STAYS), 2)
 
 
+class Roused(unittest.TestCase):
+    """One that moved asleep, at the next look."""
+
+    def look(self, *commissions, wrote=()):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        at, stopped = pathlib.Path(d.name), []
+        with contextlib.closing(sqlite3.connect(at / 'flag')) as db, db:
+            db.executescript('CREATE TABLE journal(seq, dedup, payload, conversation, kind, at); CREATE TABLE conversations(id, name); CREATE TABLE obligations(id, requester, executor, state, created_at);')
+            db.executemany("INSERT INTO obligations VALUES(?, '100:8', ?, ?, ?)", [(i, KEY, *c) for i, c in enumerate(commissions)])
+            db.executemany("INSERT INTO journal VALUES(1, 'd', '{}', ?, 'human', ?)", [(KEY, w) for w in wrote])
+
+        def read(path, text, *args):
+            with contextlib.closing(sqlite3.connect(path)) as db:
+                return db.execute(text, args).fetchall()
+        m = Moves.__new__(Moves)
+        m.state, m.keep, m.opening = at, lambda r: None, lambda r: 'open'
+        m.host = mock.Mock(read=read, flag=(None, at / 'flag'), troubles=[], stop=lambda *a: stopped.append(a) or done())
+        r = {'conversation': KEY, 'name': 'x', 'scenario': 'asleep', 'closed': False}
+        return m.roused(r, {'at': 100}), r['scenario'], len(stopped)
+
+    def test_a_commission_that_was_done_before_the_look_opened_it(self):
+        for state in ('open', 'returned'):
+            self.assertEqual(self.look((state, 200)), (True, 'runs', 0), state)
+        self.assertEqual(self.look(wrote=[200]), (True, 'runs', 0))
+
+    def test_what_is_of_before_or_withdrawn_does_not(self):
+        self.assertEqual(self.look(('returned', 50), ('withdrawn', 200), wrote=[50]), (False, 'asleep', 1))
+
+
 if __name__ == '__main__':
     unittest.main()
