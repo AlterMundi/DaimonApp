@@ -2698,11 +2698,15 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
     // the journal (`interaction_back_from_journal`).
     let flag = &app.shared.engine_flag;
     let asleep = flag.asleep(i.target)?;
-    if request.is_none()
-        && (asleep || flag.foreign(i.target)? || flag.handover_in_progress(i.target)?)
-    {
+    if request.is_none() && flag.enabled() {
         let source = app.shared.store.interaction_source(&i.id, human)?;
-        if source.channel == "conversation" && source.origin.message_id.is_none() {
+        let of_app = source.channel == "conversation" && source.origin.message_id.is_none();
+        // It is the message that moves its topic, as one of Telegram is: from
+        // here on it waits in the journal with the move.
+        if of_app && !source.text.trim_start().starts_with('/') {
+            super::telegram_ingress::moves_from_app(app, i.target, human)?;
+        }
+        if of_app && (asleep || flag.foreign(i.target)? || flag.handover_in_progress(i.target)?) {
             let entry = SessionKey::new(source.origin.chat_id, Some(source.origin.thread_id));
             let dedup = format!("instruction:{}", i.id);
             // Its files go with it, as with a message to the general.

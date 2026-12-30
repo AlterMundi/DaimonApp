@@ -799,6 +799,11 @@ impl InteractionConfig {
         SessionKey::new(self.chat_id, Some(self.topic_id))
     }
 
+    /// The topics that this configuration names, which no new one may take.
+    pub(crate) fn reserved(&self) -> Vec<i64> {
+        self.targets.iter().map(|target| target.topic_id).collect()
+    }
+
     /// The harness selected for the general conversation; Codex when omitted.
     pub(crate) fn general_harness(&self) -> crate::execution::Harness {
         self.general_harness

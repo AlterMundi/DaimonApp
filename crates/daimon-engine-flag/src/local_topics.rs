@@ -58,11 +58,25 @@ impl FlagStore {
     /// The last Topic of the chat that the Gateway knows of: none up to it is
     /// given.
     pub fn local_topics_until(&mut self, chat: i64, highest: i64) -> Result<(), FlagError> {
+        let last = format!("local_topic_last:{chat}");
+        // The Gateway says it each time it looks: read first, so that nothing is
+        // written when nothing is new.
+        let known: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT CAST(value AS INTEGER) FROM meta WHERE key = ?1",
+                [&last],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if known.is_some_and(|known| known >= highest) {
+            return Ok(());
+        }
         self.conn.execute(
             "INSERT INTO meta(key, value) VALUES(?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value
              WHERE CAST(excluded.value AS INTEGER) > CAST(value AS INTEGER)",
-            params![format!("local_topic_last:{chat}"), highest.to_string()],
+            params![last, highest.to_string()],
         )?;
         Ok(())
     }

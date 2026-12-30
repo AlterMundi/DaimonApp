@@ -303,6 +303,9 @@ pub(super) async fn engine_flag_pass(app: &App) {
     {
         deliver_flag_returns(app).await;
         answer_flag_obligations(app);
+        if let Err(error) = say_last_topic(app) {
+            tracing::warn!("The new engine does not know the last topic yet: {error:#}");
+        }
         if let Err(error) = know_born_topics(app) {
             tracing::warn!("Topics of the new engine not known yet: {error:#}");
         }
@@ -756,18 +759,38 @@ async fn say_asleep(app: &App, update: &Update) {
 /// journal like any other of a handover: the new core answers it, or this
 /// engine when the move does not end well.
 fn moves(app: &App, key: SessionKey, update: &Update) -> Result<bool> {
-    let shared = &app.shared;
     let human = update.message.as_ref().and_then(|m| m.from.as_ref());
-    let Some(cfg) = shared.config.interaction.as_ref().filter(|cfg| {
-        cfg.chat_id == key.chat_id
-            && key.thread_id > 0
-            && human.is_some_and(|h| h.id == cfg.human_id)
-    }) else {
+    human.map_or(Ok(false), |human| moves_for(app, key, human.id))
+}
+
+/// [`moves`], of what `human` wrote there, on whatever surface.
+fn moves_for(app: &App, key: SessionKey, human: i64) -> Result<bool> {
+    let shared = &app.shared;
+    let Some(cfg) = shared
+        .config
+        .interaction
+        .as_ref()
+        .filter(|cfg| cfg.chat_id == key.chat_id && key.thread_id > 0 && human == cfg.human_id)
+    else {
         return Ok(false);
     };
     shared
         .engine_flag
         .moves_by_message(key, None, || shared.store.topic_at_rest(key, cfg.human_id))
+}
+
+/// Begins the move of a topic by what its person just wrote to it in the app,
+/// as by a message of Telegram, before that is admitted. With this engine
+/// switched off it is journaled first, and moves from there (`open_asleep`).
+pub(super) fn moves_from_app(app: &App, key: SessionKey, human: i64) -> Result<()> {
+    if !app.shared.engine_flag.old_engine_off() && moves_for(app, key, human)? {
+        tracing::info!(
+            chat = key.chat_id,
+            thread = key.thread_id,
+            "This topic moves to the new core by its message from the app"
+        );
+    }
+    Ok(())
 }
 
 /// Whether nothing of a topic of the paired human runs in this engine.
@@ -874,6 +897,20 @@ fn anchor_handed_over(app: &App, update: &Update) -> anyhow::Result<()> {
 /// A topic born on the new engine can be asked at once, by its name (#1778):
 /// it gets the anchor its first message would give it, and is listed. Only
 /// with the switch (`new_topic_door`): without it nothing changes here.
+/// Without Telegram nobody else numbers the topics: the new engine, which makes
+/// some, is told the last one of this Gateway.
+fn say_last_topic(app: &App) -> Result<()> {
+    let shared = &app.shared;
+    let Some(cfg) = shared.config.interaction.as_ref() else {
+        return Ok(());
+    };
+    if shared.config.telegram.enabled || !shared.engine_flag.enabled() {
+        return Ok(());
+    }
+    let last = shared.store.last_topic(cfg.chat_id, &cfg.reserved())?;
+    shared.engine_flag.local_topics_until(cfg.chat_id, last)
+}
+
 pub(super) fn know_born_topics(app: &App) -> anyhow::Result<()> {
     let shared = &app.shared;
     let Some(cfg) = shared.config.interaction.as_ref() else {

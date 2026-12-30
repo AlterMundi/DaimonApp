@@ -87,10 +87,15 @@ if(require.main===module)(async()=>{
   // turn, and answered once the app has the answer.
   for(const [name,doc] of [['voice',{event_id:'v-1'}],['sent on',{instruction:'i-w-1'}]]){
     const k=journal();
-    if(name==='voice')k.add('b','original','conversation_inputs','v-1','Spoken',{channel:'conversation',role:'human',input_id:'v-1',phase:'journaled'});
+    const voice=(phase,text)=>k.add('b','status','conversation_inputs',`v-1:${phase}`,text,{input_id:'v-1',phase});
+    if(name==='voice'){
+      k.add('b','original','conversation_inputs','v-1','',{channel:'conversation',role:'human',input_id:'v-1',phase:'preparing',voice:true});
+      voice('retained','Spoken');voice('journaled',null);
+    }
     else {k.original('b','w-1','Written',{channel:'conversation'});k.instruction('b','w-1','queued');k.instruction('b','w-1','cancelled');}
     const receipt=()=>topicThread(k.events,{'i-w-1':{status:'taken',local_turn:null}}).filter(item=>item.role==='user').map(item=>item.receipt);
-    assert.deepEqual(receipt(),['received'],name);
+    // Its words are there from when the new core has it.
+    assert.deepEqual(receipt(),name==='voice'?[]:['received'],name);
     const core=(key,more)=>k.add('b','status','core_originals',`o-1:${key}`,null,{input_id:'o-1',local_turn:'t-1',...doc,...more});
     k.add('b','status','core_turns','t-1:running',null,{local_turn:'t-1',status:'running'});core('accepted',{phase:'accepted'});
     assert.deepEqual(receipt(),['working'],`${name}: from the start of its turn`);
@@ -99,6 +104,7 @@ if(require.main===module)(async()=>{
     assert.deepEqual(receipt(),['working'],`${name}: while the turn runs`);
     k.add('b','status','core_turns','t-1:completed',null,{local_turn:'t-1',status:'completed'});core('answered',{phase:'answered',published:true});
     assert.deepEqual(receipt(),['done'],name);
+    if(name==='voice')assert.deepEqual(topicThread(k.events).filter(item=>item.role==='user').map(item=>[item.text,item.input_id]),[['Spoken','v-1']]);
   }
   // 1. Order: interleaved topics and integrator items, a steer recorded after
   // its turn's reply, console replies, an unconfirmed original answered in the

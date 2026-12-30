@@ -484,3 +484,75 @@ fn what_goes_on_beside_an_answer_is_said() {
         "Trabajo de fondo y lo que no se pudo confirmar (/stop en ese Topic termina sus subagentes, no un comando de fondo)",
     );
 }
+
+/// A being with no Telegram has only the app: there the person orders it, reads
+/// how it stands and ends it, and reads there what came of it. The same message
+/// sent again is the same order. With Telegram the app orders nothing.
+#[tokio::test]
+async fn without_telegram_the_person_orders_it_in_the_app() {
+    let (mut app, db, _dir, flag) = app(true);
+    app.shared
+        .store
+        .ensure_session(
+            SessionKey::new(100, Some(1)),
+            100,
+            &app.shared.session_defaults,
+        )
+        .unwrap();
+    let send = |app: &App, human: bool, n: u8, text: &str| {
+        let binding = (app.shared.store)
+            .conversation_request_binding(100, SessionKey::new(100, Some(1)))
+            .unwrap()["binding"]
+            .clone();
+        let id = format!("019b0000-0000-7000-8000-0000000000{n:02}");
+        let body = json!({"binding": binding, "id": id, "text": text});
+        let verb = if human { "submit-human" } else { "submit" };
+        let command = format!("{verb} {body}");
+        let app = app.clone();
+        async move { conversation_inputs::command_input(&app, 100, &command).await }
+    };
+    let shown = || -> Vec<String> {
+        let conn = rusqlite::Connection::open(db.path()).unwrap();
+        let mut rows = conn
+            .prepare("SELECT text FROM integrator_stream WHERE source='audit_log' ORDER BY seq")
+            .unwrap();
+        let rows = rows.query_map([], |r| r.get(0)).unwrap();
+        rows.map(|r| r.unwrap()).collect()
+    };
+    let refused = send(&app, true, 1, "/stop all").await.unwrap_err();
+    assert!(refused.to_string().contains("in Telegram"), "{refused}");
+    Arc::get_mut(&mut app.shared)
+        .unwrap()
+        .config
+        .telegram
+        .enabled = false;
+    let refused = send(&app, false, 1, "/stop all").await.unwrap_err();
+    assert!(refused.to_string().starts_with("Only"), "{refused}");
+    assert!(flag.pause().unwrap().is_none() && shown().is_empty());
+
+    let taken = send(&app, true, 1, "/stop all").await.unwrap();
+    assert_eq!(taken["phase"], "journaled");
+    let row = flag.pause().unwrap().unwrap();
+    assert!(row.holds(crate::engine_flag::now()) && row.person == "100");
+    assert!(shown()[0].contains("until"), "{:?}", shown());
+    send(&app, true, 1, "/stop all").await.unwrap();
+    assert_eq!(flag.pause().unwrap(), Some(row.clone()));
+    // What came of it is told once, there too.
+    watch(&app).await;
+    watch(&app).await;
+    let told = |shown: &[String]| shown.iter().filter(|t| t.contains("0 stopped")).count();
+    assert_eq!(told(&shown()), 1, "{:?}", shown());
+    send(&app, true, 2, "/stop all status").await.unwrap();
+    assert!(shown().last().unwrap().contains("Paused until"));
+    send(&app, true, 3, "/resume all").await.unwrap();
+    assert!(shown().last().unwrap().contains("go on"), "{:?}", shown());
+    let ended = flag.pause().unwrap().unwrap();
+    assert!(!ended.holds(crate::engine_flag::now()));
+    // The first one again, after it ended, does not begin it again.
+    send(&app, true, 1, "/stop all").await.unwrap();
+    assert_eq!(flag.pause().unwrap(), Some(ended.clone()));
+    // A new one does.
+    send(&app, true, 4, "/stop all").await.unwrap();
+    let another = flag.pause().unwrap().unwrap();
+    assert!(another.holds(crate::engine_flag::now()) && another.id != ended.id);
+}

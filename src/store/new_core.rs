@@ -12,12 +12,15 @@ impl Store {
     /// app's audio client speaks it, as any answer there. Keyed by the core's
     /// delivery id: showing the same delivery again changes nothing. Returns
     /// the receipt (`native:ROWID`). A conversation with no native thread to
-    /// read it on gets a visible original notice instead (`notice:ID`); a
-    /// notice cannot carry the answer's `file`, and says so.
+    /// read it on gets a visible original notice instead (`notice:ID`), which
+    /// names the answer's `file` as a message of the new core does: its bytes
+    /// are in the flag store. Only an answer of a thread needs a store of the
+    /// app for it (`keeps`), and says so where there is none.
     ///
     /// A delivery is named by the producing conversation and its id (each
     /// entry numbers its own). The same name with other text is refused: an
     /// explicit conflict, never the receipt of what was shown before.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_core_answer_show(
         &self,
         human: i64,
@@ -25,13 +28,21 @@ impl Store {
         delivery: &str,
         conversation: &str,
         text: &str,
-        file: Option<&str>,
+        file: Option<&daimon_engine_flag::GatewayFile>,
+        keeps: bool,
     ) -> Result<String> {
         anyhow::ensure!(
             !delivery.is_empty(),
             "A new-core answer needs its delivery id"
         );
         let item = format!("newcore:{conversation}:{delivery}");
+        let on_thread = match file {
+            Some(file) if !keeps => format!(
+                "{text}\n[file {}: this Gateway keeps no files for the app; it is not shown here]",
+                file.name
+            ),
+            _ => text.to_owned(),
+        };
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
         let shown: Option<(i64, String)> = tx
@@ -43,7 +54,7 @@ impl Store {
             .optional()?;
         if let Some((rowid, shown)) = shown {
             anyhow::ensure!(
-                shown == text,
+                shown == on_thread,
                 "New-core delivery {delivery} of {conversation} was shown with other text"
             );
             return Ok(format!("native:{rowid}"));
@@ -58,33 +69,28 @@ impl Store {
             )
             .optional()?;
         if let Some((id, shown)) = noticed {
+            // An earlier release kept the longer text of one with a file.
             anyhow::ensure!(
-                shown == text,
+                shown == text || shown == on_thread,
                 "New-core delivery {delivery} of {conversation} was shown with other text"
             );
             return Ok(format!("notice:{id}"));
         }
         let (session, native) = super::presentation::entry_on(&tx, human, entry)?;
         if native.is_empty() {
-            // A notice carries no file: the file's way out is said in the
-            // notice itself, so the delivery ends here and never waits for a
+            // The delivery ends here, with its file, and never waits for a
             // thread that may come later (SabioAstra r4 #1797-4).
-            let shown = match file {
-                Some(name) => format!(
-                    "{text}\n[file {name}: not shown here: this conversation has no thread to carry files yet]"
-                ),
-                None => text.to_owned(),
-            };
+            let mut details = json!({
+                "origin": {"chat_id": entry.chat_id, "thread_id": entry.thread_id, "message_id": null},
+                "native": null, "text": text, "answer": text, "visible": true,
+                "new_core_delivery": delivery, "conversation": conversation});
+            if let Some(file) = file {
+                details["files"] = json!([file]);
+            }
             tx.execute(
                 "INSERT INTO audit_log(actor_user_id, action, details_json, created_at)
                  VALUES (NULL, 'canonical_routing_notice', ?1, ?2)",
-                params![
-                    json!({"origin": {"chat_id": entry.chat_id, "thread_id": entry.thread_id, "message_id": null},
-                           "native": null, "text": shown, "answer": text, "visible": true,
-                           "new_core_delivery": delivery, "conversation": conversation})
-                    .to_string(),
-                    now_string()
-                ],
+                params![details.to_string(), now_string()],
             )?;
             let id = tx.last_insert_rowid();
             tx.commit()?;
@@ -99,7 +105,7 @@ impl Store {
                 session,
                 human,
                 format!("[answer of the new core's {conversation}]"),
-                text,
+                on_thread,
                 now,
                 native
             ],
@@ -112,7 +118,7 @@ impl Store {
             &format!("newcore-turn:{conversation}:{delivery}"),
             &item,
             Some("final_answer"),
-            text,
+            &on_thread,
         )?;
         let rowid: i64 = tx.query_row(
             "SELECT rowid FROM interaction_native_messages WHERE item_id=?1",
@@ -176,12 +182,12 @@ mod tests {
         let (_file, s, entry) = store();
         s.set_session_codex_thread(entry, "entry-native").unwrap();
         let first = s
-            .new_core_answer_show(100, entry, "e-d1", "100:8", "hola", None)
+            .new_core_answer_show(100, entry, "e-d1", "100:8", "hola", None, true)
             .unwrap();
         assert!(first.starts_with("native:"), "{first}");
         // The same delivery again: the same receipt, nothing new.
         let again = s
-            .new_core_answer_show(100, entry, "e-d1", "100:8", "hola", None)
+            .new_core_answer_show(100, entry, "e-d1", "100:8", "hola", None, true)
             .unwrap();
         assert_eq!(first, again);
         let page = s
@@ -210,14 +216,30 @@ mod tests {
         let (_file, s, entry) = store();
         s.set_session_codex_thread(entry, "entry-native").unwrap();
         let eight = s
-            .new_core_answer_show(100, entry, "d-e0000000007", "100:8", "from eight", None)
+            .new_core_answer_show(
+                100,
+                entry,
+                "d-e0000000007",
+                "100:8",
+                "from eight",
+                None,
+                true,
+            )
             .unwrap();
         let nine = s
-            .new_core_answer_show(100, entry, "d-e0000000007", "100:9", "from nine", None)
+            .new_core_answer_show(
+                100,
+                entry,
+                "d-e0000000007",
+                "100:9",
+                "from nine",
+                None,
+                true,
+            )
             .unwrap();
         assert_ne!(eight, nine);
         assert!(
-            s.new_core_answer_show(100, entry, "d-e0000000007", "100:8", "changed", None)
+            s.new_core_answer_show(100, entry, "d-e0000000007", "100:8", "changed", None, true)
                 .is_err()
         );
         let page = s
@@ -238,13 +260,84 @@ mod tests {
     fn without_a_native_thread_the_answer_is_a_visible_notice_once() {
         let (_file, s, entry) = store();
         let first = s
-            .new_core_answer_show(100, entry, "e-d2", "100:8", "hola", None)
+            .new_core_answer_show(100, entry, "e-d2", "100:8", "hola", None, true)
             .unwrap();
         assert!(first.starts_with("notice:"), "{first}");
         assert_eq!(
-            s.new_core_answer_show(100, entry, "e-d2", "100:8", "hola", None)
+            s.new_core_answer_show(100, entry, "e-d2", "100:8", "hola", None, true)
                 .unwrap(),
             first
+        );
+    }
+
+    /// The file of an answer that no thread carries is in the event that the
+    /// app reads, with what is needed to open it. A store that an earlier
+    /// release made says it too from the moment this one opens it.
+    #[test]
+    fn without_a_native_thread_the_file_goes_with_the_notice() {
+        let (file, s, entry) = store();
+        s.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "DROP TRIGGER integrator_stream_original_notices_insert;
+                 CREATE TRIGGER integrator_stream_original_notices_insert AFTER INSERT ON audit_log
+                 BEGIN SELECT 1; END;",
+            )
+            .unwrap();
+        drop(s);
+        let s = Store::open(file.path(), &[100], &crate::store::tests::defaults()).unwrap();
+        let plot = daimon_engine_flag::GatewayFile {
+            name: "plot.png".into(),
+            media_type: "image/png".into(),
+            sha256: "a".repeat(64),
+            bytes: 7,
+        };
+        let show = |id: &str, file, keeps| {
+            s.new_core_answer_show(100, entry, id, "100:1", "the plot", file, keeps)
+                .unwrap()
+        };
+        let first = show("d1", Some(&plot), false);
+        assert!(first.starts_with("notice:"), "{first}");
+        assert_eq!(show("d1", Some(&plot), true), first);
+        show("d2", None, true);
+        let docs: Vec<(String, Value)> = {
+            let conn = s.conn.lock().unwrap();
+            let mut rows = conn
+                .prepare(
+                    "SELECT text, doc FROM integrator_stream WHERE source='audit_log' ORDER BY seq",
+                )
+                .unwrap();
+            let rows = rows
+                .query_map([], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))
+                .unwrap();
+            rows.map(|r| r.unwrap())
+                .map(|(text, doc)| (text, serde_json::from_str(&doc).unwrap()))
+                .collect()
+        };
+        assert_eq!(docs.len(), 2);
+        assert_eq!(docs[0].0, "the plot");
+        assert_eq!(docs[0].1["files"], json!([plot]));
+        assert_eq!(docs[0].1["kind"], "original_notice");
+        assert!(docs[1].1.get("files").is_none(), "{docs:?}");
+        assert_eq!(docs[1].1["origin"]["thread_id"], 1);
+        // On a thread, the app opens it from its own store: with none, it says so.
+        s.set_session_codex_thread(entry, "entry-native").unwrap();
+        let on_thread = show("d3", Some(&plot), false);
+        assert_eq!(show("d3", Some(&plot), false), on_thread);
+        let said: String = s
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT text FROM interaction_native_messages WHERE item_id='newcore:100:1:d3'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            said.contains("plot.png: this Gateway keeps no files"),
+            "{said}"
         );
     }
 }

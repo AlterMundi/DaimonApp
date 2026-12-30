@@ -633,14 +633,24 @@ async fn execute_claimed(
         .as_ref()
         .is_some_and(|selection| selection.harness == crate::execution::Harness::Codex);
     let topic = if operation["phase"] == "prepared" && !shared.config.telegram.enabled {
-        let reserved = super::routing::profile(shared)?
-            .targets
-            .iter()
-            .map(|target| target.topic_id)
-            .collect::<Vec<_>>();
-        shared
-            .store
-            .interaction_creation_local_topic(id, human, &reserved)?
+        let reserved = super::routing::profile(shared)?.reserved();
+        let topic =
+            shared
+                .store
+                .interaction_creation_local_topic(id, human, &reserved, |last| {
+                    let wanted = format!("creation:{id}");
+                    shared.engine_flag.local_topic(key.chat_id, &wanted, last)
+                })?;
+        // It is born where one opened in Telegram is. What is not only a name
+        // and the person's message (a worker they chose, sources, an interview)
+        // is prepared by this engine, and moves when they write there.
+        let plain = empty.is_none()
+            && intent["context"]["purpose"].is_null()
+            && (intent["context"]["sources"].as_array()).is_none_or(Vec::is_empty);
+        if plain {
+            app.born_on_the_new_engine(SessionKey::new(key.chat_id, Some(topic)), human, name);
+        }
+        topic
     } else if operation["phase"] == "prepared" {
         let topic = shared
             .telegram
@@ -672,8 +682,13 @@ async fn execute_claimed(
     template.force_fresh_thread = true;
     template.session_title = Some(name.into());
     let target = SessionKey::new(key.chat_id, Some(topic));
-    let folder = app.allocate_topic_workspace(&root, name, target, human)?;
-    app.apply_independent_topic_workspace(&mut template, folder.clone());
+    // One born on the new engine has its folder from who opens it there.
+    let folder = (!shared.engine_flag.foreign(target)?)
+        .then(|| app.allocate_topic_workspace(&root, name, target, human))
+        .transpose()?;
+    if let Some(folder) = &folder {
+        app.apply_independent_topic_workspace(&mut template, folder.clone());
+    }
     if let Some(profile) = empty.as_ref().filter(|_| empty_codex) {
         // This is a new, owner-selected template. It inherits no source model profile.
         template.key = target;
@@ -699,7 +714,7 @@ async fn execute_claimed(
             template.session_prompt.as_deref().unwrap_or_default()
         ));
     }
-    app.initialize_topic_session_with_folder(target, human, &template, Some(&folder), None)?;
+    app.initialize_topic_session_with_folder(target, human, &template, folder.as_deref(), None)?;
     if let Some(empty) = empty {
         let binding = shared
             .store

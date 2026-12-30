@@ -740,29 +740,18 @@ fn show_answer(
             .unwrap_or_else(|| from.to_owned());
         format!("#{title}: {}", d.text)
     };
-    // A file travels with its answer: retained as an artifact of it, or,
-    // where this Gateway keeps no files for the app, said so in the text.
-    let (text, carried) = match (&d.file, &cfg.artifact_store) {
-        (Some(file), None) => (
-            format!(
-                "{text}\n[file {}: this Gateway keeps no files for the app; it is not shown here]",
-                file.name
-            ),
-            None,
-        ),
-        (Some(file), Some(store)) => (text, Some((file, store))),
-        (None, _) => (text, None),
-    };
+    // A file travels with its answer: named by the notice, or retained as an
+    // artifact of the thread's answer.
     let receipt = app.shared.store.new_core_answer_show(
         cfg.human_id,
         to,
         &d.id,
         from,
         &text,
-        carried.map(|(file, _)| file.name.as_str()),
+        d.file.as_ref(),
+        cfg.artifact_store.is_some(),
     )?;
-    // A notice said the file is not shown: its delivery is over.
-    if let Some((file, store)) = carried
+    if let (Some(file), Some(store)) = (&d.file, &cfg.artifact_store)
         && receipt.starts_with("native:")
     {
         retain_file(app, cfg.human_id, store, d, file)?;

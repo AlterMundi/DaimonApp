@@ -154,7 +154,7 @@
   // bound to) comes only from instructions, as the provider says it. What comes later in the topic
   // decides the place of an original with an instruction, never its status.
   function thread(events, instructions = new Map()) {
-    const items = [], originals = new Map(), byUpdate = new Map(), byTurn = new Map(), turnStatus = new Map(), replyTurns = new Set(), saidTurns = new Set(), results = new Set(), handoffTurns = new Set();
+    const items = [], originals = new Map(), byUpdate = new Map(), byTurn = new Map(), turnStatus = new Map(), replyTurns = new Set(), saidTurns = new Set(), results = new Set(), handoffTurns = new Set(), unheard = new Set();
     let lastReply = 0, lastAck;
     const doc = (event) => (event.doc && typeof event.doc === "object" ? event.doc : {});
     for (const event of events) {
@@ -163,9 +163,12 @@
       if (d.role !== "human" && d.role !== "peer") continue;
       const text = typeof event.text === "string" ? event.text : "";
       const files = filesOf(event);
-      if (!text.trim() && !files.files) continue;
+      // Said by voice in the app: its words come with a later phase of it.
+      const heard = !text.trim() && !files.files;
+      if (heard && !(event.source === "conversation_inputs" && d.voice === true)) continue;
       const item = { id: "stream:" + event.seq, seq: event.seq, stream: true, source: event.source, kind: "message",
         role: "user", text, timestamp: event.at, ...rest(event), ...files };
+      if (heard) unheard.add(item);
       // The new core records each original's own answered status: it alone
       // completes it (daimon-entry app_stream).
       if (event.source === "core_originals") item.core = true;
@@ -200,6 +203,9 @@
             // The Conversation original's own phase and turn: a refused turn's
             // original may be retained and taken up again by a later turn.
             original.input_phase = d.phase;
+            // The whole of a long one is read by the event that has the words.
+            if (unheard.has(original) && typeof event.text === "string" && event.text.trim())
+              Object.assign(original, { seq: event.seq, text: event.text, ...rest(event) });
             if (key(d.local_turn) && d.phase !== "steering") original.turn = key(d.local_turn);
           }
           if (original && (d.native_accepted === true || d.phase === "accepted")) {
@@ -235,7 +241,7 @@
       if (event.source === "topic_publications" && d.kind === "portable_report" && results.has(key(d.source))) continue;
       const files = filesOf(event), said = visibleAnswer(event.text);
       // A file that the daimon sends has its name as its text: the file says it.
-      const text = d.kind === "file" && files.files?.some((file) => file.name === said.trim()) ? "" : said;
+      const text = (d.kind === "file" || d.kind === "original_notice") && files.files?.some((file) => file.name === said.trim()) ? "" : said;
       if (!text.trim() && !files.files) continue;
       const item = { id: "stream:" + event.seq, seq: event.seq, stream: true, source: event.source, kind: "message",
         role: "assistant", text, timestamp: event.at, ...rest(event), ...files };
@@ -331,7 +337,9 @@
       // One whose turn already says something waits in its place: what is said follows it.
       order.set(item, item.pending && !saidTurns.has(item.turn) ? Number.MAX_SAFE_INTEGER : at);
     }
-    return items.sort((a, b) => order.get(a) - order.get(b) || a.seq - b.seq);
+    // What was said by voice is a message here once the new core has it.
+    return items.filter((item) => !unheard.has(item) || (item.core && item.text))
+      .sort((a, b) => order.get(a) - order.get(b) || a.seq - b.seq);
   }
 
   // In-memory per-topic index of the owner's stream. Pages are read with the

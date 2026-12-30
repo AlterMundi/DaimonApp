@@ -372,8 +372,11 @@ const isStale = () => !snapshot || Date.now() / 1000 - snapshot.observed_at > 30
 function offerStop(op) {
   $("#stop-all").hidden = op?.global_stop !== true || isStale();
   $("#stop-one").hidden = !$("#stop-all").hidden;
+  if (op?.stop_in_app === true)
+    $("#stop-all").textContent = "Send /stop all in the conversation. To go on before its time, /resume all.";
 }
-// Nothing here stops everything: only the person's `/stop all` in Telegram does.
+// Nothing here stops everything: only the person's message `/stop all` does, in
+// Telegram, or in the conversation of a daimon that has no Telegram.
 // The button resumes what a Stop of an earlier release left stopped.
 function controlButton(op, stale, count) {
   if (["resumed", "resumed_with_failures", "released", "superseded"].includes(op.state))

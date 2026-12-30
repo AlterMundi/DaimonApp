@@ -1192,10 +1192,18 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
         None,
     )
     .filter(|_| plain && control.is_none() && (selector.is_some() || !answers));
-    anyhow::ensure!(
-        !super::stop_all::typed_in_app(command.as_ref()),
-        super::stop_all::in_app_text(&app.shared)
-    );
+    if super::stop_all::typed_in_app(command.as_ref()) {
+        anyhow::ensure!(
+            super::stop_all::ordered_in_app(&app.shared),
+            super::stop_all::in_app_text(&app.shared)
+        );
+        anyhow::ensure!(
+            private_host_access,
+            "Only this daimon's own person stops or resumes everything, in their own session of the app. Nothing was changed"
+        );
+        super::stop_all::from_app(app, human, &request.id, &request.text)?;
+        return Ok(journaled_receipt(app, human, cfg, &request, None));
+    }
     let flag = &app.shared.engine_flag;
     let capturing = !crate::engine_flag::EngineFlag::applying_one() && flag.enabled();
     // An original this engine already retained is its own: answered below
@@ -1281,6 +1289,7 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
     let own = command
         .clone()
         .filter(|_| !retained && selected.is_some_and(|topic| topic != cfg.entry()));
+    let commands = command.is_some();
     let queued = command.filter(|(name, _)| {
         !retained
             && (selected.is_some()
@@ -1317,7 +1326,12 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
     if let Some((name, args)) = own.filter(|(name, _)| name != "/goal") {
         anyhow::ensure!(
             OWN_COMMANDS.contains(&name.as_str()),
-            "{name} is not available from the app for this Topic: send it there in Telegram. Nothing was changed"
+            "{name} is not available from the app for this Topic{}. Nothing was changed",
+            if app.shared.config.telegram.enabled {
+                ": send it there in Telegram"
+            } else {
+                ""
+            }
         );
         // A Topic of this engine has `/clear` as `/new` with no name.
         let command = if name == "/clear" {
@@ -1377,9 +1391,14 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
             || super::telegram_ingress::at_rest(app, cfg.entry()),
         )?
     } else {
+        let entry = cfg.entry();
+        if !commands {
+            super::telegram_ingress::moves_from_app(app, entry, human)?;
+        }
         // The files go with the journal item as files (SabioAstra r4
-        // #1797-3): the new core reads no reference into this store.
-        let files = if !plain && app.shared.engine_flag.foreign(cfg.entry())? {
+        // #1797-3): the new core reads no reference into this store. The same
+        // while it moves there.
+        let files = if !plain && (flag.foreign(entry)? || flag.handover_in_progress(entry)?) {
             super::new_core::staged_files(app, &request.files, request.visual.as_ref())?
         } else {
             Vec::new()
