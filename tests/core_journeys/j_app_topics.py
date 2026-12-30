@@ -14,6 +14,8 @@ T2. its general is the first conversation to move (the one of `moves.repairs` wa
 T3. its release cannot serve a being with no Telegram: a Topic that the person
     asked for does not open, they are told so once, in the app, and what they
     wrote to it waits; repaired, it opens and answers.
+T4. they ask for a Topic before the opener ran for the first time: the app lists
+    it from its birth, and once the opener runs it opens and answers.
 
 usage: j_app_topics.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> [T1 ...]
 """
@@ -47,7 +49,7 @@ class Being(Host):
 
 
 @contextlib.contextmanager
-def being(new, accepted=True, before=lambda h: None):
+def being(new, accepted=True, before=lambda h: None, runs=True):
     short = tempfile.TemporaryDirectory(prefix='o-', dir='/tmp')
     home = pathlib.Path(short.name)
     h = None
@@ -56,7 +58,8 @@ def being(new, accepted=True, before=lambda h: None):
         try:
             h = Being(host, home, accepted)
             before(h)
-            h.start_timer()
+            if runs:
+                h.start_timer()
             yield x, h
             report('no Telegram', {'asked': x.j.telegram_methods, 'sent': x.j.messages, 'relays': [p.name for p in h.units.glob('*relay*')]}, {'asked': [], 'sent': [], 'relays': []})
         except BaseException:
@@ -166,5 +169,19 @@ def t3():
             {'told': [True], 'early': 0, 'answers': 1, 'alerts': 1})
 
 
+def t4():
+    with being((GENERAL, TOPIC), before=lambda h: h.configure(), runs=False) as (x, h):
+        x.entry(GENERAL, 'General')
+        key = garden(x)
+        name = f't{key.split(":")[1]}'
+        x.write('#Garden Good morning [fixture:reply=A-in-the-garden]')
+        early = (len(x.answers('A-in-the-garden', key)), (h.state / f'daimon-{name}/entry.json').exists())
+        h.start_timer()
+        wait('it answers', lambda: x.answers('A-in-the-garden', key), 180)
+        report('T4 a Topic from before the opener ran is in the app from its birth, and opens once that runs', {
+            'before': early, 'listed': key in x.listed(), 'answers': len(x.answers('A-in-the-garden', key)), 'alerts': h.told()},
+            {'before': (0, False), 'listed': True, 'answers': 1, 'alerts': []})
+
+
 if __name__ == '__main__':
-    run_cases({'T1': t1, 'T2': t2, 'T3': t3}, 3)
+    run_cases({'T1': t1, 'T2': t2, 'T3': t3, 'T4': t4}, 4)

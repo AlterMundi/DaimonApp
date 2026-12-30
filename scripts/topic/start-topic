@@ -149,7 +149,16 @@ def silent(at, now, e):
     say(f'{why}. It is asked again')
     if not no and count['times'] < SILENT:
         return pause
-    if not count['told']:
+    app = of_the_app(at)
+    if app and count['told'] == 'queued':
+        seen = releases.shown(releases.receipts(app['flag_store'], app['conversation']['id']).get(said.get(f'{of} id')))
+        keeps({True: True, False: 'not shown'}.get(seen, 'queued'))
+    elif app and not count['told']:
+        # Its id is written before it is given: given again, by whoever starts next, it is the same one.
+        said.setdefault(f'{of} id', f'start-{uuid.uuid4()}')
+        keeps(False)
+        keeps(tell(at, NOBODY if no else DOWN, said[f'{of} id']))
+    elif not count['told']:
         # Written before it is sent: whatever ends this meanwhile, it is not known whether it was said, and it is never said again.
         keeps('unknown')
         keeps(tell(at, NOBODY if no else DOWN))
@@ -171,16 +180,25 @@ def rest(seconds, now):
             pass  # it is being set
 
 
-def tell(at, text):
-    """Says this in the Topic: `True`, or `unknown` where it may have arrived, or 'refused' by whoever would refuse it again. False: it
-    surely was not said, and may be with the next start."""
+def of_the_app(at):
+    """The configuration of a Topic that is only in the app, or None."""
     try:
         value = json.loads((at / 'entry.json').read_text())
-        if 'app_home' in value:
-            sent = releases.say_in_app(value, text, f'start-{uuid.uuid4()}')
+        return value if releases.in_app(value) else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def tell(at, text, one=None):
+    """Says this in the Topic: `True`, or `unknown` where it may have arrived, or 'refused' by whoever would refuse it again. False: it
+    surely was not said, and may be with the next start. In the app it is `queued`, under the id `one`."""
+    try:
+        if value := of_the_app(at):
+            sent = releases.say_in_app(value, text, one)
             if not sent:
                 say('it was not said in the app')
             return sent
+        value = json.loads((at / 'entry.json').read_text())
         chat, thread = map(int, value['conversation']['id'].split(':'))
         ask = urllib.request.Request(f'{value["telegram"]}/sendMessage', data=json.dumps({'chat_id': chat, 'message_thread_id': thread, 'text': text}).encode(),
                                      headers={'Content-Type': 'application/json'})
@@ -209,7 +227,7 @@ def ends_often(at, release):
 
 
 def relay_runs(name, release):
-    """The relay of this release runs and listens: an entry adds to its messages by edits that an older relay may refuse, so it comes first."""
+    """The relay of this release has all that it needs, runs and listens, where there is Telegram: an entry adds to its messages by edits that an older relay may refuse, so it comes first."""
     unit = f'daimon-{name}-relay'
 
     def show(what):
@@ -222,8 +240,9 @@ def relay_runs(name, release):
             return []
 
     want = str(releases.RELEASES / release / 'scripts/telegram_relay.py')
-    if not (releases.UNITS / f'{unit}.service').exists():
-        return True
+    if missing := releases.lacks(name, releases.STATE / f'daimon-{name}'):
+        say(f'it lacks {", ".join(missing)}')
+        return False
     if want not in line():
         subprocess.run(['systemctl', '--user', 'restart', unit], timeout=60, check=False)
     for _ in range(80):
@@ -247,7 +266,7 @@ def main(name, *args):
     except (releases.Silent, Nobody) as e:
         rest(silent(at, now, e), now)
         return 1  # systemd starts it again
-    if not relay_runs(name, release):
+    if not of_the_app(at) and not relay_runs(name, release):
         say(f'the relay of {release} does not listen')
         if releases.record(at).get('opened') != release:
             return 1

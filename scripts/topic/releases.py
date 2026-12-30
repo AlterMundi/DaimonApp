@@ -2,6 +2,7 @@
 of its own is STATE/release.json: the last release that opened there (`opened`), the last one that ran (`ran`: it wrote the store), one that is being
 tried, one that did not open and is not tried again until `current` is set again (`refused`: the one before goes on), when the last starts were
 (`starts`), and that nothing could start and why (`silent`), and what was said of that (`said`). Read by start-topic, daimon-release and the scripts that open a Topic."""
+import contextlib
 import http.client
 import json
 import os
@@ -9,6 +10,7 @@ import pathlib
 import re
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
@@ -25,6 +27,7 @@ COPIES = 2  # of core/ in a Topic: as the last releases that opened there left i
 LOOKS = 3  # PROJECTS of crates/daimon-entry/src/rollback.rs: the first number whose `rollback-check` may write, and takes `--look`
 WAITS = 10  # seconds between two questions, while only time is in the way
 TOLD = {False: 'The person was not told yet', True: 'The person was told', 'unknown': 'It is not known whether the person was told',
+        'queued': 'The app tells the person as soon as the Gateway shows it', 'not shown': 'The person was NOT told: the app could not show it',
         'refused': 'The person was NOT told: Telegram refuses it'}  # of a Topic that is down with no release that answers (`silent`)
 MARK = '{release}'  # how a file of a Topic names the release that reads it; resolved only by that release's own programs
 
@@ -33,6 +36,32 @@ def current():
     """(the release that `current` names, when it was set)."""
     link = RELEASES / 'current'
     return link.resolve(strict=True).name, int(link.lstat().st_mtime)
+
+
+def in_app(entry):
+    """Whether a Topic, by its configuration (parsed), is of a being that is only in the app: the one place that decides it. As the entry reads it, a
+    setting that is null is not there."""
+    return entry.get('app_home') is not None
+
+
+def units(name, entry):
+    """The units that a Topic has to have, the entry first: its relay too where there is Telegram."""
+    return [f'daimon-{name}', *([] if in_app(entry) else [f'daimon-{name}-relay'])]
+
+
+def lacks(name, at, staged=False):
+    """What a Topic needs to run and is not there: its units, as they are installed or as they are `staged`, and the files of settings that they require."""
+    entry, missing = json.loads((at / f'entry.json{".next" if staged else ""}').read_text()), []
+    for unit in units(name, entry):
+        file = at / f'{unit}.service.next' if staged else UNITS / f'{unit}.service'
+        try:
+            text = file.read_text()
+        except FileNotFoundError:
+            missing.append(str(file))
+            continue
+        needs = (v.strip('"').replace('%h', str(HOME)) for v in re.findall(r'(?m)^EnvironmentFile=([^-\s].*?)\s*$', text))
+        missing += [v for v in needs if '%' not in v and not pathlib.Path(v).exists()]
+    return missing
 
 
 def topics():
@@ -169,6 +198,25 @@ def takes(release, at, wrote=None, tmp=None):
     return None, None
 
 
+def unserved(release, but=()):
+    """Why it is not known that `release` serves a being with no Telegram, where this host has one: by any entry of it, also of a Topic that never opened
+    yet, or of the model of all, which `topics` does not count. `but`: those that are asked whole. Only its word on that setting counts."""
+    for path in sorted([*STATE.glob('daimon-*/entry.json'), *STATE.glob('daimon-*/entry.json.next')]):
+        try:
+            if path.parent in but or not in_app(json.loads(path.read_text())):
+                continue
+        except (OSError, ValueError, AttributeError):
+            continue
+        try:
+            said = json.loads(entry(release, 'takes-over', path, seconds=ANSWERS).stdout)
+            if type(said['state']) is not int:
+                raise ValueError
+            return IN_APP.format(release) if NO_TELEGRAM in (said['error'] or '') else None
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as e:
+            return f'{release} does not answer whether it serves a being with no Telegram: {type(e).__name__}'
+    return None
+
+
 def not_taken(release, at, tmp=None):
     """Why it is not known that `release` can serve this Topic, for whoever changes nothing then."""
     try:
@@ -178,11 +226,31 @@ def not_taken(release, at, tmp=None):
 
 
 def say_in_app(entry, text, id, release=None):
-    """Says this in the app, where a being with no Telegram has its person: the Gateway shows it, in the name of the Topic, once for each `id`. Whether
-    the flag store took it, which is known: it is of this host."""
-    done = subprocess.run([str(RELEASES / (release or current()[0]) / 'bin/daimon-engine-flag'), entry['flag_store'], 'say-in-app', entry['conversation']['id'],
-                           entry['app_home'], id, text], capture_output=True, text=True, timeout=60)
-    return done.returncode == 0
+    """Hands this to the Gateway, which shows it in the app, where a being with no Telegram has its person, in the name of the Topic: once for each `id`,
+    which whoever says it keeps before, so that a cut, or an answer that was lost, is no reason to lose it nor to say it twice. `queued` once the flag store has
+    it, which is not shown yet (`shown`); False: it surely was not taken, or that is to be asked again with the same `id`."""
+    key = entry['conversation']['id']
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        done = subprocess.run([str(RELEASES / (release or current()[0]) / 'bin/daimon-engine-flag'), entry['flag_store'], 'say-in-app', key,
+                               entry['app_home'], id, text], capture_output=True, text=True, timeout=60)
+        if done.returncode == 0:
+            return 'queued'
+    # One that has other words under this `id` said it already.
+    return 'queued' if receipts(entry['flag_store'], key).get(id, False) is not False else False
+
+
+def receipts(store, key):
+    """{id: the receipt of the Gateway, or None while it has not shown it} of what this conversation says in the app. Empty where that cannot be read."""
+    try:
+        with contextlib.closing(sqlite3.connect(f'{pathlib.Path(store).as_uri()}?mode=ro', uri=True, timeout=5)) as db:
+            return dict(db.execute('SELECT id, receipt FROM gateway_answers WHERE conversation = ?', (key,)))
+    except (sqlite3.Error, ValueError):
+        return {}
+
+
+def shown(receipt):
+    """Whether the Gateway says that the app shows it: True, False once it gave up, None while it is on its way."""
+    return receipt and receipt.startswith(('native:', 'notice:'))
 
 
 def not_begun(code, body):
@@ -284,5 +352,10 @@ def follows(name, text):
     return text
 
 
-if __name__ == '__main__':  # releases.py state UNIT, for deploy-topic.sh
-    print(state(sys.argv[2]))
+if __name__ == '__main__':  # for deploy-topic.sh: releases.py state UNIT | units NAME CONFIG | lacks NAME (what is staged)
+    if sys.argv[1] == 'units':
+        print(*units(sys.argv[2], json.loads(pathlib.Path(sys.argv[3]).read_text())))
+    elif sys.argv[1] == 'lacks':
+        print(*lacks(sys.argv[2], STATE / f'daimon-{sys.argv[2]}', staged=True))
+    else:
+        print(state(sys.argv[2]))

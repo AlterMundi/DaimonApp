@@ -161,7 +161,7 @@ class Model:
 
 def relay_of(name, entry):
     """The unit of its relay, or None: a being that is only in the app has none."""
-    return None if 'app_home' in entry else (UNITS / f'daimon-{name}-relay.service').read_text()
+    return None if releases.in_app(entry) else (UNITS / f'daimon-{name}-relay.service').read_text()
 
 
 class Host:
@@ -257,7 +257,15 @@ class Host:
 
     def whole(self, name):
         """The units of a Topic: its entry, and its relay where there is Telegram."""
-        return {f'daimon-{name}', *([f'daimon-{name}-relay'] if self.relay else [])}
+        return {*releases.units(name, self.settings(name))}
+
+    def settings(self, name):
+        """The configuration of a Topic, live or else staged; of one that has none yet, the one that it gets."""
+        for f in ('entry.json', 'entry.json.next'):
+            with contextlib.suppress(OSError, ValueError):  # one that cannot be read is said by `entries`
+                if isinstance(value := json.loads((STATE / f'daimon-{name}' / f).read_text()), dict):
+                    return value
+        return self.entry
 
     def mine(self):
         """The Topics opened here, or tried: [(name, directory, record)]."""
@@ -341,14 +349,17 @@ class Host:
         One that moves is `like` another model, and starts held under its `handover`."""
         like = like or Model(self.conf['model'])
         key, title, model = record['conversation'], record['name'] or name, like.name
-        files = ['entry.json', 'mcp-servers.json', *([f'daimon-{name}-relay.service'] if like.relay else []), f'daimon-{name}.service']
-        if (record['opened'] or record.get('moved')) and (at / 'entry.json').exists():
+        ran = (record['opened'] or record.get('moved')) and (at / 'entry.json').exists()
+        *relays, own_unit = reversed(releases.units(name, json.loads((at / 'entry.json').read_text()) if ran else like.entry))
+        files = ['entry.json', 'mcp-servers.json', *(f'{u}.service' for u in (*relays, own_unit))]
+        if ran:
             # It ran before: its own files. One that never did is made from the model again on each attempt.
             text = {f: (self.unit(at, f) if f.endswith('.service') else at / f).read_text() for f in files}
         else:
             thread, (relay, status) = key.split(':')[1], self.ports(at)
-            theirs = [like.entry['conversation']['id'].split(':')[1], *(like.entry[k].split(':')[-1].split('/')[0] if k in like.entry else relay for k in ('telegram', 'status'))]
+            theirs = [like.entry['conversation']['id'].split(':')[1], *(like.entry[k].split(':')[-1].split('/')[0] if like.entry.get(k) else relay for k in ('telegram', 'status'))]
             mine = [thread, relay, status]
+            app = releases.in_app(like.entry)
             # `adapters`, the other harnesses that a model may be switched to, each have a list of servers of their own, which is not installed
             # here: with one that is not there the entry does not start.
             entry = {k: v for k, v in like.entry.items() if k not in ('handover', 'adapters', 'app_home', *self.conf['drop'])}
@@ -384,17 +395,17 @@ class Host:
                 for i, v in enumerate(shared):
                     t = t.replace(f'\0{i}\0', v)
                 text[f] = t
-            if 'app_home' in like.entry:  # one for all the Topics of a being, and maybe the model itself
+            if app:  # one for all the Topics of a being, and maybe the model itself
                 text[files[0]] = json.dumps({**json.loads(text[files[0]]), 'app_home': like.entry['app_home']}, indent=2, ensure_ascii=False) + '\n'
             # The settings of projects (entry.json would be refused by a release before them): of the model too, and none where it has none.
             for f in at.glob('projects.json*'):
                 f.unlink()
             if (theirs := like.at / 'projects.json').exists():
                 text['projects.json'] = json.dumps({k: v for k, v in json.loads(theirs.read_text()).items() if k not in self.conf['drop']}, indent=2) + '\n'
-            for secret in ('relay.secret', 'control.secret') if like.relay else ('control.secret',):
+            for secret in ('control.secret',) if app else ('relay.secret', 'control.secret'):
                 if not (at / secret).exists():
                     private(at / secret, secrets.token_urlsafe(32) + '\n')
-            if like.relay:
+            if not app:
                 private(at / 'relay.env', f'THREAD={thread}\n')
         (at / 'door').mkdir(mode=0o700, exist_ok=True)
         for f, t in text.items():
@@ -456,12 +467,20 @@ class Host:
     def tell(self, at, record, cause, why=None):
         """One plain sentence in the Topic for each cause, and one alert that says how it is now."""
         said = record['said'].setdefault(cause, {'posts': 0, 'next': 0, 'end': None})
+        entry = self.home(record['conversation'])
+        app = releases.in_app(entry)
+        if said['end'] == 'queued':
+            seen = releases.shown(releases.receipts(entry['flag_store'], record['conversation']).get(said['id']))
+            said['end'] = {True: 'said', False: 'refused'}.get(seen, 'queued')
         if not said['end'] and time.time() >= said['next']:
             es, en = (t.format(**(why or {})) for t in SAYS[cause])
+            # In the app the same words go under the same id, until they are taken.
+            id = said.setdefault('id', f'opener-{uuid.uuid4()}') if app else None
+            text = said.setdefault('text', f'{es}\n\n{en}') if app else f'{es}\n\n{en}'
             def leaves():  # until its answer is known it may have arrived, also for whoever finds this record
-                said['end'] = 'unknown'
+                said['end'] = None if app else 'unknown'
                 self.keep(at, record)
-            end, wait = self.post(record['conversation'], f'{es}\n\n{en}', leaves)
+            end, wait = self.post(record['conversation'], text, leaves, id)
             said['end'] = end
             if wait is None and not end:
                 said['posts'], wait = said['posts'] + 1, AGAIN
@@ -472,7 +491,9 @@ class Host:
             record['alert'] = ended(record['alert'], 'The Topic does not exist any more.')
         else:
             code, how, action = ALARMS[cause]
-            told = {'said': 'the person was told in the Topic' if self.relay else 'the person was told in the app', 'refused': 'the person was NOT told: Telegram refuses it there',
+            told = {'said': 'the person was told in the app' if app else 'the person was told in the Topic',
+                    'queued': 'the app tells the person as soon as the Gateway shows it',
+                    'refused': 'the person was NOT told: ' + ('the app could not show it' if app else 'Telegram refuses it there'),
                     'unknown': 'it is not known whether the person was told: that is not sent again'}.get(said['end'], 'the person was not told yet')
             record['alert'] = raised(self.entry.get('alerts'), record['alert'], f'topic-not-open-{at.name.removeprefix("daimon-t")}', code,
                                      f'The new Topic {at.name.removeprefix("daimon-")} {how.format(**(why or {}))}. What came to it is kept, and {told}.',
@@ -513,15 +534,21 @@ class Host:
     def keep(at, record):
         private(at / 'opening.json', json.dumps(record, indent=1) + '\n')
 
-    def post(self, key, text, leaves=lambda: None):
+    def home(self, key):
+        """The configuration that says where this Topic has its person."""
+        return self.settings(f't{key.split(":")[1]}')
+
+    def post(self, key, text, leaves, id):
         """(how it ended, seconds until it may be tried again). It ends 'said', 'gone' (no such Topic any more) or 'unknown': it may have
         arrived, so it is never sent again, nor counted as said. With none it was not said: seconds when it is only not now, None when Telegram refused it.
-        `leaves` is called right before it is sent. For a being with no Telegram the Gateway says it in the app."""
-        if not self.relay:
+        `leaves` is called right before it is sent. For a being with no Telegram the Gateway says it in the app, once for each `id`, which `leaves`
+        keeps: it ends 'queued', or is given again."""
+        entry = self.home(key)
+        if releases.in_app(entry):
             leaves()
-            entry = {**self.entry, 'conversation': {'id': key}}
-            return ('said', None) if releases.say_in_app(entry, text, f'opener-{uuid.uuid4()}', self.release) else (None, 60)
-        arg = lambda name, other=None: (m := re.search(rf'--{name} (\S+)', self.relay)) and m[1] or other  # noqa: E731
+            return ('queued', None) if releases.say_in_app({**entry, 'conversation': {'id': key}}, text, id, self.release) else (None, 60)
+        relay = self.relay or relay_of(f't{key.split(":")[1]}', entry)
+        arg = lambda name, other=None: (m := re.search(rf'--{name} (\S+)', relay)) and m[1] or other  # noqa: E731
         token = pathlib.Path(arg('token-file').replace('%h', str(HOME))).read_text().strip()
         bot, (chat, thread) = self.entry.get('telegram_bot', 'telegram'), map(int, key.split(':'))
         # The writes of the bot are counted together, and a limit of Telegram holds every entry.
@@ -602,7 +629,7 @@ class Host:
                 record['alert'] = ended(record['alert'], 'The new Topic has its entry, and its harness took what came to it.')
                 self.sends(at, record)
             return False
-        if (releases.record(at).get('silent') or {}).get('told') in (True, 'unknown'):
+        if (releases.record(at).get('silent') or {}).get('told') in (True, 'unknown', 'queued'):
             return False  # start-topic said why it does not, and has its alert
         if not record['seen']:
             record['seen'] = int(time.time())

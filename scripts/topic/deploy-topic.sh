@@ -36,8 +36,11 @@ OPEN= CLOSE=
 case "${1:-}" in --open) OPEN=1;; --close) CLOSE=1;; --halt|--again|--stopped|--let-go) ;; *) sed -n '2,/^set -u/p' "$0" | grep '^#'; exit 2;; esac
 N=$2
 S=$HOME/.local/state/daimon-$N
-# A being that is only in the app (`app_home`) has no relay.
-RELAY=daimon-$N-relay; grep -qs '"app_home"' "$S/entry.json" "$S/entry.json.next" && RELAY=
+# relay_of CONFIG: its relay, or nothing for a being that is only in the app: releases.py decides it. 1: it cannot be read.
+relay_of() { local u; u=$(python3 -I "$HERE/releases.py" units "$N" "$1" 2>/dev/null) && echo "${u#"daimon-$N"}"; }
+# Of what is installed, or staged where nothing is. One that cannot be read may have a relay, which is looked at and stopped too.
+LIVE=$S/entry.json; [ -f "$LIVE" ] || LIVE=$S/entry.json.next
+RELAY=$(relay_of "$LIVE") || RELAY=daimon-$N-relay; RELAY=${RELAY# }
 main_pid() { systemctl --user show -p MainPID --value daimon-$N; }
 log() { echo "$(date -u +%FT%TZ) $N: $*" | tee -a $LOG; }
 . "$HERE/topic-switch.sh"
@@ -167,9 +170,10 @@ native_busy() { # PID: below it; without one, below the entry
 busy() { echo $(( $(turns_busy) + $(procs_busy) + $(native_busy) + $(unfinished) )); }
 state() { obs | python3 -c "import json,sys;d=json.load(sys.stdin);print(next((c.get('session_state') for c in d['conversations'] if c['id']=='$CONV'),'missing'))" 2>/dev/null || echo unreachable; }
 [ "${BUSY_ONLY:-}" = 1 ] && { echo "turns+deliveries=$(turns_busy) processes=$(procs_busy) native=$(native_busy) unfinished=$(unfinished)"; exit 0; }
-need=
-[ -n "$OPEN" ] && [ -z "$RUNS" ] && need="$S/entry.json.next $S/daimon-$N.service.next ${RELAY:+$S/$RELAY.service.next}"
-for f in $need; do [ -f $f ] || { log "missing $f; nothing changed"; exit 2; }; done
+if [ -n "$OPEN" ] && [ -z "$RUNS" ]; then
+  NEXT=$(relay_of "$CONF") && lacks=$(python3 -I "$HERE/releases.py" lacks "$N") || { log "$CONF cannot be read; nothing changed"; exit 2; }
+  [ -z "$lacks" ] || { log "missing $lacks; nothing changed"; exit 2; }
+fi
 unknown() { log "not known how it is: $*. The next act on it, or the next tick of open_topic.py, goes on with it"; exit 5; }
 # enabled|disabled: whether none of the two is the other thing (one with no [Install] is neither).
 both_are() { local said; said=$(systemctl --user is-enabled daimon-$N $RELAY 2>/dev/null); [ "$(wc -w <<<"$said")" = "$(wc -w <<<"daimon-$N $RELAY")" ] && [[ "$said" != *$([ $1 = enabled ] && echo disabled || echo enabled)* ]]; }
@@ -294,6 +298,8 @@ else
   nothing_owed || unknown "what it owed could not be taken away, and nothing was written"
   systemctl --user reset-failed daimon-$N $RELAY 2>/dev/null  # one that systemd gave up on starts again
   log "open with $(basename "$(readlink -f "$R/current")")"
+  [ -z "$RELAY" ] || [ -n "$NEXT" ] || { systemctl --user disable $RELAY 2>/dev/null; rm -f "$U/$RELAY.service"; }  # it has none any more
+  RELAY=${NEXT# }
   installed=1; mkdir -p $U
   for f in $S/*.next; do
     n=$(basename "$f" .next); case $n in *.service) put "$f" "$U/$n" && chmod 0644 "$U/$n";; *) put "$f" "$S/$n";; esac || installed=

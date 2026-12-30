@@ -313,10 +313,12 @@ Its person has DaimonApp alone, so in steps 3 and 4:
   or with none, does not start and says so.
 - The model Topic of `open-topic.json` is made the same way: what is opened from it has its `app_home`,
   gets no relay, and what the opener has to say to the person is said in the app. `ports` stays as it is.
+  Its alerts say that the person was told only once the Gateway says that the app shows it.
 - In `gateway.toml`: `[telegram] enabled = false` with no token file; `topics` and `new_topic_door` in
   `[engine_flag]`, without which nothing opens or moves by itself; `global_stop` for `/stop all`.
 - Its general can be the first to move: with its name in `moves.allow`, its next message from the app
-  moves it. Only the Topic of `moves.repairs` has to be on the new core before, born there. The other
+  moves it. A move passes only with the Gateway's receipt that the app shows each part of the answer: with
+  the Gateway down it is `answered, delivery not confirmed`. Only the Topic of `moves.repairs` has to be on the new core before, born there. The other
   Topics move at theirs.
 
 ## 5. Verify the requirements
@@ -374,7 +376,7 @@ does not keep it down, as the opener starts one that has unfinished work. Rules:
 back to from before that setting: such a release does not know how to serve it. An entry whose
 `current` is set to one stays on the release it has, keeps serving, and its health says "this
 being has no Telegram, and REL cannot serve a being without it"; `rollback-check` says it too. `use REL` asks
-first, says that same sentence once, and changes nothing.
+first, says that same sentence once, and changes nothing: also while none of its Topics has opened yet.
 To take a change back there, publish a later release without it. Never add `telegram` to go
 back: the being has no bot, and its person would read nothing.
 
