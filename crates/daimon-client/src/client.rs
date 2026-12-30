@@ -444,10 +444,13 @@ pub(crate) async fn answered<T: DeserializeOwned>(
     request: reqwest::RequestBuilder,
 ) -> Result<T, Answer> {
     let unread = |e: reqwest::Error| Answer::Unread(e.without_url().to_string());
-    let unsent = |e: reqwest::Error| match e.is_connect() {
-        // there was no connection to write in
-        true => Answer::Unsent(e.without_url().to_string()),
-        false => unread(e),
+    let unsent = |e: reqwest::Error| {
+        if e.is_connect() {
+            // there was no connection to write in
+            Answer::Unsent(e.without_url().to_string())
+        } else {
+            unread(e)
+        }
     };
     let response = request.send().await.map_err(unsent)?;
     let status = response.status();
