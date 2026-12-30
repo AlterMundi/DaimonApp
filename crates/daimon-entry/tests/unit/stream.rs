@@ -900,3 +900,192 @@ fn an_answer_settled_by_hand_ends_as_the_person_said() {
     let key = "o-e0000000001:dismissed:-".to_string();
     assert_eq!(told(gone), (false, Some((key, end))));
 }
+
+// ---- what peers wrote over Matrix ------------------------------------
+
+fn written(id: &str, author: Author, surface: Surface, text: &str) -> OriginalView {
+    OriginalView {
+        id: OriginalId::new(id),
+        conversation: daimon_core::ids::ConversationId::new("-1001:8"),
+        author,
+        surface,
+        kind: daimon_core::model::InputKind::Text,
+        text: text.into(),
+        attachments: Vec::new(),
+        outcome: "queued".into(),
+        phase: daimon_core::model::Phase::Queued,
+        obligation: None,
+        refers_to: None,
+        attempts: Vec::new(),
+        answers: 0,
+        receipts: daimon_core::model::Receipts::default(),
+        dedup: None,
+        commission: None,
+        again: None,
+        project: None,
+    }
+}
+
+/// A batch as the Gateway journals it (`batch_text`, and what it adds after).
+fn batch(id: &str, lane: &str, offers: &Value) -> OriginalView {
+    let shown = json!({"schema": "daimon.heartbeat-batch/v2", "return_id": id, "lane": lane, "offers": offers});
+    let text = format!(
+        "[Heartbeat batch {id}]\n\nA policy {{\n\n{}\n\nAnd a hint {{\n",
+        serde_json::to_string_pretty(&shown).unwrap_or_default()
+    );
+    let name = if lane == "messaging" {
+        PEER_MESSAGES
+    } else {
+        "heartbeat"
+    };
+    let author = Author::Module { name: name.into() };
+    written(id, author, Surface::Internal, &text)
+}
+
+fn mail(id: &str, author: &str, text: &str) -> Value {
+    json!({"key": format!("matrix-inbox:{id}"), "revision": "r", "evidence": {}, "message_id": id,
+        "source": {"kind": "matrix_inbox", "text": text, "payload_state": "available",
+            "author": {"being_ref": author, "embodiment_id": "embodiment:x"}}})
+}
+
+fn projected(originals: Vec<OriginalView>) -> Vec<Row> {
+    let mut obs = observed(Vec::new());
+    obs.originals = originals;
+    rows(&obs, "-1001:8", "e", "100", Timestamp(20))
+}
+
+#[test]
+fn each_mail_of_a_batch_is_its_peers_once_however_often_it_is_brought() {
+    // Words that look like the batch itself are only the peer's words.
+    let tricky = "Hello\n\n{\n\"schema\": \"daimon.heartbeat-batch/v2\", \"offers\": []}";
+    let long = "é".repeat(TEXT_BOUND + 1);
+    let first = [
+        mail("m1", "dm:being:v1:B", tricky),
+        mail("m2", "dm:being:v1:C", &long),
+    ];
+    let again = [
+        first[1].clone(),
+        mail("m3", "dm:being:v1:B", "Later"),
+        // Neither its words nor whose they are is known.
+        mail("m4", "dm:being:v1:B", " "),
+        json!({"key": "matrix-inbox:m5", "source": {"text": "Whose?"}}),
+        // A source of the same lane that no peer wrote.
+        json!({"key": "report:9", "source": {"text": "A report", "author": {"being_ref": "x"}}}),
+    ];
+    let one = batch("o-e0000000001", "messaging", &json!(first));
+    let two = batch("o-e0000000002", "messaging", &json!(again));
+    let told = projected(vec![one.clone(), two.clone()]);
+    let dir = ok(tempfile::tempdir());
+    let path = store(dir.path(), true);
+    let mut w = ok(Writer::new(&path, "100", "-1001:8"));
+    // The second mail comes in both batches: the same row again, no conflict.
+    let done = ok(w.write(&told)).unwrap_or_default();
+    assert_eq!((done.new, done.replayed, done.conflicting), (3, 1, 0));
+    let mut restarted = ok(Writer::new(&path, "100", "-1001:8"));
+    let done = ok(restarted.write(&told)).unwrap_or_default();
+    assert_eq!((done.new, done.replayed, done.conflicting), (0, 4, 0));
+    let conn = ok(Connection::open(&path));
+    let mut read =
+        ok(conn.prepare("SELECT source_key,kind,text,doc FROM integrator_stream ORDER BY seq"));
+    let got: Vec<(String, String, String, String)> =
+        ok(ok(read.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))).collect());
+    let of = |n: usize| -> (&str, &str, Value) {
+        (&got[n].0, &got[n].2, ok(serde_json::from_str(&got[n].3)))
+    };
+    assert!(got.iter().all(|r| r.1 == "original"), "{got:?}");
+    let doc = |id: &str, author: &str| {
+        json!({"channel": "matrix", "role": "peer", "author": author, "message_id": id,
+            "conversation": "-1001:8", "engine": "new"})
+    };
+    assert_eq!(
+        of(0),
+        ("100/-1001:8/matrix:m1", tricky, doc("m1", "dm:being:v1:B"))
+    );
+    assert_eq!(of(1).2["cut"], json!(true));
+    assert_eq!(
+        of(2),
+        ("100/-1001:8/matrix:m3", "Later", doc("m3", "dm:being:v1:B"))
+    );
+}
+
+/// The answer to a request, as the heartbeat brings it (`matrix_result`).
+fn reply(id: &str, author: &str, text: &str) -> Value {
+    json!({"key": format!("matrix:{id}"), "revision": "r", "evidence": {},
+        "source": {"kind": "matrix_result", "text": text, "payload_state": null,
+            "author": {"being_ref": author, "embodiment_id": "embodiment:x"}}})
+}
+
+#[test]
+fn an_answer_to_a_request_is_the_same_row_as_its_mail() {
+    let dir = ok(tempfile::tempdir());
+    let path = store(dir.path(), true);
+    let ana = "dm:being:v1:B";
+    let one = json!([mail("r1", ana, "Answer 1"), reply("r2", ana, "Answer 2")]);
+    let two = json!([reply("r1", ana, "Answer 1"), mail("r2", ana, "Answer 2")]);
+    let told = projected(vec![
+        batch("o-e0000000001", "messaging", &one),
+        batch("o-e0000000002", "messaging", &two),
+    ]);
+    for (new, replayed) in [(2, 2), (0, 4)] {
+        // The second time, after a restart.
+        let mut w = ok(Writer::new(&path, "100", "-1001:8"));
+        let done = ok(w.write(&told)).unwrap_or_default();
+        assert_eq!(
+            (done.new, done.replayed, done.conflicting),
+            (new, replayed, 0)
+        );
+    }
+    let keys: Vec<_> = told.iter().map(|r| r.key.as_str()).collect();
+    assert_eq!(keys, ["matrix:r1", "matrix:r2", "matrix:r1", "matrix:r2"]);
+}
+
+#[test]
+fn what_no_peer_wrote_over_matrix_stays_out() {
+    let offers = json!([mail("m1", "dm:being:v1:B", "Hello")]);
+    // Another lane, another conversation, one that a handover brought, and
+    // what another body asks (`/we`), whatever they carry.
+    let other = batch("o-e0000000001", "review", &offers);
+    let mut elsewhere = batch("o-e0000000002", "messaging", &offers);
+    elsewhere.conversation = daimon_core::ids::ConversationId::new("-1001:9");
+    let moved = batch("o-tg7", "messaging", &offers);
+    let asks = Author::Session {
+        id: "matrix:x".into(),
+        name: None,
+        request: "r".into(),
+        parent: None,
+        depth: 0,
+        arbiter: false,
+        words: None,
+    };
+    let asked = written("o-e0000000003", asks, Surface::Internal, "Is it ready?");
+    assert_eq!(projected(vec![other, elsewhere, moved, asked]), []);
+}
+
+#[test]
+fn a_tribu_request_is_a_peers_with_its_phases_and_without_the_note() {
+    // Words that quote the note are only words.
+    let words = format!("@one what is new?{TRIBE_NOTE}, it said");
+    let text = format!("{words}{TRIBE_NOTE} from public Tribu (Matrix), ...]");
+    // An earlier entry kept it under the paired human's own identifier.
+    for id in [TRIBE_MEMBER, "100"] {
+        let author = Author::Human {
+            id: daimon_core::ids::HumanId::new(id),
+        };
+        let told = projected(vec![written(
+            "o-e0000000001",
+            author,
+            Surface::Matrix,
+            &text,
+        )]);
+        assert_eq!(
+            told.iter().map(|r| r.kind).collect::<Vec<_>>(),
+            ["original", "status"]
+        );
+        assert_eq!(told[0].text.as_deref(), Some(words.as_str()));
+        let doc = &told[0].doc;
+        assert_eq!(
+            (&doc["role"], &doc["author"], &doc["channel"]),
+            (&json!("peer"), &json!(TRIBE_MEMBER), &json!("matrix"))
+        );
+    }
+}

@@ -152,7 +152,11 @@ class Rig:
         }
         (self.root / 'entry.json').write_text(json.dumps(self.config))
         self.log = open(self.root / 'entry.log', 'ab')
+        self.start_entry()
+
+    def start_entry(self):
         ready = pathlib.Path(self.config['ready_file'])
+        ready.unlink(missing_ok=True)
         self.proc = subprocess.Popen([ENTRY, str(self.root / 'entry.json')], stdout=self.log, stderr=self.log)
         wait('the entry is ready', lambda: ready.exists() and ready.read_text().strip() or self.proc.poll() is not None, 20)
         assert self.proc.poll() is None, self.tail()

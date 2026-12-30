@@ -546,7 +546,7 @@ window.Conversation = (() => {
     }
     // What the new core has of this conversation: what was said in Telegram, on
     // both sides. Its answers to what was written here arrive as replies; one
-    // that arrives both ways is shown as the reply. A person's message that has its own card stays
+    // that arrives both ways is shown as the reply, and a peer's message as its card. A person's message that has its own card stays
     // there, and only takes how far it went: that is looked for further back
     // than what is drawn here.
     const WRITTEN_SHOWN=60;
@@ -577,17 +577,19 @@ window.Conversation = (() => {
       // What an earlier read said of a card stays only while this one says it.
       for(const card of inputs.values())if(card.value.origin_kind==="telegram"){delete card.box.dataset.receipt;card.status.textContent=phaseText(card.value);}
       const keep=new Set(),from=items.length-WRITTEN_SHOWN,replies=new Map([...cards.values()].map(card=>[card.source.native_item,card]));
+      // A peer's message has one card, by its id: the one with its reply and details, if it is here.
+      const presented=item=>item.native_item?replies.get(item.native_item):item.matrix_event?cards.get(`matrix:${item.matrix_event}`)||cards.get(`matrix-inbox:${item.matrix_event}`):undefined;
       items.forEach((item,at)=>{
         const card=item.role==="user"&&inputs.get(item.input_id);
         let box=card?.box;
         // Its files are opened from the card that shows it, if it has one.
-        const own=card||item.native_item&&replies.get(item.native_item);
+        const own=card||presented(item);
         if(own&&item.files&&!streamFiles.has(own.box))showStreamFiles(own.box,item);
-        if(!card&&(at<from||item.native_item&&replies.has(item.native_item)))return;
+        if(!card&&(at<from||own))return;
         if(!card){
           keep.add(item.id);box=writtenBoxes.get(item.id);
           if(!box){
-            box=node("article",undefined,item.role==="user"?"reply human-message":"reply");
+            box=node("article",undefined,item.role==="user"&&!item.from?"reply human-message":"reply");
             const body=node("div",undefined,"reply-text"),actions=node("div",undefined,"reply-actions"),time=node("time",undefined,"message-time");
             const current=sameView(box);
             const cut=item.cut?window.IntegratorStream.cutControl(item,{api,make:node,current,denied:failed,show:whole=>setReplyText(body,whole)}):undefined;
@@ -596,7 +598,7 @@ window.Conversation = (() => {
             setReplyText(body,item.text);body.hidden=!item.text&&!!item.files;messageTime(time,item.timestamp);
             if(item.text)actions.append(copyButton(copied));
             if(item.spoken&&window.ReplyListen)actions.append(writtenListen(box,item,whole,current));
-            box.append(node("h3",item.role==="user"?"You":"Conversation"),body,node("p","","reply-status"),actions);
+            box.append(node("h3",item.role==="user"?item.from||"You":"Conversation"),body,node("p","","reply-status"),actions);
             if(cut)box.append(cut.note,cut.more);
             if(item.files)showStreamFiles(box,item);
             box.append(time);
