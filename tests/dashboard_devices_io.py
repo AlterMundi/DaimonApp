@@ -137,6 +137,36 @@ class Devices(unittest.TestCase):
         # Its grant is watched, so taking it back wakes the subscription by itself.
         self.assertIn(self.path(), watched)
 
+    def test_what_a_heartbeat_finds_is_not_told_to_one_that_was_removed_meanwhile(self):
+        self.pair()
+        self.provider.receiver = {'db_path': str(self.fixture.root / 'source.db')}
+        looks, revoke = [], self.fixture.grants.revoke
+
+        class Look:
+            def __call__(self):
+                looks.append(1)
+                if len(looks) == 3:
+                    revoke(challenge)
+                return len(looks), len(looks)
+
+            def close(self):
+                pass
+
+        challenge = self.challenge
+
+        async def changes(paths, subscriptions):
+            yield {'conversation'}
+            yield set()   # an empty heartbeat that finds something: told, with its grant looked at
+            yield set()   # the device is removed while this one looks
+            self.fail('it went on after the device was taken back')
+
+        self.provider.stream_look = Look
+        with patch('dashboard.live.changes', changes):
+            heard = self.client.get('/api/gateway/v1/changes', headers=self.app).text
+        self.assertEqual(len(looks), 3)
+        self.assertEqual(heard.count('data: {"changes"'), 2, heard)
+        self.assertTrue(heard.endswith('event: expired\ndata: {}\n\n'))
+
     def test_it_can_what_the_person_can_at_that_moment(self):
         self.pair()
         operations = self.client.get('/api/gateway/v1', headers=self.app).json()['operations']

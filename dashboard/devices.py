@@ -12,8 +12,9 @@ import time
 
 from scripts.speech_render import lock, sync_directory
 
-from .companion import APP_LIFE, CLIENT_DEVICES
+from .companion import APP_LIFE
 from .private_state import read_json, write_json
+from .provider import Provider
 
 WAITING = 16
 WAIT = 600
@@ -54,7 +55,7 @@ class Devices:
         challenge, label, device = body['challenge'], body['label'], body['device']
         if (not isinstance(challenge, str) or not re.fullmatch('[a-f0-9]{64}', challenge)
                 or not isinstance(label, str) or not 1 <= len(label) <= 64 or not label.isprintable()
-                or device not in CLIENT_DEVICES):
+                or device not in Provider.CLIENT_DEVICES):
             raise ValueError('Unknown request')
         with self.guard:
             now = time.time()

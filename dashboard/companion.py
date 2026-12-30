@@ -11,13 +11,13 @@ import tomllib
 import uuid
 
 from .alerts import has_bot
+from .provider import Provider
 from .private_state import private_directory, read_json, write_json
 from scripts.speech_render import directory, sync_directory, lock, RenderError
 
 
 # How long the app of a person stays theirs after they last used it.
 APP_LIFE = 30 * 86400
-CLIENT_DEVICES = ('phone', 'tablet', 'desktop', 'headset')
 # Each v1 name has exactly the permission of the route that it is another name of.
 V1_NAMES = {'topics':'sessions', 'changes':'events', 'commands':'commands', 'files':'files', 'voice':'voice',
             'speech':'audio', 'requests':'requests'}
@@ -177,7 +177,7 @@ class Grants:
         now, kind = time.time(), grant.get('kind')
         if kind == 'app':
             if (self.home is None or not self.home.enabled or grant.get('human') != self.provider.human
-                    or grant.get('device') not in CLIENT_DEVICES or not isinstance(grant.get('label'), str)
+                    or grant.get('device') not in Provider.CLIENT_DEVICES or not isinstance(grant.get('label'), str)
                     or type(grant.get('made')) is not int):
                 return False
             current = self.home.authority()

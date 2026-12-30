@@ -440,16 +440,6 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
                 async for changed in changes(paths, subscriptions=subscriptions):
                     if await request.is_disconnected():
                         break
-                    try:
-                        # A device taken back is told nothing more: its grant is watched too.
-                        if device and changed or time.monotonic() - checked >= 15 or time.time() >= session['expires']:
-                            current = await authorize_async(request)
-                            checked = time.monotonic()
-                            if current['human'] != session['human']:
-                                break
-                    except HTTPException:
-                        yield 'event: expired\ndata: {}\n\n'
-                        break
                     if look:
                         # Only a notice that names the stream has something of it
                         # to follow. A commit can show after the notice of its
@@ -464,6 +454,17 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
                             if latest != newest:
                                 changed.add('stream')
                             commits, newest = seen, latest
+                    try:
+                        # A device taken back is told nothing more. Its grant is watched too, and
+                        # nothing is waited for between this and what is told.
+                        if device and changed or time.monotonic() - checked >= 15 or time.time() >= session['expires']:
+                            current = await authorize_async(request)
+                            checked = time.monotonic()
+                            if current['human'] != session['human']:
+                                break
+                    except HTTPException:
+                        yield 'event: expired\ndata: {}\n\n'
+                        break
                     if changed:
                         yield f'data: {json.dumps({"changes": sorted(changed)})}\n\n'
                     else:

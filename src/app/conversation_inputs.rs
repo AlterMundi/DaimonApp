@@ -2872,11 +2872,9 @@ async fn voice_submit(
             request.files,
             paired_actor,
             portable.as_ref(),
+            request.client,
         )?
     };
-    app.shared
-        .store
-        .conversation_input_record_client(&mut input, request.client)?;
     if let VoiceMode::Again { asked } = mode {
         // The words would go to the engine that has the conversation now. It
         // says first whether it takes work: nothing is transcribed, and nothing

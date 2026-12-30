@@ -1658,7 +1658,7 @@ class Provider:
         return self.input_now(value)
 
     CLIENT_SURFACES = ('telegram', 'daimonapp', 'daimonapp-web', 'holodeck', 'voice')
-    from .companion import CLIENT_DEVICES
+    CLIENT_DEVICES = ('phone', 'tablet', 'desktop', 'headset')
 
     def check_client(self, value):
         """Client surface and device class reported with an original (context, not authority)."""

@@ -979,6 +979,7 @@ impl Store {
             Vec::new(),
             false,
             None,
+            None,
         )
     }
 
@@ -998,6 +999,7 @@ impl Store {
         files: Vec<crate::files::FileReference>,
         paired_actor: bool,
         portable: Option<&crate::interaction::MatrixDestination>,
+        client: Option<crate::client_surface::ClientSurface>,
     ) -> Result<(ConversationInput, bool)> {
         voice.validate()?;
         if voice.transcription.is_some() {
@@ -1020,7 +1022,7 @@ impl Store {
             }
             None => paired_actor.then_some(SelectedRoute::PairedOriginal),
         };
-        self.capture_original_mode(
+        self.capture_original_from(
             human,
             entry,
             binding,
@@ -1036,6 +1038,7 @@ impl Store {
             None,
             None,
             route,
+            client,
         )
     }
 
@@ -1670,6 +1673,48 @@ impl Store {
         tribu: Option<(crate::interaction::TribuSource, usize)>,
         portable_route: Option<SelectedRoute>,
     ) -> Result<(ConversationInput, bool)> {
+        self.capture_original_from(
+            human,
+            entry,
+            binding,
+            id,
+            text,
+            voice,
+            can_prepare,
+            reply,
+            visual,
+            playback,
+            capture_questions,
+            files,
+            foreground_dialogue,
+            tribu,
+            portable_route,
+            None,
+        )
+    }
+
+    /// The same, with where it comes from: that is kept with a new original, in the same act, and an
+    /// identical retry from elsewhere never adds or changes it.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn capture_original_from(
+        &self,
+        human: i64,
+        entry: SessionKey,
+        binding: &str,
+        id: &str,
+        text: &str,
+        voice: Option<ConversationVoice>,
+        can_prepare: bool,
+        reply: Option<ConversationReply>,
+        visual: Option<crate::visual::VisualSelection>,
+        playback: Option<ConversationPlayback>,
+        capture_questions: Option<std::collections::BTreeMap<String, String>>,
+        files: Vec<crate::files::FileReference>,
+        foreground_dialogue: Option<String>,
+        tribu: Option<(crate::interaction::TribuSource, usize)>,
+        portable_route: Option<SelectedRoute>,
+        client: Option<crate::client_surface::ClientSurface>,
+    ) -> Result<(ConversationInput, bool)> {
         let (private_matrix, private_matrix_host_access, portable, paired_actor) =
             match portable_route {
                 Some(SelectedRoute::Signed(selection, access)) => {
@@ -1854,7 +1899,7 @@ impl Store {
             playback,
             focus,
             routing: None,
-            client: None,
+            client,
             phase: if foreground_dialogue.is_some() && voice.is_none() {
                 "foreground"
             } else if tribu_paused
@@ -4814,37 +4859,54 @@ mod tests {
     }
 
     #[test]
-    fn what_is_said_in_the_persons_app_stays_of_that_app_through_its_transcription() {
+    fn a_recording_is_of_where_it_was_first_captured_whoever_repeats_it() {
         use crate::client_surface::{ClientSurface, Device, Surface};
         let (_file, store, key, binding) = setup();
-        let id = Uuid::now_v7().to_string();
-        let phone = ClientSurface {
+        let phone = Some(ClientSurface {
             surface: Surface::Daimonapp,
             device: Some(Device::Phone),
+        });
+        let capture = |id: &str, client| {
+            store
+                .conversation_voice_capture_files(
+                    100,
+                    key,
+                    &binding,
+                    id,
+                    clip(),
+                    true,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Vec::new(),
+                    true,
+                    None,
+                    client,
+                )
+                .unwrap()
         };
-        let (mut said, _) = store
-            .conversation_voice_capture(100, key, &binding, &id, clip(), true)
-            .unwrap();
-        store
-            .conversation_input_record_client(&mut said, Some(phone))
-            .unwrap();
-        // The same recording again, from who says to be elsewhere, changes nothing.
-        let (mut again, fresh) = store
-            .conversation_voice_capture(100, key, &binding, &id, clip(), true)
-            .unwrap();
-        assert!(!fresh);
-        store
-            .conversation_input_record_client(&mut again, Some(ClientSurface::TELEGRAM))
-            .unwrap();
-        assert_eq!(again.client_surface(), Some(phone));
-        let ready = store
-            .conversation_voice_commit(100, &id, "Lo que dije", voice_proof(&id))
-            .unwrap();
-        assert!(ready.voice.is_some());
-        assert_eq!(
-            ready.client_surface().unwrap().line(),
-            "From: DaimonApp (phone)"
-        );
+        // The browser names nothing in a recording: that is known too, and stays.
+        for (first, then, line) in [
+            (phone, None, "From: DaimonApp (phone)"),
+            (
+                phone,
+                Some(ClientSurface::TELEGRAM),
+                "From: DaimonApp (phone)",
+            ),
+            (None, phone, "From: voice"),
+        ] {
+            let id = Uuid::now_v7().to_string();
+            assert!(capture(&id, first).1);
+            let (again, fresh) = capture(&id, then);
+            assert!(!fresh);
+            assert_eq!(again.client, first);
+            let ready = store
+                .conversation_voice_commit(100, &id, "Lo que dije", voice_proof(&id))
+                .unwrap();
+            assert!(ready.voice.is_some());
+            assert_eq!(ready.client_surface().unwrap().line(), line);
+        }
     }
 
     #[test]
