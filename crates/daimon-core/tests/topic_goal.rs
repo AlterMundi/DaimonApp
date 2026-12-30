@@ -1029,3 +1029,24 @@ fn a_later_pause_of_theirs_holds() {
         assert_eq!(s.core.goal(&c("c1")).unwrap().status, GoalStatus::Paused);
     }
 }
+
+/// A being that is only in the app has one place for all its conversations:
+/// what one of them shows on its own goes there, and not to its own key, where
+/// nobody would see it.
+#[test]
+fn without_telegram_it_is_shown_in_the_one_place_of_the_app() {
+    let config = CoreConfig {
+        app_home: Some("100:1".into()),
+        ..config()
+    };
+    let mut s = Sim::with(config, Store::memory().unwrap(), caps());
+    s.conversation("c1", "alpha");
+    let t = s.t();
+    s.core.set_home_surface(t, &c("c1"), Surface::Web).unwrap();
+    s.drain();
+    take(&mut s, 1, &set("ship it"));
+    let shown: Vec<_> = (s.obs().deliveries.iter())
+        .map(|d| (d.destination.surface, d.destination.conversation.clone()))
+        .collect();
+    assert_eq!(shown, [(Surface::Web, "100:1".to_string())]);
+}

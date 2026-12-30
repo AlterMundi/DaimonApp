@@ -277,6 +277,7 @@ fn takes_over(path: &Path) -> Result<(), Unfit> {
         }
     }
     launcher.check()?;
+    config.check_home().map_err(Unfit::Proved)?;
     if let Some(file) = &config.relay_secret {
         media::secret(file)?;
     }
@@ -306,12 +307,17 @@ const NEW_CORE_SETTINGS: [&str; 3] = [
 /// The settings of this release in a configuration, which an earlier entry
 /// refuses: each one a blocker.
 fn refused_settings(raw: &Value) -> Vec<String> {
+    // Nothing to remove: it is where the person is.
+    let only_app = raw.get("app_home").map(|_| {
+        "this being is only in DaimonApp (`app_home`), which no earlier release serves".to_string()
+    });
     let core = |k: &&str| raw.get("core").is_some_and(|c| c.get(*k).is_some());
     (NEW_SETTINGS.iter())
         .filter(|k| raw.get(**k).is_some())
         .map(|key| (*key).to_string())
         .chain((NEW_CORE_SETTINGS.iter().filter(|k| core(k))).map(|key| format!("core.{key}")))
         .map(|key| remove(&key))
+        .chain(only_app)
         .collect()
 }
 

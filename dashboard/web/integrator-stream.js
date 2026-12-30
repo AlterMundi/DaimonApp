@@ -181,8 +181,13 @@
         // A conversation the new core serves records the same phases and
         // turn statuses under its own sources (daimon-entry app_stream).
         if (event.source === "interaction_instructions" || event.source === "core_originals") {
-          const original = originals.get(key(d.input_id));
+          // One that Gateway shows itself (said by voice, or sent on to this
+          // topic) is known by what the app or Gateway calls it.
+          const original = originals.get(key(d.input_id)) ?? (event.source === "core_originals"
+            ? originals.get(key(d.event_id)) ?? (d.instruction && [...originals.values()].find((item) => item.instruction === key(d.instruction))) : undefined);
           if (!original) continue;
+          // From here on the new core says what becomes of it.
+          if (event.source === "core_originals") original.core = true;
           if (d.native_accepted === true) { original.native_accepted = true; original.accepted_turn = key(d.local_turn); continue; }
           if (event.source === "core_originals" && d.published === true) original.published = true;
           if (event.source === "interaction_instructions") original.instruction = key(d.instruction);
@@ -258,10 +263,10 @@
     if (lastAck) lastAck.latest_acknowledgement = true;
     for (const original of originals.values()) {
       const now = instructions.get(original.instruction);
-      if (original.instruction) original.phase = now && standing(now);
+      if (original.instruction && !original.core) original.phase = now && standing(now);
       // Only an original without an instruction keeps the turn and the phase of
       // its history, and is told as answered by a later reply: nothing else says it.
-      if (original.instruction) {
+      if (original.instruction && !original.core) {
         original.turn = key(now?.local_turn);
         original.input_phase = undefined;
         // An acceptance in a turn it is no longer bound to is past.
@@ -289,7 +294,7 @@
             : HELD_PHASES.has(phase) ? "held"
             : FAILED_TURNS.has(status) ? "failed"
             : STOPPED_TURNS.has(status) ? undefined
-            : original.native_accepted || phase === "received" || (running && phase === "accepted") ? "working" : "received";
+            : original.native_accepted || phase === "received" || running ? "working" : "received";
         }
         continue;
       }

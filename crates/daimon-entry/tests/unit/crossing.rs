@@ -281,6 +281,40 @@ fn it_stays_in_a_pause_that_the_other_release_does_not_read() {
     assert_eq!(crossing.waits(None), None);
 }
 
+/// A being that is only in the app never leaves for a release that cannot serve
+/// one, by that release's own word; one on Telegram is not asked about.
+#[test]
+fn a_being_without_telegram_stays_when_the_other_release_cannot_serve_it() {
+    let old = r#"echo '{"ok":false,"state":3,"incompatible":true,"error":"bad config: unknown field `app_home`, expected one of"}'; exit 1"#;
+    let new = r#"echo '{"ok":true,"state":3,"error":null}'"#;
+    let busy = r#"echo '{"ok":false,"state":3,"incompatible":false,"error":"app_home is busy"}'"#;
+    let mute = "exit 1";
+    let app = json!({"app_home": "100:1"});
+    let on = |says: &str, config: &Value| {
+        let dir = tempfile::tempdir().unwrap();
+        let this = between(dir.path(), says, &json!({}));
+        std::fs::write(&this.config, config.to_string()).unwrap();
+        (dir, this)
+    };
+    let (_dir, this) = on(old, &app);
+    // Before it has answered too.
+    assert!((this.waits(None)).is_some_and(|w| w.contains("has not said yet")));
+    waits_for(&this, None, |w| {
+        w == Some(
+            "this being has no Telegram, and other cannot serve a being without it: it stays on this release",
+        )
+    });
+    let (_dir, this) = on(mute, &app);
+    waits_for(&this, None, |_| lock(&this.next).asked.is_some());
+    assert!(this.waits(None).is_some());
+    for says in [new, busy] {
+        let (_dir, this) = on(says, &app);
+        waits_for(&this, None, |w| w.is_none());
+    }
+    let (_dir, this) = on(old, &json!({"telegram": "http://127.0.0.1:1/bot"}));
+    assert_eq!(this.waits(None), None);
+}
+
 /// What the start-topic of an earlier release wrote in a pause is no word on
 /// the release; what it wrote for anything else stays.
 #[test]

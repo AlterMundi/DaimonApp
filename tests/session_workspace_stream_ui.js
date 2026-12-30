@@ -81,6 +81,25 @@ async function streamOrder(events){
 module.exports={journal,server,streamOrder};
 
 if(require.main===module)(async()=>{
+  // 0. A being that is only in the app: what the new core says of a message
+  // that Gateway shows itself (said by voice, or sent on to a topic) is of that
+  // message, by the name the app or Gateway gave it: at work through its whole
+  // turn, and answered once the app has the answer.
+  for(const [name,doc] of [['voice',{event_id:'v-1'}],['sent on',{instruction:'i-w-1'}]]){
+    const k=journal();
+    if(name==='voice')k.add('b','original','conversation_inputs','v-1','Spoken',{channel:'conversation',role:'human',input_id:'v-1',phase:'journaled'});
+    else {k.original('b','w-1','Written',{channel:'conversation'});k.instruction('b','w-1','queued');k.instruction('b','w-1','cancelled');}
+    const receipt=()=>topicThread(k.events,{'i-w-1':{status:'taken',local_turn:null}}).filter(item=>item.role==='user').map(item=>item.receipt);
+    assert.deepEqual(receipt(),['received'],name);
+    const core=(key,more)=>k.add('b','status','core_originals',`o-1:${key}`,null,{input_id:'o-1',local_turn:'t-1',...doc,...more});
+    k.add('b','status','core_turns','t-1:running',null,{local_turn:'t-1',status:'running'});core('accepted',{phase:'accepted'});
+    assert.deepEqual(receipt(),['working'],`${name}: from the start of its turn`);
+    core('incorporated',{native_accepted:true});
+    k.add('b','reply','core_deliveries','d-1','One moment',{delivery:'d-1',kind:'progress',local_turn:'t-1'});
+    assert.deepEqual(receipt(),['working'],`${name}: while the turn runs`);
+    k.add('b','status','core_turns','t-1:completed',null,{local_turn:'t-1',status:'completed'});core('answered',{phase:'answered',published:true});
+    assert.deepEqual(receipt(),['done'],name);
+  }
   // 1. Order: interleaved topics and integrator items, a steer recorded after
   // its turn's reply, console replies, an unconfirmed original answered in the
   // console, an authored goal round, an original carried as late context and

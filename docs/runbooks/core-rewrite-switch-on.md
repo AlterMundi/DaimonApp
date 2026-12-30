@@ -354,6 +354,13 @@ no release can take is asked again by itself every ten minutes: repair what `sta
 does not keep it down, as the opener starts one that has unfinished work. Rules:
 [One pointer](../core-rewrite-entry.md#one-pointer).
 
+**A being with no Telegram** (`app_home` in its entries' configuration) has no release to go
+back to from before that setting: such a release does not know how to serve it. An entry whose
+`current` is set to one stays on the release it has, keeps serving, and its health says "this
+being has no Telegram, and REL cannot serve a being without it"; `rollback-check` says it too.
+To take a change back there, publish a later release without it. Never add `telegram` to go
+back: the being has no bot, and its person would read nothing.
+
 ## 6. Disable the entry for #Rewrite (rollback of the switch-on only)
 
 There is no way back to the old engine (Nicolás, 2026-12-13). To take

@@ -42,11 +42,11 @@ use daimon_core::engine::ConversationBundle;
 use daimon_core::ids::DeliveryId;
 use daimon_core::ids::{ConversationId, Timestamp};
 use daimon_core::model::Embodiment;
-use daimon_core::model::{Audience, Delivery, DeliveryKind, DeliveryState, ReturnAddress, Surface};
+use daimon_core::model::{Audience, Delivery, DeliveryKind, DeliveryState, ReturnAddress};
 use daimon_engine_flag::{ConversationKey, Engine, FlagError, Handover, Step};
 use serde::Deserialize;
 
-use crate::{Config, Flag, LOCAL, now};
+use crate::{Config, Flag, LOCAL, ingress, now};
 
 /// The `handover` section of the configuration: what a held start imports.
 #[derive(Debug, Clone, Deserialize)]
@@ -307,15 +307,15 @@ pub(crate) fn movable(args: &[String]) -> i32 {
 /// Room for a part's number ("12/34" and a blank line).
 const PART_LABEL: usize = 24;
 
-/// The bundle with the closing notice: one notice on Telegram in the
-/// conversation's thread, pending until this core publishes it, under an id
+/// The bundle with the closing notice: one notice at the
+/// conversation's home, pending until this core publishes it, under an id
 /// of the handover (imported once, verified with the rest). A text over the
 /// surface's limit is in ordered parts, as any answer is: the first under
 /// that id, the next ones under it with `-p000002`, `-p000003`... (a fixed width: parts
 /// are published in the order of their ids).
 pub(crate) fn with_closing_notice(
     bundle: ConversationBundle,
-    conversation: &str,
+    home: &ReturnAddress,
     handover: &str,
     text: &str,
 ) -> ConversationBundle {
@@ -325,7 +325,7 @@ pub(crate) fn with_closing_notice(
         ..
     } = bundle;
     // Several parts carry their number: one sent again later can be placed.
-    let limit = Surface::Telegram.text_limit().unwrap_or(usize::MAX);
+    let limit = home.surface.text_limit().unwrap_or(usize::MAX);
     let mut texts = daimon_core::segment::segments(text, limit);
     if texts.len() > 1 {
         texts = daimon_core::segment::segments(text, limit - PART_LABEL);
@@ -347,11 +347,7 @@ pub(crate) fn with_closing_notice(
             conversation: Some(id.clone()),
             turn: None,
             covers: Vec::new(),
-            destination: ReturnAddress {
-                surface: Surface::Telegram,
-                conversation: conversation.to_string(),
-                message: None,
-            },
+            destination: home.clone(),
             audience: Audience::Everyone,
             part,
             parts,
@@ -463,7 +459,7 @@ pub(crate) fn translated(config: &Config, h: &Handover) -> Result<ConversationBu
         let closing = closing_message(&m1);
         write_whole(&list, closing.internal.as_bytes())?;
         bundle = with_seed_note(bundle, &closing_list_note(&list));
-        bundle = with_closing_notice(bundle, &config.conversation.id, &h.id, &closing.text);
+        bundle = with_closing_notice(bundle, &ingress::home(config, None), &h.id, &closing.text);
     }
     if let Some(language) = &source.left {
         let left = left_behind(&m1, language.starts_with("es"));
@@ -974,7 +970,7 @@ mod tests {
             ),
             "{seeds:?}"
         );
-        let bundle = with_closing_notice(r.bundle.clone(), KEY, "h1", "cerrados");
+        let bundle = with_closing_notice(r.bundle.clone(), &on_telegram(), "h1", "cerrados");
         assert!(bundle.intact());
         let mut core = r.core();
         ok(core.import_conversation(Timestamp::now(), &bundle));
@@ -992,6 +988,35 @@ mod tests {
         assert_eq!(notices[0].kind, DeliveryKind::Notice);
     }
 
+    /// Without Telegram the notice goes to the being's home in the app, whole:
+    /// the limit of a message is Telegram's.
+    #[test]
+    fn a_closing_notice_goes_to_the_app_where_there_is_no_telegram() {
+        let r = rig("closing-app");
+        let home = ReturnAddress {
+            surface: Surface::Web,
+            conversation: "100:1".into(),
+            message: None,
+        };
+        let text = "a line\n".repeat(2_000);
+        let bundle = with_closing_notice(r.bundle.clone(), &home, "h1", &text);
+        let mut core = r.core();
+        ok(core.import_conversation(Timestamp::now(), &bundle));
+        ok(core.activate_conversation(Timestamp::now(), &ConversationId::new(KEY), LOCAL));
+        assert!(core.pending_deliveries(Surface::Telegram).is_empty());
+        let told = core.pending_deliveries(Surface::Web);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!((&told[0].destination, &told[0].text), (&home, &text));
+    }
+
+    fn on_telegram() -> ReturnAddress {
+        ReturnAddress {
+            surface: Surface::Telegram,
+            conversation: KEY.into(),
+            message: None,
+        }
+    }
+
     fn notice_parts(core: &Core) -> Vec<Delivery> {
         core.pending_deliveries(Surface::Telegram)
             .into_iter()
@@ -1001,7 +1026,7 @@ mod tests {
 
     /// The conversation imported with a closing notice, and served here.
     fn with_notice(r: &Rig, text: &str) -> Core {
-        let bundle = with_closing_notice(r.bundle.clone(), KEY, "h1", text);
+        let bundle = with_closing_notice(r.bundle.clone(), &on_telegram(), "h1", text);
         assert!(bundle.intact());
         let mut core = r.core();
         ok(core.import_conversation(Timestamp::now(), &bundle));

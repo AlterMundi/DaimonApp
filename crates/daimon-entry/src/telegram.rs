@@ -1130,8 +1130,19 @@ fn rename(
             None => return true,
         }
     };
+    settle_rename(handle, config, flag, settings, r)
+}
+
+/// What follows once it is known how the rename went: the new name registered,
+/// the person told, and the rename settled. True when it waits for a later pass.
+pub(crate) fn settle_rename(
+    handle: &HostHandle,
+    config: &Config,
+    flag: &Flag,
+    settings: &Settings,
+    mut r: Rename,
+) -> bool {
     let renamed = r.outcome == Some(Outcome::Renamed);
-    let mut r = r;
     if renamed && !r.registered {
         // The other entries of this engine ask it by its new name (#1778):
         // the one it has now, which the person may have changed since.
@@ -1322,7 +1333,7 @@ fn icon_named(
 
 /// Changes the outstanding rename if it is still this one: what it is
 /// then, `None` when it is not or that could not be written.
-fn amend(settings: &Settings, key: &str, f: impl FnOnce(&mut Rename)) -> Option<Rename> {
+pub(crate) fn amend(settings: &Settings, key: &str, f: impl FnOnce(&mut Rename)) -> Option<Rename> {
     settings
         .update(|c| {
             if let Some(x) = c.rename.as_mut().filter(|x| x.key == key) {
@@ -1350,7 +1361,7 @@ fn tell_renamed(handle: &HostHandle, r: &Rename, text: String) -> bool {
 /// A failure keeps it created and is retried on a later pass; a repeated
 /// failure for the same reason is not recorded again. False when what it
 /// learned is held, not recorded yet.
-fn assign_owner(
+pub(crate) fn assign_owner(
     handle: &HostHandle,
     config: &Config,
     flag: &Flag,
@@ -1552,7 +1563,10 @@ fn react(config: &Config, r: &SurfaceReceipt) -> Sent {
 }
 
 fn post(config: &Config, method: &str, kind: &str, body: &[u8], wait: Duration) -> Sent {
-    let url = format!("{}/{method}", config.telegram);
+    let url = format!(
+        "{}/{method}",
+        config.telegram.as_deref().unwrap_or_default()
+    );
     refused(http::post(&url, &[("Content-Type", kind)], body, wait))
 }
 
@@ -1831,21 +1845,47 @@ pub(crate) mod writer_tests {
             setup: impl FnOnce(&mut Core),
             answer: impl Fn(&HostHandle, &str) -> (u16, String) + Send + Sync + 'static,
         ) -> Self {
+            Self::of(
+                name,
+                &json!({ "telegram_pacing_ms": pacing }),
+                setup,
+                answer,
+            )
+        }
+
+        /// The one of a being that is only in the app: the fake relay is there,
+        /// and nobody gave its address.
+        pub(crate) fn in_app(name: &str, setup: impl FnOnce(&mut Core)) -> Self {
+            let app = json!({ "app_home": "100:1", "app_stream": {"store": "/none"} });
+            Self::of(name, &app, setup, |_, _| (500, String::new()))
+        }
+
+        fn of(
+            name: &str,
+            more: &serde_json::Value,
+            setup: impl FnOnce(&mut Core),
+            answer: impl Fn(&HostHandle, &str) -> (u16, String) + Send + Sync + 'static,
+        ) -> Self {
             let dir = std::env::temp_dir().join(format!("writer-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
             let relay = TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("{e}"));
             let port = relay.local_addr().unwrap_or_else(|e| panic!("{e}")).port();
-            let config: Config = serde_json::from_value(json!({
+            let mut config = json!({
                 "dir": dir, "adapter": {"program": "a", "profile": "p"},
                 "conversation": {"id": "100:8", "name": "Rewrite", "harness": "h"},
                 "flag_store": dir.join("flag.sqlite"),
-                "telegram": format!("http://127.0.0.1:{port}/bot"),
-                "telegram_pacing_ms": pacing,
                 "status": "127.0.0.1:0", "ready_file": dir.join("ready"),
                 "human": "100", "being": "b", "embodiment": "e",
-            }))
-            .unwrap_or_else(|e| panic!("{e}"));
+            });
+            for (key, value) in more.as_object().into_iter().flatten() {
+                config[key] = value.clone();
+            }
+            if config["app_home"].is_null() {
+                config["telegram"] = json!(format!("http://127.0.0.1:{port}/bot"));
+            }
+            let config: Config = serde_json::from_value(config).unwrap_or_else(|e| panic!("{e}"));
+            config.check_home().unwrap_or_else(|e| panic!("{e}"));
             let store = Store::open(&dir.join("core.sqlite")).unwrap_or_else(|e| panic!("{e}"));
             let mut core = Core::open(store, crate::core_config(&config), Timestamp::now())
                 .unwrap_or_else(|e| panic!("{e}"));
@@ -1883,7 +1923,10 @@ pub(crate) mod writer_tests {
                     crate::settings::Settings::open(&config.dir).unwrap_or_else(|e| panic!("{e}"));
                 std::thread::Builder::new()
                     .name(name.into())
-                    .spawn(move || super::run(&handle, &config, &flag, &settings))
+                    .spawn(move || match config.telegram {
+                        Some(_) => super::run(&handle, &config, &flag, &settings),
+                        None => crate::app_home::run(&handle, &config, &flag, &settings),
+                    })
                     .unwrap_or_else(|e| panic!("{e}"));
             }
             Self {

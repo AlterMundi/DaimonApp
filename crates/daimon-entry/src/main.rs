@@ -44,6 +44,7 @@
 
 mod alert_store;
 mod alerts;
+mod app_home;
 mod binding;
 mod body;
 mod commands;
@@ -88,7 +89,7 @@ use daimon_core::contract::AdapterConfig;
 use daimon_core::engine::{ArbiterQuota, NewConversation};
 use daimon_core::host::{Host, HostHandle, Launcher, state_dir};
 use daimon_core::ids::{ConversationId, HarnessName, HumanId, SessionId, SystemClock, Timestamp};
-use daimon_core::model::{Author, Embodiment, Surface};
+use daimon_core::model::{Author, Embodiment};
 use daimon_core::report::{PendingReports, Report};
 use daimon_core::{Core, CoreConfig, CoreError, Store};
 use daimon_engine_flag::{ConversationKey, Engine, FlagStore};
@@ -117,8 +118,17 @@ pub(crate) struct Config {
     pub conversation: Home,
     /// The engine flag store shared with the old engine.
     pub flag_store: PathBuf,
-    /// The loopback Bot API relay base (`http://127.0.0.1:PORT/bot`).
-    pub telegram: String,
+    /// The loopback Bot API relay base (`http://127.0.0.1:PORT/bot`). None:
+    /// this being has no Telegram, and [`Self::app_home`] says where it is.
+    #[serde(default)]
+    pub telegram: Option<String>,
+    /// Of a being that is only in `DaimonApp`: the conversation of the app
+    /// where its person writes and reads (its general, `CHAT:THREAD`). It is
+    /// the home of every conversation of the being: what one says on its own
+    /// goes there, by the way the answers to the app go (gateway.rs), and
+    /// nothing is ever asked of Telegram.
+    #[serde(default)]
+    pub app_home: Option<String>,
     /// The file with the secret the relay gives files for (only its user can
     /// read it). None: no file of a message is read.
     #[serde(default)]
@@ -289,6 +299,43 @@ pub(crate) struct Config {
 }
 
 impl Config {
+    /// Where the conversation is shown: on Telegram, or only in the app.
+    /// Neither, or both, is no configuration to serve with.
+    pub fn check_home(&self) -> Result<(), String> {
+        let wrong = |why: &str| Err(format!("bad config: {why}"));
+        let Some(app) = &self.app_home else {
+            return match self.telegram {
+                Some(_) => Ok(()),
+                None => wrong(
+                    "neither `telegram` nor `app_home`: nobody would see what this conversation says",
+                ),
+            };
+        };
+        if self.telegram.is_some() {
+            return wrong("`telegram` and `app_home`: a being has one home");
+        }
+        if self.relay_secret.is_some() {
+            return wrong("`relay_secret` without `telegram`: there is no relay to ask");
+        }
+        if self.app_stream.is_none() {
+            return wrong(
+                "`app_home` without `app_stream`: the app would not show this conversation",
+            );
+        }
+        let chat = |key: &str| {
+            let (chat, thread) = key.split_once(':')?;
+            thread.parse::<i64>().ok()?;
+            chat.parse::<i64>().ok()
+        };
+        match (chat(app), chat(&self.conversation.id)) {
+            (Some(there), Some(here)) if there == here => Ok(()),
+            _ => wrong(&format!(
+                "`app_home` is {app}, and has to be the general of {} (CHAT:THREAD)",
+                self.conversation.id
+            )),
+        }
+    }
+
     /// The configuration in a file, of the release that reads it: without the
     /// settings of projects, which only an entry that opens needs.
     pub fn read(path: &Path) -> Result<Self, String> {
@@ -1003,6 +1050,7 @@ pub(crate) fn core_config(config: &Config) -> CoreConfig {
     let t = &config.core;
     CoreConfig {
         progress_message: true,
+        app_home: config.app_home.clone(),
         shown_to: only_reader(config),
         turn_deadline_ms: t.turn_deadline_ms.unwrap_or(d.turn_deadline_ms),
         turn_max_ms: t.turn_max_ms.unwrap_or(d.turn_max_ms),
@@ -1094,13 +1142,20 @@ fn automatic_limit_health(config: &Config, limits: &Limits, harness: &str) -> se
 /// The paired human, where they alone read what the conversation shows: its
 /// home is their private chat (whose number is the person's own), and what it
 /// publishes, if anything, is for them.
+///
+/// A being that is only in the app has no chat: its home there is the paired
+/// person's own, and they are who its description says (`human:CLIENT:ID` of
+/// each identifier, as a publication names them).
 fn only_reader(config: &Config) -> Option<HumanId> {
     let (chat, _) = config.conversation.telegram()?;
-    let them = format!("human:telegram:{}", config.human);
+    let (home, them) = if config.app_home.is_some() {
+        (true, body::references(config))
+    } else {
+        let own = chat > 0 && chat.to_string() == config.human;
+        (own, vec![format!("human:telegram:{}", config.human)])
+    };
     let published = config.matrix_publication.as_ref();
-    let alone = chat > 0
-        && chat.to_string() == config.human
-        && published.is_none_or(|p| p.audience.iter().all(|a| *a == them));
+    let alone = home && published.is_none_or(|p| p.audience.iter().all(|a| them.contains(a)));
     alone.then(|| HumanId::new(&config.human))
 }
 
@@ -1149,9 +1204,10 @@ fn bind_home(
         Ok(()) | Err(CoreError::ConversationExists(_)) => {}
         Err(e) => return Err(e),
     }
-    // It lives on Telegram: what it makes on its own (a topic) is made
-    // there even before any human has written.
-    core.set_home_surface(now, &home, Surface::Telegram)?;
+    // What it makes on its own (a topic) is made where it lives, even before
+    // any human has written.
+    let surface = ingress::home(config, None).surface;
+    core.set_home_surface(now, &home, surface)?;
     core.set_arbiter(now, &home, config.arbiter.is_some())?;
     core.set_project(now, &home, config.of_projects.project.clone())?;
     // An earlier release may have served since.
@@ -1227,6 +1283,7 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
     if let Some(c) = &crossing {
         c.watch_opening()?;
     }
+    config.check_home()?;
     std::fs::create_dir_all(&config.dir).map_err(|e| e.to_string())?;
     let settings = Arc::new(settings::Settings::open(&config.dir)?);
     let launcher = EntryLauncher::of(&config, &settings)?;
@@ -1400,7 +1457,11 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
         std::thread::spawn(move || {
             // Never ahead of a Stop the journal held at start.
             gate.wait();
-            telegram::run(&handle, &config, &flag, &settings);
+            if config.telegram.is_some() {
+                telegram::run(&handle, &config, &flag, &settings);
+            } else {
+                app_home::run(&handle, &config, &flag, &settings);
+            }
         });
     }
     {
@@ -1751,6 +1812,92 @@ mod tests {
         for home in ["-100:8", "-100100:8", "200:8", "100", "home"] {
             assert_eq!(only_reader(&config(home, None)), None, "{home}");
         }
+    }
+
+    /// The configuration of a being that is only in the app, with `more` on it.
+    fn in_app(more: &serde_json::Value) -> Config {
+        let mut c = json!({
+            "dir": "/tmp/x", "adapter": {"program": "a", "profile": "p"},
+            "conversation": {"id": "100:8", "name": "Rewrite", "harness": "h"},
+            "flag_store": "/tmp/f", "status": "127.0.0.1:0", "ready_file": "/tmp/r",
+            "human": "100", "being": "b", "embodiment": "e",
+            "app_home": "100:1", "app_stream": {"store": "/tmp/s"}
+        });
+        for (key, value) in more.as_object().into_iter().flatten() {
+            c[key] = value.clone();
+        }
+        c.as_object_mut()
+            .unwrap_or_else(|| panic!("an object"))
+            .retain(|_, v| !v.is_null());
+        serde_json::from_value(c).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// A conversation is shown on Telegram or in the app: one of them, whole.
+    #[test]
+    fn a_being_has_one_home() {
+        assert_eq!(config().check_home(), Ok(()));
+        assert_eq!(in_app(&json!({})).check_home(), Ok(()));
+        for (more, why) in [
+            (json!({"app_home": null}), "neither"),
+            (json!({"telegram": "http://127.0.0.1:1/bot"}), "one home"),
+            (json!({"relay_secret": "/s"}), "no relay"),
+            (json!({"app_stream": null}), "would not show"),
+            (json!({"app_home": "200:1"}), "the general of 100:8"),
+            (json!({"app_home": "100"}), "CHAT:THREAD"),
+            (json!({"app_home": "100:x"}), "CHAT:THREAD"),
+        ] {
+            let said = in_app(&more).check_home();
+            assert!(
+                said.as_ref().is_err_and(|e| e.contains(why)),
+                "{more}: {said:?}"
+            );
+        }
+    }
+
+    /// What a conversation of such a being says on its own goes to the general
+    /// of the app; an answer to an update of Telegram would too.
+    #[test]
+    fn without_telegram_home_is_the_app() {
+        let config = in_app(&json!({}));
+        for message in [None, Some(7)] {
+            let home = ingress::home(&config, message);
+            assert_eq!(home.surface, daimon_core::model::Surface::Web);
+            assert_eq!((home.conversation.as_str(), home.message), ("100:1", None));
+        }
+        let mut core = Core::open(
+            Store::memory().unwrap_or_else(|e| panic!("{e}")),
+            core_config(&config),
+            Timestamp(1),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        prepare(&mut core, &config, None).unwrap_or_else(|e| panic!("{e}"));
+        let id = ConversationId::new("100:8");
+        assert_eq!(ingress::home_of(&core, &id), ingress::home(&config, None));
+    }
+
+    /// In the app the reader is who the being's description says is its person,
+    /// by any of their names. One published to anybody else is not theirs alone.
+    #[test]
+    fn in_the_app_the_only_reader_is_the_paired_person() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let file = dir.path().join("human.json");
+        let described = json!({"name": "P", "identifiers": [
+            {"client": "web", "id": "100"}, {"client": "local", "id": "u-1"}]});
+        std::fs::write(&file, described.to_string()).unwrap_or_else(|e| panic!("{e}"));
+        let to = |audience: &[&str]| {
+            only_reader(&in_app(&json!({
+                "conversation": {"id": "-900:8", "name": "n", "harness": "h"},
+                "human_identity": file,
+                "matrix_publication": {"surface_ref": "s", "audience": audience, "signing_key_file": "/k"}
+            })))
+        };
+        let alone = Some(HumanId::new("100"));
+        assert_eq!(only_reader(&in_app(&json!({}))), alone);
+        assert_eq!(to(&["human:local:u-1"]), alone);
+        assert_eq!(to(&["human:web:100", "human:local:u-1"]), alone);
+        assert_eq!(to(&["human:local:u-1", "human:local:u-2"]), None);
+        assert_eq!(to(&["human:local:u-2"]), None);
+        assert_eq!(to(&["human:telegram:100"]), None);
     }
 
     #[test]
