@@ -1512,7 +1512,7 @@ def v33():
         time.sleep(5)
         counts = {'first': first, 'tried': tried, 'kept': kept, 'told': [b for b, _ in told(x, roses)], 'state': stands(x, roses), 'ran': ran(h, 60, 'roses'), 'opened': len(posts(x, 60, OPENED)),
                   'shut': len(posts(x, 60, 'I could not open')), 'woken': x.harness_read('another conversation commissioned something to') >= 1, 'withdrawn': events(x, 61), 'old_turns': turns(x, since)}
-        assert counts == {'first': [False, True, 'asked'], 'tried': 2, 'kept': 'retained_unsent', 'told': [False, True], 'state': 'done', 'ran': 1, 'opened': 1, 'shut': 0, 'woken': True, 'withdrawn': [], 'old_turns': 0}, counts
+        assert counts == {'first': [False, True, 'asked'], 'tried': 2, 'kept': 'retained_unsent', 'told': [False, True], 'state': 'done', 'ran': 1, 'opened': 1, 'shut': 0, 'woken': True, 'withdrawn': [], 'old_turns': 0}, (counts, told(x, roses), stands(x, roses))
         report('V33 a move that a commission began and fails is tried again so many times, whoever asked reads it, and repaired it is done once', counts)
 
 
