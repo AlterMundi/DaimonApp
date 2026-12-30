@@ -194,7 +194,7 @@ pub(super) fn restore(args: &Args) -> Result<Value> {
     // The Gateway's row is what it goes on with by itself: it comes last.
     let untouched = |conn: &Connection| -> Result<()> {
         ensure!(
-            ledger.owner(&key)?.engine == daimon_engine_flag::Engine::Old
+            ledger.owner(&key)?.kept_by() == daimon_engine_flag::Engine::Old
                 && ledger.handover(&key)?.is_none(),
             "its conversation is not this engine's, or moves"
         );

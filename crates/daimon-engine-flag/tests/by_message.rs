@@ -456,7 +456,7 @@ fn a_move_ends_with_the_last_commission_that_began_it() {
             if at == STEPS.len() - 1 {
                 went.unwrap();
                 assert_eq!(m["state"], "released");
-                assert_eq!(s.owner(&a).unwrap().engine, Engine::New);
+                assert_eq!(s.owner(&a).unwrap().engine, Some(Engine::New));
                 continue;
             }
             assert!(matches!(went, Err(FlagError::NoHandover(_))), "step {at}");
@@ -465,7 +465,7 @@ fn a_move_ends_with_the_last_commission_that_began_it() {
                 (&json!("aborted"), &json!("withdrawn")),
                 "step {at}"
             );
-            assert_eq!(s.owner(&a).unwrap().engine, Engine::Old);
+            assert_eq!(s.owner(&a).unwrap().engine, None); // it sleeps on
             // What came since waits, and begins its own.
             s.may_move(std::slice::from_ref(&a), 900).unwrap();
             let held = s.held(1).unwrap().pop().unwrap();

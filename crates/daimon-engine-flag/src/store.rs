@@ -97,9 +97,12 @@ pub(crate) fn owner_in(conn: &Connection, key: &ConversationKey) -> Result<Owner
         )
         .optional()?;
     match row {
+        // Only here is the mark read: where it is not set, or in a store that
+        // never had it, nothing changes.
+        None if off_in(conn)? => Ok(Owner::NOBODY),
         None => Ok(Owner::DEFAULT),
         Some((engine, revision, position)) => Ok(Owner {
-            engine: crate::named(&engine)?,
+            engine: Some(crate::named(&engine)?),
             revision: u(revision),
             position: u(position),
         }),
@@ -208,6 +211,11 @@ fn kept_in(conn: &Connection, key: &str) -> Result<Option<Value>, FlagError> {
         .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
         .optional()?;
     Ok(text.map(|t| serde_json::from_str(&t)).transpose()?)
+}
+
+/// Whether the old engine is switched off here ([`FlagStore::old_engine_off`]).
+fn off_in(conn: &Connection) -> Result<bool, FlagError> {
+    Ok(kept_in(conn, "old_engine_off")? == Some(Value::Bool(true)))
 }
 
 fn words(accepted: &Value) -> Option<&serde_json::Map<String, Value>> {
@@ -411,7 +419,7 @@ fn held_in(conn: &Connection, human: i64) -> Result<Vec<Held>, FlagError> {
     }
     let mut asked = std::collections::BTreeMap::<_, Vec<_>>::new();
     for one in asked_in(conn, None)? {
-        if owner_in(conn, &one.executor)?.engine == Engine::Old {
+        if owner_in(conn, &one.executor)?.kept_by() == Engine::Old {
             let key = one.executor.as_str().to_owned();
             asked.entry(key).or_default().push(one);
         }
@@ -540,7 +548,7 @@ fn begin_in(
     let h = Handover {
         id: format!("hv-{}-{}-{}", owner.revision + 1, now, n + 1),
         conversation: key.clone(),
-        from: owner.engine,
+        from: owner.kept_by(),
         to,
         expected_revision: owner.revision,
         step: Step::Begun,
@@ -1077,7 +1085,7 @@ impl FlagStore {
                 continue;
             }
             let key = ConversationKey::new(&id);
-            if owner_in(&self.conn, &key)?.engine == crate::Engine::New
+            if owner_in(&self.conn, &key)?.engine == Some(crate::Engine::New)
                 && handover_of(&self.conn, &key)?.is_none()
             {
                 found.push((key, name));
@@ -1089,7 +1097,7 @@ impl FlagStore {
     // ---- resolution ----------------------------------------------------
 
     /// The owner of a conversation: the old engine at revision 0 unless it
-    /// was moved.
+    /// was moved, or nobody where that engine is switched off.
     pub fn owner(&self, key: &ConversationKey) -> Result<Owner, FlagError> {
         owner_in(&self.conn, key)
     }
@@ -1254,7 +1262,7 @@ impl FlagStore {
             |r| r.get(0),
         )?;
         if recorded {
-            if existing.engine == engine && existing.revision == 0 {
+            if existing.engine == Some(engine) && existing.revision == 0 {
                 return Ok(existing);
             }
             return Err(FlagError::Conflict(key.clone()));
@@ -1276,7 +1284,7 @@ impl FlagStore {
         )?;
         tx.commit()?;
         Ok(Owner {
-            engine,
+            engine: Some(engine),
             revision: 0,
             position: 0,
         })
@@ -1308,8 +1316,9 @@ impl FlagStore {
 
     /// An item one conversation's entry hands to another conversation (an
     /// alert for the daimon's general, #1824): always journaled for whichever
-    /// engine owns it, never a direct admission, since the caller does not
-    /// serve that conversation. The same `dedup` is journaled once.
+    /// engine owns it, or will once it wakes, never a direct admission, since
+    /// the caller does not serve that conversation. The same `dedup` is
+    /// journaled once.
     pub fn journal_for_owner(
         &mut self,
         key: &ConversationKey,
@@ -1321,7 +1330,7 @@ impl FlagStore {
     ) -> Result<Admission, FlagError> {
         let tx = self.tx()?;
         expire_in(&tx, now)?;
-        let receiving = owner_in(&tx, key)?.engine.other();
+        let receiving = owner_in(&tx, key)?.kept_by().other();
         let admission = admit_in(&tx, key, receiving, entry, kind, dedup, payload, now)?;
         tx.commit()?;
         Ok(admission)
@@ -1341,7 +1350,7 @@ impl FlagStore {
         let tx = self.tx()?;
         expire_in(&tx, now)?;
         let owner = owner_in(&tx, key)?;
-        let granted = if owner.engine == receiving && quiet_in(&tx, key, receiving)? {
+        let granted = if owner.engine == Some(receiving) && quiet_in(&tx, key, receiving)? {
             Some(grant_direct(&tx, key, receiving, now)?)
         } else {
             None
@@ -1367,7 +1376,7 @@ impl FlagStore {
         let tx = self.tx()?;
         expire_in(&tx, now)?;
         let owner = owner_in(&tx, key)?;
-        let granted = if owner.engine != producer
+        let granted = if owner.engine.is_some_and(|engine| engine != producer)
             && owner.revision == owner_revision
             && handover_of(&tx, key)?.is_none()
         {
@@ -1401,14 +1410,16 @@ impl FlagStore {
             .is_some_and(|o| o.state == "open");
         Ok(open
             && self.revoked(obligation)?.is_none()
-            && quiet_in(&tx, key, owner_in(&tx, key)?.engine)?)
+            && quiet_in(&tx, key, owner_in(&tx, key)?.kept_by())?)
     }
 
     /// A human stop received by `receiving`, in one transaction: a handover
     /// that has not flipped is aborted, then the stop is admitted like any
     /// item. When the receiving engine owns the conversation the stop is a
     /// direct admission, so a new handover cannot reach rest before the stop
-    /// is applied and released; otherwise it is journaled for the owner.
+    /// is applied and released; otherwise it is journaled for the owner. One
+    /// that sleeps may still have something running in the old engine from
+    /// before: with nothing waiting, that engine is given the stop too.
     #[allow(clippy::too_many_arguments)]
     pub fn stop_admit(
         &mut self,
@@ -1430,16 +1441,24 @@ impl FlagStore {
                 StopOutcome::Aborted { handover: h, owner }
             }
         };
-        let admission = admit_in(
-            &tx,
-            key,
-            receiving,
-            entry,
-            IngressKind::Control,
-            dedup,
-            payload,
-            now,
-        )?;
+        let asleep = owner.engine.is_none() && receiving == Engine::Old;
+        let admission = if asleep && quiet_in(&tx, key, receiving)? {
+            Admission::Direct {
+                engine: receiving,
+                id: grant_direct(&tx, key, receiving, now)?,
+            }
+        } else {
+            admit_in(
+                &tx,
+                key,
+                receiving,
+                entry,
+                IngressKind::Control,
+                dedup,
+                payload,
+                now,
+            )?
+        };
         tx.commit()?;
         Ok((outcome, admission))
     }
@@ -1489,7 +1508,7 @@ fn admit_in(
         // an item still waiting in the journal keeps its place there (it
         // never overtakes an earlier item, nor runs beside its own copy).
         let own = !handover
-            && owner.engine == receiving
+            && owner.engine == Some(receiving)
             && taken_by.as_deref() == Some(receiving.as_str())
             && applied;
         let admission = if own {
@@ -1517,9 +1536,9 @@ fn admit_in(
     // unclaimed nor taken and not yet applied: a direct item never
     // overtakes an earlier one (two human decisions keep their order).
     if !handover
-        && owner.engine == receiving
-        && unclaimed_in(tx, key, owner.engine)? == 0
-        && unapplied_in(tx, key, owner.engine)? == 0
+        && owner.engine == Some(receiving)
+        && unclaimed_in(tx, key, receiving)? == 0
+        && unapplied_in(tx, key, receiving)? == 0
     {
         let admission = grant_direct(tx, key, receiving, now)?;
         return Ok(Admission::Direct {
@@ -1542,7 +1561,8 @@ fn admit_in(
 
 impl FlagStore {
     /// The engine takes the journal items waiting for the conversations it
-    /// owns and that have no handover in progress, at most `limit`. Its
+    /// owns and that have no handover in progress, at most `limit`: none of
+    /// one that sleeps, which is nobody's. Its
     /// cursor moves in the same transaction: the engine accepts each item
     /// under [`JournalEntry::dedup_key`], and after a crash it accepts
     /// [`FlagStore::claimed`] again, which the dedup key makes harmless.
@@ -1576,11 +1596,16 @@ impl FlagStore {
     ) -> Result<Vec<JournalEntry>, FlagError> {
         let tx = self.tx()?;
         expire_in(&tx, now)?;
+        let unrecorded = if off_in(&tx)? {
+            ""
+        } else {
+            Engine::Old.as_str()
+        };
         let mut found = entries(
             &tx,
             &format!(
                 "SELECT {ENTRY_COLUMNS} FROM journal j
-                 WHERE COALESCE((SELECT engine FROM owners o WHERE o.conversation = j.conversation), 'old') = ?1
+                 WHERE COALESCE((SELECT engine FROM owners o WHERE o.conversation = j.conversation), '{unrecorded}') = ?1
                    AND NOT EXISTS(SELECT 1 FROM handovers h WHERE h.conversation = j.conversation)
                    AND j.seq > COALESCE((SELECT position FROM cursors c WHERE c.conversation = j.conversation AND c.engine = ?1), 0)
                    AND (?3 IS NULL OR j.conversation = ?3)
@@ -1592,7 +1617,7 @@ impl FlagStore {
         // that takes one has taken every earlier item.
         let mut commands = std::collections::BTreeSet::new();
         if let Some(key) = only.map(ConversationKey::new) {
-            if owner_in(&tx, &key)?.engine == engine && handover_of(&tx, &key)?.is_none() {
+            if owner_in(&tx, &key)?.engine == Some(engine) && handover_of(&tx, &key)?.is_none() {
                 let since = now.saturating_sub(COMMAND_WAIT_MS);
                 let given = waiting_in(&tx, &key, engine, false)?;
                 for command in given.into_iter().filter(|c| c.at >= since) {
@@ -1808,8 +1833,11 @@ impl FlagStore {
         let tx = self.tx()?;
         expire_in(&tx, now)?;
         let owner = owner_in(&tx, key)?;
-        if owner.engine == to {
-            return Err(FlagError::AlreadyOwned(key.clone(), to));
+        if owner.kept_by() == to {
+            return Err(match owner.engine {
+                Some(_) => FlagError::AlreadyOwned(key.clone(), to),
+                None => FlagError::NotOwner(key.clone(), to),
+            });
         }
         if handover_of(&tx, key)?.is_some() {
             return Err(FlagError::HandoverInProgress(key.clone()));
@@ -1866,7 +1894,7 @@ impl FlagStore {
 
     /// Whether the old engine is switched off here.
     pub fn is_off(&self) -> Result<bool, FlagError> {
-        Ok(self.kept("old_engine_off")? == Some(Value::Bool(true)))
+        off_in(&self.conn)
     }
 
     /// Whoever moves the topics to the new engine looked at what waits.
@@ -1950,14 +1978,13 @@ impl FlagStore {
         expire_in(&tx, now)?;
         let until = kept_in(&tx, &format!("{MAY_MOVE}{key}"))?.and_then(|v| v.as_u64());
         let owner = owner_in(&tx, key)?;
-        let off = kept_in(&tx, "old_engine_off")? == Some(Value::Bool(true));
-        let quiet = if off {
+        let quiet = if off_in(&tx)? {
             handover_of(&tx, key)?.is_none() && unapplied_in(&tx, key, Engine::Old)? == 0
         } else {
             quiet_in(&tx, key, Engine::Old)?
         };
         if until.is_none_or(|until| now >= until)
-            || owner.engine == Engine::New
+            || owner.engine == Some(Engine::New)
             || !quiet
             || pending_direct(&tx, key)? > 0
             || crate::intent::stop_open(&tx, key)?
@@ -2199,7 +2226,7 @@ impl FlagStore {
             &tx,
             &key,
             now,
-            &json!({"handover": h.id, "event": "flipped", "owner": owner.engine.as_str(),
+            &json!({"handover": h.id, "event": "flipped", "owner": h.to.as_str(),
                     "revision": owner.revision, "position": position}),
         )?;
         tx.commit()?;
