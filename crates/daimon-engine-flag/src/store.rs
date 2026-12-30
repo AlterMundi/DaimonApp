@@ -433,7 +433,7 @@ fn held_in(conn: &Connection, human: i64) -> Result<Vec<Held>, FlagError> {
     let mut stopped = std::collections::BTreeSet::new();
     for e in waiting {
         let key = e.conversation.as_str();
-        if stops(&e) {
+        if e.is_stop() {
             out.remove(key);
             stopped.insert(key.to_owned());
         } else if says(&e, human) {
@@ -514,16 +514,6 @@ fn withdrawn_in(conn: &Connection, h: &Handover) -> Result<bool, FlagError> {
     Ok(!waits.iter().any(|a| ids.iter().any(|i| i["id"] == *a.id)))
 }
 
-/// Whether an item is a Stop of a person.
-fn stops(e: &JournalEntry) -> bool {
-    let p = &e.payload;
-    let c = &p["x_control"];
-    p["op"] == "stop"
-        || c["stop_phrase"] == true
-        || matches!(c["command"].as_str(), Some("/stop" | "/interrupt"))
-            && c["args"].as_str().is_none_or(|a| a.trim() != "status")
-}
-
 /// Whether an item is only a name or an icon that the topic got: no engine
 /// answers it.
 fn renames(e: &JournalEntry) -> bool {
@@ -541,14 +531,14 @@ fn quiet(e: &JournalEntry) -> bool {
         .as_str()
         .is_some_and(|t| t.trim().starts_with('/'));
     let command = typed || p["x_control"]["command"].is_string();
-    stops(e) || renames(e) || e.kind != IngressKind::Control && !command
+    e.is_stop() || renames(e) || e.kind != IngressKind::Control && !command
 }
 
 /// The Stop that keeps a conversation that sleeps closed, among what `waits`
 /// in its journal: the last one, with nothing there that is answered also
 /// while it is stopped, a `/resume` the first.
 fn stands(waits: &[JournalEntry]) -> Option<&JournalEntry> {
-    let last = waits.iter().rfind(|e| stops(e))?;
+    let last = waits.iter().rfind(|e| e.is_stop())?;
     waits.iter().all(quiet).then_some(last)
 }
 

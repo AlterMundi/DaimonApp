@@ -307,6 +307,8 @@ fn a_stop_that_settled_moves_with_what_waits_and_one_that_settles_holds() {
     let words = json!({"message": {"from": {"id": 1}, "text": "hi"}});
     let stop = json!({"message": {"from": {"id": 1}, "text": "/stop"}, "x_control": {"command": "/stop", "args": ""}});
     let of = |command: &str| json!({"message": {"from": {"id": 1}, "text": command}, "x_control": {"command": command, "args": ""}});
+    let query = |command: &str, args: &str| json!({"message": {"from": {"id": 1}, "text": format!("{command} {args}")}, "x_control": {"command": command, "args": args}});
+    let status = "status 0199a1b2-0000-7000-8000-000000000001".to_owned();
     let (human, control) = (IngressKind::Human, IngressKind::Control);
     let beat = json!({"text": "beat"});
     let waits = |items: &[(IngressKind, &Value)]| {
@@ -340,12 +342,23 @@ fn a_stop_that_settled_moves_with_what_waits_and_one_that_settles_holds() {
         &[(human, &words)][..],
         &[(control, &stop), (human, &of("/resume"))],
         &[(control, &of("/status")), (control, &stop)],
+        // A command that is answered stops nothing, whatever it is called.
+        &[(human, &words), (control, &query("/stop", "status"))],
+        &[(human, &words), (control, &query("/stop", &status))],
+        &[(control, &query("/stop", &status))],
+        &[(control, &query("/interrupt", "and look at this"))],
+        &[(control, &stop), (control, &query("/stop", &status))],
         &[(control, &stop), (control, &words)],
     ] {
         let (mut s, garden) = waits(items);
         assert!(s.stopped_asleep(&garden).unwrap().is_none());
         assert_eq!(refused(&mut s, &garden), "something waits in its journal");
         assert_eq!(state(&s, "a"), "open");
+        // Nor in one that moves closed, where only words go along.
+        if items.iter().any(|(kind, _)| *kind == control) {
+            let begun = s.begin_asleep(&garden, 200, 1_000, true, &[]).unwrap();
+            assert_eq!(begun.unwrap_err(), "something waits in its journal");
+        }
     }
     // One that moves closed takes its words along, and no order.
     let (mut s, garden) = waits(&[(human, &words), (human, &of("/resume"))]);

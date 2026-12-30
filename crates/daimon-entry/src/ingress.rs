@@ -23,6 +23,7 @@ use daimon_core::model::{
 };
 use daimon_engine_flag::{
     ConversationKey, Engine, EntryPoint, FlagError, FlagStore, IngressKind, JournalEntry,
+    typed_command,
 };
 use serde_json::Value;
 
@@ -1258,17 +1259,6 @@ fn choose_command(
     }
 }
 
-/// A text typed in the app read as the Gateway reads every command
-/// (`normalize_command`): its name in any case, without the bot it may name,
-/// its arguments trimmed.
-fn typed_command(text: &str) -> Option<(String, &str)> {
-    let text = text.trim();
-    let (name, args) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
-    let name = name.strip_prefix('/')?.trim_start_matches('/');
-    let name = name.split_once('@').map_or(name, |(name, _)| name);
-    Some((format!("/{}", name.to_lowercase()), args.trim()))
-}
-
 /// A command the paired human's app asks: answered in the app, where it was
 /// asked (`input`: the app's id of what was typed).
 fn app_command(
@@ -1519,9 +1509,13 @@ fn dated(mut item: Item, at: u64) -> Item {
 pub(crate) fn item(config: &Config, e: &JournalEntry) -> Item {
     let p = &e.payload;
     match (e.entry, e.kind) {
-        (EntryPoint::Telegram, kind) => telegram(config, p, kind == IngressKind::Control),
+        (EntryPoint::Telegram, kind) => {
+            telegram(config, p, kind == IngressKind::Control, e.is_stop())
+        }
+        // Also one typed in the app that an older Gateway journaled as a
+        // message (SabioAstra r4 #1797-1).
+        _ if e.is_stop() => Item::Control("stop".into()),
         (_, IngressKind::Control) => match p["op"].as_str() {
-            Some("stop") => Item::Control("stop".into()),
             // A command typed in the app with this conversation selected, as
             // the Gateway recognized it (Telegram's `x_control`).
             Some("command") if e.entry == EntryPoint::Web => {
@@ -1699,13 +1693,10 @@ fn web(config: &Config, p: &Value) -> Item {
     // the conversation's control (SabioAstra r4 #1797-1).
     if no_files && p["voice"] != true {
         let id = p["client_id"].as_str().filter(|id| !id.is_empty());
-        if let Some((name, args)) = typed_command(text) {
-            if matches!(name.as_str(), "/stop" | "/interrupt") && args.is_empty() {
-                return Item::Control("stop".into());
-            }
-            if let Some(item) = app_command(config, p, &name, args, id) {
-                return item;
-            }
+        if let Some((name, args)) = typed_command(text)
+            && let Some(item) = app_command(config, p, &name, args, id)
+        {
+            return item;
         }
     }
     let (files, said) = web_files(config, p);
@@ -1952,7 +1943,7 @@ fn pressed(config: &Config, q: &Value) -> Item {
 }
 
 /// A Telegram update journaled by the old engine for this conversation.
-fn telegram(config: &Config, u: &Value, control: bool) -> Item {
+fn telegram(config: &Config, u: &Value, control: bool, stop: bool) -> Item {
     if u["callback_query"].is_object() {
         return pressed(config, &u["callback_query"]);
     }
@@ -1972,6 +1963,11 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
         .as_str()
         .or_else(|| m["caption"].as_str())
         .unwrap_or_default();
+    // [`JournalEntry::is_stop`]: a bare command, or a stop order that the
+    // Gateway recognized.
+    if stop {
+        return Item::Control("stop".into());
+    }
     // The operation in `x_control` is the old engine's own recognition of a
     // command or a typed stop. State changes only on it, applied as it is: an
     // update without it is an ordinary message, whatever its text or caption
@@ -1983,9 +1979,6 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
     if let Some(name) = c["command"].as_str() {
         let name = name.to_lowercase();
         let args = c["args"].as_str().unwrap_or_default().trim();
-        if matches!(name.as_str(), "/stop" | "/interrupt") && args.is_empty() {
-            return Item::Control("stop".into());
-        }
         let sender = m["from"]["id"].as_i64().map(|id| Author::Human {
             id: HumanId::new(id.to_string()),
         });
@@ -1996,9 +1989,6 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
             *asked = daimon_core::model::SurfaceEnvelope::telegram(u).order;
         }
         return item;
-    }
-    if c["stop_phrase"] == true {
-        return Item::Control("stop".into());
     }
     // A control the old engine did not name: no state change. It journals the
     // members of an album as controls too (#1554).

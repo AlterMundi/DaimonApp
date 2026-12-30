@@ -179,6 +179,7 @@ V52. V11, and the old engine is stopped when it has written down the notice of w
 V54. the sweep moves one whose Stop waits in its journal after words, one with a Stop of long before that
     never ended, and one that stays closed and has words: none runs anything nor says anything, also
     when their people write, and that is no failure of their class. Each answers after its /resume.
+    `/stop status`, also with an ID, and `/interrupt` with words after it stop none: each is answered.
 V55. what moves it is cut once its goal is off, before the flip and after it, also in the sweep, and the
     openers are then of an earlier release: the goal is back as it was, or is told once.
 
@@ -2464,7 +2465,8 @@ def v51():
 def v54():
     with moving() as (x, h):
         names = {60: 'Garden', 61: 'Orchard', 62: 'Meadow'}
-        for thread, name in names.items():
+        asks_only = {63: ('/stop status', 'Quarry'), 64: ('/stop status 0199a1b2-0000-7000-8000-000000000001', 'Hill'), 65: ('/interrupt and look at this', 'Brook')}
+        for thread, name in (*names.items(), *((t, name) for t, (_, name) in asks_only.items())):
             topic(x, thread, name)
         tool = h.releases / 'core-one/scripts/topic/move_topic.py'
         text = tool.read_text()
@@ -2484,10 +2486,28 @@ def v54():
         wait('its Stop waits there too', lambda: len(untaken(x, 60)) == 2, 30)
         x.j.admit('In the closed one [fixture:reply=in the closed one]', topic=62)
         wait('it is kept too', lambda: untaken(x, 62), 30)
-        sweeping(x, h, *names, stay=[f'{x.chat}:62'])
+        # A question about a Stop, or an order with words after it, stops nothing: what each of these asked and what it was answered stay as they are.
+        for thread, (order, _) in asks_only.items():
+            for name in ('open', 'answered'):
+                with contextlib.closing(sqlite3.connect(x.store, timeout=20)) as db, db:
+                    db.execute("INSERT INTO obligations(id, requester, executor, instruction, author, state, created_at, content) VALUES(?, ?, 'matrix:somebody', ?, ?, 'open', ?, ?)",
+                               (f'q{thread}-{name}', f'{x.chat}:{thread}', f'iq{thread}-{name}', json.dumps({'kind': 'session_request'}), int(time.time() * 1000), json.dumps({'text': 'Look at the roses'})))
+            sql_write(x.store, f"INSERT INTO obligation_events(event_id, obligation, kind, body, emitted_by, emitted_at) VALUES('q{thread}-answered:1', 'q{thread}-answered', 'completed',"
+                               f" '{json.dumps({'text': f'the roses of {thread}', 'parts': []})}', 'new', {int(time.time() * 1000)})")
+            x.j.admit(order, topic=thread)
+            wait('the question is kept', lambda t=thread: len(untaken(x, t)) == 1, 30)
+        sweeping(x, h, *names, *asks_only, stay=[f'{x.chat}:62'])
         starts(h)
         status = swept(h)
         time.sleep(8)
+        stop_of = lambda t: sql_read(h.state / f'daimon-t{t}/core/core.sqlite', "SELECT json_extract(body, '$.stop.by.kind') FROM docs WHERE kind = 'conversation'")[0][0]  # noqa: E731
+        asked = {t: {'by': move_of(h, t).get('by'), 'stop': stop_of(t), 'told': len(posts(x, t, 'Nothing was changed')), 'open': sql_read(x.store, f"SELECT state FROM obligations WHERE id = 'q{t}-open'")[0][0],
+                     'suppressed': sql_read(x.store, f"SELECT count(*) FROM obligation_events WHERE event_id = 'q{t}-answered:1' AND receipt LIKE 'suppressed%'")[0][0]} for t in asks_only}
+        assert asked == {t: {'by': None, 'stop': None, 'told': 1, 'open': 'open', 'suppressed': 0} for t in asks_only}, asked  # each opened by what its person asked, like any other, and was answered
+        for thread in asks_only:
+            x.j.admit(f'And now [fixture:reply=now in {thread}]', topic=thread)
+        for thread in asks_only:
+            wait('the next message has its turn', lambda t=thread: posts(x, t, f'now in {t}'), 200)
         stops = lambda t: sql_read(h.state / f'daimon-t{t}/core/core.sqlite', "SELECT json_extract(body, '$.stop.by.kind'), json_extract(body, '$.stop.at') FROM docs WHERE kind = 'conversation'")[0]  # noqa: E731
         # That one of `moves.stay` does not open at a message is told as ever by who opens the Topics, not by the sweep.
         moved = {'asleep': status['asleep'], 'said': [[p for p in posts(x, t) if 'moved by hand' not in p] for t in names], 'turns': its_turns(h, *names), 'by': [stops(t)[0] for t in names], 'ago': stops(61)[1] == ago, 'waits': [untaken(x, t) for t in names],

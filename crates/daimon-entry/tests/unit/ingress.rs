@@ -104,6 +104,76 @@ fn stops_from_a_command_or_a_typed_stop_order_are_controls() {
     );
 }
 
+/// Whoever reads the journal and the engine that applies it mean the same by a
+/// Stop: what the sweep holds a conversation for is what stops it here.
+#[test]
+fn a_stop_is_the_same_for_the_journal_and_for_who_applies_it() {
+    let c = config();
+    let (telegram, web, human, control) = (
+        EntryPoint::Telegram,
+        EntryPoint::Web,
+        IngressKind::Human,
+        IngressKind::Control,
+    );
+    let said = |command: &str, args: &str| {
+        recognized_update(command, json!({"command": command, "args": args}))
+    };
+    let typed = |text: &str| json!({"text": text, "client_id": "c", "author": 100});
+    let id = "0199a1b2-0000-7000-8000-000000000001";
+    let mut forwarded = said("/stop", "");
+    forwarded["forwarded_origin"] = json!({"type": "user"});
+    let mut spoken = typed("/stop");
+    spoken["voice"] = json!(true);
+    for (door, kind, payload, stops) in [
+        (telegram, control, said("/stop", ""), true),
+        (telegram, control, said("/stop", "  "), true),
+        (telegram, control, said("/STOP", ""), true),
+        (telegram, control, said("/interrupt", ""), true),
+        (telegram, control, said("/stop", "status"), false),
+        (
+            telegram,
+            control,
+            said("/stop", &format!("status {id}")),
+            false,
+        ),
+        (
+            telegram,
+            control,
+            said("/stop", &format!("resume {id}")),
+            false,
+        ),
+        (
+            telegram,
+            control,
+            said("/interrupt", "and look at this"),
+            false,
+        ),
+        (telegram, control, said("/status", ""), false),
+        (telegram, control, forwarded, false),
+        (
+            telegram,
+            control,
+            recognized_update("stop everything", json!({"stop_phrase": true})),
+            true,
+        ),
+        (telegram, human, update("stop everything"), false),
+        (web, control, json!({"op": "stop"}), true),
+        (web, control, json!({"op": "resume", "author": 100}), false),
+        (web, human, typed(" /stop "), true),
+        (web, human, typed("/interrupt@some_bot"), true),
+        (web, human, typed(&format!("/stop status {id}")), false),
+        (web, human, typed("/interrupt and look at this"), false),
+        (web, human, typed("stop"), false),
+        (web, human, spoken, false),
+        (EntryPoint::Matrix, control, json!({"op": "stop"}), true),
+        (EntryPoint::Matrix, human, typed("/stop"), false),
+    ] {
+        let e = entry(door, kind, payload);
+        let applied = item(&c, &e) == Item::Control("stop".into());
+        assert_eq!((e.is_stop(), applied), (stops, stops), "{e:?}");
+    }
+}
+
 #[test]
 fn another_thread_is_refused() {
     let mut u = update("x");
