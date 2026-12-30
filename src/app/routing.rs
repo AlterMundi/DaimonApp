@@ -2706,14 +2706,28 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
     if request.is_none() && flag.enabled() {
         let source = app.shared.store.interaction_source(&i.id, human)?;
         let of_app = source.channel == "conversation" && source.origin.message_id.is_none();
+        // The conversation they chose may have changed since: then it is not
+        // handed over, nor does it move anything. Looked at before the move
+        // that it begins; what the journal already has goes on.
+        let dedup = format!("instruction:{}", i.id);
+        let changed = of_app
+            && flag.admitted(&dedup)?.is_none()
+            && !app
+                .shared
+                .store
+                .conversation_pin_dispatch_allowed(human, &i.id)?;
         // It is the message that moves its topic, as one of Telegram is: from
         // here on it waits in the journal with the move.
-        if of_app && !source.text.trim_start().starts_with('/') {
+        if of_app && !changed && !source.text.trim_start().starts_with('/') {
             super::telegram_ingress::moves_from_app(app, i.target, human)?;
         }
         if of_app && (asleep || flag.foreign(i.target)? || flag.handover_in_progress(i.target)?) {
+            if changed {
+                // Its card shows it.
+                app.shared.store.interaction_cancel_unsent(&i.id, human)?;
+                return Ok(());
+            }
             let entry = SessionKey::new(source.origin.chat_id, Some(source.origin.thread_id));
-            let dedup = format!("instruction:{}", i.id);
             // Its files go with it, as with a message to the general.
             let (files, visual) = app
                 .shared

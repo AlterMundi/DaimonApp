@@ -315,11 +315,12 @@ def a_new_topic(x, general):
 
 def written_to(x, key):
     garden = x.entry(key, 'Garden')
-    row = next(r for r in x.b.get('/api/gateway/v1/topics')['sessions'] if r['audio_key'] == key)
+    listed = lambda: next((r for r in x.b.get('/api/gateway/v1/topics')['sessions'] if r['audio_key'] == key and r['destination']), None)
+    wait('the app can write to it', listed, 30)
+    row = listed()
     with contextlib.closing(sqlite3.connect(f'file:{x.db}?mode=ro', uri=True)) as db:
         native = db.execute('SELECT codex_thread_id FROM sessions WHERE chat_id=100 AND thread_id=?', (int(key.split(':')[1]),)).fetchone()
     to = row['destination']
-    assert to, row
     plain, _ = x.b.text('Water it [fixture:reply=A-watered]', to)
     wait('it answers', lambda: x.answers('A-watered', key), 60)
     data = b'the plan of the garden'

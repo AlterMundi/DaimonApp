@@ -188,7 +188,8 @@ pub(super) fn continuation_on(
 }
 /// The destination of an owned session. One with no profile and no native
 /// thread is a destination where the new core has it (`moved`, asked only
-/// then): that keeps its own session of it. The reference is of the generation
+/// then) and that its admission takes: it starts there or was born there. The
+/// new core keeps its own session of it. The reference is of the generation
 /// here, so a change of owner or of generation refuses an earlier one.
 fn destination_on(
     conn: &Connection,
@@ -199,10 +200,11 @@ fn destination_on(
 ) -> Result<(ConversationReply, ConversationFocus, String)> {
     let (session, _) = super::presentation::entry_on(conn, human, entry)?;
     let entry_binding = super::presentation::entry_binding(conn, human, entry, session)?;
-    let (chat, topic, native, label): (i64, i64, Option<String>, Option<String>) = conn.query_row(
-        "SELECT s.chat_id,s.thread_id,CASE WHEN s.force_fresh_thread=0 THEN NULLIF(s.codex_thread_id,'') END,s.session_title
+    let (chat, topic, native, label, starts): (i64, i64, Option<String>, Option<String>, bool) = conn.query_row(
+        "SELECT s.chat_id,s.thread_id,CASE WHEN s.force_fresh_thread=0 THEN NULLIF(s.codex_thread_id,'') END,s.session_title,
+         s.force_fresh_thread=1 OR EXISTS(SELECT 1 FROM bot_state b WHERE b.key='engine_flag_born:'||s.chat_id||':'||s.thread_id)
          FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id WHERE s.id=?1 AND s.creator_user_id=?2 AND u.allowed=1",
-        params![id,human], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+        params![id,human], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
     let target = SessionKey::new(chat, Some(topic));
     if target == entry
         || super::stopping::fenced_on(conn, entry)?
@@ -247,7 +249,7 @@ fn destination_on(
             ])),
             Some(native),
         )
-    } else if moved(target) {
+    } else if starts && moved(target) {
         let generation = super::presentation::entry_binding(conn, human, target, id)?;
         (
             digest(json!([
@@ -1212,27 +1214,29 @@ mod tests {
                 .map(|v| serde_json::from_value(v["destination"].clone()).unwrap())
         };
         let (alpha, garden) = (SessionKey::new(100, Some(7)), SessionKey::new(100, Some(9)));
-        store
-            .ensure_session(garden, 100, &super::super::tests::defaults())
-            .unwrap();
+        let bare = SessionKey::new(100, Some(10));
+        let defaults = super::super::tests::defaults();
+        store.new_engine_anchor(garden, 100, &defaults).unwrap();
+        store.ensure_session(bare, 100, &defaults).unwrap();
         let before = destination(alpha).unwrap();
         // With no flag, and with one that says nothing of it, it is not one.
         assert!(destination(garden).is_none());
-        let flag = crate::engine_flag::EngineFlag::open(Some(&crate::engine_flag::EngineFlagConfig {
-            store: path.clone(),
-            topics: vec!["*".into()],
-            cross_engine: false,
-            doors: Default::default(),
-            old_engine_off: false,
-            global_stop: None,
-            new_topic_door: None,
-        }))
-        .unwrap();
+        let flag =
+            crate::engine_flag::EngineFlag::open(Some(&crate::engine_flag::EngineFlagConfig {
+                store: path.clone(),
+                topics: vec!["*".into()],
+                cross_engine: false,
+                doors: Default::default(),
+                old_engine_off: false,
+                global_stop: None,
+                new_topic_door: None,
+            }))
+            .unwrap();
         store.set_engine_flag(flag.into()).unwrap();
         assert!(destination(garden).is_none());
 
         let mut driver = FlagStore::open(&path).unwrap();
-        for topic in [7, 9] {
+        for topic in [7, 9, 10] {
             driver
                 .assign(
                     &ConversationKey::new(format!("100:{topic}")),
@@ -1242,6 +1246,8 @@ mod tests {
                 .unwrap();
         }
         let reference = destination(garden).unwrap();
+        // One that never started here nor was born there takes no message.
+        assert!(destination(bare).is_none());
         // One that had a destination keeps the same, whoever has it.
         assert_eq!(destination(alpha).unwrap(), before);
         let send = || {

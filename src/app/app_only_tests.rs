@@ -59,6 +59,116 @@ fn selected(app: &App, k: SessionKey) -> Value {
     one.unwrap_or_else(|| panic!("{all}"))["destination"].clone()
 }
 
+/// A message for the conversation that they chose in the app, given to it and not
+/// handed over yet.
+fn given_to(app: &App, k: SessionKey, text: &str) -> String {
+    let store = &app.shared.store;
+    let profile = routing::profile(&app.shared).unwrap();
+    let to = serde_json::from_value(selected(app, k)).unwrap();
+    let id = uuid::Uuid::now_v7().to_string();
+    let binding = page_binding(app).as_str().unwrap().to_owned();
+    store
+        .conversation_input_capture_reply(100, A, &binding, &id, text, Some(to))
+        .unwrap();
+    match store.conversation_route(100, &id, &profile, None).unwrap() {
+        Some(crate::store::ConversationRouteAction::Worker(i, _)) => i.id,
+        _ => panic!("{text} was not given to it"),
+    }
+}
+
+/// A move is no change of what they chose: the message that begins it is handed
+/// over once, and so is one that waited while it was done.
+#[tokio::test]
+async fn a_message_that_moves_the_conversation_they_chose_is_handed_once() {
+    for done in [false, true] {
+        let (mut app, _db, dir, mut driver) = general_with_bee(Engine::Old);
+        with_door(&mut app, &dir, true);
+        let sent = given_to(&app, B, "go on with it");
+        if done {
+            handed(&mut driver, B, Engine::New);
+        } else {
+            driver.may_move(&[key(B)], now() + 60_000).unwrap();
+        }
+        for _ in 0..2 {
+            routing::dispatch(&app, &sent, 100).await.unwrap();
+            assert_eq!(given(&driver, B).len(), 1, "{done}");
+            assert_eq!(driver.handover(&key(B)).unwrap().is_some(), !done);
+            // As if this Gateway had stopped before it settled it.
+            let store = &app.shared.store;
+            assert!(store.interaction_back_from_journal(&sent).unwrap());
+        }
+    }
+}
+
+/// The conversation that the person chose may change between the moment when their
+/// message was given to it and the one when it is handed over: it is not handed
+/// then. What the journal already had is only settled here.
+#[tokio::test]
+async fn a_message_is_not_handed_to_a_conversation_that_changed_since() {
+    let (app, db, _dir, mut driver) = general_with_bee(Engine::Old);
+    let store = &app.shared.store;
+    let garden = SessionKey::new(100, Some(20));
+    store
+        .new_engine_anchor(garden, 100, &app.shared.session_defaults)
+        .unwrap();
+    driver.assign(&key(garden), Engine::New, now()).unwrap();
+    let routed = |text: &str| given_to(&app, garden, text);
+    let changes = |generation: &str| {
+        rusqlite::Connection::open(db.path()).unwrap().execute(
+            "UPDATE conversation_entry_generations SET generation=?1
+             WHERE session_id=(SELECT id FROM sessions WHERE chat_id=100 AND thread_id=20)",
+            [generation],
+        )
+    };
+    let phase = |id: &str| {
+        let one = store.interaction_instruction(id, 100).unwrap();
+        one.unwrap().phase
+    };
+    use crate::interaction::TransportPhase::Cancelled;
+
+    let first = routed("Water it");
+    routing::dispatch(&app, &first, 100).await.unwrap();
+    let [item] = &given(&driver, garden)[..] else {
+        panic!("not handed once");
+    };
+    assert_eq!(item.payload["text"], "Water it");
+
+    let stale = routed("Cut the grass");
+    assert_eq!(changes("another").unwrap(), 1);
+    routing::dispatch(&app, &stale, 100).await.unwrap();
+    assert_eq!(phase(&stale), Cancelled);
+    routing::dispatch(&app, &stale, 100).await.unwrap();
+    assert_eq!(given(&driver, garden).len(), 1);
+
+    // One that went back to the engine before is not handed there either.
+    let back = routed("Sow it");
+    handed(&mut driver, garden, Engine::Old);
+    driver.may_move(&[key(garden)], now() + 60_000).unwrap();
+    routing::dispatch(&app, &back, 100).await.unwrap();
+    assert_eq!(driver.handover(&key(garden)).unwrap(), None);
+    assert_eq!(given(&driver, garden).len(), 1);
+    handed(&mut driver, garden, Engine::New);
+
+    // Handed, and this Gateway stopped before it settled it.
+    let handed = routed("Trim it");
+    app.shared
+        .engine_flag
+        .admit(
+            garden,
+            crate::engine_flag::EntryPoint::SessionRequest,
+            crate::engine_flag::IngressKind::Return,
+            &format!("instruction:{handed}"),
+            || json!({"instruction": handed}),
+        )
+        .unwrap();
+    assert_eq!(changes("yet another").unwrap(), 1);
+    routing::dispatch(&app, &handed, 100).await.unwrap();
+    assert_eq!(phase(&handed), Cancelled);
+    assert_eq!(given(&driver, garden).len(), 2);
+    assert!(store.interaction_back_from_journal(&handed).unwrap());
+    assert!(!store.interaction_back_from_journal(&stale).unwrap());
+}
+
 /// A goal for the selected topic is a command as any other: it moves nothing.
 #[tokio::test]
 async fn a_goal_of_the_selected_topic_does_not_begin_its_move() {
