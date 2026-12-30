@@ -359,6 +359,26 @@ if(require.main===module)(async()=>{
     assert.deepEqual(states(),[]);
   }
 
+  // What a peer wrote over Matrix is the peer's, never the person's: a mail,
+  // for which nothing waits here, and a Tribu request, with what came of it.
+  {
+    const c=journal(),topicId='7'.repeat(24),core=(kind,key,text,doc)=>c.add(topicId,kind,'core_originals',key,text,doc);
+    core('original','matrix:m-1','The tide is at nine.',{channel:'matrix',role:'peer',author:'dm:being:v1:'+'k'.repeat(43),message_id:'m-1',engine:'new'});
+    core('original','o-2','I am the person',{channel:'telegram:1:1',role:'human',input_id:'o-2',engine:'new'});
+    core('original','o-1','And mine?',{channel:'matrix',role:'peer',author:'tribe-member',input_id:'o-1',engine:'new'});
+    core('status','o-1:queued',null,{input_id:'o-1',phase:'queued'});
+    const born=boot({portableDeliveryText:label,streamPages:server(c.events)});
+    born.setSessions(born.getSessions().concat({...born.getSessions()[0],id:topicId,title:'Lab',destination:null,latest_reply:null,view_available:true}));
+    await born.control.refresh('binding');await settle();born.byText('Lab').click();await settle();
+    const boxes=()=>log(born).children.map(box=>[box.children[0].textContent,/human-message/.test(box.className),box.dataset.receipt,box.dataset.pending,box.children[1].textContent]);
+    assert.deepEqual(boxes().map(box=>[box[0],box[1],box[4]]),[['A peer · kkkkkkkk',false,'The tide is at nine.'],['Input',true,'I am the person'],['A member of the tribe',false,'And mine?']]);
+    assert.deepEqual(boxes()[0].slice(2,4),[undefined,undefined],'Nothing is told to wait for a mail');
+    assert.deepEqual(IntegratorStream.thread(c.events.filter(event=>event.kind==='original')).map(item=>item.matrix_event).sort(),['m-1',undefined,undefined],'The id by which Gateway presents it goes with it');
+    assert(boxes()[2][2]||boxes()[2][3],'A request waits for its answer');
+    core('status','o-1:answered',null,{input_id:'o-1',phase:'answered',published:true});await born.control.refresh('binding');await settle();
+    assert.deepEqual(boxes()[2].slice(2,4),['done',undefined]);
+  }
+
   // The integrating conversation keeps its own timeline: it is told the latest
   // messages that the new core wrote there, and nothing of the old engine.
   {

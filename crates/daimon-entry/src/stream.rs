@@ -18,6 +18,18 @@
 //!   posted there for everyone or for that human. An internal request (a
 //!   session's, a module's, a consultation's), a return to a conversation
 //!   or a part for another human is never copied, whatever the app hides.
+//! - **What a peer wrote over Matrix is the peer's.** The mail that the
+//!   Gateway's messaging lane brings (one batch, an internal original, with
+//!   every message and its author) is written message by message, each with
+//!   role `peer` and its author, never the batch nor its policy. The answer
+//!   to a request, in a batch, is one more. The key is the message's own id,
+//!   so one that comes as both, in another batch, or by a restart, is there
+//!   once. An answer that the conversation reads with its own tools never
+//!   reaches the core as an original: it has no row, and the Gateway's card
+//!   shows it. This entry reads nothing of the Gateway's store for it: the
+//!   stream says what reached the core (#1787). A Tribu request is a peer's original with
+//!   its phases, since it is answered in the topic. What another body asks
+//!   (`/we`) is a request: it is shown where the person wrote it.
 //! - **Only what this core made.** An original, turn or delivery a handover
 //!   translated from the old engine is already in the stream under the old
 //!   engine's sources; only ids of this core's own id space are written.
@@ -80,9 +92,10 @@ use daimon_core::files::MAX_FILE_BYTES;
 use daimon_core::host::HostHandle;
 use daimon_core::ids::{OriginalId, Timestamp};
 use daimon_core::model::{
-    Audience, Author, Delivery, DeliveryKind, DeliveryState, ResolveAction, Surface, TurnResult,
+    Audience, Author, Delivery, DeliveryKind, DeliveryState, PEER_MESSAGES, ResolveAction, Surface,
+    TRIBE_MEMBER, TurnResult,
 };
-use daimon_core::observe::Observation;
+use daimon_core::observe::{Observation, OriginalView};
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -285,13 +298,64 @@ pub(crate) fn visible_to(audience: &Audience, human: &str) -> bool {
     }
 }
 
+/// Where the Gateway's note for the model starts, after the words of a Tribu
+/// request (`tribe_text`, `src/app/new_core.rs`): the app shows the words. It
+/// is the last one: words that quote it are before, and the record inside the
+/// note is JSON, with no line break as it is.
+const TRIBE_NOTE: &str = "\n\n[This is the paired human's own deliberate @ request";
+
+/// What a peer wrote over Matrix, by whichever way it came: the same row, under
+/// the message's own id. Without its words, or its author, it is none.
+fn peer(id: &str, author: &Value, said: &Value, at: u64, home: &str) -> Option<Row> {
+    let said = said.as_str().filter(|t| !t.trim().is_empty())?;
+    let author = author["being_ref"].as_str()?;
+    // Nothing of how it came: the same message can come in another way.
+    let mut doc = json!({"channel": "matrix", "role": "peer", "author": author,
+        "message_id": id, "conversation": home, "engine": "new"});
+    let (text, whole) = message(said, std::iter::empty(), &mut doc);
+    Some(Row {
+        kind: "original",
+        source: "core_originals",
+        key: format!("matrix:{id}"),
+        at,
+        text,
+        whole,
+        doc,
+        only: Only::Always,
+    })
+}
+
+/// What peers wrote over Matrix in a batch of the messaging lane, a row for
+/// each message. The batch is the Gateway's (`batch_text`, `src/app/new_core.rs`):
+/// a heading, its policy and one JSON object, whose offers have their source
+/// inlined: a mail of the inbox, or the answer to a request.
+fn peers(o: &OriginalView, home: &str) -> Vec<Row> {
+    let batch = (o.text.match_indices("\n\n{\n"))
+        .filter_map(|(at, _)| {
+            let mut found = serde_json::Deserializer::from_str(&o.text[at..]).into_iter::<Value>();
+            found.next()?.ok()
+        })
+        .find(|v| (v["schema"].as_str()).is_some_and(|s| s.starts_with("daimon.heartbeat-batch/")));
+    let offers = batch.as_ref().and_then(|b| b["offers"].as_array());
+    (offers.into_iter().flatten())
+        .filter_map(|offer| {
+            let key = offer["key"].as_str()?;
+            let id = (key.strip_prefix("matrix-inbox:")).or_else(|| key.strip_prefix("matrix:"))?;
+            let source = &offer["source"];
+            let at = o.receipts.reception.0;
+            peer(id, &source["author"], &source["text"], at, home)
+        })
+        .collect()
+}
+
 /// The rows of the conversation `home` in an observation, as the paired
 /// `human` sees them: the people's messages posted in the topic (with
-/// their phase, per attempt), the replies posted there that the human may
-/// see, and the statuses of the turns that serve or answer them, in the
-/// order they happened. Nothing internal is projected: no module, session
-/// or consultation original, no return to a conversation, no part for
-/// another human, no turn that serves only those (#1849 review).
+/// their phase, per attempt), what peers wrote over Matrix, the replies
+/// posted there that the human may see, and the statuses of the turns that
+/// serve or answer them, in the order they happened. Nothing internal is
+/// projected: no module, session or consultation original, no return to a
+/// conversation, no part for another human, no turn that serves only those
+/// (#1849 review).
 ///
 /// `in_app`: the being is only in the app, where what the person wrote is
 /// part of the conversation as in a topic. One that is on Telegram too leaves
@@ -310,9 +374,16 @@ pub(crate) fn rows(
     let mut of_app = HashSet::new();
     for o in &obs.originals {
         // A person's message in the topic itself: everyone there saw it.
-        let posted = o.surface == Surface::Telegram && matches!(o.author, Author::Human { .. });
+        // On Matrix, a member of the tribe: never the paired human, whatever
+        // identifier an earlier entry kept it under.
+        let person = matches!(o.author, Author::Human { .. });
+        let tribe = person && o.surface == Surface::Matrix;
+        let posted = person && o.surface == Surface::Telegram || tribe;
         if o.conversation.0 != home || !made_here(&o.id.0, space) {
             continue;
+        }
+        if matches!(&o.author, Author::Module { name } if name == PEER_MESSAGES) {
+            out.extend(peers(o, home));
         }
         let asked = (in_app && o.surface == Surface::Web)
             .then(|| asked_in_app(o, human))
@@ -337,6 +408,10 @@ pub(crate) fn rows(
         let mut doc = json!({"channel": format!("telegram:{home}"), "role": "human",
             "input_id": o.id.0, "update_id": update, "conversation": home, "engine": "new",
             "voice": matches!(o.kind, daimon_core::model::InputKind::VoiceTranscript)});
+        if tribe {
+            (doc["channel"], doc["role"]) = ("matrix".into(), "peer".into());
+            doc["author"] = TRIBE_MEMBER.into();
+        }
         // What the app calls it is in every row of it.
         let of = |mut doc: Value| {
             if let Some((name, id)) = &asked {
@@ -353,7 +428,12 @@ pub(crate) fn rows(
         let files = o.attachments.iter();
         let files = files.map(|f| (&f.name, &f.media_type, f.bytes, &f.digest));
         // The note of a kept file is for the model, and the file is listed.
-        let said = media::without_note(&o.text, &o.attachments);
+        let mut said = media::without_note(&o.text, &o.attachments);
+        if tribe {
+            said = said
+                .rsplit_once(TRIBE_NOTE)
+                .map_or(said, |(words, _)| words);
+        }
         let (text, whole) = message(said, files, &mut doc);
         // What was sent on to this Topic is here already: the Gateway shows it
         // under the Topic it was sent to.
