@@ -1721,6 +1721,9 @@ function boot(readOnly=false,standalone=false,options={}) {
     const shown=key=>lane.children.find(box=>(box.dataset.event??box.dataset.timelineKey)===key);
     assert.deepEqual(['stream:1','stream:3'].map(key=>[shown(key).children[0].textContent,shown(key).children[1].textContent]),[['You','Without its card'],['Conversation','Answered in Telegram']]);
     assert(shown('stream:4').children.some(child=>child.textContent==='This answer is cut here.'));
+    // A peer's message, from Matrix, is not the person's.
+    options.workspace.hooks.onEntry([older,asked,answer,long,{id:'stream:5',role:'user',from:'A peer · kkkkkkkk',text:'The tide is at nine.',timestamp:at(4)}]);
+    assert.deepEqual([shown('stream:5').children[0].textContent,shown('stream:5').className,shown('stream:1').className],['A peer · kkkkkkkk','reply','reply human-message']);
     // Its own answer settles it, and a doubt of the new core is told on the card.
     options.workspace.hooks.onEntry([older,{...asked,receipt:'done'},answer,long]);
     assert.equal(shown('input:telegram:50').dataset.receipt,'done');assert.equal(lane.children.filter(box=>box.dataset.event==='stream:3').length,1);

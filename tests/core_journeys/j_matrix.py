@@ -15,6 +15,10 @@ X1. a page of the inbox is kept before the cursor advances: a page the
     becomes one distribution job, taken once, and a restart reads only on.
 X2. the mail reaches the general as one batch of the new core, with no turn of
     the old engine, and is a peer's words there, not the person's.
+X8. what a peer wrote is in the paired human's stream, which the app reads,
+    once and as the peer's, with its author and never as the person's: each
+    mail by itself, not the batch nor its policy; and a Tribu request, with the
+    end it had. A restart of the entry adds nothing.
 X3. one disposition for each original: a reply is sent once however often it
     is asked, another text is refused, `no_reply` sends nothing, and neither
     is pending afterwards.
@@ -182,7 +186,8 @@ class Rig(bridge.Rig):
         self.publishes = publication.setup(self.root)
         with open(self.j.config, 'a') as f:
             f.write('\n[interaction.matrix_publication]\n' + ''.join(f'{k} = {json.dumps(v)}\n' for k, v in self.publishes.items()))
-        self.own = {'matrix_publication': self.publishes, 'publication_socket': str(self.root / 'owner' / 'publication.sock')}
+        self.own = {'matrix_publication': self.publishes, 'publication_socket': str(self.root / 'owner' / 'publication.sock'),
+                    'app_stream': {'store': str(self.j.root / 'state.sqlite')}}
 
     def we_setup(self, _options):
         """The body that topic is, and this Gateway's own, which sends to it."""
@@ -297,11 +302,53 @@ def batch(x, first):
     report("X2 a peer's mail is one batch of the new core's general", originals=1, old_native_turns=0)
 
 
+def in_the_app(x, first, second):
+    def stream():
+        with contextlib.closing(sqlite3.connect(x.j.root / 'state.sqlite')) as db:
+            rows = db.execute("SELECT seq, kind, source, source_key, at, text, doc FROM integrator_stream WHERE source LIKE 'core_%' ORDER BY seq").fetchall()
+        return [{'seq': seq, 'kind': kind, 'source': source, 'key': key, 'at': at, 'text': text, 'doc': json.loads(doc)}
+                for seq, kind, source, key, at, text, doc in rows]
+
+    def written(events):
+        return [(e['text'], e['doc']['role'], e['doc'].get('author'), e['doc'].get('message_id'))
+                for e in events if e['kind'] == 'original' and e['doc']['channel'] == 'matrix']
+    mail = [('Which rope do we use? [fixture:reply=The tribe wrote]', 'peer', ANA, first), ('The tide is at nine.', 'peer', LEO, second)]
+    wait('each mail is in the stream, its author with it', lambda: written(stream()) == mail)
+    bridge.tribe(x)
+    asked = next(iter(x.records.values()))['text']
+
+    def answered():
+        return [e for e in stream() if e['kind'] == 'status' and e['doc'].get('phase') == 'answered' and e['doc'].get('published')]
+    wait('the Tribu request and its end are there', lambda: written(stream())[2:] == [(asked, 'peer', 'tribe-member', None)] and answered())
+    before = stream()
+    # Nothing of the batch itself, and nothing of a peer's as the person's.
+    assert not [e for e in before if 'Heartbeat batch' in (e['text'] or '')], before
+    assert not [e for e in before if e['doc'].get('role') == 'human'], before
+    done = subprocess.run(['node', '-e', "let i='';process.stdin.on('data',c=>i+=c).on('end',()=>console.log(JSON.stringify("
+                           "require('./dashboard/web/integrator-stream.js').thread(JSON.parse(i)))))"],
+                          input=json.dumps(before), capture_output=True, text=True, cwd=pathlib.Path(__file__).resolve().parents[2], timeout=60, check=True)
+    shown = [(i['text'], i['from'], i.get('receipt'), i.get('pending', False)) for i in json.loads(done.stdout) if i['role'] == 'user']
+    assert shown == [(mail[0][0], 'A peer · ' + 'B' * 8, None, False), (mail[1][0], 'A peer · ' + 'C' * 8, None, False),
+                     (asked, 'A member of the tribe', 'done', False)], shown
+    x.proc.terminate()
+    x.proc.wait(30)
+    x.start_entry()
+    # A later answer is written after all that the restart went through again.
+    ident = 'b' * 64
+    x.records[ident] = {**x.records['a' * 64], 'id': ident, 'text': '@fixture and now [fixture:reply=Later]'}
+    x.tribu('admit', ident)
+    wait('it goes on', lambda: len(answered()) == 2)
+    after = stream()
+    assert after[:len(before)] == before and len(written(after)) == 4, after[len(before):]
+    report("X8 a peer's Matrix message is in the person's stream once, as the peer's", mail=2, tribu=2)
+
+
 def main():
     x = Rig()
     try:
         first, second = inbox(x)
         batch(x, first)
+        in_the_app(x, first, second)
         disposed(x, first, second)
         requested(x)
         with conversation_of(x) as (t, grant):

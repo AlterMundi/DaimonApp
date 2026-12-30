@@ -587,7 +587,7 @@ window.Conversation = (() => {
         if(!card){
           keep.add(item.id);box=writtenBoxes.get(item.id);
           if(!box){
-            box=node("article",undefined,item.role==="user"?"reply human-message":"reply");
+            box=node("article",undefined,item.role==="user"&&!item.from?"reply human-message":"reply");
             const body=node("div",undefined,"reply-text"),actions=node("div",undefined,"reply-actions"),time=node("time",undefined,"message-time");
             const current=sameView(box);
             const cut=item.cut?window.IntegratorStream.cutControl(item,{api,make:node,current,denied:failed,show:whole=>setReplyText(body,whole)}):undefined;
@@ -596,7 +596,7 @@ window.Conversation = (() => {
             setReplyText(body,item.text);body.hidden=!item.text&&!!item.files;messageTime(time,item.timestamp);
             if(item.text)actions.append(copyButton(copied));
             if(item.spoken&&window.ReplyListen)actions.append(writtenListen(box,item,whole,current));
-            box.append(node("h3",item.role==="user"?"You":"Conversation"),body,node("p","","reply-status"),actions);
+            box.append(node("h3",item.role==="user"?item.from||"You":"Conversation"),body,node("p","","reply-status"),actions);
             if(cut)box.append(cut.note,cut.more);
             if(item.files)showStreamFiles(box,item);
             box.append(time);
