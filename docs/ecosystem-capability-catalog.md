@@ -119,6 +119,12 @@ conversation may move again with its own; a refused or aborted move uses none,
 and `acceptance`, which reads no store, cannot tell. There is no other way to move
 without a row.
 
+With `--next HARNESS`, where the Gateway says that its next turn runs
+(`daimon-gateway continuity next`; `move_topic.py` passes it), the report asks
+for the MCP servers of that harness only. One that it had in another harness it
+does not have today either: the move does not take it, and the report names it
+(`mcp_servers.left_before`). Without it, all are asked for.
+
 A setting `gateway.NAME` is of the Gateway's configuration: `NAME` in its
 `[interaction]`, or in the table of one of its bodies.
 

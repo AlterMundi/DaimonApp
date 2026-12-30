@@ -469,6 +469,46 @@ class Report(unittest.TestCase):
         for other in ({'custody': None}, {'custody': {'kind': 'private_file', 'path': '/x'}}, {'custody': {**custody, 'binding': '/none'}}, {'bound': 'another'}, {'harnesses': ['claude']}, {'name': 'dmk_curate'}):
             self.assertEqual(lost(**other), ['dmk'], other)
 
+    def test_only_the_servers_of_the_harness_of_the_next_turn_are_asked_for(self):
+        """What it had in another one it has not there today either: it is named, and the move is not held for it."""
+        (self.dir / 'codex/config.toml').write_text('[mcp_servers.posts]\nurl = "https://posts.example/mcp"\n')
+        self.owner.write_text(json.dumps({'mcpServers': {'cad': {}}}))
+        turn = lambda harness, native, at: self.db.execute('INSERT INTO turns(session_id, execution_harness, native_thread_id, started_at) VALUES(1, ?, ?, ?)', (harness, native, at))  # noqa: E731
+        turn('claude', 'one', '2026-12-01T10:00:00+00:00')
+        turn('codex', 'two', '2026-12-08T10:00:00+00:00')
+        one, servers = self.dir / 'one.jsonl', self.dir / 'mcp.json'
+        one.write_text(json.dumps({'message': {'content': [{'type': 'tool_use', 'name': 'mcp__drive__read'}]}}))
+        self.entry['adapter'] = {'mcp_servers': str(servers)}
+
+        def judge(goes_on, *names, sessions=(one,)):
+            servers.write_text(json.dumps({'servers': [{'name': n} for n in names]}))
+            r = self.make(goes_on=goes_on, sessions=sessions)
+            return r['mcp_servers']['lost'], r['settings']['mcp_servers'], r['mcp_servers']['left_before']
+        of = lambda harness, at, calls=None: [{'harness': harness, 'calls': calls, 'last_turn_there': at}]  # noqa: E731
+        posts, claudes = {'posts': of('codex', '2026-12-08')}, {'cad': of('claude', '2026-12-01'), 'drive': of('claude', '2026-12-01', 1)}
+        self.assertEqual(judge('codex'), (['posts'], False, claudes), 'its next turn is in Codex: it would lose it')
+        self.assertEqual(judge('codex', 'posts'), ([], True, claudes))
+        self.assertEqual(judge('claude', 'cad', 'drive'), ([], True, posts), 'its next turn is in Claude, which does not have it: named')
+        self.assertEqual(judge('claude', 'cad', 'drive', 'posts'), ([], True, {}), 'its entry gives it all the same')
+        self.assertEqual(judge('claude', 'drive'), (['cad'], False, posts), 'what Claude has today, with no turn there since')
+        self.assertEqual(judge('claude', 'cad'), (['drive'], False, posts), 'and what its session of Claude called')
+        for unknown in (None, 'another'):
+            self.assertEqual(judge(unknown, 'cad', 'drive'), (['posts'], False, {}), 'where it runs next is not known: all are asked for')
+        # A session of Claude that is not here may have used any server of Claude.
+        self.assertFalse(judge('claude', 'cad', 'drive', sessions=())[1])
+        self.assertTrue(judge('codex', 'posts', sessions=())[1])
+        # One that both had is lost with the move, and not left before it.
+        self.owner.write_text(json.dumps({'mcpServers': {'cad': {}, 'posts': {}}}))
+        self.assertEqual(judge('claude', 'cad', 'drive'), (['posts'], False, {}))
+
+    def test_a_home_publisher_of_another_harness_is_still_one_that_it_had(self):
+        self.wanted['rows'].append({'used': ['mcp:home'], 'settings': ['mcp:home'], 'surfaces': {}})
+        self.db.execute("INSERT INTO turns(session_id, execution_harness, native_thread_id) VALUES(1, 'claude', 'one'), (1, 'codex', 'two')")
+        one = self.dir / 'one.jsonl'
+        one.write_text(json.dumps({'message': {'content': [{'type': 'tool_use', 'name': 'mcp__home_publisher__publish'}]}}))
+        self.assertEqual(self.make(goes_on='codex', sessions=[one])['home_publisher']['old_engine'], 'had')
+        self.assertEqual(self.make(goes_on='codex')['home_publisher'], self.make()['home_publisher'], 'one not read is as unknown as it was')
+
     def test_the_tribe_chat_of_a_console_is_the_matrix_chat_of_an_entry(self):
         """A console gives the body's own messages under another name: they are not lost with `matrix_chat`, and nothing else stands for them."""
         self.db.execute("INSERT INTO turns(session_id, execution_harness, native_thread_id) VALUES(1, 'claude', 'one')")

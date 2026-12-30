@@ -887,17 +887,26 @@ class Moves:
         if not named or not own or pathlib.Path(named).resolve() != pathlib.Path(own).resolve():  # a link to it is as good
             raise Stays(f'the Gateway would look for its door at {named or "no place"} ([engine_flag] of its gateway.toml), and its entry opens {own or "none"}: nothing asked of it would reach it')
 
+    def next_of(self, key):
+        """Where the Gateway runs its next turn, for the report: only the servers of that harness are asked for. If it cannot be known, all are."""
+        try:
+            return ['--next', self.next(key)['harness']]
+        except (Passes, OSError, ValueError, KeyError, subprocess.SubprocessError):
+            return []
+
     def report(self, key, entry, out, given_to, sessions):
         self.one_door(key, entry)
         own = self.conf.get('own', {}).get(key, [])
         copies = [p for s in sessions for p in self.copies(s)]
         logs = [a for d in self.conf.get('mcp_logs', ()) for a in ('--mcp-logs', d)]
-        done = self.host.report(key, entry, out, given_to, *own, *logs, *(['--session', *copies] if copies else []))
+        done = self.host.report(key, entry, out, given_to, *own, *logs, *self.next_of(key), *(['--session', *copies] if copies else []))
         if done.returncode or not out.is_file():
             raise Stays(f'its acceptance report did not pass: {(done.stderr + done.stdout).strip()[-1500:]}')
         said = json.loads(done.stdout)
         if not given_to and not own:  # its class has to take it too, and says if it was stopped
             said = self.host.flagged('class', key, out)
+        if before := json.loads(out.read_text()).get('mcp_servers', {}).get('left_before'):  # what it had where it does not go on, and nobody asks for
+            said = {**said, 'left_before': before}
         return said
 
     def bundle(self, key, reads, out):
@@ -987,7 +996,8 @@ class Moves:
             (at / 'staged').mkdir(mode=0o700)
             self.host.stage(f't{key.split(":")[1]}', at / 'staged', {'conversation': key, 'name': title, 'opened': []}, model,
                             {'bundle': str(at / 'staged/bundle.json.gz'), 'seed_file': str(at / 'staged/seed.md'), 'left': self.language})
-            v['class'] = self.report(key, at / 'staged/entry.json.next', at / 'acceptance.json', None, sessions).get('class')
+            said = self.report(key, at / 'staged/entry.json.next', at / 'acceptance.json', None, sessions)
+            v.update({'class': said.get('class')}, **({'left_before': said['left_before']} if 'left_before' in said else {}))
             spent = 0
             if crosses:
                 crosses = self.hands_over(crosses, at / 'staged/previous.md')

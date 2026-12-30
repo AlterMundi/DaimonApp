@@ -17,9 +17,10 @@ import unittest
 from unittest import mock
 
 import app_fake
+import move_dry
 import move_topic
 import open_topic
-from move_topic import Last, Memory, Moves, Stays
+from move_topic import Last, Memory, Moves, Passes, Stays
 
 sys.path.insert(0, str(move_topic.TRANSCRIPT.parent))
 import core_native_transcript  # noqa: E402
@@ -369,12 +370,38 @@ class Which(unittest.TestCase):
         self.host.report = lambda *a: asked.append(a[4:]) or subprocess.CompletedProcess([], 0, '{"class": "class:own"}', '')
         self.host.flagged = lambda what, *_: {'class': f'asked:{what}'}
         self.moves.one_door = lambda *_: None
+        self.moves.next = mock.Mock(side_effect=Passes('not said'))
         self.assertEqual(self.moves.report('100:60', '/e', out, None, []), {'class': 'asked:class'})
         self.moves.conf = {**self.moves.conf, 'mcp_logs': ['/a', '/b']}
         self.assertEqual(self.moves.report('100:60', '/e', out, None, []), {'class': 'asked:class'})
         self.moves.conf['own'] = {'100:60': ['--own']}
         self.assertEqual(self.moves.report('100:60', '/e', out, None, []), {'class': 'class:own'})
         self.assertEqual(asked, [(), ('--mcp-logs', '/a', '--mcp-logs', '/b'), ('--own', '--mcp-logs', '/a', '--mcp-logs', '/b')])
+
+    def test_the_report_is_told_where_the_gateway_runs_the_next_turn(self):
+        """As the Gateway says it, and never by the harness that the entry was made for. What it had elsewhere is in its verdict."""
+        asked, out = [], self.at / 'report.json'
+        self.host.report = lambda *a: asked.append(a[4:]) or subprocess.CompletedProcess([], 0, '{"class": "class:own"}', '')
+        self.host.flagged = lambda *_: {'class': 'class:a'}
+        self.moves.one_door = lambda *_: None
+        before = {'posts': [{'harness': 'codex', 'calls': None, 'last_turn_there': '2026-12-08'}]}
+        for next_, left, want in ((lambda _: {'harness': 'claude'}, before, ('--next', 'claude')), (lambda _: {'harness': 'codex'}, {}, ('--next', 'codex')),
+                                  (mock.Mock(side_effect=Passes('from before `continuity next`')), {}, ()), (mock.Mock(side_effect=subprocess.TimeoutExpired('x', 60)), {}, ())):
+            self.moves.next = next_
+            out.write_text(json.dumps({'mcp_servers': {'left_before': left}}))
+            self.assertEqual(self.moves.report('100:60', '/e', out, None, []), {'class': 'class:a', **({'left_before': left} if left else {})})
+            self.assertEqual(asked.pop(), want)
+
+    def test_a_dry_run_makes_the_report_with_the_same_next_harness(self):
+        dry = object.__new__(move_dry.Host)
+        dry.conf, dry.wanted, dry.doors, dry.binaries = {'moves': {'mcp_logs': ['/a']}, 'old_store': '/o', 'gateway': '/g'}, {}, {}, pathlib.Path('/b')
+        made = mock.Mock(return_value={'mcp_servers': {'lost': []}})
+        with mock.patch.multiple(move_dry.gate, read_entry=mock.Mock(), make=made, judge=lambda *_: (0, {})):
+            for more, goes_on, sessions in ((('--next', 'claude', '--session', '/s'), 'claude', ('/s',)), (('--next', 'codex'), 'codex', ()), ((), None, ())):
+                self.assertEqual(dry.report('100:60', '/e', self.at / 'report.json', None, '--mcp-logs', '/a', *more).returncode, 0)
+                self.assertEqual((made.call_args.kwargs['goes_on'], made.call_args.kwargs['sessions']), (goes_on, sessions))
+        with self.assertRaisesRegex(Stays, 'moves.own'):
+            dry.report('100:60', '/e', self.at / 'report.json', None, '--own')
 
     def test_one_half_way_is_undone_with_the_switch_off_and_each_part_by_itself(self):
         r = self.record(60, state='moving', scenario=None, cleared=True, added=['watch'], steps=[], why=None, sueno=['/s', 'w'], **{'with': self.host.conf['moves']})
