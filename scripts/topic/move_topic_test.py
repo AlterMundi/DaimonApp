@@ -387,10 +387,19 @@ class Which(unittest.TestCase):
         before = {'posts': [{'harness': 'codex', 'calls': None, 'last_turn_there': '2026-12-08'}]}
         for next_, left, want in ((lambda _: {'harness': 'claude'}, before, ('--next', 'claude')), (lambda _: {'harness': 'codex'}, {}, ('--next', 'codex')),
                                   (mock.Mock(side_effect=Passes('from before `continuity next`')), {}, ()), (mock.Mock(side_effect=subprocess.TimeoutExpired('x', 60)), {}, ())):
-            self.moves.next = next_
+            self.moves.next, self.moves.prepared = next_, {'100:60': want[1] if want else 'codex'}
             out.write_text(json.dumps({'mcp_servers': {'left_before': left}}))
             self.assertEqual(self.moves.report('100:60', '/e', out, None, []), {'class': 'class:a', **({'left_before': left} if left else {})})
             self.assertEqual(asked.pop(), want)
+        # Its entry was prepared for another one: no report is made of that.
+        self.moves.next, self.moves.prepared = lambda _: {'harness': 'claude'}, {'100:60': 'codex'}
+        with self.assertRaisesRegex(Passes, 'go on in codex when its entry was prepared, and now in claude'):
+            self.moves.report('100:60', '/e', out, None, [])
+        self.assertEqual(asked, [])
+        self.moves.conf['models'].update({'claude': 'theirs'})
+        with mock.patch.object(open_topic, 'Model', lambda name: type('M', (), {'name': name, 'entry': {'conversation': {'harness': 'claude'}, 'adapter': {}}})()):
+            self.crossing('claude')
+        self.assertEqual(self.moves.prepared[KEY], 'claude')
 
     def test_a_dry_run_makes_the_report_with_the_same_next_harness(self):
         dry = object.__new__(move_dry.Host)

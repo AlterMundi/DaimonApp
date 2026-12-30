@@ -1213,6 +1213,17 @@ pub fn main_with<B: Backend>(backend: B) -> i32 {
             );
             0
         }
+        Ok(Mode::Adapter(args)) if args.check_servers.is_some() => {
+            let harness = backend.listed_as(&args.profile);
+            let conversation = args.check_servers.clone().unwrap_or_default();
+            let conversation = ConversationId::new(&conversation);
+            // The helper that would launch them is this same program.
+            let helper = std::env::current_exe().unwrap_or_default();
+            let helper = [helper.display().to_string()];
+            let offer = crate::servers::offer_for(&args, harness, &helper, &conversation);
+            println!("{}", json!({ "harness": harness, "servers": offer.said() }));
+            0
+        }
         Ok(Mode::Adapter(args)) if args.check => match check_options(&backend, &args) {
             // The model a worker would open with and whose account, for the entry.
             Ok(model) => {

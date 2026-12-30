@@ -347,6 +347,7 @@ class Memory:
 class Moves:
     def __init__(self, host, tools):
         self.host, self.t = host, tools  # open_topic itself: its files, its locks and its words
+        self.prepared = {}  # {CHAT:THREAD: the harness that the Gateway said when its entry was prepared}
         self.conf = host.conf.get('moves')
         self.off, self.held, self.classes = False, {}, []  # the old engine is switched off, and what waits for Topics that sleep: {CHAT:THREAD: the last of it}, what the person said or, with no `person`, what others commissioned
         self.state, self.work = tools.STATE, tools.STATE / 'daimon-open-topic/moves'
@@ -783,7 +784,7 @@ class Moves:
         {last, session, source: its transcript (these None for one that left no session), seed: what the Gateway has prepared for its next turn | None}.
         One that goes on in the same harness has `same`, and its transcript is looked for in `hands_over`."""
         n = self.next(key)
-        harness = n['harness']
+        harness = self.prepared[key] = n['harness']
         prepared = {'last': None, 'session': None, 'source': None, 'seed': n['seed']} if last.session is None and (n['seed'] or not last.never) else None
         if last.never and not self.conf['models'].keys() & {key, harness}:
             # Nothing to go on with, and no model is named for what the owner has there: it opens like a new one, with all that those have.
@@ -888,11 +889,15 @@ class Moves:
             raise Stays(f'the Gateway would look for its door at {named or "no place"} ([engine_flag] of its gateway.toml), and its entry opens {own or "none"}: nothing asked of it would reach it')
 
     def next_of(self, key):
-        """Where the Gateway runs its next turn, for the report: only the servers of that harness are asked for. If it cannot be known, all are."""
+        """Where the Gateway runs its next turn, for the report: only the servers of that harness are asked for. If it cannot be known now, all are.
+        It has to be what its entry was prepared with (`opens`)."""
         try:
-            return ['--next', self.next(key)['harness']]
+            now = self.next(key)['harness']
         except (Passes, OSError, ValueError, KeyError, subprocess.SubprocessError):
             return []
+        if now != self.prepared.get(key):
+            raise Passes(f'the Gateway had it go on in {self.prepared.get(key)} when its entry was prepared, and now in {now}')
+        return ['--next', now]
 
     def report(self, key, entry, out, given_to, sessions):
         self.one_door(key, entry)

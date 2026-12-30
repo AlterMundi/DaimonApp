@@ -481,6 +481,52 @@ fn the_offer_names_only_the_bodies_it_accepted() {
     );
 }
 
+/// What `--check-servers` prints is this same offer: a memory whose custody and
+/// binding agree with each other, but are of another harness's body, is left out
+/// with its reason, and one of this harness is not.
+#[test]
+fn what_becomes_of_a_memory_of_another_harness_is_said() {
+    let dir = tempfile::tempdir().expect("dir");
+    let said = |body: &str| {
+        let binding = json!({ "schema": "hmk.deep-recall.binding/v1", "being_ref": "b", "body_ref": body,
+                              "pools": [{ "name": "shared" }] });
+        let binding = private(
+            dir.path(),
+            &format!("{}.json", body.replace(':', "-")),
+            &binding.to_string(),
+        );
+        let list = json!({ "servers": [{ "name": "dmk_recall", "command": "/bin/sh",
+            "custody": { "kind": "dmk_recall", "binding": binding, "being_ref": "b", "body_ref": body } }] });
+        let list = private(
+            dir.path(),
+            &format!("list-{}.json", body.replace(':', "-")),
+            &list.to_string(),
+        );
+        let command = ["--profile", "p", "--state-dir", "/s", "--mcp-servers"].map(String::from);
+        let mut command = command.to_vec();
+        command.extend([
+            list.display().to_string(),
+            "--check-servers".into(),
+            "100:8".into(),
+        ]);
+        let Ok(crate::args::Mode::Adapter(asked)) = crate::args::parse(&command) else {
+            panic!("it is the adapter's own command");
+        };
+        let conversation =
+            ConversationId::new(asked.check_servers.as_deref().expect("its conversation"));
+        offer_for(&asked, "codex", &["/helper".into()], &conversation)
+            .said()
+            .to_vec()
+    };
+    let own = said("codex:host:x");
+    assert_eq!(own.len(), 1, "{own:?}");
+    assert_eq!(own[0]["name"], "dmk_recall");
+    assert_eq!(own[0]["state"], "configured", "{own:?}");
+    let other = said("antigravity:host:x");
+    assert_eq!(other[0]["state"], "left_out", "{other:?}");
+    assert!(other[0]["reason"].is_string(), "{other:?}");
+}
+
 /// The standing text is composed from the offer the harness runs with, once
 /// it took out what it cannot run (Codex leaves out a server its own
 /// configuration also defines): the DMK recall server left out takes its

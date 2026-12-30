@@ -92,6 +92,12 @@ impl Offer {
             .collect()
     }
 
+    /// What becomes of each of the owner's servers, as it is reported: its name,
+    /// its state, and why one is left out.
+    pub(crate) fn said(&self) -> &[Value] {
+        &self.report
+    }
+
     /// Why nothing is signed as this session's Matrix body now: its binding is
     /// not verified. None: it is, or the owner selected none for it.
     pub fn unverified(&self) -> Option<&str> {

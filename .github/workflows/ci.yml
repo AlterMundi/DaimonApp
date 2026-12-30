@@ -1217,6 +1217,8 @@ jobs:
           python3 -B scripts/core_handoff_seed_test.py
       - name: Build the adapters, the test entry, the suite, the engine flag and the bridge
         run: cargo build --locked -p daimon-adapter-reference -p daimon-entry -p daimon-test-entry -p daimon-conformance -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-adapter-agy-sdk -p daimon-engine-flag -p daimon-continuity-bridge
+      - name: The acceptance report takes the memory that the adapter itself would give, and no other
+        run: DAIMON_CODEX_ADAPTER="$PWD/target/debug/daimon-codex-adapter" python3 -B scripts/topic_acceptance_test.py Report.test_the_memory_of_another_harness_is_none_by_the_adapter_itself
       - name: Core invariants, one regression per class F1-F16, property tests (§7.5)
         run: |
           set -o pipefail
