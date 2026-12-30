@@ -87,7 +87,7 @@ def went_on(path, root, *asked_and_said, goal=None, apart=False):
     text = path.read_text()
     copy = root / path.parent.name / path.name
     line = lambda **more: json.dumps({'sessionId': path.stem, 'timestamp': '2026-12-28T11:00:00Z', **more}) + '\n'  # noqa: E731
-    pair = lambda asked, said: ''.join(line(type=role, message={'role': role, 'content': [{'type': 'text', 'text': words}]}) for role, words in (('user', asked), ('assistant', said)))  # noqa: E731
+    pair = lambda asked, said: ''.join(line(type=role, message={'role': role, 'content': [{'type': 'text', 'text': words}], **({'stop_reason': 'end_turn'} if role == 'assistant' else {})}) for role, words in (('user', asked), ('assistant', said)))  # noqa: E731
     more = pair(*asked_and_said)
     if goal:
         more += line(type='attachment', uuid='g', attachment={'type': 'goal_status', 'sentinel': True, 'met': False, 'condition': goal})

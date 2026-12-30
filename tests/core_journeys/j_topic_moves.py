@@ -123,6 +123,9 @@ V36. its last turn was in the Gateway's own harness and the Gateway has it go on
     those of that harness are. One whose transcript is not there does not move, and
     it says so. One that goes on where it was opens there, with its history beside it too.
 V37. the reverse: its last turn was in the other, and the Gateway has it go on in its own.
+V53. it goes on in the same harness, whose session woke by itself after its last turn and said
+    something that no turn of the Gateway has: it is told of it, word for word, and has the
+    whole history beside it. One whose transcript is not there opens too, and is told so.
 V38. with the old engine off, one that never had a turn and that the Gateway has in the
     other harness: with a model of its own that runs on another it does not open, and
     with the right one it opens there, with the model that the Gateway says, and the
@@ -143,9 +146,6 @@ V42. its only turn failed at its delivery, so the Gateway has the answer and no 
 V43. its last session is of one harness and a newer turn failed on the other before it had
     one: it opens on that other, and the new core has the session with the harness it ran on,
     which is not one to go on with there.
-V53. it goes on in the same harness, whose session woke by itself after its last turn and said
-    something that the Gateway never had: it is told of it, word for word, and has the whole
-    history beside it. One whose transcript is not there opens too, and is told so.
 
 usage: j_topic_moves.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> [V1 ...]
 """
@@ -1667,6 +1667,30 @@ def v37():
     elsewhere((61,), host_entry.OTHER, host_entry.HARNESS, ['chosen-there', 'low'], 'V37 the reverse: it opens there with its history')
 
 
+def v53():
+    with moving() as (x, h):
+        topic(x, 60, 'Garden')
+        topic(x, 61, 'Orchard')
+        both(x, h, 60)
+        shutil.copytree((REPO / host_entry.READER).parent, (h.home / 'gateway' / host_entry.READER).parent)
+        shutil.copy(OLD, h.home / 'gateway/telecodex')
+        h.conf['gateway_program'] = str(h.home / 'gateway/telecodex')
+        [(has,)] = x.j.row('SELECT t.assistant_text FROM turns t JOIN sessions s ON s.id=t.session_id WHERE s.thread_id=60')
+        session = last_turn(x, h, 60, host_entry.OTHER, has)
+        # A task in the background ended: the harness woke by itself, and nothing of the Gateway has what it said.
+        host_entry.went_on(next(h.native[host_entry.OTHER].rglob(f'{session}.jsonl')), h.home / 'before', '<task-notification>', 'The pump works again.')
+        h.configure(moves=h.moves)
+        garden, orchard = opened(x, h, 60), opened(x, h, 61)
+        quoted = garden['seed'].partition("that session's own transcript has")[2].partition('---')[0]
+        counts = {'gateway_has_it': x.j.row("SELECT count(*) FROM turns WHERE assistant_text LIKE '%pump works%'")[0][0],
+                  'opened': [[o[k] for k in ('harness', 'answers', 'old', 'seeded', 'told_of_it')] for o in (garden, orchard)],
+                  'quoted': 'The pump works again.' in quoted, 'word_for_word': 'The pump works again.' in (garden['word_for_word'] or ''),
+                  'not_found': ['was not found whole' in o['seed'] for o in (garden, orchard)], 'alerts': h.told()}
+        assert counts == {'gateway_has_it': 0, 'opened': [[host_entry.OTHER, 1, 1, True, True], [host_entry.HARNESS, 1, 1, True, False]],
+                          'quoted': True, 'word_for_word': True, 'not_found': [False, True], 'alerts': []}, counts
+        report('V53 one that goes on in the same harness knows what it said with no turn of the Gateway, and one with no transcript opens and is told so', counts)
+
+
 def v38():
     with moving() as (x, h):
         x.j.admit(None, topic=62, message_fields={'forum_topic_created': {'name': 'Meadow', 'icon_color': 7322096}})
@@ -1809,31 +1833,7 @@ def v43():
         report('V43 the session that it had keeps the harness it ran on, whatever a newer turn failed on, and is not offered to the other', counts)
 
 
-def v53():
-    with moving() as (x, h):
-        topic(x, 60, 'Garden')
-        topic(x, 61, 'Orchard')
-        both(x, h, 60)
-        shutil.copytree((REPO / host_entry.READER).parent, (h.home / 'gateway' / host_entry.READER).parent)
-        shutil.copy(OLD, h.home / 'gateway/telecodex')
-        h.conf['gateway_program'] = str(h.home / 'gateway/telecodex')
-        [(has,)] = x.j.row('SELECT t.assistant_text FROM turns t JOIN sessions s ON s.id=t.session_id WHERE s.thread_id=60')
-        session = last_turn(x, h, 60, host_entry.OTHER, has)
-        # A task in the background ended: the harness woke by itself, and nothing of the Gateway has what it said.
-        host_entry.went_on(next(h.native[host_entry.OTHER].rglob(f'{session}.jsonl')), h.home / 'before', '<task-notification>', 'The pump works again.')
-        h.configure(moves=h.moves)
-        garden, orchard = opened(x, h, 60), opened(x, h, 61)
-        quoted = lambda seed: seed.partition('The Gateway never had it')[2].partition('---')[0]  # noqa: E731
-        counts = {'gateway_has_it': x.j.row("SELECT count(*) FROM turns WHERE assistant_text LIKE '%pump works%'")[0][0],
-                  'opened': [[o[k] for k in ('harness', 'answers', 'old', 'seeded', 'told_of_it')] for o in (garden, orchard)],
-                  'quoted': ['The pump works again.' in quoted(garden['seed']), has in quoted(garden['seed'])], 'word_for_word': 'The pump works again.' in (garden['word_for_word'] or ''),
-                  'not_found': ['was not found whole' in o['seed'] for o in (garden, orchard)], 'alerts': h.told()}
-        assert counts == {'gateway_has_it': 0, 'opened': [[host_entry.OTHER, 1, 1, True, True], [host_entry.HARNESS, 1, 1, True, False]],
-                          'quoted': [True, False], 'word_for_word': True, 'not_found': [False, True], 'alerts': []}, counts
-        report('V53 one that goes on in the same harness knows what it said with no turn of the Gateway, and one with no transcript opens and is told so', counts)
-
-
-CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13, 'V14': v14, 'V15': v15, 'V16': v16, 'V17': v17, 'V18': v18, 'V19': v19, 'V20': v20, 'V21': v21, 'V22': v22, 'V23': v23, 'V24': v24, 'V25': v25, 'V26': v26, 'V27': v27, 'V28': v28, 'V29': v29, 'V30': v30, 'V31': v31, 'V32': v32, 'V33': v33, 'V34': v34, 'V35': v35, 'V36': v36, 'V37': v37, 'V38': v38, 'V39': v39, 'V40': v40, 'V41': v41, 'V42': v42, 'V43': v43, 'V53': v53}
+CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13, 'V14': v14, 'V15': v15, 'V16': v16, 'V17': v17, 'V18': v18, 'V19': v19, 'V20': v20, 'V21': v21, 'V22': v22, 'V23': v23, 'V24': v24, 'V25': v25, 'V26': v26, 'V27': v27, 'V28': v28, 'V29': v29, 'V30': v30, 'V31': v31, 'V32': v32, 'V33': v33, 'V34': v34, 'V35': v35, 'V36': v36, 'V37': v37, 'V38': v38, 'V39': v39, 'V40': v40, 'V41': v41, 'V42': v42, 'V43': v43}
 
 if __name__ == '__main__':
-    run_cases(CASES, 2)
+    run_cases(CASES | {'V53': v53}, 2)

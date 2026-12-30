@@ -6,6 +6,7 @@ import itertools
 import json
 import os
 import pathlib
+import signal
 import sqlite3
 import subprocess
 import tempfile
@@ -862,10 +863,9 @@ class Which(unittest.TestCase):
         patched.start()
         self.addCleanup(patched.stop)
         self.moves.conf['models'].update({'claude': 'theirs', 'codex': 'codexs'})
-        # The same one: its settings are those of its model, as they were, and a transcript that is not there is said and holds nothing.
+        # The same one: its settings are those of its model, as they were, and its transcript is looked for later.
         harness, model, crosses = self.crossing('claude')
-        self.assertEqual((harness, model.entry, crosses['same'], crosses['source']), ('claude', entry, True, None))
-        self.assertIn('is not in moves.transcripts of claude', crosses['lacks'])
+        self.assertEqual((harness, model.entry, crosses), ('claude', entry, {'last': 'claude', 'session': 's1', 'source': None, 'seed': None, 'same': True}))
         # One that never had a turn: what the Gateway has for it, and with no model of that one, like a new one.
         self.assertEqual(self.crossing(None, None)[::2], ('claude', None))
         self.moves.off, self.host.conf['model'] = True, 'theirs'
@@ -1075,10 +1075,10 @@ class Which(unittest.TestCase):
         self.named(('of-claude', 'claude', '--option', 'model=theirs'))
         self.cell(('completed', True), 'codex', 'claude', True, True)
         self.assertEqual(self.moves.verdict(KEY)['last_exchange'], {'transcript': {'at': '2026-12-28T10:00:30Z', 'kind': 'answer'},
-                                                                    'gateway': {'started_at': '2026-12-28T10:00:00+00:00', 'completed_at': '2026-12-28T10:01:00+00:00'}, 'only_there': 0})
+                                                                    'gateway': {'started_at': '2026-12-28T10:00:00+00:00', 'completed_at': '2026-12-28T10:01:00+00:00'}})
         # One that goes on in the same harness says it too, and is no crossing.
         self.assertIsNone(self.cell(('completed', True), 'claude', 'claude', True, True)[3])
-        self.assertEqual(self.moves.verdict(KEY)['last_exchange']['only_there'], 0)
+        self.assertEqual(self.moves.verdict(KEY)['last_exchange']['transcript'], {'at': '2026-12-28T10:00:30Z', 'kind': 'answer'})
 
     def test_two_copies_of_a_session_under_one_root_are_read_as_one(self):
         """By the reader of the Gateway's release itself."""
@@ -1112,6 +1112,8 @@ class Which(unittest.TestCase):
             (at / 'core').mkdir()
             (at / 'core/core.sqlite').write_text(id)
             (at / 'entry.json').write_text(id)
+            (at / 'seed').mkdir(exist_ok=True)
+            (at / 'seed/move.md').write_text(f'told {id}')
         left('hv')
         keep, self.moves.keep = self.moves.keep, mock.Mock(side_effect=KeyboardInterrupt)
         with self.assertRaises(KeyboardInterrupt):
@@ -1121,6 +1123,7 @@ class Which(unittest.TestCase):
         self.assertEqual(json.loads((at / 'move.json').read_text())['state'], 'aborted')
         self.assertEqual((at / 'aborted/handover-hv.previous.md').read_text(), 'said before hv')
         self.assertEqual((at / 'aborted/core/core.sqlite').read_text(), 'hv')
+        self.assertEqual(((at / 'seed/move.md').exists(), (at / 'aborted/move.md').read_text()), (False, 'told hv'))
         # Another one fails: its entry takes the place of that one's, and no export is lost.
         left('hw')
         self.moves.ends({**r, 'id': 'hw'}, 't60', at, None)
@@ -1150,46 +1153,89 @@ class Which(unittest.TestCase):
             self.assertIn(part, seed)
         self.assertNotIn('go on in', Moves.seed({'goals': []}, Last(5, 'codex', 's1')))
 
-    def test_what_only_the_transcript_has_is_quoted_and_one_that_goes_on_where_it_was_never_stays_for_it(self):
-        source, out = self.at / 's1.jsonl', self.at / 'previous.md'
-        line = lambda role, at, text: json.dumps({'type': role, 'sessionId': 's1', 'timestamp': f'2026-12-28T{at}Z', 'message': {'role': role, 'content': [{'type': 'text', 'text': text}]}}) + '\n'  # noqa: E731
-        turn = line('user', '10:00:00', 'Where is the well?') + line('assistant', '10:00:20', 'I look.') + line('assistant', '10:00:30', 'Behind  the barn.\n\nDone.')
-        with contextlib.closing(sqlite3.connect(self.at / 'old')) as db, db:
-            for id, at, text in ((4, '09:00:00', 'Done.'), (5, '10:00:31', 'Behind  the barn.\nDone.'), (6, '10:05:00', None)):
-                db.execute("INSERT INTO turns(id, session_id, status, native_thread_id, completed_at, assistant_text) VALUES(?, 60, 'completed', 's1', ?, ?)", (id, f'2026-12-28T{at}+00:00', text))
-        same = {'last': 'claude', 'session': 's1', 'source': str(source), 'seed': None, 'same': True}
-        words = lambda crosses: Moves.seed({'goals': []}, Last(6, 'claude', 's1'), {**crosses, 'harness': 'claude'})  # noqa: E731
+    @staticmethod
+    def said(role, at, *parts, stop='end_turn', **more):
+        message = {'role': role, 'content': [{'type': 'text', 'text': p} for p in parts], **({'id': f'm{at}', 'stop_reason': stop} if role == 'assistant' else {})}
+        return json.dumps({'type': role, 'sessionId': NATIVE, 'timestamp': f'2026-12-28T{at}Z', 'message': message, **more}) + '\n'
 
-        def hands(text, crosses=same):
-            source.write_text(text)
-            return self.moves.hands_over(crosses, out)
-        none = hands(turn)
-        self.assertEqual((none['only_there'], none['inputs'], none['answers']), ([], 1, 2))
-        self.assertIn(f'(1 and 2), is in {out}', words(none))
-        self.assertNotIn('The Gateway never had it', words(none))
-        # The console woke by itself, and its last words are those of an earlier turn.
-        woke = turn + line('user', '11:00:00', '<task-notification>') + line('assistant', '11:00:01', 'The pump `````works.') + line('assistant', '11:00:02', 'Done.')
-        for crosses in (same, {k: v for k, v in same.items() if k != 'same'}):
-            told = hands(woke, crosses)
-            self.assertEqual([a['text'] for a in told['only_there']], ['The pump `````works.', 'Done.'])
-            self.assertEqual(told['last_exchange']['only_there'], 2)
-            self.assertIn("- at 2026-12-28T11:00:01Z:\n`````\nThe pump '''''works.\n`````\n\n- at 2026-12-28T11:00:02Z:\n`````\nDone.\n`````\n", words(told))
-            self.assertNotIn('I look.', words(told))
-        # Bounded: the last ones, and of one that is too long its two ends.
-        many = words(hands(turn + ''.join(line('assistant', f'12:00:0{n}', f'word {n}') for n in range(8))))
-        self.assertEqual([f'word {n}' in many for n in range(8)], [False] * 2 + [True] * 6)
-        self.assertIn('the last ones of more', many)
-        long = words(hands(turn + line('assistant', '12:00:00', 'earlier') + line('assistant', '12:00:01', 'It begins' + 'ñ' * 9000 + 'it ends')))
-        self.assertEqual([part in long for part in ('earlier', 'It begins', 'it ends', 'the middle is only in the file', 'the last ones of more')], [False, True, True, True, True])
-        self.assertLess(len(long.encode()), 14 * 1024)
-        # Not whole, or too slow: it goes on without it, nothing half written is left, and it is told.
-        for text in ('', turn.splitlines(keepends=True)[0], turn + '{"cut'):
-            told = hands(text)
-            self.assertEqual((told.get('to'), out.exists(), told['last_exchange']['transcript']), (None, False, None))
-            self.assertIn('was not found whole', words(told))
-            self.assertNotIn(str(out), words(told))
-        with mock.patch.object(move_topic, 'READS', 0):
-            self.assertIn('was not read in 0 s', words(hands(woke)))
+    def goes_on(self, text, session=NATIVE, last='claude', name='project/{}.jsonl'):
+        """What the seed of one that goes on in the same harness says, with that transcript."""
+        source = self.at / f'native-{last}' / name.format(session)
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text(text)
+        self.moves.known['transcripts'][last] = [str(self.at / f'native-{last}')]
+        self.out = self.at / 'previous.md'
+        crosses = self.moves.hands_over({'last': last, 'session': session, 'source': None, 'seed': None, 'same': True}, self.out)
+        return Moves.seed({'goals': []}, Last(6, last, session), {**crosses, 'harness': last}), crosses
+
+    def test_the_last_complete_answers_of_the_transcript_are_quoted_whatever_the_gateway_has(self):
+        said = self.said
+        turn = said('user', '10:00:00', 'Where is the well?') + said('assistant', '10:00:20', 'I look.', stop='tool_use') + said('assistant', '10:00:30', 'Behind the barn.\nDone.')
+        with contextlib.closing(sqlite3.connect(self.at / 'old')) as db, db:
+            db.execute("INSERT INTO turns(id, session_id, status, native_thread_id, completed_at, assistant_text) VALUES(5, 60, 'completed', ?, '2026-12-28T10:00:31+00:00', 'Behind the barn.\nDone.')", (NATIVE,))
+        head = "\nThe last things that session's own transcript has, with their times (your complete answers); some may also be among the turns told further down:\n\n"
+        quote = lambda *all: head + '\n'.join(f'- at 2026-12-28T{at}Z:\n`````\n{text}\n`````\n' for at, text in all)  # noqa: E731
+        known = ('10:00:30', 'Behind the barn.\nDone.')
+        seed, crosses = self.goes_on(turn)
+        self.assertTrue(seed.endswith(quote(known)), seed)
+        self.assertIn(f'(1 and 2), is in {self.out}', seed)
+        # It woke by itself within the minute, and ends with words that a turn of the Gateway has.
+        woke = turn + said('user', '10:00:35', '<task-notification>') + said('assistant', '10:00:36', 'The pump `````works.') + said('assistant', '10:00:37', 'Done.')
+        seed, crosses = self.goes_on(woke)
+        self.assertTrue(seed.endswith(quote(known, ('10:00:36', "The pump '''''works."), ('10:00:37', 'Done.'))), seed)
+        self.assertEqual(crosses['last_exchange'], {'transcript': {'at': '2026-12-28T10:00:37Z', 'kind': 'answer'}, 'gateway': {'started_at': None, 'completed_at': '2026-12-28T10:00:31+00:00'}})
+        # One message is one answer, in two parts or in two rows, also when a row is there twice.
+        rows = said('assistant', '11:00:00', 'In ', stop=None, uuid='a') * 2 + said('assistant', '11:00:00', 'two ', 'parts.', uuid='b')
+        self.assertTrue(self.goes_on(turn + rows)[0].endswith(quote(known, ('11:00:00', 'In two parts.'))))
+        # What is no answer of its own, or is not said to end a turn.
+        other = (said('assistant', '11:00:01', 'API Error: limit', isApiErrorMessage=True, error='rate_limit') + said('assistant', '11:00:02', 'of a subagent', isSidechain=True)
+                 + said('assistant', '11:00:03', 'meta', isMeta=True) + said('assistant', '11:00:04', 'a summary', isCompactSummary=True) + said('assistant', '11:00:05', 'half', stop=None))
+        self.assertTrue(self.goes_on(turn + other)[0].endswith(quote(known)))
+        # Bounded: so many, and of one that is too long its two ends; and what a seed file cannot have is told as unknown.
+        seed, _ = self.goes_on(turn + ''.join(said('assistant', f'12:00:0{n}', f'word {n}') for n in range(8)))
+        self.assertTrue(seed.endswith(quote(*((f'12:00:0{n}', f'word {n}') for n in range(2, 8)))))
+        seed, _ = self.goes_on(turn + said('assistant', '12:00:00', 'It begins' + 'ñ' * 9000 + 'it ends'))
+        self.assertEqual([part in seed for part in ('barn', 'It begins', 'it ends', 'the middle is only in the file')], [False, True, True, True])
+        self.assertLess(len(seed.encode()), 14 * 1024)
+        self.assertTrue(self.goes_on(turn + said('assistant', '12:00:00', 'a\0b'))[0].endswith(quote(known, ('12:00:00', 'a\ufffdb'))))
+
+    def test_of_codex_the_final_answers_are_quoted_and_what_cannot_be_quoted_holds_no_crossing(self):
+        said = lambda role, text, **more: json.dumps({'type': 'response_item', 'timestamp': 'T', 'payload': {'type': 'message', 'role': role, 'content': [{'text': text}], **more}}) + '\n'  # noqa: E731
+        text = said('user', 'a') + said('assistant', 'I look', phase='commentary') + said('assistant', 'Behind the barn', phase='final_answer') + said('assistant', 'of an old one')
+        seed, crosses = self.goes_on(text, last='codex', name='2026/12/28/rollout-x-{}.jsonl')
+        self.assertEqual(crosses['quoted'], [{'at': 'T', 'text': 'Behind the barn'}])
+        crossing = {'last': 'codex', 'session': NATIVE, 'source': str(next((self.at / 'native-codex').rglob('*.jsonl'))), 'seed': None}
+        self.assertEqual(self.moves.hands_over(crossing, self.out)['quoted'], crosses['quoted'])
+        run = self.moves.t.run
+        late = lambda *a, **k: run('sleep', 5, timeout=0.1) if 'last' in a else run(*a, **k)  # noqa: E731
+        with mock.patch.object(self.moves, 't', type('T', (), {'run': staticmethod(late)})):
+            crosses = self.moves.hands_over(crossing, self.out)
+        self.assertEqual((crosses['quoted'], crosses['to']), (None, str(self.out)))
+        self.assertIn(f'is in {self.out}', Moves.seed({'goals': []}, Last(6, 'codex', NATIVE), {**crosses, 'harness': 'claude'}))
+
+    def test_one_that_goes_on_where_it_was_never_stays_for_its_transcript(self):
+        turn = self.said('user', '10:00:00', 'Where is the well?') + self.said('assistant', '10:00:20', 'Behind the barn.')
+        for text, why in (('', '0 messages'), (turn.splitlines(keepends=True)[0], '1 messages and 0 answers'), (turn + '{"cut', 'its reader failed: JSONDecodeError')):
+            seed, crosses = self.goes_on(text)
+            self.assertEqual((crosses.get('to'), self.out.exists(), crosses['last_exchange']['transcript']), (None, False, None))
+            self.assertRegex(seed, f'was not found whole \\(.*{why}')
+            self.assertNotIn(str(self.out), seed)
+        for last, why in (('claude', 'neither has the other whole'), ('muse', 'nothing here reads')):
+            (self.at / 'native-claude/another').mkdir(exist_ok=True)
+            (self.at / f'native-claude/another/{NATIVE}.jsonl').write_text(self.said('user', '09:00:00', 'Another'))
+            self.assertIn(why, self.goes_on(turn, last=last)[0])
+
+    def test_a_copy_that_does_not_come_to_an_end_is_given_up_with_all_the_rest_and_the_measure_goes_on(self):
+        self.named(('of-codex', 'codex', '--option', 'model=theirs'))
+        slow = self.at / f'native-codex/another/rollout-y-{NATIVE}.jsonl'
+        slow.parent.mkdir(parents=True)
+        os.mkfifo(slow)  # nobody writes: whoever compares it waits for ever
+        signal.signal(signal.SIGALRM, lambda *_: self.fail('it waits for the copy'))
+        signal.alarm(20)
+        self.addCleanup(signal.alarm, 0)
+        with mock.patch.object(move_topic, 'READS', 2), mock.patch.object(move_topic, 'MEASURES', 2):
+            self.assertEqual(self.cell(('completed', True), 'codex', 'codex', True, True), ('codex', 'of-codex', 'model=theirs', None))
+        self.assertEqual(self.moves.verdict(KEY)['last_exchange']['why'], 'it was not read in 2 s')
 
     def claude(self, goal, code=0):
         root = self.at / 'claude/project'
