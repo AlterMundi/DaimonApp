@@ -475,3 +475,52 @@ fn a_move_ends_with_the_last_commission_that_began_it() {
         }
     }
 }
+
+/// One that a person opened while the new engine did not take it goes to it
+/// with all that waits, from the first, as if it was born there; and not once
+/// anybody had anything of it, a move of it began or the old engine is on.
+#[test]
+fn what_waits_goes_whole_to_the_engine_that_takes_the_topic_late() {
+    let a = ConversationKey::topic(100, 7);
+    let waiting = || {
+        let mut s = FlagStore::memory().unwrap();
+        s.old_engine_off(true).unwrap();
+        writes(&mut s, "one", 2);
+        writes(&mut s, "two", 3);
+        s
+    };
+    let mut s = waiting();
+    assert!(s.assign_held(&a, "Garden", 5).unwrap());
+    assert!(s.born(&a).unwrap() && s.held(1).unwrap().is_empty());
+    let [w] = &s.waiting().unwrap()[..] else {
+        panic!("it waits for its entry")
+    };
+    assert_eq!(
+        (w.items, w.since, w.name.as_deref()),
+        (2, 2, Some("Garden"))
+    );
+    writes(&mut s, "three", 6);
+    let taken = s.claim(Engine::New, 8, 10).unwrap();
+    let dedups: Vec<_> = taken.iter().map(|e| e.dedup.as_str()).collect();
+    assert_eq!(dedups, ["one", "two", "three"]);
+    // Again is no second birth.
+    assert!(!s.assign_held(&a, "Garden", 7).unwrap());
+
+    let refused: [fn(&mut FlagStore); 3] = [
+        |s| s.old_engine_off(false).unwrap(),
+        |s| drop(s.claim(Engine::Old, 4, 1).unwrap()),
+        |s| {
+            let a = ConversationKey::topic(100, 7);
+            s.may_move(std::slice::from_ref(&a), 900).unwrap();
+            let h = s.begin_by_message(&a, 4, 100).unwrap().unwrap();
+            s.abort(&h.id, "it failed", 5).unwrap();
+        },
+    ];
+    for (n, before) in refused.into_iter().enumerate() {
+        let mut s = waiting();
+        before(&mut s);
+        assert!(!s.assign_held(&a, "Garden", 6).unwrap(), "{n}");
+        assert_eq!(s.owner(&a).unwrap().engine, Engine::Old, "{n}");
+        assert!(s.waiting().unwrap().is_empty(), "{n}");
+    }
+}

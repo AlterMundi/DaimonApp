@@ -3213,6 +3213,122 @@ async fn a_topic_the_human_opens_is_born_on_the_new_engine_only_with_the_switch(
     }
 }
 
+/// With this engine switched off, a topic the paired human opens while the new
+/// one takes none is held with what they write, told once, and goes to it whole
+/// once it takes new ones, also after a restart here. One with a Stop, and any
+/// while this engine serves, stay.
+#[tokio::test]
+async fn a_topic_the_new_engine_does_not_take_waits_for_it_with_this_one_off() {
+    let update = |id: i64, more: Value| -> crate::telegram::Update {
+        let mut message = json!({"message_id":id,"message_thread_id":88,
+            "chat":{"id":100,"type":"private"},"from":{"id":100,"is_bot":false,"first_name":"Human"}});
+        message
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        serde_json::from_value(json!({"update_id":id,"message":message})).unwrap()
+    };
+    let here = daimon_engine_flag::acceptance::commit();
+    let k = SessionKey::new(100, Some(88));
+    for (off, stop, born) in [
+        (true, false, true),
+        (true, true, false),
+        (false, false, false),
+    ] {
+        let (mut app, db, dir, mut driver) = flagged_app();
+        driver.opener_worked(now()).unwrap();
+        let open = || {
+            let flag = EngineFlag::open(Some(&EngineFlagConfig {
+                store: dir.path().join("flag.sqlite"),
+                topics: vec![],
+                cross_engine: false,
+                doors: Default::default(),
+                new_topic_door: Some("/run/t{thread}/door.sock".into()),
+                old_engine_off: off,
+                global_stop: None,
+            }))
+            .unwrap();
+            flag.name_store(db.path()).unwrap();
+            flag
+        };
+        let shared = Arc::get_mut(&mut app.shared).unwrap();
+        shared.config.interaction = super::tests::cold_interaction_config(
+            dir.path().join("unused.sqlite"),
+            dir.path().into(),
+            100,
+        )
+        .interaction;
+        shared.engine_flag = open().into();
+        app.process_update(update(
+            2000,
+            json!({"forum_topic_created":{"name":"Garden","icon_color":123}}),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(driver.owner(&key(k)).unwrap().engine, Engine::Old);
+        let says = |id: i64, text: &str| {
+            let stop = matches!(text, "/stop");
+            let payload = || {
+                let mut v = serde_json::to_value(update(id, json!({"text": text}))).unwrap();
+                if stop {
+                    v["x_control"] = json!({"command": "/stop", "args": ""});
+                }
+                v
+            };
+            let kind = if stop {
+                IngressKind::Control
+            } else {
+                IngressKind::Human
+            };
+            let flag = &app.shared.engine_flag;
+            flag.admit(k, EntryPoint::Telegram, kind, &format!("tg:{id}"), payload)
+                .unwrap()
+        };
+        let route = says(2001, "Hello");
+        if !off {
+            assert!(matches!(route, crate::engine_flag::Route::Here(_)));
+        } else {
+            assert_eq!(route, crate::engine_flag::Route::Journaled);
+            let told = || new_core::asleep_text(&app, k, 100, false);
+            assert!(told().unwrap().contains("could not open this new Topic"));
+            says(2002, "And this?");
+            assert_eq!(told(), None);
+        }
+        if stop {
+            says(2003, "/stop");
+        }
+        let look = |app: App| async move {
+            unopened::run(&app, 100, None, &mut None).await.unwrap();
+        };
+        look(app.clone()).await;
+        assert_eq!(driver.owner(&key(k)).unwrap().engine, Engine::Old);
+
+        // This Gateway starts again, and the report of the class is valid.
+        let accepted = json!({"commit": here, "report_sha256": "r", "words": {},
+            "until": now() + 60_000, "class": "class:goal"});
+        rusqlite::Connection::open(dir.path().join("flag.sqlite"))
+            .unwrap()
+            .execute(
+                "INSERT INTO meta VALUES('common_topic', '{\"class\":\"class:goal\"}'), ('class:goal', ?1)",
+                [accepted.to_string()],
+            )
+            .unwrap();
+        Arc::get_mut(&mut app.shared).unwrap().engine_flag = open().into();
+        look(app.clone()).await;
+        assert_eq!(
+            driver.owner(&key(k)).unwrap().engine == Engine::New,
+            born,
+            "{off} {stop}"
+        );
+        assert_eq!(driver.conversation_named("garden").unwrap().is_some(), born);
+        let waiting = driver.waiting().unwrap();
+        assert_eq!(waiting.first().map(|w| w.items), born.then_some(2));
+        if born {
+            assert_eq!(driver.old_history(&key(k)), Ok(0));
+        }
+    }
+}
+
 /// #1778: a topic a conversation of the new engine created is found here by
 /// its name before anyone writes in it.
 #[tokio::test]

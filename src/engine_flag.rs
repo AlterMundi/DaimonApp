@@ -368,7 +368,8 @@ impl EngineFlag {
     /// Whether a topic the paired human opens is the new engine's: with the
     /// switch, while somebody opens the entries of those topics, and once the
     /// acceptance report of their class is valid: it is never born with less
-    /// than here. Otherwise it is this engine's, and served.
+    /// than here. Otherwise it is this engine's, and served; or, with this
+    /// engine switched off, held as one that sleeps ([`Self::born_late`]).
     pub(crate) fn takes_new_topics(&self) -> Result<bool> {
         let takes =
             |s: &mut FlagStore| Ok(s.opener_works(now())? && s.common_topic_accepted(now())?);
@@ -383,6 +384,16 @@ impl EngineFlag {
             s.register_conversation(&key(k), name, now())
         })?;
         Ok(())
+    }
+
+    /// [`Self::born_there`] of one that was opened while the new engine did not
+    /// take it, with this engine switched off: what waits there goes with it.
+    /// False when this engine served anything of it, or a move of it began.
+    pub(crate) fn born_late(&self, k: SessionKey, name: &str) -> Result<bool> {
+        let id = key(k);
+        let born =
+            |s: &mut FlagStore| Ok(s.old_history(&id) == Ok(0) && s.assign_held(&id, name, now())?);
+        Ok(self.off && self.with(born)?.unwrap_or(false))
     }
 
     /// The topics born on the new engine, with their names.

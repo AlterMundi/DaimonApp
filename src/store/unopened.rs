@@ -20,8 +20,9 @@ impl Store {
         Ok(())
     }
 
-    /// `since`: nobody looks since then (in ms), and something waits. `None`:
-    /// somebody looks again, or this engine serves again.
+    /// `since`: nobody looks since then (in ms), and something waits; one
+    /// incident is open at a time. `None`: somebody looks again, this engine
+    /// serves again, or nothing waits any more.
     pub(crate) fn unopened_observe(
         &self,
         since: Option<u64>,
@@ -44,10 +45,10 @@ impl Store {
                 "summary": if open {
                     "The old engine is switched off and nothing opens its Topics on the new core: what was written or commissioned there waits."
                 } else {
-                    "The Topics that wait are looked at again, or the old engine serves again."
+                    "The Topics that wait are looked at again, none waits any more, or the old engine serves again."
                 },
                 "action": if open {
-                    "Look at the timer of scripts/topic/open_topic.py and at `moves` in its configuration. It is kept, and is taken when it works again."
+                    "Look at the timer of scripts/topic/open_topic.py, at `moves` in its configuration, and at its `check`: whether new Topics are accepted. It is kept, and is taken when it works again."
                 } else {
                     "No action is needed. This notice started no work."
                 },
@@ -68,7 +69,8 @@ impl Store {
             Some(since) => {
                 let since = i64::try_from(since)?;
                 if tx.execute(
-                    "INSERT OR IGNORE INTO unopened_incidents VALUES(?1,?2,NULL)",
+                    "INSERT OR IGNORE INTO unopened_incidents SELECT ?1,?2,NULL
+                     WHERE NOT EXISTS(SELECT 1 FROM unopened_incidents WHERE resolved_at IS NULL)",
                     params![since, now],
                 )? > 0
                 {
@@ -99,6 +101,18 @@ impl Store {
             "INSERT OR IGNORE INTO unopened_told VALUES(?1,?2)",
             params![i64::try_from(since)?, conversation],
         )? > 0)
+    }
+
+    /// Whether this topic of this human has a session here in which nothing
+    /// ever ran.
+    pub(crate) fn never_served(&self, key: SessionKey, human: i64) -> Result<bool> {
+        Ok(self.conn.lock().expect("store mutex poisoned").query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.chat_id=?1 AND s.thread_id=?2
+               AND s.creator_user_id=?3 AND s.codex_thread_id IS NULL
+               AND NOT EXISTS(SELECT 1 FROM turns t WHERE t.session_id=s.id))",
+            params![key.chat_id, key.thread_id, human],
+            |r| r.get(0),
+        )?)
     }
 
     /// Telegram did not take it: a later look says it.
@@ -151,6 +165,8 @@ mod tests {
         see(None, 5);
         see(Some(9), 6);
         assert!(store.unopened_tells(9, "100:60").unwrap());
+        // The same one, though the oldest that waits is another now.
+        see(Some(11), 7);
         let row = |i: &str, n, s: &str| (format!("topics-not-opened-{i}"), n, s.to_owned());
         assert_eq!(
             told(),

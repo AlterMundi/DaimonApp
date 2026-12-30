@@ -3041,23 +3041,24 @@ impl App {
     /// flag takes new topics and somebody opens them (#1778). What they write there waits in the
     /// journal for its entry, which `scripts/topic/open_topic.py` opens. One
     /// that this configuration names stays here, and so does one whose owner
-    /// cannot be recorded: it is served as always.
+    /// cannot be recorded: it is served as always. With this engine switched
+    /// off it is held instead, told and alerted like any that sleeps, and goes
+    /// to the new engine once that takes it (`unopened::run`).
     fn born_on_the_new_engine(&self, key: SessionKey, user: i64, name: &str) -> bool {
         let flag = &self.shared.engine_flag;
-        let named = |cfg: &crate::interaction::InteractionConfig| {
-            key.thread_id == cfg.topic_id
-                || cfg.targets.iter().any(|t| t.topic_id == key.thread_id)
-                || cfg.arbiter(key).is_some()
-        };
         let works = || {
             flag.takes_new_topics().unwrap_or_else(|error| {
                 tracing::warn!("New topic stays on this engine: {error:#}");
                 false
             })
         };
-        let takes = self.shared.config.interaction.as_ref().is_some_and(|cfg| {
-            cfg.chat_id == key.chat_id && cfg.human_id == user && key.thread_id > 0 && !named(cfg)
-        }) && works();
+        let takes = self
+            .shared
+            .config
+            .interaction
+            .as_ref()
+            .is_some_and(|cfg| cfg.human_id == user && unopened::may_be_born(cfg, key))
+            && works();
         if !takes {
             return false;
         }

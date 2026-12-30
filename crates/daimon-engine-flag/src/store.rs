@@ -117,6 +117,20 @@ fn cursor_in(conn: &Connection, key: &ConversationKey, engine: Engine) -> Result
         .map_or(0, u))
 }
 
+fn name_in(
+    conn: &Connection,
+    key: &ConversationKey,
+    name: &str,
+    now: u64,
+) -> Result<(), FlagError> {
+    conn.execute(
+        "INSERT INTO conversations(id, name, at) VALUES(?1, ?2, ?3)
+         ON CONFLICT(id) DO UPDATE SET name = excluded.name, at = excluded.at",
+        params![key.as_str(), name, i(now)],
+    )?;
+    Ok(())
+}
+
 fn set_cursor(
     tx: &Transaction<'_>,
     key: &ConversationKey,
@@ -805,12 +819,7 @@ impl FlagStore {
         name: &str,
         now: u64,
     ) -> Result<(), FlagError> {
-        self.conn.execute(
-            "INSERT INTO conversations(id, name, at) VALUES(?1, ?2, ?3)
-             ON CONFLICT(id) DO UPDATE SET name = excluded.name, at = excluded.at",
-            params![key.as_str(), name, i(now)],
-        )?;
-        Ok(())
+        name_in(&self.conn, key, name, now)
     }
 
     /// Whoever opens the entries of the topics born here worked at `now`
@@ -1280,6 +1289,50 @@ impl FlagStore {
             revision: 0,
             position: 0,
         })
+    }
+
+    /// [`Self::assign`] to the new engine of a conversation that a person
+    /// opened while it could not take it and the old engine was switched off:
+    /// all that came since waits in the journal, and the new engine takes it
+    /// from its first item, under this name. False, and nothing changes, unless the old engine
+    /// is off, never took anything of it, no move of it ever began and no Stop
+    /// of it settles.
+    pub fn assign_held(
+        &mut self,
+        key: &ConversationKey,
+        name: &str,
+        now: u64,
+    ) -> Result<bool, FlagError> {
+        let tx = self.tx()?;
+        let touched: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM owners WHERE conversation = ?1)
+                     OR EXISTS(SELECT 1 FROM history WHERE conversation = ?1)
+                     OR EXISTS(SELECT 1 FROM journal WHERE conversation = ?1
+                               AND (taken_by IS NOT NULL OR applied <> 0))",
+            params![key.as_str()],
+            |r| r.get(0),
+        )?;
+        if touched
+            || kept_in(&tx, "old_engine_off")? != Some(Value::Bool(true))
+            || cursor_in(&tx, key, Engine::Old)? > 0
+            || pending_direct(&tx, key)? > 0
+            || crate::intent::stop_open(&tx, key)?
+        {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO owners(conversation, engine, revision, position, changed_at) VALUES(?1, 'new', 0, 0, ?2)",
+            params![key.as_str(), i(now)],
+        )?;
+        name_in(&tx, key, name, now)?;
+        record(
+            &tx,
+            key,
+            now,
+            &json!({"event": "assigned", "owner": "new", "held": true}),
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     // ---- ingress ---------------------------------------------------------

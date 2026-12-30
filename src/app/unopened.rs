@@ -3,11 +3,65 @@
 //! Gateway says it: once in each topic where a person waits, and one alert.
 //! Whoever commissioned something to one reads it as the state of its request
 //! (`session_requests::answer_new_engine`).
+//!
+//! A topic that its person opened while the new core took none waits the same
+//! way. Where nobody moves topics, the Gateway gives it to the core itself once
+//! that takes new ones again, with all that waits in it.
 use super::*;
 
 /// How long nobody has to look, seen from here, before it is told: after a
 /// restart of the host the opener starts some moments later than this.
 const SEEN: Duration = Duration::from_secs(90);
+
+/// Whether a topic of the paired human may be born on the new core: not one
+/// that this configuration names.
+pub(super) fn may_be_born(cfg: &crate::interaction::InteractionConfig, key: SessionKey) -> bool {
+    cfg.chat_id == key.chat_id
+        && key.thread_id > 0
+        && key.thread_id != cfg.topic_id
+        && !cfg.targets.iter().any(|t| t.topic_id == key.thread_id)
+        && cfg.arbiter(key).is_none()
+}
+
+/// Whether nobody ever served this topic of the paired human, and it waits for
+/// the new core to take it, which its host does with new ones.
+pub(super) fn unborn(shared: &AppShared, key: SessionKey) -> Result<bool> {
+    let Some(cfg) = shared.config.interaction.as_ref() else {
+        return Ok(false);
+    };
+    Ok(may_be_born(cfg, key)
+        && shared.engine_flag.waits_for_new_topics()
+        && shared.engine_flag.asleep(key)?
+        && shared.store.never_served(key, cfg.human_id)?)
+}
+
+/// Gives the new core the topics that it did not take when their person opened
+/// them, where they wrote since and it takes new ones now. What a Stop holds
+/// stays until `/resume`.
+fn born_late(shared: &AppShared, held: &[daimon_engine_flag::Held]) -> Result<()> {
+    if held.is_empty() || !shared.engine_flag.takes_new_topics()? {
+        return Ok(());
+    }
+    for held in held.iter().filter(|held| held.person && !held.stopped) {
+        let id = held.conversation.as_str();
+        let Some(key) = super::telegram_ingress::conversation_key(id) else {
+            continue;
+        };
+        if !unborn(shared, key)? {
+            continue;
+        }
+        let title = (shared.store.get_session(key)?).and_then(|session| session.session_title);
+        let name = title.unwrap_or_else(|| format!("Topic {}", key.thread_id));
+        if shared.engine_flag.born_late(key, &name)? {
+            tracing::info!(
+                chat = key.chat_id,
+                thread = key.thread_id,
+                "This topic waited for the new core, which takes it now"
+            );
+        }
+    }
+    Ok(())
+}
 
 pub(super) async fn run(
     app: &App,
@@ -22,12 +76,21 @@ pub(super) async fn run(
         *seen = None;
         return shared.store.unopened_observe(None, alerts, now);
     };
+    if let Err(error) = born_late(shared, &shared.engine_flag.held(human)?) {
+        tracing::warn!("The topics that the new core did not take wait: {error:#}");
+    }
     let held = shared.engine_flag.held(human)?;
     let first = *seen.get_or_insert_with(tokio::time::Instant::now);
-    if held.is_empty() || first.elapsed() < SEEN {
+    let Some(oldest) = held.iter().map(|held| held.since).min() else {
+        return shared.store.unopened_observe(None, alerts, now);
+    };
+    if first.elapsed() < SEEN {
         return Ok(());
     }
-    shared.store.unopened_observe(Some(since), alerts, now)?;
+    // Where nobody ever moved topics, or once nothing waited any more, it
+    // began with what waits.
+    let began = Some(since.max(oldest));
+    shared.store.unopened_observe(began, alerts, now)?;
     // What came later was answered with the truth when it came.
     for held in held.iter().filter(|held| held.person && held.at < since) {
         let id = held.conversation.as_str();
