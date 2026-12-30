@@ -297,7 +297,22 @@ readers are not switched yet.
   `crates/daimon-entry/src/stream.rs`). It writes only what the human saw in
   the topic, under the session the human created and may still use: never
   an internal request, a return to a conversation or a part for another
-  human. Its web originals and answers stay the Gateway's rows.
+  human. Its web originals and answers stay the Gateway's rows. What a peer
+  wrote over Matrix is written with role `peer` and its `author`, never as
+  the human's: each mail, and each answer to a request, that a batch of the
+  heartbeat brings, once, under the message's own id
+  (`HUMAN/CHAT:THREAD/matrix:MESSAGE`, with no
+  status, since nothing waits for it there). `doc.message_id` is the id under
+  which the presentation has the same message (`matrix-inbox:MESSAGE` or
+  `matrix:MESSAGE`): a client that reads both shows it once.
+  Limit (owner: #1787): an answer that the conversation reads with its own
+  tools (`matrix_status`, `matrix_reported`) never reaches the new core as an
+  original, so it has no row; the presentation has it, with its author. While
+  this limit is written no client may declare itself a reader of the stream
+  alone. What closes it: the Gateway hands that fact to the core by the way of
+  the batches, and the entry stays the only writer of these rows; it never
+  reads the Gateway's store for them. A
+  Tribu request (`author` `tribe-member`) is written with its statuses.
 - **Events.** Each row has `seq` (capture order), `human_id`, `session_id`
   (the topic, or the integrating entry session for a Conversation original),
   `kind` (`original`, `reply` or `status`), `source` and `source_key` (the

@@ -143,6 +143,14 @@
   const SETTLED = new Set(["accepted", "carried", "rejected", "cancelled"]);
   const unsettled = (now) => !SETTLED.has(now.status);
 
+  // Who wrote an original that is not the person's: another being over Matrix,
+  // by the start of its reference, or a member of the tribe that nobody named.
+  function from(doc) {
+    if (doc.role !== "peer") return undefined;
+    const ref = typeof doc.author === "string" && doc.author.startsWith("dm:being:") ? doc.author.split(":").pop() : "";
+    return ref ? `A peer · ${ref.slice(0, 8)}` : "A member of the tribe";
+  }
+
   // One topic's conversation from its stream events (seq order): human and
   // peer originals and replies in capture order, each original before the
   // reply of its turn, statuses as the original's delivery phase, and only
@@ -169,6 +177,10 @@
       // The new core records each original's own answered status: it alone
       // completes it (daimon-entry app_stream).
       if (event.source === "core_originals") item.core = true;
+      item.from = from(d);
+      // What a peer wrote over Matrix, by the id of its message: the same one that
+      // Gateway presents. What it came to is not told: nothing waits for it here.
+      if (item.core && item.from && key(d.message_id)) item.matrix_event = key(d.message_id);
       const id = inputId(event, d);
       if (id) item.input_id = id;
       originals.set(key(d.input_id ?? event.key), item);
@@ -274,6 +286,7 @@
       // not told here.
       const sent = phase === "taken" || phase === "carried";
       const running = turn !== undefined && turnStatus.get(turn) === "running";
+      if (original.matrix_event) continue;
       if (original.core) {
         // Completion is this original's own publication receipt, never a
         // later reply, a shared turn or a notice; nothing else clears its

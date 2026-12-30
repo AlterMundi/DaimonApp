@@ -15,13 +15,23 @@ X1. a page of the inbox is kept before the cursor advances: a page the
     becomes one distribution job, taken once, and a restart reads only on.
 X2. the mail reaches the general as one batch of the new core, with no turn of
     the old engine, and is a peer's words there, not the person's.
+X8. what a peer wrote is in the paired human's stream, which the app reads,
+    once and as the peer's, with its author and never as the person's: each
+    mail by itself, not the batch nor its policy; and a Tribu request, with the
+    end it had. A restart of the entry adds nothing.
 X3. one disposition for each original: a reply is sent once however often it
     is asked, another text is refused, `no_reply` sends nothing, and neither
     is pending afterwards.
 X4. a request goes to a member of the tribe as it is now: with the exact words
     the person wrote to the general, once; its answer comes back under that
-    request and is given to the general once. To one who left, or with words
+    request and is given to the general once. In the person's stream that answer
+    is the peer's, one row, with no other message needed, under the id by which
+    the Gateway presents it. To one who left, or with words
     the person did not write or only forwarded, nothing is sent.
+X9. the limit of that: an answer that the general reads and takes in with its
+    own tools never reaches the core as an original. The Gateway presents it,
+    once and with its author; the stream has no row of it, also after one more
+    message and after a restart of the entry (#1787).
 X5. `/we`: a body of the being is a conversation of the new core (a second
     production entry, on a real adapter, with that body's messaging grant). What the
     person writes to it in the app is signed by the sending body, run once by
@@ -182,7 +192,8 @@ class Rig(bridge.Rig):
         self.publishes = publication.setup(self.root)
         with open(self.j.config, 'a') as f:
             f.write('\n[interaction.matrix_publication]\n' + ''.join(f'{k} = {json.dumps(v)}\n' for k, v in self.publishes.items()))
-        self.own = {'matrix_publication': self.publishes, 'publication_socket': str(self.root / 'owner' / 'publication.sock')}
+        self.own = {'matrix_publication': self.publishes, 'publication_socket': str(self.root / 'owner' / 'publication.sock'),
+                    'app_stream': {'store': str(self.j.root / 'state.sqlite')}}
 
     def we_setup(self, _options):
         """The body that topic is, and this Gateway's own, which sends to it."""
@@ -297,13 +308,78 @@ def batch(x, first):
     report("X2 a peer's mail is one batch of the new core's general", originals=1, old_native_turns=0)
 
 
+def stream(x):
+    with contextlib.closing(sqlite3.connect(x.j.root / 'state.sqlite')) as db:
+        rows = db.execute("SELECT seq, kind, source, source_key, at, text, doc FROM integrator_stream WHERE source LIKE 'core_%' ORDER BY seq").fetchall()
+    return [{'seq': seq, 'kind': kind, 'source': source, 'key': key, 'at': at, 'text': text, 'doc': json.loads(doc)}
+            for seq, kind, source, key, at, text, doc in rows]
+
+
+def written(events):
+    return [(e['text'], e['doc']['role'], e['doc'].get('author'), e['doc'].get('message_id'))
+            for e in events if e['kind'] == 'original' and e['doc']['channel'] == 'matrix']
+
+
+def restart_entry(x):
+    x.proc.terminate()
+    x.proc.wait(30)
+    x.start_entry()
+
+
+def one_of_each(x, *messages, card_only=()):
+    """Each of these messages of a peer is one row, and what the Gateway
+    presents of it has the same id: the app shows one card
+    (tests/conversation_ui.js). Those of `card_only` have no row. The items
+    that the Gateway presents, by that id."""
+    ids = [m for *_, m in written(stream(x)) if m]
+    assert sorted(ids) == sorted(messages), (ids, messages)
+    items = x.j.read('presentation', 'list', '0', '0', '0', '0', '0', '0')['result']['items']
+    items = [i for i in items if i['kind'] in ('matrix_inbox', 'matrix_result')]
+    shown = {i['id'].split(':', 1)[1]: i for i in items}
+    assert len(items) == len(shown) and set(shown) == {*messages, *card_only}, (items, messages)
+    return shown
+
+
+def in_the_app(x, first, second):
+    mail = [('Which rope do we use? [fixture:reply=The tribe wrote]', 'peer', ANA, first), ('The tide is at nine.', 'peer', LEO, second)]
+    wait('each mail is in the stream, its author with it', lambda: written(stream(x)) == mail)
+    bridge.tribe(x)
+    asked = next(iter(x.records.values()))['text']
+
+    def answered():
+        return [e for e in stream(x) if e['kind'] == 'status' and e['doc'].get('phase') == 'answered' and e['doc'].get('published')]
+    wait('the Tribu request and its end are there', lambda: written(stream(x))[2:] == [(asked, 'peer', 'tribe-member', None)] and answered())
+    before = stream(x)
+    # Nothing of the batch itself, and nothing of a peer's as the person's.
+    assert not [e for e in before if 'Heartbeat batch' in (e['text'] or '')], before
+    assert not [e for e in before if e['doc'].get('role') == 'human'], before
+    done = subprocess.run(['node', '-e', "let i='';process.stdin.on('data',c=>i+=c).on('end',()=>console.log(JSON.stringify("
+                           "require('./dashboard/web/integrator-stream.js').thread(JSON.parse(i)))))"],
+                          input=json.dumps(before), capture_output=True, text=True, cwd=pathlib.Path(__file__).resolve().parents[2], timeout=60, check=True)
+    shown = [(i['text'], i['from'], i.get('receipt'), i.get('pending', False)) for i in json.loads(done.stdout) if i['role'] == 'user']
+    assert shown == [(mail[0][0], 'A peer · ' + 'B' * 8, None, False), (mail[1][0], 'A peer · ' + 'C' * 8, None, False),
+                     (asked, 'A member of the tribe', 'done', False)], shown
+    restart_entry(x)
+    # A later answer is written after all that the restart went through again.
+    ident = 'b' * 64
+    x.records[ident] = {**x.records['a' * 64], 'id': ident, 'text': '@fixture and now [fixture:reply=Later]'}
+    x.tribu('admit', ident)
+    wait('it goes on', lambda: len(answered()) == 2)
+    after = stream(x)
+    assert after[:len(before)] == before and len(written(after)) == 4, after[len(before):]
+    one_of_each(x, first, second)
+    report("X8 a peer's Matrix message is in the person's stream once, as the peer's", mail=2, tribu=2)
+
+
 def main():
     x = Rig()
     try:
         first, second = inbox(x)
         batch(x, first)
+        in_the_app(x, first, second)
         disposed(x, first, second)
-        requested(x)
+        request, answered = requested(x, first, second)
+        read_by_itself(x, request, first, second, answered)
         with conversation_of(x) as (t, grant):
             another_body(x, t, grant)
             told_late(x, t, grant)
@@ -333,7 +409,7 @@ def disposed(x, first, second):
     report('X3 one disposition for each original, a reply sent once', replies=1, no_reply=1, another_text_refused=True)
 
 
-def requested(x):
+def requested(x, *mail):
     words = f'Ask Ana for the length of the rope {time.time_ns()}'
     update = x.j.admit(words, topic=1)
     wait('the general has it', lambda: x.originals(lambda o: o.get('dedup') == f'tg:{update}'), 60)
@@ -349,6 +425,11 @@ def requested(x):
     wait('the general is given the answer', lambda: x.harness_read('Twelve metres'), 150)
     given = x.originals(lambda o: 'Twelve metres' in o.get('text', ''))
     assert [o['author']['name'] for o in given] == ['heartbeat messages'] and x.native_starts() == x.old_starts, given
+    # Its answer is a peer's in the app too, with nothing more said to the general.
+    answered = str(uuid.uuid5(uuid.NAMESPACE_URL, 'Twelve metres'))
+    row = ('Twelve metres', 'peer', ANA, answered)
+    wait('the answer is in the stream', lambda: written(stream(x))[-1] == row)
+    one_of_each(x, *mail, answered)
     # Leo leaves the tribe.
     x.put('members.json', [m for m in json.loads((x.tribe / 'members.json').read_text()) if m['being_ref'] != LEO])
     update = x.j.admit('Tell Leo as well', topic=1)
@@ -363,6 +444,35 @@ def requested(x):
         assert unsaid.startswith("0 of the person's latest messages"), unsaid
     assert len(x.calls('--send')) == 1, gone
     report('X4 a request goes once to a member of now, and its answer comes back under it', sent=1, answer=1, refused=gone[:80])
+    return request['id'], answered
+
+
+def read_by_itself(x, request, *rows):
+    """The limit of `orig-integrator-stream` (#1787)."""
+    x.j.read('heartbeat', 'pause')
+    late = str(uuid.uuid5(uuid.NAMESPACE_URL, 'And a half'))
+    x.put('returns.json', [{'n': 1, 'text': 'Twelve metres'}, {'n': 2, 'text': 'And a half'}])
+    before = written(stream(x))
+    assert 'And a half' in json.dumps(x.ask('matrix_status', request_id=request, receive_after=1))
+    [taken] = [e for e in x.ask('workflow_attention')['matrix']['envelopes'] if e['source'] == f'matrix:{late}']
+    x.ask('matrix_reported', **taken['after_incorporation']['arguments'])
+
+    def seen_in_its_card():
+        card = one_of_each(x, *rows, card_only=(late,))[late]
+        assert (card['id'], card['kind'], card['preview']) == (f'matrix:{late}', 'matrix_result', 'And a half'), card
+        assert card['source_author']['being_ref'] == ANA and card['label'] and card['revision'], card
+        assert written(stream(x)) == before and not [e for e in stream(x) if late in json.dumps(e)], stream(x)
+    time.sleep(6)
+    seen_in_its_card()
+    for text, again in (('Did she say more?', False), ('And after?', True)):
+        if again:
+            restart_entry(x)
+        x.j.admit(text, topic=1)
+        wait('it goes on', lambda text=text: any(e['text'] == text for e in stream(x)), 60)
+        time.sleep(2)
+        seen_in_its_card()
+    assert not x.originals(lambda o: 'And a half' in o.get('text', ''))
+    report("X9 an answer that the general reads with its own tools is in the Gateway's card, and has no row", cards=1, rows=0)
 
 
 @contextlib.contextmanager
