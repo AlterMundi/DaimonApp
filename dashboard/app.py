@@ -425,6 +425,9 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         paths = [Path(provider.receiver['db_path'])]
         if config.get('activity_state_dir'):
             paths.append(Path(config['activity_state_dir']) / 'topics.json')
+        device = companions.file(request.headers.get('authorization', ''))
+        if device:
+            paths.append(device)
         alert_reads = dict(session).get('scope') is None or dict(session).get('alerts_access') is True
         subscriptions = {'conversation': app.state.native_history.subscribe}
         alert_subscribe = getattr(alerts, 'subscribe', None) if alert_reads else None
@@ -438,7 +441,8 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
                     if await request.is_disconnected():
                         break
                     try:
-                        if time.monotonic() - checked >= 15 or time.time() >= session['expires']:
+                        # A device taken back is told nothing more: its grant is watched too.
+                        if device and changed or time.monotonic() - checked >= 15 or time.time() >= session['expires']:
                             current = await authorize_async(request)
                             checked = time.monotonic()
                             if current['human'] != session['human']:
@@ -1140,6 +1144,8 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         selected_profile=(services_default if request.url.path=='/api/gateway/v1/voice'
             else request.url.path.split('/voice/',1)[-1].split('/')[0])
         profile=selected_profile if selected_profile in ('openai','previous','openai-live','previous-live') else None
+        if dict(session).get('kind')=='app':
+            metadata['client']={'surface':'daimonapp','device':session['device']}
         if profile:
             if profile not in getattr(provider,'receiver',{}).get('voice',{}).get('transcription_profiles',{}):
                 raise HTTPException(409,'Selected transcription is unavailable; no fallback')

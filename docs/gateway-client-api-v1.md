@@ -115,7 +115,8 @@ The web Conversation sends `daimonapp-web`, or `holodeck` when the same page is
 hosted in Holodeck, with a coarse device class from the screen and pointer;
 a dictated original sends `voice`. Gateway records it once, at first capture; an
 identical retry never replaces it. A Telegram original is `telegram` from its
-channel, and a Gateway voice capture is `voice`. Session-authored, Tribe and
+channel, and a Gateway voice capture is `voice`, with the device. What is said in the
+person's own app stays `daimonapp` with its accepted device, and `voice` is told apart. Session-authored, Tribe and
 Gateway-authored inputs have none. Holodeck's native bridge should pass
 `{"surface": "holodeck"}` to `LocalClient.submit`; an original without
 `client` keeps no surface.

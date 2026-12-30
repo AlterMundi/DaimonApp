@@ -4814,6 +4814,40 @@ mod tests {
     }
 
     #[test]
+    fn what_is_said_in_the_persons_app_stays_of_that_app_through_its_transcription() {
+        use crate::client_surface::{ClientSurface, Device, Surface};
+        let (_file, store, key, binding) = setup();
+        let id = Uuid::now_v7().to_string();
+        let phone = ClientSurface {
+            surface: Surface::Daimonapp,
+            device: Some(Device::Phone),
+        };
+        let (mut said, _) = store
+            .conversation_voice_capture(100, key, &binding, &id, clip(), true)
+            .unwrap();
+        store
+            .conversation_input_record_client(&mut said, Some(phone))
+            .unwrap();
+        // The same recording again, from who says to be elsewhere, changes nothing.
+        let (mut again, fresh) = store
+            .conversation_voice_capture(100, key, &binding, &id, clip(), true)
+            .unwrap();
+        assert!(!fresh);
+        store
+            .conversation_input_record_client(&mut again, Some(ClientSurface::TELEGRAM))
+            .unwrap();
+        assert_eq!(again.client_surface(), Some(phone));
+        let ready = store
+            .conversation_voice_commit(100, &id, "Lo que dije", voice_proof(&id))
+            .unwrap();
+        assert!(ready.voice.is_some());
+        assert_eq!(
+            ready.client_surface().unwrap().line(),
+            "From: DaimonApp (phone)"
+        );
+    }
+
+    #[test]
     fn voice_capture_precedes_later_text_and_cannot_admit_partial_or_replaced_source() {
         let (_file, store, key, binding) = setup();
         let id = Uuid::now_v7().to_string();

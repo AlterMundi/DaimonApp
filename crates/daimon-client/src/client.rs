@@ -107,7 +107,6 @@ pub enum Error {
 #[derive(Clone, Debug)]
 pub struct Client {
     http: reqwest::Client,
-    web: String,
     base: String,
     device: Device,
 }
@@ -124,7 +123,6 @@ impl Client {
     pub fn at(base: &str, device: Device) -> Result<Self, Error> {
         Ok(Self {
             http: agent()?,
-            web: format!("{base}/api/interaction"),
             base: format!("{base}/api/gateway/v1"),
             device,
         })
@@ -215,7 +213,7 @@ impl Client {
     /// The person's conversations and how each one is now, the last used first.
     pub async fn conversations(&self) -> Result<v1::Conversations, Error> {
         let request = self
-            .to(Method::GET, format!("{}/sessions", self.web))
+            .to(Method::GET, format!("{}/topics", self.base))
             .timeout(LIST_DEADLINE);
         answered(request).await.map_err(unread)
     }
@@ -224,7 +222,7 @@ impl Client {
     pub async fn changes(&self) -> Result<Changes, Error> {
         let lost = |e: reqwest::Error| Error::Unavailable(e.without_url().to_string());
         let request = self
-            .to(Method::GET, format!("{}/events", self.web))
+            .to(Method::GET, format!("{}/changes", self.base))
             .timeout(CHANGES_LIFE);
         let mut response = request.send().await.map_err(lost)?;
         let status = response.status();

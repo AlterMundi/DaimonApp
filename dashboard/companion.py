@@ -148,6 +148,11 @@ class Grants:
                 raise ValueError('Absolute private companion grant directory required')
             self.root = directory(path)
 
+    def file(self, header):
+        """Where the grant is of the device that sends this authorization, or nothing."""
+        given = re.fullmatch(r'Companion ([A-Za-z0-9_-]{43})', header, re.IGNORECASE)
+        return self.root / (hashlib.sha256(given[1].encode()).hexdigest() + '.json') if given and self.root else None
+
     def authenticate(self, token):
         if self.root is None or not re.fullmatch(r'[A-Za-z0-9_-]{43}', token):
             return None

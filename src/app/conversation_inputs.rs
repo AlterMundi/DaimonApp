@@ -2633,6 +2633,9 @@ fn enqueue(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct VoiceSubmit {
+    /// Where the person spoke, when their app says it.
+    #[serde(default)]
+    client: Option<crate::client_surface::ClientSurface>,
     #[serde(default)]
     transcription_profile: Option<String>,
     #[serde(default)]
@@ -2871,6 +2874,9 @@ async fn voice_submit(
             portable.as_ref(),
         )?
     };
+    app.shared
+        .store
+        .conversation_input_record_client(&mut input, request.client)?;
     if let VoiceMode::Again { asked } = mode {
         // The words would go to the engine that has the conversation now. It
         // says first whether it takes work: nothing is transcribed, and nothing

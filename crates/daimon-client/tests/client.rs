@@ -292,7 +292,7 @@ async fn what_changes_is_heard_until_it_ends() {
         asked
             .await
             .unwrap()
-            .starts_with("GET /api/interaction/events ")
+            .starts_with("GET /api/gateway/v1/changes ")
     );
 
     let (client, _) = served(http("200 OK", "event: expired\ndata: {}\n\n")).await;

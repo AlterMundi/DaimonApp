@@ -10,7 +10,8 @@
       open: "Open DaimonApp here", yours: "Your devices", remove: "Remove", sure: "Remove now",
       used: day => `Last used ${day}. It ends 30 days after its last use.`,
       removed: name => `“${name}” no longer has access.`, sign: "Sign in", signText: "Sign in to connect your phone.",
-      other: "This account does not have access to this conversation.", failed: "There is no connection. Nothing changed.", again: "Try again",
+      other: "This account does not have access to this conversation.", failed: "There is no connection.", again: "Try again",
+      unsure: "No answer came, so it may be done or not.", look: "See how it is", unlisted: "Your devices could not be read.",
     },
     es: {
       title: "Conectar DaimonApp", asks: name => `«${name}» quiere conectarse como vos. Va a leer y escribir tus conversaciones.`,
@@ -20,7 +21,8 @@
       open: "Abrir DaimonApp acá", yours: "Tus dispositivos", remove: "Quitar", sure: "Quitar ahora",
       used: day => `Último uso: ${day}. Termina 30 días después del último uso.`,
       removed: name => `«${name}» ya no tiene acceso.`, sign: "Iniciar sesión", signText: "Iniciá sesión para conectar tu teléfono.",
-      other: "Esta cuenta no tiene acceso a esta conversación.", failed: "No hay conexión. No cambió nada.", again: "Reintentar",
+      other: "Esta cuenta no tiene acceso a esta conversación.", failed: "No hay conexión.", again: "Reintentar",
+      unsure: "No llegó la respuesta: puede estar hecho o no.", look: "Ver cómo quedó", unlisted: "No se pudieron leer tus dispositivos.",
     },
   };
   const language = navigator.language?.startsWith("es") ? "es" : "en";
@@ -80,11 +82,31 @@
   function app(text, address) {
     return make("a", text, { href: address, className: "button main" });
   }
+  // Something was asked for: without its answer nobody knows here whether it was done. It is not asked
+  // again, it is looked at.
+  async function change(path, body) {
+    try { await call(path, body); } catch (error) {
+      if (error.status && error.status < 500) throw error;
+      now.replaceChildren(make("p", say.unsure, { className: "wrong" }), row(button(say.look, start, true)));
+      return false;
+    }
+    return true;
+  }
+  function accepted() {
+    now.replaceChildren(make("p", say.accepted), row(app(say.back, "daimonapp://paired")));
+  }
   async function decide(accept) {
-    await call("api/gateway/v1/devices/waiting/" + challenge, { accept });
-    if (accept) now.replaceChildren(make("p", say.accepted), row(app(say.back, "daimonapp://paired")));
+    if (!await change("api/gateway/v1/devices/waiting/" + challenge, { accept })) return;
+    if (accept) accepted();
     else now.replaceChildren(make("p", say.refused));
-    await devices();
+    await relist();
+  }
+  // what was done stays said when only the list cannot be read
+  async function relist() {
+    try { await devices(); } catch (_) {
+      list.hidden = false;
+      list.replaceChildren(make("p", say.unlisted, { className: "soft" }), row(button(say.again, relist)));
+    }
   }
   async function devices() {
     const all = (await call("api/gateway/v1/devices")).devices;
@@ -98,9 +120,9 @@
       // two presses: what is removed has to be connected again
       const remove = button(say.remove, async () => {
         if (remove.textContent !== say.sure) { remove.textContent = say.sure; return; }
-        await call(`api/gateway/v1/devices/${one.id}/remove`, {});
+        if (!await change(`api/gateway/v1/devices/${one.id}/remove`, {})) return;
         now.replaceChildren(make("p", say.removed(one.label)));
-        await devices();
+        await relist();
       });
       const id = "device-" + one.id.slice(0, 12);
       about.id = id;
@@ -109,11 +131,13 @@
       items.append(item);
     }
     list.replaceChildren(make("h2", say.yours), items);
+    return all;
   }
   async function start() {
     try {
       token = (await call("api/interaction/access")).csrf;
-      await devices();
+      const all = await devices();
+      if (all.some(one => one.id === challenge)) { accepted(); return; }
       if (!challenge) {
         const home = encodeURIComponent(location.origin + location.pathname.replace(/pair$/, ""));
         now.replaceChildren(make("p", say.start), row(app(say.open, "daimonapp://connect?home=" + home)));

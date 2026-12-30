@@ -90,6 +90,8 @@ impl ClientSurface {
         match (reported, voice) {
             // A Telegram voice clip is still written from Telegram.
             (Some(reported), _) if reported.surface == Surface::Telegram => Some(reported),
+            // The person accepted that app: what they say there comes from it.
+            (Some(reported), _) if reported.surface == Surface::Daimonapp => Some(reported),
             (Some(reported), true) => Some(Self {
                 surface: Surface::Voice,
                 device: reported.device,
@@ -169,6 +171,14 @@ mod tests {
                 .unwrap()
                 .surface,
             Surface::Voice
+        );
+        let own = ClientSurface {
+            surface: Surface::Daimonapp,
+            device: Some(Device::Phone),
+        };
+        assert_eq!(
+            ClientSurface::of_original("conversation", Some(own), true),
+            Some(own)
         );
         assert_eq!(
             ClientSurface::of_original("conversation", None, false),

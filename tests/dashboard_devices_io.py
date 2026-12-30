@@ -102,6 +102,41 @@ class Devices(unittest.TestCase):
         self.assertEqual(self.client.post('/api/gateway/v1/originals', json=body, headers=wrong).status_code, 403)
         self.assertEqual(len(calls), 1)
 
+    def test_what_is_said_to_it_carries_the_app_and_its_device_too(self):
+        self.pair()
+        calls = []
+        self.provider.conversation_voice_submit = lambda metadata, data, **how: calls.append((metadata, how)) or {'phase': 'preparing'}
+        sound = b'OggS synthetic'
+        spoken = {'X-Input-Binding': 'a' * 64, 'X-Input-Id': str(uuid.uuid4()), 'Content-Type': 'audio/ogg',
+                  'X-Audio-Sha256': hashlib.sha256(sound).hexdigest()}
+        said = self.client.post('/api/gateway/v1/voice', content=sound, headers={**self.app, **spoken})
+        self.assertEqual(said.status_code, 200, said.text)
+        self.assertEqual(calls[0][0]['client'], {'surface': 'daimonapp', 'device': 'phone'})
+        self.assertEqual(calls[0][1], {'paired': True})
+        # The browser says nothing of itself here, and the Gateway calls that voice, as before.
+        self.assertEqual(self.client.post('/api/gateway/v1/voice', content=sound, headers={**self.browser, **spoken}).status_code, 200)
+        self.assertNotIn('client', calls[1][0])
+
+    def test_a_removed_one_hears_nothing_more_in_what_it_had_open(self):
+        self.pair()
+        watched = []
+        self.provider.receiver = {'db_path': str(self.fixture.root / 'source.db')}
+
+        async def changes(paths, subscriptions):
+            watched.extend(paths)
+            yield {'conversation'}
+            answer = self.fixture.grants.revoke(self.challenge)
+            self.assertTrue(answer['revoked'])
+            yield {'conversation'}
+            self.fail('it went on after the device was taken back')
+
+        with patch('dashboard.live.changes', changes):
+            heard = self.client.get('/api/gateway/v1/changes', headers=self.app)
+        self.assertEqual(heard.text.count('data: {"changes"'), 1, heard.text)
+        self.assertTrue(heard.text.endswith('event: expired\ndata: {}\n\n'))
+        # Its grant is watched, so taking it back wakes the subscription by itself.
+        self.assertIn(self.path(), watched)
+
     def test_it_can_what_the_person_can_at_that_moment(self):
         self.pair()
         operations = self.client.get('/api/gateway/v1', headers=self.app).json()['operations']
