@@ -1642,7 +1642,7 @@ impl PersonAsked {
         let who = self.name.as_deref().unwrap_or("your paired human");
         let through = match self.through.as_str() {
             "telegram" => "Telegram",
-            "web" | "daimonapp-web" => "DaimonApp",
+            "daimonapp" | "web" | "daimonapp-web" => "DaimonApp",
             "holodeck" => "Holodeck",
             other => other,
         };

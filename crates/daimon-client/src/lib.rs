@@ -3,12 +3,15 @@
 //! [`v1`] holds the types. The published JSON Schema
 //! (`dashboard/contracts/gateway-client-v1.json`) is generated from them, and
 //! what the Gateway serves is validated against it. [`Client`] reads and
-//! writes one paired conversation over HTTP with an enrolled device grant.
+//! writes one paired conversation over HTTP with a device grant; [`Asking`] is how
+//! an app gets one from its person.
 #![forbid(unsafe_code)]
 
 mod client;
+mod pair;
 mod schema;
 pub mod v1;
 
-pub use client::{Client, Device, Error};
+pub use client::{Changes, Client, Device, Error, Spoken};
+pub use pair::{Asking, Decision};
 pub use schema::schema;

@@ -50,6 +50,26 @@ pub mod operation {
     pub const EVENT_TEXT: &str = "event.text";
     /// The bytes of one file of an event of the stream.
     pub const FILE_READ: &str = "file.read";
+    /// The conversations of the person, and how each one is now.
+    pub const TOPIC_LIST: &str = "topic.list";
+    /// The commands that a conversation takes.
+    pub const TOPIC_COMMANDS: &str = "topic.commands";
+    /// Notices that something changed, as they happen.
+    pub const CHANGES: &str = "changes";
+    /// Keeps one file that an original will name.
+    pub const FILE_UPLOAD: &str = "file.upload";
+    /// Retains a recording as an original.
+    pub const VOICE_SUBMIT: &str = "voice.submit";
+    /// Reads a part of an answer aloud.
+    pub const SPEECH_READ: &str = "speech.read";
+    /// What the conversations ask of the person.
+    pub const REQUEST_LIST: &str = "request.list";
+    /// One of them, whole.
+    pub const REQUEST_READ: &str = "request.read";
+    /// What came of a decision.
+    pub const REQUEST_RECEIPT: &str = "request.receipt";
+    /// The person's decision.
+    pub const REQUEST_DECIDE: &str = "request.decide";
 }
 
 /// A topic of the paired person.
@@ -108,7 +128,7 @@ pub struct Descriptor {
         operation::TOPIC_HISTORY, operation::TOPIC_EVENTS, operation::ORIGINAL_LIST,
         operation::ORIGINAL_SUBMIT, operation::ORIGINAL_RECEIPT, operation::ORIGINAL_TRACE,
         operation::ORIGINAL_UPDATES, operation::STREAM_EVENTS, operation::EVENT_TEXT,
-        operation::FILE_READ]}))]
+        operation::FILE_READ, operation::TOPIC_LIST, operation::TOPIC_COMMANDS, operation::CHANGES, operation::FILE_UPLOAD, operation::VOICE_SUBMIT, operation::SPEECH_READ, operation::REQUEST_LIST, operation::REQUEST_READ, operation::REQUEST_RECEIPT, operation::REQUEST_DECIDE]}))]
     pub operations: BTreeMap<String, Operation>,
     /// The routes of a topic's own being, which no client credential reaches.
     pub home_publisher: HomePublisher,
@@ -121,6 +141,11 @@ pub struct Caller {
     /// `browser` or `device`.
     #[schemars(extend("enum" = ["browser", "device"]))]
     pub kind: String,
+    /// Of an app only: a name without a meaning for whose it is, by what the person's
+    /// Home accepted it for. Two people of one Gateway have two.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String", regex(pattern = "^[a-f0-9]{64}$"))]
+    pub person: Option<String>,
 }
 
 /// The scoped publisher of a topic's being.
@@ -388,12 +413,94 @@ pub struct StreamPage {
     pub topic: Option<Topic>,
 }
 
+/// The person's conversations, as the web's list has them. It has more fields
+/// than these, and is not in the schema yet.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Conversations {
+    /// Each one, the last used first.
+    pub sessions: Vec<Conversation>,
+    /// The other fields.
+    #[serde(flatten)]
+    pub more: Map<String, Value>,
+}
+
+/// One conversation of the person and how it is now.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Conversation {
+    /// Its topic, as the stream names it.
+    pub id: Topic,
+    /// Its name.
+    pub title: String,
+    /// When something was last said in it, in seconds since 1970.
+    pub last_activity_at: Option<f64>,
+    /// `working`, `idle`, `queued` or `unknown`.
+    pub execution: String,
+    /// Whether it has a question or a permission open for the person.
+    #[serde(default)]
+    pub human_action_pending: Option<bool>,
+    /// How many messages wait in it.
+    #[serde(default)]
+    pub waiting_count: Option<i64>,
+    /// `active` while it has a goal of its own.
+    #[serde(default)]
+    pub goal_state: Option<String>,
+    /// What to name in `reply` so that an original goes to it.
+    #[serde(default)]
+    pub destination: Option<Reference>,
+    /// Whether it is the one that integrates the others.
+    #[serde(default)]
+    pub is_entry: bool,
+    /// The harness and the model that serve it.
+    #[serde(default)]
+    pub runtime: Option<Map<String, Value>>,
+    /// The other fields.
+    #[serde(flatten)]
+    pub more: Map<String, Value>,
+}
+
+/// Something kept that a message can be about or go to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reference {
+    /// What it is.
+    pub source: String,
+    /// The one that was seen.
+    pub revision: String,
+}
+
+/// A file that goes with an original, kept first with `file.upload`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OriginalFile {
+    /// Its identity in this original: a UUID.
+    pub file_id: String,
+    /// The digest of its bytes, in hexadecimal.
+    pub sha256: String,
+    /// Its name, at most 240 bytes and without a path.
+    pub name: String,
+    /// Its media type, without parameters.
+    pub mime: String,
+    /// Its bytes: at most 20 MiB, and 40 MiB all those of an original.
+    pub size: u64,
+}
+
+/// What is said of a recording that is an original.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VoiceOriginal {
+    /// The conversation it was said in.
+    pub binding: Binding,
+    /// Its identity, as that of a written one.
+    pub id: OriginalId,
+    /// `audio/ogg;codecs=opus`, `audio/mp4`, `audio/webm`, `audio/wav` or `audio/mpeg`.
+    pub media_type: String,
+    /// What it answers or where it goes.
+    pub reply: Option<Reference>,
+}
+
 /// Where the person writes from: context for the daimon, never authority.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[schemars(inline, deny_unknown_fields)]
 pub struct ClientSurface {
     /// The client.
-    #[schemars(extend("enum" = ["telegram", "daimonapp-web", "holodeck", "voice"]))]
+    #[schemars(extend("enum" = ["telegram", "daimonapp", "daimonapp-web", "holodeck", "voice"]))]
     pub surface: String,
     /// The kind of device.
     #[serde(default, skip_serializing_if = "Option::is_none")]

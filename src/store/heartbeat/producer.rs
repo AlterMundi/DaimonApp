@@ -180,6 +180,36 @@ struct Awaiting {
     offers: Vec<(String, String)>,
     ended_at_unix_ms: i64,
 }
+/// What the finished checks of one lane say of its own source.
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct LaneSource {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    succeeded_at_unix_ms: Option<i64>,
+    /// The first check that failed since then, or ever.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    first_failed_at_unix_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_failed_at_unix_ms: Option<i64>,
+}
+impl LaneSource {
+    fn record(&mut self, failed: bool, now: i64) {
+        if failed {
+            self.first_failed_at_unix_ms.get_or_insert(now);
+            self.last_failed_at_unix_ms = Some(now);
+        } else {
+            *self = Self {
+                succeeded_at_unix_ms: Some(now),
+                ..Self::default()
+            };
+        }
+    }
+    /// How long it had failed at its last check: since the last that went well,
+    /// or since the first that failed when none ever did.
+    fn failed_for_ms(&self) -> Option<i64> {
+        let since = self.succeeded_at_unix_ms.or(self.first_failed_at_unix_ms)?;
+        Some(self.last_failed_at_unix_ms? - since)
+    }
+}
 #[allow(clippy::trivially_copy_pass_by_ref)]
 fn is_zero(n: &usize) -> bool {
     *n == 0
@@ -285,6 +315,9 @@ pub(in crate::store) struct Parent {
     /// Last check start per lane.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     lane_checks: BTreeMap<String, i64>,
+    /// How the source of each lane answered its own checks.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    lane_sources: BTreeMap<String, LaneSource>,
     /// Last batch (offer) created per lane; survives return compaction.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     last_offer_ms: BTreeMap<String, i64>,
@@ -983,6 +1016,7 @@ pub(in crate::store) fn configure_on(
             last_late_outcome: None,
             cursor_granted: 0,
             lane_checks: BTreeMap::new(),
+            lane_sources: BTreeMap::new(),
             last_offer_ms: BTreeMap::new(),
             native_returns: vec![],
         },
@@ -1928,10 +1962,23 @@ fn oldest_unallocated_ms(conn: &Connection, p: &Parent) -> Result<Option<i64>> {
     Ok(oldest)
 }
 
-/// A lane that has not run a check for this long is stalled.
+/// What a lane may take beyond its own pace ([`late_after_ms`]).
 pub(crate) const LANE_CHECK_STALE_MS: i64 = 10 * 60 * 1000;
-/// A selected source that keeps failing this long breaks its lane.
-const SOURCE_FAILING_MS: i64 = 10 * 60 * 1000;
+/// How long a lane may go without a check: the pace at which it really is
+/// checked, and ten minutes more. The `lanes` take turns, one at each interval
+/// of the producer, and Reports with a selected review waits for the interval
+/// of that review first (`review::due`), unless a task of it looks each time.
+fn late_after_ms(p: &Parent, lane: HeartbeatLane, lanes: usize) -> i64 {
+    let turn = i64::from(p.contract.interval_seconds) * 1000 * lanes as i64;
+    let own = p
+        .review
+        .as_ref()
+        .filter(|r| {
+            lane == HeartbeatLane::Reports && r.tasks.iter().all(|t| t.change_source.is_none())
+        })
+        .map_or(0, |r| i64::from(r.contract.interval_seconds) * 1000);
+    own + turn + LANE_CHECK_STALE_MS
+}
 /// A batch retained for the idle recovery longer than this was never dispatched.
 const RETAINED_UNDISPATCHED_MS: i64 = 30 * 60 * 1000;
 /// A batch journaled for the new core has no outcome after this long.
@@ -2091,6 +2138,20 @@ fn turns_ran_ms(turns: &[(i64, Option<i64>)], from: i64, to: i64) -> i64 {
     ran
 }
 
+/// Whether the source of a lane has failed for its limit, by its own checks
+/// alone. An incident told for it ends only when one goes well: also one that
+/// a version without these records had opened.
+fn source_failing(p: &Parent, lane: &str, late_after: i64) -> bool {
+    let source = p.lane_sources.get(lane).cloned().unwrap_or_default();
+    let told = p
+        .lane_alerts
+        .get(lane)
+        .filter(|alert| alert["reason"] == "source_failing")
+        .and_then(|alert| alert["opened_at_unix_ms"].as_i64());
+    told.is_some_and(|at| source.succeeded_at_unix_ms.is_none_or(|well| well < at))
+        || source.failed_for_ms().is_some_and(|ms| ms >= late_after)
+}
+
 /// Per-lane health: last check, last offer, contract windows and the lane's
 /// liveness invariant. `configured` is the inbox owner the Gateway is
 /// configured to read (None when unknown). Model-free, local metadata only.
@@ -2109,8 +2170,11 @@ fn lane_health_on(
     let turns = recent_turns_on(conn, p.session)?;
     let unsettled = unsettled_delivery_on(conn, p.session, now, moved)?;
     let mut health = BTreeMap::new();
-    for lane in active_lanes(p, control) {
+    let lanes = active_lanes(p, control);
+    for &lane in &lanes {
         let name = lane_name(lane);
+        let late_after = late_after_ms(p, lane, lanes.len());
+        let input_after = MESSAGING_STALL_ALERT_MS.max(late_after);
         let last_check = p.lane_checks.get(&name).copied().or_else(|| {
             [p.last_check.as_ref(), p.previous_messaging_check.as_ref()]
                 .into_iter()
@@ -2176,20 +2240,17 @@ fn lane_health_on(
             reason = Some("inbox_source_mismatch");
         } else if lane == HeartbeatLane::Messaging
             && oldest_unallocated_ms(conn, p)?
-                .filter(|oldest| now - oldest >= MESSAGING_STALL_ALERT_MS)
+                .filter(|oldest| now - oldest >= input_after)
                 .and_then(|oldest| Some(now - oldest - stood(oldest, now)?))
-                .is_some_and(|waited| waited >= MESSAGING_STALL_ALERT_MS)
+                .is_some_and(|waited| waited >= input_after)
         {
             // Liveness invariant: input taken => an offer within the bound.
             reason = Some("input_taken_without_offer");
-        } else if lane_check.is_some_and(|c| c.outcome == "failed")
-            && p.last_success_at_unix_ms
-                .is_none_or(|at| now - at >= SOURCE_FAILING_MS)
-        {
+        } else if source_failing(p, &name, late_after) {
             reason = Some("source_failing");
         } else if overdue.is_some() {
             reason = overdue;
-        } else if last_check.is_some_and(|at| now - at >= LANE_CHECK_STALE_MS) {
+        } else if last_check.is_some_and(|at| now - at >= late_after) {
             // No evidence yet (a fresh producer) is not a stall.
             reason = Some("checks_stalled");
         } else if unsettled.is_some() {
@@ -2198,6 +2259,7 @@ fn lane_health_on(
         health.insert(
             name.clone(),
             json!({"invariant":if reason.is_some() {"broken"} else {"ok"},"reason":reason,
+                "late_after_ms":late_after,"input_late_after_ms":input_after,
                 "last_check_at_unix_ms":last_check,"last_offer_at_unix_ms":last_offer,
                 "last_check_outcome":lane_check.map(|c|c.outcome.clone()),
                 "waiting_since_unix_ms":if lane == HeartbeatLane::Messaging {p.messaging_waiting_since_ms} else {None},
@@ -3087,6 +3149,10 @@ impl Store {
         if error.is_none() {
             p.last_success_at_unix_ms = Some(now);
         }
+        p.lane_sources
+            .entry(lane_name(c.activation.lane))
+            .or_default()
+            .record(error.is_some(), now);
         if c.activation.lane == HeartbeatLane::Messaging {
             // How long retained mail has waited for an offer. The app bounds
             // native_busy with it, and the Messaging alert reads it.
@@ -3556,6 +3622,7 @@ impl Store {
             match (reason, p.lane_alerts.get(&lane).cloned()) {
                 (Some(reason), None) => {
                     let order = order(&lane, reason);
+                    let minutes = |of: &str| health[&lane][of].as_i64().unwrap_or(0) / 60_000;
                     let incident = format!("heartbeat-{lane}-{session}-{now_ms}");
                     p.lane_alerts.insert(
                         lane.clone(),
@@ -3566,13 +3633,16 @@ impl Store {
                             "The heartbeat {lane} lane reads a different inbox body than the one configured for this daimon, so new mail cannot become offers."
                         ),
                         "input_taken_without_offer" => format!(
-                            "Mail from another daimon was taken more than 30 minutes ago but the heartbeat {lane} lane has not offered it."
+                            "Mail from another daimon was taken more than {} minutes ago but the heartbeat {lane} lane has not offered it.",
+                            minutes("input_late_after_ms")
                         ),
                         "checks_stalled" => format!(
-                            "The heartbeat {lane} lane has not run a check for more than 10 minutes."
+                            "The heartbeat {lane} lane has not run a check for more than {} minutes.",
+                            minutes("late_after_ms")
                         ),
                         "source_failing" => format!(
-                            "The heartbeat {lane} lane source has failed for more than 10 minutes."
+                            "The heartbeat {lane} lane source has failed for more than {} minutes.",
+                            minutes("late_after_ms")
                         ),
                         "retained_batch_undispatched" => format!(
                             "A heartbeat {lane} batch has waited more than 30 minutes without reaching the conversation."
@@ -5223,6 +5293,8 @@ mod inbox_tests {
         pub(super) only: Option<HeartbeatLane>,
         /// Every so many minutes the other lanes have something new.
         pub(super) news: i64,
+        /// The inbox answers no read.
+        pub(super) inbox_down: bool,
     }
     impl Stall {
         /// Mail waits from the first minute, and `reports` also has an incident.
@@ -5252,6 +5324,7 @@ mod inbox_tests {
                 busy: 0,
                 only: None,
                 news: i64::MAX,
+                inbox_down: false,
             };
             let path = this._files.1.path().to_path_buf();
             this.edit(|p| {
@@ -5289,7 +5362,7 @@ mod inbox_tests {
                 // Mail is as old as the simulated time in which it came.
                 let selected = selection(s, e, &self.source);
                 let last = 1 + (self.minute / self.news) as u64;
-                if selected.after < last {
+                if selected.after < last && !self.inbox_down {
                     let mail = (selected.after + 1..=last).map(item).collect();
                     s.matrix_inbox_retain(&selected, page(&selected, mail))
                         .unwrap();
@@ -5306,6 +5379,7 @@ mod inbox_tests {
                     continue;
                 };
                 let read = c.matrix_inbox.as_ref().map(|_| {
+                    anyhow::ensure!(!self.inbox_down, "fixture");
                     let selected = selection(s, e, &self.source);
                     Ok((selected.clone(), page(&selected, vec![])))
                 });
@@ -7452,7 +7526,7 @@ mod inbox_tests {
         assert!(h["last_check_at_unix_ms"].as_i64().unwrap() >= now);
 
         // The checks stop: a healthy-looking status must not hide it.
-        let later = now + LANE_CHECK_STALE_MS + 1000;
+        let later = now + LANE_CHECK_STALE_MS + 31_000;
         let at = |s: &Store, t: i64| {
             s.heartbeat_lane_recover(100, e, Some(&source), t).unwrap();
             let conn = s.conn.lock().unwrap();
@@ -7512,6 +7586,260 @@ mod inbox_tests {
         );
         assert_eq!(outbox(&s).last().unwrap()["processing_state"], "resolved");
         assert_eq!(health(&s, e)["invariant"], "ok");
+    }
+
+    fn review(p: &mut Parent, seconds: u32) {
+        p.review = Some(super::super::review::Review {
+            contract: super::super::review::HeartbeatReviewContract {
+                purpose: HeartbeatPurpose {
+                    input_ref: 1.into(),
+                    channel: "conversation".into(),
+                },
+                reports: p.contract.reports.clone(),
+                interval_seconds: seconds,
+                max_checks: None,
+                expires_at_unix_ms: None,
+                production: true,
+            },
+            purpose_revision: "fixture".into(),
+            checks: 1,
+            next_check_ms: 0,
+            tasks: vec![],
+        });
+    }
+    /// Why `lane` reads as broken at the start of `x`, with this change alone.
+    fn reason_with(x: &Stall, lane: &str, change: impl FnOnce(&mut Parent)) -> Value {
+        let mut p = x.parent();
+        // The one of the fixture ends within the hour, which is told first.
+        p.contract.expires_at_unix_ms = x.start + 7 * 86_400_000;
+        change(&mut p);
+        let conn = x.s.conn.lock().unwrap();
+        let control = control_on(&conn, 100, p.session).unwrap().unwrap();
+        let stood = |_, _| Some(0);
+        lane_health_on(&conn, &p, &control, None, &stood, x.start, false).unwrap()[lane]["reason"]
+            .clone()
+    }
+
+    /// Production 2026-12-30: a review that is checked every 15 minutes read as
+    /// broken for five of them, and its check was made due before its time.
+    #[test]
+    fn a_lane_is_stalled_ten_minutes_past_the_pace_of_its_checks() {
+        let mut x = Stall::new(true);
+        let now = x.start;
+        let reports = lane_name(HeartbeatLane::Reports);
+        let reason = |x: &Stall, lane: &str, minutes: i64| {
+            reason_with(x, lane, |p| {
+                p.lane_checks.insert(lane.into(), now - minutes * 60_000);
+            })
+        };
+        // Two lanes in turn, one each 30 seconds.
+        for lane in ["messaging", "reports"] {
+            assert_eq!(reason(&x, lane, 9), Value::Null, "{lane}");
+            assert_eq!(reason(&x, lane, 12), "checks_stalled", "{lane}");
+        }
+        x.edit(|p| review(p, 900));
+        for minutes in [12, 24] {
+            assert_eq!(reason(&x, "reports", minutes), Value::Null, "{minutes}");
+        }
+        assert_eq!(reason(&x, "reports", 26), "checks_stalled");
+        assert_eq!(reason(&x, "messaging", 12), "checks_stalled");
+
+        // The recovery leaves the healthy one alone and wakes the stalled one.
+        let recover = |x: &mut Stall, minutes: i64| {
+            x.edit(|p| {
+                p.next_check_ms = i64::MAX;
+                p.lane_checks.insert("messaging".into(), now + 600_000);
+                let at = now - minutes * 60_000;
+                p.lane_checks.insert(reports.clone(), at);
+            });
+            for at in [now, now + LANE_CHECK_STALE_MS] {
+                x.s.heartbeat_lane_recover(100, x.e, None, at).unwrap();
+            }
+            x.parent()
+        };
+        let p = recover(&mut x, 2);
+        assert_eq!(p.next_check_ms, i64::MAX);
+        assert!(!p.lane_recovery.contains_key(&reports));
+        let p = recover(&mut x, 26);
+        assert_eq!(p.next_check_ms, 0);
+        assert_eq!(p.lane_recovery[&reports]["result"], "check_made_due");
+        x.s.heartbeat_lane_alerts_prepare(&x.settings, 100, x.e, None, now)
+            .unwrap();
+        let summary = outbox(&x.s).last().unwrap()["summary"].clone();
+        assert!(
+            summary.as_str().unwrap().contains("more than 26 minutes"),
+            "{summary}"
+        );
+
+        // The interval of the producer counts once for each lane that takes turns.
+        x.edit(|p| {
+            p.review = None;
+            p.contract.interval_seconds = 900;
+        });
+        for lane in ["messaging", "reports"] {
+            assert_eq!(reason(&x, lane, 39), Value::Null, "{lane}");
+            assert_eq!(reason(&x, lane, 40), "checks_stalled", "{lane}");
+        }
+    }
+
+    /// The Gateway's ticks where every batch goes through, one check each so
+    /// many seconds, and no contract near its end.
+    fn sources(reports: bool, seconds: u32) -> Stall {
+        let mut x = Stall::new(reports);
+        x.repaired = 0;
+        let expiry = x.start + 7 * 86_400_000;
+        x.edit(|p| {
+            p.contract.interval_seconds = seconds;
+            p.contract.expires_at_unix_ms = expiry;
+        });
+        x
+    }
+    /// The state as a version that keeps no record of each source saves it.
+    fn forget_sources(x: &mut Stall) {
+        let changed =
+            x.s.conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE bot_state SET value=json_remove(value,'$.lane_sources')
+                     WHERE key LIKE 'heartbeat_producer:%'",
+                    [],
+                )
+                .unwrap();
+        assert_eq!(changed, 1);
+        restart(x);
+    }
+    /// Runs until a check of `lane` goes well: its incident is open until then,
+    /// and ends at the next tick.
+    fn ends_on_its_own_success(x: &mut Stall, lane: HeartbeatLane) {
+        let name = lane_name(lane);
+        let open = x.told(&name);
+        assert_eq!(open.len(), 1);
+        for _ in 0..60 {
+            x.run(1);
+            assert_eq!(x.told(&name), open, "minute {}", x.minute);
+            let check = x.parent().last_check.unwrap();
+            if check.activation.lane == lane && check.outcome == "succeeded" {
+                x.run(1);
+                assert_eq!(x.told(&name), [open[0], (x.minute, 2)]);
+                assert!(!x.parent().lane_recovery.contains_key(&name));
+                return;
+            }
+        }
+        panic!("{name} was not checked");
+    }
+
+    /// Checks of a lane 30 minutes apart, and between them those of another.
+    #[test]
+    fn a_healthy_lane_neither_hides_nor_ends_the_failure_of_another() {
+        let mut x = sources(true, 900);
+        x.run(1);
+        x.inbox_down = true;
+        // Failed at 31, half an hour after the one that went well.
+        x.run(44);
+        restart(&mut x);
+        x.run(16);
+        assert_eq!(x.minute, 61);
+        assert!(
+            x.told("messaging").is_empty(),
+            "one failed check says nothing"
+        );
+        x.run(1);
+        assert_eq!(x.told("messaging"), [(62, 1)], "the second, an hour after");
+        assert_eq!(
+            x.parent().lane_recovery["messaging"]["reason"],
+            "source_failing"
+        );
+        restart(&mut x);
+        x.run(60);
+        assert_eq!(x.told("messaging"), [(62, 1)]);
+        assert!(x.parent().last_success_at_unix_ms.unwrap() > x.start + 62 * 60_000);
+        assert_ne!(x.parent().lane_recovery["messaging"]["attempts"], 0);
+        x.inbox_down = false;
+        ends_on_its_own_success(&mut x, HeartbeatLane::Messaging);
+        assert!(x.told("reports").is_empty());
+
+        // The same the other way round, and with checks close together.
+        let mut x = sources(true, 30);
+        x.run(2);
+        let report = x._files.1.path().to_path_buf();
+        let content = std::fs::read(&report).unwrap();
+        std::fs::remove_file(&report).unwrap();
+        x.run(12);
+        assert!(x.told("reports").is_empty());
+        x.run(1);
+        assert_eq!(x.told("reports"), [(15, 1)], "limit of 11 minutes");
+        x.run(20);
+        std::fs::write(&report, content).unwrap();
+        ends_on_its_own_success(&mut x, HeartbeatLane::Reports);
+        assert!(x.told("messaging").is_empty());
+    }
+
+    #[test]
+    fn a_source_that_never_answered_fails_since_its_first_check() {
+        let mut x = sources(false, 30);
+        x.inbox_down = true;
+        // The first at minute 1; the limit is ten and a half.
+        x.run(6);
+        restart(&mut x);
+        x.run(6);
+        assert!(x.told("messaging").is_empty());
+        x.run(1);
+        assert_eq!(x.told("messaging"), [(13, 1)]);
+        x.run(10);
+        x.inbox_down = false;
+        ends_on_its_own_success(&mut x, HeartbeatLane::Messaging);
+    }
+
+    /// The first checks after an update from a version without the records.
+    #[test]
+    fn a_state_without_the_records_of_its_sources_neither_opens_nor_ends_an_incident() {
+        let mut x = sources(true, 30);
+        x.run(1);
+        x.inbox_down = true;
+        x.run(9);
+        // Not told yet: it counts from the first check that fails now (11).
+        forget_sources(&mut x);
+        x.run(12);
+        assert!(x.told("messaging").is_empty());
+        x.run(2);
+        assert_eq!(x.told("messaging"), [(24, 1)]);
+        // Told: neither the missing record nor one more failure ends it.
+        forget_sources(&mut x);
+        x.run(8);
+        assert_eq!(x.told("messaging"), [(24, 1)]);
+        x.inbox_down = false;
+        ends_on_its_own_success(&mut x, HeartbeatLane::Messaging);
+    }
+
+    /// Mail is taken apart from the checks, and offered by one of its lane.
+    #[test]
+    fn mail_waits_for_the_turn_of_its_lane_before_it_is_an_incident() {
+        let mut x = Stall::new(true);
+        let now = x.start;
+        let selected = selection(&x.s, x.e, &x.source);
+        x.s.matrix_inbox_retain(&selected, page(&selected, vec![item(1)]))
+            .unwrap();
+        let mut reason = |seconds: u32, minutes: i64| {
+            x.edit(|p| {
+                p.contract.interval_seconds = seconds;
+                p.lane_checks.insert("messaging".into(), now);
+            });
+            let taken = chrono::DateTime::from_timestamp_millis(now - minutes * 60_000).unwrap();
+            x.s.conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE interaction_matrix_inbox SET created_at=?1",
+                    [taken.to_rfc3339()],
+                )
+                .unwrap();
+            reason_with(&x, "messaging", |_| {})
+        };
+        assert_eq!(reason(30, 29), Value::Null);
+        assert_eq!(reason(30, 31), "input_taken_without_offer");
+        assert_eq!(reason(1800, 61), Value::Null);
+        assert_eq!(reason(1800, 71), "input_taken_without_offer");
     }
 
     #[test]
