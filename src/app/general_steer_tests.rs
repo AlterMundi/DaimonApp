@@ -1067,6 +1067,7 @@ async fn claude_general_takes_a_telegram_voice_transcript_into_its_running_turn(
     let voice = crate::store::ConversationVoice {
         transcription_profile: None,
         avatar_interrupt: None,
+        late: None,
         preserve_original: None,
         audio_sha256: digest.clone(),
         mime: "audio/ogg".into(),

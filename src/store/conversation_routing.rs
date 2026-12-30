@@ -884,8 +884,15 @@ impl Store {
         if body.trim().is_empty() && !permits_file_only {
             bail!("Write a message after the selector");
         }
-        let interrupt = crate::telegram::normalize_command(body, None)
-            .is_some_and(|(name, args)| name == "/interrupt" && args.is_empty());
+        // What comes with something attached is content, as `web_control` reads
+        // it, and so is a recording that had waited when it came in (#1788).
+        let order = match &input.voice {
+            Some(voice) => voice.late != Some(true),
+            None => input.files.is_empty() && input.visual.is_none(),
+        };
+        let interrupt = order
+            && crate::telegram::normalize_command(body, None)
+                .is_some_and(|(name, args)| name == "/interrupt" && args.is_empty());
         if body.starts_with('/')
             && !interrupt
             && !(route.is_some_and(|(engine, _, _)| {
@@ -917,7 +924,7 @@ impl Store {
         }
         let inherited = selected_focus.filter(|f| !f.requests.is_empty());
         // A typed stop order for the selected topic is its scoped /interrupt.
-        if interrupt || crate::stop_phrase::is_stop_order(body) {
+        if interrupt || order && crate::stop_phrase::is_stop_order(body) {
             input.phase = "interruption".into();
             input.routing = Some(ConversationRouting {
                 subscription_limit: None,
@@ -1950,6 +1957,59 @@ mod tests {
             store.conversation_route(100, &ordinary, &p, None).unwrap(),
             Some(ConversationRouteAction::Interrupt(_))
         ));
+    }
+
+    /// #1788: what a recording that had waited says stops nothing, whatever it
+    /// says; it goes to its conversation as what was said. The same words given
+    /// in time are the order they were.
+    #[test]
+    fn a_recording_that_had_waited_goes_as_what_it_says_never_as_an_order() {
+        let (_file, store, p, binding) = setup();
+        for late in [None, Some(true)] {
+            let id = uuid::Uuid::now_v7().to_string();
+            let clip = |late| crate::store::ConversationVoice {
+                transcription_profile: None,
+                avatar_interrupt: None,
+                late,
+                preserve_original: None,
+                audio_sha256: "a".repeat(64),
+                mime: "audio/ogg".into(),
+                capture_stop: None,
+                transcription: None,
+            };
+            let taken = |late| {
+                let (input, fresh) = store
+                    .conversation_voice_capture(100, p.entry(), &binding, &id, clip(late), true)
+                    .unwrap();
+                (input.voice.unwrap().late, fresh)
+            };
+            assert_eq!(taken(late), (late, true));
+            // Sent again it is the same recording, and what it was first.
+            assert_eq!(taken(Some(true)), (late, false));
+            assert_eq!(taken(None), (late, false));
+            let proof = crate::voice::TranscriptSource {
+                audio_sha256: "a".repeat(64),
+                telegram_file_id: None,
+                capture_id: Some(id.clone()),
+                capture_stop: None,
+                configured_transcriber: "synthetic/asr".into(),
+                actual_transcriber: None,
+                committed_at: crate::store::now_string(),
+                audio_millis: 100,
+                preparation_millis: 1,
+                transcription_millis: 1,
+                interpretation: "machine, not exact written speech".into(),
+            };
+            store
+                .conversation_voice_commit(100, &id, "#Alpha pará", proof)
+                .unwrap();
+            let route = store.conversation_route(100, &id, &p, None).unwrap();
+            if late.is_none() {
+                assert!(matches!(route, Some(ConversationRouteAction::Interrupt(_))));
+            } else {
+                assert!(worker(route).text.contains("pará"));
+            }
+        }
     }
 
     #[test]

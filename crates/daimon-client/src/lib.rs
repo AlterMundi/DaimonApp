@@ -9,9 +9,11 @@
 
 mod client;
 mod pair;
+mod press;
 mod schema;
 pub mod v1;
 
 pub use client::{Changes, Client, Device, Error, Spoken};
 pub use pair::{Asking, Decision};
+pub use press::Press;
 pub use schema::schema;

@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
+use crate::press::{Going, Press, waited};
 use crate::v1;
 
 /// How long one request may take.
@@ -268,11 +269,21 @@ impl Client {
     pub async fn submit(
         &self,
         original: &v1::OriginalSubmit,
+        press: Press,
     ) -> Result<v1::OriginalSubmitted, Error> {
         if let Some(name) = original.said_twice() {
             return Err(Error::Refused(format!("{name} is said twice")));
         }
-        let request = self.act("/originals").json(original);
+        let said = press.ago_ms();
+        let original = v1::OriginalSubmit {
+            given_ago_ms: Some(said),
+            ..original.clone()
+        };
+        let body = serde_json::to_vec(&original).map_err(|e| Error::Refused(e.to_string()))?;
+        let request = self
+            .act("/originals")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(reqwest::Body::wrap(Going::new(press, said, body)));
         submitted(request, &original.id).await
     }
 
@@ -300,20 +311,24 @@ impl Client {
         &self,
         voice: &v1::VoiceOriginal,
         audio: Vec<u8>,
+        press: Press,
     ) -> Result<v1::OriginalSubmitted, Error> {
+        let said = press.ago_ms();
         let mut request = self
             .act("/voice")
             .timeout(FILE_DEADLINE)
             .header("x-input-binding", &voice.binding.0)
             .header("x-input-id", &voice.id.0)
             .header("x-audio-sha256", format!("{:x}", Sha256::digest(&audio)))
+            .header("x-given-ago-ms", said)
             .header(header::CONTENT_TYPE, &voice.media_type);
         if let Some(reply) = &voice.reply {
             request = request
                 .header("x-reply-source", &reply.source)
                 .header("x-reply-revision", &reply.revision);
         }
-        submitted(request.body(audio), &voice.id).await
+        let body = reqwest::Body::wrap(Going::new(press, said, audio));
+        submitted(request.body(body), &voice.id).await
     }
 
     /// `speech.read`: a part of a text of the stream read aloud, from an offset
@@ -449,8 +464,8 @@ pub(crate) async fn answered<T: DeserializeOwned>(
 ) -> Result<T, Answer> {
     let unread = |e: reqwest::Error| Answer::Unread(e.without_url().to_string());
     let unsent = |e: reqwest::Error| {
-        if e.is_connect() {
-            // there was no connection to write in
+        if e.is_connect() || waited(&e) {
+            // there was no connection to write in, or it came too late
             Answer::Unsent(e.without_url().to_string())
         } else {
             unread(e)

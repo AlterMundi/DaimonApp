@@ -23,6 +23,21 @@ struct Submit {
     /// Client surface and device class reported by the submitting client.
     #[serde(default)]
     client: Option<crate::client_surface::ClientSurface>,
+    /// How long ago the person gave it, when their client says it (#1788).
+    #[serde(default)]
+    given_ago_ms: Option<u64>,
+}
+
+/// The most that something given by a person may have waited and still act as
+/// an order. The one number: no client has another.
+const LATE_MS: u64 = 30_000;
+
+const WAITED: &str = "It waited too long before it arrived: nothing was kept. Send it again";
+
+/// Whether it waited too long to be an order. A client that does not say when
+/// it was given is read as always.
+fn is_late(given_ago_ms: Option<u64>) -> bool {
+    given_ago_ms.is_some_and(|ago| ago > LATE_MS)
 }
 
 #[derive(Deserialize)]
@@ -1237,6 +1252,23 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
             .update_taken(super::telegram_ingress::app_command_update(id))?
     {
         return Ok(journaled_receipt(app, human, cfg, &request, None));
+    }
+    // What waited never acts as an order (SabioFable on #1788): a word about
+    // what ran then would stop what runs now. Where an order could be read,
+    // which is what `web_control` looks at, it is refused and nothing is kept;
+    // the person says it again. What was taken in time is not looked at again:
+    // a resend was answered above, and the journal applies what it accepted.
+    if plain
+        && is_late(request.given_ago_ms)
+        && !crate::engine_flag::EngineFlag::applying_one()
+        && !retained
+        && app
+            .shared
+            .store
+            .conversation_input_read(human, cfg.entry(), &request.id)
+            .is_err()
+    {
+        bail!(WAITED);
     }
     // Nothing is journaled, and so nothing takes effect, for a page that
     // shows another entry generation (SabioAstra on #1922, 2): the same check
@@ -2636,6 +2668,9 @@ struct VoiceSubmit {
     /// Where the person spoke, when their app says it.
     #[serde(default)]
     client: Option<crate::client_surface::ClientSurface>,
+    /// How long ago the person ended it, when their client says it (#1788).
+    #[serde(default)]
+    given_ago_ms: Option<u64>,
     #[serde(default)]
     transcription_profile: Option<String>,
     #[serde(default)]
@@ -2710,6 +2745,18 @@ async fn voice_submit(
     {
         bail!("Avatar interruption must be a new standalone conversation recording");
     }
+    // The interruption is an order by its own route: a late one does nothing.
+    // One this conversation already has is answered as it stands.
+    if request.avatar_interrupt
+        && is_late(request.given_ago_ms)
+        && app
+            .shared
+            .store
+            .conversation_input_read(human, entry, &request.id)
+            .is_err()
+    {
+        bail!(WAITED);
+    }
     if request.defer_foreground && request.foreground_dialogue.is_none() {
         bail!("Deferred completion requires a foreground capture");
     }
@@ -2748,6 +2795,8 @@ async fn voice_submit(
         audio_sha256: request.audio_sha256,
         mime: request.mime,
         capture_stop: request.capture_stop,
+        // decided once, as it comes in: a slow transcription is not a late word
+        late: is_late(request.given_ago_ms).then_some(true),
         transcription: None,
     };
     voice.validate()?;

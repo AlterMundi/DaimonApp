@@ -197,6 +197,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
             except HTTPException as exc:
                 return JSONResponse({'detail':exc.detail}, status_code=exc.status_code)
         if request.method == 'POST':
+            request.state.came = time.monotonic()  # given_ago adds what the body takes
             allowed = launcher_origins if request.url.path == '/api/alerts/attention' else [origin, *additional_origins]
             # A worker's scoped Home publisher call is not a browser request: it
             # carries only its per-topic credential and no ambient session.
@@ -950,6 +951,12 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         await authorize_async(request)
         return result
 
+    def given_ago(request, said):
+        """How long ago the person gave it: what their client said when it wrote the request, and what the request took to come in."""
+        if type(said) is not int or not 0 <= said <= Provider.LONGEST_AGO:
+            raise ValueError('Say in milliseconds how long ago it was given')
+        return said + int((time.monotonic() - request.state.came) * 1000)
+
     @app.post('/api/interaction/inputs')
     @app.post('/api/gateway/v1/originals')
     async def conversation_input_submit(request: Request):
@@ -963,6 +970,8 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
             if isinstance(body, dict) and dict(session).get('kind') == 'app':
                 # Where it was written is what the person accepted, not what the app says.
                 body = {**body, 'client': {'surface': 'daimonapp', 'device': session['device']}}
+            if isinstance(body, dict) and 'given_ago_ms' in body:
+                body = {**body, 'given_ago_ms': given_ago(request, body['given_ago_ms'])}
             result = await run_in_threadpool(
                 provider.conversation_input_submit, body,
                 private_host_access=not dict(session).get('_companion_credential', False))
@@ -1145,6 +1154,10 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         profile=selected_profile if selected_profile in ('openai','previous','openai-live','previous-live') else None
         if dict(session).get('kind')=='app':
             metadata['client']={'surface':'daimonapp','device':session['device']}
+        ago=request.headers.get('x-given-ago-ms')
+        if ago is not None:
+            try:metadata['given_ago_ms']=given_ago(request,int(ago) if re.fullmatch('[0-9]{1,15}',ago) else ago)
+            except ValueError:raise HTTPException(400,'Say in milliseconds how long ago it was given') from None
         if profile:
             if profile not in getattr(provider,'receiver',{}).get('voice',{}).get('transcription_profiles',{}):
                 raise HTTPException(409,'Selected transcription is unavailable; no fallback')
