@@ -19,7 +19,7 @@ from unittest import mock
 import app_fake
 import move_topic
 import open_topic
-from move_topic import Last, Memory, Moves, Stays
+from move_topic import Last, Memory, Moves, Passes, Stays
 
 sys.path.insert(0, str(move_topic.TRANSCRIPT.parent))
 import core_native_transcript  # noqa: E402
@@ -1601,6 +1601,32 @@ class Which(unittest.TestCase):
             with mock.patch.object(self.moves, 'after', lambda *_: None), contextlib.redirect_stdout(None):
                 self.moves.ends(json.loads((at / 'move.json').read_text()), 't60', at, None)
             self.assertEqual((at / 'control.secret').exists() and (at / 'control.secret').read_text(), before and 'of before')
+
+    def test_it_moves_only_if_the_gateway_still_says_the_harness_its_entry_was_prepared_for(self):
+        at = self.at / 'daimon-t60'
+        at.mkdir()
+        entry = {'being': 'b', 'conversation': {'harness': 'claude'}, 'adapter': {}}
+        self.moves.conf['models'].update({'claude': 'theirs'})
+        self.host.full, self.host.stage = lambda: None, lambda *_: None
+        self.host.deploy = lambda *_, **__: (opened.append(1), done(0))[1]
+        self.moves.memory = mock.Mock(adds=lambda *_: [], enrol=lambda *_: ({}, []), sueno='/s', writes='w')
+        said = {'harness': 'claude', 'model': None, 'effort': None, 'temporary': None, 'seed': None, 'unread': None}
+        silent = Passes('the Gateway that runs does not say what its next turn would run on')
+        for last, why in ((said, None), ({**said, 'harness': 'codex'}, 'go on in claude when its entry was prepared, and now in codex'), (silent, 'does not say'),
+                          (subprocess.TimeoutExpired('next', 60), 'TimeoutExpired'), ({}, 'KeyError')):
+            opened, seen, flagged = [], [], self.host.flagged
+            r = self.record(60, state='moving', scenario=None, added=[], steps=[], why=None, tries=1, slept=False, **{'with': self.host.conf['moves']})
+            with mock.patch.object(open_topic, 'Model', lambda name: type('M', (), {'name': name, 'entry': entry})()), \
+                    mock.patch.multiple(self.moves, goals=lambda _: (Last(5, 'claude', 's1'), None, [], []), excluded=lambda _: None, lives=lambda _: False, report=lambda *_: {'class': 'c'},
+                                        continuity=lambda *_: {'crosses': True}, bundle=lambda *_: None, closes=lambda *_: {}, hands_over=lambda c, _: c, seed=lambda *_: 'seed',
+                                        movable=lambda _: done(0, '{"pending": 0, "goal": null, "sha256": "s"}'), next=mock.Mock(side_effect=[said, last])), \
+                    mock.patch.object(self.host, 'flagged', lambda what, *a: (seen.append(what), flagged(what, *a))[1]):
+                self.moves.move(r, 't60', at, None)
+            if why is None:
+                self.assertEqual((r['why'], opened, seen[-3:]), (None, [1], ['writer', 'exported', 'positioned']))
+            else:
+                self.assertIn(why, r['why'])
+                self.assertEqual((opened, {'writer', 'exported', 'positioned'} & set(seen)), ([], set()), why)
 
     def test_the_wait_is_said_once_and_only_while_it_moves(self):
         at = self.at / 'daimon-t60'
