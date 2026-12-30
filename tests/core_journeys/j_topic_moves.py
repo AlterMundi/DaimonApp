@@ -1857,6 +1857,7 @@ def v44():
         wait('it opens by itself and answers', lambda: posts(x, 62, 'the meadow is here'), 300)
         wait('the commission is done', lambda: x.harness_read('the grass is done'), 300)
         wait('the alert ends', lambda: alerts() == [(1, 'open'), (2, 'resolved')], 60)
+        wait('its entry is recorded as served', lambda: h.record('t62').get('state') == 'served', 60)
         time.sleep(5)
         counts = {**held, 'told': len(shut()), 'alerts': alerts(), 'kept': len(untaken(x, 62)), 'owner': cli(x.store, 'owner', f'{x.chat}:62')['engine'], 'answers': len(posts(x, 62, 'the meadow is here')),
                   'gate': len(notice(h, 62, 'And the gate?')), 'ran': ran(h, 62, 'grass'), 'state': stands(x, grass), 'events': events(x, 62), 'opened': len(h.record('t62')['opened']), 'old_turns': turns(x, since)}
