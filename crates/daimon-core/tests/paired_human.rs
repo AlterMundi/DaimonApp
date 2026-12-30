@@ -50,6 +50,17 @@ fn described() -> Sim {
 
 /// One original received as an entry gives it, with its envelope.
 fn receive(s: &mut Sim, surface: Surface, author: Author, envelope: Option<SurfaceEnvelope>) {
+    receive_to(s, surface, author, envelope, &format!("c1@{surface:?}"));
+}
+
+/// As [`receive`], answered in the conversation `to` of its client.
+fn receive_to(
+    s: &mut Sim,
+    surface: Surface,
+    author: Author,
+    envelope: Option<SurfaceEnvelope>,
+    to: &str,
+) {
     s.seq += 1;
     let t = s.t();
     s.core
@@ -64,7 +75,7 @@ fn receive(s: &mut Sim, surface: Surface, author: Author, envelope: Option<Surfa
                 attachments: Vec::new(),
                 return_address: ReturnAddress {
                     surface,
-                    conversation: format!("c1@{surface:?}"),
+                    conversation: to.into(),
                     message: Some(format!("m{}", s.seq)),
                 },
                 audience: Audience::Everyone,
@@ -284,6 +295,35 @@ fn an_unnamed_paired_human_is_still_told_apart() {
     assert_eq!(
         paired.place.as_deref(),
         Some("telegram conversation c1@Telegram, read by everyone there")
+    );
+}
+
+/// The app shows the answers of every conversation in one, and that one is in
+/// the return address. The daimon is told where the person wrote first, and
+/// where the answer is seen where that is another: equal names, equal readers.
+#[test]
+fn what_the_app_brings_names_where_it_was_written_and_where_it_is_answered() {
+    let mut s = described();
+    let sid = s.conversation("c1", "h");
+    let mut place = |surface, to: &str| {
+        receive_to(&mut s, surface, human(), Some(carried()), to);
+        let (turn, inputs) = s.start(&sid);
+        s.complete(&sid, &turn, "ok");
+        inputs[0].place.clone().unwrap()
+    };
+    assert_eq!(
+        place(Surface::Web, "general"),
+        "web conversation c1; its answer is shown in web conversation general, read by everyone there"
+    );
+    assert_ne!(place(Surface::Web, "general"), place(Surface::Web, "other"));
+    // Written in the conversation that shows it, and a client with a place for each.
+    assert_eq!(
+        place(Surface::Web, "c1"),
+        "web conversation c1, read by everyone there"
+    );
+    assert_eq!(
+        place(Surface::Telegram, "c1"),
+        "telegram conversation c1, read by everyone there"
     );
 }
 
