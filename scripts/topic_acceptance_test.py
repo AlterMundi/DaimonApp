@@ -451,6 +451,9 @@ class Report(unittest.TestCase):
         self.assertEqual(lost('matrix_foundation', 'matrix'), ['matrix (messages)'])
         self.assertEqual(lost('matrix_chat'), ['matrix_foundation'])
         self.assertEqual(lost('matrix_foundation', 'matrix_chat'), [])
+        # Where Codex has another `dmk` of its own, the entry's goes by the other name (`thread_params` leaves out the same one).
+        self.assertEqual(report.lost({'dmk'}, ['dmk_recall']), [])
+        self.assertEqual(report.lost({'dmk'}, ['dmk_curate']), ['dmk'])
 
     def test_the_tribe_chat_of_a_console_is_the_matrix_chat_of_an_entry(self):
         """A console gives the body's own messages under another name: they are not lost with `matrix_chat`, and nothing else stands for them."""

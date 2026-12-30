@@ -1206,7 +1206,8 @@ with its code and none of Codex's words).
 a list, even an empty one, the adapter reads that configuration before it
 starts or resumes a thread and turns every server of it off, and the plugins
 and apps with them. A listed server that Codex's configuration defines too, with the
-same command, arguments and variables (or the same `url`) and nothing else, runs once: Codex's stays
+same command, arguments and variables and nothing else (or the same `url`, also where Codex's names its
+`enabled_tools` or `disabled_tools`, which it keeps), runs once: Codex's stays
 on, with the owner's approval, and the health says so. Not one that signs as the
 Matrix body (`matrix_chat`, `dmk_curate`, `matrix_foundation`): Codex's own
 definition has no check before each call, so the listed one runs over it. Any other listed server

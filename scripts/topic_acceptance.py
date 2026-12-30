@@ -258,7 +258,7 @@ def evidence(db, terms, entry, human, chat, topic):
 # own there, is a tool of the foundation's. Codex's own `matrix` is another
 # one: it carries the messages of the tribe, and only `matrix_chat` does. So
 # does the `tribe_chat` that a console has: the same server of the body.
-RENAMED = {'gateway': None, 'hmk': ('hmk', 'dmk', 'dmk_recall'), 'matrix': ('matrix', 'matrix_foundation'),
+RENAMED = {'gateway': None, 'hmk': ('hmk', 'dmk', 'dmk_recall'), 'dmk': ('dmk', 'dmk_recall'), 'matrix': ('matrix', 'matrix_foundation'),
            'matrix (messages)': ('matrix_chat',), 'tribe_chat': ('matrix_chat',),
            'home_publisher': ('home_publisher', 'home'), 'hmk (writing)': ('dmk_curate',)}
 # The fields of a worker's profile that give a server, with its name. The old
