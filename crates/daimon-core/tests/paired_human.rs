@@ -287,6 +287,19 @@ fn an_unnamed_paired_human_is_still_told_apart() {
     );
 }
 
+/// The app shows the answers of every conversation in one, and that one is in
+/// the return address. What is said to the daimon is where the person wrote.
+#[test]
+fn what_the_app_brings_names_the_conversation_it_was_written_in() {
+    let mut s = described();
+    let sid = s.conversation("c1", "h");
+    let from_app = handed(&mut s, &sid, Surface::Web, human(), Some(carried()));
+    assert_eq!(
+        from_app.place.as_deref(),
+        Some("web conversation c1, read by everyone there")
+    );
+}
+
 #[test]
 fn without_the_owners_description_no_one_is_named() {
     let mut s = Sim::new();

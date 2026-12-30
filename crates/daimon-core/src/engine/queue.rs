@@ -765,14 +765,19 @@ impl Core {
             Author::ExternalWriter { label } => format!("external:{label}"),
             Author::Core => "core".into(),
         };
+        // A client that takes the answers of all conversations in one place has
+        // that one in the return address: the person wrote in this conversation.
+        let at = match o.return_address.surface.capabilities().place {
+            crate::client::Place::OfAll => &o.conversation.0,
+            _ => &o.return_address.conversation,
+        };
         TurnInput {
             original: o.id.clone(),
             attempt: attempt.clone(),
             author,
             place: Some(format!(
-                "{} conversation {}, read by {}",
+                "{} conversation {at}, read by {}",
                 o.return_address.surface.client(),
-                o.return_address.conversation,
                 match &o.audience {
                     Audience::Everyone => "everyone there".to_string(),
                     Audience::Human { id } => format!("human:{id} only"),
