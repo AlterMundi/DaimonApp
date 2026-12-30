@@ -2341,7 +2341,11 @@ async fn claude_general_runs_goal_controls_of_claude_topics() {
             "input_ref":"$INPUT","plan":{"action":action,"expected":{"revision":"$GOAL_REVISION"}},
             "reason":"The paired human asked for this change"}])
     };
-    fixture.script(json!([
+    // The topic's own round waits, and only this turn follows the script: what
+    // the round returns is a later input to the general, which would change the
+    // revision of its goal between an inspection and its control.
+    flag(&fixture.path("hold-goal"), true);
+    fixture.script(json!({"when":"Set the release goal","calls":[
         ["inputs", {}],
         ["goal_inspect", {"selector":"t5"}],
         start(None),
@@ -2363,7 +2367,7 @@ async fn claude_general_runs_goal_controls_of_claude_topics() {
             "plan":{"action":"start","expected":{"revision":"r1"},"objective":"Codex work"},
             "reason":"Codex topics keep the native path"}],
         ["goal_inspect", {"selector":"t7"}]
-    ]));
+    ]}));
     let id = human_original(&app, entry, "Set the release goal on the work topic").await;
     reply(&app, &id).await;
     let replies = fixture.replies();
@@ -2464,7 +2468,10 @@ async fn claude_general_runs_goal_controls_of_claude_topics() {
     assert!(app.shared.store.gateway_goals_pending().unwrap().is_empty());
 
     // A later turn with another original cannot execute the earlier control.
-    fixture.script(json!([["goal_execute", {"id":clear_id}]]));
+    flag(&fixture.path("hold-goal"), false);
+    fixture.script(json!({"when":"Something else entirely","calls":[
+        ["goal_execute", {"id":clear_id}]
+    ]}));
     let later = human_original(&app, entry, "Something else entirely").await;
     reply(&app, &later).await;
     let replies = fixture.replies();
