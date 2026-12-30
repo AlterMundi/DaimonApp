@@ -143,7 +143,7 @@ V42. its only turn failed at its delivery, so the Gateway has the answer and no 
 V43. its last session is of one harness and a newer turn failed on the other before it had
     one: it opens on that other, and the new core has the session with the harness it ran on,
     which is not one to go on with there.
-V49. V11, and the old engine is stopped when it has written down the notice of what was cut
+V52. V11, and the old engine is stopped when it has written down the notice of what was cut
     and not yet sent it: whoever asked is told once it runs again, once.
 
 usage: j_topic_moves.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> [V1 ...]
@@ -1810,7 +1810,7 @@ def v43():
 
 
 
-def v49():
+def v52():
     with moving() as (x, h):
         topic(x, 60, 'Garden')
         leaves(x)
@@ -1838,9 +1838,9 @@ def v49():
         time.sleep(4)
         counts = {'on_its_way': on_its_way, 'told': x.old_read('was cut'), 'answers': [x.old_read('there are nine trees'), x.old_read('they are all lindens')], 'phase': notice()}
         assert counts == {'on_its_way': [[('queued',)], [(1,)], 0], 'told': 1, 'answers': [1, 1], 'phase': [('accepted',)]}, counts
-        report('V49 the notice of what was cut is told once, also when the old engine stops before it is sent', counts)
+        report('V52 the notice of what was cut is told once, also when the old engine stops before it is sent', counts)
 
-CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13, 'V14': v14, 'V15': v15, 'V16': v16, 'V17': v17, 'V18': v18, 'V19': v19, 'V20': v20, 'V21': v21, 'V22': v22, 'V23': v23, 'V24': v24, 'V25': v25, 'V26': v26, 'V27': v27, 'V28': v28, 'V29': v29, 'V30': v30, 'V31': v31, 'V32': v32, 'V33': v33, 'V34': v34, 'V35': v35, 'V36': v36, 'V37': v37, 'V38': v38, 'V39': v39, 'V40': v40, 'V41': v41, 'V42': v42, 'V43': v43, 'V49': v49}
+CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13, 'V14': v14, 'V15': v15, 'V16': v16, 'V17': v17, 'V18': v18, 'V19': v19, 'V20': v20, 'V21': v21, 'V22': v22, 'V23': v23, 'V24': v24, 'V25': v25, 'V26': v26, 'V27': v27, 'V28': v28, 'V29': v29, 'V30': v30, 'V31': v31, 'V32': v32, 'V33': v33, 'V34': v34, 'V35': v35, 'V36': v36, 'V37': v37, 'V38': v38, 'V39': v39, 'V40': v40, 'V41': v41, 'V42': v42, 'V43': v43, 'V52': v52}
 
 if __name__ == '__main__':
     run_cases(CASES, 2)
