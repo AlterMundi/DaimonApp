@@ -543,6 +543,16 @@ async fn without_telegram_the_person_orders_it_in_the_app() {
     watch(&app).await;
     let told = |shown: &[String]| shown.iter().filter(|t| t.contains("0 stopped")).count();
     assert_eq!(told(&shown()), 1, "{:?}", shown());
+    // That it was told is kept apart from what the page still has of it.
+    (rusqlite::Connection::open(db.path()).unwrap())
+        .execute(
+            "DELETE FROM audit_log WHERE json_extract(details_json,'$.new_core_delivery') LIKE 'all-told-%'",
+            [],
+        )
+        .unwrap();
+    let left = shown().len();
+    watch(&app).await;
+    assert_eq!(shown().len(), left, "{:?}", shown());
     send(&app, true, 2, "/stop all status").await.unwrap();
     assert!(shown().last().unwrap().contains("Paused until"));
     send(&app, true, 3, "/resume all").await.unwrap();
