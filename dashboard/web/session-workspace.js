@@ -522,7 +522,7 @@
     function messageBox(item,{consoleReply=false,unconfirmed=false}={}){
       const delivery=portableDeliveryText(item.portable_phase,item.native_tool_declined,item.subscription_limit);
       const ordinary=!technical&&item.kind==='message';
-      const messageStyle=ordinary?'session-message reply'+(item.role==='user'?' human-message':''):'session-message';
+      const messageStyle=ordinary?'session-message reply'+(item.role==='user'&&!item.from?' human-message':''):'session-message';
       const box=el('article',undefined,messageStyle);box.dataset.event=item.id;
       if(!item.stream){box.dataset.position=String(item.position);box.dataset.end=String(item.next_position);}
       if(ordinary&&item.role==='assistant'&&!item.pending)box.dataset.sessionAnswer="true";
@@ -534,7 +534,7 @@
       if(item.timestamp)box.dataset.timestamp=item.timestamp;
       if(item.input_id)box.dataset.inputId=item.input_id;
       if(item.stream&&item.receipt)box.dataset.receipt=item.receipt;
-      const label=item.kind==='message'?(item.role==='user'?'Input':expanded?.title||'Daimon'):item.kind==='tool_call'?`>_ ${item.name||'Tool'}`:item.kind==='tool_output'?'Tool output':'Reasoning summary';
+      const label=item.kind==='message'?(item.role==='user'?item.from||'Input':expanded?.title||'Daimon'):item.kind==='tool_call'?`>_ ${item.name||'Tool'}`:item.kind==='tool_output'?'Tool output':'Reasoning summary';
       const caption=el(ordinary?'h3':'h4',label);
       const text=el(item.kind==='message'?'div':'pre',item.text,ordinary?'reply-text':'session-message-text');
       let sourceText=item.text;
