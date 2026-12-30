@@ -789,6 +789,12 @@ fn give_control(
     let done = call(handle, move |core, now| {
         if stop && core.stopped_with(&to, given) {
             core.apply_once(now, &told_key(&at), |_, _| Ok(()))?;
+            return core
+                .apply_once(now, &at, |core, now| {
+                    ledger::withdraw_requested_by(to.as_str())?;
+                    core.stop_moved(now, &to, &author)
+                })
+                .map(|_| ());
         }
         apply_control(core, now, &at, &to, &what, &author, evidence, reply)
     });

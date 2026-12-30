@@ -115,11 +115,13 @@ impl Core {
 
     /// Whether a Stop given `at` that moment is the one that this conversation
     /// moved here with ([`crate::model::StopRecord::settled`]), or from before
-    /// it: whoever gave it is not answered now.
+    /// it: whoever gave it is not answered now. One given here has what its
+    /// door said of who gave it. That it is confirmed says nothing: a worker
+    /// that starts withdraws it until it was asked.
     #[must_use]
     pub fn stopped_with(&self, conversation: &ConversationId, at: Timestamp) -> bool {
         let stop = self.stop_of(conversation);
-        stop.is_some_and(|s| s.said && s.confirmed_at == Some(s.at) && at <= s.at)
+        stop.is_some_and(|s| s.said && s.evidence.is_none() && at <= s.at)
     }
 
     /// The digests of the files that originals not settled yet still carry,
