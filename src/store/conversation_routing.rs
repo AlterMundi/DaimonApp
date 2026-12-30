@@ -186,11 +186,16 @@ pub(super) fn continuation_on(
 ) -> Result<Option<ConversationReply>> {
     Ok(input_focus_on(conn, human, entry, input)?.map(|(reply, _)| reply))
 }
+/// The destination of an owned session. One with no profile and no native
+/// thread is a destination where the new core has it (`moved`, asked only
+/// then): that keeps its own session of it. The reference is of the generation
+/// here, so a change of owner or of generation refuses an earlier one.
 fn destination_on(
     conn: &Connection,
     human: i64,
     entry: SessionKey,
     id: i64,
+    moved: &dyn Fn(SessionKey) -> bool,
 ) -> Result<(ConversationReply, ConversationFocus, String)> {
     let (session, _) = super::presentation::entry_on(conn, human, entry)?;
     let entry_binding = super::presentation::entry_binding(conn, human, entry, session)?;
@@ -242,6 +247,20 @@ fn destination_on(
             ])),
             Some(native),
         )
+    } else if moved(target) {
+        let generation = super::presentation::entry_binding(conn, human, target, id)?;
+        (
+            digest(json!([
+                "new-core-session-destination/v1",
+                human,
+                entry_binding,
+                id,
+                target,
+                generation,
+                epoch
+            ])),
+            None,
+        )
     } else {
         bail!("Selected session is unavailable for direct input");
     };
@@ -287,13 +306,14 @@ fn selected_destination_on(
     human: i64,
     entry: SessionKey,
     source: &str,
+    moved: &dyn Fn(SessionKey) -> bool,
 ) -> Result<(ConversationReply, ConversationFocus, String)> {
     let (id, message) = session_parts(
         source
             .strip_prefix("session:")
             .context("Missing session source")?,
     )?;
-    let (mut reference, focus, label) = destination_on(conn, human, entry, id)?;
+    let (mut reference, focus, label) = destination_on(conn, human, entry, id, moved)?;
     if let Some(row) = message {
         let selected: (String,String,String,Option<String>,String)=conn.query_row(
             "SELECT m.native_thread,m.native_turn,m.item_id,m.phase,m.text FROM interaction_native_messages m JOIN turns t ON t.id=m.local_turn WHERE m.rowid=?1 AND t.session_id=?2 AND t.execution_harness='codex' AND m.native_thread=?3 AND COALESCE(m.phase,'final_answer') IN ('commentary','final_answer','final')",
@@ -317,6 +337,7 @@ pub(super) fn reply_on(
     human: i64,
     entry: SessionKey,
     reply: &ConversationReply,
+    moved: &dyn Fn(SessionKey) -> bool,
 ) -> Result<ConversationFocus> {
     if reply.revision.len() != 64
         || !reply
@@ -344,7 +365,8 @@ pub(super) fn reply_on(
     }
     if reply.source.starts_with("session:") {
         reply.validate_context()?;
-        let (expected, focus, _) = selected_destination_on(conn, human, entry, &reply.source)?;
+        let (expected, focus, _) =
+            selected_destination_on(conn, human, entry, &reply.source, moved)?;
         if *reply != expected {
             bail!("Selected session destination changed");
         }
@@ -452,7 +474,9 @@ impl Store {
             return Ok(false);
         };
         let (expected, focus, _) =
-            selected_destination_on(&conn, human, input.entry, &reference.source)?;
+            selected_destination_on(&conn, human, input.entry, &reference.source, &|k| {
+                self.moved(k)
+            })?;
         let selected: crate::interaction::Instruction = serde_json::from_str(&raw)?;
         Ok(*reference == expected
             && selected.target == focus.target
@@ -497,7 +521,7 @@ impl Store {
         if reply.context_only || !reply.source.starts_with("session:") {
             bail!("Select an owned topic");
         }
-        Ok(reply_on(&conn, human, entry, reply)?.target)
+        Ok(reply_on(&conn, human, entry, reply, &|k| self.moved(k))?.target)
     }
 
     pub fn conversation_workspace_destinations(
@@ -525,7 +549,9 @@ impl Store {
             if id == session {
                 entry_runtime = runtime.clone();
             }
-            let Ok((reference, focus, label)) = destination_on(&conn, human, entry, id) else {
+            let Ok((reference, focus, label)) =
+                destination_on(&conn, human, entry, id, &|k| self.moved(k))
+            else {
                 continue;
             };
             let latest: Option<i64>=conn.query_row(
@@ -536,8 +562,14 @@ impl Store {
                 params![id,focus.native],|r|r.get(0))?;
             let latest_reply = latest
                 .map(|row| {
-                    selected_destination_on(&conn, human, entry, &format!("session:{id}/{row}"))
-                        .map(|v| v.0)
+                    selected_destination_on(
+                        &conn,
+                        human,
+                        entry,
+                        &format!("session:{id}/{row}"),
+                        &|k| self.moved(k),
+                    )
+                    .map(|v| v.0)
                 })
                 .transpose()?;
             items.push(
@@ -693,7 +725,9 @@ impl Store {
             return Ok(None);
         }
         let conn = self.conn.lock().expect("store mutex poisoned");
-        Ok(reply_on(&conn, human, entry, reply).ok().map(|f| f.target))
+        Ok(reply_on(&conn, human, entry, reply, &|k| self.moved(k))
+            .ok()
+            .map(|f| f.target))
     }
     pub fn conversation_route(
         &self,
@@ -839,7 +873,9 @@ impl Store {
         }
         let label = if let Some(reference) = pinned {
             let (expected, focus, label) =
-                selected_destination_on(&tx, human, input.entry, &reference.source)?;
+                selected_destination_on(&tx, human, input.entry, &reference.source, &|k| {
+                    self.moved(k)
+                })?;
             if *reference != expected {
                 bail!("Pinned session changed during input preparation");
             }
@@ -874,6 +910,8 @@ impl Store {
             && route.is_none()
             && !super::creation::empty_topic_profile_on(&tx, target, human)?
                 .is_some_and(|selected| selected.harness == crate::execution::Harness::Codex)
+            // The new core's needs no route of this engine.
+            && !self.moved(target)
         {
             bail!("Selected portable route is no longer available");
         }
@@ -1158,6 +1196,111 @@ mod tests {
     }
 
     #[test]
+    fn a_session_born_on_the_new_core_is_a_destination_only_while_that_has_it() {
+        use daimon_engine_flag::{ConversationKey, Engine, FlagStore};
+        let (_file, store, profile, binding) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flag.sqlite");
+        let destination = |key: SessionKey| -> Option<ConversationReply> {
+            let all = store
+                .conversation_workspace_destinations(100, profile.entry())
+                .unwrap();
+            let key = format!("{}:{}", key.chat_id, key.thread_id);
+            let mut items = all["items"].as_array().unwrap().iter();
+            items
+                .find(|v| v["audio_key"] == key)
+                .map(|v| serde_json::from_value(v["destination"].clone()).unwrap())
+        };
+        let (alpha, garden) = (SessionKey::new(100, Some(7)), SessionKey::new(100, Some(9)));
+        store
+            .ensure_session(garden, 100, &super::super::tests::defaults())
+            .unwrap();
+        let before = destination(alpha).unwrap();
+        // With no flag, and with one that says nothing of it, it is not one.
+        assert!(destination(garden).is_none());
+        let flag = crate::engine_flag::EngineFlag::open(Some(&crate::engine_flag::EngineFlagConfig {
+            store: path.clone(),
+            topics: vec!["*".into()],
+            cross_engine: false,
+            doors: Default::default(),
+            old_engine_off: false,
+            global_stop: None,
+            new_topic_door: None,
+        }))
+        .unwrap();
+        store.set_engine_flag(flag.into()).unwrap();
+        assert!(destination(garden).is_none());
+
+        let mut driver = FlagStore::open(&path).unwrap();
+        for topic in [7, 9] {
+            driver
+                .assign(
+                    &ConversationKey::new(format!("100:{topic}")),
+                    Engine::New,
+                    1,
+                )
+                .unwrap();
+        }
+        let reference = destination(garden).unwrap();
+        // One that had a destination keeps the same, whoever has it.
+        assert_eq!(destination(alpha).unwrap(), before);
+        let send = || {
+            store.conversation_input_capture_reply(
+                100,
+                profile.entry(),
+                &binding,
+                &Uuid::now_v7().to_string(),
+                "Water it",
+                Some(reference.clone()),
+            )
+        };
+        let (input, _) = send().unwrap();
+        let instruction = worker(
+            store
+                .conversation_route(100, &input.id, &profile, None)
+                .unwrap(),
+        );
+        assert_eq!(instruction.target, garden);
+        assert!(
+            store
+                .conversation_pin_dispatch_allowed(100, &instruction.id)
+                .unwrap()
+        );
+
+        // Another owner, or another generation: the reference is refused.
+        let owner = |engine: &str| {
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute(
+                    "UPDATE owners SET engine=?1 WHERE conversation='100:9'",
+                    [engine],
+                )
+                .unwrap();
+        };
+        owner("old");
+        assert!(destination(garden).is_none() && send().is_err());
+        assert!(
+            !store
+                .conversation_pin_dispatch_allowed(100, &instruction.id)
+                .unwrap()
+        );
+        owner("new");
+        assert!(send().is_ok());
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE conversation_entry_generations SET generation='another'
+                 WHERE session_id=(SELECT id FROM sessions WHERE chat_id=100 AND thread_id=9)",
+                [],
+            )
+            .unwrap();
+        assert!(send().is_err());
+        assert_ne!(destination(garden).unwrap(), reference);
+    }
+
+    #[test]
     fn workspace_latest_reply_is_exact_owner_bound_and_revalidated_at_dispatch() {
         let (_file, store, mut profile, binding) = setup();
         profile.targets.clear();
@@ -1235,7 +1378,8 @@ mod tests {
         );
         let conn = store.conn.lock().unwrap();
         let (_, focus, _) =
-            selected_destination_on(&conn, 100, profile.entry(), &reference.source).unwrap();
+            selected_destination_on(&conn, 100, profile.entry(), &reference.source, &|_| false)
+                .unwrap();
         assert_eq!(focus.session, session.id);
         // The row suffix cannot select a different owned session's message.
         drop(conn);

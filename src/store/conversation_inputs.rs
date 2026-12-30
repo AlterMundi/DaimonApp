@@ -1839,13 +1839,16 @@ impl Store {
             context.validate_context()?;
             // Device metadata is not authority. Preserve a well-formed stale
             // hint without blocking a new human message or selecting a target.
-            super::conversation_routing::reply_on(&tx, human, entry, context).ok()
+            super::conversation_routing::reply_on(&tx, human, entry, context, &|k| self.moved(k))
+                .ok()
         } else if question_override {
             None
         } else {
             reply
                 .as_ref()
-                .map(|r| super::conversation_routing::reply_on(&tx, human, entry, r))
+                .map(|r| {
+                    super::conversation_routing::reply_on(&tx, human, entry, r, &|k| self.moved(k))
+                })
                 .transpose()?
         };
         let reply_text_sha256 = if paired_actor {
