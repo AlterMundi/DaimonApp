@@ -1168,14 +1168,21 @@ class Which(unittest.TestCase):
         crosses = self.moves.hands_over({'last': last, 'session': session, 'source': None, 'seed': None, 'same': True}, self.out)
         return Moves.seed({'goals': []}, Last(6, last, session), {**crosses, 'harness': last}), crosses
 
-    def test_the_last_complete_answers_of_the_transcript_are_quoted_whatever_the_gateway_has(self):
-        said = self.said
-        turn = said('user', '10:00:00', 'Where is the well?') + said('assistant', '10:00:20', 'I look.', stop='tool_use') + said('assistant', '10:00:30', 'Behind the barn.\nDone.')
+    KNOWN = ('10:00:30', 'Behind the barn.\nDone.')
+
+    def answered(self):
+        """A turn that the Gateway has, in the transcript."""
         with contextlib.closing(sqlite3.connect(self.at / 'old')) as db, db:
-            db.execute("INSERT INTO turns(id, session_id, status, native_thread_id, completed_at, assistant_text) VALUES(5, 60, 'completed', ?, '2026-12-28T10:00:31+00:00', 'Behind the barn.\nDone.')", (NATIVE,))
+            db.execute("INSERT INTO turns(id, session_id, status, native_thread_id, completed_at, assistant_text) VALUES(5, 60, 'completed', ?, '2026-12-28T10:00:31+00:00', ?)", (NATIVE, self.KNOWN[1]))
+        return self.said('user', '10:00:00', 'Where is the well?') + self.said('assistant', '10:00:20', 'I look.', stop='tool_use') + self.said('assistant', *self.KNOWN)
+
+    @staticmethod
+    def quote(*all):
         head = "\nThe last things that session's own transcript has, with their times (your complete answers); some may also be among the turns told further down:\n\n"
-        quote = lambda *all: head + '\n'.join(f'- at 2026-12-28T{at}Z:\n`````\n{text}\n`````\n' for at, text in all)  # noqa: E731
-        known = ('10:00:30', 'Behind the barn.\nDone.')
+        return head + '\n'.join(f'- at 2026-12-28T{at}Z:\n`````\n{text}\n`````\n' for at, text in all)
+
+    def test_the_last_answers_of_the_transcript_are_quoted_also_when_they_repeat_within_the_minute_what_the_gateway_has(self):
+        turn, said, quote, known = self.answered(), self.said, self.quote, self.KNOWN
         seed, crosses = self.goes_on(turn)
         self.assertTrue(seed.endswith(quote(known)), seed)
         self.assertIn(f'(1 and 2), is in {self.out}', seed)
@@ -1184,13 +1191,22 @@ class Which(unittest.TestCase):
         seed, crosses = self.goes_on(woke)
         self.assertTrue(seed.endswith(quote(known, ('10:00:36', "The pump '''''works."), ('10:00:37', 'Done.'))), seed)
         self.assertEqual(crosses['last_exchange'], {'transcript': {'at': '2026-12-28T10:00:37Z', 'kind': 'answer'}, 'gateway': {'started_at': None, 'completed_at': '2026-12-28T10:00:31+00:00'}})
-        # One message is one answer, in two parts or in two rows, also when a row is there twice.
+
+    def test_one_message_is_one_answer_in_as_many_parts_and_rows_as_it_has(self):
+        turn, said, quote, known = self.answered(), self.said, self.quote, self.KNOWN
+        # Also when a row is there twice.
         rows = said('assistant', '11:00:00', 'In ', stop=None, uuid='a') * 2 + said('assistant', '11:00:00', 'two ', 'parts.', uuid='b')
         self.assertTrue(self.goes_on(turn + rows)[0].endswith(quote(known, ('11:00:00', 'In two parts.'))))
+
+    def test_an_error_of_the_api_a_subagent_a_summary_and_progress_are_not_quoted(self):
+        turn, said, quote, known = self.answered(), self.said, self.quote, self.KNOWN
         # What is no answer of its own, or is not said to end a turn.
         other = (said('assistant', '11:00:01', 'API Error: limit', isApiErrorMessage=True, error='rate_limit') + said('assistant', '11:00:02', 'of a subagent', isSidechain=True)
                  + said('assistant', '11:00:03', 'meta', isMeta=True) + said('assistant', '11:00:04', 'a summary', isCompactSummary=True) + said('assistant', '11:00:05', 'half', stop=None))
         self.assertTrue(self.goes_on(turn + other)[0].endswith(quote(known)))
+
+    def test_what_is_quoted_is_bounded_and_is_what_a_seed_file_may_have(self):
+        turn, said, quote, known = self.answered(), self.said, self.quote, self.KNOWN
         # Bounded: so many, and of one that is too long its two ends; and what a seed file cannot have is told as unknown.
         seed, _ = self.goes_on(turn + ''.join(said('assistant', f'12:00:0{n}', f'word {n}') for n in range(8)))
         self.assertTrue(seed.endswith(quote(*((f'12:00:0{n}', f'word {n}') for n in range(2, 8)))))
