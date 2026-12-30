@@ -281,9 +281,12 @@ def j7_lost(route, other):
         e.wait('stopped', lambda o: told('Stopped'), 30)
         assert journal.read_text() == damaged, 'the journal was replaced'
         assert e.control('topic', 'select_harness', harness=other).get('ok')
-        assert e.control('topic', 'resume').get('ok')
+        # The new worker is asked too whether a turn runs. Until it answers, an
+        # operator's resume is refused and a person's is kept and done then.
+        e.bot.send(*TOPIC, '/resume')
         u2, _ = e.bot.send(*TOPIC, 'Fresh work')
         obs = tg_settled(e, u2)
+        assert not told('Not resumed'), told('Not resumed')
         assert e.telegram_original(obs, u)['outcome'] in ('interrupted', 'uncertain')
         assert received(e, 'Work that is lost') <= 1, 'given again'
         assert len(told('Stopped')) == 1, told('Stopped')
