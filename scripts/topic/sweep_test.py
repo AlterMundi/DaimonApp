@@ -51,7 +51,7 @@ class Case(unittest.TestCase):
                 return case.owner if what == 'owner' else []
         tools = types.SimpleNamespace(STATE=self.at, private=lambda p, text: (p.parent.mkdir(parents=True, exist_ok=True), p.write_text(text)))
         moves = types.SimpleNamespace(chat='100', conf={'allow': [], 'stay': []}, known={'repairs': '100:8'}, named={'100:1'}, off=True, held={}, classes=[], verdict=lambda k: case.verdicts.get(k, {}),
-                                      fresh=lambda k, v: bool(v) and not v.get('stale'), plain=move_topic.Moves.plain, topics=lambda: [(k, k) for k in case.verdicts], records=lambda: case.moved)
+                                      fresh=lambda k, v: bool(v) and not v.get('stale'), plain=move_topic.Moves.plain, topics=lambda: [(k, k) for k in case.verdicts], records=lambda: case.moved, last=lambda k: {})
         self.s = sweep.Sweep(Host, tools, moves)
         self.s.kept['started'] = 1000
 
@@ -130,6 +130,14 @@ class How(Case):
             got = self.s.how(key)
             self.assertEqual(got[:2], want, key)
             self.assertIn(got[1], sweep.TEXT if got[0] == 'text' else sweep.WAITS)
+
+    def test_it_is_not_over_while_something_of_before_is_open(self):
+        self.s.looks = lambda: None
+        self.verdicts = {KEY: {'moves': False, 'why': 'its history cannot be handed over whole'}}
+        self.assertTrue(self.s.status()['over'])
+        self.asked('a')
+        status = self.s.status()
+        self.assertEqual((status['text'], status['old_commissions']['open'], status['over']), ({'history': 1}, 1, False))
 
     def test_with_no_ports_for_all_and_twenty_more_it_does_not_start(self):
         self.verdicts = {'100:64': {'moves': True}}

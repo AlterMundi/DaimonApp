@@ -346,8 +346,9 @@ class Sweep:
                 one['opened_and_answered'] += r['scenario'] == 'passed'
         swept = [r for r in self.moves.records() if r.get('by') == 'sweep' and r['state'] == 'moved']
         closed = [one['as'] for path in self.work.glob('*.json') for one in json.loads(path.read_text())['commissions']]
-        return {'on': self.kept['on'], 'started': self.kept['started'], 'over': bool(self.kept['started']) and 'not_yet' not in out, **out,
-                'old_commissions': {'not_done': closed.count('undone'), 'done_before': closed.count('done'), 'open': self.count(all_), 'open_to_one_moved': self.count(all_, 'asleep')},
+        left = self.count(all_)  # one that stays as text is known before what was asked of it is closed
+        return {'on': self.kept['on'], 'started': self.kept['started'], 'over': bool(self.kept['started']) and 'not_yet' not in out and not left, **out,
+                'old_commissions': {'not_done': closed.count('undone'), 'done_before': closed.count('done'), 'open': left, 'open_to_one_moved': self.count(all_, 'asleep')},
                 'turns_before_anything_came': sum(self.turns(r) for r in swept if r['scenario'] == 'asleep'), 'classes': classes, 'free_ports': self.host.pairs()}
 
     def count(self, all_, only=None):
