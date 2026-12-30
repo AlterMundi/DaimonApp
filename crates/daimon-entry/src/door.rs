@@ -237,10 +237,10 @@ pub(crate) fn take(
     // A conversation of a new engine asks through the old one (#1728): its
     // consultation is in the record the old engine wrote. What it had asked
     // before it moved has none, and is taken too: its asker waits for it.
-    let (Engine::Old | Engine::New, Some(o)) = (owner, recorded) else {
+    let Some(o) = recorded else {
         return Err("the old engine recorded no such request".into());
     };
-    if owner == Engine::New && !before && !o.author["consultation"].is_string() {
+    if owner == Some(Engine::New) && !before && !o.author["consultation"].is_string() {
         return Err("the old engine recorded no such request".into());
     }
     if o.instruction != request.instruction

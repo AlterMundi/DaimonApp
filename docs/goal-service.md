@@ -203,7 +203,15 @@ changed by source development.
 
 ## Sustained incidents through existing Alerts
 
-The optional `[goal_recovery.alerts]` selects one human, producer, receiving scope
+The Gateway tells what goes wrong in a loop of its own (`src/app/alert_loop.rs`,
+`[alerts] interval_seconds`): the standing identity, repeatedly failing topics,
+topics nobody opens, untaken mail, Heartbeat lanes and these goal incidents. It
+does not depend on goal recovery, which may be disabled. Its service is
+`[alerts.service]`; an installed `[goal_recovery.alerts]`, the earlier place of
+the same keys, is still read, with goal recovery's interval. Both at once are
+refused at start.
+
+The optional `[alerts.service]` selects one human, producer, receiving scope
 and opaque resource reference plus an operator-owned argv adapter. Its default
 threshold is 600 seconds. There is no separate service, model, Telegram consumer
 or notification per retry. `scripts/goal_recovery_alerts.py --config PRIVATE_JSON`

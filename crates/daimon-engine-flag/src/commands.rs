@@ -226,7 +226,7 @@ impl FlagStore {
             CommandAdmission::Queued { seq: u(seq) }
         } else if handover_of(&tx, key)?.is_some() {
             CommandAdmission::Moving
-        } else if owner_in(&tx, key)?.engine != Engine::New {
+        } else if owner_in(&tx, key)?.engine != Some(Engine::New) {
             CommandAdmission::OldEngine
         } else if !takes_in(&tx, key)? {
             CommandAdmission::NotTaken

@@ -452,6 +452,23 @@ class Report(unittest.TestCase):
         self.assertEqual(lost('matrix_chat'), ['matrix_foundation'])
         self.assertEqual(lost('matrix_foundation', 'matrix_chat'), [])
 
+    def test_the_tribe_chat_of_a_console_is_the_matrix_chat_of_an_entry(self):
+        """A console gives the body's own messages under another name: they are not lost with `matrix_chat`, and nothing else stands for them."""
+        self.db.execute("INSERT INTO turns(session_id, execution_harness, native_thread_id) VALUES(1, 'claude', 'one')")
+        session, consoles, console, servers = (self.dir / n for n in ('one.jsonl', 'topics.json', 'console.json', 'mcp.json'))
+        session.write_text('{}')
+        console.write_text(json.dumps({'mcpServers': {'tribe_chat': {}}}))
+        consoles.write_text(json.dumps({'1': str(console)}))
+        self.entry['conversation']['harness'] = 'claude'
+        self.entry['adapter'] = {'mcp_servers': str(servers)}
+
+        def judge(*names):
+            servers.write_text(json.dumps({'servers': [{'name': n} for n in names]}))
+            r = self.make(sessions=(session,))
+            return r['mcp_servers']['old'], r['mcp_servers']['lost'], r['settings']['mcp_servers']
+        self.assertEqual(judge('dmk', 'matrix_foundation'), (['tribe_chat'], ['tribe_chat'], False))
+        self.assertEqual(judge('dmk', 'matrix_chat'), (['tribe_chat'], [], True))
+
     def test_the_switch_of_new_topics_is_asked_of_who_uses_it(self):
         """`new_topic_door` of 100:8: at its birth and once it creates topics, never of one that only moves; its real value is always said."""
         on = {'on': True, 'gateway': True, 'opener': True}

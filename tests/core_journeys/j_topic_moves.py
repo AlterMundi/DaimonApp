@@ -859,7 +859,7 @@ def v16():
         wait('it is told', shut, 300)
         first = {'owner': cli(x.store, 'owner', f'{x.chat}:60')['engine'], 'kept': len(untaken(x, 60)), 'again': 'I try again by myself' in shut()[0], 'units': sorted(p.name for p in h.units.glob('daimon-t60*')),
                  'memory': h.unlisted()}
-        assert first == {'owner': 'old', 'kept': 1, 'again': True, 'units': [], 'memory': True}, first
+        assert first == {'owner': None, 'kept': 1, 'again': True, 'units': [], 'memory': True}, first
         wait('it is tried again by itself', lambda: events(x, 60).count('aborted') == 2, 300)
         wait('and told', lambda: len(shut()) == 2, 30)
         time.sleep(25)
@@ -1183,7 +1183,7 @@ def v26():
         counts = {'was': owner and owner['engine'], 'early': early, 'answers': [len(posts(x, 62, 'the meadow is here')), len(posts(x, 63, 'the creek is here'))],
                   'owners': [cli(x.store, 'owner', f'{x.chat}:{t}')['engine'] for t in (62, 63)], 'by_hand': [len(by_hand()), len(posts(x, 62, 'moved by hand')), len(posts(x, 63, 'moved by hand'))],
                   'old_turns': turns(x, since)}
-        assert counts == {'was': 'old', 'early': 0, 'answers': [1, 1], 'owners': ['new', 'new'], 'by_hand': [1, 0, 0], 'old_turns': 0}, counts
+        assert counts == {'was': None, 'early': 0, 'answers': [1, 1], 'owners': ['new', 'new'], 'by_hand': [1, 0, 0], 'old_turns': 0}, counts
         report('V26 with the old engine off, a Topic opened while new ones are not accepted is answered, whatever `only` says', counts)
 
 
@@ -1695,7 +1695,7 @@ def v38():
         chosen = dict(a.split('=', 1) for a in entry['adapter']['args'] if '=' in a)
         counts = {'refused': f'runs on {host_entry.HARNESS}' in refused, 'kept': kept, 'harness': entry['conversation']['harness'], 'model': [chosen.get('model'), chosen.get('effort')],
                   'roots': json.loads(h.profile.read_text())['inventory'][0].get('transcript_roots'), 'answers': len(posts(x, 62, 'the meadow is here'))}
-        assert counts == {'refused': True, 'kept': ['old', None], 'harness': host_entry.OTHER, 'model': ['of-the-worker', 'medium'],
+        assert counts == {'refused': True, 'kept': [None, None], 'harness': host_entry.OTHER, 'model': ['of-the-worker', 'medium'],
                           'roots': {host_entry.OTHER: [str(h.native[host_entry.OTHER])]}, 'answers': 1}, counts
         report('V38 one that never had a turn opens on the harness that the Gateway has for it, and the memory looks there', counts)
 
@@ -1746,7 +1746,7 @@ def v40():
                   'roots': json.loads(h.profile.read_text())['inventory'][0].get('transcript_roots'), 'answers': len(posts(x, 62, 'the word is tamarind')),
                   'its_message': ['Remember the word tamarind' in seed, before is not None and str(before) in seed and 'Remember the word tamarind' in before.read_text()],
                   'told_that_it_had_none': 'no turn yet' in seed}
-        assert counts == {'refused': True, 'kept': ['old', None, False], 'harness': host_entry.OTHER, 'model': ['of-the-worker', 'medium'],
+        assert counts == {'refused': True, 'kept': [None, None, False], 'harness': host_entry.OTHER, 'model': ['of-the-worker', 'medium'],
                           'roots': {host_entry.OTHER: [str(h.native[host_entry.OTHER])]}, 'answers': 1, 'its_message': [True, True], 'told_that_it_had_none': False}, counts
         report('V40 one whose only turn left no native session is not taken for one that never had a turn, and its message is not lost', counts)
 
@@ -1788,7 +1788,7 @@ def v42():
         time.sleep(5)
         counts = {'refused': 'handed over whole' in refused, 'owner': cli(x.store, 'owner', f'{x.chat}:60')['engine'], 'opened': (h.state / 'daimon-t60/core').exists(),
                   'kept': x.j.row('SELECT last_assistant_text FROM sessions WHERE thread_id=60')[0][0]}
-        assert counts == {'refused': True, 'owner': 'old', 'opened': False, 'kept': 'Only the Gateway has this.'}, counts
+        assert counts == {'refused': True, 'owner': None, 'opened': False, 'kept': 'Only the Gateway has this.'}, counts
         report('V42 an answer that only the Gateway has holds the Topic: it does not go on elsewhere without it', counts)
 
 
@@ -1851,7 +1851,7 @@ def v44():
         time.sleep(15)
         held = {'told': len(shut()), 'said': len(gateway(x, 62, '')), 'alerts': alerts(), 'kept': len(untaken(x, 62)), 'owner': cli(x.store, 'owner', f'{x.chat}:62')['engine'],
                 'asker': [b for b, _ in told(x, grass)], 'opened': h.record('t62')}
-        assert held == {'told': 1, 'said': 1, 'alerts': [(1, 'open')], 'kept': 2, 'owner': 'old', 'asker': [True], 'opened': None}, held
+        assert held == {'told': 1, 'said': 1, 'alerts': [(1, 'open')], 'kept': 2, 'owner': None, 'asker': [True], 'opened': None}, held
         # The report of new Topics is valid again: nobody writes, and nobody moves Topics here.
         h.configure(model='model')
         h.do('check')

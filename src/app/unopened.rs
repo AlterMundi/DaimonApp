@@ -38,7 +38,7 @@ pub(super) fn unborn(shared: &AppShared, key: SessionKey) -> Result<bool> {
 /// Gives the new core the topics that it did not take when their person opened
 /// them, where they wrote since and it takes new ones now. What a Stop holds
 /// stays until `/resume`.
-fn born_late(shared: &AppShared, held: &[daimon_engine_flag::Held]) -> Result<()> {
+fn born_late(shared: &AppShared, human: i64, held: &[daimon_engine_flag::Held]) -> Result<()> {
     if held.is_empty() || !shared.engine_flag.takes_new_topics()? {
         return Ok(());
     }
@@ -52,7 +52,7 @@ fn born_late(shared: &AppShared, held: &[daimon_engine_flag::Held]) -> Result<()
         }
         let title = (shared.store.get_session(key)?).and_then(|session| session.session_title);
         let name = title.unwrap_or_else(|| format!("Topic {}", key.thread_id));
-        if shared.engine_flag.born_late(key, &name)? {
+        if shared.engine_flag.born_late(key, human, &name)? {
             tracing::info!(
                 chat = key.chat_id,
                 thread = key.thread_id,
@@ -76,10 +76,16 @@ pub(super) async fn run(
         *seen = None;
         return shared.store.unopened_observe(None, alerts, now);
     };
-    if let Err(error) = born_late(shared, &shared.engine_flag.held(human)?) {
+    if let Err(error) = born_late(shared, human, &shared.engine_flag.held(human)?) {
         tracing::warn!("The topics that the new core did not take wait: {error:#}");
     }
-    let held = shared.engine_flag.held(human)?;
+    // What a Stop holds waits for its person, not for the new core.
+    let waits = || -> Result<Vec<_>> {
+        let mut held = shared.engine_flag.held(human)?;
+        held.retain(|held| !held.stopped);
+        Ok(held)
+    };
+    let held = waits()?;
     let first = *seen.get_or_insert_with(tokio::time::Instant::now);
     let Some(oldest) = held.iter().map(|held| held.since).min() else {
         return shared.store.unopened_observe(None, alerts, now);
@@ -97,6 +103,12 @@ pub(super) async fn run(
         let Some(key) = super::telegram_ingress::conversation_key(id) else {
             continue;
         };
+        // Another one was told meanwhile: this one may have opened, or been stopped.
+        let still =
+            |now: &daimon_engine_flag::Held| now.person && now.conversation == held.conversation;
+        if !waits()?.iter().any(still) {
+            continue;
+        }
         if !shared.store.unopened_tells(since, id)? {
             continue;
         }

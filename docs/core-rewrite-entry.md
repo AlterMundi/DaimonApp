@@ -2053,7 +2053,7 @@ report of its class is not valid, or while nobody opens entries, is held as one 
 they are told, and there is an alert. Once they wrote there it can be asked by its name, and a commission waits with the rest, through a restart of
 the Gateway too.
 With `moves` it opens as above. Without it, the person reads once that it could not be opened yet, the Gateway's alert is open
-while anything waits (`[goal_recovery.alerts]`, looked at each `interval_seconds`), and as soon as the core takes new topics the
+while anything waits that no Stop holds (`[alerts]`, looked at each `interval_seconds`), and as soon as the core takes new topics the
 Gateway gives it this one with all that waits (`FlagStore::assign_held`): it is a birth like any other, with its gate. What a Stop
 holds stays until `/resume`; one of which the old engine had anything, or whose move ever began, only moves.
 

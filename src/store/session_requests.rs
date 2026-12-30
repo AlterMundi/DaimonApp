@@ -2924,8 +2924,8 @@ impl Store {
 
     /// A request that waited here for a topic of the new core to open, which a
     /// restart of this Gateway marked as unsent, waits for its door again. The
-    /// door takes each request once. Not a scheduled one, nor what crosses by
-    /// itself (`moved_requests`).
+    /// door takes each request once. Not a scheduled one, one from before a Stop
+    /// of the human, nor what crosses by itself (`moved_requests`).
     pub(crate) fn requeue_for_door(&self, instruction: &str) -> Result<bool> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         Ok(conn.execute(
@@ -2939,7 +2939,10 @@ impl Store {
                AND json_type(doc,'$.moved') IS NULL
                AND EXISTS(SELECT 1 FROM interaction_session_requests c
                           WHERE c.target_instruction=?1 AND c.phase='requested'
-                            AND json_type(c.doc,'$.hold') IS NULL)
+                            AND json_type(c.doc,'$.hold') IS NULL
+                            AND json_extract(c.doc,'$.epoch')=coalesce(
+                                (SELECT value FROM bot_state
+                                 WHERE key='stop_admission_epoch:'||c.human_id),'initial'))
                AND EXISTS(SELECT 1 FROM sessions s JOIN bot_state b
                             ON b.key='engine_flag_born:'||s.chat_id||':'||s.thread_id
                           WHERE s.id=session_id)",
@@ -5286,6 +5289,7 @@ mod tests {
         let (_, waits, _) = ask("waits", born, "Cut the grass");
         let (withdrawn, gone, _) = ask("withdrawn", born, "Water it");
         let (_, elsewhere, _) = ask("elsewhere", other, "Paint it");
+        let (_, stopped, _) = ask("stopped", born, "Trim it");
         (store.conn.lock().unwrap())
             .execute(
                 "INSERT INTO bot_state(key,value) VALUES('engine_flag_born:100:8','1')",
@@ -5312,6 +5316,15 @@ mod tests {
         assert_eq!(again, [true, false, false, false]);
         assert_eq!(phase(&waits.id), P::Queued);
         assert_eq!(phase(&elsewhere.id), P::RetainedUnsent);
+        // The human stopped everything since.
+        (store.conn.lock().unwrap())
+            .execute(
+                "INSERT OR REPLACE INTO bot_state(key,value) VALUES('stop_admission_epoch:100','later')",
+                [],
+            )
+            .unwrap();
+        assert!(!store.requeue_for_door(&stopped.id).unwrap());
+        assert_eq!(phase(&stopped.id), P::RetainedUnsent);
     }
 
     #[test]

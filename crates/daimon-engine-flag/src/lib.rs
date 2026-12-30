@@ -2,9 +2,10 @@
 //!
 //! The engine flag of core-spec §5 M4: one record per conversation names the
 //! engine that owns it (the old engine or the new core) and its revision.
-//! Every entry point of either engine resolves the owner here; a conversation
-//! without a record belongs to the old engine at revision 0, so production
-//! behaviour is unchanged until a conversation is moved.
+//! Every entry point of either engine resolves the owner here. A conversation
+//! without a record belongs to the old engine at revision 0, so nothing
+//! changes until it is moved; where the old engine is switched off
+//! ([`FlagStore::old_engine_off`]) it belongs to nobody: it sleeps.
 //!
 //! It also holds the two other pieces of R2/R3 (§5.1, review B1):
 //!
@@ -162,8 +163,9 @@ pub struct Waiting {
 /// Who owns a conversation now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Owner {
-    /// The owning engine.
-    pub engine: Engine,
+    /// The owning engine. `None`: nobody's. It has no record and the old
+    /// engine is switched off here, so it sleeps until it is moved.
+    pub engine: Option<Engine>,
     /// Incremented by every committed flip.
     pub revision: u64,
     /// The journal position recorded by the last flip: the incoming engine
@@ -172,12 +174,26 @@ pub struct Owner {
 }
 
 impl Owner {
-    /// The owner of a conversation that was never moved.
+    /// The owner of a conversation that was never moved, where the old engine
+    /// runs.
     pub const DEFAULT: Owner = Owner {
-        engine: Engine::Old,
+        engine: Some(Engine::Old),
         revision: 0,
         position: 0,
     };
+
+    /// The same where the old engine is switched off: nobody.
+    pub const NOBODY: Owner = Owner {
+        engine: None,
+        ..Self::DEFAULT
+    };
+
+    /// The engine whose store holds the conversation: the old one's also while
+    /// it sleeps. Never who runs it: that is [`Owner::engine`].
+    #[must_use]
+    pub fn kept_by(&self) -> Engine {
+        self.engine.unwrap_or(Engine::Old)
+    }
 }
 
 /// A typed error of the flag store (§7.3).

@@ -1259,13 +1259,17 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
     let owner = store.owner(&key).map_err(|e| e.to_string())?;
     let moving = store.handover(&key).map_err(|e| e.to_string())?;
     let held = match (&owner.engine, &moving) {
-        (Engine::New, None) => false,
-        (Engine::New, Some(_)) => return Err(format!("{key} has a handover in progress")),
-        (Engine::Old, Some(h)) if h.to == Engine::New => true,
-        (Engine::Old, _) => {
+        (Some(Engine::New), None) => false,
+        (Some(Engine::New), Some(_)) => return Err(format!("{key} has a handover in progress")),
+        (Some(Engine::Old) | None, Some(h)) if h.to == Engine::New => true,
+        (Some(engine), _) => {
             return Err(format!(
-                "the engine flag names {} the owner of {key}; assign it to new, or move it here by R2 (runbook)",
-                owner.engine
+                "the engine flag names {engine} the owner of {key}; assign it to new, or move it here by R2 (runbook)"
+            ));
+        }
+        (None, _) => {
+            return Err(format!(
+                "the engine flag names nobody the owner of {key}: it sleeps, with the old engine switched off; move it here by R2 (runbook)"
             ));
         }
     };

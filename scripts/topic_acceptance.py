@@ -256,9 +256,10 @@ def evidence(db, terms, entry, human, chat, topic):
 # The old engine's MCP servers with another name in an entry's list. The core
 # itself gives the controller (`gateway`); the body's status, a server of its
 # own there, is a tool of the foundation's. Codex's own `matrix` is another
-# one: it carries the messages of the tribe, and only `matrix_chat` does.
+# one: it carries the messages of the tribe, and only `matrix_chat` does. So
+# does the `tribe_chat` that a console has: the same server of the body.
 RENAMED = {'gateway': None, 'hmk': ('hmk', 'dmk', 'dmk_recall'), 'matrix': ('matrix', 'matrix_foundation'),
-           'matrix (messages)': ('matrix_chat',),
+           'matrix (messages)': ('matrix_chat',), 'tribe_chat': ('matrix_chat',),
            'home_publisher': ('home_publisher', 'home'), 'hmk (writing)': ('dmk_curate',)}
 # The fields of a worker's profile that give a server, with its name. The old
 # engine's two Claude workers and its Muse one name them alike.
