@@ -19,7 +19,10 @@
   const TEXT_BOUND = 4000;
   // Characters, not the UTF-16 units of length: an emoji is one.
   const full = (text) => typeof text === "string" && text.length >= TEXT_BOUND && Array.from(text).length >= TEXT_BOUND;
-  const rest = ({ source, text, doc }) => (source.startsWith("core_")
+  // What Gateway shows in a conversation on its own: a status of an original, or
+  // what the new core says to one with no native thread to carry it.
+  const noticed = (event) => event.source === "audit_log" && event.kind === "reply" && event.doc?.kind === "original_notice";
+  const rest = ({ source, text, doc }) => (source.startsWith("core_") || source === "audit_log"
     ? (doc?.cut === true || full(text) ? { more: false, cut: true } : { more: false }) : { more: full(text) });
   // The files that an event names (doc.files); file.read has their bytes.
   const FILES = 32;
@@ -162,7 +165,7 @@
   // bound to) comes only from instructions, as the provider says it. What comes later in the topic
   // decides the place of an original with an instruction, never its status.
   function thread(events, instructions = new Map()) {
-    const items = [], originals = new Map(), byUpdate = new Map(), byTurn = new Map(), turnStatus = new Map(), replyTurns = new Set(), saidTurns = new Set(), results = new Set(), handoffTurns = new Set();
+    const items = [], originals = new Map(), byUpdate = new Map(), byTurn = new Map(), turnStatus = new Map(), replyTurns = new Set(), saidTurns = new Set(), results = new Set(), handoffTurns = new Set(), unheard = new Set();
     let lastReply = 0, lastAck;
     const doc = (event) => (event.doc && typeof event.doc === "object" ? event.doc : {});
     for (const event of events) {
@@ -171,9 +174,12 @@
       if (d.role !== "human" && d.role !== "peer") continue;
       const text = typeof event.text === "string" ? event.text : "";
       const files = filesOf(event);
-      if (!text.trim() && !files.files) continue;
+      // Said by voice in the app: its words come with a later phase of it.
+      const heard = !text.trim() && !files.files;
+      if (heard && !(event.source === "conversation_inputs" && d.voice === true)) continue;
       const item = { id: "stream:" + event.seq, seq: event.seq, stream: true, source: event.source, kind: "message",
         role: "user", text, timestamp: event.at, ...rest(event), ...files };
+      if (heard) unheard.add(item);
       // The new core records each original's own answered status: it alone
       // completes it (daimon-entry app_stream).
       if (event.source === "core_originals") item.core = true;
@@ -212,6 +218,9 @@
             // The Conversation original's own phase and turn: a refused turn's
             // original may be retained and taken up again by a later turn.
             original.input_phase = d.phase;
+            // The whole of a long one is read by the event that has the words.
+            if (unheard.has(original) && typeof event.text === "string" && event.text.trim())
+              Object.assign(original, { seq: event.seq, text: event.text, ...rest(event) });
             if (key(d.local_turn) && d.phase !== "steering") original.turn = key(d.local_turn);
           }
           if (original && (d.native_accepted === true || d.phase === "accepted")) {
@@ -247,12 +256,12 @@
       if (event.source === "topic_publications" && d.kind === "portable_report" && results.has(key(d.source))) continue;
       const files = filesOf(event), said = visibleAnswer(event.text);
       // A file that the daimon sends has its name as its text: the file says it.
-      const text = d.kind === "file" && files.files?.some((file) => file.name === said.trim()) ? "" : said;
+      const text = (d.kind === "file" || d.kind === "original_notice") && files.files?.some((file) => file.name === said.trim()) ? "" : said;
       if (!text.trim() && !files.files) continue;
       const item = { id: "stream:" + event.seq, seq: event.seq, stream: true, source: event.source, kind: "message",
         role: "assistant", text, timestamp: event.at, ...rest(event), ...files };
       // What the daimon said in the new core is heard from its own event.
-      if (event.source === "core_deliveries" && text.trim() && (d.kind === "answer" || d.kind === "progress")) item.spoken = true;
+      if (text.trim() && (event.source === "core_deliveries" ? d.kind === "answer" || d.kind === "progress" : noticed(event))) item.spoken = true;
       const turn = key(d.local_turn);
       // A core notice (a quota refusal, a stop) answers nothing: only an
       // answer completes its turn's originals.
@@ -344,7 +353,9 @@
       // One whose turn already says something waits in its place: what is said follows it.
       order.set(item, item.pending && !saidTurns.has(item.turn) ? Number.MAX_SAFE_INTEGER : at);
     }
-    return items.sort((a, b) => order.get(a) - order.get(b) || a.seq - b.seq);
+    // What was said by voice is a message here once the new core has it.
+    return items.filter((item) => !unheard.has(item) || (item.core && item.text))
+      .sort((a, b) => order.get(a) - order.get(b) || a.seq - b.seq);
   }
 
   // In-memory per-topic index of the owner's stream. Pages are read with the
@@ -535,19 +546,25 @@
       if (entry.threadVersion !== entry.version) { entry.thread = thread(events(topic), instructions); entry.threadVersion = entry.version; }
       return entry.thread;
     }
-    // The latest messages of the new core in one topic. It writes there what
-    // was said in Telegram, which the integrating conversation's own reads do
-    // not have. Read back from the newest event, so a long history costs nothing,
+    // The latest messages of one topic that the integrating conversation's own
+    // reads do not have: what the new core wrote there (what was said in
+    // Telegram, or in the app of a being without it), and what Gateway shows there on
+    // its own. With them the originals that Gateway shows and the new core only says
+    // the state of (one said by voice): their card takes it from here.
+    // Read back from the newest event, so a long history costs nothing,
     // and in the order it was recorded: what still waits is not the newest.
     function core(topic, count) {
-      const all = events(topic), found = [];
+      const all = events(topic), found = [], followed = new Set();
+      const own = (event) => event.source !== "conversation_inputs" || followed.has(key(event.doc?.input_id) ?? event.key);
       let messages = 0;
       for (let at = all.length - 1; at >= 0 && messages < count; at--) {
-        if (!all[at].source.startsWith("core_")) continue;
-        found.push(all[at]);
-        if (all[at].kind !== "status") messages++;
+        const event = all[at];
+        if (!event.source.startsWith("core_") && !noticed(event) && event.source !== "conversation_inputs") continue;
+        if (event.source === "core_originals" && key(event.doc?.event_id)) followed.add(key(event.doc.event_id));
+        found.push(event);
+        if (event.kind !== "status" && own(event)) messages++;
       }
-      return thread(found.reverse()).sort((a, b) => a.seq - b.seq);
+      return thread(found.reverse().filter(own)).sort((a, b) => a.seq - b.seq);
     }
     function reset() {
       generation++;

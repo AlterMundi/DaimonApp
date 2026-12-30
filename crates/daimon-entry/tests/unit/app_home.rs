@@ -47,6 +47,14 @@ fn a_topic_is_made_with_no_telegram() {
     assert!(made, "{:?}", w.handle.call(|h| h.core.topic_creations()));
     let owner = flag.owner(&ConversationKey::topic(100, 42)).unwrap();
     assert_eq!(json!(owner)["engine"], "new");
+    // Nobody opened entries yet: it is written down for whoever does, before
+    // it is told as made, and it is found by its name.
+    let born = vec![(ConversationKey::topic(100, 42), "Garden".to_string())];
+    assert_eq!(flag.born_here().unwrap(), born);
+    flag.opener_worked(1).unwrap();
+    assert_eq!(flag.born_here().unwrap(), born);
+    let named = flag.conversation_named("#garden").unwrap();
+    assert_eq!(named, Some(born[0].clone()));
     assert!(w.posts.lock().unwrap().is_empty());
 }
 

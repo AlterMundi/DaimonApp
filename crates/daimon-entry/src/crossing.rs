@@ -269,7 +269,7 @@ impl Crossing {
     fn only_in_app(&self) -> Option<String> {
         let body = std::fs::read(&self.config).ok()?;
         let config: Value = serde_json::from_slice(&body).ok()?;
-        config.get("app_home")?;
+        config.get("app_home").filter(|home| !home.is_null())?;
         let of = self.current().filter(|(to, _)| *to != self.own)?;
         let to = name(&of.0);
         if self.state_of(of).is_none() {

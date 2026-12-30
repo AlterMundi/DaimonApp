@@ -281,8 +281,12 @@ def a_new_topic(x, general):
     made = wait('the topic is there', lambda: [t for t in general.observe()['topics'] if t['state']['state'] == 'created'])
     thread = int(made[0]['state']['thread'])
     owner = cli(x.store, 'owner', f'100:{thread}')
-    report('A5 a topic the conversation asked for', {'topics': len(made), 'above the others': thread > 8, 'owner': owner['engine']},
-           {'topics': 1, 'above the others': True, 'owner': 'new'})
+    with contextlib.closing(sqlite3.connect(f'file:{x.store}?mode=ro', uri=True)) as flag:
+        opens = flag.execute("SELECT value FROM meta WHERE key='opener_worked_at'").fetchone()
+        named = flag.execute('SELECT name FROM conversations WHERE id=?', (f'100:{thread}',)).fetchone()
+    report('A5 a topic the conversation asked for', {'topics': len(made), 'above the others': thread > 8, 'owner': owner['engine'],
+                                                     'opener at work': bool(opens), 'written down for it': bool(named)},
+           {'topics': 1, 'above the others': True, 'owner': 'new', 'opener at work': False, 'written down for it': True})
 
 
 def refused(x, general):

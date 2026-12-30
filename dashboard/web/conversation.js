@@ -550,7 +550,7 @@ window.Conversation = (() => {
     // there, and only takes how far it went: that is looked for further back
     // than what is drawn here.
     const WRITTEN_SHOWN=60;
-    let written=[];const writtenBoxes=new Map(),writtenStart=node("p","Older Telegram messages are not shown here.","note");
+    let written=[];const writtenBoxes=new Map(),writtenStart=node("p","Older messages are not shown here.","note");
     // Its own event is heard, of which the digest says which text (as in a Topic).
     const writtenSources=new Map();
     function syncWrittenListen(){
@@ -575,7 +575,7 @@ window.Conversation = (() => {
       written=items;
       if(!timeline)return;
       // What an earlier read said of a card stays only while this one says it.
-      for(const card of inputs.values())if(card.value.origin_kind==="telegram"){delete card.box.dataset.receipt;card.status.textContent=phaseText(card.value);}
+      for(const card of inputs.values()){delete card.box.dataset.receipt;if(card.value.origin_kind==="telegram")card.status.textContent=phaseText(card.value);}
       const keep=new Set(),from=items.length-WRITTEN_SHOWN,replies=new Map([...cards.values()].map(card=>[card.source.native_item,card]));
       // A peer's message has one card, by its id: the one with its reply and details, if it is here.
       const presented=item=>item.native_item?replies.get(item.native_item):item.matrix_event?cards.get(`matrix:${item.matrix_event}`)||cards.get(`matrix-inbox:${item.matrix_event}`):undefined;

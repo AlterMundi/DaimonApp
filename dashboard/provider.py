@@ -1227,6 +1227,10 @@ class Provider:
         with closing(readonly(self.receiver['db_path'])) as db:
             row, doc = self.stream_event(seq, db)
             text, whole = row['text'] or '', row.get('whole')
+            if row['source'] == 'audit_log':  # what the Gateway shows on its own is whole in its own row
+                kept = db.execute("SELECT json_extract(details_json,'$.text') FROM audit_log WHERE id=? AND action='canonical_routing_notice'",
+                                  (row['source_key'],)).fetchone()
+                whole = kept[0] if kept else None
             if whole is None and (doc.get('cut') or len(text) >= 4000):
                 raise LookupError('The whole text is not here')
         return {'schema': self.STREAM, 'seq': seq, 'text': text if whole is None else whole}
@@ -1245,15 +1249,20 @@ class Provider:
         try:
             with closing(readonly(self.receiver['db_path'])) as db:
                 row, doc = self.stream_event(seq, db)
-            if row['kind'] != 'reply' or row['source'] != 'core_deliveries' or doc.get('kind') not in ('answer', 'progress'):
+            # Where the general has no native thread, what the new core says is a notice of the Gateway.
+            noticed = row['source'] == 'audit_log' and doc.get('kind') == 'original_notice'
+            if row['kind'] != 'reply' or not noticed and (row['source'] != 'core_deliveries' or doc.get('kind') not in ('answer', 'progress')):
                 raise ProviderUnavailable('Selected reply has nothing to hear')
             text = _conversation_answer(self.stream_text(seq)['text'])
         except (LookupError, sqlite3.Error):
             raise ProviderUnavailable('Selected reply is unavailable') from None
         if hashlib.sha256(text.encode()).hexdigest() != revision or offset >= len(text):
             raise ProviderUnavailable('Selected reply changed')
-        chat, _, thread = row['source_key'].split('/')[1].rpartition(':')
-        chat, thread = int(chat), int(thread) if thread else None
+        if noticed:
+            chat, thread = doc['origin']['chat_id'], doc['origin']['thread_id']
+        else:
+            chat, _, thread = row['source_key'].split('/')[1].rpartition(':')
+            chat, thread = int(chat), int(thread) if thread else None
         title = next((r['session_title'] for r in self.bindings() if (r['chat_id'], r['thread_id']) == (chat, thread)), None)
         said = text[offset:offset + 1600]
         end = offset + len(said)

@@ -53,6 +53,9 @@ fn a_being_only_in_the_app_has_no_earlier_release() {
     );
     let with = refused_settings(&json!({"dir": "/x", "human": "1", "telegram": "http://x"}));
     assert!(with.is_empty(), "{with:?}");
+    // Not set, and still a key that an earlier release refuses.
+    let null = refused_settings(&json!({"telegram": "http://x", "app_home": null}));
+    assert_eq!(null, ["remove `app_home` from the configuration"]);
 }
 
 /// Whatever a file of the Topic names of its release has to be there.
