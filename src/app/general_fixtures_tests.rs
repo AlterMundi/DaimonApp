@@ -2858,7 +2858,7 @@ async fn a_failing_topic_and_the_general_are_told_in_the_configured_language() {
                     .unwrap();
             }
         }
-        goal_recovery::tell_failing_topics(&app, HUMAN, None);
+        alert_loop::tell_failing_topics(&app, HUMAN, None);
         for (key, offered, absent) in [(topic, new, other), (entry, other, new)] {
             let notices = told(key);
             assert_eq!(notices.len(), 1, "{notices:?}");
@@ -2878,7 +2878,7 @@ async fn a_failing_topic_and_the_general_are_told_in_the_configured_language() {
                 .settled_turn_for_test(key, HUMAN, "completed", None)
                 .unwrap();
         }
-        goal_recovery::tell_failing_topics(&app, HUMAN, None);
+        alert_loop::tell_failing_topics(&app, HUMAN, None);
         for key in [topic, entry] {
             assert_eq!(told(key)[0], back);
         }

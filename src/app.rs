@@ -28,6 +28,7 @@ const ROOT_CHAT_TITLE: &str = "Root chat";
 mod acceptance_reactions;
 mod activity_telegram;
 mod agreements;
+mod alert_loop;
 mod artifact_outputs;
 mod attention;
 mod auth;
@@ -176,6 +177,7 @@ struct AppShared {
     heartbeat_loop_started_at: std::sync::atomic::AtomicI64,
     heartbeat_owner_held: std::sync::atomic::AtomicBool,
     goal_recovery_wakeup: tokio::sync::Notify,
+    alerts_wakeup: tokio::sync::Notify,
     handoff_ready: tokio::sync::Notify,
     config: Config,
     store: Store,
@@ -699,6 +701,7 @@ impl App {
                 heartbeat_loop_started_at: std::sync::atomic::AtomicI64::new(0),
                 heartbeat_owner_held: std::sync::atomic::AtomicBool::new(false),
                 goal_recovery_wakeup: tokio::sync::Notify::new(),
+                alerts_wakeup: tokio::sync::Notify::new(),
                 handoff_ready: tokio::sync::Notify::new(),
                 config,
                 store,
@@ -821,6 +824,10 @@ impl App {
         let recovery_app = self.clone();
         tokio::spawn(async move {
             goal_recovery::run(recovery_app).await;
+        });
+        let alerts_app = self.clone();
+        tokio::spawn(async move {
+            alert_loop::run(alerts_app).await;
         });
         let delivery_app = self.clone();
         tokio::spawn(async move {
@@ -4510,6 +4517,8 @@ fn format_stale_history_page(
     }
 }
 
+#[cfg(test)]
+mod alert_loop_tests;
 #[cfg(test)]
 mod attachment_steer_tests;
 #[cfg(test)]
