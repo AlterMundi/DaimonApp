@@ -1737,7 +1737,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
     @app.post('/api/resume')
     async def resume(request: Request):
         """Resumes what a Stop of an earlier release left stopped. Nothing here stops anything:
-        everything is stopped only by the person's own `/stop all` in Telegram."""
+        everything is stopped only by the person's own message `/stop all`."""
         session = await authorize_async(request)
         if not secrets.compare_digest(request.headers.get('x-dashboard-csrf', ''), session['csrf']):
             raise HTTPException(403, 'Action token missing')

@@ -117,12 +117,12 @@ def control(path, nonce=None, command=None, *, envelope=None, extra=None, timeou
     """One bounded connect-only request; a lost acknowledgement is not retried.
 
     The command is always explicit, never a default. A Stop of everything is none:
-    only the person orders it, with `/stop all` in Telegram.
+    only the person orders it, with their own `/stop all`.
     """
     if envelope is None and not (isinstance(command, str) and command.strip()):
         raise ValueError('Control command required')
     if envelope is None and command.strip() in ('all', 'stop all'):
-        raise ValueError('Everything is stopped only by /stop all in Telegram. Nothing was sent.')
+        raise ValueError('Everything is stopped only by /stop all, as a message of the person. Nothing was sent.')
     with socket.socket(socket.AF_UNIX) as stream:
         stream.settimeout(timeout)
         try:
@@ -2265,7 +2265,8 @@ class Provider:
                 raise ProviderUnavailable('Session bindings changed; refresh again')
             result = {'schema': 'telecodex.sessions-dashboard/v1', 'observed_at': time.time(),
                       'provider': self.config.get('label', 'This receiving bot'), 'sessions': sessions,
-                      'host': self.host.sample(), 'stop': {**self.stop_status(), 'global_stop': self.global_stop()}, '_scope': scope}
+                      'host': self.host.sample(), 'stop': {**self.stop_status(), 'global_stop': self.global_stop(),
+                          'stop_in_app': self.receiver.get('telegram', {}).get('enabled') is False}, '_scope': scope}
             self.cache = result
             self.readers = {key: reader for key, reader in self.readers.items()
                             if key in {row['codex_thread_id'] for row in rows}}

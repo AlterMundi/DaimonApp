@@ -20,6 +20,17 @@ A4. somebody else who writes through the app's door is not the paired person:
     is in the person's stream. The Gateway takes nothing of theirs at all.
 A5. a topic that a conversation asks for gets a number of this host, over every
     one that there is, and belongs to the new core.
+A7. what the person says by voice is written down once, answered once and shown
+    once.
+A8. an answer with a file: the file is there once, under its name, and the page
+    opens its bytes.
+A9. "/stop all" from the person's page pauses the general and the topic, which
+    say so there; nothing they write is answered by a turn that goes on, and
+    "/resume all" lets them go on. A device that is not the person's own session
+    orders nothing.
+A10. a message to a topic that the engine before still serves begins its move, and
+    waits with it. That move does not end well: the engine before answers it,
+    once.
 A6. an entry whose configuration has both homes, or none, does not start and
     says why; the entry of an earlier release refuses the configuration.
 Z.  the Bot API was asked nothing.
@@ -27,6 +38,7 @@ Z.  the Bot API was asked nothing.
 usage: j_app_only.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag>
 """
 import contextlib
+import hashlib
 import json
 import pathlib
 import re
@@ -43,6 +55,7 @@ ENTRY, ADAPTER, OLD, FLAG = (str(pathlib.Path(p).resolve()) for p in sys.argv[1:
 
 from acceptance import gated  # noqa: E402
 from conversation_cold_entry_http_io import Browser, ColdEntry  # noqa: E402
+from j_stop_all import releases  # noqa: E402
 
 GENERAL, TOPIC = '100:1', '100:8'
 RENDER = """const s=require(process.argv[1]);let input='';process.stdin.on('data',c=>input+=c);
@@ -131,7 +144,8 @@ class App:
         self.root, self.db, self.store = j.root, j.root / 'state.sqlite', j.root / 'flag.sqlite'
         config = re.sub(r'^bot_token_file=.*\n', '', j.config.read_text(), flags=re.M)
         config = config.replace('[telegram]\n', '[telegram]\nenabled=false\n')
-        j.config.write_text(f'{config}\n[engine_flag]\nstore = "{self.store}"\ncross_engine = false\n')
+        j.config.write_text(f'{config}\n[engine_flag]\nstore = "{self.store}"\ncross_engine = false\ntopics = ["*"]\n'
+                            f'new_topic_door = "{j.root}/door-{{thread}}.sock"\n{releases(j.root)}')
         (j.root / 'bot.token').unlink()
         for key in (GENERAL, TOPIC):
             assert cli(self.store, 'assign', key, 'new')['engine'] == 'new'
@@ -273,10 +287,6 @@ def somebody_else(x, general):
 
 
 def a_new_topic(x, general):
-    # Until the Gateway says it by itself (it does from its own release on).
-    flag = sqlite3.connect(x.store, timeout=20)
-    with contextlib.closing(flag), flag:
-        flag.execute("INSERT INTO meta(key,value) VALUES('local_topic_last:100','8') ON CONFLICT(key) DO NOTHING")
     x.write('Open it [fixture:create_topic=Garden]')
     made = wait('the topic is there', lambda: [t for t in general.observe()['topics'] if t['state']['state'] == 'created'])
     thread = int(made[0]['state']['thread'])
@@ -287,6 +297,75 @@ def a_new_topic(x, general):
     report('A5 a topic the conversation asked for', {'topics': len(made), 'above the others': thread > 8, 'owner': owner['engine'],
                                                      'opener at work': bool(opens), 'written down for it': bool(named)},
            {'topics': 1, 'above the others': True, 'owner': 'new', 'opener at work': False, 'written down for it': True})
+
+
+def spoken(x, general):
+    said = 'Continue requirement17'
+    ident, _ = x.b.voice()
+    wait('it is answered', lambda: x.message(ident).get('receipt') == 'done', 60)
+    [record] = general.read(said)
+    wait('its answer is there', lambda: x.answers(said))
+    time.sleep(1)
+    report('A7 a voice from the app', {
+        'originals': sum(said in o['text'] for o in general.observe()['originals']),
+        'shown': sum(said in i['text'] for i in x.seen() if i['role'] == 'user'),
+        'answers': len(x.answers(said)), 'as the paired person': record.get('paired')},
+        {'originals': 1, 'shown': 1, 'answers': 1, 'as the paired person': True})
+
+
+def with_a_file(x, general):
+    def cards(key=GENERAL):
+        return [i for i in x.seen(key) if any(f['name'] == 'plan.png' for f in i.get('files') or [])]
+    x.write('Draw it [fixture:file=plan.png]')
+    [card] = wait('the file is there', cards)
+    [file] = card['files']
+    got = x.b.client.get(f"/api/gateway/v1/stream/{card['seq']}/files/{file['sha256']}", headers=x.b.headers)
+    time.sleep(1)
+    report('A8 a file of an answer', {
+        'cards': len(cards()), 'opens': got.status_code, 'whole': hashlib.sha256(got.content).hexdigest() == file['sha256'],
+        'said to be missing': len(x.answers('not shown here'))},
+        {'cards': 1, 'opens': 200, 'whole': True, 'said to be missing': 0})
+
+
+def all_paused(x, general, topic):
+    refusal = None
+    try:  # As a device of theirs that is not their own session submits.
+        x.b.provider.conversation_input_submit({'id': str(uuid.uuid4()), 'binding': x.b.binding, 'text': '/stop all'})
+    except Exception as error:
+        refusal = str(error)
+    with contextlib.closing(sqlite3.connect(x.store, timeout=20)) as db:
+        before = db.execute('SELECT count(*) FROM pauses').fetchone()[0]
+    held = x.write('A long one [fixture:hold]')
+    wait('it is worked on', lambda: x.message(held).get('receipt') == 'working')
+    x.write('/stop all')
+    wait('the person is told', lambda: x.answers('I am stopping'))
+    came = lambda: [i['text'].split(' on ')[0] for i in x.answers('stopped on ') if i['text'][0].isdigit()]  # noqa: E731
+    wait('what came of it is told', came, 90)
+    wait('the turn ended', lambda: x.message(held).get('receipt') not in ('working', 'received'))
+    x.write('/resume all')
+    wait('it ends', lambda: x.answers('go on'))
+    x.write('Back to it [fixture:reply=A-after-the-pause]')
+    wait('the general goes on', lambda: x.answers('A-after-the-pause'), 60)
+    x.write('#Beta Back to it [fixture:reply=A-topic-after-the-pause]')
+    wait('the topic goes on', lambda: x.answers('A-topic-after-the-pause', TOPIC), 60)
+    report('A9 everything is paused from the app', {
+        'refused to another door': 'own person' in (refusal or ''), 'pauses before': before,
+        'orders told': len(x.answers('I am stopping')), 'outcomes told': came()},
+        {'refused to another door': True, 'pauses before': 0, 'orders told': 1, 'outcomes told': ['2 stopped']})
+
+
+def begins_a_move(x):
+    cli(x.store, 'may-move', 600, '100:7')
+    text = 'Go on with requirement12'
+    x.write('#Alpha ' + text)
+    begun = wait('its move begins', lambda: cli(x.store, 'handover', '100:7'))
+    time.sleep(1)
+    early = [m for m in x.j.packets if text in str(m)]
+    cli(x.store, 'abort', begun['id'], 'the journey ends it')
+    wait('the engine before has it', lambda: [i for i in x.j.instructions(7) if i[1] == 'accepted'])
+    report('A10 a message from the app begins a move', {
+        'before it ended': len(early), 'instructions': len(x.j.instructions(7)),
+        'owner': cli(x.store, 'owner', '100:7')['engine']}, {'before it ended': 0, 'instructions': 1, 'owner': 'old'})
 
 
 def refused(x, general):
@@ -312,6 +391,10 @@ def main():
             restarted(x, general)
             somebody_else(x, general)
             a_new_topic(x, general)
+            spoken(x, general)
+            with_a_file(x, general)
+            all_paused(x, general, topic)
+            begins_a_move(x)
             refused(x, general)
             report('Z the Bot API was asked nothing', {'asked': x.j.telegram_methods, 'sent': x.j.messages}, {'asked': [], 'sent': []})
         except BaseException:
