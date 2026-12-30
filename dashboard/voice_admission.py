@@ -197,7 +197,7 @@ class VoiceAdmissionMiddleware:
 
     async def __call__(self, scope, receive, send):
         voice_socket=scope['type']=='websocket' and scope['path'].startswith('/api/interaction/voice/')
-        preview_request=scope['type']=='http' and scope['path'] in ('/api/interaction/avatars/voice/previews','/api/interaction/audio')
+        preview_request=scope['type']=='http' and scope['path'] in ('/api/interaction/avatars/voice/previews','/api/interaction/audio','/api/gateway/v1/speech')
         if not (voice_socket or preview_request):
             return await self.app(scope,receive,send)
         ticket=_Ticket(self.admission);scope[SCOPE_KEY]=ticket

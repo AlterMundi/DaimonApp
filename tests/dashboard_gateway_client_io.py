@@ -30,6 +30,9 @@ from dashboard.provider import Provider, ProviderUnavailable
 SCHEMA = json.loads((ROOT / 'dashboard/contracts/gateway-client-v1.json').read_text())
 BINDING = 'a' * 64
 ENTRY = [100, {'chat_id': 100, 'thread_id': 1}, 1, 'entry']
+# What the native app calls by its v1 name; the page still has its own route for each.
+APP_OPERATIONS = {'topic.list', 'topic.commands', 'changes', 'file.upload', 'voice.submit',
+    'speech.read', 'request.list', 'request.read', 'request.receipt', 'request.decide'}
 ORIGINAL_OPERATIONS = {'original.list', 'original.submit', 'original.receipt', 'original.trace', 'original.updates'}
 
 RUNNING_TABLES = '''CREATE TABLE turns(id INTEGER PRIMARY KEY,status TEXT,session_id INTEGER,from_user_id INTEGER,
@@ -206,13 +209,13 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
 
     def test_descriptor_and_authorization(self):
         owner = valid('descriptor', self.client.get('/api/gateway/v1', headers=self.owner).json())
-        self.assertEqual(set(owner['operations']), {'topic.history', 'topic.events', 'stream.events', 'event.text', 'file.read'} | ORIGINAL_OPERATIONS)
+        self.assertEqual(set(owner['operations']), {'topic.history', 'topic.events', 'stream.events', 'event.text', 'file.read'} | APP_OPERATIONS | ORIGINAL_OPERATIONS)
         self.assertEqual(owner['operations']['original.updates'],
                          {'method': 'GET', 'path': '/api/gateway/v1/originals/{original}/updates'})
         device = self.device()
         limited = valid('descriptor', self.client.get('/api/gateway/v1', headers=device).json())
         self.assertEqual(limited['client'], {'kind': 'device'})
-        self.assertEqual(set(limited['operations']), ORIGINAL_OPERATIONS | {'stream.events', 'event.text'})
+        self.assertEqual(set(limited['operations']), ORIGINAL_OPERATIONS | (APP_OPERATIONS - {'topic.list', 'request.decide'}) | {'stream.events', 'event.text'})
         body = self.original()
         self.assertEqual(self.client.post('/api/gateway/v1/originals', json=body, headers=device).status_code, 200)
         self.assertEqual(self.submissions[-1][0], 'submit')  # A device never gets private host access.
@@ -297,7 +300,8 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
                                           capture_output=True, text=True, check=True, timeout=20).stdout)
         self.assertTrue(value['frozen'])
         self.assertEqual({name: [method, '/api/' + path] for name, (method, path) in value['routes'].items()},
-                         {name: [method, path] for name, (method, path, _) in OPERATIONS.items()})
+                         {name: [method, path] for name, (method, path, _) in OPERATIONS.items()
+                          if name not in APP_OPERATIONS})
         ident = '0123abcd-0000-4000-8000-000000000000'
         self.assertEqual([value[k] for k in ('list', 'page', 'submit', 'receipt', 'trace', 'updates', 'telegram')], [
             'gateway/v1/originals', 'gateway/v1/originals?before=3&direction=after&draft=text', 'gateway/v1/originals',

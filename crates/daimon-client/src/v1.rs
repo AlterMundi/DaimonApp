@@ -50,6 +50,26 @@ pub mod operation {
     pub const EVENT_TEXT: &str = "event.text";
     /// The bytes of one file of an event of the stream.
     pub const FILE_READ: &str = "file.read";
+    /// The conversations of the person, and how each one is now.
+    pub const TOPIC_LIST: &str = "topic.list";
+    /// The commands that a conversation takes.
+    pub const TOPIC_COMMANDS: &str = "topic.commands";
+    /// Notices that something changed, as they happen.
+    pub const CHANGES: &str = "changes";
+    /// Keeps one file that an original will name.
+    pub const FILE_UPLOAD: &str = "file.upload";
+    /// Retains a recording as an original.
+    pub const VOICE_SUBMIT: &str = "voice.submit";
+    /// Reads a part of an answer aloud.
+    pub const SPEECH_READ: &str = "speech.read";
+    /// What the conversations ask of the person.
+    pub const REQUEST_LIST: &str = "request.list";
+    /// One of them, whole.
+    pub const REQUEST_READ: &str = "request.read";
+    /// What came of a decision.
+    pub const REQUEST_RECEIPT: &str = "request.receipt";
+    /// The person's decision.
+    pub const REQUEST_DECIDE: &str = "request.decide";
 }
 
 /// A topic of the paired person.
@@ -108,7 +128,7 @@ pub struct Descriptor {
         operation::TOPIC_HISTORY, operation::TOPIC_EVENTS, operation::ORIGINAL_LIST,
         operation::ORIGINAL_SUBMIT, operation::ORIGINAL_RECEIPT, operation::ORIGINAL_TRACE,
         operation::ORIGINAL_UPDATES, operation::STREAM_EVENTS, operation::EVENT_TEXT,
-        operation::FILE_READ]}))]
+        operation::FILE_READ, operation::TOPIC_LIST, operation::TOPIC_COMMANDS, operation::CHANGES, operation::FILE_UPLOAD, operation::VOICE_SUBMIT, operation::SPEECH_READ, operation::REQUEST_LIST, operation::REQUEST_READ, operation::REQUEST_RECEIPT, operation::REQUEST_DECIDE]}))]
     pub operations: BTreeMap<String, Operation>,
     /// The routes of a topic's own being, which no client credential reaches.
     pub home_publisher: HomePublisher,
@@ -393,7 +413,7 @@ pub struct StreamPage {
 #[schemars(inline, deny_unknown_fields)]
 pub struct ClientSurface {
     /// The client.
-    #[schemars(extend("enum" = ["telegram", "daimonapp-web", "holodeck", "voice"]))]
+    #[schemars(extend("enum" = ["telegram", "daimonapp", "daimonapp-web", "holodeck", "voice"]))]
     pub surface: String,
     /// The kind of device.
     #[serde(default, skip_serializing_if = "Option::is_none")]

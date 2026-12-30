@@ -15,6 +15,14 @@ from .private_state import private_directory, read_json, write_json
 from scripts.speech_render import directory, sync_directory, lock, RenderError
 
 
+# How long the app of a person stays theirs after they last used it.
+APP_LIFE = 30 * 86400
+CLIENT_DEVICES = ('phone', 'tablet', 'desktop', 'headset')
+# Each v1 name has exactly the permission of the route that it is another name of.
+V1_NAMES = {'topics':'sessions', 'changes':'events', 'commands':'commands', 'files':'files', 'voice':'voice',
+            'speech':'audio', 'requests':'requests'}
+
+
 def read_only_alerts(config, provider):
     """Alerts on a web-only application: only the read-only receiver that
     carries the daimon report (no delivery, no menu attention, no bot)."""
@@ -48,6 +56,12 @@ def authority(config, provider):
 def permitted(method, path, scope='interaction_only', artifact_access=False, alerts_access=False, coordination_access=False, coordination_control_access=False, workspace_access=False, native_decision_access=False):
     if path == '/api/gateway/v1':  # The versioned client descriptor; it grants nothing itself.
         return method == 'GET' and scope in ('interaction_only', 'monitor_readonly')
+    if named := re.fullmatch(r'/api/gateway/v1/(topics|changes|commands|files|voice|speech|requests)((?<=requests)/[a-f0-9]{32}(?:/receipt)?)?', path):
+        path = '/api/interaction/' + V1_NAMES[named[1]] + (named[2] or '')
+    if devices := re.fullmatch(r'/api/gateway/v1/devices(/waiting/[a-f0-9]{64}|/[a-f0-9]{64}/remove)?', path):
+        # dashboard/devices.py lets only the person in their own browser do these.
+        return scope == 'interaction_only' and (method == 'POST' if (devices[1] or '').endswith('/remove')
+            else method in ('GET', 'POST') if devices[1] else method == 'GET')
     if topic := re.fullmatch(r'/api/gateway/v1/topics/([a-f0-9]{24})/(?:history|events)', path):
         path = '/api/interaction/sessions/' + topic[1]
     if re.fullmatch(r'/api/gateway/v1/stream/[0-9]+/files/[a-f0-9]{64}', path):
@@ -127,6 +141,7 @@ class Grants:
         self.root = None
         self.provider = provider
         self.config = config
+        self.home = None  # The shared login, whose standing the app of a person has.
         if selected.get('enabled') is True:
             path = Path(selected['grants_dir'])
             if not path.is_absolute():
@@ -141,25 +156,57 @@ class Grants:
             grant = read_json(self.root / (hashlib.sha256(token.encode()).hexdigest() + '.json'))
             if not isinstance(grant, dict):
                 return None
-            now = time.time()
-            if (grant.get('schema') != 'telecodex.companion-grant/v1'
-                    or grant.get('scope') not in ('interaction_only','monitor_readonly')
-                    or grant.get('presentation_profile', self.default_profile) not in ('simple','explorer')
-                    or grant.get('authority') != authority(self.config, self.provider)
-                    or type(grant.get('human')) is not int
-                    or type(grant.get('expires')) is not int
-                    or not now < grant['expires'] <= now + 30 * 86400
-                    or not isinstance(grant.get('csrf'), str)
-                    or not re.fullmatch(r'[A-Za-z0-9_-]{43}', grant['csrf'])
-                    or type(grant.get('workspace_access', False)) is not bool
-                    or type(grant.get('coordination_access', False)) is not bool
-                    or type(grant.get('coordination_control_access', False)) is not bool
-                    or not self.provider.authorized(grant['human'])):
+            if not self.alive(grant):
                 return None
+            if grant.get('kind') == 'app':
+                return self.used(hashlib.sha256(token.encode()).hexdigest(), grant)
             grant.setdefault('presentation_profile', self.default_profile)
             return grant
         except (OSError, ValueError, KeyError, TypeError):
             return None
+
+    def alive(self, grant):
+        """Whether a grant gives access now. The kind says whose standing it has:
+        an enrolled device has what its grant names, under the authority of the
+        receiving profile; the app of a person has what their Home session has."""
+        now, kind = time.time(), grant.get('kind')
+        if kind == 'app':
+            if (self.home is None or not self.home.enabled or grant.get('human') != self.provider.human
+                    or grant.get('device') not in CLIENT_DEVICES or not isinstance(grant.get('label'), str)
+                    or type(grant.get('made')) is not int):
+                return False
+            current = self.home.authority()
+        elif kind is None:
+            current = authority(self.config, self.provider)
+        else:
+            return False
+        return (grant.get('schema') == 'telecodex.companion-grant/v1'
+            and grant.get('scope') in ('interaction_only','monitor_readonly')
+            and grant.get('presentation_profile', self.default_profile) in ('simple','explorer')
+            and grant.get('authority') == current
+            and type(grant.get('human')) is int
+            and type(grant.get('expires')) is int
+            and now < grant['expires'] <= now + 30 * 86400
+            and isinstance(grant.get('csrf'), str)
+            and re.fullmatch(r'[A-Za-z0-9_-]{43}', grant['csrf']) is not None
+            and type(grant.get('workspace_access', False)) is bool
+            and type(grant.get('coordination_access', False)) is bool
+            and type(grant.get('coordination_control_access', False)) is bool
+            and self.provider.authorized(grant['human']))
+
+    def used(self, ident, grant):
+        """The app of a person as it is used: it lives on from its last day of use,
+        and it can what the person can now. A removed one is never written again."""
+        if grant['expires'] < time.time() + APP_LIFE - 86400:
+            with lock(self.root / 'owner-mutation.lock'):
+                path = self.root / (ident + '.json')
+                grant = read_json(path)
+                if not isinstance(grant, dict) or grant.get('kind') != 'app' or not self.alive(grant):
+                    return None
+                grant['expires'] = int(time.time()) + APP_LIFE
+                write_json(path, grant)
+        return {'kind': 'app', 'label': grant['label'], 'device': grant['device'], 'csrf': grant['csrf'],
+                'expires': grant['expires'], **self.home.standing()}
 
     def enroll(self, label, output, seconds, *, scope='interaction_only', profile=None, artifact_access=False, coordination_access=False, workspace_access=False):
         profile = self.default_profile if profile is None else profile

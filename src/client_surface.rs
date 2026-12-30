@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "kebab-case")]
 pub enum Surface {
     Telegram,
+    /// The person's own app.
+    Daimonapp,
     DaimonappWeb,
     Holodeck,
     Voice,
@@ -55,6 +57,7 @@ impl ClientSurface {
     pub fn line(&self) -> String {
         let surface = match self.surface {
             Surface::Telegram => "Telegram",
+            Surface::Daimonapp => "DaimonApp",
             Surface::DaimonappWeb => "DaimonApp web",
             Surface::Holodeck => "Holodeck",
             Surface::Voice => "voice",
@@ -128,6 +131,9 @@ mod tests {
         let web: ClientSurface =
             serde_json::from_str(r#"{"surface":"daimonapp-web","device":"phone"}"#).unwrap();
         assert_eq!(web.line(), "From: DaimonApp web (phone)");
+        let own: ClientSurface =
+            serde_json::from_str(r#"{"surface":"daimonapp","device":"phone"}"#).unwrap();
+        assert_eq!(own.line(), "From: DaimonApp (phone)");
         assert_eq!(ClientSurface::TELEGRAM.line(), "From: Telegram");
         assert_eq!(ClientSurface::VOICE.line(), "From: voice");
         let holodeck: ClientSurface = serde_json::from_str(r#"{"surface":"holodeck"}"#).unwrap();
