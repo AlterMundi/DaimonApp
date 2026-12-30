@@ -7,6 +7,7 @@ import sqlite3
 import tempfile
 import types
 import unittest
+import unittest.mock
 
 import move_topic
 import sweep
@@ -14,7 +15,8 @@ import sweep
 KEY, ASKER = '100:60', '100:7'
 OLD = '''CREATE TABLE sessions(chat_id, thread_id, session_title);
 CREATE TABLE turns(id, status);
-CREATE TABLE interaction_session_requests(id, caller_chat, caller_topic, target_instruction, phase, doc);
+CREATE TABLE interaction_session_requests(id, caller_chat, caller_topic, target_instruction, phase, doc, human_id);
+CREATE TABLE bot_state(key, value);
 CREATE TABLE interaction_instructions(id, input_id, doc);
 CREATE TABLE interaction_sources(id, channel, event_id, created_at);
 CREATE TABLE interaction_deliveries(request_id, doc);'''
@@ -35,6 +37,7 @@ class Case(unittest.TestCase):
             with contextlib.closing(sqlite3.connect(path)) as db:
                 db.executescript(text)
         self.owner, self.woken, self.verdicts, self.moved = {'engine': 'old'}, [], {}, []
+        self.room, self.free, self.refuses, self.cut, self.did = None, 4, None, None, []  # what the ledger refuses to close, and after which write this dies
         case = self
 
         class Host:
@@ -42,16 +45,23 @@ class Case(unittest.TestCase):
             flag = (None, case.flag)
             read = staticmethod(lambda path, text, *args: case.rows(path, text, *args))
             entries = staticmethod(lambda: {})
-            pairs = staticmethod(lambda: 4)
+            pairs = staticmethod(lambda: iter([("1", "2")] * case.free))
+            full = staticmethod(lambda: case.room)
+            rests = staticmethod(lambda at, record: False)
             wake = staticmethod(lambda *a: case.woken.append(a))
 
             @staticmethod
             def flagged(what, *args):
-                assert what in ('owner', 'classes'), what
+                case.did.append(what)
+                if what == 'close-old':
+                    return case.close_old(*args)
+                if what == 'held':
+                    return {'off': True, 'held': []}
+                assert what in ('owner', 'classes', 'begin-asleep'), what
                 return case.owner if what == 'owner' else []
         tools = types.SimpleNamespace(STATE=self.at, private=lambda p, text: (p.parent.mkdir(parents=True, exist_ok=True), p.write_text(text)))
-        moves = types.SimpleNamespace(chat='100', conf={'allow': [], 'stay': []}, known={'repairs': '100:8'}, named={'100:1'}, off=True, held={}, classes=[], verdict=lambda k: case.verdicts.get(k, {}),
-                                      fresh=lambda k, v: bool(v) and not v.get('stale'), plain=move_topic.Moves.plain, topics=lambda: [(k, k) for k in case.verdicts], records=lambda: case.moved, last=lambda k: {})
+        moves = types.SimpleNamespace(chat='100', human=7, conf={'allow': [], 'stay': []}, known={'repairs': '100:8'}, named={'100:1'}, off=True, held={}, classes=[], verdict=lambda k: case.verdicts.get(k, {}),
+                                      fresh=lambda k, v: bool(v) and not v.get('stale'), plain=move_topic.Moves.plain, topics=lambda: [(k, k) for k in case.verdicts], records=lambda: case.moved, last=lambda k: {}, opening=lambda r: 'closed', tick=lambda: True)
         self.s = sweep.Sweep(Host, tools, moves)
         self.s.kept['started'] = 1000
 
@@ -63,9 +73,30 @@ class Case(unittest.TestCase):
         """One that both stores have, never started unless `doc` says more."""
         self.rows(self.flag, "INSERT INTO obligations VALUES(?, ?, ?, ?, ?, ?, ?, 'open')", id, by, KEY, at, json.dumps({'text': f'do {id}'}), f'i-{id}', json.dumps(author or {'kind': 'session_request'}))
         caller = by.split(':') if by.startswith('100:') else ['100', '7']
-        self.rows(self.old, "INSERT INTO interaction_session_requests VALUES(?, ?, ?, ?, 'requested', '{}')", id, *map(int, caller), f'i-{id}')
+        self.rows(self.old, "INSERT INTO interaction_session_requests VALUES(?, ?, ?, ?, 'requested', '{}', 7)", id, *map(int, caller), f'i-{id}')
         self.rows(self.old, 'INSERT INTO interaction_instructions VALUES(?, ?, ?)', f'i-{id}', f's-{id}',
                   json.dumps({'text': f'do {id}', 'phase': 'retained_unsent', 'target': {'chat_id': 100, 'thread_id': 60}, **doc}))
+
+    def close_old(self, key, id, before, text=None):
+        """The ledger's side of it (FlagStore::close_old, which tests/asleep.rs of its crate proves)."""
+        if id == self.refuses:
+            return {'held': 'it does not sleep any more'}
+        if self.rows(self.flag, "SELECT 1 FROM obligations WHERE id = ? AND state = 'open'", id):
+            self.rows(self.flag, "UPDATE obligations SET state = 'returned' WHERE id = ?", id)
+            if text:
+                self.rows(self.flag, "INSERT INTO obligation_events VALUES(? || ':swept', ?, 'completed', '{}', 'swept', 1)", id, id)
+        if self.cut == 'between':
+            raise KeyboardInterrupt
+        return {'held': None}
+
+    def state(self, id):
+        return self.rows(self.flag, 'SELECT state FROM obligations WHERE id = ?', id)[0][0], self.rows(self.old, 'SELECT phase FROM interaction_session_requests WHERE id = ?', id)[0][0]
+
+    def said(self):
+        """What the counts, the seed and the report say was closed."""
+        self.s.looks = lambda: None
+        old = self.s.status()['old_commissions']
+        return old['not_done'] + old['done_before'], old['open'], 'do a' in self.s.seeds(KEY, self.at), 'do a' in self.s.report().read_text().split('## Old commissions')[1].split('## Asked')[0]
 
     def judged(self):
         return {one['id']: one['as'] or one['holds'] for one in self.s.commissions(KEY)}
@@ -112,6 +143,44 @@ class Judge(Case):
         self.rows(self.core, "INSERT INTO docs VALUES('consultation', 'c1', ?)", json.dumps({'state': {'state': 'open'}}))
         self.assertNotIn(self.judged()['a'], ('done', 'undone'))
 
+    def test_a_reminder_is_of_the_commission_that_it_is_about(self):
+        self.s.host.entries = lambda: {ASKER: self.core.parent.parent}
+        self.rows(self.core, "INSERT INTO docs VALUES('consultation', 'c1', ?)", json.dumps({'state': {'state': 'open'}}))
+        for id, number in (('a', 'c1'), ('b', 'c1~1'), ('c', 'c1~2')):
+            self.asked(id, author={'kind': 'session_request', 'consultation': number})
+        self.assertEqual(set(self.judged().values()), {'whoever asked still waits for it in the new core'})
+        self.verdicts = {KEY: {}}
+        self.assertEqual(self.s.count([(KEY, '', 'not_yet')]), 1, 'one commission, with two reminders')
+        # Only the reminder is left, and its asker still waits: closed here, that core would ask again.
+        self.rows(self.flag, "UPDATE obligations SET state = 'returned' WHERE id IN ('a', 'c')")
+        self.rows(self.old, "UPDATE interaction_session_requests SET phase = 'returned' WHERE id IN ('a', 'c')")
+        self.assertEqual(self.s.settle(KEY), 'whoever asked still waits for it in the new core')
+        self.assertEqual(self.state('b'), ('open', 'requested'))
+        # Its asker does not wait any more: both stores have it closed, and nothing is left of it.
+        self.rows(self.core, "UPDATE docs SET body = ?", json.dumps({'state': {'state': 'expired'}}))
+        self.assertIsNone(self.s.settle(KEY))
+        self.assertEqual((self.state('b'), self.said()[:2]), (('returned', 'returned'), (1, 0)))
+
+    def test_what_was_done_is_not_declined_for_its_reminder(self):
+        for id, number in (('a', 'c1'), ('b', 'c1~1'), ('other', 'c11')):
+            self.asked(id, author={'kind': 'session_request', 'consultation': number})
+        self.rows(self.flag, "INSERT INTO obligation_events VALUES('e', 'a', 'completed', '{}', 'o-1', 1)")
+        self.assertEqual(self.judged(), {'a': 'done', 'b': 'done', 'other': 'undone'})
+
+    def test_one_that_the_new_core_completed_is_never_a_decline(self):
+        """The old engine still has it as requested, and whoever asked received the word of the new core: the two stores as they are after that."""
+        self.asked('a')
+        self.rows(self.flag, "UPDATE obligations SET state = 'returned'")
+        self.rows(self.flag, "INSERT INTO obligation_events VALUES('e', 'a', 'completed', '{}', 'o-1', 1)")
+        self.assertEqual(self.judged(), {'a': 'done'})
+        self.assertIsNone(self.s.settle(KEY))
+        self.assertEqual(self.rows(self.flag, 'SELECT receipt FROM obligation_events'), [('o-1',)], 'no other word on it')
+        self.assertEqual((self.state('a'), self.s.count([(KEY, '', 'not_yet')])), (('returned', 'returned'), 0))
+        self.asked('unread')
+        self.rows(self.flag, "UPDATE obligations SET state = 'returned' WHERE id = 'unread'")
+        self.rows(self.flag, "INSERT INTO obligation_events VALUES('u', 'unread', 'completed', '{}', NULL, 1)")
+        self.assertNotIn(self.judged()['unread'], ('done', 'undone'))
+
     def test_what_was_asked_after_the_sweep_began_is_not_of_before(self):
         self.asked('today', at=1000)
         self.assertEqual(self.judged(), {})
@@ -144,20 +213,111 @@ class How(Case):
         self.s.looks = lambda: None
         self.assertIn('4 pairs of ports are free, and it takes 1 and 20 more', self.s.start())
         self.assertFalse(self.s.kept['on'])
-        self.s.host.pairs = lambda: 21
+        self.free, self.room = 21, {'es': 'x', 'en': 'the machine has no disk left'}
+        self.assertEqual(self.s.start(), 'the machine has no disk left')
+        self.assertFalse(self.s.kept['on'])
+        self.room = None
         self.assertIsNone(self.s.start())
         self.assertTrue(self.s.kept['on'])
 
 
+class Closes(Case):
+    """What is written of a closure says that it happened only once it did, on both sides."""
+
+    def test_one_that_the_ledger_refuses_is_open_and_nothing_else(self):
+        self.asked('a')
+        self.verdicts, self.refuses = {KEY: {}}, 'a'
+        self.assertEqual(self.s.settle(KEY), 'it does not sleep any more')
+        self.assertEqual((self.state('a'), self.said()), (('open', 'requested'), (0, 1, False, False)))
+        self.assertEqual([one['state'] for one in self.s.settled(KEY)['commissions']], ['intended'], 'its words are kept')
+        self.refuses = None
+        self.assertIsNone(self.s.settle(KEY))
+        self.assertEqual((self.state('a'), self.said()), (('returned', 'returned'), (1, 0, True, True)))
+
+    def cuts(self, where):
+        """Dies after its first write, or after the ledger's."""
+        self.asked('a')
+        self.verdicts, self.cut = {KEY: {}}, where
+        with self.assertRaises(KeyboardInterrupt), unittest.mock.patch.object(self.s, 'closes', side_effect=KeyboardInterrupt):
+            self.s.settle(KEY)
+        self.cut = None
+
+    def test_a_cut_before_the_ledger_closes_it_and_an_ordinary_opening_that_wins(self):
+        self.cut = 'before'
+        self.s.host.flagged, flagged = mock_cut, self.s.host.flagged
+        self.cuts('before')
+        self.s.host.flagged = flagged
+        self.assertEqual((self.state('a'), self.said()), (('open', 'requested'), (0, 1, False, False)))
+        # A message opens it, and the new core does what was asked: nobody ever says that it was declined.
+        self.verdicts = {}
+        self.rows(self.flag, "UPDATE obligations SET state = 'returned'")
+        self.rows(self.flag, "INSERT INTO obligation_events VALUES('e', 'a', 'completed', '{}', 'o-1', 1)")
+        self.rows(self.old, "UPDATE interaction_session_requests SET phase = 'returned'")
+        self.s.tick()
+        self.assertEqual((self.said(), self.s.settled(KEY)['commissions'][0]['state']), ((0, 0, False, False), 'intended'))
+
+    def test_a_cut_between_both_stores_is_ended_whoever_has_it_then(self):
+        self.cuts('between')
+        self.assertEqual((self.state('a'), self.s.settled(KEY)['commissions'][0]['state']), (('returned', 'requested'), 'intended'))
+        self.verdicts = {}  # a message opened it meanwhile, and the sweep was stopped
+        self.assertFalse(self.s.tick())
+        self.assertEqual((self.state('a'), self.said()), (('returned', 'returned'), (1, 0, True, True)))
+
+    def test_one_that_only_the_old_engine_has_is_known_by_its_mark(self):
+        self.asked('a')
+        self.rows(self.flag, 'DELETE FROM obligations')
+        self.verdicts, self.refuses = {KEY: {}}, 'a'
+        self.assertEqual(self.s.settle(KEY), 'it does not sleep any more')
+        self.assertEqual(self.said(), (0, 1, False, False))
+        self.rows(self.old, "UPDATE interaction_session_requests SET phase = 'returned'")  # by whoever opened it
+        self.assertEqual(self.said(), (0, 0, False, False))
+        self.rows(self.old, "UPDATE interaction_session_requests SET phase = 'requested'")
+        self.refuses = None
+        self.assertIsNone(self.s.settle(KEY))
+        self.assertEqual(self.said(), (1, 0, True, True))
+
+    def test_with_no_room_nothing_is_closed(self):
+        self.asked('a')
+        self.verdicts = {KEY: {'moves': True, 'class': 'c'}}
+        self.s.kept['on'] = True
+        for self.room, self.free in (({'en': 'the machine has no disk left'}, 4), (None, 0)):
+            self.assertFalse(self.s.tick())
+            self.assertEqual((self.state('a'), self.s.settled(KEY)['commissions'], 'close-old' in self.did), (('open', 'requested'), [], False))
+        self.free = 4
+        self.assertTrue(self.s.tick())
+        self.assertEqual((self.state('a'), self.did[-1]), (('returned', 'returned'), 'begin-asleep'))
+
+    def test_what_it_took_back_is_what_its_own_store_says(self):
+        """Withdrawn there, or of before the last Stop of its person; the new core's are of neither."""
+        for id, phase, doc in (('gone', 'withdrawn', {'epoch': 'e2'}), ('before', 'requested', {'epoch': 'e1'}), ('waits', 'requested', {'epoch': 'e2'}), ('core', 'requested', {'epoch': 'e1', 'caller_native': 'engine:new'})):
+            self.rows(self.flag, "INSERT INTO obligations VALUES(?, ?, ?, 5, '{}', NULL, '{}', 'open')", id, KEY, ASKER)
+            self.rows(self.old, 'INSERT INTO interaction_session_requests VALUES(?, 100, 60, NULL, ?, ?, 7)', id, phase, json.dumps({'caller_native': 'n', **doc}))
+        self.rows(self.old, "INSERT INTO bot_state VALUES('stop_admission_epoch:7', 'e2')")
+        self.assertEqual(self.s.back(KEY), ['gone', 'before'])
+
+    def test_its_seed_has_the_answers_that_its_move_carries_and_no_other(self):
+        for id in ('one', 'two'):
+            self.rows(self.flag, "INSERT INTO obligations VALUES(?, ?, ?, 5, '{}', NULL, '{}', 'open')", id, KEY, ASKER)
+            self.rows(self.flag, "INSERT INTO obligation_events VALUES(? || ':1', ?, 'completed', ?, NULL, 1)", id, id, json.dumps({'text': f'answer {id}'}))
+        seed = self.s.seeds(KEY, self.at, ['one:1'])
+        self.assertEqual(('answer one' in seed, 'answer two' in seed, self.s.seeds(KEY, self.at)), (True, False, ''))
+
+
+def mock_cut(*_):
+    raise KeyboardInterrupt
+
+
 class Failed(Case):
     def record(self, **more):
-        return {'id': 'm1', 'by': 'sweep', 'state': 'aborted', 'conversation': KEY, 'class': 'c', 'why': 'broken', 'tries': 1, **more}
+        return {'id': 'm1', 'name': 'Garden', 'by': 'sweep', 'state': 'aborted', 'conversation': KEY, 'class': 'c', 'why': 'broken', 'tries': 1, **more}
 
-    def test_a_failure_stops_its_class_and_wakes_somebody_once(self):
+    def test_a_failure_stops_its_class_and_is_in_the_report_and_wakes_nobody(self):
         self.moved = [self.record()]
         self.s.failed()
         self.s.failed()
-        self.assertEqual((list(self.s.kept['halted']), len(self.woken)), (['c'], 1))
+        self.assertEqual((list(self.s.kept['halted']), self.woken), (['c'], []))
+        self.moved, self.s.looks = [], lambda: None
+        self.assertIn('#Garden (100:60) did not move, and is as it was (m1): broken', self.s.report().read_text())
 
     def test_no_room_a_stop_and_a_first_cut_are_not_failures(self):
         for more in ({'passes': True}, {'why': 'human stop'}, {'why': 'cut'}, {'state': 'moved', 'up': True}, {'state': 'moved', 'why': None}, {'by': 'message'}):

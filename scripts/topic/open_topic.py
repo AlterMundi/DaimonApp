@@ -312,7 +312,8 @@ class Host:
 
     # ---- its files -----------------------------------------------------
 
-    def ports(self, at):
+    def pairs(self, at=None):
+        """Every pair of `ports` that one more Topic could take now: no entry has it, nor anything else of this machine."""
         used = set()
         for path in STATE.glob('daimon-*/entry.json*'):
             if path.parent == at:
@@ -325,14 +326,13 @@ class Host:
             with contextlib.suppress(OSError), socket.socket() as a, socket.socket() as b:
                 a.bind(('127.0.0.1', port))
                 b.bind(('127.0.0.1', port + 1))
-                return str(port), str(port + 1)
-        raise Refused('no free ports')
+                yield str(port), str(port + 1)
 
-    def pairs(self):
-        """How many pairs of `ports` no entry has."""
-        used = {int(p) for path in STATE.glob('daimon-*/entry.json*') for p in re.findall(r'127\.0\.0\.1:(\d+)', path.read_text())}
-        first, last = self.conf['ports']
-        return sum(not used & {port, port + 1} for port in range(first, last, 2))
+    def ports(self, at):
+        with contextlib.closing(self.pairs(at)) as free:
+            for pair in free:
+                return pair
+        raise Refused('no free ports')
 
     def stage(self, name, at, record, like=None, handover=None):
         """Its configuration, its list of servers and its units, beside the live ones: what deploy-topic.sh --open installs. None names a release.

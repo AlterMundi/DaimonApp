@@ -430,9 +430,30 @@ impl Sim {
         self.say_update(conv, text, at, self.seq.into())
     }
 
+    /// The same, that the door took at `at` and gives only now.
+    pub fn say_taken(&mut self, conv: &str, text: &str, at: Timestamp) -> OriginalId {
+        self.seq += 1;
+        let n = self.seq.into();
+        let update = serde_json::json!({"update_id": n, "message": {"date": at.0 / 1_000}});
+        let mut envelope = daimon_core::model::SurfaceEnvelope::telegram(&update);
+        envelope.taken_at = Some(at);
+        self.say_with(conv, text, n, envelope)
+    }
+
     /// The same, of this update.
     pub fn say_update(&mut self, conv: &str, text: &str, at: Timestamp, n: u64) -> OriginalId {
         let update = serde_json::json!({"update_id": n, "message": {"date": at.0 / 1_000}});
+        let envelope = daimon_core::model::SurfaceEnvelope::telegram(&update);
+        self.say_with(conv, text, n, envelope)
+    }
+
+    fn say_with(
+        &mut self,
+        conv: &str,
+        text: &str,
+        n: u64,
+        envelope: daimon_core::model::SurfaceEnvelope,
+    ) -> OriginalId {
         let t = self.t();
         let received = self.core.receive(
             t,
@@ -450,7 +471,7 @@ impl Sim {
                 },
                 audience: Audience::Everyone,
                 dedup: Some(format!("tg:{n}")),
-                envelope: Some(daimon_core::model::SurfaceEnvelope::telegram(&update)),
+                envelope: Some(envelope),
                 wake: daimon_core::model::WakeClass::Evidence,
             },
         );

@@ -6,7 +6,7 @@ mod common;
 use common::{Sim, c, caps, config, human};
 use daimon_core::contract::{AdapterEvent, Capabilities, ContinuationDecision, Request};
 use daimon_core::engine::ConversationBundle;
-use daimon_core::ids::{RequestId, SessionId};
+use daimon_core::ids::{RequestId, SessionId, Timestamp};
 use daimon_core::model::StopRecord;
 use daimon_core::{CoreError, Store};
 
@@ -468,11 +468,14 @@ fn a_conversation_kept_closed_says_how_it_opens() {
     let bundle = ConversationBundle::new(conversation, docs);
     s.core.import_conversation(t, &bundle).unwrap();
     s.core.activate_conversation(t, &c("c1"), "test").unwrap();
-    s.drain();
+    s.advance(t.0); // this host's clock is past that one's
     let shut = |s: &Sim| {
         let all = s.obs().deliveries.into_iter();
         all.filter(|d| d.text.contains("kept closed")).count()
     };
+    assert_eq!((shut(&s), told(&s).len()), (0, 0));
+    // What waited when it moved says nothing now, and hides nothing later.
+    s.say_taken("c1", "before", Timestamp(t.0 - 1));
     assert_eq!((shut(&s), told(&s).len()), (0, 0));
     s.say("c1", "one");
     s.say("c1", "two");

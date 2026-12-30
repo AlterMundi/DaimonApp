@@ -84,16 +84,36 @@ pub(crate) struct HandoverConfig {
     /// which the seed names (`daimon_continuity_bridge::left_behind`).
     #[serde(default)]
     pub left: Option<String>,
-    /// It moves with nobody writing (`scripts/topic/sweep.py`): nobody tells
-    /// its person what `left` wrote for them. The seed carries it whole, for
-    /// the daimon to say in its first answer, whenever that is.
-    #[serde(default)]
-    pub asleep: bool,
+}
+
+/// Of one that moves with nobody writing (`scripts/topic/sweep.py`), in a file
+/// of its own beside the bundle (`handover-ID.asleep.json`): the configuration
+/// outlives the move, and an earlier release refuses there what it does not
+/// know. Nobody tells its person what `left` wrote for them: the seed has it
+/// whole, for the daimon to say in its first answer, whenever that is.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Asleep {
     /// Who keeps it closed, of one that is not to answer until its person
     /// opens it: the hold of a Stop, which `/resume` ends. One that its person
     /// had stopped keeps that Stop.
     #[serde(default)]
-    pub closed: Option<String>,
+    closed: Option<String>,
+}
+
+impl Asleep {
+    /// None: whoever moves it waits for it, and there is no such file.
+    fn beside(bundle: &Path) -> Result<Option<Self>, String> {
+        let path = bundle.with_extension("").with_extension("asleep.json");
+        let said = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+        match std::fs::read(&path) {
+            Ok(body) => serde_json::from_slice(&body)
+                .map(Some)
+                .map_err(|e| said(&e)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(said(&e)),
+        }
+    }
 }
 
 /// How a held start ended.
@@ -417,8 +437,12 @@ pub(crate) fn no_goal_imported(bundle: &ConversationBundle) -> Result<(), String
 /// bundle must be the one the flag recorded at `exported` (its digest), and
 /// intact; the translation names this entry's conversation, harness and
 /// identity, never a default. Its carried files go to this entry's file
-/// store.
-pub(crate) fn translated(config: &Config, h: &Handover) -> Result<ConversationBundle, String> {
+/// store. `stopped`: the Stop that waits in the journal of one that sleeps.
+pub(crate) fn translated(
+    config: &Config,
+    h: &Handover,
+    stopped: &dyn Fn() -> Result<Option<Timestamp>, String>,
+) -> Result<ConversationBundle, String> {
     let kept = files(config).join(format!("{}.core.json", h.id));
     let conversation = ConversationId::new(&config.conversation.id);
     if let Some(b) = std::fs::read(&kept)
@@ -434,6 +458,7 @@ pub(crate) fn translated(config: &Config, h: &Handover) -> Result<ConversationBu
         .as_ref()
         .ok_or("a handover to the new core is in progress: configure handover.bundle (runbook)")?;
     let m1 = read_m1(&source.bundle)?;
+    let asleep = Asleep::beside(&source.bundle)?;
     let recorded = h
         .bundle
         .as_deref()
@@ -484,15 +509,19 @@ pub(crate) fn translated(config: &Config, h: &Handover) -> Result<ConversationBu
         write_whole(&at("left.txt"), left.daimon.as_bytes())?;
         write_sounds(&at("left-voices"), &left.sounds)?;
         if !left.daimon.is_empty() {
-            let person = !left.person.is_empty() && !source.asleep;
+            let person = !left.person.is_empty() && asleep.is_none();
             bundle = with_seed_note(bundle, &left_note(&at("left.txt"), person));
         }
-        if source.asleep && !left.person.is_empty() {
+        if asleep.is_some() && !left.person.is_empty() {
             bundle = with_seed_note(bundle, &owed_note(&left.person));
         }
     }
-    if let Some(by) = &source.closed {
-        bundle = kept_closed(bundle, by, Timestamp(h.started_at))?;
+    if let Some(asleep) = &asleep {
+        let closed = asleep.closed.as_deref();
+        let stop = stopped()?
+            .map(|at| StopRecord::settled(crate::human(config), at))
+            .or(closed.map(|by| StopRecord::keeps_closed(by, Timestamp(h.started_at))));
+        bundle = held(bundle, stop)?;
     }
     write_carried_files(&m1, &config.attachments())?;
     write_whole(
@@ -575,11 +604,11 @@ fn owed_note(words: &str) -> String {
     )
 }
 
-/// The bundle with its conversation held as after a Stop, unless it is already.
-fn kept_closed(
+/// The bundle of one that moves asleep, held by `stop`, or by the Stop that it
+/// has. Its person gave that one, and is not told again that it stopped.
+fn held(
     bundle: ConversationBundle,
-    by: &str,
-    at: Timestamp,
+    stop: Option<StopRecord>,
 ) -> Result<ConversationBundle, String> {
     let ConversationBundle {
         conversation,
@@ -591,8 +620,9 @@ fn kept_closed(
         .and_then(|c| c.get_mut(&conversation.0))
         .ok_or("the translation has no conversation to keep closed")?;
     if held["stop"].is_null() {
-        held["stop"] =
-            serde_json::to_value(StopRecord::keeps_closed(by, at)).map_err(|e| e.to_string())?;
+        held["stop"] = serde_json::to_value(stop).map_err(|e| e.to_string())?;
+    } else {
+        held["stop"]["said"] = true.into();
     }
     Ok(ConversationBundle::new(conversation, docs))
 }
@@ -1270,8 +1300,10 @@ mod tests {
     #[test]
     fn one_kept_closed_is_imported_held() {
         let r = rig("kept-closed");
-        let bundle = ok(kept_closed(r.bundle.clone(), "sweep", Timestamp(5)));
-        let again = ok(kept_closed(bundle.clone(), "another", Timestamp(9)));
+        assert_eq!(ok(held(r.bundle.clone(), None)).docs, r.bundle.docs);
+        let closed = |by, at| Some(StopRecord::keeps_closed(by, Timestamp(at)));
+        let bundle = ok(held(r.bundle.clone(), closed("sweep", 5)));
+        let again = ok(held(bundle.clone(), closed("another", 9)));
         assert_eq!(bundle.digest, again.digest);
         let mut core = r.core();
         ok(core.import_conversation(Timestamp::now(), &bundle));

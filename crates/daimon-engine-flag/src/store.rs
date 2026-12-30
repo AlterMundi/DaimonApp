@@ -533,6 +533,38 @@ fn renames(e: &JournalEntry) -> bool {
             .any(|k| e.payload["message"][k].is_object())
 }
 
+/// Whether nobody is answered anything when a conversation that is stopped
+/// takes this item: words and returns wait there, and a command does not.
+fn quiet(e: &JournalEntry) -> bool {
+    let p = &e.payload;
+    let typed = p["text"]
+        .as_str()
+        .is_some_and(|t| t.trim().starts_with('/'));
+    let command = typed || p["x_control"]["command"].is_string();
+    stops(e) || renames(e) || e.kind != IngressKind::Control && !command
+}
+
+/// The Stop that keeps a conversation that sleeps closed, among what `waits`
+/// in its journal: the last one, with nothing there that is answered also
+/// while it is stopped, a `/resume` the first.
+fn stands(waits: &[JournalEntry]) -> Option<&JournalEntry> {
+    let last = waits.iter().rfind(|e| stops(e))?;
+    waits.iter().all(quiet).then_some(last)
+}
+
+/// What waits in the journal of one that sleeps, the oldest first.
+fn waits_asleep(conn: &Connection, key: &ConversationKey) -> Result<Vec<JournalEntry>, FlagError> {
+    entries(
+        conn,
+        &format!(
+            "SELECT {ENTRY_COLUMNS} FROM journal j WHERE conversation = ?1 AND applied = 0
+               AND (taken_by IS NOT NULL OR seq > COALESCE((SELECT position FROM cursors c
+                    WHERE c.conversation = j.conversation AND c.engine = 'old'), 0)) ORDER BY seq"
+        ),
+        &[&key.as_str()],
+    )
+}
+
 /// Whether an item takes a Stop back.
 fn resumes(e: &JournalEntry) -> bool {
     let p = &e.payload;
@@ -591,7 +623,7 @@ fn begin_in(
     now: u64,
     lease_ms: u64,
     accepted: Option<&Accepted>,
-    (by, cause): (&str, Option<&Held>),
+    (by, cause, carries): (&str, Option<&Held>, &[String]),
 ) -> Result<Handover, FlagError> {
     let n: i64 = tx.query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))?;
     let h = Handover {
@@ -608,13 +640,12 @@ fn begin_in(
         started_at: now,
     };
     put_handover(tx, &h)?;
-    record(
-        tx,
-        key,
-        now,
-        &json!({"handover": h.id, "event": "begun", "from": h.from.as_str(), "to": to.as_str(),
-                "revision": owner.revision, "acceptance": accepted, "by": by, "cause": cause}),
-    )?;
+    let mut begun = json!({"handover": h.id, "event": "begun", "from": h.from.as_str(), "to": to.as_str(),
+        "revision": owner.revision, "acceptance": accepted, "by": by, "cause": cause});
+    if !carries.is_empty() {
+        begun["carries"] = json!(carries);
+    }
+    record(tx, key, now, &begun)?;
     Ok(h)
 }
 
@@ -1934,7 +1965,7 @@ impl FlagStore {
             now,
             lease_ms,
             accepted,
-            ("hand", None),
+            ("hand", None, &[]),
         )?;
         tx.commit()?;
         Ok(h)
@@ -2081,7 +2112,7 @@ impl FlagStore {
             now,
             lease_ms,
             None,
-            ("message", cause.as_ref()),
+            ("message", cause.as_ref(), &[]),
         )?;
         tx.commit()?;
         Ok(Some(h))
@@ -2091,40 +2122,52 @@ impl FlagStore {
     /// (`scripts/topic/sweep.py`), and takes the leave of every other as
     /// [`Self::begin_by_message`] does. Refused, with why, wherever the move
     /// could run a turn or somebody waits: with the old engine on, while
-    /// anything that is no rename waits in its journal, an answer to something
-    /// it asked was not delivered, a commission of it is open, or a Stop
-    /// settles.
+    /// anything that is no rename waits in its journal, a commission of it is
+    /// open, or a Stop settles. After a Stop that settled nothing runs, nor in
+    /// one that moves `closed`, so what waits there goes along
+    /// ([`Self::stopped_asleep`]).
+    ///
+    /// What it asked and was never told is decided in the same write, in the
+    /// order of [`Self::admit_effect`]: what it took back first (the ids of
+    /// `withdrawn`, that its own store says; all of it, by that Stop) is
+    /// suppressed, and the move `carries` the rest, for its seed. Those have
+    /// their receipt at the flip: a move that does not happen leaves them as
+    /// they were.
     pub fn begin_asleep(
         &mut self,
         key: &ConversationKey,
         now: u64,
         lease_ms: u64,
+        closed: bool,
+        withdrawn: &[String],
     ) -> Result<Result<Handover, &'static str>, FlagError> {
         let tx = self.tx()?;
         expire_in(&tx, now)?;
         let owner = owner_in(&tx, key)?;
-        let waits = entries(
-            &tx,
-            &format!(
-                "SELECT {ENTRY_COLUMNS} FROM journal j WHERE conversation = ?1 AND applied = 0
-                   AND (taken_by IS NOT NULL OR seq > COALESCE((SELECT position FROM cursors c
-                        WHERE c.conversation = j.conversation AND c.engine = 'old'), 0))"
-            ),
-            &[&key.as_str()],
-        )?;
+        let waits = waits_asleep(&tx, key)?;
+        let stopped = stands(&waits).is_some();
         let why = if !off_in(&tx)? {
             "the old engine is not switched off"
         } else if owner.engine == Some(Engine::New) {
             "it is on the new engine already"
         } else if tx.query_row("SELECT EXISTS(SELECT 1 FROM handovers)", [], |r| r.get(0))? {
             "a move goes on"
-        } else if waits.iter().any(|e| !renames(e)) || pending_direct(&tx, key)? > 0 {
+        } else if unapplied_in(&tx, key, Engine::Old)? > 0
+            || pending_direct(&tx, key)? > 0
+            || crate::intent::stop_open(&tx, key)?
+        {
+            "a Stop of it, or something else that it took, settles"
+        } else if !(stopped || closed && waits.iter().all(quiet))
+            && waits.iter().any(|e| !renames(e))
+        {
             "something waits in its journal"
-        } else if crate::intent::stop_open(&tx, key)? {
-            "a Stop of it settles"
-        } else if let Some(why) = crate::obligation::owes_in(&tx, key)? {
-            why
+        } else if crate::obligation::commissioned(&tx, key)? {
+            "a commission of it is open"
         } else {
+            let Some(carries) = crate::obligation::carries(&tx, key, withdrawn, stopped, now)?
+            else {
+                return Ok(Err("a withdrawal of something it asked settles"));
+            };
             forget_moves(&tx)?;
             let h = begin_in(
                 &tx,
@@ -2134,7 +2177,7 @@ impl FlagStore {
                 now,
                 lease_ms,
                 None,
-                ("sweep", None),
+                ("sweep", None, &carries),
             )?;
             tx.commit()?;
             return Ok(Ok(h));
@@ -2142,11 +2185,19 @@ impl FlagStore {
         Ok(Err(why))
     }
 
+    /// The Stop that waits in the journal of one that sleeps and stands: what
+    /// moves it holds it from its first moment, so that what waits with that
+    /// Stop does not run, and nobody is told again that it stopped.
+    pub fn stopped_asleep(&self, key: &ConversationKey) -> Result<Option<JournalEntry>, FlagError> {
+        Ok(stands(&waits_asleep(&self.conn, key)?).cloned())
+    }
+
     /// The last move of each conversation that began by itself, `by` a message
     /// (or what waited) or the `sweep` of the ones that sleep: its handover
     /// and how it is, a step in progress, `released` (it moved) or `aborted`,
     /// with the reason; and of one that slept its `cause`, what waited as it
-    /// began ([`Self::begin_by_held`]). Never the message.
+    /// began ([`Self::begin_by_held`]). Never the message. Of one that the sweep
+    /// began, the answers that it `carries` ([`Self::begin_asleep`]).
     pub fn moves_by_message(&self) -> Result<Vec<Value>, FlagError> {
         let mut stmt = self.conn.prepare(
             "SELECT conversation, at, event FROM history b
@@ -2169,6 +2220,9 @@ impl FlagStore {
                 json!({"conversation": key, "id": id, "at": at, "by": begun["by"].take()});
             if !begun["cause"].is_null() {
                 doc["cause"] = begun["cause"].take();
+            }
+            if !begun["carries"].is_null() {
+                doc["carries"] = begun["carries"].take();
             }
             if let Some(h) = handover_of(&self.conn, &key)? {
                 doc["state"] = json!(h.step.as_str());
@@ -2350,6 +2404,7 @@ impl FlagStore {
             return Err(FlagError::Conflict(key));
         }
         set_cursor(&tx, &key, h.to, position)?;
+        crate::obligation::seeded(&tx, &h, now)?;
         h.step = Step::Flipped;
         put_handover(&tx, &h)?;
         let owner = owner_in(&tx, &key)?;

@@ -2052,18 +2052,25 @@ while the class of new topics is not accepted would have nobody to answer there.
 writing, by the same steps, so that nothing is left in the old engine (`scripts/topic/sweep.py`). Off until an operator starts it. It starts no turn and says
 nothing to a person: each one ends moved, with its entry closed until something comes to it, or stays as text with a reason of a short list (`TEXT`); until then
 it is not done, with why (`WAITS`), and the sweep is not over. Whoever waits for an opening goes first, and a message that comes during a move opens that topic like
-any other. A move that fails leaves it as it was, stops its class for the sweep (not for messages) and wakes `moves.repairs`; `sweep start` again goes on. The general and
-the arbiters never move here: each needs its name in `moves.allow` or in `moves.text`. `start` refuses with less ports than one pair for each and twenty more.
+any other. A move that fails leaves it as it was, stops its class for the sweep (not for messages) and is in the report: nobody is woken, and `sweep start` again goes on. The general and
+the arbiters never move here: each needs its name in `moves.allow` or in `moves.text`. `start` refuses with no room in the machine, and with less pairs of ports that an entry could take now than
+one for each and twenty more; before it closes anything of a topic, the sweep looks again.
 
 What others asked of one before the sweep began never runs. If one of our topics asked it and it was not carried out, it is closed in both stores as
 `declined`, with one reason and nobody told; if it was done and whoever asked has the answer, it is only closed. One that another being asked, or of which it is not known how it ended
-or whether its asker still waits, is not touched and holds its topic. The words of each are written down before it is closed. The seed has them, with a marked block of what the
-person is owed: the goal that was taken off, and their words with no answer. The daimon says it in its first answer; while the mover exists, it looks whether that was said, and else tells it.
+or whether its asker still waits, is not touched and holds its topic; a reminder (`c1~2`) is of its commission, and holds, closes and counts with it. The words of each are written down before it
+is closed, as `intended`. It is `closed` once both stores say so, and only then it is in the seed, the counts and the report; what a cut left closed on one side is ended by the next look.
+What the topic had asked and nobody told it goes in its seed, except what it took back before: that is decided in the write that begins the move (`begin_asleep`), and its receipt is written with the
+flip, so a move that does not happen leaves it as it was. The seed has a marked block of what the person is owed: the goal that was taken off, and their words with no answer. The daimon says it in
+its first answer; the mover looks whether one answer that arrived in that topic has all of it, also that the goal was taken off, and else tells it.
 `sweep status` gives counts and no names. `sweep report` writes all of it in a file of the owner: the topics by reason, what each person is owed, the closed commissions, and the ones
 that somebody has to answer.
 
+One that its person stopped keeps that Stop, given in the old engine or waiting in its journal, and what waits there moves with it. That it is silent until `/resume` is no failure of its class. What
+only the entry of a move that begins like this reads is in `handover-ID.asleep.json`, beside the bundle, and not in `entry.json`, which outlives the move and which an earlier release has to read.
+
 One of `moves.stay` moves closed, held as by a Stop (`StopRecord`): what its person writes is kept, and they read that it is closed until they send `/resume`. `asleep` of `sueno.json`
-has every one that the sweep moved, with the moment (epoch seconds) just before its first turn there could begin. One that is there and not in the harvest's profile is asleep, and no
+has every one that the sweep moved, with the moment (epoch seconds) just before its first turn there could begin, written before its entry starts. One that is there and not in the harvest's profile is asleep, and no
 sleep asks it. When something comes to it it is enrolled; its key and its moment stay, so one in both woke and is asked from that moment on. A move that is undone leaves no key.
 
 **One opened while the new core takes none.** With `old_engine_off` and `new_topic_door`, a topic that a person opens while the

@@ -6,6 +6,7 @@ import itertools
 import json
 import os
 import pathlib
+import shutil
 import sqlite3
 import subprocess
 import tempfile
@@ -105,6 +106,7 @@ class Learns(Kit):
         class Asked:
             entry, troubles = {'being': 'B'}, []
             entries = staticmethod(lambda: case.there)
+            rests = staticmethod(lambda at, record: False)
             flagged = staticmethod(lambda what: [[{'id': k}, {'engine': 'old' if k == '100:64' else 'new'}] for k in case.there])
         self.moves = Moves.__new__(Moves)
         self.moves.host, self.moves.memory, self.moves.state = Asked, self.m, self.at
@@ -159,10 +161,18 @@ class Learns(Kit):
         self.assertEqual(self.listed(), {'100:60': 7})
 
     def test_a_move_of_the_sweep_that_is_undone_leaves_no_key(self):
-        for how in ({'state': 'moving', 'scenario': None}, {'state': 'aborted', 'scenario': None}, {'by': 'message', 'scenario': 'passed'}):
+        for how in ({'state': 'moving', 'scenario': None, 'steps': [['report', 5]]}, {'state': 'aborted', 'scenario': None}, {'by': 'message', 'scenario': 'passed'}):
             self.swept(**how)
             self.learns()
             self.assertEqual(self.listed() if 'asleep' in json.loads(self.sueno.read_text()) else {}, {}, how)
+
+    def test_one_half_way_has_its_key_from_before_its_start(self):
+        """A look while it moves neither takes it out nor changes its moment, and one that is left out too stays so."""
+        self.swept(state='moving', scenario=None)
+        self.moves.conf['not_harvested']['100:60'] = 'its person said so'
+        self.learns()
+        self.assertEqual(self.listed(), {'100:60': 7})
+        self.assertIn('100:60', json.loads(self.sueno.read_text())['not_harvested'])
 
     def test_one_that_is_left_out_later_is_not_asked_any_more(self):
         self.learns()
@@ -248,6 +258,7 @@ class Host:
         return self.no_room
 
     read = staticmethod(open_topic.Host.read)
+    rests = open_topic.Host.rests
 
 
 class Which(unittest.TestCase):
@@ -1333,6 +1344,99 @@ class Which(unittest.TestCase):
         with self.assertRaisesRegex(Stays, 'no place'):
             door('')
 
+    def test_one_that_a_stop_of_before_holds_is_no_failure_however_late(self):
+        self.stop = {'by': {'kind': 'human', 'id': '7'}, 'at': 500}
+        self.assertEqual((self.proved(0, ended=1), self.host.stops), ('runs', []))
+        self.assertTrue(json.loads((self.at / 'daimon-t60/move.json').read_text())['ran'], 'the others go on')
+        self.stop = None
+        self.assertEqual(self.proved(0, ended=1), 'failed', 'its person opened it, and it does not answer')
+
+    def launch(self, launches, **more):
+        """The move of one that sleeps, from its first step to its end; `launches` is its start."""
+        kit = self.at / 'kit'
+        kit.mkdir(exist_ok=True)
+        (kit / 'sueno.json').write_text(json.dumps({'runtime': '/kit', 'profile': '/none', 'watch': {'entries': []}, 'asleep': {'100:61': 5}}))
+        self.verdict('100:60')
+        m, at, moves, staged = self.moves, self.at / 'daimon-t60', {'id': 'hv', 'conversation': '100:60', 'at': 1000, 'by': 'sweep', 'state': 'begun', 'reason': None, **more}, []
+        m.memory = Memory(kit / 'sueno.json', 'w')
+        flagged = self.host.flagged
+
+        def flags(what, *a):
+            if what == 'abort':
+                moves.update(state='aborted', reason='cut')
+            return {'moves': [moves], 'exported': {}}.get(what, flagged(what, *a))
+        self.host.flagged, self.host.keep = flags, lambda at, r: (at / 'opening.json').write_text(json.dumps(r))
+        self.host.stage, self.host.stop = lambda *a: staged.append(a[-1]), lambda *a: done()
+        self.host.deploy = lambda what, name, lock: (launches(json.loads((kit / 'sueno.json').read_text())['asleep']), moves.update(state='released'), done())[2]
+        m.goals = lambda key: (Last(None, None, None), [], [], [])
+        m.opens = lambda key, last: ('codex', type('M', (), {'entry': {'being': 'b'}}), None)
+        m.report, m.continuity, m.bundle, m.closes = lambda *a: {'class': 'class:a'}, lambda *a: {'crosses': True}, lambda *a: {}, lambda *a: {}
+        m.movable = lambda b: mock.Mock(stdout=json.dumps({'pending': 0, 'goal': None, 'sha256': 'x'}))
+        m.roused, run = lambda *a: False, done()
+        with mock.patch.object(open_topic, 'run', lambda *a, **k: (moves.update(state='aborted', reason='cut') if 'abort' in a else None, run)[1]), contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(m.tick())
+        r = json.loads((at / 'move.json').read_text())
+        return r, json.loads((kit / 'sueno.json').read_text())['asleep'], staged
+
+    def test_the_memory_knows_when_it_moved_before_its_entry_starts(self):
+        seen = []
+        r, after, staged = self.launch(seen.append)
+        moment = next(t for s, t in r['steps'] if s == 'entry')
+        self.assertEqual((r['state'], seen, after), ('moved', [{'100:61': 5, '100:60': moment}], {'100:61': 5, '100:60': moment}), r['why'])
+        # What an earlier release reads after the move has nothing that it does not know.
+        self.assertEqual([set(s) for s in staged], [{'bundle', 'seed_file', 'left'}])
+        self.assertEqual(json.loads((self.at / 'daimon-t60/handover-hv.asleep.json').read_text()), {})
+
+    def test_with_no_date_in_the_memory_it_does_not_start(self):
+        """One that cannot be written, one that is not there when it is read again, and a start that fails."""
+        seen = []
+        with mock.patch.object(move_topic, 'whole', side_effect=OSError('no space')):
+            r, after, _ = self.launch(seen.append)
+        self.assertEqual((r['state'], seen, after), ('aborted', [], {'100:61': 5}))
+        with mock.patch.object(Memory, 'put', lambda *_: None):
+            r, after, _ = self.launch(seen.append, id='hv2')
+        self.assertEqual((r['state'], seen, after), ('aborted', [], {'100:61': 5}))
+
+        def fails(there):
+            seen.append(there)
+            raise OSError('it does not start')
+        r, after, _ = self.launch(fails, id='hv3')
+        self.assertEqual((r['state'], [set(s) for s in seen], after), ('aborted', [{'100:60', '100:61'}], {'100:61': 5}))
+
+    def owed(self, *answers, state='published', **destination):
+        at = self.at / 'daimon-t60/core'
+        shutil.rmtree(at, ignore_errors=True)
+        at.mkdir(parents=True)
+        with contextlib.closing(sqlite3.connect(at / 'core.sqlite')) as db, db:
+            db.execute('CREATE TABLE docs(kind, id, body)')
+            for t, parts in enumerate(answers):
+                for n, text in enumerate([parts] if isinstance(parts, str) else parts):
+                    db.execute("INSERT INTO docs VALUES('delivery', ?, ?)", (f'd{t}{n}', json.dumps({'kind': 'answer', 'turn': f't{t}', 'part': n, 'text': text, 'state': {'state': state},
+                                                                                                      'destination': {'surface': 'telegram', 'conversation': '100:60', **destination}})))
+        r = self.record(60, by='sweep', cleared=True, scenario='passed', goals=[{'whose': 'codex', 'status': 'paused', 'objective': GOAL_}])
+        self.host.posted = []
+        with mock.patch.object(self.moves, 'keep'):
+            self.moves.after(r, {'at': 1000})
+            self.moves.after(r, {'at': 1000})
+        return ''.join(self.host.posted).count(GOAL_)
+
+    def test_its_person_is_told_of_the_goal_unless_one_answer_told_them_all_of_it(self):
+        told = f'Hi. **{move_topic.GOAL[1]}**\n\n> {GOAL_}\n\nAnd now, the word.'
+        self.assertEqual(self.owed(told), 0)
+        self.assertEqual(self.owed(told.replace(*move_topic.GOAL[::-1])), 0, 'in the other language')
+        self.assertEqual(self.owed([told[:200], told[200:]]), 0, 'in two parts')
+        for how, answers in (('nothing of it', ['The word is tamarind.']), ('its beginning', [told[:200]]), ('its goal, and not that it was taken off', [f'I go on with it: {GOAL_}']),
+                             ('half in one answer and half in another', [told[:200], told[200:]]), ('another goal that begins the same', [told.replace('never on a Sunday', 'also on a Sunday')])):
+            self.assertEqual(self.owed(*answers), 1, how)
+        self.assertEqual(self.owed(told, state='uncertain'), 1, 'nobody knows that it arrived')
+        self.assertEqual(self.owed(told, conversation='100:8'), 1, 'said to somebody else')
+        self.assertEqual(self.owed(told, surface='internal'), 1, 'said to whoever commissioned it')
+
+    def test_the_seed_of_one_that_moved_asleep_has_the_words_that_its_person_is_owed(self):
+        r = {'by': 'sweep', 'goals': [{'whose': 'codex', 'status': 'paused', 'objective': GOAL_}]}
+        for language, words in (('es', 0), ('en', 1)):
+            self.assertIn(f'{move_topic.GOAL[words]}\n\n{GOAL_}\n>>>', Moves.seed(r, Last(5, 'codex', 's1'), None, language))
+
     def test_a_wait_for_quota_is_work(self):
         self.phase = {'phase': 'retained_unsent', 'retry_at': 9, 'reason': 'quota'}
         self.assertEqual(self.proved(0, ended=1), 'runs')
@@ -1407,10 +1511,13 @@ class Which(unittest.TestCase):
         self.assertEqual(len(move_topic.STAYS), 2)
 
 
+GOAL_ = 'Plant every tree of the garden along the wall and behind the house, in the order of the list, and water each one twice, but never on a Sunday'
+
+
 class Roused(unittest.TestCase):
     """One that moved asleep, at the next look."""
 
-    def look(self, *commissions, wrote=()):
+    def look(self, *commissions, wrote=(), stopped_=False):
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
         at, stopped = pathlib.Path(d.name), []
@@ -1424,9 +1531,17 @@ class Roused(unittest.TestCase):
                 return db.execute(text, args).fetchall()
         m = Moves.__new__(Moves)
         m.state, m.keep, m.opening = at, lambda r: None, lambda r: 'open'
-        m.host = mock.Mock(read=read, flag=(None, at / 'flag'), troubles=[], stop=lambda *a: stopped.append(a) or done())
+        m.host = mock.Mock(read=read, flag=(None, at / 'flag'), troubles=[], stop=lambda *a: stopped.append(a) or done(), rests=lambda at, record: stopped_)
         r = {'conversation': KEY, 'name': 'x', 'scenario': 'asleep', 'closed': False}
-        return m.roused(r, {'at': 100}), r['scenario'], len(stopped)
+        out = m.roused(r, {'at': 100}), r['scenario'], len(stopped)
+        self.assertEqual(r.get('waits', False), bool(stopped_ and (wrote or commissions)))
+        return out
+
+    def test_one_that_is_stopped_is_silent_whatever_comes(self):
+        """By its person, long before, or closed by whoever moved it: `closed` of the record is not asked."""
+        self.assertEqual(self.look(wrote=[200], stopped_=True), (False, 'asleep', 0))
+        self.assertEqual(self.look(('open', 200), stopped_=True), (False, 'asleep', 0))
+        self.assertEqual(self.look(stopped_=True), (False, 'asleep', 1), 'with nothing that waits its entry is closed')
 
     def test_a_commission_that_was_done_before_the_look_opened_it(self):
         for state in ('open', 'returned'):

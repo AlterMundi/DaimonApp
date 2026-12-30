@@ -2507,8 +2507,14 @@ impl StopRecord {
     /// they write.
     #[must_use]
     pub fn keeps_closed(by: &str, at: Timestamp) -> Self {
+        Self::settled(Author::Module { name: by.into() }, at)
+    }
+
+    /// A Stop with nothing left to end, that whoever gave it knows of.
+    #[must_use]
+    pub fn settled(by: Author, at: Timestamp) -> Self {
         Self {
-            by: Author::Module { name: by.into() },
+            by,
             evidence: None,
             at,
             confirmed_at: Some(at),

@@ -1332,7 +1332,14 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
             &mut core,
             &flag,
             &key,
-            &mut |h| handover::translated(&config, h),
+            &mut |h| {
+                handover::translated(&config, h, &|| {
+                    flag.with(|s| s.stopped_asleep(&key))
+                        .ok_or("engine flag store poisoned")?
+                        .map(|stop| stop.map(|e| Timestamp(e.at)))
+                        .map_err(|e| e.to_string())
+                })
+            },
             &mut || std::thread::sleep(Duration::from_millis(250)),
         )?;
         if let handover::Held::Aborted(reason) = ended {

@@ -30,9 +30,8 @@
 //! daimon-engine-flag STORE begin KEY new LEASE_MS REPORT
 //! daimon-engine-flag STORE may-move SECONDS [KEY...]
 //! daimon-engine-flag STORE moves
-//! daimon-engine-flag STORE begin-asleep KEY LEASE_MS
-//! daimon-engine-flag STORE close-old ID BEFORE_MS [TEXT]
-//! daimon-engine-flag STORE deliver-old EVENT RECEIPT
+//! daimon-engine-flag STORE begin-asleep KEY LEASE_MS closed|open [WITHDRAWN...]
+//! daimon-engine-flag STORE close-old KEY ID BEFORE_MS [TEXT]
 //! daimon-engine-flag STORE held HUMAN
 //! daimon-engine-flag STORE tell-asked KEY NAME waits|blocked TEXT
 //! daimon-engine-flag STORE renew ID LEASE_MS
@@ -260,21 +259,21 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
         }
         "moves" => value(store.moves_by_message()),
         // The sweep of the ones that sleep (scripts/topic/sweep.py): it begins
-        // the move of one with nobody writing, closes what was asked of it
-        // before, and takes what it was never told for the seed of its move.
+        // the move of one with nobody writing, which takes what it was never
+        // told but of what it withdrew, and closes what was asked of it before.
         "begin-asleep" => {
-            let begun = store.begin_asleep(&key()?, t, num(args, 2)?);
+            let closed = arg(args, 3)? == "closed";
+            let begun = store.begin_asleep(&key()?, t, num(args, 2)?, closed, &args[4..]);
             begun
                 .map_err(|e| e.to_string())?
                 .map_err(ToString::to_string)
                 .and_then(|h| value(Ok(h)))
         }
         "close-old" => {
-            let text = args.get(3).map(String::as_str);
-            let held = store.close_old(arg(args, 1)?, text, num(args, 2)?, t);
+            let text = args.get(4).map(String::as_str);
+            let held = store.close_old(arg(args, 2)?, &key()?, text, num(args, 3)?, t);
             Ok(json!({"held": held.map_err(|e| e.to_string())?}))
         }
-        "deliver-old" => value(store.deliver(arg(args, 1)?, Engine::Old, arg(args, 2)?, t)),
         // The mover again, on each of its ticks: whether the old engine is
         // switched off, and what waits for it: what this person said, and what
         // other conversations commissioned.

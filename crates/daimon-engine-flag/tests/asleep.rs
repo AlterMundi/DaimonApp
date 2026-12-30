@@ -3,7 +3,8 @@
 //! is closed with nobody told.
 
 use daimon_engine_flag::{
-    ConversationKey, Engine, EntryPoint, EventKind, FlagStore, IngressKind, Obligation,
+    ConversationKey, Engine, EntryPoint, EventKind, FlagStore, Handover, IngressKind, Obligation,
+    WithdrawalIntent, WriterEvidence,
 };
 use serde_json::{Value, json};
 
@@ -35,7 +36,9 @@ fn state(s: &FlagStore, id: &str) -> String {
 }
 
 fn refused(s: &mut FlagStore, key: &ConversationKey) -> &'static str {
-    s.begin_asleep(key, 200, 1_000).unwrap().unwrap_err()
+    s.begin_asleep(key, 200, 1_000, false, &[])
+        .unwrap()
+        .unwrap_err()
 }
 
 #[test]
@@ -48,14 +51,10 @@ fn one_moves_asleep_only_where_nothing_of_it_begins_a_turn() {
 
     ask(&mut s, "a", asker.as_str(), &garden, "session_request", OLD);
     assert_eq!(refused(&mut s, &garden), "a commission of it is open");
-    assert_eq!(s.close_old("a", Some("old"), 150, 200).unwrap(), None);
-
-    ask(&mut s, "b", garden.as_str(), &asker, "session_request", OLD);
-    let said = json!({"text": "t", "parts": []});
-    s.emit("b", "b:1", EventKind::Completed, &said, Engine::New, OLD)
-        .unwrap();
-    assert!(refused(&mut s, &garden).starts_with("an answer to something"));
-    s.deliver("b:1", Engine::Old, "in its seed", 200).unwrap();
+    assert_eq!(
+        s.close_old("a", &garden, Some("old"), 150, 200).unwrap(),
+        None
+    );
 
     s.old_engine_off(false).unwrap();
     assert_eq!(
@@ -68,7 +67,10 @@ fn one_moves_asleep_only_where_nothing_of_it_begins_a_turn() {
     // Its leave and that of the others go with it, and it is listed as the sweep's.
     let other = ConversationKey::topic(100, 8);
     s.may_move(std::slice::from_ref(&other), 900).unwrap();
-    let h = s.begin_asleep(&garden, 200, 1_000).unwrap().unwrap();
+    let h = s
+        .begin_asleep(&garden, 200, 1_000, false, &[])
+        .unwrap()
+        .unwrap();
     assert!(!s.moves_now(&other, 201).unwrap());
     let moves = s.moves_by_message().unwrap();
     assert_eq!(
@@ -105,8 +107,12 @@ fn an_old_commission_is_closed_as_not_done_and_nobody_is_given_it() {
         OLD,
     );
     for _ in 0..2 {
-        assert_eq!(s.close_old("a", Some("not done"), 150, 200).unwrap(), None);
-        assert_eq!(s.close_old("done", None, 150, 200).unwrap(), None);
+        assert_eq!(
+            s.close_old("a", &garden, Some("not done"), 150, 200)
+                .unwrap(),
+            None
+        );
+        assert_eq!(s.close_old("done", &garden, None, 150, 200).unwrap(), None);
     }
     assert_eq!(
         (state(&s, "a"), state(&s, "done")),
@@ -166,11 +172,200 @@ fn what_is_not_an_old_one_of_ours_is_not_closed() {
         ("today", "it was asked since"),
         ("told", "whoever asked is still to be told something of it"),
         ("there", "it does not sleep any more"),
+        ("unknown", "it does not sleep any more"),
     ] {
-        assert_eq!(s.close_old(id, Some("x"), 150, 200).unwrap(), Some(why));
-        assert_eq!(state(&s, id), "open", "{id}");
+        let there = matches!(id, "there" | "unknown");
+        let of = if there { &asker } else { &garden };
+        let closed = s.close_old(id, of, Some("x"), 150, 200).unwrap();
+        assert_eq!(closed, Some(why), "{id}");
+        if id != "unknown" {
+            assert_eq!(state(&s, id), "open", "{id}");
+        }
     }
-    assert_eq!(s.close_old("unknown", Some("x"), 150, 200).unwrap(), None);
+    let close = |s: &mut FlagStore, id| s.close_old(id, &garden, Some("x"), 900, 200).unwrap();
+    assert_eq!(close(&mut s, "unknown"), None);
     s.old_engine_off(false).unwrap();
-    assert!(s.close_old("today", Some("x"), 900, 200).unwrap().is_some());
+    assert!(close(&mut s, "today").is_some());
+}
+
+/// Garden asked each, and each has its answer, that nobody gave it.
+fn answered(s: &mut FlagStore, garden: &ConversationKey, asker: &ConversationKey, ids: &[&str]) {
+    for id in ids {
+        ask(s, id, garden.as_str(), asker, "session_request", OLD);
+        let said = json!({"text": id, "parts": []});
+        let event = format!("{id}:1");
+        s.emit(id, &event, EventKind::Completed, &said, Engine::New, OLD)
+            .unwrap();
+    }
+}
+
+/// The receipts of what `of` asked for or answered, but of one closed unanswered.
+fn receipts(s: &FlagStore, of: &ConversationKey) -> Vec<Option<String>> {
+    let events = s.obligation_events(of).unwrap().into_iter();
+    let told = events.filter(|e| e.receipt.as_deref() != Some("swept"));
+    told.map(|e| e.receipt).collect()
+}
+
+fn flips(s: &mut FlagStore, h: &Handover) {
+    s.at_rest(&h.id, 201).unwrap();
+    s.writer_yielded(&h.id, Some(WriterEvidence::NotDeclared), 202)
+        .unwrap();
+    s.exported(&h.id, "sha256:x", 203).unwrap();
+    s.positioned(&h.id, 204).unwrap();
+    s.imported(&h.id, 205).unwrap();
+    s.verified(&h.id, true, 206).unwrap();
+}
+
+#[test]
+fn what_it_was_never_told_has_its_receipt_only_once_its_seed_is_there() {
+    let (mut s, garden, asker) = asleep();
+    answered(&mut s, &garden, &asker, &["a", "back", "first"]);
+    // One that it took back before anybody admitted it, as its own store says,
+    // and one that was admitted first.
+    s.admit_effect("first:1", Engine::Old, 150).unwrap();
+    let taken = ["back", "first"].map(String::from);
+
+    // A refusal decides nothing.
+    ask(
+        &mut s,
+        "held",
+        asker.as_str(),
+        &garden,
+        "session_request",
+        OLD,
+    );
+    let begun = s.begin_asleep(&garden, 200, 1_000, false, &taken).unwrap();
+    assert_eq!(begun.unwrap_err(), "a commission of it is open");
+    assert_eq!(
+        (receipts(&s, &asker), state(&s, "back")),
+        (vec![None; 3], "open".into())
+    );
+    s.close_old("held", &garden, Some("x"), 150, 200).unwrap();
+
+    // Nor does a move that does not happen: what it carried waits as before.
+    let h = s
+        .begin_asleep(&garden, 200, 1_000, false, &taken)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        s.moves_by_message().unwrap()[0]["carries"],
+        json!(["a:1", "first:1"])
+    );
+    let gone = Some("suppressed:request withdrawn".to_string());
+    assert_eq!(receipts(&s, &asker), [None, gone.clone(), None]);
+    s.abort(&h.id, "cut", 201).unwrap();
+    assert_eq!(receipts(&s, &asker), [None, gone.clone(), None]);
+
+    // What comes while it moves is not in its seed.
+    let h = s
+        .begin_asleep(&garden, 200, 1_000, false, &taken)
+        .unwrap()
+        .unwrap();
+    answered(&mut s, &garden, &asker, &["late"]);
+    flips(&mut s, &h);
+    s.flip(&h.id, || 207).unwrap();
+    let seed = Some("in the seed of its move".to_string());
+    assert_eq!(receipts(&s, &asker), [seed.clone(), gone, seed, None]);
+    assert_eq!(
+        (state(&s, "a"), state(&s, "back")),
+        ("returned".into(), "withdrawn".into())
+    );
+    s.release(&h.id, 208).unwrap();
+    let pending = s.pending_events(Engine::New).unwrap();
+    assert_eq!(
+        pending.iter().map(|e| &*e.event_id).collect::<Vec<_>>(),
+        ["late:1"]
+    );
+}
+
+#[test]
+fn a_withdrawal_that_settles_holds_its_move() {
+    let (mut s, garden, asker) = asleep();
+    answered(&mut s, &garden, &asker, &["a"]);
+    let w = WithdrawalIntent {
+        id: "w".into(),
+        requester: garden.clone(),
+        obligation: Some("a".into()),
+        epoch: 1,
+        handover: None,
+    };
+    s.intend_withdrawal(&w, 150).unwrap();
+    assert_eq!(
+        refused(&mut s, &garden),
+        "a withdrawal of something it asked settles"
+    );
+    s.withdraw_intended("w", 160).unwrap();
+    s.begin_asleep(&garden, 200, 1_000, false, &[])
+        .unwrap()
+        .unwrap();
+    assert!(s.moves_by_message().unwrap()[0]["carries"].is_null());
+}
+
+#[test]
+fn a_stop_that_settled_moves_with_what_waits_and_one_that_settles_holds() {
+    let telegram = EntryPoint::Telegram;
+    let words = json!({"message": {"from": {"id": 1}, "text": "hi"}});
+    let stop = json!({"message": {"from": {"id": 1}, "text": "/stop"}, "x_control": {"command": "/stop", "args": ""}});
+    let of = |command: &str| json!({"message": {"from": {"id": 1}, "text": command}, "x_control": {"command": command, "args": ""}});
+    let (human, control) = (IngressKind::Human, IngressKind::Control);
+    let beat = json!({"text": "beat"});
+    let waits = |items: &[(IngressKind, &Value)]| {
+        let (mut s, garden, asker) = asleep();
+        answered(&mut s, &garden, &asker, &["a"]);
+        for (n, (kind, payload)) in items.iter().enumerate() {
+            let at = OLD + n as u64;
+            s.journal_for_owner(&garden, telegram, *kind, &n.to_string(), payload, at)
+                .unwrap();
+        }
+        (s, garden)
+    };
+    for items in [
+        &[(control, &stop)][..],
+        &[
+            (human, &words),
+            (control, &stop),
+            (IngressKind::Return, &beat),
+        ],
+    ] {
+        let (mut s, garden) = waits(items);
+        let at = s.stopped_asleep(&garden).unwrap().unwrap().at;
+        assert_eq!(at, OLD + u64::from(items.len() > 1));
+        s.begin_asleep(&garden, 200, 1_000, false, &[])
+            .unwrap()
+            .unwrap();
+        // The Stop took back what it had asked.
+        assert_eq!(state(&s, "a"), "withdrawn");
+    }
+    for items in [
+        &[(human, &words)][..],
+        &[(control, &stop), (human, &of("/resume"))],
+        &[(control, &of("/status")), (control, &stop)],
+        &[(control, &stop), (control, &words)],
+    ] {
+        let (mut s, garden) = waits(items);
+        assert!(s.stopped_asleep(&garden).unwrap().is_none());
+        assert_eq!(refused(&mut s, &garden), "something waits in its journal");
+        assert_eq!(state(&s, "a"), "open");
+    }
+    // One that moves closed takes its words along, and no order.
+    let (mut s, garden) = waits(&[(human, &words), (human, &of("/resume"))]);
+    let begun = s.begin_asleep(&garden, 200, 1_000, true, &[]).unwrap();
+    assert_eq!(begun.unwrap_err(), "something waits in its journal");
+    let (mut s, garden) = waits(&[(human, &words)]);
+    s.begin_asleep(&garden, 200, 1_000, true, &[])
+        .unwrap()
+        .unwrap();
+    assert_eq!(state(&s, "a"), "open", "nobody took it back");
+
+    // Also with nothing left to take back.
+    let (mut s, garden, _) = asleep();
+    let w = WithdrawalIntent {
+        id: "stop".into(),
+        requester: garden.clone(),
+        obligation: None,
+        epoch: 1,
+        handover: None,
+    };
+    s.intend_withdrawal(&w, 150).unwrap();
+    assert!(refused(&mut s, &garden).starts_with("a Stop of it"));
 }

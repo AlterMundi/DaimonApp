@@ -293,16 +293,19 @@ impl Core {
 
     /// A person writes to a conversation that nobody stopped and that moved
     /// here closed ([`crate::model::StopRecord::keeps_closed`]): they read how
-    /// it opens, once for all that then waits.
+    /// it opens, once for all that then waits. Not at what waited when it
+    /// moved: nobody wrote now.
     fn tell_kept_closed(&mut self, conversation: &ConversationId, wrote: &OriginalId) {
         let conv = self.state.conversations.get(conversation);
-        let closed = conv
+        let Some(stop) = conv
             .and_then(|c| c.stop.as_ref())
-            .is_some_and(|s| matches!(s.by, Author::Module { .. }));
-        let person = |o: &Original| o.author.is_human();
-        let theirs = self.state.originals.get(wrote).is_some_and(person);
-        if closed
-            && theirs
+            .filter(|s| matches!(s.by, Author::Module { .. }))
+        else {
+            return;
+        };
+        let since = stop.at;
+        let person = |o: &Original| o.author.is_human() && o.written_at() >= since;
+        if self.state.originals.get(wrote).is_some_and(person)
             && !self
                 .queued_of(conversation)
                 .any(|o| person(o) && o.id != *wrote)
