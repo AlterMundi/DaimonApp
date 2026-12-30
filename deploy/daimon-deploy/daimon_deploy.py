@@ -1548,15 +1548,14 @@ def fleet_command(cfg, gateway, args):
         with fleet_module.fleet_lock(fleet.state_dir):
             if args.action == "check":
                 return fleet.run(only=args.body, update=False)
-            return fleet.run(only=args.body, force=args.force, tag=args.tag, dry_run=args.dry_run)
-    except fleet_module.TagRefused as error:
-        raise Refused(str(error)) from None
+            return fleet.run(only=args.body, force=args.force, dry_run=args.dry_run)
     except RuntimeError as error:
         raise Refused(str(error), EXIT_LOCKED) from None
 
 
 def trigger_fleet(cfg, out):
-    """After a serving deploy: start the fleet unit so every body follows this release."""
+    """After a serving deploy: start the fleet unit. Whether bodies are updated is its command's:
+    `fleet check` only looks and alerts, `fleet update` updates."""
     fleet = cfg.get("fleet") or {}
     if isinstance(out, dict) and out.get("serving") and fleet.get("auto") and fleet.get("bodies"):
         unit = fleet.get("unit", "daimon-deploy-fleet.service")
@@ -1576,7 +1575,7 @@ OPTIONS = {
     ("gateway", "tidy"): ("apply",), ("gateway", "rehearse"): (), ("gateway", "canary"): (),
     ("teledaimon", "status"): (), ("teledaimon", "deploy"): ("tag", "watch_minutes", "dry_run", "launch"),
     ("teledaimon", "tidy"): ("apply",),
-    ("fleet", "status"): ("body",), ("fleet", "check"): ("body",), ("fleet", "update"): ("body", "force", "tag", "dry_run"),
+    ("fleet", "status"): ("body",), ("fleet", "check"): ("body",), ("fleet", "update"): ("body", "force", "dry_run"),
 }
 
 
@@ -1587,6 +1586,9 @@ def check_options(parser, args):
         raise Refused(f"{args.component} has no {args.action}")
     dropped = [name for name, value in vars(args).items()
                if name not in ("component", "action", *reads) and value != parser.get_default(name)]
+    if args.component == "fleet" and "tag" in dropped:
+        raise Refused(f"fleet {args.action} does not take --tag: what a body gets is the release that the pool host "
+                      "serves, and no other. 'daimon-deploy fleet status' shows it, as target")
     if dropped:
         raise Refused(f"{args.component} {args.action} does not take "
                       + ", ".join("--" + name.replace("_", "-") for name in dropped))

@@ -1296,49 +1296,16 @@ class FleetCommand(unittest.TestCase):
         code, result = self.command("fleet", "update", "--body", "eko")
         self.assertEqual((code, self.fake.updated, self.outcomes(result)), (0, ["eko"], {"eko": "serving"}))
 
-    def test_a_tag_is_installed_from_its_package_after_the_pool_host_moved_on(self):
+    def test_a_tag_is_refused_with_no_call_to_any_body(self):
         fleet.package(self.releases / self.SERVING, Path(self.tmp) / "state/packages" / self.SERVING)
-        later = "gateway-2026.12.13.10"
-        _release(self.tmp, later)
-        shutil.rmtree(self.releases / self.SERVING)
-        self.fake.serving["oliva"] = later
-        code, result = self.command("fleet", "update", "--tag", self.SERVING)
-        self.assertEqual((code, self.fake.updated), (0, ["eko", "noodles"]))  # oliva is not taken back
-        self.assertEqual(self.outcomes(result), {"oliva": "newer", "eko": "serving", "noodles": "serving"})
-        self.assertEqual(self.fake.serving["eko"], self.SERVING)
-        self.assertEqual(result["alerts"]["open"], ["eko", "noodles"])  # still behind what the pool host serves
-
-    def test_the_package_of_a_tag_is_the_one_sent(self):
-        package = Path(self.tmp) / "state/packages" / self.SERVING
-        fleet.package(self.releases / self.SERVING, package)
-        _release(self.tmp, "gateway-2026.12.14.1")
-        shutil.rmtree(self.releases / self.SERVING)
-        sent = {}
-
-        def route(body, argv, stdin=None, timeout=None):
-            if argv[0] == "dd":
-                sent["kit"] = stdin
-            return 0, json.dumps({"outcome": "serving"}), ""
-        # the class as it is, not the one of setUp
-        real = fleet.Fleet.__mro__[1](self.section, self.releases, route=route)
-        self.assertEqual(real.update_body({"name": "eko"}, real.target(self.SERVING))["outcome"], "serving")
-        with tarfile.open(fileobj=io.BytesIO(sent["kit"])) as kit:
-            self.assertEqual(kit.extractfile("rel.tgz").read(), (package / "rel.tgz").read_bytes())
-            self.assertEqual(json.loads(kit.extractfile("body.json").read())["tag"], self.SERVING)
-
-    def test_a_tag_with_no_whole_package_or_no_verified_canary_is_refused(self):
-        other, package = "gateway-2026.12.12.1", Path(self.tmp) / "state/packages/gateway-2026.12.12.1"
-        for tag in (other, "", "latest", "../x"):
-            self.assertEqual(self.command("fleet", "update", "--tag", tag)[0], dd.EXIT_PRECONDITION, tag)
-        _release(self.tmp, other, canary="failed")
-        fleet.package(self.releases / other, package)
-        _release(self.tmp, "gateway-2026.12.14.1")
-        code, said = self.command("fleet", "update", "--tag", other)
-        self.assertEqual(code, dd.EXIT_PRECONDITION)
-        self.assertIn("not verified", said)
-        (package / "rel.tgz").write_bytes(b"changed")
-        self.assertIn("not the one that was made", self.command("fleet", "update", "--tag", other)[1])
-        self.assertEqual((self.fake.updated, self.asked), ([], []))
+        for action in ("update", "check", "status"):
+            for more in ((), ("--body", "eko"), ("--dry-run",)):
+                for tag in (self.SERVING, self.OLD, ""):
+                    code, said = self.command("fleet", action, "--tag", tag, *more)
+                    self.assertEqual(code, dd.EXIT_PRECONDITION, (action, more, tag))
+                    self.assertIn("the release that the pool host serves", said)
+                    self.assertIn("daimon-deploy fleet status", said)
+        self.assertEqual((self.asked, self.fake.updated, self.published, self.load.call_count), ([], [], [], 0))
 
     def test_an_unknown_body_or_a_force_for_none_is_refused(self):
         for argv in (("check", "--body", "nodles"), ("update", "--body", "eko", "--body", "nodles"), ("update", "--force")):
