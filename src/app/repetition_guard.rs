@@ -230,7 +230,7 @@ pub(super) async fn run_pending(app: &App) {
             }
             continue;
         }
-        let alerts = app.shared.config.goal_recovery.alerts.as_ref();
+        let alerts = app.shared.config.alert_service();
         let notice = notice_text(spanish(&app.shared), &trip.rule, stop_effect(&receipt));
         match app.shared.store.repetition_trip_stopped(
             &trip,
@@ -239,7 +239,10 @@ pub(super) async fn run_pending(app: &App) {
             alerts,
             Utc::now().timestamp(),
         ) {
-            Ok(_) => super::topic_publications::wake(app.shared.clone(), trip.key),
+            Ok(_) => {
+                super::topic_publications::wake(app.shared.clone(), trip.key);
+                app.shared.alerts_wakeup.notify_one();
+            }
             Err(error) => tracing::warn!(%error, "Repetition guard receipt not retained"),
         }
         if let Err(error) = app.shared.store.audit(

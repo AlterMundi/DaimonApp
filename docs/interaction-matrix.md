@@ -1054,7 +1054,7 @@ configuration error.
 - **Status and alerts.** `heartbeat status` returns `mailbox` with `state`
   (`healthy`, `untaken`, `source_unavailable`, `observation_stopped` after
   3 minutes without a read attempt, `awaiting_first_check`) and the pending,
-  untaken and taken counts. When `goal_recovery.alerts` is configured for the
+  untaken and taken counts. When `alerts.service` is configured for the
   same human, each mail that stays untaken for more than 5 minutes opens one
   `mailbox_distribution` incident through the existing Alerts outbox. The
   incident resolves when that mail is taken or its original is no longer retained.
