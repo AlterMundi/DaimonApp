@@ -65,7 +65,10 @@ all that its last session was given and answered, which it is told of. It does n
 there are copies that say different things, or that is not of codex or claude; a model or an effort that the Gateway cannot read, a model chosen for some turns only, or no model named in moves.models for that harness.
 One whose turns left no native session is none that never had a turn: it opens there too, only with a model named for that harness, and is told where
 what the Gateway keeps of those turns is. A single transcript that ends between two records cannot be told from a whole one: `last_exchange` of its
-verdict has the last thing in it and the last completed turn of the Gateway side by side, for whoever tries it first; it decides nothing (completed).
+verdict has the last thing in it and the last completed turn of the Gateway side by side, for whoever tries it first; it decides nothing (completed),
+except that one with a completed turn and no answer in its transcript has not a whole one, and stays. One that answered nothing in its last session, with
+no completed turn there, opens with what it was given and with what the Gateway kept of all its turns, and is told so. Where no turn names a session, its
+last one is the one of Codex that the Gateway has for the conversation (`continuity goals` says it); if that one cannot be read, it opens with its turns.
 
 They also move with nobody writing, when an operator starts the sweep (sweep.py). It is the same move, from the same gates, and its end differs in this: nothing
 is said in the Topic or to anybody, no turn begins, its entry is closed again, and the memory has it in `asleep` of the sueno.json, so no sleep asks it until it
@@ -868,6 +871,8 @@ class Moves:
         if last.never and not self.conf['models'].keys() & {key, harness}:
             # Nothing to go on with, and no model is named for what the owner has there: it opens like a new one, with all that those have.
             return self.host.entry['conversation']['harness'], self.t.Model(self.host.conf['model']), prepared
+        # Of one whose session nobody here can read, and no turn names: what there is of its turns is what the Gateway kept, as with one that left no session.
+        of_its_turns = {'last': last.harness, 'session': None, 'source': None, 'seed': n['seed']}
         turned = (f'the Gateway has it go on in {harness}' if last.never or last.harness == harness else f'its last turn was on {last.harness}, and the Gateway has it go on in {harness}' if last.session
                   else f'it has turns in the old engine and none left a native session, and the Gateway has it go on in {harness}')
         try:
@@ -877,8 +882,11 @@ class Moves:
         # Its entry runs on what its model runs on, and the memory, the gate and its history are of `harness`.
         if (has := model.entry['conversation']['harness']) != harness and has in KNOWN:
             raise Stays(f'{turned}, and {model.name}, which is named as the model of it (moves.models), runs on {has}')
-        if last.harness == harness:
+        whose = last.session and (other := self.of_another(key, last.session)) and f'the Gateway has that session for {other} too, and no turn says whose it is'
+        if last.harness == harness and not whose:
             return harness, model, {'last': harness, 'session': last.session, 'source': None, 'seed': None, 'same': True} if last.session else None
+        if last.harness == harness:
+            return harness, model, {**of_its_turns, 'lacks': whose}
         if n['temporary']:
             raise Stays(f'{turned}, with a model that was chosen for some turns only ({n["temporary"]} are left): /model keep or /model return in the Topic')
         if n['unread']:
@@ -892,7 +900,32 @@ class Moves:
                 args += pair
         args += [a for option in ('model', 'effort') if n[option] for a in ('--option', f'{option}={n[option]}')]
         model.entry = {**model.entry, 'adapter': {**adapter, 'args': args}}
-        return harness, model, {'last': last.harness, 'session': last.session, 'source': str(self.source(turned, last.harness, last.session)), 'seed': n['seed']} if last.session else prepared
+        if not last.session:
+            return harness, model, prepared
+        if whose:
+            return harness, model, {**of_its_turns, 'lacks': whose}
+        try:
+            source = self.source(turned, last.harness, last.session)
+        except Stays as e:
+            if self.named_by_a_turn(key, last.session):
+                raise
+            return harness, model, {**of_its_turns, 'lacks': str(e).removeprefix(f'{turned}: its history cannot be handed over whole, because ')}
+        return harness, model, {'last': last.harness, 'session': last.session, 'source': str(source), 'seed': n['seed']}
+
+    def named_by_a_turn(self, key, session):
+        """Whether a turn of it names that session. If none does, the Gateway has it from the conversation (`codex_thread_id`: the one that Codex goes on with
+        there, and `continuity goals` gives it as the last one, src/continuity.rs, native_reference)."""
+        return bool(self.host.read(self.host.conf['old_store'], 'SELECT 1 FROM turns t JOIN sessions s ON s.id = t.session_id WHERE s.chat_id = ? AND s.thread_id = ? AND t.native_thread_id = ? LIMIT 1',
+                                   *key.split(':'), session))
+
+    def of_another(self, key, session):
+        """Another conversation that the Gateway has that session for, if no turn of this one names it: then nothing says whose it is."""
+        if self.named_by_a_turn(key, session):
+            return None
+        chat, thread = key.split(':')
+        rows = self.host.read(self.host.conf['old_store'], "SELECT s.chat_id || ':' || s.thread_id FROM sessions s WHERE (s.codex_thread_id = ?1 OR EXISTS (SELECT 1 FROM turns t WHERE t.session_id = s.id"
+                              ' AND t.native_thread_id = ?1)) AND NOT (s.chat_id = ?2 AND s.thread_id = ?3) LIMIT 1', session, chat, thread)
+        return rows[0][0] if rows else None
 
     def source(self, turned, last, session):
         """The transcript of its last session. Whoever goes on elsewhere has nothing else of what was said there word for word."""
@@ -906,7 +939,9 @@ class Moves:
         return copy_of(harness, session, self.known['transcripts'].get(harness, []))
 
     def hands_over(self, crosses, out):
-        """All that was said in its last session, readable for any harness, as when an entry changes its own (daimon-entry switch-harness)."""
+        """All that was said in its last session, readable for any harness, as when an entry changes its own (daimon-entry switch-harness). One that answered
+        nothing there crosses too, with what it was given, and `kept` beside it: what it has from before is there. Not if
+        the Gateway has a completed turn of that session: then the transcript is not whole."""
         if not crosses['session']:
             return crosses
         if crosses.get('same'):
@@ -918,8 +953,13 @@ class Moves:
                 raise Stays(f'{turned}: {(done.stderr or done.stdout).strip()[-200:]}')
             if what == 'export':
                 said = json.loads(done.stdout)
-        if not said['turn_inputs'] or not said['answers']:
+        if not said['turn_inputs'] and said['answers'] or not said['answers'] and self.completed(crosses['session']):
             raise Stays(f'{turned}: its transcript has {said["turn_inputs"]} messages and {said["answers"]} answers')
+        if not said['answers']:
+            if said['turn_inputs']:
+                return {**crosses, 'to': str(out), 'inputs': said['turn_inputs'], 'answers': 0, 'last_exchange': {'transcript': said['last'], 'gateway': self.completed(crosses['session'])}}
+            out.unlink()  # nothing was said there
+            return {**crosses, 'session': None, 'lacks': 'it is there, and nothing was said in it'}
         began = time.monotonic()
         quoted, _ = self.unless_late(TRANSCRIPT, 'last', crosses['source'])
         return {**crosses, 'to': str(out), 'inputs': said['turn_inputs'], 'answers': said['answers'], 'quoted': quoted, 'spent': time.monotonic() - began,
@@ -947,13 +987,30 @@ class Moves:
 
     def completed(self, session):
         """When the last turn of that native session that the Gateway has as completed was, or None. It is told beside the last one of the transcript and
-        decides nothing: these are the times at which the Gateway wrote its row, and it has completed rows, with the session's name, of what ran nowhere
+        decides nothing where that one has an answer: these are the times at which the Gateway wrote its row, and it has completed rows, with the session's name, of what ran nowhere
         there (an answer of the new core, src/store/new_core.rs) or was noted after it ran (src/store/workflows/native_returns.rs)."""
         rows = self.host.read(self.host.conf['old_store'], "SELECT started_at, completed_at FROM turns WHERE native_thread_id = ? AND status = 'completed' ORDER BY id DESC LIMIT 1", session)
         return dict(zip(('started_at', 'completed_at'), rows[0], strict=True)) if rows else None
 
+    def history(self, key, last, crosses, name):
+        """What it gets to read of before, in files that begin with `name`: `hands_over`, and beside it, where that has no answer, all that the Gateway kept."""
+        if not crosses:
+            return crosses
+        out = name.with_name(f'{name.name}.previous.md')
+        try:
+            crosses = self.hands_over(crosses, out)
+        except Stays as e:
+            if self.named_by_a_turn(key, crosses['session']):
+                raise
+            out.unlink(missing_ok=True)
+            crosses = {**crosses, 'session': None, 'lacks': str(e)}
+        if crosses.get('same') or last.never or crosses['session'] and crosses['answers']:
+            return crosses
+        kept = self.kept(key, name.with_name(f'{name.name}.turns.md'))
+        return {**crosses, 'kept': kept['to'], 'turns': kept['turns']}
+
     def kept(self, key, out):
-        """What the Gateway keeps of the turns of one that left no native session, word for word: nothing else has it."""
+        """What the Gateway keeps of all its turns, word for word: of one that left no native session nothing else has it."""
         rows = self.host.read(self.host.conf['old_store'], 'SELECT t.id, t.started_at, t.status, t.prompt, t.assistant_text FROM turns t JOIN sessions s ON s.id = t.session_id'
                               ' WHERE s.chat_id = ? AND s.thread_id = ? ORDER BY t.id', *key.split(':'))
         self.t.private(out, '\n'.join(f'### Turn {id}, {at}, {status}\n\nIt was given:\n\n{asked}\n\n' + (f'The Gateway has as its answer:\n\n{said}\n' if said else 'It has no answer.\n')
@@ -1060,7 +1117,7 @@ class Moves:
             if self.lives(last.session):
                 raise Passes('a process of this host still has its native session')
             harness, model, crosses = self.opens(key, last)
-            v.update(harness=harness, **({'last_harness': last.harness} if crosses and last.session and not crosses.get('same') else {}), goals=[{'whose': g['whose'], 'status': g['status']} for g in goals])
+            v.update(harness=harness, **({'last_harness': last.harness} if crosses and crosses['session'] and not crosses.get('same') else {}), goals=[{'whose': g['whose'], 'status': g['status']} for g in goals])
             self.memory.takes(self.memory.read()[2], key, self.state / f'daimon-t{key.split(":")[1]}/entry.json', model.entry['being'], harness, self.conf['transcripts'].get(harness))
             # The same files that its move would have, and the same way to judge them.
             shutil.rmtree(at / 'staged', ignore_errors=True)
@@ -1070,7 +1127,7 @@ class Moves:
             v['class'] = self.report(key, at / 'staged/entry.json.next', at / 'acceptance.json', None, sessions).get('class')
             spent = 0
             if crosses:
-                crosses = self.hands_over(crosses, at / 'staged/previous.md')
+                crosses = self.history(key, last, crosses, at / 'staged/handover')
                 v['last_exchange'], spent = crosses.get('last_exchange'), crosses.get('spent', 0)  # bounded apart (READS), and no reason to stay
             self.bundle(key, reads, at / 'probe.json.gz')
             v['left'] = self.closes(at)
@@ -1219,10 +1276,7 @@ class Moves:
             self.step(r, 'goal', goals=goals)
             if goals:
                 self.t.private(at / f'handover-{id}.goals', json.dumps(self.found))
-            if crosses:
-                crosses = self.hands_over(crosses, at / f'handover-{id}.previous.md')
-            if last.session is None and not last.never:
-                crosses = {**crosses, **self.kept(key, at / f'handover-{id}.previous.md')}
+            crosses = self.history(key, last, crosses, at / f'handover-{id}')
             self.t.private(seed, self.seed(r, last, crosses and {**crosses, 'harness': harness}) + self.of_before(r, at))
             if goals:
                 if told := self.taken_off(r):  # the core that takes it tells them, at its first turn (crates/daimon-entry/src/moved.rs)
@@ -1295,14 +1349,18 @@ class Moves:
         goals = '\n\n'.join(f'Its goal ({g["whose"]}, {g["status"]}), word for word:\n\n{g["objective"]}' for g in r['goals'])
         asleep = r.get('by') == 'sweep'
         by = 'a sweep of the ones that slept: nobody wrote, and what comes to you next may come much later' if asleep else 'the message that you answer now' if r.get('person', True) else f'a commission of {Moves.askers(r["asked"])}, which you get now: its person did not write'
-        ran = (f'on the native {last.harness} session {last.session}, which is kept and nobody writes any more. ' if last.session else 'with no turn yet. ' if last.never
+        lacks = (crosses or {}).get('lacks') and not crosses.get('same')
+        ran = (f'on {last.harness}. ' if lacks else f'on the native {last.harness} session {last.session}, which is kept and nobody writes any more. ' if last.session else 'with no turn yet. ' if last.never
                else 'where none of its turns left a native session: they failed before they had one, or never began. ')
         return (f'This conversation moved to the new core by itself, at {by}. Until here it ran in the old engine, '
                 + ran + 'Its files, and what it left running outside its turns (a recording, a unit), are where they were: nothing of it was stopped or moved.\n'
                 + (Moves.of_the_same(crosses) if crosses and crosses.get('same')
                    else f'\nThe Gateway had it set to go on in {crosses["harness"]}, so from here on it runs there, and that session is not yours: you have of it the last things that were said, and no more. '
-                   f'All of what that session was given and what it answered, word for word ({crosses["inputs"]} and {crosses["answers"]}), is in {crosses["to"]}. Read there what you need before you say that something is not known or was not said.\n' if crosses and crosses['session']
-                   else f'\nWhat was written in it is not lost: what the Gateway keeps of those turns ({crosses["turns"]}), word for word, is in {crosses["to"]}. What has no answer there got none from you: '
+                   f'All of what that session was given and what it answered, word for word ({crosses["inputs"]} and {crosses["answers"]}), is in {crosses["to"]}. Read there what you need before you say that something is not known or was not said.\n' if crosses and crosses['session'] and crosses['answers']
+                   else f'\nThe Gateway had it set to go on in {crosses["harness"]}, so from here on it runs there. That session was given what is in {crosses["to"]}, word for word ({crosses["inputs"]}), and answered nothing. '
+                   f'What the Gateway keeps of all the turns of this conversation ({crosses["turns"]}), also from before that session, is in {crosses["kept"]}. What has no answer there got none from you: read both before you answer, and do not say that nothing was asked.\n' if crosses and crosses['session']
+                   else (f'\nThe transcript of the {last.harness} session {last.session}, which the Gateway has for it, is not handed over: {crosses["lacks"]}.\n' if lacks else '')
+                   + f'\nWhat was written in it is not lost: what the Gateway keeps of those turns ({crosses["turns"]}), word for word, is in {crosses["kept"]}. What has no answer there got none from you: '
                    'read it before you answer, and do not say that nothing was asked.\n' if crosses and not last.never else '')
                 + Moves.quoted((crosses or {}).get('quoted'))
                 + (f'\nWhat the Gateway had prepared for its next turn:\n\n{crosses["seed"].strip()}\n' if crosses and crosses['seed'] else '')
