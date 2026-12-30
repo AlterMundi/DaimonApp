@@ -129,14 +129,40 @@ class Learns(Kit):
         self.assertEqual(self.learns(), want)
         self.assertEqual(len(self.asked), 2, 'with nothing new the kit is not asked')
 
-    def test_one_that_moved_asleep_is_listed_and_not_enrolled_until_something_comes(self):
-        self.moves.records = lambda: [{'conversation': '100:60', 'ended': 7, 'scenario': self.how}]
-        self.how = 'asleep'
-        self.assertEqual(self.learns()[0], ['100:1', '100:62'])
-        self.assertEqual(json.loads(self.sueno.read_text())['asleep'], {'100:60': 7})
-        self.how = 'runs'
-        self.assertEqual(self.learns()[0], ['100:1', '100:62', '100:60'])
-        self.assertEqual(json.loads(self.sueno.read_text())['asleep'], {})
+    def swept(self, **more):
+        """What the mover keeps of one that the sweep moved; None: what a mover started again finds."""
+        if more:
+            r = {'id': 'm', 'conversation': '100:60', 'name': 'x', 'by': 'sweep', 'state': 'moved', 'began': 4000, 'steps': [['report', 5], ['entry', 7]], 'ended': 9, 'scenario': 'asleep', **more}
+            (self.at / 'daimon-t60/move.json').write_text(json.dumps(r))
+        self.moves.memory = Memory(self.sueno, 'somebody')
+        [r] = self.moves.records()
+        return r
+
+    def listed(self):
+        return json.loads(self.sueno.read_text())['asleep']
+
+    def test_one_that_moved_asleep_is_enrolled_when_it_wakes_and_keeps_its_key_and_its_moment(self):
+        r = self.swept(closed=False)
+        self.assertEqual((self.learns()[0], self.listed()), (['100:1', '100:62'], {'100:60': 7}))
+        # A message comes: its record gets another scenario and another `ended`.
+        self.moves.host.flag, self.moves.host.read = (None, 'flag'), lambda path, text, *args: [(1, 'd', 0)] if 'FROM journal' in text else []
+        self.moves.t.private = lambda path, text: path.write_text(text)
+        self.assertTrue(self.moves.roused(r, {'at': 1}))
+        after = self.swept()
+        self.assertEqual((after['scenario'], after['ended'] > 9), ('runs', True))
+        for look in ('it woke', 'a second look', 'the mover started again'):
+            self.assertEqual((self.learns()[0], self.listed()), (['100:1', '100:62', '100:60'], {'100:60': 7}), look)
+            self.swept()
+        self.assertEqual(len(self.asked), 2, 'the kit is asked once for each of the two that were enrolled')
+        self.swept(scenario='passed', ended=99)
+        self.learns()
+        self.assertEqual(self.listed(), {'100:60': 7})
+
+    def test_a_move_of_the_sweep_that_is_undone_leaves_no_key(self):
+        for how in ({'state': 'moving', 'scenario': None}, {'state': 'aborted', 'scenario': None}, {'by': 'message', 'scenario': 'passed'}):
+            self.swept(**how)
+            self.learns()
+            self.assertEqual(self.listed() if 'asleep' in json.loads(self.sueno.read_text()) else {}, {}, how)
 
     def test_one_that_is_left_out_later_is_not_asked_any_more(self):
         self.learns()

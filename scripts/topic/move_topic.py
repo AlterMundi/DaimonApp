@@ -65,7 +65,7 @@ what the Gateway keeps of those turns is. A single transcript that ends between 
 verdict has the last thing in it and the last completed turn of the Gateway side by side, for whoever tries it first; it decides nothing (completed).
 
 They also move with nobody writing, when an operator starts the sweep (sweep.py). It is the same move, from the same gates, and its end differs in this: nothing
-is said in the Topic or to anybody, no turn begins, its entry is closed again, and the memory has it as asleep (`asleep` of the sueno.json), so no
+is said in the Topic or to anybody, no turn begins, its entry is closed again, and the memory has it in `asleep` of the sueno.json and not in its profile, so no
 sleep asks it. Its scenario is the first thing that comes to it, whenever that is.
 
 The move has five minutes, whoever stops: after them the store ends it by itself, and the old engine answers. Each step is written in
@@ -294,7 +294,8 @@ class Memory:
 
     def lists(self, name, value):
         """The kit knows them from its own file: `not_harvested`, so that a sleep does not read what they lived before either, and `asleep`, the
-        ones that moved with nobody writing: no sleep asks them, and another body reads what they lived."""
+        ones that moved with nobody writing, and when. One that is there and not in the profile is asleep: no sleep asks it, and another body reads what it
+        lived. One that is in both woke, and is asked from then on."""
         before = self.sueno.read_text()
         sueno = json.loads(before)
         if sueno.get(name, {}) != value:
@@ -385,11 +386,13 @@ class Moves:
         if self.conf is None:
             return
         out, new = self.conf.get('not_harvested', {}), None
-        # One that the sweep moved, until something comes to it: a question of the memory would be its first turn.
-        asleep = {r['conversation']: r['ended'] for r in self.records() if r.get('scenario') == 'asleep'}
+        # Every one that the sweep moved, also once it woke: with its key gone, one that slept and woke between two looks of the kit would lose its moment unseen.
+        swept = [r for r in self.records() if r.get('by') == 'sweep' and r['state'] == 'moved']
+        # Until something comes to it, it is not enrolled: a question of the memory would be its first turn.
+        asleep = {r['conversation'] for r in swept if r['scenario'] == 'asleep'}
         try:
             self.memory.lists('not_harvested', {key: str(why) for key, why in out.items() if str(why).strip()})
-            self.memory.lists('asleep', asleep)
+            self.memory.lists('asleep', {r['conversation']: self.moment(r) for r in swept})
         except (OSError, ValueError) as e:
             self.host.troubles.append(f'the memory\'s harvest does not know which Topics it leaves out: {e}'[:300])
         for key, at in sorted(self.host.entries().items()):
@@ -418,6 +421,12 @@ class Moves:
                 print(f'{at.name.removeprefix("daimon-")}: enrolled in the memory')
             except (Stays, OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError) as e:
                 self.host.troubles.append(f'{at.name.removeprefix("daimon-")} is not in the memory\'s harvest: {e}'[:300])
+
+    @staticmethod
+    def moment(r):
+        """When it moved, in seconds: just before its entry started, so before any turn of it here, also one of a message that came meanwhile. It is written once:
+        nothing that comes to it later changes it, unlike `ended`."""
+        return next((t for what, t in r['steps'] if what == 'entry'), r['began'] // 1000)
 
     # ---- which ones ----------------------------------------------------
 

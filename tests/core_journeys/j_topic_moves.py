@@ -155,7 +155,7 @@ V46. with the old engine off an operator starts the sweep: refused with no ports
     twenty more. Then the Topics that sleep move with nobody writing, one that stays closed too:
     no turn begins anywhere, nobody reads anything, their entries are closed, and what others had
     asked of them is closed as not done in both stores, with its words in the seed and in the
-    report. The memory has them as asleep and asks none. The first message of one has its answer,
+    report. The memory has them as asleep and asks none; awake, they are enrolled and their keys stay as they were. The first message of one has its answer,
     with its history; its person reads the goal that was taken off and the words of theirs that
     had no answer, once, whether the daimon says it or not. The closed one says that it is, and
     opens at /resume.
@@ -2002,7 +2002,8 @@ def v46():
         x.j.admit('/resume', topic=62)
         wait('it opens at /resume and answers', lambda: posts(x, 62, 'the meadow is here'), 150)
         wait('its scenario', lambda: move_of(h, 62)['scenario'] == 'passed', 90)
-        wait('they are enrolled', lambda: all(f'daimon-t{t}' in h.profile.read_text() for t in (60, 61, 62)) and not json.loads(h.sueno.read_text())['asleep'], 60)
+        wait('they are enrolled', lambda: all(f'daimon-t{t}' in h.profile.read_text() for t in (60, 61, 62)), 60)
+        assert json.loads(h.sueno.read_text())['asleep'] == sueno['asleep'], 'their keys stay, with their moments'
         native = [json.loads(p.read_text()) for p in (h.state / 'daimon-t60/core/adapter').glob('native-*.json')]
         inputs = [i for n in native for i in n['history']]
         counts = {'answers': [len(posts(x, 60, 'the word is tamarind')), len(posts(x, 61, 'taken off')), len(posts(x, 62, 'the meadow is here'))], 'goal': [''.join(posts(x, t)).count(g) for t, g in ((60, 'Plant every tree'), (61, 'Prune the plum'))],

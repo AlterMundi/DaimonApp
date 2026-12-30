@@ -2062,8 +2062,9 @@ person is owed: the goal that was taken off, and their words with no answer. The
 `sweep status` gives counts and no names. `sweep report` writes all of it in a file of the owner: the topics by reason, what each person is owed, the closed commissions, and the ones
 that somebody has to answer.
 
-One of `moves.stay` moves closed, held as by a Stop (`StopRecord`): what its person writes is kept, and they read that it is closed until they send `/resume`. The memory has the ones
-that moved asleep in `asleep` of `sueno.json`, and no sleep asks them; each is enrolled when something comes to it.
+One of `moves.stay` moves closed, held as by a Stop (`StopRecord`): what its person writes is kept, and they read that it is closed until they send `/resume`. `asleep` of `sueno.json`
+has every one that the sweep moved, with the moment (epoch seconds) just before its first turn there could begin. One that is there and not in the harvest's profile is asleep, and no
+sleep asks it. When something comes to it it is enrolled; its key and its moment stay, so one in both woke and is asked from that moment on. A move that is undone leaves no key.
 
 **One opened while the new core takes none.** With `old_engine_off` and `new_topic_door`, a topic that a person opens while the
 report of its class is not valid, or while nobody opens entries, is held as one that sleeps: what they write waits in the journal,

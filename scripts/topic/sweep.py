@@ -358,8 +358,7 @@ class Sweep:
     def turns(self, r):
         """The turns that began in it since it moved."""
         core = self.t.STATE / f'daimon-t{r["conversation"].split(":")[1]}/core/core.sqlite'
-        began = next((t for what, t in r['steps'] if what == 'entry'), r['ended'])
-        return self.host.read(core, "SELECT count(*) FROM docs WHERE kind = 'turn' AND json_extract(body, '$.started_at') >= ?", began * 1000)[0][0]
+        return self.host.read(core, "SELECT count(*) FROM docs WHERE kind = 'turn' AND json_extract(body, '$.started_at') >= ?", self.moves.moment(r) * 1000)[0][0]
 
     def report(self):
         """All of it, for the ones who answer for each part. (where it is)"""
