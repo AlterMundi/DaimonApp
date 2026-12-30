@@ -1078,9 +1078,11 @@ impl Store {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         super::routed_portable::recover_on(&tx, &self.instance_id, recover_resident)?;
-        if recover_resident {
-            super::portable_rollout::preserve_restart_queue_on(&tx, &self.instance_id)?;
-        }
+        super::portable_rollout::preserve_restart_queue_on(
+            &tx,
+            &self.instance_id,
+            recover_resident,
+        )?;
         super::rollout_continuation::mark_restart_cuts_on(
             &tx,
             &self.instance_id,
