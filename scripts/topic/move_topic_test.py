@@ -1,6 +1,7 @@
 """move_topic.py without a host: the enrolment in the memory, the goals, which ones get leave, and when one that moved is well.
 The move itself is tests/core_journeys/j_topic_moves.py."""
 import contextlib
+import importlib.util
 import io
 import itertools
 import json
@@ -9,6 +10,7 @@ import pathlib
 import signal
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -17,6 +19,9 @@ from unittest import mock
 import move_topic
 import open_topic
 from move_topic import Last, Memory, Moves, Stays
+
+sys.path.insert(0, str(move_topic.TRANSCRIPT.parent))
+import core_native_transcript  # noqa: E402
 
 KEY = '100:60'
 REPO = pathlib.Path(__file__).resolve().parents[2]
@@ -1155,7 +1160,7 @@ class Which(unittest.TestCase):
 
     @staticmethod
     def said(role, at, *parts, stop='end_turn', **more):
-        message = {'role': role, 'content': [{'type': 'text', 'text': p} for p in parts], **({'id': f'm{at}', 'stop_reason': stop} if role == 'assistant' else {})}
+        message = {'role': role, 'content': [{'type': 'text', 'text': p} for p in parts], **({'id': f'm{at}', 'model': 'fixture-model', 'stop_reason': stop} if role == 'assistant' else {})}
         return json.dumps({'type': role, 'sessionId': NATIVE, 'timestamp': f'2026-12-28T{at}Z', 'message': message, **more}) + '\n'
 
     def goes_on(self, text, session=NATIVE, last='claude', name='project/{}.jsonl'):
@@ -1194,8 +1199,8 @@ class Which(unittest.TestCase):
 
     def test_one_message_is_one_answer_in_as_many_parts_and_rows_as_it_has(self):
         turn, said, quote, known = self.answered(), self.said, self.quote, self.KNOWN
-        # Also when a row is there twice.
-        rows = said('assistant', '11:00:00', 'In ', stop=None, uuid='a') * 2 + said('assistant', '11:00:00', 'two ', 'parts.', uuid='b')
+        # Also when a row is there twice. A row that does not say itself that it ends the turn is none of it, as in CompleteReplies.
+        rows = said('assistant', '11:00:00', 'I think', stop=None, uuid='c') + said('assistant', '11:00:00', 'In ', uuid='a') * 2 + said('assistant', '11:00:00', 'two ', 'parts.', uuid='b')
         self.assertTrue(self.goes_on(turn + rows)[0].endswith(quote(known, ('11:00:00', 'In two parts.'))))
 
     def test_an_error_of_the_api_a_subagent_a_summary_and_progress_are_not_quoted(self):
@@ -1204,6 +1209,62 @@ class Which(unittest.TestCase):
         other = (said('assistant', '11:00:01', 'API Error: limit', isApiErrorMessage=True, error='rate_limit') + said('assistant', '11:00:02', 'of a subagent', isSidechain=True)
                  + said('assistant', '11:00:03', 'meta', isMeta=True) + said('assistant', '11:00:04', 'a summary', isCompactSummary=True) + said('assistant', '11:00:05', 'half', stop=None))
         self.assertTrue(self.goes_on(turn + other)[0].endswith(quote(known)))
+
+    def test_what_claude_code_wrote_itself_with_no_flag_takes_no_place_among_the_answers_on_either_way(self):
+        genuine = [(f'12:00:0{n}', f'word {n}') for n in range(6)]
+        text = self.answered() + ''.join(self.said('assistant', *a) for a in genuine)
+        row = json.loads(self.said('assistant', '12:00:09', 'API Error: overloaded'))
+        row['message']['model'] = '<synthetic>'
+        _, same = self.goes_on(text + json.dumps(row) + '\n')
+        source = self.at / f'native-claude/project/{NATIVE}.jsonl'
+        for way in ('same', 'another'):
+            with self.subTest(way):
+                crosses = same if way == 'same' else self.moves.hands_over({'last': 'claude', 'session': NATIVE, 'source': str(source), 'seed': None}, self.out)
+                self.assertIn('API Error: overloaded', self.out.read_text())
+                self.assertEqual([a['text'] for a in crosses['quoted']], [t for _, t in genuine])
+                self.out.unlink()
+
+    def test_what_the_row_does_not_say_is_not_a_yes(self):
+        turn = self.answered()
+        for at, lacks in (('12:00:01', 'model'), ('12:00:02', 'stop_reason')):
+            row = json.loads(self.said('assistant', at, f'no {lacks}'))
+            del row['message'][lacks]
+            turn += json.dumps(row) + '\n'
+        self.assertTrue(self.goes_on(turn)[0].endswith(self.quote(self.KNOWN)))
+
+    def test_the_cases_of_the_adapter_for_its_complete_replies_have_the_same_yes_or_no_here(self):
+        """The tests of the adapter are run as they are, and every row that they show to CompleteReplies is shown to `finals`, also of a case that is added.
+        Its rows leave the model out, which none in a transcript does: they get a name, and without it are a no here."""
+        path = REPO / 'adapters/claude/code-mode-worker-test.py'
+        spec = importlib.util.spec_from_file_location('adapter_tests', path)
+        theirs = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(theirs)
+        load, shown = theirs.load_console, []
+
+        def console():
+            module = load()
+
+            class Shown(module.CompleteReplies):
+                def observe(self, row, native):
+                    before = self.candidate
+                    out = super().observe(row, native)
+                    shown.append((row, native, self.candidate is not before and self.candidate == (row['uuid'], module.text_of(row).strip())))
+                    return out
+            module.CompleteReplies = Shown
+            return module
+        theirs.load_console = console
+        for test in unittest.TestLoader().loadTestsFromTestCase(theirs.CompleteRepliesInsideATurn):
+            result, before = unittest.TestResult(), len(shown)
+            test.run(result)
+            self.assertTrue(result.wasSuccessful() or len(shown) == before, result.failures + result.errors)  # one that shows it nothing is not of this
+        self.assertEqual({yes for *_, yes in shown}, {True, False}, 'it has both, or this says nothing')
+        for row, native, yes in shown:
+            with self.subTest(row=row['message'], more=sorted(row)):
+                self.assertEqual(row['sessionId'], native, 'of another session: a transcript is of one, and nothing here can tell; say it if the adapter has such a case')
+                named = {**row, 'message': {'model': 'fixture-model', **row['message']}}
+                self.assertEqual(bool([t for _, t in core_native_transcript.finals([named]) if t.strip()]), yes)
+                if 'model' not in row['message']:
+                    self.assertEqual(core_native_transcript.finals([row]), [])
 
     def test_what_is_quoted_is_bounded_and_is_what_a_seed_file_may_have(self):
         turn, said, quote, known = self.answered(), self.said, self.quote, self.KNOWN

@@ -186,26 +186,33 @@ def verify(source, out):
     return report
 
 
+def is_answer(r):
+    """Whether a Claude Code row says of itself all that makes it a complete answer: of the conversation itself, by a model that it names, the end of
+    a turn, and with no mark of an error. The same yes or no as CompleteReplies (adapters/claude/console-worker.py), except that a row that names no
+    model is a no: move_topic_test.py runs the cases of that one through this one."""
+    message = r.get('message') or {}
+    model = message.get('model')
+    return (r.get('type') == 'assistant' and not any(r.get(k) for k in ('isSidechain', 'isMeta', 'isCompactSummary'))
+            and isinstance(model, str) and model.strip() not in ('', '<synthetic>')  # Claude Code signs what it writes itself with that
+            and message.get('stop_reason') == 'end_turn' and not r.get('error') and not r.get('isApiErrorMessage'))
+
+
 def finals(rows):
-    """[(when, text)] of the complete messages that end a turn, in order. Only what the source says plainly: a message of several rows or parts is
-    one, joined as the harness itself joins them; progress, errors of the API and what is not of the conversation itself are none."""
+    """[(when, text)] of the complete answers, in order: only what the source affirms. The rows of one message are one, joined as the harness joins its parts."""
     if any('payload' in r for r in rows[:5]):
         return [(r.get('timestamp'), ''.join(c.get('text') or '' for c in p.get('content') or [] if isinstance(c, dict)))
                 for r in rows if r.get('type') == 'response_item' and (p := r.get('payload') or {}).get('type') == 'message'
                 and p.get('role') == 'assistant' and p.get('phase') == 'final_answer']
     said, seen = {}, set()
     for i, r in enumerate(rows):
-        if r.get('type') != 'assistant' or any(r.get(k) for k in ('isSidechain', 'isMeta', 'isCompactSummary', 'isApiErrorMessage', 'error')) or r.get('uuid', i) in seen:
+        if not is_answer(r) or r.get('uuid', i) in seen:
             continue
         seen.add(r.get('uuid', i))
-        message = r.get('message') or {}
-        parts = message.get('content') or []
-        parts = [parts] if isinstance(parts, str) else [p.get('text') or '' for p in parts if isinstance(p, dict) and p.get('type') == 'text']
-        one = said.setdefault(message.get('id') or i, {'parts': [], 'ends': False})
-        one['parts'] += parts
-        one['at'] = r.get('timestamp')
-        one['ends'] |= message.get('stop_reason') == 'end_turn'
-    return [(one['at'], ''.join(one['parts'])) for one in said.values() if one['ends']]
+        parts = r['message'].get('content') or []
+        text = parts if isinstance(parts, str) else ''.join(p.get('text') or '' for p in parts if isinstance(p, dict) and p.get('type') == 'text')
+        _, before = said.get(key := r['message'].get('id') or i, (None, ''))
+        said[key] = (r.get('timestamp'), before + text)
+    return list(said.values())
 
 
 def last(source):
