@@ -317,7 +317,7 @@ async fn the_conversations_keep_what_is_not_known() {
 
 #[tokio::test]
 async fn an_app_knows_whose_it_is_without_naming_them() {
-    let said = |client: Value| {
+    let said = |client: serde_json::Value| {
         json!({"schema": "daimon.gateway-client/v1", "api": 1, "client": client, "operations": {},
             "home_publisher": {"credential": "HomePublisher", "operations": {}, "surfaces": []}})
         .to_string()
