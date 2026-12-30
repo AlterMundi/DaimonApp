@@ -482,10 +482,11 @@ class Receiving(unittest.TestCase):
         self.assertIn('recargá el crédito', human)
         self.assertNotIn(self.projection['summary'], human)
         # A body its holders retired says so to the person, with one critical incident and no route of its own.
-        retired = dict(value, incident_id='we-retired-1', resource_ref='matrix_body', phase='we_pull', severity='critical',
-                       problem_code='embodiment_retired')
+        retired = dict(value, incident_id='we-retired-1', producer_id='dmk-memory', resource_ref='memory',
+                       phase='embodiment_retired', severity='critical', problem_code='service_unavailable')
         self.assertTrue(load_notices('es').notify_human(retired))
         self.assertIn('Este cuerpo mío fue dado de baja', load_notices('es').render(retired))
+        self.assertIn('la firma que uso', load_notices('es').render(retired))
         self.assertIn('This body of mine was retired', load_notices('en').render(retired))
         # Unknown languages fall back to the lexicon default, never to code.
         self.assertEqual(load_notices('xx').language, 'en')
