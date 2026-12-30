@@ -200,6 +200,11 @@ pub(crate) fn obligation(
 /// asked (#1728): it has none here.
 pub(crate) const NEW_ENGINE: &str = "engine:new";
 
+/// How a log says who owns a conversation.
+fn named(owner: Option<Engine>) -> &'static str {
+    owner.map_or("nobody", Engine::as_str)
+}
+
 pub(crate) fn key(k: SessionKey) -> ConversationKey {
     ConversationKey::topic(k.chat_id, k.thread_id)
 }
@@ -300,7 +305,7 @@ impl EngineFlag {
     /// engine is switched off.
     pub(crate) fn new_core_serves(&self) -> Result<bool> {
         let owners = self.with(|s| s.owners())?.unwrap_or_default();
-        Ok(self.off || owners.iter().any(|(_, o)| o.engine == Engine::New))
+        Ok(self.off || owners.iter().any(|(_, o)| o.engine == Some(Engine::New)))
     }
 
     /// Whether requests across engines are taken (`cross_engine`).
@@ -308,11 +313,12 @@ impl EngineFlag {
         self.cross_engine
     }
 
-    /// True when another engine owns the conversation (its record names it).
+    /// True when another engine owns the conversation (its record names it):
+    /// never one that sleeps, which is nobody's.
     pub(crate) fn foreign(&self, k: SessionKey) -> Result<bool> {
         Ok(self
             .with(|s| s.owner(&key(k)))?
-            .is_some_and(|o| o.engine != Engine::Old))
+            .is_some_and(|o| o.engine == Some(Engine::New)))
     }
 
     /// True when a request from this engine to the conversation must be
@@ -339,7 +345,7 @@ impl EngineFlag {
         }) else {
             return Ok(None);
         };
-        if owner.engine == Engine::Old {
+        if owner.engine != Some(Engine::New) {
             return Ok(None);
         }
         // One moved by hand has its own entry, with a door or with none; one
@@ -368,7 +374,8 @@ impl EngineFlag {
     /// Whether a topic the paired human opens is the new engine's: with the
     /// switch, while somebody opens the entries of those topics, and once the
     /// acceptance report of their class is valid: it is never born with less
-    /// than here. Otherwise it is this engine's, and served.
+    /// than here. Otherwise it is this engine's, and served; or, with this
+    /// engine switched off, held as one that sleeps ([`Self::born_late`]).
     pub(crate) fn takes_new_topics(&self) -> Result<bool> {
         let takes =
             |s: &mut FlagStore| Ok(s.opener_works(now())? && s.common_topic_accepted(now())?);
@@ -383,6 +390,18 @@ impl EngineFlag {
             s.register_conversation(&key(k), name, now())
         })?;
         Ok(())
+    }
+
+    /// [`Self::born_there`] of one that was opened while the new engine did not
+    /// take it, with this engine switched off: what waits there goes with it.
+    /// False when this engine served anything of it, a move of it began, or the
+    /// person stopped it meanwhile.
+    pub(crate) fn born_late(&self, k: SessionKey, human: i64, name: &str) -> Result<bool> {
+        let id = key(k);
+        let born = |s: &mut FlagStore| {
+            Ok(s.old_history(&id) == Ok(0) && s.assign_held(&id, human, name, now())?)
+        };
+        Ok(self.off && self.with(born)?.unwrap_or(false))
     }
 
     /// The topics born on the new engine, with their names.
@@ -552,7 +571,7 @@ impl EngineFlag {
                 handover,
                 duplicate,
             }) => {
-                tracing::info!(conversation = %key(k), seq, %owner, handover, duplicate, entry = entry.as_str(),
+                tracing::info!(conversation = %key(k), seq, owner = named(owner), handover, duplicate, entry = entry.as_str(),
                     "Ingress journaled for the conversation's owning engine");
                 Route::Journaled
             }
@@ -693,8 +712,8 @@ impl EngineFlag {
     pub(crate) fn stood(&self, k: SessionKey, from: i64, to: i64) -> Option<i64> {
         let at = |ms: i64| u64::try_from(ms).unwrap_or(0);
         let stood = self.with(|s| match s.owner(&key(k))?.engine {
-            Engine::New => s.paused_ms(&key(k), at(from), at(to)),
-            Engine::Old => Ok(0),
+            Some(Engine::New) => s.paused_ms(&key(k), at(from), at(to)),
+            Some(Engine::Old) | None => Ok(0),
         });
         i64::try_from(stood.ok()?.unwrap_or(0)).ok()
     }
@@ -734,7 +753,7 @@ impl EngineFlag {
         Ok(match admission {
             Admission::Direct { id, .. } => Route::Here(Some(id)),
             Admission::Journaled { seq, owner, .. } => {
-                tracing::info!(conversation = %key(k), seq, %owner, entry = entry.as_str(),
+                tracing::info!(conversation = %key(k), seq, owner = named(owner), entry = entry.as_str(),
                     "Stop journaled for the conversation's owning engine");
                 Route::Journaled
             }
@@ -763,7 +782,8 @@ impl EngineFlag {
     }
 
     /// The conversation's ownership when the flag applies to it: whether
-    /// this engine owns it, and the ownership epoch (the owner record's
+    /// this engine keeps it (one that sleeps too, though it writes nothing
+    /// there: [`EngineFlag::try_direct`] refuses it), and the ownership epoch (the owner record's
     /// revision, incremented by every committed flip). `None` when the flag
     /// is inert for it (no store, not opted in, never moved).
     pub(crate) fn ownership(&self, k: SessionKey) -> Result<Option<(bool, u64)>> {
@@ -772,7 +792,7 @@ impl EngineFlag {
         }
         Ok(self
             .with(|s| s.owner(&key(k)))?
-            .map(|o| (o.engine == Engine::Old, o.revision)))
+            .map(|o| (o.kept_by() == Engine::Old, o.revision)))
     }
 
     /// True when a handover of the conversation is in progress (begun, not
@@ -791,7 +811,7 @@ impl EngineFlag {
     pub(crate) fn owns(&self, k: SessionKey) -> Result<bool> {
         Ok(self
             .with(|s| s.owner(&key(k)))?
-            .is_none_or(|o| o.engine == Engine::Old))
+            .is_none_or(|o| o.engine == Some(Engine::Old)))
     }
 
     /// Items this engine reserved and did not confirm applied (a crash

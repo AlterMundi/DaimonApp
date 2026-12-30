@@ -11,9 +11,15 @@ enabled = true
 interval_seconds = 60
 batch_size = 4
 
-# Optional sustained-incident producer, using its own scoped Alerts grant.
+# What goes wrong here is told by a loop of its own, whether goal recovery is on
+# or not. Without this section it keeps goal recovery's interval.
+# [alerts]
+# interval_seconds = 60
+
+# Optional incident producer, using its own scoped Alerts grant.
 # No credentials in argv; the supplied finite adapter reads a private config.
-# [goal_recovery.alerts]
+# An installed [goal_recovery.alerts] is still read; configure one of the two.
+# [alerts.service]
 # command = ["python3", "/path/to/telecodex/scripts/goal_recovery_alerts.py", "--config", "/private/goal-recovery-alerts.json"]
 # human_id = 100 # Fictional; select this receiver's actual authorized human.
 # producer_id = "goal-recovery"

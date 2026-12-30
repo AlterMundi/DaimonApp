@@ -617,12 +617,15 @@ pub(crate) fn incoming(
     loop {
         let (owner, h) = state(flag, key)?;
         let Some(h) = h else {
-            if owner.engine == Engine::New {
+            if owner.engine == Some(Engine::New) {
                 return Ok(Held::Serve);
             }
             return Ok(Held::Aborted(format!(
-                "no handover of {key} to the new core is in progress (aborted, expired or recovered); it stays on the {} engine",
-                owner.engine
+                "no handover of {key} to the new core is in progress (aborted, expired or recovered); it stays {}",
+                match owner.engine {
+                    Some(engine) => format!("on the {engine} engine"),
+                    None => "asleep".into(),
+                }
             )));
         };
         if h.to != Engine::New {
@@ -886,7 +889,7 @@ mod tests {
             let key = ConversationKey::new(KEY);
             ok(activate(&mut core, &ConversationId::new(KEY)));
             let owner = ok(ok(flag.with(|s| s.owner(&key)).ok_or("poisoned")));
-            assert_eq!((owner.engine, owner.revision), (Engine::New, 1));
+            assert_eq!((owner.engine, owner.revision), (Some(Engine::New), 1));
             assert!(ok(ok(flag.with(|s| s.handover(&key)).ok_or("poisoned"))).is_none());
             assert!(!core.is_retired(&ConversationId::new(KEY), LOCAL));
             let view = core.observe();
@@ -1292,7 +1295,7 @@ mod tests {
                 "{held:?}"
             );
             let owner = ok(ok(flag.with(|s| s.owner(&key)).ok_or("poisoned")));
-            assert_eq!(owner.engine, Engine::Old);
+            assert_eq!(owner.engine, Some(Engine::Old));
             assert!(ok(ok(flag.with(|s| s.handover(&key)).ok_or("poisoned"))).is_none());
         }
     }
@@ -1397,7 +1400,7 @@ mod tests {
                 Held::Aborted(why) => assert!(!flipped && !why.contains("unreadable"), "{why}"),
             }
             let owner = ok(ok(flag.with(|s| s.owner(&key)).ok_or("poisoned")));
-            assert_eq!(owner.engine == Engine::New, flipped);
+            assert_eq!(owner.engine == Some(Engine::New), flipped);
             assert!(ok(ok(flag.with(|s| s.handover(&key)).ok_or("poisoned"))).is_none());
         }
     }
@@ -1516,7 +1519,7 @@ mod tests {
         let held = r.run(&mut core, &flag);
         assert!(matches!(held, Held::Aborted(_)), "{held:?}");
         let owner = ok(ok(flag.with(|s| s.owner(&key)).ok_or("poisoned")));
-        assert_eq!((owner.engine, owner.revision), (Engine::Old, 0));
+        assert_eq!((owner.engine, owner.revision), (Some(Engine::Old), 0));
         assert!(
             core.is_retired(&ConversationId::new(KEY), LOCAL),
             "the copy runs here"
@@ -1568,6 +1571,6 @@ mod tests {
         let owner = ok(ok(flag
             .with(|s| s.owner(&ConversationKey::new(KEY)))
             .ok_or("poisoned")));
-        assert_eq!(owner.engine, Engine::Old);
+        assert_eq!(owner.engine, Some(Engine::Old));
     }
 }

@@ -2922,6 +2922,34 @@ impl Store {
         open_requests_on(&conn, caller)
     }
 
+    /// A request that waited here for a topic of the new core to open, which a
+    /// restart of this Gateway marked as unsent, waits for its door again. The
+    /// door takes each request once. Not a scheduled one, one from before a Stop
+    /// of the human, nor what crosses by itself (`moved_requests`).
+    pub(crate) fn requeue_for_door(&self, instruction: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn.execute(
+            "UPDATE interaction_instructions
+             SET phase='queued',doc=json_set(doc,'$.phase','queued'),instance_id=?2
+             WHERE id=?1 AND phase='retained_unsent' AND instance_id!=?2
+               AND json_extract(doc,'$.local_turn') IS NULL
+               AND json_extract(doc,'$.native_turn') IS NULL
+               AND json_extract(doc,'$.native_muse_command_id') IS NULL
+               AND NOT coalesce(json_extract(doc,'$.native_input_accepted'),0)
+               AND json_type(doc,'$.moved') IS NULL
+               AND EXISTS(SELECT 1 FROM interaction_session_requests c
+                          WHERE c.target_instruction=?1 AND c.phase='requested'
+                            AND json_type(c.doc,'$.hold') IS NULL
+                            AND json_extract(c.doc,'$.epoch')=coalesce(
+                                (SELECT value FROM bot_state
+                                 WHERE key='stop_admission_epoch:'||c.human_id),'initial'))
+               AND EXISTS(SELECT 1 FROM sessions s JOIN bot_state b
+                            ON b.key='engine_flag_born:'||s.chat_id||':'||s.thread_id
+                          WHERE s.id=session_id)",
+            params![instruction, self.instance_id],
+        )? == 1)
+    }
+
     /// The open requests that a Topic left when it moved to the new core by
     /// itself, oldest first: marked by the closing act, of the current
     /// admission epoch (a Stop of the human since then withdrew the others).
@@ -5232,6 +5260,71 @@ mod tests {
             after["edges"][0]["receipts"]["canonical_result"],
             before["edges"][0]["receipts"]["canonical_result"]
         );
+    }
+
+    #[test]
+    fn what_waits_for_a_topic_of_the_new_core_is_queued_again_after_a_restart() {
+        use crate::interaction::TransportPhase as P;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults).unwrap();
+        let caller = setup(&store, 7);
+        let [born, other] = [8, 9].map(|topic| setup(&store, topic).key);
+        let p = parent(&store, &caller);
+        let ask = |key: &str, target, text| {
+            store
+                .interaction_session_request(
+                    caller.key,
+                    100,
+                    "native-7",
+                    "parent-turn",
+                    &p.id,
+                    key,
+                    target,
+                    text,
+                    &Default::default(),
+                )
+                .unwrap()
+        };
+        let (_, waits, _) = ask("waits", born, "Cut the grass");
+        let (withdrawn, gone, _) = ask("withdrawn", born, "Water it");
+        let (_, elsewhere, _) = ask("elsewhere", other, "Paint it");
+        let (_, stopped, _) = ask("stopped", born, "Trim it");
+        (store.conn.lock().unwrap())
+            .execute(
+                "INSERT INTO bot_state(key,value) VALUES('engine_flag_born:100:8','1')",
+                [],
+            )
+            .unwrap();
+        assert!(!store.requeue_for_door(&waits.id).unwrap());
+        drop(store);
+
+        let store = Store::open(file.path(), &[100], &defaults).unwrap();
+        store
+            .engine_flag_reconcile_requests(&[], std::slice::from_ref(&withdrawn.id))
+            .unwrap();
+        let phase = |id: &str| {
+            store
+                .interaction_instruction(id, 100)
+                .unwrap()
+                .unwrap()
+                .phase
+        };
+        assert_eq!(phase(&waits.id), P::RetainedUnsent);
+        let again =
+            [&waits, &waits, &gone, &elsewhere].map(|i| store.requeue_for_door(&i.id).unwrap());
+        assert_eq!(again, [true, false, false, false]);
+        assert_eq!(phase(&waits.id), P::Queued);
+        assert_eq!(phase(&elsewhere.id), P::RetainedUnsent);
+        // The human stopped everything since.
+        (store.conn.lock().unwrap())
+            .execute(
+                "INSERT OR REPLACE INTO bot_state(key,value) VALUES('stop_admission_epoch:100','later')",
+                [],
+            )
+            .unwrap();
+        assert!(!store.requeue_for_door(&stopped.id).unwrap());
+        assert_eq!(phase(&stopped.id), P::RetainedUnsent);
     }
 
     #[test]
