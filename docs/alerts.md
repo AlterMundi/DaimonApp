@@ -145,8 +145,10 @@ Each successful observation also writes the owner-only
 open daimon-handled incidents of this scope with their producer summary, action,
 codes and whether the human was told, bounded to 40 with explicit truncation.
 When they are more, it takes the gravest of every producer, then the second of each, and
-the newest among equals, so a producer with many open ones never hides another's. Their
-order is fixed, so an unchanged selection does not wake the daimon again.
+the latest to begin among equals (`source_at`), so a producer with many open ones does not
+hide another's. An update of a text puts no incident in or out, and the order is fixed: the
+heartbeat wakes the daimon only for what changed. It chooses among the open incidents that
+the receiver reads, at most 200 in all its scopes; beyond those `truncated` is all it says.
 It is a producer projection, not an instruction. Select it as a heartbeat Reports
 source with the pointer `/incidents` (see interaction-heartbeat.md) so changes
 reach the daimon's general conversation through the existing finite producer; no

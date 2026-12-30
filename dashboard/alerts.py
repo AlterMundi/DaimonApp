@@ -262,9 +262,10 @@ def with_room_for_each(rows, room):
     """The incidents that the daimon report takes when they are more than its room.
 
     The gravest of every producer comes first, then the second of each, and so on: a
-    producer with many open ones never hides another's. Among equals, the newest first.
+    producer with many open ones never hides another's. Among equals, the latest to
+    begin: when it began never changes, so an update of its text puts no other one in or out.
     They are given in a fixed order: the heartbeat wakes the daimon when the report changes."""
-    rows = sorted(rows, key=lambda p: (SEVERITIES.index(p['severity']), -p['updated_at'], p['incident_id']))
+    rows = sorted(rows, key=lambda p: (SEVERITIES.index(p['severity']), -p['source_at'], p['incident_id']))
     seen, turns = {}, []
     for place, row in enumerate(rows):
         producer = row['receiving_scope'], row['producer_id']

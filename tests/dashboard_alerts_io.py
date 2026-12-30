@@ -733,18 +733,32 @@ class Receiving(unittest.TestCase):
         self.assertEqual([p['incident_id'] for p in self.sender.calls], ['credit-1'])
         self.assertEqual(json.loads(self.receiver.daimon_report_path.read_text())['incidents'], [])
 
-    def test_a_producer_with_many_open_incidents_never_hides_another_from_the_daimon(self):
-        def one(producer, incident, severity='error', at=100):
-            return {'projection': {**self.attention_incident(incident, severity=severity), 'producer_id': producer,
-                                   'receiving_scope': self.receiver.scope, 'processing_state': 'open', 'updated_at': at}}
-        old = [one('hmk-fictional', f'chapter-{n:03}', at=n) for n in range(128)]
-        self.receiver.report_to_daimon([*old, one('storage-fictional', 'disk-low', 'warning', at=5),
-                                        one('hmk-fictional', 'zz-newest', at=500),
-                                        one('hmk-fictional', 'zz-gravest', 'critical', at=1)], False)
+    def reported(self, *rows):
+        self.receiver.report_to_daimon([{'projection': row} for row in rows], False)
         report = json.loads(self.receiver.daimon_report_path.read_text())
-        told = [i['incident_id'] for i in report['incidents']]
-        self.assertEqual((len(told), report['truncated']), (40, True))
+        return [i['incident_id'] for i in report['incidents']], report['truncated']
+
+    def one(self, producer, incident, severity='error', at=100, **changes):
+        return {**self.attention_incident(incident, severity=severity), 'producer_id': producer, 'source_at': at,
+                'updated_at': at, 'receiving_scope': self.receiver.scope, 'processing_state': 'open', **changes}
+
+    def test_a_producer_with_many_open_incidents_never_hides_another_from_the_daimon(self):
+        old = [self.one('hmk-fictional', f'chapter-{n:03}', at=n) for n in range(128)]
+        told, truncated = self.reported(*old, self.one('storage-fictional', 'disk-low', 'warning', at=5),
+                                        self.one('hmk-fictional', 'zz-newest', at=500),
+                                        self.one('hmk-fictional', 'zz-gravest', 'critical', at=1))
+        self.assertTrue(truncated)
         self.assertEqual(told, [*(f'chapter-{n:03}' for n in range(91, 128)), 'zz-gravest', 'zz-newest', 'disk-low'])
+
+    def test_an_update_of_one_left_out_puts_none_in_or_out_unless_it_is_graver(self):
+        rows = [self.one('hmk-fictional', f'chapter-{n:03}', at=100 + n % 2) for n in range(41)]
+        before, _ = self.reported(*rows)
+        [out] = {r['incident_id'] for r in rows} - set(before)
+        def updated(at, **changes):
+            return [{**r, 'updated_at': at, **changes} if r['incident_id'] == out else r for r in rows]
+        for at in range(1000, 1008):
+            self.assertEqual(self.reported(*updated(at, summary=f'Another text {at}.'))[0], before)
+        self.assertIn(out, self.reported(*updated(2000, severity='critical'))[0])
 
     def lane_incident(self, incident_id, **changes):
         # As the Gateway publishes a stuck Heartbeat lane (heartbeat_lane_alerts_prepare).
