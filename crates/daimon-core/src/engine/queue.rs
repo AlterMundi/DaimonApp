@@ -12,9 +12,9 @@ use crate::error::CoreError;
 use crate::events::EventKind;
 use crate::ids::{AttemptId, ConversationId, Order, OriginalId, SessionId, Timestamp, TurnId};
 use crate::model::{
-    Attachment, Attempt, AttemptState, AttemptVia, Audience, Author, BindingState, Evidence,
-    EvidenceKind, FenceReason, InputKind, InterruptCause, Obligation, ObligationState, Original,
-    Phase, ProjectMark, Receipts, ReturnAddress, Session, SessionState, Shown, Surface,
+    Attachment, Attempt, AttemptState, AttemptVia, Audience, Author, BindingState, Delivery,
+    Evidence, EvidenceKind, FenceReason, InputKind, InterruptCause, Obligation, ObligationState,
+    Original, Phase, ProjectMark, Receipts, ReturnAddress, Session, SessionState, Shown, Surface,
     SurfaceEnvelope, Turn, TurnClock, TurnKind, TurnResult, TurnState, WakeClass,
 };
 
@@ -1372,6 +1372,40 @@ impl Core {
                 let own = self.config.app_home.is_some() && !self.state.is_child(conv);
                 own.then(|| self.home_place(conv)).flatten()
             })
+    }
+
+    /// Whether a turn of the conversation was admitted since then, by whatever
+    /// opened it. The memory kit and the mover ask it by the same rule.
+    #[must_use]
+    pub fn worked_since(&self, conv: &ConversationId, since: Timestamp) -> bool {
+        self.state.turns.values().any(|t| {
+            t.conversation == *conv
+                && t.started_at >= since
+                && !matches!(t.state, TurnState::Preparing | TurnState::Withdrawn)
+        })
+    }
+
+    /// Queues these notices once, whatever is asked again: the commit that has
+    /// them keeps that it was done, under `key`.
+    pub fn notice_once(
+        &mut self,
+        now: Timestamp,
+        key: &str,
+        notices: Vec<Delivery>,
+    ) -> Result<(), CoreError> {
+        self.apply_once(now, key, |core, _| {
+            for d in notices {
+                core.emit(EventKind::Delivery {
+                    delivery: d.id.clone(),
+                    state: "pending".into(),
+                    by: None,
+                    reason: None,
+                });
+                core.put_delivery(d);
+            }
+            Ok(())
+        })?;
+        Ok(())
     }
 
     /// Queues a core notice at the conversation's home, or about a private

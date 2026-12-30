@@ -37,6 +37,7 @@ class Case(unittest.TestCase):
             with contextlib.closing(sqlite3.connect(path)) as db:
                 db.executescript(text)
         self.owner, self.woken, self.verdicts, self.moved = {'engine': 'old'}, [], {}, []
+        self.told, self.kit = False, True
         self.room, self.free, self.refuses, self.cut, self.did = None, 4, None, None, []  # what the ledger refuses to close, and after which write this dies
         case = self
 
@@ -59,9 +60,9 @@ class Case(unittest.TestCase):
                     return {'off': True, 'held': []}
                 assert what in ('owner', 'classes', 'begin-asleep'), what
                 return case.owner if what == 'owner' else []
-        tools = types.SimpleNamespace(STATE=self.at, private=lambda p, text: (p.parent.mkdir(parents=True, exist_ok=True), p.write_text(text)))
+        tools = types.SimpleNamespace(STATE=self.at, run=None, private=lambda p, text: (p.parent.mkdir(parents=True, exist_ok=True), p.write_text(text)))
         moves = types.SimpleNamespace(chat='100', human=7, conf={'allow': [], 'stay': []}, known={'repairs': '100:8'}, named={'100:1'}, off=True, held={}, classes=[], verdict=lambda k: case.verdicts.get(k, {}),
-                                      fresh=lambda k, v: bool(v) and not v.get('stale'), plain=move_topic.Moves.plain, topics=lambda: [(k, k) for k in case.verdicts], records=lambda: case.moved, last=lambda k: {}, opening=lambda r: 'closed', tick=lambda: True)
+                                      fresh=lambda k, v: bool(v) and not v.get('stale'), plain=move_topic.Moves.plain, topics=lambda: [(k, k) for k in case.verdicts], records=lambda: case.moved, last=lambda k: {}, opening=lambda r: 'closed', tick=lambda: True, goal_told=lambda r: case.told, memory=types.SimpleNamespace(reads_asleep=lambda run: case.kit))
         self.s = sweep.Sweep(Host, tools, moves)
         self.s.kept['started'] = 1000
 
@@ -218,11 +219,14 @@ class How(Case):
             status, words = self.s.status(), self.s.report().read_text()
             self.assertEqual((status.get('not_yet'), status.get('asleep'), status['over']), ({'moves': 1}, None, False))
             self.assertIn('## Not done yet (1)', words)
-            self.assertIn('### #Garden (100:7): its move is half way\n\nA goal that was taken off (active):\n\nPlant every tree', words)
+            self.assertIn('### #Garden (100:7): its move is half way\n\nA goal that was taken off (active), not told yet:\n\nPlant every tree', words)
         r.update(state='moved', scenario='asleep')  # the next tick ended it
         status, words = self.s.status(), self.s.report().read_text()
         self.assertEqual((status.get('not_yet'), status.get('asleep'), status['over']), (None, {'asleep': 1}, True))
         self.assertEqual((words.count('Plant every tree'), 'half way' in words), (1, False))
+        self.assertIn('(active), not told yet:', words)
+        self.told = True
+        self.assertIn('(active), and its person was told:', self.s.report().read_text())
         r['state'], self.verdicts = 'aborted', {'100:7': {'moves': True, 'class': 'a'}}  # or it did not move
         status = self.s.status()
         self.assertEqual((status.get('not_yet'), status['over'], 'Plant every tree' in self.s.report().read_text()), ({'turn': 1}, False, False))
@@ -230,6 +234,10 @@ class How(Case):
     def test_with_no_ports_for_all_and_twenty_more_it_does_not_start(self):
         self.verdicts = {'100:64': {'moves': True}}
         self.s.looks = lambda: None
+        self.kit = False
+        self.assertIn('the memory kit that is installed', self.s.start())
+        self.assertFalse(self.s.kept['on'])
+        self.kit = True
         self.assertIn('4 pairs of ports are free, and it takes 1 and 20 more', self.s.start())
         self.assertFalse(self.s.kept['on'])
         self.free, self.room = 21, {'es': 'x', 'en': 'the machine has no disk left'}

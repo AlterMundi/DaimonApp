@@ -364,6 +364,8 @@ class Sweep:
         self.looks()
         if not m.off:
             return 'the old engine is not switched off here'
+        if not m.memory.reads_asleep(self.t.run):
+            return 'the memory kit that is installed does not say that it leaves alone the Topics that sleep: update it first'
         left = [key for key, _ in m.topics() if self.how(key)[0] != 'text']
         if why := (self.host.full() or {}).get('en'):
             return why
@@ -421,13 +423,14 @@ class Sweep:
             out += ['', f'## {title} ({len(rows)})', '', *(f'- {reason} ({words.get(reason, reason)}): #{t} ({key}){": " + why if why else ""}' for reason, t, key, why in rows)]
         rows = [f'- {when(c["at"] * 1000)}, {name}: {c["of"]} ({c["move"]}): {c["why"]}' for name, c in self.kept['halted'].items()]
         out += ['', '## Classes that a move that failed stopped', '', 'Nobody was told. Repair the cause, and then run `open_topic.py sweep start`. A message opens any of them as before.', '', *(rows or ['None.'])]
-        out += ['', '## What their people were not told', '', 'The daimon of each has it in its seed, to say in its first answer.', '']
+        out += ['', '## What their people were not told', '', 'A goal that was taken off is told by the system, once, at the first turn of the Topic. Their words with no answer are in the seed of its daimon.', '']
         for r in self.moves.records():
             if r.get('by') == 'sweep' and (r['state'] == 'moved' or r['state'] not in ENDED and r['cleared']):
                 words = self.at(r) / f'core/handover/{r["id"]}.left-person.txt'
                 goals, left = [g for g in r['goals'] if g['status'] not in ('complete', 'native')], words.read_text() if words.exists() else ''
+                told = 'and its person was told' if goals and r['state'] == 'moved' and self.moves.goal_told(r) else 'not told yet'
                 if goals or left:
-                    out += [f'### #{r["name"]} ({r["conversation"]}){"" if r["state"] == "moved" else ": its move is half way"}', '', *(f'A goal that was taken off ({g["status"]}):\n\n{g["objective"]}\n' for g in goals), left, '']
+                    out += [f'### #{r["name"]} ({r["conversation"]}){"" if r["state"] == "moved" else ": its move is half way"}', '', *(f'A goal that was taken off ({g["status"]}), {told}:\n\n{g["objective"]}\n' for g in goals), left, '']
         names, foreign, unknown = {key: title for key, title, *_ in all_}, [], []
         out += ['', '## Old commissions that were closed and not carried out, by Topic', '', 'What is needed today is asked again, today. None of these is done by itself.', '']
         for path in sorted(self.work.glob('*.json')):

@@ -151,22 +151,64 @@ class Learns(Kit):
     def listed(self):
         return json.loads(self.sueno.read_text())['asleep']
 
-    def test_one_that_moved_asleep_is_enrolled_when_it_wakes_and_keeps_its_key_and_its_moment(self):
-        r = self.swept(closed=False)
-        self.assertEqual((self.learns()[0], self.listed()), (['100:1', '100:62'], {'100:60': 7}))
-        # A message comes: its record gets another scenario and another `ended`.
-        self.moves.host.flag, self.moves.host.read = (None, 'flag'), lambda path, text, *args: [(1, 'd', 0)] if 'FROM journal' in text else []
-        self.moves.t.private = lambda path, text: path.write_text(text)
-        self.assertTrue(self.moves.roused(r, {'at': 1}))
-        after = self.swept()
-        self.assertEqual((after['scenario'], after['ended'] > 9), ('runs', True))
+    def turn(self, state='finished', at=7000):
+        """The only one of its core."""
+        with contextlib.closing(sqlite3.connect(self.at / 'daimon-t60/core/core.sqlite')) as db, db:
+            db.execute("DELETE FROM docs")
+            db.execute("INSERT INTO docs VALUES('turn', 't', ?)", (json.dumps({'started_at': at, 'state': {'state': state}}),))
+
+    def test_one_that_moved_asleep_is_enrolled_once_it_had_a_turn_whatever_opened_it(self):
+        watch = ['', 'daimon-t60', 'daimon-t62', 'daimon-t63']
+        # Whatever its record says: its move may be half way, and what it says of what came decides nothing.
+        for record in ({'state': 'moving', 'scenario': None}, {}, {'scenario': 'runs'}):
+            self.swept(**record)
+            for state, at in ((None, 0), ('preparing', 7000), ('withdrawn', 7000), ('finished', 6999)):
+                if state:
+                    self.turn(state, at)
+                self.assertEqual((self.learns(), self.listed()), ((['100:1', '100:62'], watch), {'100:60': 7}), (record, state))
+        self.assertEqual(len(self.asked), 1)
+        for state in ('running', 'recovering', 'finished'):
+            self.turn(state)
+            self.assertTrue(self.m.woke(self.at / 'daimon-t60/core/core.sqlite', 7), state)
+        # A result that came late opened it, and nobody wrote: its record goes on as it was. A look that is cut, or that the kit refuses, is done again.
+        self.swept()
+        self.code = 1
+        self.assertEqual(self.learns()[0], ['100:1', '100:62'])
+        self.code = 0
         for look in ('it woke', 'a second look', 'the mover started again'):
             self.assertEqual((self.learns()[0], self.listed()), (['100:1', '100:62', '100:60'], {'100:60': 7}), look)
             self.swept()
-        self.assertEqual(len(self.asked), 2, 'the kit is asked once for each of the two that were enrolled')
+        self.assertEqual(len(self.asked), 3)
         self.swept(scenario='passed', ended=99)
         self.learns()
         self.assertEqual(self.listed(), {'100:60': 7})
+
+    def test_one_that_an_opener_of_before_enrolled_sleeps_on(self):
+        """It is in the profile, and that says nothing: its date is there, and where its core is."""
+        self.swept(closed=False)
+        self.learns()
+        self.m.enrol('100:60', 't60', self.at / 'daimon-t60/entry.json', 'B', 'codex', ['/t'], lambda *_, **__: done())
+        self.learns()
+        self.assertEqual(self.listed(), {'100:60': 7})
+        self.assertFalse(self.m.woke(self.at / 'daimon-t60/core/core.sqlite', 7))
+
+    def test_what_sleeps_is_an_object_and_its_entry_is_watched_whatever_was_there(self):
+        self.swept(closed=False)
+        for wrong in (None, [], 'x'):
+            self.sueno.write_text(json.dumps(json.loads(self.sueno.read_text()) | {'asleep': wrong, 'watch': {'entries': ['/x']}}))
+            self.learns()
+            self.assertEqual((self.listed(), self.moves.host.troubles), ({'100:60': 7}, []))
+            self.assertIn('daimon-t60', self.learns()[1])
+            self.sueno.write_text(json.dumps(json.loads(self.sueno.read_text()) | {'asleep': wrong}))
+            self.m.slept('100:61', 5, '/y/entry.json')
+            self.assertEqual(self.listed(), {'100:61': 5})
+
+    def test_the_kit_reads_who_sleeps_only_by_its_own_word(self):
+        word = json.dumps({'asleep': 'woke-by-turn/v1', 'more': 1})
+        for said, reads in ((done(out=word), True), (done(out=word.replace('v1', 'v2')), False), (done(2), False), (done(2, word), False), (done(out='x'), False), (done(out='[]'), False), (OSError(), False), (subprocess.TimeoutExpired('x', 1), False)):
+            run = mock.Mock(side_effect=[said])
+            self.assertEqual(self.m.reads_asleep(run), reads, said)
+            self.assertEqual([str(a) for a in run.call_args.args[1:]], ['-I', '/kit/sueno_watch.py', 'rules'])
 
     def test_a_move_of_the_sweep_that_is_undone_leaves_no_key(self):
         for how in ({'state': 'moving', 'scenario': None, 'steps': [['report', 5]]}, {'state': 'aborted', 'scenario': None}, {'by': 'message', 'scenario': 'passed'}):
@@ -1562,11 +1604,12 @@ class Which(unittest.TestCase):
         self.stop = None
         self.assertEqual(self.proved(0, ended=1), 'failed', 'its person opened it, and it does not answer')
 
-    def launch(self, launches, **more):
+    def launch(self, launches, goals=(), **more):
         """The move of one that sleeps, from its first step to its end; `launches` is its start."""
         kit = self.at / 'kit'
         kit.mkdir(exist_ok=True)
-        (kit / 'sueno.json').write_text(json.dumps({'runtime': '/kit', 'profile': '/none', 'watch': {'entries': []}, 'asleep': {'100:61': 5}}))
+        (kit / 'profile.json').write_text(json.dumps({'inventory': []}))
+        (kit / 'sueno.json').write_text(json.dumps({'runtime': '/kit', 'profile': str(kit / 'profile.json'), 'watch': {'entries': []}, 'asleep': {'100:61': 5}}))
         self.verdict('100:60')
         m, at, moves, staged = self.moves, self.at / 'daimon-t60', {'id': 'hv', 'conversation': '100:60', 'at': 1000, 'by': 'sweep', 'state': 'begun', 'reason': None, **more}, []
         m.memory = Memory(kit / 'sueno.json', 'w')
@@ -1579,7 +1622,8 @@ class Which(unittest.TestCase):
         self.host.flagged, self.host.keep = flags, lambda at, r: (at / 'opening.json').write_text(json.dumps(r))
         self.host.stage, self.host.stop = lambda *a: staged.append(a[-1]), lambda *a: done()
         self.host.deploy = lambda what, name, lock: (launches(json.loads((kit / 'sueno.json').read_text())['asleep']), moves.update(state='released'), done())[2]
-        m.goals = lambda key: (Last(None, None, None), [], [], [])
+        m.goals, m.found, m.clear = lambda key: (Last(None, None, None), [], list(goals), []), {}, lambda key: []
+        self.watched = lambda: json.loads((kit / 'sueno.json').read_text())['watch']['entries']
         m.opens = lambda key, last: ('codex', type('M', (), {'entry': {'being': 'b'}}), None)
         m.report, m.continuity, m.bundle, m.closes = lambda *a: {'class': 'class:a'}, lambda *a: {'crosses': True}, lambda *a: {}, lambda *a: {}
         m.movable = lambda b: mock.Mock(stdout=json.dumps({'pending': 0, 'goal': None, 'sha256': 'x'}))
@@ -1591,7 +1635,7 @@ class Which(unittest.TestCase):
 
     def test_the_memory_knows_when_it_moved_before_its_entry_starts(self):
         seen = []
-        r, after, staged = self.launch(seen.append)
+        r, after, staged = self.launch(lambda there: seen.append(there) or self.assertEqual(self.watched(), [str(self.at / 'daimon-t60/entry.json')]))
         moment = next(t for s, t in r['steps'] if s == 'entry')
         self.assertEqual((r['state'], seen, after), ('moved', [{'100:61': 5, '100:60': moment}], {'100:61': 5, '100:60': moment}), r['why'])
         # What an earlier release reads after the move has nothing that it does not know.
@@ -1612,41 +1656,66 @@ class Which(unittest.TestCase):
             seen.append(there)
             raise OSError('it does not start')
         r, after, _ = self.launch(fails, id='hv3')
-        self.assertEqual((r['state'], [set(s) for s in seen], after), ('aborted', [{'100:60', '100:61'}], {'100:61': 5}))
+        self.assertEqual((r['state'], [set(s) for s in seen], after, self.watched()), ('aborted', [{'100:60', '100:61'}], {'100:61': 5}, []))
 
-    def owed(self, *answers, state='published', **destination):
+    def test_its_core_is_given_what_its_person_is_told_and_nobody_else_tells_it(self):
+        goals = [{'whose': 'codex', 'status': 'paused', 'objective': GOAL_}, {'whose': 'gateway', 'status': 'complete', 'objective': 'an old one'}]
+        told = self.at / 'daimon-t60/handover-hv.taken-off.txt'
+        for language, words in (('es', 0), ('en', 1)):
+            self.moves.language, there = language, []
+            r, *_ = self.launch(lambda _: there.append(told.read_text()), goals)
+            self.assertEqual((r['state'], there), ('moved', [f'{move_topic.GOAL[words]}\n\n{GOAL_}']), r['why'])
+            shutil.rmtree(self.at / 'daimon-t60')
+        # Neither this opener nor one of before says it, once it was answered: `cleared` is what each of them looks at.
+        self.assertEqual((r['cleared'], [g['objective'] for g in r['goals']][0]), (False, GOAL_))
+        r, *_ = self.launch(lambda _: None, goals[1:])
+        self.assertFalse(told.exists(), 'nothing of it is told')
+
+    def shown(self, *states, surface='telegram'):
         at = self.at / 'daimon-t60/core'
         shutil.rmtree(at, ignore_errors=True)
         at.mkdir(parents=True)
         with contextlib.closing(sqlite3.connect(at / 'core.sqlite')) as db, db:
             db.execute('CREATE TABLE docs(kind, id, body)')
-            for t, parts in enumerate(answers):
-                for n, text in enumerate([parts] if isinstance(parts, str) else parts):
-                    db.execute("INSERT INTO docs VALUES('delivery', ?, ?)", (f'd{t}{n}', json.dumps({'kind': 'answer', 'turn': f't{t}', 'part': n, 'text': text, 'state': {'state': state},
-                                                                                                      'destination': {'surface': 'telegram', 'conversation': '100:60', **destination}})))
-        r = self.record(60, by='sweep', cleared=True, scenario='passed', goals=[{'whose': 'codex', 'status': 'paused', 'objective': GOAL_}])
-        self.host.posted = []
-        with mock.patch.object(self.moves, 'keep'):
-            self.moves.after(r, {'at': 1000})
-            self.moves.after(r, {'at': 1000})
-        return ''.join(self.host.posted).count(GOAL_)
+            db.execute("INSERT INTO docs VALUES('delivery', 'd-moved-other', ?)", (json.dumps({'destination': {'surface': 'telegram'}, 'state': {'state': 'published'}}),))
+            for n, state in enumerate(states):
+                db.execute("INSERT INTO docs VALUES('delivery', ?, ?)", (f'd-moved-hv{f"-p{n + 1:06}" if n else ""}', json.dumps({'destination': {'surface': surface}, 'state': state})))
+        return self.moves.goal_told(self.record(60))
 
-    def test_its_person_is_told_of_the_goal_unless_one_answer_told_them_all_of_it(self):
-        told = f'Hi. **{move_topic.GOAL[1]}**\n\n> {GOAL_}\n\nAnd now, the word.'
-        self.assertEqual(self.owed(told), 0)
-        self.assertEqual(self.owed(told.replace(*move_topic.GOAL[::-1])), 0, 'in the other language')
-        self.assertEqual(self.owed([told[:200], told[200:]]), 0, 'in two parts')
-        for how, answers in (('nothing of it', ['The word is tamarind.']), ('its beginning', [told[:200]]), ('its goal, and not that it was taken off', [f'I go on with it: {GOAL_}']),
-                             ('half in one answer and half in another', [told[:200], told[200:]]), ('another goal that begins the same', [told.replace('never on a Sunday', 'also on a Sunday')])):
-            self.assertEqual(self.owed(*answers), 1, how)
-        self.assertEqual(self.owed(told, state='uncertain'), 1, 'nobody knows that it arrived')
-        self.assertEqual(self.owed(told, conversation='100:8'), 1, 'said to somebody else')
-        self.assertEqual(self.owed(told, surface='internal'), 1, 'said to whoever commissioned it')
+    def test_that_its_person_was_told_is_what_became_of_the_notice(self):
+        here, away = {'state': 'published'}, {'state': 'uncertain'}
+        self.assertEqual([self.shown(), self.shown(here), self.shown(here, here), self.shown(here, away), self.shown({'state': 'pending'}), self.shown({'state': 'resolved', 'action': 'settled'}), self.shown({'state': 'resolved', 'action': 'dismissed'})],
+                         [False, True, True, False, False, True, False])
+        self.assertFalse(self.shown(here, surface='web'), 'the Gateway has it')
+        self.receipt('d-moved-hv', None)
+        self.assertFalse(self.shown(here, surface='web'), 'it waits to be shown')
+        self.receipt('d-moved-hv', 'notice:1')
+        self.assertTrue(self.shown(here, surface='web'))
 
-    def test_the_seed_of_one_that_moved_asleep_has_the_words_that_its_person_is_owed(self):
-        r = {'by': 'sweep', 'goals': [{'whose': 'codex', 'status': 'paused', 'objective': GOAL_}]}
-        for language, words in (('es', 0), ('en', 1)):
-            self.assertIn(f'{move_topic.GOAL[words]}\n\n{GOAL_}\n>>>', Moves.seed(r, Last(5, 'codex', 's1'), None, language))
+    def test_no_answer_is_read_to_know_what_its_person_was_told(self):
+        """One that moved before its core told it: whoever moved it says it, once, whatever the answer says. Their words are told so too, but not of one of the sweep."""
+        for by, words in ((None, 1), ('sweep', 0)):
+            at = self.at / 'daimon-t60/core'
+            shutil.rmtree(at, ignore_errors=True)
+            (at / 'handover').mkdir(parents=True)
+            (at / 'handover/hv.left-person.txt').write_text('Water the roses')
+            with contextlib.closing(sqlite3.connect(at / 'core.sqlite')) as db, db:
+                db.execute('CREATE TABLE docs(kind, id, body)')
+                db.execute("INSERT INTO docs VALUES('delivery', 'd', ?)", (json.dumps({'kind': 'answer', 'turn': 't', 'text': f'{move_topic.GOAL[1]}\n\n{GOAL_}\n\nWater the roses', 'state': {'state': 'published'}, 'destination': {'surface': 'telegram', 'conversation': KEY}}),))
+            for cleared in (True, False):
+                r = self.record(60, by=by, cleared=cleared, scenario='passed', goals=[{'whose': 'codex', 'status': 'paused', 'objective': GOAL_}])
+                self.host.posted = []
+                for _ in range(2):
+                    self.moves.after(r, {'at': 1000})
+                self.assertEqual([''.join(self.host.posted).count(t) for t in (GOAL_, 'Water the roses')], [int(cleared), words], (by, cleared))
+
+    def test_the_seed_has_the_goal_and_says_who_tells_it(self):
+        goal = {'whose': 'codex', 'status': 'paused', 'objective': GOAL_}
+        for by in ('sweep', None):
+            seed = Moves.seed({'by': by, 'person': True, 'goals': [goal]}, Last(5, 'codex', 's1'))
+            self.assertIn(GOAL_, seed)
+            self.assertIn('told so with its text, once, by the system and not by you', seed)
+            self.assertNotIn('told so', Moves.seed({'by': by, 'person': True, 'goals': [goal | {'status': 'complete'}]}, Last(5, 'codex', 's1')))
 
     def test_a_wait_for_quota_is_work(self):
         self.phase = {'phase': 'retained_unsent', 'retry_at': 9, 'reason': 'quota'}

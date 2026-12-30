@@ -61,6 +61,7 @@ mod labels;
 mod ledger;
 mod maintenance;
 mod media;
+mod moved;
 mod operator;
 mod pause;
 mod pending;
@@ -1478,6 +1479,10 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
     {
         let (handle, config, flag) = (handle.clone(), config.clone(), flag.clone());
         std::thread::spawn(move || gateway::run(&handle, &config, &flag));
+    }
+    {
+        let (handle, config) = (handle.clone(), config.clone());
+        std::thread::spawn(move || moved::run(&handle, &config));
     }
     if config.alerts.is_some() {
         let state = alert_store::load(&config)?;

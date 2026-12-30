@@ -186,6 +186,7 @@ import contextlib
 import json
 import os
 import pathlib
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -205,6 +206,30 @@ print('{}')
 '''
 
 
+def kit(h):
+    """The memory of this host, as far as who moves a Topic writes it and asks it. (where it is)"""
+    there = h.home / 'kit'
+    there.mkdir()
+    (there / 'session_harvest.py').write_text(KIT)
+    (there / 'sueno_watch.py').write_text("""import sys\nif sys.argv[1:] != ['rules']:\n    sys.exit(2)\nprint('{"asleep": "woke-by-turn/v1"}')\n""")
+    (there / 'profile.json').write_text(json.dumps({'inventory': [{'kind': 'core-entries', 'owner': 'test-being', 'entries': [{'entry': '/x/entry.json', 'name': 'x', 'conversation': '100:1000'}]}],
+                                                    'budget': {'initial_lookback_days': 30}}))
+    (there / 'sueno.json').write_text(json.dumps({'runtime': str(there), 'profile': str(there / 'profile.json'), 'watch': {'entries': ['/x/entry.json']}}))
+    return there
+
+
+def woke(h, *threads):
+    """What the memory kit reads of each, by its rule: whether it had a turn since its date."""
+    sueno = json.loads(h.sueno.read_text())
+    out = []
+    for t in threads:
+        [at] = [at for key, at in sueno['asleep'].items() if key.endswith(f':{t}')]
+        [entry] = [e for e in sueno['watch']['entries'] if f'/daimon-t{t}/' in e]
+        out.append(sql_read(pathlib.Path(entry).with_name('core') / 'core.sqlite', f"SELECT count(*) FROM docs WHERE kind = 'turn' AND json_extract(body, '$.started_at') >= {at * 1000}"
+                            " AND json_extract(body, '$.state.state') NOT IN ('preparing', 'withdrawn')")[0][0] > 0)
+    return out
+
+
 @contextlib.contextmanager
 def moving(**more):
     with host(accepted=False, flag='topics = ["*"]\n') as (x, h):
@@ -212,17 +237,12 @@ def moving(**more):
         x.j.stop()
         x.j.config.write_text(x.j.config.read_text().replace('[interaction]\n', '[interaction]\ndiscover_owned_sessions=true\n'))
         x.j.start()
-        kit = h.home / 'kit'
-        kit.mkdir()
-        (kit / 'session_harvest.py').write_text(KIT)
-        h.profile, h.sueno = kit / 'profile.json', kit / 'sueno.json'
-        h.profile.write_text(json.dumps({'inventory': [{'kind': 'core-entries', 'owner': 'test-being', 'entries': [{'entry': '/x/entry.json', 'name': 'x', 'conversation': '100:1000'}]}],
-                                         'budget': {'initial_lookback_days': 30}}))
-        h.sueno.write_text(json.dumps({'runtime': str(kit), 'profile': str(h.profile), 'watch': {'entries': ['/x/entry.json']}}))
+        there = kit(h)
+        h.profile, h.sueno = there / 'profile.json', there / 'sueno.json'
         [(kind,)] = x.j.row('SELECT DISTINCT execution_harness FROM turns WHERE execution_harness IS NOT NULL')
         # The other Topics of the new core are enrolled meanwhile (`Moves.learns`): what counts is the one that did not move, and what was there.
         h.unlisted = lambda: all('daimon-t60' not in t and '/x/entry.json' in t for t in (h.profile.read_text(), h.sueno.read_text()))
-        h.moves = {'allow': [], 'stay': [], 'models': {kind: 'model'}, 'transcripts': {kind: [str(kit)]}, 'sueno': str(h.sueno), 'writes': 'the person of this test', 'repairs': x.rewrite, **more}
+        h.moves = {'allow': [], 'stay': [], 'models': {kind: 'model'}, 'transcripts': {kind: [str(there)]}, 'sueno': str(h.sueno), 'writes': 'the person of this test', 'repairs': x.rewrite, **more}
         h.conf['gateway_program'] = OLD
         yield x, h
 
@@ -297,9 +317,9 @@ def v1():
             wait('the answer', lambda: posts(x, 60, 'the word is tamarind'), 150)
             r = ended(h, 60, 'moved')
             wait('its scenario', lambda: move_of(h, 60)['scenario'] == 'passed', 60)
-            wait('the goal is told', lambda: len(posts(x, 60)) >= 4, 30)
+            wait('the goal is told', lambda: posts(x, 60, 'every day ') and posts(x, 60, '2/2'), 30)
             time.sleep(3)
-            told = ''.join(posts(x, 60))
+            told = ''.join(re.sub(r'^\d/\d\n\n', '', p) for p in posts(x, 60))
             memory = r['memory']
             seeds = [json.loads(p.read_text()).get('seed') or '' for p in (h.state / 'daimon-t60/core/adapter').glob('native-*.json')]
             goals = x.j.row('SELECT count(*) FROM gateway_goals WHERE thread_id=60')[0][0], x.j.goals.get(native)
@@ -2012,6 +2032,27 @@ def goes_back(h, *threads):
     return out
 
 
+def old_opener(x, h, *threads):
+    """The program of an earlier release opens the Topics for some ticks, over the ones that sleep. (whether it enrolled them)"""
+    if not PREVIOUS:
+        return None
+    scripts, look = h.releases / 'core-one/scripts/topic', lambda: [(move_of(h, t), h.record(f't{t}'), h.running(f't{t}'), its_turns(h, t), posts(x, t)) for t in threads]
+    was = look()
+    aside = scripts.rename(scripts.with_name('topic-of-now'))
+    shutil.copytree(f'{PREVIOUS}/scripts/topic', scripts)
+    try:
+        time.sleep(4)
+        ticks = [h.do('tick') for _ in range(4)]
+        found = [f'daimon-t{t}/' in h.profile.read_text() for t in threads]
+        print('the opener of before:', found, [(t.returncode, t.stdout, t.stderr) for t in ticks], file=sys.stderr)
+    finally:
+        time.sleep(4)
+        shutil.rmtree(scripts)
+        aside.rename(scripts)
+    assert look() == was, (was, look())
+    return found
+
+
 def v46():
     with moving() as (x, h):
         long_turns(h)
@@ -2032,6 +2073,12 @@ def v46():
         h.configure(moves=change['moves'])
         refused = h.do('sweep', 'start')
         assert before == {'on': False, 'begun': [], 'open': [4, 4]} and refused.returncode and 'widen `ports` first' in refused.stderr, (before, refused)
+        # Nor with a memory kit that does not say that it reads who sleeps.
+        said = (h.sueno.parent / 'sueno_watch.py').rename(h.sueno.parent / 'rules')
+        h.configure(**change)
+        refused = h.do('sweep', 'start')
+        assert refused.returncode and 'update it first' in refused.stderr, refused
+        said.rename(h.sueno.parent / 'sueno_watch.py')
         h.configure(**change)
         starts(h)
         status = swept(h)
@@ -2041,22 +2088,23 @@ def v46():
         seed = (h.state / 'daimon-t60/seed/move.md').read_text()
         asleep = {'asleep': status['asleep'], 'old': status['old_commissions'], 'turns': status['turns_before_anything_came'], 'really': its_turns(h, 60, 61, 62), 'old_turns': turns(x, since), 'quiet': quiet(x, h, 60, 61, 62),
                   'open': old_open(x, 60), 'runs': [h.running(f't{t}') for t in (60, 61, 62)], 'owner': [cli(x.store, 'owner', f'{x.chat}:{t}')['engine'] for t in (60, 61, 62)],
-                  'memory': [sorted(sueno['asleep']), h.unlisted()], 'goals': [x.j.goals.get(g) for g, in x.j.row('SELECT codex_thread_id FROM sessions WHERE thread_id IN (60, 61)')],
+                  'memory': [sorted(sueno['asleep']), 'daimon-t6' in h.profile.read_text(), woke(h, 60, 61, 62)], 'goals': [x.j.goals.get(g) for g, in x.j.row('SELECT codex_thread_id FROM sessions WHERE thread_id IN (60, 61)')],
                   'mode': oct(report_.stat().st_mode & 0o777), 'report': [t in words for t in ('Plant every tree', 'Prune the plum', 'Water the roses', 'Tie up the vine', 'Count the trees', 'Cut the hedge', 'Paint the fence')],
                   'counts_only': [t in json.dumps(status) for t in ('Garden', f'{x.chat}:60', 'tree')], 'seed': [t in seed for t in ('OLD REQUESTS THAT WERE NOT CARRIED OUT', 'Count the trees', 'Cut the hedge', '<<< NOT TOLD TO THE PERSON YET')]}
         assert asleep == {'asleep': {'asleep': 2, 'closed': 1}, 'old': {'not_done': 4, 'done_before': 0, 'open': 0, 'open_to_one_moved': 0}, 'turns': 0, 'really': [0, 0, 0], 'old_turns': 0,
-                          'quiet': {'posts': [[], [], []], 'alerts': [], 'untold': 0}, 'open': [0, 0], 'runs': [False] * 3, 'owner': ['new'] * 3, 'memory': [[f'{x.chat}:{t}' for t in (60, 61, 62)], True], 'goals': [None, None],
+                          'quiet': {'posts': [[], [], []], 'alerts': [], 'untold': 0}, 'open': [0, 0], 'runs': [False] * 3, 'owner': ['new'] * 3, 'memory': [[f'{x.chat}:{t}' for t in (60, 61, 62)], False, [False] * 3], 'goals': [None, None],
                           'mode': '0o600', 'report': [True] * 7, 'counts_only': [False] * 3, 'seed': [True] * 4}, (asleep, words, seed)
         launch = [json.loads((h.state / f'daimon-t{t}/entry.json.sueno').read_text())['asleep'].get(f'{x.chat}:{t}') for t in (60, 61, 62)]
         assert launch == [sueno['asleep'][f'{x.chat}:{t}'] for t in (60, 61, 62)], ('each was there, with its moment, before its entry started', launch, sueno)
         back = goes_back(h, 60, 61, 62)
-        # Months later, the first thing that comes. One says by itself what its person was owed, and the other does not.
+        old_opener(x, h, 60, 61, 62)
+        assert json.loads(h.sueno.read_text())['asleep'] == sueno['asleep'] and woke(h, 60, 61, 62) == [False] * 3, 'whoever enrolled them, they sleep'
+        # Months later, the first thing that comes. That one says by itself what its person was owed decides nothing.
         x.j.admit('Which word? [fixture:reply=the word is tamarind]', topic=60)
-        x.j.admit('And here? [fixture:reply=To move this Topic to another engine I took its goal off. To go on with it set it again with /goal. It was this one: Prune the plum trees before the winter]', topic=61)
+        x.j.admit('And here? [fixture:reply=To move this Topic I took its goal off. To go on with it set it again with /goal. It was this one: Prune the plum trees before the winter]', topic=61)
         x.j.admit('And in this one? [fixture:reply=the meadow is here]', topic=62)
         wait('it answers', lambda: posts(x, 60, 'the word is tamarind'), 150)
-        wait('the other too', lambda: posts(x, 61, 'took its goal off'), 150)
-        wait('what its person was owed is told', lambda: posts(x, 60, 'Plant every tree') and posts(x, 60, 'Water the roses'), 90)
+        wait('the other too, and what its person was owed is told', lambda: len(posts(x, 61, 'took its goal off')) == 2 and posts(x, 60, 'Plant every tree'), 150)
         wait('its person reads that it is kept closed', lambda: posts(x, 62, 'kept closed'), 150)
         wait('each scenario', lambda: [move_of(h, t)['scenario'] for t in (60, 61)] == ['passed'] * 2, 90)
         time.sleep(12)
@@ -2067,14 +2115,16 @@ def v46():
         wait('its scenario', lambda: move_of(h, 62)['scenario'] == 'passed', 90)
         wait('they are enrolled', lambda: all(f'daimon-t{t}' in h.profile.read_text() for t in (60, 61, 62)), 60)
         assert json.loads(h.sueno.read_text())['asleep'] == sueno['asleep'], 'their keys stay, with their moments'
+        words = pathlib.Path(h.do('sweep', 'report').stdout.strip()).read_text()
+        assert words.count('and its person was told:') == 2 and 'not told yet' not in words, words
         native = [json.loads(p.read_text()) for p in (h.state / 'daimon-t60/core/adapter').glob('native-*.json')]
         inputs = [i for n in native for i in n['history']]
-        counts = {'answers': [len(posts(x, 60, 'the word is tamarind')), len(posts(x, 61, 'took its goal off')), len(posts(x, 62, 'the meadow is here'))], 'goal': [''.join(posts(x, t)).count(g) for t, g in ((60, 'Plant every tree'), (61, 'Prune the plum'))],
-                  'words': [len(posts(x, 60, w)) for w in ('Water the roses', 'lemons', 'Tie up the vine')], 'history': 'Remember the word tamarind' in (native[0].get('seed') or ''), 'turns': its_turns(h, 60, 61, 62), 'ran': sum(w in (i.get('text') or '') for i in inputs for w in ('Count the trees', 'Name the trees', 'Cut the hedge', 'Paint the fence')),
+        counts = {'answers': [len(posts(x, 60, 'the word is tamarind')), len(posts(x, 61, 'set it again')) - 1, len(posts(x, 62, 'the meadow is here'))], 'goal': [''.join(posts(x, t)).count(g) for t, g in ((60, 'Plant every tree'), (61, 'Prune the plum'))],
+                  'words': [(len(posts(x, 60, w)), w in (native[0].get('seed') or '')) for w in ('Water the roses', 'lemons', 'Tie up the vine')], 'woke': woke(h, 60, 61, 62), 'history': 'Remember the word tamarind' in (native[0].get('seed') or ''), 'turns': its_turns(h, 60, 61, 62), 'ran': sum(w in (i.get('text') or '') for i in inputs for w in ('Count the trees', 'Name the trees', 'Cut the hedge', 'Paint the fence')),
                   'could_not': sum(len(posts(x, t, 'could not')) for t in (60, 61, 62)), 'old_turns': turns(x, since), 'alerts': h.told(), 'waits': [untaken(x, t) for t in (60, 61, 62)], 'classes': swept(h)['classes']}
         class_ = [sum(c[k] for c in counts['classes'].values()) for k in ('asleep', 'opened_and_answered')]
         del counts['classes']
-        assert counts == {'answers': [1, 1, 1], 'goal': [1, 1], 'words': [1, 1, 1], 'history': True, 'turns': [1, 1, 1], 'ran': 0, 'could_not': 0, 'old_turns': 0, 'alerts': [], 'waits': [[], [], []]} and class_ == [3, 3], (counts, class_)
+        assert counts == {'answers': [1, 1, 1], 'goal': [1, 2], 'words': [(0, True)] * 3, 'woke': [True] * 3, 'history': True, 'turns': [1, 1, 1], 'ran': 0, 'could_not': 0, 'old_turns': 0, 'alerts': [], 'waits': [[], [], []]} and class_ == [3, 3], (counts, class_)
         assert plum() is None and len(asked) == 4
         back += goes_back(h, 60, 61, 62)
         assert back == [True] * 6, back

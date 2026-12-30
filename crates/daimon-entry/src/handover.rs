@@ -48,7 +48,7 @@ use daimon_core::model::{
 use daimon_engine_flag::{ConversationKey, Engine, FlagError, Handover, Step};
 use serde::Deserialize;
 
-use crate::{Config, Flag, LOCAL, ingress, now};
+use crate::{Config, Flag, LOCAL, ingress, moved, now};
 
 /// The `handover` section of the configuration: what a held start imports.
 #[derive(Debug, Clone, Deserialize)]
@@ -129,7 +129,7 @@ pub(crate) enum Held {
 
 /// Where the handover's files are kept (the translation, the export, the
 /// writer's evidence), by handover id.
-fn files(config: &Config) -> PathBuf {
+pub(crate) fn files(config: &Config) -> PathBuf {
     config.dir.join("handover")
 }
 
@@ -148,7 +148,7 @@ fn state(
 }
 
 /// Writes `bytes` to `path` whole or not at all.
-fn write_whole(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_whole(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
@@ -339,23 +339,17 @@ pub(crate) fn movable(args: &[String]) -> i32 {
 /// Room for a part's number ("12/34" and a blank line).
 const PART_LABEL: usize = 24;
 
-/// The bundle with the closing notice: one notice at the
-/// conversation's home, pending until this core publishes it, under an id
-/// of the handover (imported once, verified with the rest). A text over the
-/// surface's limit is in ordered parts, as any answer is: the first under
-/// that id, the next ones under it with `-p000002`, `-p000003`... (a fixed width: parts
-/// are published in the order of their ids).
-pub(crate) fn with_closing_notice(
-    bundle: ConversationBundle,
+/// A text for the person at `home`, pending until this core publishes it,
+/// under an id of the move. One over the surface's limit is in ordered parts,
+/// as any answer is: the first under that id, the next ones under it with
+/// `-p000002`, `-p000003`... (a fixed width: parts are published in the order
+/// of their ids).
+pub(crate) fn notices(
+    conversation: &ConversationId,
     home: &ReturnAddress,
-    handover: &str,
+    first: &str,
     text: &str,
-) -> ConversationBundle {
-    let ConversationBundle {
-        conversation: id,
-        mut docs,
-        ..
-    } = bundle;
+) -> Vec<Delivery> {
     // Several parts carry their number: one sent again later can be placed.
     let limit = home.surface.text_limit().unwrap_or(usize::MAX);
     let mut texts = daimon_core::segment::segments(text, limit);
@@ -368,15 +362,15 @@ pub(crate) fn with_closing_notice(
     }
     let parts = u32::try_from(texts.len()).unwrap_or(u32::MAX);
     let created_at = Timestamp::now();
-    for (part, text) in (0u32..).zip(texts) {
-        let first = format!("d-move-closing-{handover}");
-        let notice = Delivery {
+    (0u32..)
+        .zip(texts)
+        .map(|(part, text)| Delivery {
             id: DeliveryId::new(if part == 0 {
-                first
+                first.to_owned()
             } else {
                 format!("{first}-p{:06}", part + 1)
             }),
-            conversation: Some(id.clone()),
+            conversation: Some(conversation.clone()),
             turn: None,
             covers: Vec::new(),
             destination: home.clone(),
@@ -392,7 +386,24 @@ pub(crate) fn with_closing_notice(
             said: None,
             progress: None,
             quiet: false,
-        };
+        })
+        .collect()
+}
+
+/// The bundle with the closing notice, imported once and verified with the
+/// rest: it is published as soon as this core serves the conversation.
+pub(crate) fn with_closing_notice(
+    bundle: ConversationBundle,
+    home: &ReturnAddress,
+    handover: &str,
+    text: &str,
+) -> ConversationBundle {
+    let ConversationBundle {
+        conversation: id,
+        mut docs,
+        ..
+    } = bundle;
+    for notice in notices(&id, home, &format!("d-move-closing-{handover}"), text) {
         if let Ok(v) = serde_json::to_value(&notice) {
             docs.entry("delivery".into())
                 .or_default()
@@ -519,6 +530,7 @@ pub(crate) fn translated(
             .or(closed.map(|by| StopRecord::keeps_closed(by, Timestamp(h.started_at))));
         bundle = held(bundle, stop)?;
     }
+    moved::keep(config, h, &source.bundle)?;
     write_carried_files(&m1, &config.attachments())?;
     write_whole(
         &kept,
