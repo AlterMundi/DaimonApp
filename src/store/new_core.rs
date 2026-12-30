@@ -129,6 +129,22 @@ impl Store {
         Ok(format!("native:{rowid}"))
     }
 
+    /// Whether [`Self::new_core_answer_show`] keeps this delivery.
+    pub(crate) fn new_core_answer_shown(&self, conversation: &str, delivery: &str) -> Result<bool> {
+        Ok(self.conn.lock().expect("store mutex poisoned").query_row(
+            "SELECT EXISTS(SELECT 1 FROM interaction_native_messages WHERE item_id=?1)
+                 OR EXISTS(SELECT 1 FROM audit_log WHERE action='canonical_routing_notice'
+                     AND json_extract(details_json,'$.new_core_delivery')=?2
+                     AND json_extract(details_json,'$.conversation')=?3)",
+            params![
+                format!("newcore:{conversation}:{delivery}"),
+                delivery,
+                conversation
+            ],
+            |r| r.get(0),
+        )?)
+    }
+
     /// The native item that shows a new-core answer: `(local turn, native
     /// thread, native turn, item)`, to carry its file. None for a notice.
     pub(crate) fn new_core_answer_item(
@@ -159,6 +175,30 @@ impl Store {
             params![id, human],
         )?;
         Ok(())
+    }
+
+    /// The same original, when the journal gives it back to this engine: it is
+    /// retained here again, to go on. One that went on already is as it is.
+    /// `None`: no row of it.
+    pub(crate) fn conversation_input_back(
+        &self,
+        human: i64,
+        id: &str,
+    ) -> Result<Option<super::ConversationInput>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE conversation_inputs SET phase='retained', instance_id=?3
+             WHERE id=?1 AND human_id=?2 AND phase='journaled'",
+            params![id, human, self.instance_id],
+        )?;
+        let known: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM conversation_inputs WHERE id=?1 AND human_id=?2)",
+            params![id, human],
+            |r| r.get(0),
+        )?;
+        known
+            .then(|| super::conversation_inputs::read_on(&conn, id, human))
+            .transpose()
     }
 }
 

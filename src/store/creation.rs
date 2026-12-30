@@ -884,7 +884,7 @@ impl Store {
         reserved: &[i64],
         give: impl FnOnce(i64) -> Result<Option<i64>>,
     ) -> Result<i64> {
-        if reserved.len() > 64 || reserved.iter().any(|id| *id <= 0) {
+        if reserved.len() > 128 || reserved.iter().any(|id| *id <= 0) {
             bail!("Invalid configured destination reservations");
         }
         let mut conn = self.conn.lock().expect("store mutex poisoned");

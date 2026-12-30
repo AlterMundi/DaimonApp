@@ -627,6 +627,13 @@ impl EngineFlag {
         Ok(begun.is_some())
     }
 
+    /// Whether the next message to the conversation may begin its move
+    /// ([`Self::moves_by_message`]), whatever runs in it now.
+    pub(crate) fn may_move(&self, k: SessionKey) -> Result<bool> {
+        Ok(self.waits_for_new_topics()
+            && self.with(|s| s.moves_now(&key(k), now()))?.unwrap_or(false))
+    }
+
     /// What this person said, or other conversations commissioned, to
     /// conversations of this engine, switched off, that nobody has taken yet.
     pub(crate) fn held(&self, human: i64) -> Result<Vec<daimon_engine_flag::Held>> {

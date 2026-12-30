@@ -434,6 +434,28 @@ pub(super) async fn engine_flag_pass(app: &App) {
                             continue;
                         }
                     };
+                    // One that this engine retained before it was journaled (a
+                    // voice, whose request is not text) goes on from there.
+                    if item.payload["submit"].is_null()
+                        && let Some(key) = conversation_key(item.conversation.as_str())
+                        && let Some(id) = item.payload["client_id"].as_str()
+                    {
+                        let back = conversation_inputs::taken_back(app, human, id);
+                        let back = Box::pin(crate::engine_flag::applying(key, back)).await;
+                        if let Some(back) = back {
+                            match back.and_then(|()| app.shared.engine_flag.ack(seq)) {
+                                Ok(()) => {}
+                                Err(error) => {
+                                    tracing::error!(
+                                        seq,
+                                        "A retained input was not taken back: {error:#}"
+                                    );
+                                    waiting.insert(item.conversation.as_str().to_string());
+                                }
+                            }
+                            continue;
+                        }
+                    }
                     // This engine's own request, or the canonical fields the
                     // other engine's web entry journaled (text, client id),
                     // under this entry's current binding.

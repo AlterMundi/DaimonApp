@@ -1740,7 +1740,7 @@ function boot(readOnly=false,standalone=false,options={}) {
     options.workspace.hooks.onEntry([{...older,receipt:'failed'},...many]);
     assert.equal(shown('input:telegram:49').dataset.receipt,'failed');
     assert.deepEqual([drawn().filter(row=>row[0].startsWith('stream:')).length,!!shown('stream:109'),!!shown('stream:110')],[60,false,true]);
-    const note=()=>lane.children.find(box=>box.textContent==='Older Telegram messages are not shown here.');
+    const note=()=>lane.children.find(box=>box.textContent==='Older messages are not shown here.');
     assert.equal(lane.children[lane.children.indexOf(note())+1],shown('stream:110'),'What is not drawn is told where it would be');
     options.workspace.hooks.onEntry(many.slice(0,60));assert.equal(note(),undefined);
     // Of the same instant, in the order of the stream.
@@ -2958,6 +2958,36 @@ function boot(readOnly=false,standalone=false,options={}) {
   await f.ui.refresh();assert.equal(outgoing.children[1].textContent,"Delivered");assert.equal(cards.filter(c=>c.dataset.sourceId?.startsWith('matrix-response:')).length,1);
   assert(!f.nodes.get('#conversation-timeline').children.some(c=>c.dataset.sourceId===echo),'A native own-copy and observed response receipt must not duplicate speech');
   f.ui.stop();console.log('Matrix Conversation: attribution, delivery uncertainty refresh and context-only human discussion passed.');
+})().catch(error=>{console.error(error);process.exitCode=1;});
+
+// The general of a being that is only in the app, from the stream to the page: a
+// voice message has its one card, which says how far it went, and what Gateway shows
+// for the new core is drawn once beside the replies that have a card of their own.
+(async()=>{
+  const IntegratorStream=require("../dashboard/web/integrator-stream.js");
+  const options={workspace:{refresh(){},reset(){},syncAudio(){},pinState(){},capture(){}}},f=boot(false,true,options),events=[];
+  const lane=f.nodes.get('#conversation-timeline'),id='77777777-1111-4111-8111-111111111111';
+  f.originals.set(id,{id,sequence:90,capture_order:900,phase:'journaled',voice:true,text:'Spoken',preview:'Spoken',received_at:'2024-01-01T00:03:00.000Z',native_binding_current:true});
+  await f.ui.refresh();
+  const add=(kind,source,key,text,doc)=>events.push({seq:events.length+1,topic:'entry',kind,source,key,at:`2024-01-01T00:03:0${events.length+1}.000Z`,text,doc});
+  const told=async()=>{
+    const stream=IntegratorStream.create({api:async()=>({schema:'daimon.gateway-stream/v1',items:events,instructions:{},before:1,after:events.length,earlier:false,more:false})});
+    await stream.initial();options.workspace.hooks.onEntry(stream.core('entry',240));
+  };
+  const voice=()=>lane.children.filter(box=>box.dataset.inputId===id||box.children[1].textContent==='Spoken').map(box=>[box.dataset.inputId,box.dataset.receipt]);
+  const drawn=()=>lane.children.filter(box=>box.dataset.event).map(box=>box.children[1].textContent),native=()=>lane.children.filter(box=>/^native:/.test(box.dataset.sourceId)).length;
+  const cards=native();assert(cards>0);
+  add('original','conversation_inputs',id,'',{channel:'conversation',role:'human',input_id:id,phase:'preparing',voice:true});add('status','conversation_inputs',id+':retained','Spoken',{input_id:id,phase:'retained'});
+  await told();assert.deepEqual(voice(),[[id,undefined]]);
+  const phase=(name,doc)=>add('status','core_originals','o-1:'+name,null,{input_id:'o-1',event_id:id,phase:name,local_turn:'t-1',...doc});
+  add('status','core_turns','t-1:running',null,{local_turn:'t-1',status:'running'});phase('accepted');
+  await told();assert.deepEqual(voice(),[[id,'working']]);
+  // One reply has a card of its own; the answer to this one is a notice.
+  add('reply','interaction_native_messages','n','Reply 8',{local_turn:8,internal:false});
+  add('reply','audit_log','5','I heard you',{kind:'original_notice',notice:true});add('status','core_turns','t-1:completed',null,{local_turn:'t-1',status:'completed'});phase('answered',{published:true});
+  for(let n=0;n<2;n++){await told();await f.ui.refresh();assert.deepEqual(voice(),[[id,'done']]);assert.deepEqual(drawn(),['I heard you']);assert.equal(native(),cards);}
+  options.workspace.hooks.onEntry([]);assert.deepEqual([voice(),drawn()],[[[id,undefined]],[]],'Without access nothing of it stays');
+  f.ui.stop();console.log('Conversation: the general of a being that is only in the app.');
 })().catch(error=>{console.error(error);process.exitCode=1;});
 
 // A peer's message is one card, by the id of its message, though both Gateway's

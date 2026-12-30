@@ -85,11 +85,22 @@ struct Kept {
     /// The last one whose outcome was told, or that was not of this Gateway
     /// and was told as such.
     told: Option<String>,
-    /// The orders of the app, the last ones, by the app's own id, and when each
-    /// came first: sent again, it is the same one.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    app: Vec<(String, u64)>,
+    /// When the last order of the app came.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    app: Option<u64>,
 }
+
+/// One order of the app, kept for good by the app's own id: sent again, however
+/// late, it is the same one.
+#[derive(Debug, Serialize, Deserialize)]
+struct InApp {
+    /// When it came first.
+    at: u64,
+    text: String,
+}
+
+/// One order of the app is decided at a time.
+static IN_APP: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// One message of the person that orders something.
 struct Sent {
@@ -117,32 +128,34 @@ impl Sent {
         }
     }
 
-    /// And whether it came before.
-    fn in_app(shared: &AppShared, id: &str) -> Result<(Self, bool)> {
-        let mut kept = kept(shared)?;
-        let known = kept.app.iter().find(|(known, _)| known == id);
-        let known = known.map(|(_, at)| *at);
-        let at = if let Some(at) = known {
-            at
+    fn in_app(shared: &AppShared, id: &str, text: &str) -> Result<Self> {
+        let by_id = format!("{KEPT}:app:{id}");
+        let known = shared.store.bot_state_value(&by_id)?;
+        let at = if let Some(known) = known {
+            let known: InApp = serde_json::from_str(&known)?;
+            anyhow::ensure!(
+                known.text == text,
+                "Original conversation input identity is immutable"
+            );
+            known.at
         } else {
             // Each after the one before it, also within a millisecond.
-            let last = kept.app.last().map_or(0, |(_, at)| *at);
-            let at = crate::engine_flag::now().max(last + 1);
-            kept.app.push((id.to_owned(), at));
-            if kept.app.len() > 16 {
-                kept.app.remove(0);
-            }
+            let mut kept = kept(shared)?;
+            let at = crate::engine_flag::now().max(kept.app.map_or(0, |last| last + 1));
+            kept.app = Some(at);
             keep(shared, &kept)?;
+            let text = text.to_owned();
+            let order = serde_json::to_string(&InApp { at, text })?;
+            shared.store.save_bot_state(&by_id, &order)?;
             at
         };
         // The store names a row by its number (`decide_pause`): that moment.
-        let sent = Self {
+        Ok(Self {
             id: format!("tg:{at}"),
             at: Some(at),
             number: at,
             thread: None,
-        };
-        Ok((sent, known.is_some()))
+        })
     }
 }
 
@@ -275,17 +288,25 @@ pub(super) fn from_app(app: &App, human: i64, id: &str, text: &str) -> Result<()
     let command = normalize_command(text, None);
     let asked = command.and_then(|(name, args)| read(&name, &args));
     let asked = asked.filter(|_| exact(text, None));
-    let (sent, again) = Sent::in_app(shared, id)?;
-    let told = settled(app, &sent, human, asked);
-    let shown = tell_in_app(app, &format!("all-{id}"), Some(id), told);
-    // What it was answered stands, if it was: now it would be another text.
-    shown.or_else(|error| if again { Ok(()) } else { Err(error) })
+    let _one = IN_APP.lock().expect("app order mutex poisoned");
+    let sent = Sent::in_app(shared, id, text)?;
+    let (answer, general) = (format!("all-{id}"), general(shared)?);
+    // What it was answered stands. Only that says that it was taken: one whose
+    // answer was not kept is answered now, as the same order.
+    if (shared.store).new_core_answer_shown(general.as_str(), &answer)? {
+        return Ok(());
+    }
+    tell_in_app(app, &answer, Some(id), settled(app, &sent, human, asked))
+}
+
+fn general(shared: &AppShared) -> Result<daimon_engine_flag::ConversationKey> {
+    let cfg = shared.config.interaction.as_ref();
+    let cfg = cfg.context("Missing integrating entry")?;
+    Ok(crate::engine_flag::key(cfg.entry()))
 }
 
 fn tell_in_app(app: &App, id: &str, client: Option<&str>, text: String) -> Result<()> {
-    let cfg = app.shared.config.interaction.as_ref();
-    let general = crate::engine_flag::key(cfg.context("Missing integrating entry")?.entry());
-    new_core::answer_at(app, id, &general, None, client, text)
+    new_core::answer_at(app, id, &general(&app.shared)?, None, client, text)
 }
 
 /// What is answered to someone who is allowed here; none: nothing. `asked`:

@@ -311,8 +311,10 @@ fn a_being_without_telegram_stays_when_the_other_release_cannot_serve_it() {
         let (_dir, this) = on(says, &app);
         waits_for(&this, None, |w| w.is_none());
     }
-    let (_dir, this) = on(old, &json!({"telegram": "http://127.0.0.1:1/bot"}));
-    assert_eq!(this.waits(None), None);
+    for home in [json!({}), json!({"app_home": null})] {
+        let (_dir, this) = on(old, &home);
+        assert_eq!(this.waits(None), None, "{home}");
+    }
 }
 
 /// What the start-topic of an earlier release wrote in a pause is no word on

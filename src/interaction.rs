@@ -801,7 +801,10 @@ impl InteractionConfig {
 
     /// The topics that this configuration names, which no new one may take.
     pub(crate) fn reserved(&self) -> Vec<i64> {
-        self.targets.iter().map(|target| target.topic_id).collect()
+        let named = self.targets.iter().map(|target| target.topic_id);
+        let named = named.chain(self.arbiter_topics.iter().map(|topic| topic.topic_id));
+        let distinct: std::collections::BTreeSet<_> = named.collect();
+        distinct.into_iter().collect()
     }
 
     /// The harness selected for the general conversation; Codex when omitted.
@@ -1994,6 +1997,11 @@ mod tests {
                 .and_then(|a| a.daily_requests_per_caller),
             Some(3)
         );
+        // Nor does a new topic take the number of one that is no target.
+        let mut alone = config(serde_json::json!([limits(20, 2), limits(30, 2)]));
+        alone.validate().unwrap();
+        alone.targets.truncate(1);
+        assert_eq!(alone.reserved(), [20, 30]);
         assert!(selected.arbiter(SessionKey::new(-5, Some(7))).is_none());
         assert!(selected.arbiter(SessionKey::new(-6, Some(20))).is_none());
         assert!(

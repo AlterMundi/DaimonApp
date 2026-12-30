@@ -49,6 +49,215 @@ async fn a_message_from_the_app_begins_the_move_of_its_topic() {
     assert_eq!(item.payload["return"]["conversation"], "100:7");
 }
 
+/// What selects the topic in the app, as its page names it.
+fn selected(app: &App, k: SessionKey) -> Value {
+    let store = &app.shared.store;
+    let all = store.conversation_workspace_destinations(100, A).unwrap();
+    let key = key(k);
+    let items = all["items"].as_array().unwrap();
+    let one = items.iter().find(|v| v["audio_key"] == key.as_str());
+    one.unwrap_or_else(|| panic!("{all}"))["destination"].clone()
+}
+
+/// A goal for the selected topic is a command as any other: it moves nothing.
+#[tokio::test]
+async fn a_goal_of_the_selected_topic_does_not_begin_its_move() {
+    let (mut app, _db, dir, mut driver) = general_with_bee(Engine::Old);
+    with_door(&mut app, &dir, false);
+    let shared = Arc::get_mut(&mut app.shared).unwrap();
+    let cfg = shared.config.interaction.as_mut().unwrap();
+    cfg.targets[0].harness = Some(crate::execution::Harness::Claude);
+    let being = format!("dm:being:v1:{}", "A".repeat(43));
+    cfg.claude_foreground = Some(
+        serde_json::from_value(
+            json!({"worker_command": ["/bin/false"], "interaction_direct": true,
+            "transport": {"command": ["/bin/false"], "timeout_seconds": 5,
+                "source": {"kind": "body", "being_ref": being, "embodiment_id": "fixture"}}}),
+        )
+        .unwrap(),
+    );
+    driver.may_move(&[key(B)], now() + 60_000).unwrap();
+    let send = |text: &str| {
+        let line = web_submit(&app, text, selected(&app, B));
+        let line = line.replacen("submit ", "submit-human ", 1);
+        let app = app.clone();
+        async move { conversation_inputs::command_input(&app, 100, &line).await }
+    };
+    let sent = send("/goal ship it").await.unwrap();
+    assert!(sent["routing"]["instruction"].is_string(), "{sent}");
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(driver.handover(&key(B)).unwrap(), None);
+    // What they write to it there does.
+    send("ship it").await.unwrap();
+    assert!(driver.handover(&key(B)).unwrap().is_some());
+}
+
+/// `#Topic ...` typed to the general is that topic's, also where the general may
+/// move by its next message, and while it moves: it never begins that move, nor
+/// waits in its journal.
+#[tokio::test]
+async fn a_message_for_a_topic_does_not_move_the_general() {
+    for (telegram, moving) in [(true, false), (false, false), (true, true), (false, true)] {
+        let (mut app, _db, dir, mut driver) = general_on(Engine::Old);
+        with_door(&mut app, &dir, telegram);
+        let shared = Arc::get_mut(&mut app.shared).unwrap();
+        shared.config.interaction.as_mut().unwrap().targets =
+            serde_json::from_value(json!([{"name": "Bee", "topic_id": B.thread_id}])).unwrap();
+        let store = &app.shared.store;
+        let defaults = &app.shared.session_defaults;
+        store.ensure_session(B, 100, defaults).unwrap();
+        store.set_session_codex_thread(B, "native-bee").unwrap();
+        if moving {
+            driver.begin(&key(A), Engine::New, now(), 60_000).unwrap();
+        } else {
+            driver.may_move(&[key(A), key(B)], now() + 60_000).unwrap();
+        }
+        let line = web_submit(&app, "#Bee continue", Value::Null);
+        let sent = conversation_inputs::command_input(&app, 100, &line)
+            .await
+            .unwrap();
+        assert_eq!(sent["routing"]["target"], json!(B), "{sent}");
+        assert_eq!(driver.journal(&key(A)).unwrap().len(), 0, "{telegram}");
+        assert_eq!(driver.handover(&key(A)).unwrap().is_some(), moving);
+        assert_eq!(driver.handover(&key(B)).unwrap().is_some(), !moving);
+        let of_bee = driver.journal(&key(B)).unwrap();
+        assert_eq!(of_bee.len(), usize::from(!moving), "{of_bee:?}");
+    }
+}
+
+/// A recorded message whose words come while the general moves waits behind what
+/// was typed before, for the engine that has the general in the end: also this
+/// one again, which then goes on with it. One for a topic that was selected goes
+/// there, and an interruption stays one.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_voice_that_comes_while_the_general_moves_waits_its_turn() {
+    #[derive(Debug, PartialEq)]
+    enum Says {
+        ToTheGeneral,
+        ToBee,
+        Interrupt,
+    }
+    for says in [Says::ToTheGeneral, Says::ToBee, Says::Interrupt] {
+        let mut f = FailedClip::new(None).await;
+        let (go, words) = (
+            f.dir.path().join("go"),
+            if says == Says::Interrupt {
+                "/interrupt and say this"
+            } else {
+                "said aloud"
+            },
+        );
+        let script = format!(
+            r#"while [ ! -e '{}' ]; do sleep 0.02; done; echo '{{"text":"{words}","final":true}}'"#,
+            go.display()
+        );
+        let shared = Arc::get_mut(&mut f.app.shared).unwrap();
+        shared.config.voice = Some(
+            serde_json::from_value(json!({"transcriber_label": "fixture",
+                "transcription_command": ["/bin/sh", "-c", script, "voice"]}))
+            .unwrap(),
+        );
+        shared.config.interaction.as_mut().unwrap().targets =
+            serde_json::from_value(json!([{"name": "Bee", "topic_id": B.thread_id}])).unwrap();
+        let store = &f.app.shared.store;
+        let defaults = &f.app.shared.session_defaults;
+        store.ensure_session(B, 100, defaults).unwrap();
+        store.set_session_codex_thread(B, "native-bee").unwrap();
+        let id = uuid::Uuid::now_v7().to_string();
+        std::fs::copy(&f.clip, f.clip.with_file_name(&id)).unwrap();
+        let mut clip = json!({"binding": page_binding(&f.app), "id": id, "mime": "audio/wav",
+            "audio_sha256": f.request["audio_sha256"]});
+        match says {
+            Says::ToTheGeneral => {}
+            Says::ToBee => clip["reply"] = selected(&f.app, B),
+            Says::Interrupt => clip["avatar_interrupt"] = json!(true),
+        }
+        f.request["id"] = json!(id);
+        f.command(format!("voice submit {clip}")).await.unwrap();
+        let move_ = f.driver.begin(&key(A), Engine::New, now(), 60_000).unwrap();
+        let typed = web_submit(&f.app, "typed first", Value::Null);
+        f.command(typed).await.unwrap();
+        std::fs::write(&go, "").unwrap();
+        let heard = f.settled().await;
+        let journal = f.driver.journal(&key(A)).unwrap();
+        let waits: Vec<_> = (journal.iter())
+            .map(|i| i.payload["text"].as_str().or(i.payload["op"].as_str()))
+            .map(Option::unwrap)
+            .collect();
+        match says {
+            Says::ToTheGeneral => assert_eq!(waits, ["typed first", words], "{heard}"),
+            Says::ToBee => assert_eq!(waits, ["typed first"], "{heard}"),
+            Says::Interrupt => {
+                assert_eq!(waits, ["typed first", "interrupt", words], "{heard}");
+            }
+        }
+        if says == Says::ToBee {
+            assert_eq!(heard["routing"]["target"], json!(B), "{heard}");
+            continue;
+        }
+        assert_eq!(heard["phase"], "journaled", "{heard}");
+        f.driver.abort(&move_.id, "test", now()).unwrap();
+        telegram_ingress::engine_flag_pass(&f.app).await;
+        let after = f.settled().await;
+        assert_ne!(after["phase"], "journaled", "It goes on here: {after}");
+        assert_eq!(after["voice"], heard["voice"]);
+        let left = f.driver.unapplied(Engine::Old).unwrap();
+        assert!(left.is_empty(), "{left:?}");
+    }
+}
+
+/// With this engine off, one who was told that their topic opens is told once in
+/// the app that it does not, when who opens it stopped meanwhile.
+#[tokio::test]
+async fn who_waits_is_told_in_the_app_that_nobody_opens_the_topic() {
+    let (mut app, _db, dir, driver) = general_on(Engine::New);
+    let store = &app.shared.store;
+    let defaults = &app.shared.session_defaults;
+    store.ensure_session(B, 100, defaults).unwrap();
+    store.set_explicit_session_title(B, "Garden").unwrap();
+    let conn = rusqlite::Connection::open(dir.path().join("flag.sqlite")).unwrap();
+    // It speaks for itself some moments more.
+    let looked = |at: u64| {
+        conn.execute(
+            "INSERT OR REPLACE INTO meta VALUES('mover_looked_at', ?1)",
+            [at.to_string()],
+        )
+        .unwrap();
+    };
+    looked(0);
+    let lasts = driver.mover_until().unwrap().unwrap();
+    looked(now() + 400 - lasts);
+    let shared = Arc::get_mut(&mut app.shared).unwrap();
+    shared.config.telegram.enabled = false;
+    shared.engine_flag = EngineFlag::open(Some(&EngineFlagConfig {
+        store: dir.path().join("flag.sqlite"),
+        topics: vec!["*".into()],
+        cross_engine: false,
+        doors: Default::default(),
+        new_topic_door: Some("/run/t{thread}/door.sock".into()),
+        old_engine_off: true,
+        global_stop: None,
+    }))
+    .unwrap()
+    .into();
+    let flag = &app.shared.engine_flag;
+    let payload = || json!({"text": "Hello", "author": 100, "client_id": "one"});
+    flag.admit(B, EntryPoint::Web, IngressKind::Human, "web:one", payload)
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    let long_ago = tokio::time::Instant::now().checked_sub(std::time::Duration::from_secs(91));
+    for _ in 0..2 {
+        unopened::run(&app, 100, None, &mut long_ago.clone())
+            .await
+            .unwrap();
+    }
+    let told = shown(&app);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].starts_with("#Garden: "), "{told:?}");
+    assert!(told[0].contains("could not open this Topic"), "{told:?}");
+}
+
 /// The general, too, with the files of the message as the new engine reads them.
 #[tokio::test]
 async fn a_message_from_the_app_begins_the_move_of_the_general() {
