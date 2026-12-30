@@ -275,3 +275,42 @@ fn the_credential_is_not_shown() {
     let shown = format!("{:?}", Client::new(device()).unwrap());
     assert!(shown.contains("example.test") && !shown.contains("fixture-"));
 }
+
+#[tokio::test]
+async fn what_changes_is_heard_until_it_ends() {
+    let said =
+        ": keepalive\n\ndata: {\"changes\": [\"conversation\", \"stream\"]}\n\ndata: {\"cut\":";
+    let (client, asked) = served(http("200 OK", said)).await;
+    let mut changes = client.changes().await.unwrap();
+    assert_eq!(changes.next().await.unwrap(), Some(vec![]));
+    assert_eq!(
+        changes.next().await.unwrap(),
+        Some(vec!["conversation".into(), "stream".into()])
+    );
+    assert_eq!(changes.next().await.unwrap(), None);
+    assert!(
+        asked
+            .await
+            .unwrap()
+            .starts_with("GET /api/interaction/events ")
+    );
+
+    let (client, _) = served(http("200 OK", "event: expired\ndata: {}\n\n")).await;
+    let ended = client.changes().await.unwrap().next().await;
+    assert!(matches!(ended, Err(Error::AccessEnded(_))));
+
+    let (client, _) = served(http("401 Unauthorized", r#"{"detail":"Gone"}"#)).await;
+    assert!(matches!(client.changes().await, Err(Error::AccessEnded(why)) if why == "Gone"));
+}
+
+#[tokio::test]
+async fn the_conversations_keep_what_is_not_known() {
+    let one = json!({"id": "a".repeat(24), "title": "Tema", "last_activity_at": 1.5,
+        "execution": "working", "human_action_pending": null, "engine": "new",
+        "destination": {"source": "session:1", "revision": "b".repeat(64)}});
+    let (client, _) = served(http("200 OK", &json!({"sessions": [one]}).to_string())).await;
+    let all = client.conversations().await.unwrap().sessions;
+    assert_eq!(all[0].title, "Tema");
+    assert_eq!(all[0].more["engine"], "new");
+    assert_eq!(all[0].destination.as_ref().unwrap().source, "session:1");
+}

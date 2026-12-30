@@ -408,6 +408,88 @@ pub struct StreamPage {
     pub topic: Option<Topic>,
 }
 
+/// The person's conversations, as the web's list has them. It has more fields
+/// than these, and is not in the schema yet.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Conversations {
+    /// Each one, the last used first.
+    pub sessions: Vec<Conversation>,
+    /// The other fields.
+    #[serde(flatten)]
+    pub more: Map<String, Value>,
+}
+
+/// One conversation of the person and how it is now.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Conversation {
+    /// Its topic, as the stream names it.
+    pub id: Topic,
+    /// Its name.
+    pub title: String,
+    /// When something was last said in it, in seconds since 1970.
+    pub last_activity_at: Option<f64>,
+    /// `working`, `idle`, `queued` or `unknown`.
+    pub execution: String,
+    /// Whether it has a question or a permission open for the person.
+    #[serde(default)]
+    pub human_action_pending: Option<bool>,
+    /// How many messages wait in it.
+    #[serde(default)]
+    pub waiting_count: Option<i64>,
+    /// `active` while it has a goal of its own.
+    #[serde(default)]
+    pub goal_state: Option<String>,
+    /// What to name in `reply` so that an original goes to it.
+    #[serde(default)]
+    pub destination: Option<Reference>,
+    /// Whether it is the one that integrates the others.
+    #[serde(default)]
+    pub is_entry: bool,
+    /// The harness and the model that serve it.
+    #[serde(default)]
+    pub runtime: Option<Map<String, Value>>,
+    /// The other fields.
+    #[serde(flatten)]
+    pub more: Map<String, Value>,
+}
+
+/// Something kept that a message can be about or go to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reference {
+    /// What it is.
+    pub source: String,
+    /// The one that was seen.
+    pub revision: String,
+}
+
+/// A file that goes with an original, kept first with `file.upload`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OriginalFile {
+    /// Its identity in this original: a UUID.
+    pub file_id: String,
+    /// The digest of its bytes, in hexadecimal.
+    pub sha256: String,
+    /// Its name, at most 240 bytes and without a path.
+    pub name: String,
+    /// Its media type, without parameters.
+    pub mime: String,
+    /// Its bytes: at most 20 MiB, and 40 MiB all those of an original.
+    pub size: u64,
+}
+
+/// What is said of a recording that is an original.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VoiceOriginal {
+    /// The conversation it was said in.
+    pub binding: Binding,
+    /// Its identity, as that of a written one.
+    pub id: OriginalId,
+    /// `audio/ogg;codecs=opus`, `audio/mp4`, `audio/webm`, `audio/wav` or `audio/mpeg`.
+    pub media_type: String,
+    /// What it answers or where it goes.
+    pub reply: Option<Reference>,
+}
+
 /// Where the person writes from: context for the daimon, never authority.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[schemars(inline, deny_unknown_fields)]

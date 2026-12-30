@@ -4,20 +4,32 @@ use std::fmt;
 use std::time::Duration;
 
 use reqwest::{Method, StatusCode, header};
-use serde::{Deserialize, de::DeserializeOwned};
-use serde_json::Value;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tokio::time::Instant;
 
 use crate::v1;
 
 /// How long one request may take.
 const DEADLINE: Duration = Duration::from_secs(20);
+/// The same for the list of conversations: the Gateway asks each one how it is.
+const LIST_DEADLINE: Duration = Duration::from_secs(60);
+/// The same for a part read aloud: the voice is made while it waits.
+const SPEECH_DEADLINE: Duration = Duration::from_secs(120);
+/// How long one hearing of the changes lasts at most.
+const CHANGES_LIFE: Duration = Duration::from_secs(3600);
+/// How long the notices may be silent.
+const SILENCE: Duration = Duration::from_secs(45);
+/// The most bytes of one notice.
+const NOTICE: usize = 65536;
 /// The same for the bytes of a file, on a slow link.
 const FILE_DEADLINE: Duration = Duration::from_secs(600);
 
-/// The credential file that enrolling a device writes
-/// (`telecodex.companion-device/v1`).
-#[derive(Clone, Deserialize)]
+/// The credential of a device: the file that enrolling one writes
+/// (`telecodex.companion-device/v1`), or what an app gets from its person.
+/// Writing it out gives the secret: only where the app keeps it.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Device {
     /// Where the Gateway is served, scheme and host.
     pub origin: String,
@@ -27,6 +39,25 @@ pub struct Device {
     pub expires: i64,
     authorization: String,
     csrf: String,
+}
+
+impl Device {
+    /// The credential of an app that made its own secret.
+    pub(crate) fn of_app(
+        origin: String,
+        prefix: String,
+        expires: i64,
+        secret: &str,
+        csrf: String,
+    ) -> Self {
+        Self {
+            origin,
+            prefix,
+            expires,
+            authorization: format!("Companion {secret}"),
+            csrf,
+        }
+    }
 }
 
 impl fmt::Debug for Device {
@@ -76,6 +107,7 @@ pub enum Error {
 #[derive(Clone, Debug)]
 pub struct Client {
     http: reqwest::Client,
+    web: String,
     base: String,
     device: Device,
 }
@@ -90,14 +122,9 @@ impl Client {
     /// The same, reached at another address: a tunnel or a test. The credential
     /// is sent to it, so it is never one that an answer or a message names.
     pub fn at(base: &str, device: Device) -> Result<Self, Error> {
-        let http = reqwest::Client::builder()
-            .timeout(DEADLINE)
-            // The credential goes only where it was enrolled.
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| Error::Unavailable(e.to_string()))?;
         Ok(Self {
-            http,
+            http: agent()?,
+            web: format!("{base}/api/interaction"),
             base: format!("{base}/api/gateway/v1"),
             device,
         })
@@ -185,6 +212,39 @@ impl Client {
         }
     }
 
+    /// The person's conversations and how each one is now, the last used first.
+    pub async fn conversations(&self) -> Result<v1::Conversations, Error> {
+        let request = self
+            .to(Method::GET, format!("{}/sessions", self.web))
+            .timeout(LIST_DEADLINE);
+        answered(request).await.map_err(unread)
+    }
+
+    /// Tells when there is something new to read, until it is dropped or ends.
+    pub async fn changes(&self) -> Result<Changes, Error> {
+        let lost = |e: reqwest::Error| Error::Unavailable(e.without_url().to_string());
+        let request = self
+            .to(Method::GET, format!("{}/events", self.web))
+            .timeout(CHANGES_LIFE);
+        let mut response = request.send().await.map_err(lost)?;
+        let status = response.status();
+        if !status.is_success() {
+            let mut body = Vec::new();
+            while let Ok(Some(more)) = response.chunk().await {
+                body.extend_from_slice(&more);
+            }
+            return Err(failure(
+                status,
+                serde_json::from_slice(&body).unwrap_or_default(),
+            ));
+        }
+        Ok(Changes {
+            response,
+            held: Vec::new(),
+            heard: Instant::now(),
+        })
+    }
+
     /// `original.list`: the newest originals and the conversation as it is now.
     pub async fn originals(&self) -> Result<v1::OriginalPage, Error> {
         self.read("/originals", &[]).await
@@ -199,21 +259,73 @@ impl Client {
         if let Some(name) = original.said_twice() {
             return Err(Error::Refused(format!("{name} is said twice")));
         }
-        let request = self
-            .request(Method::POST, "/originals")
-            .header("x-dashboard-csrf", &self.device.csrf)
-            .header(header::ORIGIN, &self.device.origin)
-            .json(original);
-        let submitted: v1::OriginalSubmitted = match self.answer(request).await {
-            Ok(submitted) => submitted,
-            Err(Answer::Failed(status, body)) => return Err(not_submitted(status, body)),
-            Err(Answer::Unread(detail)) => return Err(Error::Unconfirmed(detail)),
-        };
-        if *submitted.id() == original.id {
-            Ok(submitted)
-        } else {
-            Err(Error::Unconfirmed(OTHER.into()))
+        let request = self.act("/originals").json(original);
+        submitted(request, &original.id).await
+    }
+
+    /// `file.upload`: keeps the bytes of a file that an original will name. The
+    /// same file may be kept again: its name is its digest.
+    pub async fn upload(&self, file: &v1::OriginalFile, bytes: Vec<u8>) -> Result<(), Error> {
+        if bytes.len() as u64 != file.size || format!("{:x}", Sha256::digest(&bytes)) != file.sha256
+        {
+            return Err(Error::Refused("these are not the bytes of the file".into()));
         }
+        let named = serde_json::to_string(file).map_err(|e| Error::Refused(e.to_string()))?;
+        let request = self
+            .act("/files")
+            .timeout(FILE_DEADLINE)
+            .header("x-file-reference", escaped(&named))
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(bytes);
+        let _: Value = answered(request).await.map_err(unread)?;
+        Ok(())
+    }
+
+    /// `voice.submit`: a recording as an original. Its words come in the stream,
+    /// under the same identity.
+    pub async fn speak(
+        &self,
+        voice: &v1::VoiceOriginal,
+        audio: Vec<u8>,
+    ) -> Result<v1::OriginalSubmitted, Error> {
+        let mut request = self
+            .act("/voice")
+            .timeout(FILE_DEADLINE)
+            .header("x-input-binding", &voice.binding.0)
+            .header("x-input-id", &voice.id.0)
+            .header("x-audio-sha256", format!("{:x}", Sha256::digest(&audio)))
+            .header(header::CONTENT_TYPE, &voice.media_type);
+        if let Some(reply) = &voice.reply {
+            request = request
+                .header("x-reply-source", &reply.source)
+                .header("x-reply-revision", &reply.revision);
+        }
+        submitted(request.body(audio), &voice.id).await
+    }
+
+    /// `speech.read`: a part of a text of the stream read aloud, from an offset
+    /// that starts at 0 and that each part gives for the next one. `whole` is the
+    /// text as it is seen, which says that it is still the same.
+    pub async fn listen(&self, seq: i64, whole: &str, offset: u64) -> Result<Spoken, Error> {
+        let lost = |e: reqwest::Error| Error::Unavailable(e.without_url().to_string());
+        let request = self.act("/speech").timeout(SPEECH_DEADLINE).json(&json!({
+            "source": format!("stream:{seq}"),
+            "revision": format!("{:x}", Sha256::digest(whole)),
+            "offset": offset,
+        }));
+        let response = request.send().await.map_err(lost)?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.bytes().await.unwrap_or_default();
+            return Err(failure(
+                status,
+                serde_json::from_slice(&body).unwrap_or_default(),
+            ));
+        }
+        let next = response.headers().get("x-presentation-next-offset");
+        let next = next.and_then(|n| n.to_str().ok()?.parse().ok());
+        let audio = response.bytes().await.map_err(lost)?.to_vec();
+        Ok(Spoken { audio, next })
     }
 
     /// `original.receipt`: where one original stands.
@@ -238,34 +350,150 @@ impl Client {
         query: &[(&str, String)],
     ) -> Result<T, Error> {
         let request = self.request(Method::GET, path).query(query);
-        self.answer(request).await.map_err(|answer| match answer {
-            Answer::Failed(status, body) => failure(status, body),
-            Answer::Unread(detail) => Error::Unavailable(detail),
-        })
+        answered(request).await.map_err(unread)
     }
 
     fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
+        self.to(method, format!("{}{path}", self.base))
+    }
+
+    fn to(&self, method: Method, url: String) -> reqwest::RequestBuilder {
         self.http
-            .request(method, format!("{}{path}", self.base))
+            .request(method, url)
             .header(header::AUTHORIZATION, &self.device.authorization)
     }
 
-    async fn answer<T: DeserializeOwned>(
-        &self,
-        request: reqwest::RequestBuilder,
-    ) -> Result<T, Answer> {
-        let unread = |e: reqwest::Error| Answer::Unread(e.without_url().to_string());
-        let response = request.send().await.map_err(unread)?;
-        let status = response.status();
-        if status.is_success() {
-            let body = response.bytes().await.map_err(unread)?;
-            return serde_json::from_slice(&body)
-                .map_err(|e| Answer::Unread(format!("the answer could not be read: {e}")));
+    /// A request that does something: with what says that it is not a page's.
+    fn act(&self, path: &str) -> reqwest::RequestBuilder {
+        self.request(Method::POST, path)
+            .header("x-dashboard-csrf", &self.device.csrf)
+            .header(header::ORIGIN, &self.device.origin)
+    }
+}
+
+/// A part of a text read aloud.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Spoken {
+    /// A WAV.
+    pub audio: Vec<u8>,
+    /// Where the next part starts. None: this was the last.
+    pub next: Option<u64>,
+}
+
+impl fmt::Debug for Spoken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Spoken")
+            .field("bytes", &self.audio.len())
+            .field("next", &self.next)
+            .finish()
+    }
+}
+
+/// What makes the requests.
+pub(crate) fn agent() -> Result<reqwest::Client, Error> {
+    reqwest::Client::builder()
+        .timeout(DEADLINE)
+        // The credential goes only where it was given.
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| Error::Unavailable(e.to_string()))
+}
+
+/// A header that has any words: as the page's `encodeURIComponent`.
+fn escaped(said: &str) -> String {
+    let mut out = String::with_capacity(said.len() * 2);
+    for byte in said.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
         }
-        // The status is known by now, also when its body cannot be read.
-        let body = response.bytes().await.unwrap_or_default();
-        let body = serde_json::from_slice(&body).unwrap_or_default();
-        Err(Answer::Failed(status, body))
+    }
+    out
+}
+
+/// Sends an original, whatever it is made of.
+async fn submitted(
+    request: reqwest::RequestBuilder,
+    id: &v1::OriginalId,
+) -> Result<v1::OriginalSubmitted, Error> {
+    let submitted: v1::OriginalSubmitted = match answered(request).await {
+        Ok(submitted) => submitted,
+        Err(Answer::Failed(status, body)) => return Err(not_submitted(status, body)),
+        Err(Answer::Unread(detail)) => return Err(Error::Unconfirmed(detail)),
+    };
+    if submitted.id() == id {
+        Ok(submitted)
+    } else {
+        Err(Error::Unconfirmed(OTHER.into()))
+    }
+}
+
+pub(crate) async fn answered<T: DeserializeOwned>(
+    request: reqwest::RequestBuilder,
+) -> Result<T, Answer> {
+    let unread = |e: reqwest::Error| Answer::Unread(e.without_url().to_string());
+    let response = request.send().await.map_err(unread)?;
+    let status = response.status();
+    if status.is_success() {
+        let body = response.bytes().await.map_err(unread)?;
+        return serde_json::from_slice(&body)
+            .map_err(|e| Answer::Unread(format!("the answer could not be read: {e}")));
+    }
+    // The status is known by now, also when its body cannot be read.
+    let body = response.bytes().await.unwrap_or_default();
+    let body = serde_json::from_slice(&body).unwrap_or_default();
+    Err(Answer::Failed(status, body))
+}
+
+/// What [`Client::changes`] gives.
+#[derive(Debug)]
+pub struct Changes {
+    response: reqwest::Response,
+    held: Vec<u8>,
+    heard: Instant,
+}
+
+impl Changes {
+    /// The next notice: what changed (`stream`, `conversation`), or nothing when
+    /// the Gateway only says that it is there. It is none when the notices end,
+    /// and then they are asked for again. A call that is dropped loses nothing.
+    pub async fn next(&mut self) -> Result<Option<Vec<String>>, Error> {
+        loop {
+            if let Some(end) = self.held.windows(2).position(|two| two == b"\n\n") {
+                let block: Vec<u8> = self.held.drain(..end + 2).collect();
+                let block = String::from_utf8_lossy(&block);
+                if block.lines().any(|line| line == "event: expired") {
+                    return Err(Error::AccessEnded("the access ended".into()));
+                }
+                let said = block.lines().find_map(|line| line.strip_prefix("data: "));
+                let said: Value = said
+                    .and_then(|said| serde_json::from_str(said).ok())
+                    .unwrap_or_default();
+                let named = said["changes"].as_array().into_iter().flatten();
+                let named = named.filter_map(|name| Some(name.as_str()?.to_owned()));
+                return Ok(Some(named.collect()));
+            }
+            // A silence is a lost link: a notice comes every fifteen seconds.
+            let more = tokio::time::timeout_at(self.heard + SILENCE, self.response.chunk())
+                .await
+                .map_err(|_| Error::Unavailable("nothing is heard".into()))?
+                .map_err(|e| Error::Unavailable(e.without_url().to_string()))?;
+            let Some(more) = more else { return Ok(None) };
+            self.heard = Instant::now();
+            self.held.extend_from_slice(&more);
+            if self.held.len() > NOTICE {
+                return Err(Error::Unavailable("a notice is too long".into()));
+            }
+        }
+    }
+}
+
+/// A read that gave no document.
+pub(crate) fn unread(answer: Answer) -> Error {
+    match answer {
+        Answer::Failed(status, body) => failure(status, body),
+        Answer::Unread(detail) => Error::Unavailable(detail),
     }
 }
 
@@ -281,7 +509,7 @@ fn of(asked: &v1::OriginalId, answered: &v1::OriginalId) -> Result<(), Error> {
 }
 
 /// An answer that is not the document asked for.
-enum Answer {
+pub(crate) enum Answer {
     /// The Gateway said no.
     Failed(StatusCode, v1::Failure),
     /// There is none, or it could not be read.
@@ -289,7 +517,7 @@ enum Answer {
 }
 
 /// What a status means to a client, and what its body says.
-fn failure(status: StatusCode, body: v1::Failure) -> Error {
+pub(crate) fn failure(status: StatusCode, body: v1::Failure) -> Error {
     let detail = match body.detail {
         Value::Null => status.to_string(),
         Value::String(words) => words,
