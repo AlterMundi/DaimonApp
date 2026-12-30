@@ -101,7 +101,14 @@ async fn identity_mailbox_and_heartbeat_alerts_arrive_without_goal_recovery() {
     until(&|| phases("open").len() >= 3).await;
     assert_eq!(
         phases("open"),
-        BTreeSet::from(["heartbeat_reports", "mailbox_distribution", "standing_identity"].map(String::from))
+        BTreeSet::from(
+            [
+                "heartbeat_reports",
+                "mailbox_distribution",
+                "standing_identity"
+            ]
+            .map(String::from)
+        )
     );
     write_identity("A daimon is a being.\n");
     until(&|| phases("resolved").contains("standing_identity")).await;
