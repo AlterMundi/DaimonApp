@@ -248,6 +248,18 @@ impl Client {
         self.read("/originals", &[]).await
     }
 
+    /// Whose conversations this access reads: a name without a meaning, always the
+    /// same for one person at one Gateway. What an app keeps of one person is not
+    /// for another, also when both come in at the same Gateway. None: it does not
+    /// say it.
+    pub async fn person(&self) -> Result<Option<String>, Error> {
+        let page: Value = self
+            .read("/originals", &[("draft", "text".to_owned())])
+            .await?;
+        let owner = page["conversation_draft"]["owner"].as_str();
+        Ok(owner.filter(|o| !o.is_empty()).map(str::to_owned))
+    }
+
     /// `original.submit`. The caller keeps the original until this answers, or
     /// until its receipt does.
     pub async fn submit(

@@ -314,3 +314,16 @@ async fn the_conversations_keep_what_is_not_known() {
     assert_eq!(all[0].more["engine"], "new");
     assert_eq!(all[0].destination.as_ref().unwrap().source, "session:1");
 }
+
+#[tokio::test]
+async fn an_access_says_whose_it_is_without_naming_them() {
+    let page = json!({"schema": "telecodex.conversation-input-list/v1", "binding": "b".repeat(64),
+        "items": [], "more": false,
+        "conversation_draft": {"revision": 0, "text": "", "owner": "c".repeat(64)}});
+    let (client, asked) = served(http("200 OK", &page.to_string())).await;
+    assert_eq!(client.person().await.unwrap(), Some("c".repeat(64)));
+    let asked = asked.await.unwrap();
+    assert!(asked.starts_with("GET /api/gateway/v1/originals?draft=text "));
+    let (client, _asked) = served(http("200 OK", "{}")).await;
+    assert_eq!(client.person().await.unwrap(), None);
+}
