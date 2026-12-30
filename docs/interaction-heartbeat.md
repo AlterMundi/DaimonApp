@@ -1041,8 +1041,7 @@ finite observation within an hour of expiry (automatic renewal failed);
 inference resources neither available nor rate limited; Messaging reads a
 different inbox owner than configured (`inbox_source_mismatch`); Messaging
 holds taken mail with no offer for 30 minutes, or for the lane's limit where that is longer
-(`input_taken_without_offer`); the checks of a lane's source failing for its limit, from the last
-that went well to one that failed (`source_failing`: one failed check alone is none); a batch
+(`input_taken_without_offer`); a lane's source failing for its limit (`source_failing`); a batch
 undispatched or without an outcome past its bound (above); no check of the lane for its limit
 (`checks_stalled`); a
 delivery to the general `uncertain` for 30 minutes (`general_delivery_uncertain`, only
@@ -1051,6 +1050,10 @@ while the old engine owns the conversation).
 A lane's limit (`lane_health.LANE.late_after_ms`) is the pace at which it really is checked and
 ten minutes more: the producer's interval once for each lane that takes turns and, for Reports
 with a selected review and no task that looks at a source each time, the interval of that review too.
+
+A source fails for that limit by the lane's own finished checks: from the last that went well, or
+from the first that failed if none ever did, to the latest that failed. The checks of another lane
+count for nothing here, and only one of its own that goes well ends the incident.
 
 **Alerts.** Each broken lane opens one incident (`heartbeat-<lane>-…`)
 through the existing Alerts outbox (the goal-recovery adapter, every minute)
