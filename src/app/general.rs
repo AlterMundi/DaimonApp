@@ -270,29 +270,20 @@ pub(super) async fn goal_rearm_guard(
         return Ok(None);
     }
     let notice_key = format!("goal_rearm_guard:{}:{}", entry.chat_id, entry.thread_id);
-    let last = store.bot_state_value(&notice_key)?;
-    let noticed = (last.as_ref()).is_some_and(|at| at.as_str() >= since.as_str());
+    let noticed = store
+        .bot_state_value(&notice_key)?
+        .is_some_and(|at| at.as_str() >= since.as_str());
     if !noticed {
-        let mark = || store.save_bot_state(&notice_key, &chrono::Utc::now().to_rfc3339());
-        // In the app it is said first, and is one with the mark that it follows:
-        // cut between both, it is said again as the same one.
-        let in_app = !app.shared.config.telegram.enabled;
-        if !in_app {
-            mark()?;
-        }
-        let told = tokio::time::timeout(
+        store.save_bot_state(&notice_key, &chrono::Utc::now().to_rfc3339())?;
+        let _ = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            super::new_core::say_where_they_are(
-                app,
-                entry,
-                &format!("goal-rearm-{}", last.as_deref().unwrap_or("first")),
+            app.send_plain_status(
+                entry.chat_id,
+                Some(entry.thread_id),
                 "I held back a goal re-arm: the goal was set again too many times in a few minutes with no change. Your messages get through as usual.",
             ),
         )
         .await;
-        if in_app && matches!(told, Ok(Ok(()))) {
-            mark()?;
-        }
     }
     Ok(Some(
         serde_json::json!({"kind":"goal_rejected","admitted":false,"harness":"claude",
