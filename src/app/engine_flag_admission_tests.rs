@@ -1756,7 +1756,7 @@ async fn a_general_with_no_native_session_reaches_the_same_duties() {
     let mut answers = Vec::new();
     for had_one in [true, false] {
         let (mut app, db, _dir, _driver) = general_on(Engine::New);
-        let body = json!({"kind": "body", "being_ref": "dm:being:v1:fixture", "embodiment_id": id});
+        let body = json!({"kind": "body", "being_ref": format!("dm:being:v1:{}", "A".repeat(43)), "embodiment_id": id});
         Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(
             serde_json::from_value(json!({"human_id": 100, "chat_id": 100, "topic_id": A.thread_id,
                 "matrix_inbox_channel": "tribe",
@@ -1795,6 +1795,21 @@ async fn a_general_with_no_native_session_reaches_the_same_duties() {
         answers.push(said);
     }
     assert_eq!(answers[0], answers[1]);
+    // They were reached: what can be read with nothing there is read.
+    let read: Vec<_> = (answers[1].iter())
+        .filter(|(_, answer)| answer.starts_with("Some("))
+        .map(|(operation, _)| *operation)
+        .collect();
+    assert_eq!(
+        read,
+        [
+            "heartbeat_control",
+            "matrix_response",
+            "workflow_attention",
+            "goal_inspect",
+            "coordination_graph"
+        ]
+    );
 }
 
 /// The goal of a topic of the new core is that core's: reading it here says
