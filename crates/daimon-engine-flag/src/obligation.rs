@@ -587,7 +587,7 @@ impl FlagStore {
     }
 
     /// Ends one that was asked of a conversation that sleeps, before `before`,
-    /// with no turn and no notice (SabioFable, 2026-12-30). `text` is why it is
+    /// with no turn and no notice. `text` is why it is
     /// closed without being done: written as the executor's last word, a
     /// `declined` report, with its receipt in the same write, so nobody is ever
     /// given it. Without one it was done, and its answer received: only its
