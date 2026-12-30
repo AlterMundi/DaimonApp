@@ -512,7 +512,14 @@ pub(crate) fn translated(
     if let Some(language) = &source.left {
         let left = left_behind(&m1, language.starts_with("es"));
         let at = |name: &str| files(config).join(format!("{}.{name}", h.id));
-        write_whole(&at("left-person.txt"), left.person.as_bytes())?;
+        // Whoever opens the Topics, of any release, tells them what is there.
+        // Not of one that sleeps: its daimon has it to answer.
+        let person = if asleep.is_some() {
+            "left-owed.txt"
+        } else {
+            "left-person.txt"
+        };
+        write_whole(&at(person), left.person.as_bytes())?;
         write_whole(&at("left.txt"), left.daimon.as_bytes())?;
         write_sounds(&at("left-voices"), &left.sounds)?;
         if !left.daimon.is_empty() {

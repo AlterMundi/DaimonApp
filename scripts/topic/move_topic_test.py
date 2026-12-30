@@ -1694,11 +1694,11 @@ class Which(unittest.TestCase):
 
     def test_no_answer_is_read_to_know_what_its_person_was_told(self):
         """One that moved before its core told it: whoever moved it says it, once, whatever the answer says. Their words are told so too, but not of one of the sweep."""
-        for by, words in ((None, 1), ('sweep', 0)):
+        for by in (None, 'sweep'):
             at = self.at / 'daimon-t60/core'
             shutil.rmtree(at, ignore_errors=True)
             (at / 'handover').mkdir(parents=True)
-            (at / 'handover/hv.left-person.txt').write_text('Water the roses')
+            (at / f'handover/hv.left-{"owed" if by else "person"}.txt').write_text('Water the roses')
             with contextlib.closing(sqlite3.connect(at / 'core.sqlite')) as db, db:
                 db.execute('CREATE TABLE docs(kind, id, body)')
                 db.execute("INSERT INTO docs VALUES('delivery', 'd', ?)", (json.dumps({'kind': 'answer', 'turn': 't', 'text': f'{move_topic.GOAL[1]}\n\n{GOAL_}\n\nWater the roses', 'state': {'state': 'published'}, 'destination': {'surface': 'telegram', 'conversation': KEY}}),))
@@ -1707,7 +1707,7 @@ class Which(unittest.TestCase):
                 self.host.posted = []
                 for _ in range(2):
                     self.moves.after(r, {'at': 1000})
-                self.assertEqual([''.join(self.host.posted).count(t) for t in (GOAL_, 'Water the roses')], [int(cleared), words], (by, cleared))
+                self.assertEqual([''.join(self.host.posted).count(t) for t in (GOAL_, 'Water the roses')], [int(cleared), int(not by)], (by, cleared))
 
     def test_the_seed_has_the_goal_and_says_who_tells_it(self):
         goal = {'whose': 'codex', 'status': 'paused', 'objective': GOAL_}

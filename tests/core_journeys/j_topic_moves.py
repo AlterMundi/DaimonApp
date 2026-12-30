@@ -2115,6 +2115,7 @@ def v46():
         wait('its scenario', lambda: move_of(h, 62)['scenario'] == 'passed', 90)
         wait('they are enrolled', lambda: all(f'daimon-t{t}' in h.profile.read_text() for t in (60, 61, 62)), 60)
         assert json.loads(h.sueno.read_text())['asleep'] == sueno['asleep'], 'their keys stay, with their moments'
+        assert [sorted(p.name.split('.', 1)[1] for p in (h.state / 'daimon-t60/core/handover').glob('*.left-*.txt'))] == [['left-owed.txt']], 'no opener of before tells it either'
         words = pathlib.Path(h.do('sweep', 'report').stdout.strip()).read_text()
         assert words.count('and its person was told:') == 2 and 'not told yet' not in words, words
         native = [json.loads(p.read_text()) for p in (h.state / 'daimon-t60/core/adapter').glob('native-*.json')]

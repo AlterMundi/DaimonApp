@@ -426,7 +426,7 @@ class Sweep:
         out += ['', '## What their people were not told', '', 'A goal that was taken off is told by the system, once, at the first turn of the Topic. Their words with no answer are in the seed of its daimon.', '']
         for r in self.moves.records():
             if r.get('by') == 'sweep' and (r['state'] == 'moved' or r['state'] not in ENDED and r['cleared']):
-                words = self.at(r) / f'core/handover/{r["id"]}.left-person.txt'
+                words = self.at(r) / f'core/handover/{r["id"]}.left-owed.txt'
                 goals, left = [g for g in r['goals'] if g['status'] not in ('complete', 'native')], words.read_text() if words.exists() else ''
                 told = 'and its person was told' if goals and r['state'] == 'moved' and self.moves.goal_told(r) else 'not told yet'
                 if goals or left:

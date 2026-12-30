@@ -1434,7 +1434,7 @@ class Moves:
             parts = [t[i:i + PART] for t in goals for i in range(0, len(t), PART)]
             self.say(r, 'goal', ['\n\n'.join(GOAL), *parts] if parts else [])
         left = at / f'core/handover/{r["id"]}.left-person.txt'
-        if r['state'] == 'moved' and first and r.get('by') != 'sweep' and left.exists() and (text := left.read_text()):  # of one of the sweep it is in its seed and in the report
+        if r['state'] == 'moved' and first and left.exists() and (text := left.read_text()):  # not there for one of the sweep: it is in its seed and in the report
             self.say(r, 'left', self.parts(text))
         if r['state'] == 'moved' and r['scenario'] == 'runs':
             self.prove(r, m)
