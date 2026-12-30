@@ -35,6 +35,7 @@ fn told<T: serde::Serialize>(answer: Result<T, Error>) -> Value {
         Error::Denied(_) => "denied",
         Error::AttemptRefused(_) => "attempt_refused",
         Error::Unconfirmed(_) => "unconfirmed",
+        Error::Unsent(_) => "unsent",
         Error::Refused(_) => "refused",
         Error::Unavailable(_) => "unavailable",
     };

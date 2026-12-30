@@ -110,6 +110,7 @@ fn speaker_frame(author: &str, speaker: &daimon_core::contract::Speaker, through
 pub fn client(name: &str) -> &str {
     match name {
         "telegram" => "Telegram",
+        "daimonapp" => "DaimonApp",
         "web" | "daimonapp-web" => "DaimonApp web",
         "holodeck" => "Holodeck",
         "deploy-canary" => "daimon-deploy canary",

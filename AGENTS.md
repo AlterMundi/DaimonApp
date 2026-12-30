@@ -358,6 +358,9 @@ its remembered session. Follow the daimon-home service-integration guidance and
 the maintained Cluster shared-login adapter. Do not add browser credential-file
 uploads, a second pairing flow or another identity store. Companion enrollment
 is a device API primitive, not the human browser onboarding path.
+The native DaimonApp is not a second pairing flow: the person accepts it from
+their Home with that same shared login, and it speaks as them with what their
+Home session can do at each use (dashboard/devices.py).
 
 Human correction, 2026-10-19. Treat destination discovery as registry/observer eligibility only. It never enrolls direct work-topic messages into routing or changes ordinary native input, commentary, final answers, controls or file delivery. Direct native work does not consume the integrator worker quota. Retain the shared single-writer coordination needed when actual routed work reaches an existing native execution.
 

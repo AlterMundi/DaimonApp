@@ -1666,7 +1666,7 @@ class Provider:
             raise
         return self.input_now(value)
 
-    CLIENT_SURFACES = ('telegram', 'daimonapp-web', 'holodeck', 'voice')
+    CLIENT_SURFACES = ('telegram', 'daimonapp', 'daimonapp-web', 'holodeck', 'voice')
     CLIENT_DEVICES = ('phone', 'tablet', 'desktop', 'headset')
 
     def check_client(self, value):
@@ -1905,7 +1905,7 @@ class Provider:
     def conversation_voice_submit(self, metadata, data, *, foreground_dialogue=None,
                                   defer_foreground=False, paired=False):
         import re
-        if not isinstance(metadata,dict) or not {'binding','id','audio_sha256','mime'} <= set(metadata) or set(metadata)-{'binding','id','audio_sha256','mime','reply','visual','playback','capture_questions','files','capture_stop','transcription_profile','avatar_interrupt'}:
+        if not isinstance(metadata,dict) or not {'binding','id','audio_sha256','mime'} <= set(metadata) or set(metadata)-{'binding','id','audio_sha256','mime','reply','visual','playback','capture_questions','files','capture_stop','transcription_profile','avatar_interrupt','client'}:
             raise ValueError('Select one original voice recording')
         if metadata.get('transcription_profile') not in (None,'openai','previous','openai-live','previous-live'):
             raise ValueError('Unknown transcription profile; no fallback')
@@ -1922,6 +1922,7 @@ class Provider:
             raise ValueError('Deferred completion requires a foreground capture')
         if defer_foreground:metadata={**metadata,'defer_foreground':True}
         if metadata.get('capture_stop') not in (None,'duration_limit','audio_flush_unconfirmed'):raise ValueError('Invalid recording stop reason')
+        self.check_client(metadata.get('client'))
         self.check_reply(metadata.get('reply'))
         self.check_playback(metadata.get('playback'))
         self.check_capture_questions(metadata.get('capture_questions'))

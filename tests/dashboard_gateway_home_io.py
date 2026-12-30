@@ -18,7 +18,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+sys.path[:0] = [str(ROOT), str(ROOT / 'tests')]
 HOME_SOURCE = os.environ.get('DAIMON_HOME_SOURCE')
 if HOME_SOURCE:
     sys.path.insert(0, str(Path(HOME_SOURCE).resolve()))
@@ -27,6 +27,7 @@ import jsonschema
 from dashboard.app import create_app
 from dashboard.companion import Grants
 from dashboard.provider import Provider
+from dashboard_gateway_client_io import APP_OPERATIONS
 
 SCHEMA = json.loads((ROOT / 'dashboard/contracts/gateway-client-v1.json').read_text())
 spec = importlib.util.spec_from_file_location('home_publisher_mcp', ROOT / 'adapters/home/home_publisher_mcp.py')
@@ -138,7 +139,7 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
         self.assertEqual(owner['client'], {'kind': 'browser'})
         self.assertEqual(set(owner['operations']), {'topic.history', 'topic.events', 'original.list', 'original.submit',
                                                     'original.receipt', 'original.trace', 'original.updates',
-                                                    'stream.events', 'event.text', 'file.read'})
+                                                    'stream.events', 'event.text', 'file.read'} | APP_OPERATIONS)
         self.assertEqual(owner['home_publisher']['surfaces'], ['web', 'holodeck'])
         grants = Grants(self.config, self.provider)
         output = self.root / 'device.json'
@@ -149,7 +150,8 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
         limited = valid('descriptor', self.client.get('/api/gateway/v1', headers=device).json())
         self.assertEqual(limited['client'], {'kind': 'device'})
         self.assertEqual(set(limited['operations']), {'original.list', 'original.submit', 'original.receipt',
-                                                      'original.trace', 'original.updates', 'stream.events', 'event.text'})
+                                                      'original.trace', 'original.updates', 'stream.events', 'event.text'}
+                         | (APP_OPERATIONS - {'topic.list', 'request.decide'}))
         grants.workspace(enrolled['grant_id'], True)
         widened = self.client.get('/api/gateway/v1', headers=device).json()
         self.assertIn('topic.history', widened['operations'])

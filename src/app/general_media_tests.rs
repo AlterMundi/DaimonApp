@@ -415,6 +415,7 @@ async fn app_voice_original_to_claude_general_takes_the_claude_route_after_trans
             Vec::new(),
             true,
             Some(&body),
+            None,
         )
         .unwrap();
     assert!(fresh && captured.phase == "preparing" && captured.portable.is_some());
@@ -772,6 +773,7 @@ async fn voice_clip_with_context_takes_the_claude_route_and_a_selection_does_not
             Vec::new(),
             true,
             Some(&body),
+            None,
         )
         .unwrap();
     assert!(captured.portable.is_some() && captured.playback.is_some());
@@ -797,6 +799,7 @@ async fn voice_clip_with_context_takes_the_claude_route_and_a_selection_does_not
                 Vec::new(),
                 true,
                 Some(&body),
+                None,
             )
             .is_err()
     );
