@@ -460,8 +460,8 @@ class Report(unittest.TestCase):
         custody = {'kind': 'dmk_recall', 'binding': str(binding), 'being_ref': 'B', 'body_ref': 'codex:b'}
         adapter = self.dir / 'adapter'
 
-        def lost(name='dmk_recall', state='configured', of='codex', code=0, **more):
-            adapter.write_text('#!/bin/sh\n[ "$7 $#" = "--state-dir 12" ] || exit 3\n' + f"echo '{json.dumps({'harness': of, 'servers': [{'name': name, 'state': state}]})}'\nexit {code}\n")
+        def lost(name='dmk_recall', state='configured', of='codex', code=0, waits=False, **more):
+            adapter.write_text('#!/bin/sh\n[ "$7 $#" = "--state-dir 12" ] || exit 3\n' + f"echo '{json.dumps({'harness': of, 'servers': [{'name': name, 'state': state}], 'wait_for_the_body': [name] * waits})}'\nexit {code}\n")
             adapter.chmod(0o700)
             self.entry['adapter'] = {'program': str(adapter), 'profile': 'p', 'args': ['--option', 'a=b'], 'mcp_servers': str(servers)}
             servers.write_text(json.dumps({'servers': [{'name': name, 'custody': custody, **more}]}))
@@ -470,6 +470,7 @@ class Report(unittest.TestCase):
         self.assertEqual(lost(harnesses=['codex']), [])
         for other in ({'custody': None}, {'custody': {'kind': 'private_file', 'path': '/x'}}, {'harnesses': ['claude']}, {'name': 'dmk_curate'}):
             self.assertEqual(lost(**other), ['dmk'], other)
+        self.assertEqual(lost(state='left_out', waits=True), [], 'it lacks only the Matrix body, which comes back by itself')
         # Whose the binding is, and all else that its adapter checks before a start, is for the adapter to say: of that harness, and that it would give it.
         for unsaid in ({'state': 'left_out'}, {'state': 'not_selected'}, {'of': 'antigravity'}, {'code': 2}):
             for name in ('dmk_recall', 'dmk'):

@@ -15,7 +15,8 @@
 //! verified now (`body`: null without one), and exits: it starts nothing.
 //! `--check-servers CONVERSATION` prints what a native start of it would make
 //! of the owner's list now (`servers`: each with its state, and the reason of
-//! one left out), and exits: it starts nothing either.
+//! one left out; `wait_for_the_body`: those that lack only a verified Matrix
+//! body), and exits: it starts nothing either.
 //!
 //! Helpers the harness launches (stripped of any environment):
 //! `ADAPTER --mcp SOCKET [--placeholder K=V]...`, `ADAPTER --hook SOCKET EVENT`

@@ -67,6 +67,8 @@ pub struct Offer {
     /// The DMK recall bindings among them, accepted (custody checked against
     /// the binding file): the server's name, its being and body.
     bound: Vec<(String, String, String)>,
+    /// Those that lack only the Matrix body ([`Offer::waits`]).
+    waits: Vec<String>,
     /// What the check of the Matrix body it would sign as said ([`Servers::body`]).
     body: Body,
     /// Which one the owner selected.
@@ -96,6 +98,11 @@ impl Offer {
     /// its state, and why one is left out.
     pub(crate) fn said(&self) -> &[Value] {
         &self.report
+    }
+
+    /// Those left out only because the Matrix body is not verified now.
+    pub(crate) fn waits(&self) -> &[String] {
+        &self.waits
     }
 
     /// Why nothing is signed as this session's Matrix body now: its binding is
@@ -625,6 +632,7 @@ pub(crate) fn offer_for(
             embodiment: None,
             harness: harness.into(),
             report: Vec::new(),
+            waits: Vec::new(),
             made_for: (controller.to_vec(), conversation.clone()),
         };
         let home = config.env.iter().rev().find(|(k, _)| k == "HOME");
@@ -669,6 +677,10 @@ pub(crate) fn offer_for(
                             if s.signs()
                                 && !s.custody.as_ref().is_some_and(Custody::brings_command) =>
                         {
+                            let rest = s.ready(&helper, home, conversation, signs_as.as_deref());
+                            if matches!(rest, Ok(Some(_))) {
+                                offer.waits.push(name.clone());
+                            }
                             Err(format!(
                                 "the Matrix body it signs as is not verified: {why}"
                             ))

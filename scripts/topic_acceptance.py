@@ -668,7 +668,8 @@ def offered(entry):
                                   env={}, cwd=d, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
             said = json.loads(done.stdout) if not done.returncode else {}
             # A profile may be of another harness than the one that the entry names.
-            return {s['name']: s['state'] for s in said['servers']} if said.get('harness') == FAMILIES.get(conversation['harness']) else {}
+            # One that lacks only a verified Matrix body is given when it is, and that is told by itself: a body that the host is starting again is not a server less.
+            return {s['name']: 'configured' if s['name'] in said['wait_for_the_body'] else s['state'] for s in said['servers']} if said.get('harness') == FAMILIES.get(conversation['harness']) else {}
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
             return {}
 

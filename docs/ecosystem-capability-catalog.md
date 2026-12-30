@@ -129,7 +129,8 @@ those of the entry's are asked for; the mover stops if the Gateway answers
 another harness than the one its entry was prepared for. A server that carries
 the memory counts only if the entry's adapter says that it would start with it
 (`--check-servers CONVERSATION`, which starts nothing): not one of another
-harness's body, which it leaves out (`mcp_servers.not_confirmed`).
+harness's body, which it leaves out (`mcp_servers.not_confirmed`). One that
+lacks only a verified Matrix body still counts.
 
 A setting `gateway.NAME` is of the Gateway's configuration: `NAME` in its
 `[interaction]`, or in the table of one of its bodies.

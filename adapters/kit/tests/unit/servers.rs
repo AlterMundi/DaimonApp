@@ -717,6 +717,17 @@ fn what_signs_is_not_given_while_the_body_is_not_verified() {
                  "pools": [{ "name": "shared" }] })
         .to_string(),
     );
+    let other = private(
+        dir.path(),
+        "other",
+        &json!({ "schema": "hmk.deep-recall.binding/v1", "being_ref": "b", "body_ref": "claude:x",
+                 "pools": [{ "name": "shared" }] })
+        .to_string(),
+    );
+    let curator = |name: &str, binding: &Path, body: &str| {
+        json!({ "name": name, "command": "/bin/sh", "harnesses": ["codex"],
+            "custody": { "kind": "dmk_recall", "binding": binding, "being_ref": "b", "body_ref": body } })
+    };
     let mut memory = plain("dmk");
     memory["custody"] =
         json!({ "kind": "dmk_recall", "binding": recall, "being_ref": "b", "body_ref": "x" });
@@ -725,6 +736,9 @@ fn what_signs_is_not_given_while_the_body_is_not_verified() {
         plain("dmk_curate"),
         plain("matrix_foundation"),
         memory,
+        // Of another harness's body, or with no binding: it lacks more than the Matrix body.
+        curator("dmk_curate_other", &other, "claude:x"),
+        curator("dmk_curate_unbound", &dir.path().join("none"), "x"),
     ];
     let given = |harness: &str| {
         let list = private(dir.path(), harness, &json!({ "servers": all }).to_string());
@@ -744,10 +758,12 @@ fn what_signs_is_not_given_while_the_body_is_not_verified() {
             gated.count(),
             why,
             offer.bodies().len(),
+            offer.waits().to_vec(),
             offer.report,
         )
     };
-    let (names, _, why, bodies, report) = given("codex");
+    let (names, _, why, bodies, waits, report) = given("codex");
+    assert_eq!(waits, ["dmk_curate", "matrix_foundation"]);
     // Memory is still read, and its binding names this body to nobody.
     assert_eq!((names, bodies), (vec!["dmk".to_string()], 0));
     assert!(why.is_some_and(|w| w.contains("cannot be read")));
@@ -761,6 +777,7 @@ fn what_signs_is_not_given_while_the_body_is_not_verified() {
             .is_some_and(|r| r.contains("signs as is not verified"))
     );
     // Another harness, for which no body is selected.
-    let (names, gated, why, bodies, _) = given("claude");
+    let (names, gated, why, bodies, waits, _) = given("claude");
     assert_eq!((names.len(), gated, why, bodies), (3, 0, None, 1));
+    assert!(waits.is_empty());
 }

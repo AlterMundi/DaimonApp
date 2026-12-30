@@ -1221,7 +1221,10 @@ pub fn main_with<B: Backend>(backend: B) -> i32 {
             let helper = std::env::current_exe().unwrap_or_default();
             let helper = [helper.display().to_string()];
             let offer = crate::servers::offer_for(&args, harness, &helper, &conversation);
-            println!("{}", json!({ "harness": harness, "servers": offer.said() }));
+            println!(
+                "{}",
+                json!({ "harness": harness, "servers": offer.said(), "wait_for_the_body": offer.waits() })
+            );
             0
         }
         Ok(Mode::Adapter(args)) if args.check => match check_options(&backend, &args) {
