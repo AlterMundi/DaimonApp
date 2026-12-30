@@ -765,25 +765,33 @@ impl Core {
             Author::ExternalWriter { label } => format!("external:{label}"),
             Author::Core => "core".into(),
         };
-        // A client that takes the answers of all conversations in one place has
-        // that one in the return address: the person wrote in this conversation.
-        let at = match o.return_address.surface.capabilities().place {
-            crate::client::Place::OfAll => &o.conversation.0,
-            _ => &o.return_address.conversation,
+        let to = &o.return_address;
+        let client = to.surface.client();
+        let readers = match &o.audience {
+            Audience::Everyone => "everyone there".to_string(),
+            Audience::Human { id } => format!("human:{id} only"),
+            Audience::Conversation { id } => format!("conversation {id} only"),
         };
+        let there = format!(
+            "{client} conversation {}, read by {readers}",
+            to.conversation
+        );
+        // A client that shows the answers of all conversations in one: the
+        // person wrote in this conversation, and the answer is seen in that.
+        let elsewhere = to.surface.capabilities().place == crate::client::Place::OfAll
+            && to.conversation != o.conversation.0;
         TurnInput {
             original: o.id.clone(),
             attempt: attempt.clone(),
             author,
-            place: Some(format!(
-                "{} conversation {at}, read by {}",
-                o.return_address.surface.client(),
-                match &o.audience {
-                    Audience::Everyone => "everyone there".to_string(),
-                    Audience::Human { id } => format!("human:{id} only"),
-                    Audience::Conversation { id } => format!("conversation {id} only"),
-                }
-            )),
+            place: Some(if elsewhere {
+                format!(
+                    "{client} conversation {}; its answer is shown in {there}",
+                    o.conversation
+                )
+            } else {
+                there
+            }),
             // What a damaged record has in the place of a client is none.
             surface: (matches!(o.author, Author::Human { .. })
                 && !matches!(o.surface, Surface::Client(id) if !id.is_valid()))
