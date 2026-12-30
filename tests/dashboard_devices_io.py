@@ -119,23 +119,20 @@ class Devices(unittest.TestCase):
 
     def test_a_removed_one_hears_nothing_more_in_what_it_had_open(self):
         self.pair()
-        watched = []
         self.provider.receiver = {'db_path': str(self.fixture.root / 'source.db')}
 
         async def changes(paths, subscriptions):
-            watched.extend(paths)
             yield {'conversation'}
             answer = self.fixture.grants.revoke(self.challenge)
             self.assertTrue(answer['revoked'])
-            yield {'conversation'}
+            yield set()   # not even an empty heartbeat is written to it
             self.fail('it went on after the device was taken back')
 
         with patch('dashboard.live.changes', changes):
             heard = self.client.get('/api/gateway/v1/changes', headers=self.app)
         self.assertEqual(heard.text.count('data: {"changes"'), 1, heard.text)
         self.assertTrue(heard.text.endswith('event: expired\ndata: {}\n\n'))
-        # Its grant is watched, so taking it back wakes the subscription by itself.
-        self.assertIn(self.path(), watched)
+        self.assertNotIn('keepalive', heard.text)
 
     def test_what_a_heartbeat_finds_is_not_told_to_one_that_was_removed_meanwhile(self):
         self.pair()

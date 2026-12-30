@@ -425,9 +425,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         paths = [Path(provider.receiver['db_path'])]
         if config.get('activity_state_dir'):
             paths.append(Path(config['activity_state_dir']) / 'topics.json')
-        device = companions.file(request.headers.get('authorization', ''))
-        if device:
-            paths.append(device)
+        device = bool(request.headers.getlist('authorization'))
         alert_reads = dict(session).get('scope') is None or dict(session).get('alerts_access') is True
         subscriptions = {'conversation': app.state.native_history.subscribe}
         alert_subscribe = getattr(alerts, 'subscribe', None) if alert_reads else None
@@ -455,9 +453,9 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
                                 changed.add('stream')
                             commits, newest = seen, latest
                     try:
-                        # A device taken back is told nothing more. Its grant is watched too, and
-                        # nothing is waited for between this and what is told.
-                        if device and changed or time.monotonic() - checked >= 15 or time.time() >= session['expires']:
+                        # Nothing is written to a device without looking at its grant right before,
+                        # and nothing is waited for between this and what is told.
+                        if device or time.monotonic() - checked >= 15 or time.time() >= session['expires']:
                             current = await authorize_async(request)
                             checked = time.monotonic()
                             if current['human'] != session['human']:
