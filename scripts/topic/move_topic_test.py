@@ -877,10 +877,11 @@ class Which(unittest.TestCase):
         # The same one: its settings are those of its model, as they were, and its transcript is looked for later.
         harness, model, crosses = self.crossing('claude')
         self.assertEqual((harness, model.entry, crosses), ('claude', entry, {'last': 'claude', 'session': 's1', 'source': None, 'seed': None, 'same': True}))
-        # One that never had a turn: what the Gateway has for it, and with no model of that one, like a new one.
+        # One that never had a turn: what the Gateway has for it, and with no model of that one, like a new one, if that opens there.
         self.assertEqual(self.crossing(None, None)[::2], ('claude', None))
         self.moves.off, self.host.conf['model'] = True, 'theirs'
-        self.assertEqual(self.crossing(None, None, harness='muse')[0], 'antigravity')
+        with self.assertRaisesRegex(Stays, 'has it go on in muse.*a new one opens on claude'):
+            self.crossing(None, None, harness='muse')
         self.moves.off = False
         # Another one, both ways.
         rollouts = self.at / 'sessions'
@@ -999,8 +1000,10 @@ class Which(unittest.TestCase):
         made, models = self.two()
         models.clear()
         self.host.entry, self.host.conf['model'] = {'conversation': {'harness': 'codex'}}, 'of-codex'
-        harness, model, _ = self.crossing(None, None)
+        harness, model, _ = self.crossing(None, None, harness='codex')
         self.assertEqual((harness, model.entry), ('codex', made['of-codex']))
+        with self.assertRaisesRegex(Stays, 'has it go on in claude: no Topic is named as the model of one of claude .moves.models., and a new one opens on codex'):
+            self.crossing(None, None)
         with self.assertRaisesRegex(Stays, 'no Topic is named as the model of one of codex'):
             self.crossing('claude', harness='codex')
 
@@ -1060,7 +1063,7 @@ class Which(unittest.TestCase):
                 elif named:
                     want = (to, f'of-{to}', 'model=chosen', None)
                 elif turn is None:
-                    want = ('antigravity', 'general', 'model=general', None)
+                    want = f'the Gateway has it go on in {to}: {lacks.format(to)}, and a new one opens on antigravity'
                 else:
                     want = f'it has turns in the old engine and none left a native session, and the Gateway has it go on in {to}: {lacks.format(to)}'
                 with self.subTest(turn=turn, last=last, to=to, named=named, off=off):
@@ -1612,7 +1615,7 @@ class Which(unittest.TestCase):
         self.moves.memory = mock.Mock(adds=lambda *_: [], enrol=lambda *_: ({}, []), sueno='/s', writes='w')
         said = {'harness': 'claude', 'model': None, 'effort': None, 'temporary': None, 'seed': None, 'unread': None}
         silent = Passes('the Gateway that runs does not say what its next turn would run on')
-        for last, why in ((said, None), ({**said, 'harness': 'codex'}, 'go on in claude when its entry was prepared, and now in codex'), (silent, 'does not say'),
+        for last, why in ((said, None), ({**said, 'harness': 'codex'}, 'was prepared for claude, and the Gateway has it go on in codex'), (silent, 'does not say'),
                           (subprocess.TimeoutExpired('next', 60), 'TimeoutExpired'), ({}, 'KeyError')):
             opened, seen, flagged = [], [], self.host.flagged
             r = self.record(60, state='moving', scenario=None, added=[], steps=[], why=None, tries=1, slept=False, **{'with': self.host.conf['moves']})
@@ -1627,6 +1630,33 @@ class Which(unittest.TestCase):
             else:
                 self.assertIn(why, r['why'])
                 self.assertEqual((opened, {'writer', 'exported', 'positioned'} & set(seen)), ([], set()), why)
+
+    def test_one_with_no_turns_moves_only_where_a_new_one_opens_on_what_the_gateway_says(self):
+        """No turn and no model named for it: the host's own model, on Claude, is the only entry that there is."""
+        at = self.at / 'daimon-t60'
+        at.mkdir()
+        self.named(('general', 'claude'))
+        self.host.conf['model'], self.moves.conf['models'], self.moves.off = 'general', {}, True
+        self.host.entry = open_topic.Model('general').entry
+        self.moves.memory = mock.Mock(adds=lambda *_: [], enrol=lambda *_: ({}, []), sueno='/s', writes='w')
+        says = lambda harness: {'harness': harness, 'model': None, 'effort': None, 'temporary': None, 'seed': None, 'unread': None}  # noqa: E731
+        silent = Passes('the Gateway that runs does not say what its next turn would run on')
+        for first, last, why in ((says('claude'), says('claude'), None), (says('codex'), says('codex'), 'a new one opens on claude'), (says('claude'), says('codex'), 'was prepared for claude, and the Gateway has it go on in codex'),
+                                 (says('claude'), silent, 'does not say'), (silent, silent, 'does not say')):
+            staged, opened, seen, flagged = [], [], [], self.host.flagged
+            self.host.full, self.host.stage = lambda: None, lambda name, at, record, model, _, staged=staged: staged.append(model.entry['conversation']['harness'])
+            self.host.deploy = lambda *_, opened=opened, **__: (opened.append(1), done(0))[1]
+            r = self.record(60, state='moving', scenario=None, added=[], steps=[], why=None, tries=1, slept=False, **{'with': self.host.conf['moves']})
+            with mock.patch.multiple(self.moves, goals=lambda _: (Last(None), None, [], []), excluded=lambda _: None, lives=lambda _: False, report=lambda *_: {'class': 'c'}, continuity=lambda *_: {'crosses': True},
+                                     bundle=lambda *_: None, closes=lambda *_: {}, seed=lambda *_: 'seed', movable=lambda _: done(0, '{"pending": 0, "goal": null, "sha256": "s"}'), next=mock.Mock(side_effect=[first, last])), \
+                    mock.patch.object(self.host, 'flagged', lambda what, *a: (seen.append(what), flagged(what, *a))[1]):
+                self.moves.move(r, 't60', at, None)
+            with self.subTest(first=first, last=last):
+                if why is None:
+                    self.assertEqual((r['why'], staged, opened, seen[-3:]), (None, ['claude'], [1], ['writer', 'exported', 'positioned']))
+                else:
+                    self.assertEqual((opened, {'writer', 'exported', 'positioned'} & set(seen)), ([], set()))
+                    self.assertIn(why, r['why'])
 
     def test_the_wait_is_said_once_and_only_while_it_moves(self):
         at = self.at / 'daimon-t60'
