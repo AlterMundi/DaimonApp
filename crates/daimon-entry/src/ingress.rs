@@ -785,7 +785,11 @@ fn give_control(
     };
     let (at, to, reply) = (key.clone(), conv.clone(), asked.clone());
     let (what, stop) = (op.to_owned(), op == "stop");
+    let given = daimon_core::ids::Timestamp(e.at);
     let done = call(handle, move |core, now| {
+        if stop && core.stopped_with(&to, given) {
+            core.apply_once(now, &told_key(&at), |_, _| Ok(()))?;
+        }
         apply_control(core, now, &at, &to, &what, &author, evidence, reply)
     });
     match (done, asked) {

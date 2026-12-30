@@ -605,7 +605,8 @@ fn owed_note(words: &str) -> String {
 }
 
 /// The bundle of one that moves asleep, held by `stop`, or by the Stop that it
-/// has. Its person gave that one, and is not told again that it stopped.
+/// has, which a later one of its person renews. They are not told again that
+/// it stopped.
 fn held(
     bundle: ConversationBundle,
     stop: Option<StopRecord>,
@@ -622,7 +623,15 @@ fn held(
     if held["stop"].is_null() {
         held["stop"] = serde_json::to_value(stop).map_err(|e| e.to_string())?;
     } else {
+        // The old engine may never have seen it end. It does not run, and one
+        // that moves is at rest: it is confirmed here, not as a change later.
+        let at = match stop.filter(|s| s.by.is_human()) {
+            Some(s) => serde_json::to_value(s.at).map_err(|e| e.to_string())?,
+            None => held["stop"]["at"].clone(),
+        };
         held["stop"]["said"] = true.into();
+        held["stop"]["confirmed_at"] = at.clone();
+        held["stop"]["at"] = at;
     }
     Ok(ConversationBundle::new(conversation, docs))
 }
@@ -1311,6 +1320,43 @@ mod tests {
         ok(activate(&mut core, &ConversationId::new(KEY)));
         assert!(core.stopped(&ConversationId::new(KEY)));
         assert!(owed_note("1. today").contains("word for word"));
+    }
+
+    /// A Stop that the old engine never saw end is over here: nothing changes
+    /// in what was imported before it is verified.
+    #[test]
+    fn one_whose_old_stop_never_ended_is_imported_stopped() {
+        let r = rig("never-ended");
+        let human = Author::Human {
+            id: HumanId::new("100"),
+        };
+        let mut bundle = r.bundle.clone();
+        let stop = StopRecord {
+            confirmed_at: None,
+            ..StopRecord::settled(human.clone(), Timestamp(5))
+        };
+        let conversations = bundle.docs.get_mut("conversation");
+        let kept = conversations.and_then(|c| c.get_mut(KEY));
+        ok(kept.ok_or("the fixture has it"))["stop"] = ok(serde_json::to_value(stop));
+        let old = ConversationBundle::new(bundle.conversation, bundle.docs);
+        let bundle = ok(held(old.clone(), None));
+        let mut core = r.core();
+        ok(core.import_conversation(Timestamp::now(), &bundle));
+        ok(core.tick(Timestamp::now()));
+        assert!(ok(core.verify_conversation(&bundle)).is_empty());
+        let conv = ConversationId::new(KEY);
+        ok(activate(&mut core, &conv));
+        assert!(core.stopped(&conv));
+        assert!(core.stopped_with(&conv, Timestamp(5)));
+        assert!(!core.stopped_with(&conv, Timestamp(6)), "one of now");
+
+        // Its person said it again while it slept.
+        let again = StopRecord::settled(human, Timestamp(7));
+        let bundle = ok(held(old, Some(again)));
+        let mut core = rig("said-again").core();
+        ok(core.import_conversation(Timestamp::now(), &bundle));
+        ok(activate(&mut core, &conv));
+        assert!(core.stopped_with(&conv, Timestamp(6)));
     }
 
     #[test]

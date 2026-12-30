@@ -17,7 +17,7 @@ use super::Core;
 use super::door::{Stage, To};
 use crate::error::CoreError;
 use crate::files::{MAX_FILE_BYTES, Root, digest, read, root};
-use crate::ids::{ConversationId, OriginalId, TurnId};
+use crate::ids::{ConversationId, OriginalId, Timestamp, TurnId};
 use crate::model::{
     Attempt, Audience, Delivery, DeliveryState, Original, Phase, ResultPart, SessionState, Surface,
     Turn, TurnFile, TurnResult, TurnState,
@@ -111,6 +111,15 @@ impl Core {
     pub fn stop_confirmed(&self, conversation: &ConversationId) -> bool {
         let stop = self.stop_of(conversation);
         stop.is_some_and(|s| s.confirmed_at.is_some())
+    }
+
+    /// Whether a Stop given `at` that moment is the one that this conversation
+    /// moved here with ([`crate::model::StopRecord::settled`]), or from before
+    /// it: whoever gave it is not answered now.
+    #[must_use]
+    pub fn stopped_with(&self, conversation: &ConversationId, at: Timestamp) -> bool {
+        let stop = self.stop_of(conversation);
+        stop.is_some_and(|s| s.said && s.confirmed_at == Some(s.at) && at <= s.at)
     }
 
     /// The digests of the files that originals not settled yet still carry,

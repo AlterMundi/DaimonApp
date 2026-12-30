@@ -1682,17 +1682,25 @@ class Which(unittest.TestCase):
 GOAL_ = 'Plant every tree of the garden along the wall and behind the house, in the order of the list, and water each one twice, but never on a Sunday'
 
 
+WORDS = {'text': 'x', 'forum_topic_edited': None}
+
+
 class Roused(unittest.TestCase):
     """One that moved asleep, at the next look."""
 
-    def look(self, *commissions, wrote=(), stopped_=False):
+    def look(self, *commissions, wrote=(), stopped_=False, moved=(), queued=0):
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
         at, stopped = pathlib.Path(d.name), []
         with contextlib.closing(sqlite3.connect(at / 'flag')) as db, db:
-            db.executescript('CREATE TABLE journal(seq, dedup, payload, conversation, kind, at); CREATE TABLE conversations(id, name); CREATE TABLE obligations(id, requester, executor, state, created_at);')
+            db.executescript('CREATE TABLE journal(seq, dedup, payload, conversation, kind, at, taken_by); CREATE TABLE conversations(id, name); CREATE TABLE obligations(id, requester, executor, state, created_at);')
             db.executemany("INSERT INTO obligations VALUES(?, '100:8', ?, ?, ?)", [(i, KEY, *c) for i, c in enumerate(commissions)])
-            db.executemany("INSERT INTO journal VALUES(1, 'd', '{}', ?, 'human', ?)", [(KEY, w) for w in wrote])
+            db.executemany("INSERT INTO journal VALUES(1, 'd', ?, ?, 'human', ?, ?)", [(json.dumps({'message': {'forum_topic_edited': None}}), KEY, w, 'new' if w >= 100 else None) for w in wrote])
+            db.executemany("INSERT INTO journal VALUES(1, 'd', ?, ?, 'human', 50, 'new')", [(json.dumps({'message': m}), KEY) for m in moved])
+        (at / 'daimon-t60/core').mkdir(parents=True)
+        with contextlib.closing(sqlite3.connect(at / 'daimon-t60/core/core.sqlite')) as db, db:
+            db.execute('CREATE TABLE docs(kind, id, body)')
+            db.executemany("INSERT INTO docs VALUES('original', 'o', ?)", [(json.dumps({'phase': {'phase': 'queued'}}),)] * queued)
 
         def read(path, text, *args):
             with contextlib.closing(sqlite3.connect(path)) as db:
@@ -1702,7 +1710,7 @@ class Roused(unittest.TestCase):
         m.host = mock.Mock(read=read, flag=(None, at / 'flag'), troubles=[], stop=lambda *a: stopped.append(a) or done(), rests=lambda at, record: stopped_)
         r = {'conversation': KEY, 'name': 'x', 'scenario': 'asleep', 'closed': False}
         out = m.roused(r, {'at': 100}), r['scenario'], len(stopped)
-        self.assertEqual(r.get('waits', False), bool(stopped_ and (wrote or commissions)))
+        self.assertEqual(r.get('waits', False), bool(stopped_ and (wrote or commissions or WORDS in moved or queued)))
         return out
 
     def test_one_that_is_stopped_is_silent_whatever_comes(self):
@@ -1710,6 +1718,13 @@ class Roused(unittest.TestCase):
         self.assertEqual(self.look(wrote=[200], stopped_=True), (False, 'asleep', 0))
         self.assertEqual(self.look(('open', 200), stopped_=True), (False, 'asleep', 0))
         self.assertEqual(self.look(stopped_=True), (False, 'asleep', 1), 'with nothing that waits its entry is closed')
+        self.assertEqual(self.look(stopped_=True, moved=[WORDS]), (False, 'asleep', 0), 'nobody closes one with words, which came along')
+        self.assertEqual(self.look(stopped_=True, queued=1), (False, 'asleep', 0), 'nor with a return that waits')
+
+    def test_what_went_along_with_it_opens_it_once_it_is_not_stopped(self):
+        self.assertEqual(self.look(moved=[WORDS]), (True, 'runs', 0))
+        for name in ({'forum_topic_edited': {'name': 'x'}}, {'forum_topic_created': {'name': 'x'}}):
+            self.assertEqual(self.look(moved=[name]), (False, 'asleep', 1), 'a name is answered by nobody')
 
     def test_a_commission_that_was_done_before_the_look_opened_it(self):
         for state in ('open', 'returned'):

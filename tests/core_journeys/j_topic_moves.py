@@ -176,7 +176,7 @@ V50. nobody opens the Topics and one of the two that wait is stopped: only the o
 V51. three wait and nobody opens them: one that its person stops while the first is told is not told.
 V52. V11, and the old engine is stopped when it has written down the notice of what was cut
     and not yet sent it: whoever asked is told once it runs again, once.
-V54. the sweep moves one whose Stop waits in its journal among words, one with a Stop of long before that
+V54. the sweep moves one whose Stop waits in its journal after words, one with a Stop of long before that
     never ended, and one that stays closed and has words: none runs anything nor says anything, also
     when their people write, and that is no failure of their class. Each answers after its /resume.
 
@@ -2120,6 +2120,9 @@ def v47():
         copied(old_store, 'interaction_instructions', target, id='i-reminder', input_id='s-reminder', sequence=9998)
         copied(old_store, 'interaction_session_requests', first, id='reminder', target_instruction='i-reminder', phase='requested',
                doc=json.dumps({**json.loads(doc), 'id': 'reminder', 'target_instruction': 'i-reminder', 'phase': 'requested'}))
+        # Its asker had a first word of it from the new core, where the hill was once: so nobody opens the hill for it by itself.
+        sql_write(x.store, f"INSERT INTO obligation_events(event_id, obligation, kind, body, emitted_by, emitted_at, receipt, delivered_by, delivered_at) VALUES('reminder:1', 'reminder', 'progress',"
+                           f" '{json.dumps({'text': 'it goes on', 'parts': []})}', 'new', 1, 'told', 'new', 1)")
         sql(x, "UPDATE interaction_session_requests SET phase='returned', doc=json_set(doc, '$.phase', 'returned') WHERE id=?", first)
         sql_write(x.store, f"UPDATE obligations SET state = 'returned' WHERE id = '{first}'")
         rests(x, 64, {'i-reminder': 'retained_unsent'})
@@ -2127,6 +2130,7 @@ def v47():
         rests(x, 62, {asked['grass']: 'accepted', asked['clover']: 'retained_unsent'})
         settles(x, asked['pears'])  # done, and nothing says that whoever asked has it
         settles(x, asked['grass'], 'received')
+        (h.state / 'daimon-rewrite/core').symlink_to(x.root / 'entry')  # where a host has it: whether #Rewrite waits is asked there
         # What another being asks over matrix is in the ledger alone.
         with contextlib.closing(sqlite3.connect(x.store, timeout=20)) as db, db:
             db.execute("INSERT INTO obligations(id, requester, executor, instruction, author, state, created_at, content) VALUES('o-roses', 'matrix:somebody', ?, 'i-roses', ?, 'open', ?, ?)",
@@ -2361,17 +2365,17 @@ def v54():
         wait('it is kept', lambda: untaken(x, 60), 30)
         x.j.admit('/stop', topic=60)
         wait('its Stop waits there too', lambda: len(untaken(x, 60)) == 2, 30)
-        x.j.admit('After the Stop [fixture:reply=after the stop]', topic=60)
         x.j.admit('In the closed one [fixture:reply=in the closed one]', topic=62)
-        wait('they are kept', lambda: len(untaken(x, 60)) == 3 and untaken(x, 62), 30)
+        wait('it is kept too', lambda: untaken(x, 62), 30)
         sweeping(x, h, *names, stay=[f'{x.chat}:62'])
         starts(h)
         status = swept(h)
         time.sleep(8)
         stops = lambda t: sql_read(h.state / f'daimon-t{t}/core/core.sqlite', "SELECT json_extract(body, '$.stop.by.kind'), json_extract(body, '$.stop.at') FROM docs WHERE kind = 'conversation'")[0]  # noqa: E731
-        moved = {'asleep': status['asleep'], 'said': [posts(x, t) for t in names], 'turns': its_turns(h, *names), 'by': [stops(t)[0] for t in names], 'ago': stops(61)[1] == ago, 'waits': [untaken(x, t) for t in names],
+        # That one of `moves.stay` does not open at a message is told as ever by who opens the Topics, not by the sweep.
+        moved = {'asleep': status['asleep'], 'said': [[p for p in posts(x, t) if 'moved by hand' not in p] for t in names], 'turns': its_turns(h, *names), 'by': [stops(t)[0] for t in names], 'ago': stops(61)[1] == ago, 'waits': [untaken(x, t) for t in names],
                  'runs': [h.running(f't{t}') for t in names], 'alerts': h.told(), 'old_turns': turns(x, since)}
-        assert moved == {'asleep': {'closed': 3}, 'said': [[]] * 3, 'turns': [0] * 3, 'by': ['human', 'human', 'module'], 'ago': True, 'waits': [[]] * 3, 'runs': [False] * 3, 'alerts': [], 'old_turns': 0}, moved
+        assert moved == {'asleep': {'closed': 3}, 'said': [[]] * 3, 'turns': [0] * 3, 'by': ['human', 'human', 'module'], 'ago': True, 'waits': [[]] * 3, 'runs': [True, False, True], 'alerts': [], 'old_turns': 0}, moved  # with words that wait it is up
         # Their people write, and it is right that nothing answers: that is no scenario of their class.
         for thread in (60, 61):
             x.j.admit(f'Later [fixture:reply=later in {thread}]', topic=thread)
@@ -2380,13 +2384,13 @@ def v54():
         classes = [c for c in cli(x.store, 'classes') if c.get('stopped')]
         silent = {'said': [posts(x, t, 'later in') + posts(x, t, 'the stop') for t in (60, 61)], 'turns': its_turns(h, 60, 61), 'scenario': [move_of(h, t)['scenario'] for t in (60, 61)], 'classes': classes,
                   'repairs': x.harness_read('is not well'), 'waits': [move_of(h, t).get('waits') for t in (60, 61, 62)]}
-        assert silent == {'said': [[], []], 'turns': [0, 0], 'scenario': ['asleep', 'asleep'], 'classes': [], 'repairs': 0, 'waits': [True, True, None]}, silent
+        assert silent == {'said': [[], []], 'turns': [0, 0], 'scenario': ['asleep', 'asleep'], 'classes': [], 'repairs': 0, 'waits': [True, True, True]}, silent
         for thread in names:
             x.j.admit('/resume', topic=thread)
-        for thread, words in ((60, 'after the stop'), (61, 'later in 61'), (62, 'in the closed one')):
+        for thread, words in ((60, 'later in 60'), (61, 'later in 61'), (62, 'in the closed one')):
             wait(f'{words} is answered', lambda t=thread, w=words: posts(x, t, w), 200)
         wait('they are awake', lambda: all(move_of(h, t)['scenario'] in ('passed', 'untested') for t in names), 120)
-        counts = {'answers': [len(posts(x, t, w)) for t, w in ((60, 'after the stop'), (61, 'later in 61'), (62, 'in the closed one'))], 'classes': [c for c in cli(x.store, 'classes') if c.get('stopped')], 'waits': [untaken(x, t) for t in names],
+        counts = {'answers': [len(posts(x, t, w)) for t, w in ((60, 'later in 60'), (61, 'later in 61'), (62, 'in the closed one'))], 'classes': [c for c in cli(x.store, 'classes') if c.get('stopped')], 'waits': [untaken(x, t) for t in names],
                   'old_turns': turns(x, since), 'repairs': x.harness_read('is not well')}
         assert counts == {'answers': [1, 1, 1], 'classes': [], 'waits': [[]] * 3, 'old_turns': 0, 'repairs': 0}, counts
         report('V54 the sweep moves what is stopped or stays closed with what waits there: nothing runs or is said until each /resume, and that silence is no failure', counts)

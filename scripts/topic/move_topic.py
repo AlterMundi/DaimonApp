@@ -89,6 +89,8 @@ import time
 import tomllib
 import typing
 
+from owed import owed
+
 CLOSE = pathlib.Path(__file__).resolve().parent.parent / 'continuity_close.py'
 TRANSCRIPT = CLOSE.with_name('core_native_transcript.py')
 READER = 'adapters/claude/goal-read.py'  # in the release of the Gateway, not in this one
@@ -1391,13 +1393,15 @@ class Moves:
 
     def roused(self, r, m):
         """One that moved asleep: whether something came since. That opens it like any other (open_topic.py), and is the scenario of its class. Until then its
-        entry is closed, and one that moved closed goes on so until its person opens it. A commission may be done before this looks."""
+        entry is closed, and one that moved closed goes on so until its person opens it. The words that waited there and went along with it came since too. A commission may be done before this looks."""
         key, at = r['conversation'], self.state / f'daimon-t{r["conversation"].split(":")[1]}'
-        wrote = self.host.read(self.host.flag[1], "SELECT seq, dedup, json_extract(payload, '$.x_control') IS NOT NULL FROM journal WHERE conversation = ? AND kind = 'human' AND at >= ? ORDER BY 3, seq", key, m['at'])
+        wrote = self.host.read(self.host.flag[1], "SELECT seq, dedup, json_extract(payload, '$.x_control') IS NOT NULL FROM journal WHERE conversation = ? AND kind = 'human' AND (at >= ? OR taken_by = 'new')"
+                               " AND COALESCE(json_extract(payload, '$.message.forum_topic_created'), json_extract(payload, '$.message.forum_topic_edited')) IS NULL ORDER BY 3, seq", key, m['at'])
         asked = [] if wrote else self.host.read(self.host.flag[1], "SELECT o.id, o.requester, c.name, o.created_at FROM obligations o LEFT JOIN conversations c ON c.id = o.requester"
                                                 " WHERE o.executor = ? AND o.requester <> o.executor AND o.state <> 'withdrawn' AND o.created_at >= ? ORDER BY o.created_at", key, m['at'])
         came = bool(wrote or asked)
-        if came and self.host.rests(at, {'conversation': key}):  # stopped, or moved closed: that it says nothing is right, until the /resume of its person
+        # Stopped, or moved closed: that it says nothing is right, until the /resume of its person. With anything that waits there it is up, like any other.
+        if self.host.rests(at, {'conversation': key}) and (came or owed(at / 'core/core.sqlite')['not_taken']):
             if not r.get('waits'):
                 r['waits'] = True
                 self.keep(r)

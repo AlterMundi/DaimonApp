@@ -2071,7 +2071,7 @@ its first answer; the mover looks whether one answer that arrived in that topic 
 `sweep status` gives counts and no names. `sweep report` writes all of it in a file of the owner: the topics by reason, what each person is owed, the closed commissions, and the ones
 that somebody has to answer.
 
-One that its person stopped keeps that Stop, given in the old engine or waiting in its journal, and what waits there moves with it. That it is silent until `/resume` is no failure of its class. What
+One that its person stopped keeps that Stop, given in the old engine or waiting in its journal, and what waits there moves with it: with that its entry stays up. That it is silent until `/resume` is no failure of its class. What
 only the entry of a move that begins like this reads is in `handover-ID.asleep.json`, beside the bundle, and not in `entry.json`, which outlives the move and which an earlier release has to read.
 
 One of `moves.stay` moves closed, held as by a Stop (`StopRecord`): what its person writes is kept, and they read that it is closed until they send `/resume`. `asleep` of `sueno.json`
