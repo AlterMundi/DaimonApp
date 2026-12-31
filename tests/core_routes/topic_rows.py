@@ -1465,6 +1465,32 @@ def what_pays_joined(route):
         assert len(x.observe()['turns']) == 1 and len(told) == 4 and paying(x) == ('own', 'own'), (x.observe()['turns'], told, paying(x))
 
 
+def what_pays_at_the_hook(route):
+    """The next steps of a goal are given in the answer to Claude's Stop hook,
+    with no prompt of their own: each says what pays too."""
+    def at_the_hook(x):
+        """How many texts Claude was given by its Stop hook, by its own record."""
+        return sum(line.count('Stop hook feedback:') for p in x.root.rglob('*.jsonl') for line in p.read_text(errors='replace').splitlines())
+
+    with routed(route, automatic_limit=99, human_goal_limit=3) as (x, says):
+        told = says(NAMED + 'own')
+        objective = 'Paint the hull [fixture:slow=9000]'
+        x.say('/goal Paint the hull', control={'command': '/goal', 'args': objective})
+        wait('its first step, by a prompt', lambda: len(told) == 1 and given(x, 'Paint the hull'))
+        wait('what pays for it', lambda: paying(x) == ('own', 'own'))
+        for n, (answer, named) in enumerate(((NAMED + 'pool', 'pool'), (NOTHING, 'unknown')), 1):
+            assert at_the_hook(x) == n - 1, 'the step before ended too soon to see this one begin'
+            says(answer)
+            wait(f'step {n} by the hook', lambda n=n: at_the_hook(x) == n)
+            time.sleep(0.5)
+            assert paying(x) == (named, named), (n, paying(x))
+            assert (at_the_hook(x), told) == (n, ['automatic'] * (n + 1)), 'something else was given meanwhile'
+        # The brake lets the last hook go with no text: that changes nothing.
+        says(NAMED + 'own')
+        wait('the loop brake', lambda: x.texts('Paused: '), 60)
+        assert (paying(x), at_the_hook(x), len(told)) == (('unknown', 'unknown'), 2, 3), (paying(x), at_the_hook(x), told)
+
+
 def what_pays_plain(route):
     with far_topic(route=route) as (_, x):
         for text in ('Work one', 'Work two'):
@@ -2100,6 +2126,7 @@ if __name__ == '__main__':
          ('P Claude through the seat proxy: started again between turns, it serves the same session', far_proxy_again),
          *((f'P {name} through a router: what pays is what it named for the last message, or unknown', lambda r=r: what_pays(r)) for name, r in CLAUDES),
          *((f'P {name} through a router: a message that joins a turn says what pays too', lambda r=r: what_pays_joined(r)) for name, r in CLAUDES),
+         *((f'P {name} through a router: a step of a goal given at the Stop hook says what pays too', lambda r=r: what_pays_at_the_hook(r)) for name, r in CLAUDES),
          *((f'P {name} through the seat proxy alone: nothing is said of what pays', lambda r=r: what_pays_plain(r)) for name, r in CLAUDES),
          ('T Claude: a server that does not connect is told to the model each turn and shown in /status', lambda: server_down('claude-agent-sdk')),
          ('T Claude: a server slower than a new Claude waits is had by the same process', server_slow),

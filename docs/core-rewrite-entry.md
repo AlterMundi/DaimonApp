@@ -2218,13 +2218,18 @@ as the entry starts, and so is the socket without `seat-proxy=on`.
   cannot be reached (`adapters/claude/seat-route.py`). It names the one that
   serves the turn, `own` or `pool`, in the header `X-Daimon-Route` of its 204,
   and the entry shows that name as `seat` in `/v1/health` and in `/status`. It
-  is what was said as the last message was given to Claude, also one that
-  joined a turn, and no proof of payment: a change between two messages shows
-  at the next one. Once it has named one, a message whose answer names neither
+  is what was said of the last message that Claude was given, whether it began a
+  turn, joined one or was the next step of a goal at the Stop hook, and no proof
+  of payment: a change between two messages shows at the next one, and one that
+  was not given in the end changes nothing. Once it has named one, a message whose answer names neither
   of them (none, another word, a head that did not end, or no confirmation) is
   shown as `unknown`. The seat proxy never names any, and then nothing is
   shown. The seat of an account pool is told by `/status`
-  alone, not by the health.
+  alone, not by the health. **If in doubt, read the router's log**: it is the
+  router that chooses, for each request, and it writes each change from one way
+  to the other with its cause (`{"on": "own", "why": ...}` in the journal of its
+  unit; `seat-route.py CONFIG ask` says which one it is on, and since when).
+  That is where to see when such a body spends its own login.
 - **When the proxy does not confirm it.** It would count the turn as
   automatic. A person's message is then not given to Claude: it is refused
   before any work, so the core keeps it, tells the person that it was not
