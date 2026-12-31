@@ -332,8 +332,8 @@ class Which(unittest.TestCase):
         self.addCleanup(setattr, open_topic, 'STATE', state)
         (at / 'gateway.toml').write_text('[interaction]\nhuman_id = 7\nchat_id = 100\ntopic_id = 1\n[[interaction.arbiter_topics]]\ntopic_id = 2\n')
         with contextlib.closing(sqlite3.connect(at / 'old')) as db, db:
-            db.executescript('CREATE TABLE sessions(id INTEGER, chat_id INTEGER, thread_id INTEGER, session_title TEXT, creator_user_id INTEGER, updated_at TEXT); CREATE TABLE turns(id, session_id, status, prompt, assistant_text, started_at, completed_at, native_thread_id, execution_harness)')
-            db.executemany("INSERT INTO sessions VALUES(?, 100, ?, 'T' || ?, 7, printf('%03d', ?))", [(t, t, t, t) for t in (1, 2, 9, 60, 61, 62)])
+            db.executescript('CREATE TABLE sessions(id INTEGER, chat_id INTEGER, thread_id INTEGER, session_title TEXT, creator_user_id INTEGER, updated_at TEXT, codex_thread_id TEXT); CREATE TABLE turns(id, session_id, status, prompt, assistant_text, started_at, completed_at, native_thread_id, execution_harness)')
+            db.executemany("INSERT INTO sessions VALUES(?, 100, ?, 'T' || ?, 7, printf('%03d', ?), NULL)", [(t, t, t, t) for t in (1, 2, 9, 60, 61, 62)])
         self.at, moves = at, {'allow': [], 'stay': ['100:62'], 'models': {}, 'transcripts': {'claude': [str(at / 'claude')]}, 'sueno': '/s', 'writes': 'w', 'repairs': '100:9'}
         self.host = Host(at, {'moves': moves, 'gateway': str(at / 'gateway.toml'), 'old_store': str(at / 'old'), 'disk_gb': 0})
         self.moves = Moves(self.host, open_topic)
@@ -674,6 +674,71 @@ class Which(unittest.TestCase):
         self.moves.leave()
         self.assertEqual(self.host.given, [], 'with it on, the last one has to be well first')
 
+    def test_the_store_knows_which_ones_stay_and_nothing_is_said_from_here(self):
+        (self.at / 'gateway.toml').write_text((self.at / 'gateway.toml').read_text().replace('[interaction]', '[engine_flag.goes_on]\n"100:61" = "100:9"\n[interaction]'))
+        conf = {**self.moves.conf, 'stay': ['100:9'], 'text': {'100:60': 'a decision', '100:62': 'a decision', '100:1': 'the general, by name'}}
+        self.host.conf['moves'], published, flagged = conf, [], self.host.flagged
+
+        def flags(what, *args):
+            if what == 'stays':
+                published.append(args)
+            said = flagged(what, *args)
+            return {**said, 'stays': list(published[-1]) if published else []} if what == 'held' else [] if what == 'moves' else said
+        self.host.flagged = flags
+        self.moves = Moves(self.host, open_topic)
+        self.moves.measure = lambda key, _: self.fail(f'{key} was measured')
+        self.host.off, all_ = True, ['100:60', '100:61', '100:62']
+        for _ in range(2):
+            self.moves.tick()
+        self.assertEqual(published, [tuple(all_)], 'once, and never the general')
+        for asleep in (False, True):
+            self.assertIn('goes_on', self.moves.excluded('100:61', asleep))
+        # A commission there: whoever asked is told at once that nobody answers. Nobody is woken, and the person reads it from the Gateway.
+        self.asked(t61=6, t62=7)
+        self.moves.held['100:60'] = {'since': 1, 'seq': 1, 'at': 1, 'dedup': 'tg:1'}
+        for _ in range(2):
+            self.moves.leave()
+        self.assertEqual((self.host.posted, self.host.woken), ([], []))
+        self.assertEqual([(key, how) for key, _, how, _ in sorted(self.host.told)], [('100:61', 'blocked'), ('100:62', 'blocked')])
+        for *_, text in self.host.told:
+            self.assertIn('nobody answers there any more', text)
+            self.assertIn('is not delivered', text)
+            self.assertNotIn('opens later', text)
+        # Also when nothing of this host can open.
+        self.asked(t62=8)
+        self.moves.shut({'100:62': ('host', 'x')})
+        self.assertEqual((self.host.told[-1][1], self.host.woken), ('stays', []))
+        # The mover is switched off: nobody says which ones stay any more.
+        del self.host.conf['moves']
+        (self.moves.work / 'leave.json').write_text('{}')
+        Moves(self.host, open_topic).tick()
+        self.assertEqual(published[1:], [()])
+
+    def test_a_commission_names_no_other_conversation(self):
+        # Also while the new engine has it and it moves back: nothing is asked of it.
+        (self.at / 'gateway.toml').write_text((self.at / 'gateway.toml').read_text().replace('[interaction]', '[engine_flag.goes_on]\n"100:61" = "100:9"\n[interaction]'))
+        self.moves, self.host.off, flagged = Moves(self.host, open_topic), True, self.host.flagged
+        self.moves.measure = lambda *_: None
+        self.asked(t61=6)
+        for moves in ([], [{'conversation': '100:9', 'id': 'back', 'to': 'old'}]):
+            self.host.flagged = lambda what, *a, moves=moves: moves if what == 'moves' else flagged(what, *a)
+            self.host.told = []
+            self.moves.shut({'100:61': ('by_hand', 'x')})
+            (self.moves.work / '61/shut.json').unlink()
+            [(key, _, how, text)] = self.host.told
+            self.assertEqual((key, how, '100:9' in text, 'T9' in text), ('100:61', 'blocked', False, False), text)
+
+    def test_whoever_operates_is_told_of_a_person_who_could_not_be_told(self):
+        said, flagged = {'off': True, 'held': [], 'stays': ['100:60']}, self.host.flagged
+        self.host.flagged = lambda what, *a: said if what == 'held' else [] if what == 'moves' else flagged(what, *a)
+        self.host.conf['moves'] = {**self.moves.conf, 'text': {'100:60': 'a decision'}}
+        for ago, person, told in ((10, True, 0), (1900, True, 1), (1900, False, 0)):
+            said['held'] = [{'conversation': '100:60', 'person': person, 'since': (time.time() - ago) * 1000, 'seq': 1, 'at': 1, 'dedup': 'tg:1'}]
+            self.moves, self.host.troubles = Moves(self.host, open_topic), []
+            self.moves.measure = lambda *_: None
+            self.moves.tick()
+            self.assertEqual(sum('they were not told yet' in t for t in self.host.troubles), told, (ago, person))
+
     def test_two_causes_that_take_turns_are_each_said_once(self):
         self.sleeps(t60=5)
         for name in ('host', 'room', 'host', 'room'):
@@ -982,6 +1047,8 @@ class Which(unittest.TestCase):
         # Another one, both ways.
         rollouts = self.at / 'sessions'
         self.moves.known['transcripts']['codex'] = [str(rollouts)]
+        with contextlib.closing(sqlite3.connect(self.at / 'old')) as db, db:
+            db.execute("INSERT INTO turns(id, session_id, status, native_thread_id) VALUES(5, 60, 'completed', 's1')")
         with self.assertRaisesRegex(Stays, 'last turn was on codex.*go on in claude.*handed over whole.*moves.transcripts of codex'):
             self.crossing()
         at = rollouts / '2026/12/28/rollout-x-s1.jsonl'
@@ -1153,7 +1220,7 @@ class Which(unittest.TestCase):
                 to = last if same else other
                 if turn and turn[1]:  # it left a session: the old engine on or off is the same
                     want = (lacks.format(to) if not named else (to, f'of-{to}', 'model=theirs', None) if same else (to, f'of-{to}', 'model=chosen', last) if turn[0] == 'completed'
-                            else f'its last turn was on {last}, and it goes on elsewhere: its history cannot be handed over whole: its transcript has 1 messages and 0 answers')
+                            else (to, f'of-{to}', 'model=chosen', last))
                 elif not off:  # the old engine goes on with it
                     want = none
                 elif named:
@@ -1170,16 +1237,71 @@ class Which(unittest.TestCase):
         with self.assertRaisesRegex(Stays, 'does not say its harness'):
             self.moves.goals(KEY)
 
-    def test_a_history_with_no_answer_does_not_cross_whatever_the_gateway_has_of_the_turn(self):
-        """The Gateway keeps what was generated before it delivers it: when that failed, the answer may be there with no completed turn."""
-        self.named(('of-claude', 'claude', '--option', 'model=theirs'))
-        for status in ('failed', 'completed'):
-            self.cell(('failed', True), 'codex', 'claude', True, True)
-            with contextlib.closing(sqlite3.connect(self.at / 'old')) as db, db:
-                db.execute('UPDATE turns SET status = ?', (status,))
-            self.moves.measure(KEY, 'T')
-            v = self.moves.verdict(KEY)
-            self.assertEqual((v['moves'], v['why'].split(': ')[-1]), (False, 'its transcript has 1 messages and 0 answers'), status)
+    def crossed(self, turn, last='codex', to='claude', named_by=None, transcript=True):
+        """(its seed, the files that it names) of KEY after `cell`. `named_by`: what names its session, if not its turn."""
+        self.named(*((f'of-{h}', h, '--option', 'model=theirs') for h in ('claude', 'codex')))
+        self.cell(turn, last, to, True, True)
+        with contextlib.closing(sqlite3.connect(self.at / 'old')) as db, db:
+            if named_by:
+                db.execute('UPDATE turns SET native_thread_id = NULL')
+                db.executemany('UPDATE sessions SET codex_thread_id = ? WHERE id = ?', [(NATIVE, s) for s in named_by])
+        if transcript is not True:
+            path = self.at / f'native-codex/rollout-x-{NATIVE}.jsonl'
+            path.unlink() if transcript is None else path.write_text(transcript)
+        for f in self.at.glob('handover-hv.*'):
+            f.unlink()
+        read, _, _, _ = self.moves.goals(KEY)
+        harness, _, crosses = self.moves.opens(KEY, read)
+        crosses = self.moves.history(KEY, read, crosses, self.at / 'handover-hv')
+        seed = Moves.seed({'goals': []}, read, crosses and {**crosses, 'harness': harness})
+        files = {p.name.removeprefix('handover-hv.'): p.read_text() for p in self.at.glob('handover-hv.*')}
+        for name in files:
+            self.assertIn(f'handover-hv.{name}', seed, 'nothing is left that nobody is told of')
+        return seed, files
+
+    def test_a_history_with_no_answer_crosses_with_what_there_is_and_says_so(self):
+        """One that failed in its last session has what it was given there, and what the Gateway kept, also from before."""
+        for status in ('failed', 'cancelled'):
+            seed, files = self.crossed((status, True))
+            self.assertIn('answered nothing', seed)
+            self.assertIn('What has no answer there got none from you', seed)
+            self.assertNotIn('the last things that were said', seed)
+            self.assertEqual([name for name in sorted(files) if 'Where is the well?' in files[name]], ['previous.md', 'turns.md'])
+            self.assertIn('It has no answer.', files['turns.md'])
+            self.assertTrue(self.moves.verdict(KEY)['moves'])
+        # One that the Gateway has as completed was answered: that transcript is not whole.
+        with self.assertRaisesRegex(Stays, 'its transcript has 1 messages and 0 answers'):
+            self.crossed(('completed', True), transcript=(self.at / f'native-codex/rollout-x-{NATIVE}.jsonl').read_text())
+        # One with an answer is as before.
+        seed, files = self.crossed(('completed', True))
+        self.assertIn('word for word (1 and 1)', seed)
+        self.assertEqual(list(files), ['previous.md'])
+
+    def test_a_transcript_where_nothing_was_said_is_no_history_and_the_turns_are(self):
+        meta = json.dumps({'type': 'session_meta', 'payload': {'id': NATIVE}}) + '\n'
+        seed, files = self.crossed(('failed', True), transcript=meta)
+        self.assertIn('nothing was said in it', seed)
+        self.assertEqual(list(files), ['turns.md'])
+        self.assertIn('Where is the well?', files['turns.md'])
+        # Not there, or not readable: nobody knows what it had.
+        for broken, why in ((None, 'is not in moves.transcripts of codex'), (meta + '{"cut', 'cannot be handed over whole')):
+            with self.assertRaisesRegex(Stays, why):
+                self.crossed(('failed', True), transcript=broken)
+
+    def test_the_session_that_only_the_conversation_names_is_its_last_one(self):
+        """No turn names one, and the Gateway goes on with the one of `codex_thread_id`: `continuity goals` says it, and it crosses like any other."""
+        seed, files = self.crossed(('completed', True), named_by=[60])
+        self.assertIn('word for word (1 and 1)', seed)
+        self.assertEqual(list(files), ['previous.md'])
+        # What cannot be used of it is said, and does not hold it: the Gateway's own turns are there.
+        for transcript, named_by, to, why in (('{"payload": {}}\n{"cut', [60], 'claude', 'cannot be handed over whole'), (None, [60], 'claude', 'the transcript of its session is not in moves.transcripts of codex'),
+                                              (True, [60, 61], 'claude', 'the Gateway has that session for 100:61 too'), (True, [60, 61], 'codex', 'the Gateway has that session for 100:61 too')):
+            with self.subTest(why=why, to=to):
+                seed, files = self.crossed(('completed', True), to=to, named_by=named_by, transcript=transcript)
+                self.assertIn(why, seed)
+                self.assertIn('what the Gateway keeps of those turns (1)', seed)
+                self.assertEqual(list(files), ['turns.md'])
+                self.assertIn('Behind the barn.', files['turns.md'])
 
     def test_a_crossing_says_when_the_last_exchange_was_here_and_there(self):
         self.named(('of-claude', 'claude', '--option', 'model=theirs'))
@@ -1682,6 +1804,54 @@ class Which(unittest.TestCase):
         self.assertEqual((r['cleared'], [g['objective'] for g in r['goals']][0]), (False, GOAL_))
         r, *_ = self.launch(lambda _: None, goals[1:])
         self.assertFalse(told.exists(), 'nothing of it is told')
+
+    def test_the_goals_that_earlier_sessions_left_are_told_apart_and_take_nothing_off(self):
+        left = {'goals': [{'whose': 'codex', 'session': 's2', 'status': 'active', 'objective': 'Prune the vine'}, {'whose': 'claude', 'session': 's1', 'status': 'active', 'objective': 'Paint the gate'}],
+                'unread': [{'whose': 'claude', 'session': 's0', 'why': 'its transcript is not there'}]}
+        one, told = {'goals': left['goals'][:1], 'unread': []}, self.at / 'daimon-t60/handover-hv.taken-off.txt'
+        mine = [{'whose': 'codex', 'status': 'paused', 'objective': GOAL_}]
+        for language, n in (('es', 0), ('en', 1)):
+            for earlier, goals, want in ((one, [], f'{move_topic.BEFORE[n]}\n\nPrune the vine'), (left, mine, f'{move_topic.GOAL[n]}\n\n{GOAL_}\n\n{move_topic.SEVERAL[n].format(n=2)}\n\nPrune the vine\n\nPaint the gate')):
+                self.moves.language, there, self.moves.earlier = language, [], lambda *_, said=earlier: said
+                r, *_ = self.launch(lambda _, there=there: there.append(told.read_text()), goals)
+                self.assertEqual((r['state'], there, r['cleared']), ('moved', [want], False), r['why'])
+                seed = (self.at / 'daimon-t60/seed/move.md').read_text()
+                self.assertIn('the move took nothing off, and they are NOT set', seed)
+                self.assertIn('A goal of an earlier session (codex, active), word for word:\n\nPrune the vine', seed)
+                self.assertEqual(('It had a goal, which was taken off' in seed, 'claude s0: its transcript is not there' in seed), (bool(goals), earlier is left))
+                shutil.rmtree(self.at / 'daimon-t60')
+
+    def test_the_goals_that_earlier_sessions_left_are_read_where_each_harness_keeps_them(self):
+        codex, claude = self.at / 'home/sessions', self.at / 'claude'
+        codex.mkdir(parents=True)
+        self.moves.known['transcripts']['codex'] = [str(codex)]
+        self.host.conf['gateway_program'] = str(REPO / 'daimon-gateway')
+        for n, rows in ((1, [('c1', 'active', 'of a store of before')]), (12, [('c1', 'blocked', 'Prune the vine'), ('c2', 'complete', 'Done'), ('c3', 'usage_limited', 'Taken off now'), ('c9', 'active', 'The last one'), ('cx', 'paused', 'Of the conversation')])):
+            with contextlib.closing(sqlite3.connect(codex.parent / f'goals_{n}.sqlite')) as db, db:
+                db.execute('CREATE TABLE thread_goals(thread_id, status, objective)')
+                db.executemany('INSERT INTO thread_goals VALUES(?, ?, ?)', rows)
+        with contextlib.closing(sqlite3.connect(self.at / 'old')) as db, db:
+            db.executemany("INSERT INTO turns(id, session_id, status, native_thread_id, execution_harness) VALUES(?, 60, 'completed', ?, ?)",
+                           [(1, 'c1', None), (2, 'k1', 'claude'), (3, 'c2', 'codex'), (4, 'k2', 'claude'), (5, 'k3', 'claude'), (6, 'c3', 'codex'), (7, 'c9', 'codex')])
+            db.execute("UPDATE sessions SET codex_thread_id = 'cx' WHERE id = 60")
+
+        def says(session, *states):
+            path = claude / 'p' / f'{session}.jsonl'
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(''.join(json.dumps({'type': 'attachment', 'uuid': f'u{n}', 'sessionId': session, 'isSidechain': False, 'attachment': {'type': 'goal_status', 'condition': 'Paint the gate', **s}}) + '\n' for n, s in enumerate(states)))
+        says('k1', {'met': False, 'sentinel': True})
+        says('k2', {'met': False, 'sentinel': True}, {'met': True, 'sentinel': True})
+        read = lambda: self.moves.earlier(KEY, Last(7, 'codex', 'c9'), [{'objective': 'Taken off now'}])  # noqa: E731
+        said = read()
+        self.assertEqual([(g['whose'], g['session'], g['status'], g['objective']) for g in said['goals']], [('claude', 'k1', 'active', 'Paint the gate'), ('codex', 'c1', 'blocked', 'Prune the vine'), ('codex', 'cx', 'paused', 'Of the conversation')])
+        self.assertEqual([(u['whose'], u['session']) for u in said['unread']], [('claude', 'k3')])
+        self.assertIn('not in moves.transcripts', said['unread'][0]['why'])
+        # What cannot be read is said, and holds nothing.
+        for path in codex.parent.glob('goals_*'):
+            path.unlink()
+        with mock.patch.object(move_topic, 'READS', 0):
+            said = read()
+        self.assertEqual((said['goals'], {u['session'] for u in said['unread']}), ([], {'c1', 'c2', 'c3', 'cx', 'k1', 'k2', 'k3'}))
 
     def shown(self, *states, surface='telegram'):
         at = self.at / 'daimon-t60/core'

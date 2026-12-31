@@ -67,6 +67,9 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS owners(conversation TEXT PRIMAR
      CREATE TABLE IF NOT EXISTS requests(requester TEXT NOT NULL, consultation TEXT NOT NULL, body TEXT NOT NULL,
         state TEXT NOT NULL, obligation TEXT, reason TEXT, receipt TEXT, at INTEGER NOT NULL,
         PRIMARY KEY(requester, consultation));
+     CREATE TABLE IF NOT EXISTS told(seq INTEGER PRIMARY KEY, conversation TEXT NOT NULL, entry TEXT NOT NULL,
+        kind TEXT NOT NULL, dedup TEXT NOT NULL, payload TEXT NOT NULL, at INTEGER NOT NULL,
+        address TEXT NOT NULL, closed_at INTEGER NOT NULL, UNIQUE(conversation, dedup));
      CREATE INDEX IF NOT EXISTS requests_by_state ON requests(state, at);
      CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY, name TEXT NOT NULL, at INTEGER NOT NULL);";
 
@@ -593,6 +596,57 @@ fn says(e: &JournalEntry, human: i64) -> bool {
         }
         _ => false,
     }
+}
+
+/// What this person sent to one that sleeps, by whatever way, and nobody took:
+/// words, files, commands, a Stop, a pressed button. Not a name or an icon that
+/// they gave the topic, nor what a conversation asks.
+fn untold_in(
+    conn: &Connection,
+    key: &ConversationKey,
+    human: i64,
+) -> Result<Vec<JournalEntry>, FlagError> {
+    let mut waits = entries(
+        conn,
+        &format!(
+            "SELECT {ENTRY_COLUMNS} FROM journal j WHERE conversation = ?1 AND applied = 0 AND taken_by IS NULL
+               AND seq > COALESCE((SELECT position FROM cursors c
+                    WHERE c.conversation = j.conversation AND c.engine = 'old'), 0) ORDER BY seq"
+        ),
+        &[&key.as_str()],
+    )?;
+    waits.retain(|e| sent(e, human));
+    Ok(waits)
+}
+
+/// Whether this person sent it and waits for an answer.
+fn sent(e: &JournalEntry, human: i64) -> bool {
+    let p = &e.payload;
+    match e.entry {
+        EntryPoint::Telegram if p["callback_query"].is_object() => {
+            p["callback_query"]["from"]["id"].as_i64() == Some(human)
+        }
+        EntryPoint::Telegram => {
+            says(e, human)
+                || p["message"]["sticker"].is_object()
+                    && p["message"]["from"]["id"].as_i64() == Some(human)
+        }
+        EntryPoint::Web | EntryPoint::SessionRequest => {
+            p["author"].as_i64() == Some(human) && p["obligation"].is_null()
+        }
+        _ => false,
+    }
+}
+
+/// How long what was closed is kept: longer than Telegram or the app sends the
+/// same thing again.
+const TOLD_KEPT_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
+
+fn forget_told(tx: &Transaction<'_>, now: u64, keep_ms: u64) -> Result<usize, FlagError> {
+    Ok(tx.execute(
+        "DELETE FROM told WHERE closed_at < ?1",
+        params![i(now.saturating_sub(keep_ms))],
+    )?)
 }
 
 fn forget_moves(tx: &Transaction<'_>) -> Result<(), FlagError> {
@@ -1301,6 +1355,7 @@ impl FlagStore {
         let recorded: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM owners WHERE conversation = ?1)
                      OR EXISTS(SELECT 1 FROM journal WHERE conversation = ?1)
+                     OR EXISTS(SELECT 1 FROM told WHERE conversation = ?1)
                      OR EXISTS(SELECT 1 FROM handovers WHERE conversation = ?1)",
             params![key.as_str()],
             |r| r.get(0),
@@ -1353,6 +1408,7 @@ impl FlagStore {
         let touched: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM owners WHERE conversation = ?1)
                      OR EXISTS(SELECT 1 FROM history WHERE conversation = ?1)
+                     OR EXISTS(SELECT 1 FROM told WHERE conversation = ?1)
                      OR EXISTS(SELECT 1 FROM journal WHERE conversation = ?1
                                AND (taken_by IS NOT NULL OR applied <> 0))",
             params![key.as_str()],
@@ -1627,6 +1683,22 @@ fn admit_in(
             handover,
         });
     }
+    // Its person was told already that nobody answers it: no engine takes it.
+    let told: Option<i64> = tx
+        .query_row(
+            "SELECT seq FROM told WHERE conversation = ?1 AND dedup = ?2",
+            params![key.as_str(), dedup],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(seq) = told {
+        return Ok(Admission::Journaled {
+            seq: u(seq),
+            duplicate: true,
+            owner: owner.engine,
+            handover,
+        });
+    }
     // Nothing of this conversation may be waiting in the journal, neither
     // unclaimed nor taken and not yet applied: a direct item never
     // overtakes an earlier one (two human decisions keep their order).
@@ -1799,7 +1871,10 @@ impl FlagStore {
         entries(
             &self.conn,
             &format!(
-                "SELECT {ENTRY_COLUMNS} FROM journal WHERE conversation = ?1 AND kind = ?2 ORDER BY seq DESC LIMIT ?3"
+                "SELECT {ENTRY_COLUMNS} FROM (
+                    SELECT seq, conversation, entry, kind, dedup, payload, at FROM journal
+                    UNION ALL SELECT seq, conversation, entry, kind, dedup, payload, at FROM told)
+                 WHERE conversation = ?1 AND kind = ?2 ORDER BY seq DESC LIMIT ?3"
             ),
             &[&key.as_str(), &IngressKind::Human.as_str(), &limit],
         )
@@ -1882,7 +1957,8 @@ impl FlagStore {
     /// claimed item not yet applied stays: its engine applies it again
     /// after a crash or a failed pass (cross-check item 3). A finished
     /// command loses only its payload: its id and how it ended stay, so the
-    /// same id sent again is never a new command.
+    /// same id sent again is never a new command. What was closed because its
+    /// person was told ([`FlagStore::close_told`]) goes after as long.
     pub fn compact(&mut self, now: u64, keep_ms: u64) -> Result<u64, FlagError> {
         let tx = self.tx()?;
         let n = tx.execute(
@@ -1894,7 +1970,7 @@ impl FlagStore {
         )? + tx.execute(
             "UPDATE commands SET payload = 'null' WHERE at < ?1 AND applied = 1 AND payload <> 'null'",
             params![i(now.saturating_sub(keep_ms))],
-        )?;
+        )? + forget_told(&tx, now, keep_ms)?;
         tx.commit()?;
         Ok(n as u64)
     }
@@ -2019,6 +2095,71 @@ impl FlagStore {
     /// result, or what another being asks, which are no commissions of theirs.
     pub fn held(&self, human: i64) -> Result<Vec<Held>, FlagError> {
         held_in(&self.conn, human)
+    }
+
+    /// The conversations that stay with the engine that is switched off, as
+    /// whoever moves the others decided it (`moves.text` and
+    /// `goes_on` of `scripts/topic/move_topic.py`).
+    pub fn stays(&self) -> Result<Vec<String>, FlagError> {
+        let kept = self.kept("stays")?;
+        Ok(kept
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or_default())
+    }
+
+    /// Says which ones stay: these and no other.
+    pub fn say_stays(&self, keys: &[String]) -> Result<(), FlagError> {
+        if self.stays()? != keys {
+            self.keep("stays", &json!(keys))?;
+        }
+        Ok(())
+    }
+
+    /// What this person sent to a conversation that sleeps and no engine took:
+    /// what they are to be told of, where it stays.
+    pub fn untold(
+        &self,
+        key: &ConversationKey,
+        human: i64,
+    ) -> Result<Vec<JournalEntry>, FlagError> {
+        untold_in(&self.conn, key, human)
+    }
+
+    /// Closes one thing that this person sent to a conversation that stays, once
+    /// they were told, at `address` ([`JournalEntry::address`]), that nobody
+    /// answers there: it leaves the journal in one step. No engine takes it, of
+    /// this release or of an earlier one, which reads the journal alone: not this
+    /// one switched on again, nor a new one that the conversation moves to later.
+    /// Nothing, unless it still sleeps and no move goes on. Returns whether it
+    /// closed it. What was closed long ago is forgotten.
+    pub fn close_told(
+        &mut self,
+        key: &ConversationKey,
+        human: i64,
+        seq: u64,
+        address: &str,
+        now: u64,
+    ) -> Result<bool, FlagError> {
+        let tx = self.tx()?;
+        if !off_in(&tx)?
+            || owner_in(&tx, key)?.kept_by() != Engine::Old
+            || handover_of(&tx, key)?.is_some()
+        {
+            return Ok(false);
+        }
+        let waits = untold_in(&tx, key, human)?.iter().any(|e| e.seq == seq);
+        if waits {
+            tx.execute(
+                "INSERT INTO told SELECT seq, conversation, entry, kind, dedup, payload, at, ?2, ?3
+                 FROM journal WHERE seq = ?1",
+                params![i(seq), address, i(now)],
+            )?;
+            tx.execute("DELETE FROM journal WHERE seq = ?1", params![i(seq)])?;
+        }
+        forget_told(&tx, now, TOLD_KEPT_MS)?;
+        tx.commit()?;
+        Ok(waits)
     }
 
     /// Whether the conversation may move at a message of now.

@@ -112,6 +112,18 @@ impl JournalEntry {
         format!("journal:{}", self.seq)
     }
 
+    /// Where who sent it reads the answer: `telegram`, in the conversation
+    /// itself, or `web:` and the conversation of the app they wrote in (empty:
+    /// its general).
+    #[must_use]
+    pub fn address(&self) -> String {
+        if self.entry == EntryPoint::Telegram {
+            return "telegram".into();
+        }
+        let place = &self.payload["return"]["conversation"];
+        format!("web:{}", place.as_str().unwrap_or_default())
+    }
+
     /// Whether it is a Stop of a person, as the engine that owns the
     /// conversation applies it: the one rule for whoever reads the journal. A
     /// `/stop` or `/interrupt` with arguments is a command, which is answered

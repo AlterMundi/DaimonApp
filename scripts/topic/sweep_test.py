@@ -62,7 +62,7 @@ class Case(unittest.TestCase):
                 return case.owner if what == 'owner' else []
         tools = types.SimpleNamespace(STATE=self.at, run=None, private=lambda p, text: (p.parent.mkdir(parents=True, exist_ok=True), p.write_text(text)))
         moves = types.SimpleNamespace(chat='100', human=7, conf={'allow': [], 'stay': []}, known={'repairs': '100:8'}, named={'100:1'}, off=True, held={}, classes=[], verdict=lambda k: case.verdicts.get(k, {}),
-                                      fresh=lambda k, v: bool(v) and not v.get('stale'), plain=move_topic.Moves.plain, topics=lambda: [(k, k) for k in case.verdicts], records=lambda: case.moved, last=lambda k: {}, opening=lambda r: 'closed', tick=lambda: True, goal_told=lambda r: case.told, memory=types.SimpleNamespace(reads_asleep=lambda run: case.kit))
+                                      fresh=lambda k, v: bool(v) and not v.get('stale'), plain=move_topic.Moves.plain, topics=lambda: [(k, k) for k in case.verdicts], records=lambda: case.moved, last=lambda k: {}, as_text=lambda k: move_topic.Moves.as_text(moves, k), goes_on_in={}, opening=lambda r: 'closed', tick=lambda: True, goal_told=lambda r: case.told, memory=types.SimpleNamespace(reads_asleep=lambda run: case.kit))
         self.s = sweep.Sweep(Host, tools, moves)
         self.s.kept['started'] = 1000
 
@@ -193,10 +193,11 @@ class How(Case):
         self.s.moves.conf.update(text={'100:61': 'a decision', '100:2': 'the general, said by name'}, only=[KEY, *(f'100:{t}' for t in (1, 2, 3, 61, 62, 63, 64, 65, 66, 67))])
         self.s.moves.named |= {'100:2', '100:3'}
         self.s.moves.conf['allow'] = ['100:3']
+        self.s.moves.goes_on_in['100:69'] = '100:70'
         self.s.kept.update(halted={'broken': {'why': 'x'}}, refused={'100:65': {'at': 0, 'why': 'a move goes on'}}, waits=['100:67'])
         self.verdicts = {'100:62': {'moves': False, 'why': 'its history cannot be handed over whole: 3 pages'}, '100:63': {'moves': True, 'class': 'broken'}, '100:64': {'moves': True, 'class': 'fine'}, '100:65': {'moves': True, 'class': 'fine'}}
         for key, want in ((KEY, ('not_yet', 'commission')), ('100:1', ('not_yet', 'by_word')), ('100:2', ('text', 'by_word')), ('100:3', ('not_yet', 'by_its_step')), ('100:61', ('text', 'by_word')), ('100:62', ('text', 'history')),
-                          ('100:63', ('not_yet', 'class')), ('100:64', ('not_yet', 'turn')), ('100:65', ('not_yet', 'failed')), ('100:66', ('not_yet', 'measure')), ('100:67', ('not_yet', 'opens')), ('100:68', ('not_yet', 'only'))):
+                          ('100:63', ('not_yet', 'class')), ('100:64', ('not_yet', 'turn')), ('100:65', ('not_yet', 'failed')), ('100:66', ('not_yet', 'measure')), ('100:67', ('not_yet', 'opens')), ('100:68', ('not_yet', 'only')), ('100:69', ('text', 'goes_on'))):
             got = self.s.how(key)
             self.assertEqual(got[:2], want, key)
             self.assertIn(got[1], sweep.TEXT if got[0] == 'text' else sweep.WAITS)
@@ -225,7 +226,10 @@ class How(Case):
         self.assertEqual((status.get('not_yet'), status.get('asleep'), status['over']), (None, {'asleep': 1}, True))
         self.assertEqual((words.count('Plant every tree'), 'half way' in words), (1, False))
         self.assertIn('(active), not told yet:', words)
+        r['earlier'] = {'goals': [{'whose': 'claude', 'session': 's', 'status': 'active', 'objective': 'Paint the gate'}], 'unread': []}
+        self.assertIn('A goal of an earlier claude session, with no end (active). The move did not take it off, and it is not set; not told yet:\n\nPaint the gate', self.s.report().read_text())
         self.told = True
+        self.assertIn('it is not set; and its person was told:\n\nPaint the gate', self.s.report().read_text())
         self.assertIn('(active), and its person was told:', self.s.report().read_text())
         r['state'], self.verdicts = 'aborted', {'100:7': {'moves': True, 'class': 'a'}}  # or it did not move
         status = self.s.status()

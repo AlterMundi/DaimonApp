@@ -8,7 +8,7 @@ It is a third thing that begins a move, beside a message and a commission, and t
   open_topic.py sweep report   the whole of it, in a file of the owner only (its path is printed): what each one is, the old commissions by Topic, what
                                its person is owed. It has words of the conversations
 
-  moves.text                   optional: {CHAT:THREAD: why}, the ones that stay as text by a decision. The general and the arbiters are never moved here:
+  moves.text                   optional: {CHAT:THREAD: why}, the ones that stay as text by a decision. So do those of `goes_on` of the gateway.toml. The general and the arbiters are never moved here:
                                each needs its name here or in `moves.allow` (it moves by its own step), and the sweep is not over before
 
 It starts no turn and says nothing to a person. Each Topic of the old engine ends in one of two ways: `asleep`, moved, with its entry closed until something
@@ -47,7 +47,7 @@ SHOWN = 6000  # characters of the old commissions in the seed: the file has all 
 REASON = ('Old request: it was asked before the old engine was switched off, and it was not carried out. If it had started, how it ended is not known. '
           'It is closed, and nobody will do it: ask again if it is still needed.')
 TEXT = {'history': 'its history cannot be handed over whole', 'lacks': 'it uses something that the new core does not have', 'goal': 'a goal that only a turn takes off',
-        'long': 'its history is too long to move in one step', 'by_hand': 'somebody prepared an entry for it by hand', 'by_word': 'it was decided so'}
+        'long': 'its history is too long to move in one step', 'by_hand': 'somebody prepared an entry for it by hand', 'by_word': 'it was decided so', 'goes_on': 'it goes on in another conversation'}
 WAITS = {'by_word': 'nobody said yet whether it moves or stays as text', 'by_its_step': 'it moves by its own step, not here', 'only': 'it is not in moves.only',
          'commission': 'a commission of before holds it', 'opens': 'somebody waits for it: it opens as always', 'class': 'its class failed, and waits for `sweep start` or class-go',
          'measure': 'it was not measured yet', 'runs': 'something of it still runs or waits', 'room': 'the machine has no room', 'host': 'something of this host is not ready',
@@ -241,12 +241,12 @@ class Sweep:
     def how(self, key):
         """(asleep | text | not_yet, its reason, the whole of it) of one that the old engine still has."""
         m, v = self.moves, self.moves.verdict(key)
-        if key in m.named and key not in m.conf.get('text', {}):
+        if key in m.named and not m.as_text(key):
             return 'not_yet', 'by_its_step' if key in m.conf['allow'] else 'by_word', ''
         if self.kept['started'] and (held := [one for one in self.commissions(key) if one['holds']]):
             return 'not_yet', 'commission', held[0]['holds']
-        if key in m.conf.get('text', {}):
-            return 'text', 'by_word', str(m.conf['text'][key])
+        if as_text := m.as_text(key):
+            return 'text', *as_text
         if key not in m.conf.get('only', [key]):
             return 'not_yet', 'only', ''
         if key in self.kept['waits']:
@@ -303,12 +303,12 @@ class Sweep:
         if any(self.opens(k) for k in waits):
             return False
         for key, title in m.topics():
-            if key in m.named and key not in m.conf.get('text', {}) or key in waits:
+            if key in m.named and not m.as_text(key) or key in waits:
                 continue
             why = self.settle(key)  # also of one that stays as text: nothing of before is left open
             if why == WAITS['room']:
                 return False
-            if why or key in m.conf.get('text', {}) or key not in m.conf.get('only', [key]):
+            if why or m.as_text(key) or key not in m.conf.get('only', [key]):
                 continue
             v = m.verdict(key)
             if not m.fresh(key, v):
@@ -423,14 +423,17 @@ class Sweep:
             out += ['', f'## {title} ({len(rows)})', '', *(f'- {reason} ({words.get(reason, reason)}): #{t} ({key}){": " + why if why else ""}' for reason, t, key, why in rows)]
         rows = [f'- {when(c["at"] * 1000)}, {name}: {c["of"]} ({c["move"]}): {c["why"]}' for name, c in self.kept['halted'].items()]
         out += ['', '## Classes that a move that failed stopped', '', 'Nobody was told. Repair the cause, and then run `open_topic.py sweep start`. A message opens any of them as before.', '', *(rows or ['None.'])]
-        out += ['', '## What their people were not told', '', 'A goal that was taken off is told by the system, once, at the first turn of the Topic. Their words with no answer are in the seed of its daimon.', '']
+        out += ['', '## What their people were not told', '', 'A goal that was taken off, or that an earlier session left with no end, is told by the system, once, at the first turn of the Topic. Their words with no answer are in the seed of its daimon.', '']
         for r in self.moves.records():
             if r.get('by') == 'sweep' and (r['state'] == 'moved' or r['state'] not in ENDED and r['cleared']):
                 words = self.at(r) / f'core/handover/{r["id"]}.left-owed.txt'
                 goals, left = [g for g in r['goals'] if g['status'] not in ('complete', 'native')], words.read_text() if words.exists() else ''
                 told = 'and its person was told' if goals and r['state'] == 'moved' and self.moves.goal_told(r) else 'not told yet'
-                if goals or left:
-                    out += [f'### #{r["name"]} ({r["conversation"]}){"" if r["state"] == "moved" else ": its move is half way"}', '', *(f'A goal that was taken off ({g["status"]}), {told}:\n\n{g["objective"]}\n' for g in goals), left, '']
+                before = (r.get('earlier') or {}).get('goals', ())
+                tells = 'and its person was told' if before and r['state'] == 'moved' and self.moves.goal_told(r) else 'not told yet'
+                if goals or left or before:
+                    out += [f'### #{r["name"]} ({r["conversation"]}){"" if r["state"] == "moved" else ": its move is half way"}', '', *(f'A goal that was taken off ({g["status"]}), {told}:\n\n{g["objective"]}\n' for g in goals),
+                            *(f'A goal of an earlier {g["whose"]} session, with no end ({g["status"]}). The move did not take it off, and it is not set; {tells}:\n\n{g["objective"]}\n' for g in before), left, '']
         names, foreign, unknown = {key: title for key, title, *_ in all_}, [], []
         out += ['', '## Old commissions that were closed and not carried out, by Topic', '', 'What is needed today is asked again, today. None of these is done by itself.', '']
         for path in sorted(self.work.glob('*.json')):

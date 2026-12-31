@@ -1419,6 +1419,8 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
             && control.is_none()
             && !matches!(request.target, Some(InputTarget::Claude))
             && super::routing::picked_for_gateway(app, cfg.entry(), &request.text)?);
+    // Nobody serves the one it selects: its Stop is answered like the rest.
+    let stays = selected.is_some() && flag.nobody_answers(target)?;
     let control_item = |op: &str| {
         serde_json::json!({
             "op": op, "client_id": request.id, "author": human,
@@ -1428,13 +1430,13 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
     };
     let route = if retained || (signed && control.is_none()) {
         crate::engine_flag::Route::Here(None)
-    } else if control == Some("resume") {
+    } else if let Some(op) = control.filter(|op| *op == "resume" || stays) {
         flag.admit(
             target,
             crate::engine_flag::EntryPoint::Web,
             crate::engine_flag::IngressKind::Control,
             &dedup,
-            || control_item("resume"),
+            || control_item(op),
         )?
     } else if control == Some("stop") && selected.is_some() && flag.foreign(target)? {
         app.shared.engine_flag.stop_first(

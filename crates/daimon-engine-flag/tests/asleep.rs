@@ -3,12 +3,14 @@
 //! is closed with nobody told.
 
 use daimon_engine_flag::{
-    ConversationKey, Engine, EntryPoint, EventKind, FlagStore, Handover, IngressKind, Obligation,
-    WithdrawalIntent, WriterEvidence,
+    Admission, ConversationKey, Engine, EntryPoint, EventKind, FlagStore, Handover, IngressKind,
+    JournalEntry, Obligation, WithdrawalIntent, WriterEvidence,
 };
 use serde_json::{Value, json};
 
 const OLD: u64 = 100;
+const TOLD: u64 = OLD + 50;
+const MONTH: u64 = 30 * 24 * 60 * 60 * 1_000;
 
 fn asleep() -> (FlagStore, ConversationKey, ConversationKey) {
     let mut s = FlagStore::memory().unwrap();
@@ -381,4 +383,152 @@ fn a_stop_that_settled_moves_with_what_waits_and_one_that_settles_holds() {
     };
     s.intend_withdrawal(&w, 150).unwrap();
     assert!(refused(&mut s, &garden).starts_with("a Stop of it"));
+}
+
+#[test]
+fn what_a_person_was_told_nobody_answers_is_kept_and_no_engine_takes_it() {
+    let telegram = EntryPoint::Telegram;
+    let (human, control) = (IngressKind::Human, IngressKind::Control);
+    let said = |from: i64, text: &str| json!({"message": {"from": {"id": from}, "text": text}});
+    let stop = json!({"message": {"from": {"id": 1}, "text": "/stop"}, "x_control": {"command": "/stop", "args": ""}});
+    let beat = json!({"text": "beat"});
+    let write = |s: &mut FlagStore, key: &ConversationKey, id: &str, kind, payload: &Value| {
+        let Admission::Journaled { seq, .. } = s
+            .journal_for_owner(key, telegram, kind, id, payload, OLD)
+            .unwrap()
+        else {
+            panic!("{id} is not journaled");
+        };
+        seq
+    };
+    let ids = |all: Vec<JournalEntry>| all.into_iter().map(|e| e.dedup).collect::<Vec<_>>();
+
+    // How many of these it closes.
+    let close = |s: &mut FlagStore, key: &ConversationKey, seqs: &[u64], now| {
+        let closed = |seq: &&u64| s.close_told(key, 1, **seq, "telegram", now).unwrap();
+        seqs.iter().filter(closed).count()
+    };
+
+    // The ones that they were told of, and no other.
+    let (mut s, garden, _) = asleep();
+    let one = write(&mut s, &garden, "one", human, &said(1, "hi"));
+    let order = write(&mut s, &garden, "stop", control, &stop);
+    write(&mut s, &garden, "later", human, &said(1, "and this"));
+    let both = [one, order];
+    assert_eq!(close(&mut s, &garden, &both, TOLD), 2);
+    assert_eq!(close(&mut s, &garden, &both, TOLD), 0);
+    assert_eq!(ids(s.untold(&garden, 1).unwrap()), ["later"]);
+    assert_eq!(ids(s.journal(&garden).unwrap()), ["later"]);
+
+    // Sent again it is the same one, wherever it is asked for, and it runs
+    // nowhere: with the old engine on again too.
+    for off in [true, false] {
+        s.old_engine_off(off).unwrap();
+        let again = s
+            .admit(
+                &garden,
+                Engine::Old,
+                telegram,
+                human,
+                "one",
+                &said(1, "hi"),
+                200,
+            )
+            .unwrap();
+        assert!(
+            matches!(again, Admission::Journaled { seq, duplicate: true, .. } if seq == one),
+            "{again:?}"
+        );
+    }
+    assert_eq!(s.admitted("one").unwrap().unwrap().seq, one);
+    assert_eq!(ids(s.written_to(&garden, 9).unwrap()), ["later", "one"]);
+    assert_eq!(ids(s.claim(Engine::Old, 200, 9).unwrap()), ["later"]);
+
+    // It is forgotten a month after they were told, as what `compact` takes, and
+    // then the same one would come in as new.
+    let (mut s, garden, _) = asleep();
+    let one = write(&mut s, &garden, "one", human, &said(1, "hi"));
+    assert_eq!(close(&mut s, &garden, &[one], TOLD), 1);
+    // Until then it is not one that was never used.
+    assert!(s.assign(&garden, Engine::New, 200).is_err());
+    for (now, kept) in [(TOLD + MONTH, true), (TOLD + MONTH + 1, false)] {
+        assert_eq!(close(&mut s, &garden, &[0], now), 0);
+        assert_eq!(s.admitted("one").unwrap().is_some(), kept, "{now}");
+    }
+    let one = write(&mut s, &garden, "one", human, &said(1, "hi"));
+    assert_eq!(close(&mut s, &garden, &[one], TOLD), 1);
+    assert_eq!(s.compact(TOLD + 11, 10).unwrap(), 1);
+    assert!(s.admitted("one").unwrap().is_none());
+
+    // Nor does the new one, if it moves some day.
+    let (mut s, garden, _) = asleep();
+    let one = write(&mut s, &garden, "one", human, &said(1, "hi"));
+    assert_eq!(close(&mut s, &garden, &[one], TOLD), 1);
+    let h = s
+        .begin_asleep(&garden, 200, 1_000, false, &[])
+        .unwrap()
+        .unwrap();
+    // Nothing is closed while it moves.
+    let two = write(&mut s, &garden, "two", human, &said(1, "so?"));
+    assert_eq!(close(&mut s, &garden, &[two], TOLD), 0);
+    flips(&mut s, &h);
+    s.flip(&h.id, || 207).unwrap();
+    s.release(&h.id, 208).unwrap();
+    let claimed = s.claim(Engine::New, 209, 9).unwrap();
+    assert_eq!(
+        claimed.iter().map(|e| &*e.dedup).collect::<Vec<_>>(),
+        ["two"]
+    );
+    let three = write(&mut s, &garden, "three", human, &said(1, "more"));
+    assert_eq!(
+        close(&mut s, &garden, &[three], TOLD),
+        0,
+        "it is of the new one"
+    );
+
+    // A command, a pressed button and a sticker are theirs too. Another's words,
+    // what the machine brings and the topic's name are not theirs to close, and
+    // wait where they were, also before it.
+    let (mut s, garden, _) = asleep();
+    let from = json!({"id": 1});
+    let press = json!({"callback_query": {"from": from}, "message": null});
+    let sticker = json!({"message": {"from": from, "sticker": {"emoji": "x"}}});
+    let name = json!({"message": {"from": from, "forum_topic_edited": {"name": "Garden"}}});
+    let mut all = Vec::new();
+    for (id, kind, payload) in [
+        ("name", control, &name),
+        ("beat", IngressKind::Return, &beat),
+        ("other", human, &said(2, "me too")),
+        ("one", human, &said(1, "hi")),
+        ("resume", control, &said(1, "/resume")),
+        ("press", control, &press),
+        ("sticker", human, &sticker),
+    ] {
+        all.push(write(&mut s, &garden, id, kind, payload));
+    }
+    let theirs = ids(s.untold(&garden, 1).unwrap());
+    assert_eq!(theirs, ["one", "resume", "press", "sticker"]);
+    assert_eq!(close(&mut s, &garden, &all, TOLD), 4);
+    s.old_engine_off(false).unwrap();
+    let claimed = ids(s.claim(Engine::Old, 200, 9).unwrap());
+    assert_eq!(claimed, ["name", "beat", "other"]);
+
+    // With the old engine on nothing is closed: it answers.
+    let (mut s, garden, _) = asleep();
+    let one = write(&mut s, &garden, "one", human, &said(1, "hi"));
+    s.old_engine_off(false).unwrap();
+    assert_eq!(close(&mut s, &garden, &[one], TOLD), 0);
+}
+
+#[test]
+fn the_conversations_that_stay_are_the_ones_said_last() {
+    let (s, _, _) = asleep();
+    assert!(s.stays().unwrap().is_empty());
+    let all = ["100:7", "100:8"].map(String::from);
+    s.say_stays(&all).unwrap();
+    assert_eq!(s.stays().unwrap(), all);
+    s.say_stays(&all[..1]).unwrap();
+    assert_eq!(s.stays().unwrap(), all[..1]);
+    s.say_stays(&[]).unwrap();
+    assert!(s.stays().unwrap().is_empty());
 }

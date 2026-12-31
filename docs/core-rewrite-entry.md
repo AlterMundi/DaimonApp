@@ -1215,6 +1215,9 @@ whose name Codex's configuration also defines is left out (the two would be merg
 refuses the start. Without a list nothing changes. The owner's selection also
 approves the listed tools (`approval_mode`): under `never`, the default, stock
 Codex refuses every tool that declares no annotations (#1633).
+The same `url` alone does not make a server the same one: the two definitions have to be
+compatible, and each tool list that a layer of Codex's configuration names (`enabled_tools`,
+`disabled_tools`, when not null) has to be the one in effect. Any other is left out.
 
 **Antigravity** (#1629) has no setting that turns off its own servers: in `agy`
 1.5.30 `--gemini-dir DIR` hides the user's, but the first turn still starts those
@@ -2002,6 +2005,11 @@ engine's; after a Stop of the person it is off. One that cannot be put back so i
 its text is told in the topic. A Codex goal begins its count of use again; one with a token
 budget partly spent would have all of it again, so it is not put back.
 
+A goal that an earlier session of the topic left with no end (Codex keeps it beside its transcripts, Claude in the transcript) runs nowhere: it holds
+nothing, and the move takes nothing off. It is told apart from the one that was taken off, as what is not set and was not running: in the seed, in the
+list, the dry run and the report of the sweep, and once to the person, in the same notice of the core. They have thirty seconds to be read; one that could not be is
+said in the seed, with why.
+
 Each move is a scenario of its class, on the topic itself: the message that moved it has
 one answer, published. Until then no other topic gets leave, so there is one at a time. An
 answer of a completed turn whose delivery is not confirmed holds no class either, and is not
@@ -2089,6 +2097,39 @@ with that entry in `watch.entries`. One that is there sleeps until it had a turn
 core each time, and nothing else says it: an opener of an earlier release may enrol one that sleeps, with no effect. The mover enrols it by the same fact, at every tick, so a cut leaves nothing undone; its key and its
 moment stay. A move that is undone leaves no key. `sweep start` refuses unless the kit that is installed answers `"asleep": "woke-by-turn/v1"` to `sueno_watch.py rules`. Limit: one that wakes while
 an opener that does not know who sleeps serves is asked once a release that does is back, or by the recovery.
+
+**One that never moves.** Its owner says so in one of two places, and with `old_engine_off` its person is told the truth there:
+
+```toml
+[engine_flag.goes_on]          # of the Gateway's gateway.toml
+"CHAT:OLD" = "CHAT:NEW"        # nobody can move OLD. NEW is a note for whoever reads this file: nothing else reads it
+```
+
+or in `moves.text` (`CHAT:THREAD` and the reason). `goes_on` is written there alone: the Gateway and the mover both read it, and it needs
+nothing in `text`. The mover says to the store on each tick which ones stay (`daimon-engine-flag STORE stays KEY...`), and the Gateway reads that. What a person sends to one
+of them, in Telegram or in the app, is answered by the Gateway: nobody answers there any more, what they wrote is kept and will not be answered, what was said there can still be
+read, and to go on in another of their conversations. No conversation is named, to them or to who commissions something there. Each message has its own notice, and a Stop its own
+answer: the notice's id is that of the message, whoever says it and whenever.
+
+In Telegram only the pass of the Gateway says it, one at a time, some four times a second: whoever receives a message only journals it. Told is what Telegram took. What it refuses waits as long as
+Telegram said (30 seconds where it did not say) and is offered again, three times in all. Then it stays in the journal until the Gateway starts again, and whoever operates sees it: in
+the Gateway's log, in `daimon-engine-flag STORE held HUMAN`, and as a trouble of the mover, with its alert, once what the person wrote waited half an hour. What never left for Telegram (no network) is offered
+again every 30 seconds and is not counted.
+
+Once they were told, what they sent (words, files, commands, a pressed button, a Stop) leaves the journal in one step, for the table `told`: the row, the
+place where the notice was shown and the moment it was closed, which only says when to forget it. What was written in Telegram and is told with Telegram switched off is shown in the
+app's general, and recorded there. No engine takes it, also with the old engine on again or if the conversation moves after all; and an earlier release reads the journal alone, so it never gets it,
+whatever waits before it. One that cannot be told holds no other. *Limit:* if the process dies between Telegram taking the notice and our record of it, or Telegram's answer is lost on the way,
+the notice can appear twice in Telegram, which does not know its id. In the app it does not. It never closes anything in silence. The same thing sent again by Telegram or the app is the same one for 30 days after it was closed.
+Then the row is forgotten. Its words are not: they stay in the chat and in the Gateway's own store, which nothing here deletes (`incoming_updates` for Telegram, `interaction_sources`
+for what the app sends to a Topic). *Limit:* an earlier release does not know what is in `told`. After going back to one, the same thing sent again enters as new, as it does
+with a row that `compact` deleted.
+
+Nobody is woken for it. Who commissions something to one reads that nobody answers there, and it is `blocked`. With the old engine on, one whose earlier session is not there says once
+that it is not certain that it can go on, instead of a promise, and what was written is still tried.
+The general is never one of these.
+`moves.stay` is another thing: somebody moves that one by hand, or the sweep does, closed, and what is written there waits for it. A Gateway from before this
+does not start with `goes_on` in its configuration: take it out before going back to one.
 
 **One opened while the new core takes none.** With `old_engine_off` and `new_topic_door`, a topic that a person opens while the
 report of its class is not valid, or while nobody opens entries, is held as one that sleeps: what they write waits in the journal,
