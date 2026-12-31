@@ -235,7 +235,7 @@ fn it_may_name_what_pays_for_the_turn() {
         });
         for (answer, named) in says {
             let said = proxy.announce("n", "hi", false);
-            assert_eq!(said, Ok(named), "{i}: {:.60}", answer);
+            assert_eq!(said, Ok(named), "{i}: {answer:.60}");
         }
         serve.join().unwrap();
     }
