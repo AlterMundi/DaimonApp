@@ -52,6 +52,7 @@
 //! | `typed` | with `texts`: while the next one is awaited, send its first half as a draft |
 //! | `draft=TEXT` | send TEXT as a draft (progress) when the turn starts |
 //! | `background=MS` | report a background task of the harness as the turn ends, which ends (and is recorded as ended) MS later |
+//! | `late=MS:TEXT` | say TEXT outside any turn, MS after this one ends, as of work it left |
 //! | `subagent` | leave a subagent at work as the turn ends, which never ends and is told only to a core that asks what runs (1.27) |
 //! | `texts=A+B` | complete each of these messages while it runs, `every` MS (100) apart, and end `linger` MS (40) after the last, which is the answer, saying that `tools` run; `A~900` is A and filling up to 900 characters |
 //! | `declare=complete` / `declare=defer` / `declare=uncovered` | end the answer's last part with a `<daimon-result>` declaration completing (or deferring) the session request it answers, named in the input's author (`session_request <id> from ...`); `uncovered` completes it without covering it |
@@ -148,6 +149,7 @@ struct Directives {
     file: Option<String>,
     /// Work of the harness's own that outlives the turn by that long.
     background_ms: Option<u64>,
+    late: Option<(u64, String)>,
     subagent: bool,
 }
 
@@ -243,6 +245,10 @@ fn parse(text: &str) -> Directives {
                 "tools" => d.tools = value.parse().ok(),
                 "linger" => d.linger_ms = value.parse().ok(),
                 "file" => d.file = Some(value),
+                "late" => {
+                    d.late = (value.split_once(':'))
+                        .and_then(|(ms, text)| Some((ms.parse().ok()?, text.to_string())));
+                }
                 "background" => d.background_ms = value.parse().ok(),
                 "subagent" => d.subagent = true,
                 _ => {}
@@ -489,6 +495,8 @@ enum Timer {
     Interrupted(TurnId),
     /// A background task of the harness ends.
     Background(String),
+    /// Text of a turn's work, after it.
+    Late(TurnId, String),
 }
 
 pub struct Fixture {
@@ -647,6 +655,11 @@ impl Fixture {
                         }
                     }
                     Timer::Interrupted(turn) => self.confirm_interrupt(&turn),
+                    Timer::Late(turn, text) => Self::emit(&AdapterEvent::LateText {
+                        id: format!("late of {turn}"),
+                        turn: Some(turn),
+                        text,
+                    }),
                     Timer::Background(task) => {
                         self.record.background_ended.push(task.clone());
                         self.persist();
@@ -1643,6 +1656,10 @@ impl Fixture {
                 Instant::now() + Duration::from_millis(ms),
                 Timer::Background(task),
             ));
+        }
+        if let Some((ms, text)) = c.directives.late.clone() {
+            let at = Instant::now() + Duration::from_millis(ms);
+            self.timers.push((at, Timer::Late(turn.clone(), text)));
         }
         self.current = None;
         let ran_tool = continuation && self.record.tool_steps;

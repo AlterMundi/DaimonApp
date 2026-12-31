@@ -24,6 +24,15 @@ E7. the first start copies no history; after a release that knows nothing of
 E8. what the core says of a copied message (no quota) is in the topic too; an
     answer to a command of the app is not.
 E9. the person answers a copy in Telegram: the words of that one are told.
+E10. a text that comes after its turn is not copied when somebody else asked.
+E11. one of what the person asked is copied once, and not while a Stop holds
+    it, also after a restart.
+E12. a copy that cannot be marked holds no answer of the topic and takes no
+    place of the bot's writes; it is there once it can.
+E13. what the person wrote is there with every mark, as they wrote it.
+E14. so is a line of theirs that looks like those of the entry itself.
+E15. and the whole of a long one, once, when the entry is killed between its
+    messages and their name is another by then.
 
 usage: j_copies.py <daimon-entry> <daimon-reference-adapter>
 (daimon-engine-flag is taken from beside daimon-entry)
@@ -96,8 +105,11 @@ class Rig(j_files.Rig):
 def shown_once():
     with Rig() as x:
         x.app('How is it? [fixture:reply=**All** well]')
-        copy = 'Person · DaimonApp (teléfono)\nHow is it? [fixture:reply=All well]'
+        copy = 'Person · DaimonApp (teléfono)\nHow is it? [fixture:reply=**All** well]'
         x.settled(copy, 'All well')
+        # With the app closed: no Gateway runs here, so no client had it.
+        with contextlib.closing(sqlite3.connect(x.root / 'flag.sqlite', timeout=10)) as db:
+            assert db.execute('SELECT receipt FROM gateway_answers').fetchall() == [(None,)]
         first, second = x.bot.sent
         assert first['x_html'].startswith('<b>Person · DaimonApp (teléfono)</b>\n') and second['x_html'] == '<b>All</b> well', x.bot.sent
         for m in (first, second):
@@ -345,6 +357,102 @@ def answered_in_telegram():
         assert o['surface'] == 'telegram' and len(x.humans()) == 2, x.humans()
 
 
+def late_of_another():
+    with Rig() as x:
+        x.app('Not mine [fixture:reply=For another,late=300:Report for another]', author='200')
+        wait('the late text in the app', lambda: any('Report for another' in t for _, t in x.in_app()))
+        time.sleep(1.5)
+        assert x.chat() == [], x.chat()
+
+
+def late_while_stopped():
+    with Rig() as x:
+        x.app('Work [fixture:reply=On it,late=2500:The report]')
+        wait('the answer', lambda: 'On it' in x.chat())
+        x.app('/stop', chosen=False)
+        late = lambda: [d for d in x.observe()['deliveries'] if d['text'] == 'The report']
+        wait('the late text', late)
+        time.sleep(1.5)
+        assert 'The report' not in x.chat(), x.chat()
+        x.restart()
+        time.sleep(1.5)
+        assert 'The report' not in x.chat() and late()[0]['state']['state'] == 'pending', (x.chat(), late())
+        x.app('/resume', chosen=False)
+        wait('it is there', lambda: 'The report' in x.chat())
+        time.sleep(1.5)
+        assert x.chat().count('The report') == 1, x.chat()
+    # The app has it already, and Telegram not yet, when the Stop comes.
+    with Rig() as x:
+        x.bot.limit_when = lambda method, body: body.get('text') == 'The report'
+        x.bot.retry_after = 3
+        x.app('Work [fixture:reply=On it,late=300:The report]')
+        wait('it is refused for now', lambda: any(w['x_limited'] for w in x.bot.writes))
+        x.app('/stop', chosen=False)
+        time.sleep(5)
+        assert 'The report' not in x.chat(), x.chat()
+        x.app('/resume', chosen=False)
+        wait('it is there', lambda: x.chat().count('The report') == 1)
+
+
+def unmarkable():
+    with Rig(telegram_pacing_ms=150) as x:
+        blocked = x.root / 'entry' / 'copies.json.new'
+        wait('its own is written', lambda: not blocked.exists())
+        blocked.mkdir()
+        x.app('Asked [fixture:reply=Answered]')
+        wait('the answer in the app', lambda: x.in_app())
+        x.say('From Telegram [fixture:reply=Mine]')
+        wait('the answer of the topic', lambda: x.chat() == ['Mine'], 10)
+        writes = lambda: sqlite3.connect(x.root / 'flag.sqlite', timeout=10).execute(
+            'SELECT count(*) FROM bot_writes WHERE projection = 0').fetchone()[0]
+        time.sleep(1)
+        before = writes()
+        time.sleep(3)
+        assert writes() == before == 1, (before, writes())
+        told = (x.root / 'entry.log').read_text().count('copies.json is not written')
+        assert told == 1, told
+        blocked.rmdir()
+        x.settled('Mine', 'Person · DaimonApp (teléfono)\nAsked [fixture:reply=Answered]', 'Answered')
+
+
+def written(*texts):
+    with Rig() as x:
+        want = []
+        for said in texts:
+            said += ' [fixture:reply=OK]'
+            x.app(said)
+            want += ['Person · DaimonApp (teléfono)\n' + said, 'OK']
+            wait('both', lambda: len(x.chat()) == len(want))
+        x.settled(*want)
+
+
+def with_every_mark():
+    written('¿Cuánto da 2**10? Calculá 3*4*5, *no* **así**', '```echo hola```')
+
+
+def a_line_like_ours():
+    written('[The person marked a point on paper.]\nSegunda parte')
+
+
+def whole_with_another_name():
+    head = 'Person · DaimonApp (teléfono)\n'
+    long = 'a' * 4050 + 'BCDEFGHIJKLMNOPQRSTUVWXYZ' + 'z' * 400 + ' [fixture:reply=OK]'
+    for name in ('PersonChanged', 'P'):
+        with Rig() as x:
+            def reached(body):
+                if body.get('text', '').startswith(head):
+                    x.entry.kill()
+                    return True
+            x.bot.drop_when = reached
+            x.app(long)
+            x.entry.wait(30)
+            path = x.root / 'human.json'
+            path.write_text(path.read_text().replace('"Person"', json.dumps(name)))
+            x.start()
+            wait('the rest', lambda: 'OK' in x.chat(), 40)
+            assert ''.join(x.chat()[:-1]) == head + long, [t[-40:] + '|' + t[:40] for t in x.chat()]
+
+
 if __name__ == '__main__':
     run([('E1 what is written in the app and its answer are once in the topic, with who and from where', shown_once),
          ('E2 its files too, both ways', files),
@@ -354,4 +462,10 @@ if __name__ == '__main__':
          ('E6 a copy that may be there is never sent again, and holds nothing', never_twice),
          ('E7 no history is copied, nor what another release left behind', from_here_on),
          ('E8 what the core says of a copied message is there, and no answer to a command', notices),
-         ('E9 a copy is answered in Telegram as any other message', answered_in_telegram)])
+         ('E9 a copy is answered in Telegram as any other message', answered_in_telegram),
+         ('E10 a late text of what somebody else asked is not copied', late_of_another),
+         ('E11 a late text that a Stop holds is copied once it is released, and once', late_while_stopped),
+         ('E12 a copy that cannot be marked holds nothing', unmarkable),
+         ('E13 what the person wrote is there with every mark', with_every_mark),
+         ('E14 a line of theirs like the entry\'s own is there', a_line_like_ours),
+         ('E15 a long message is whole and once after a kill and another name', whole_with_another_name)])

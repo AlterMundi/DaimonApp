@@ -9,23 +9,29 @@
 //!
 //! - **What is copied.** The person's own message (text and files), under who
 //!   wrote it and from which client, as the door recorded it; and what went to
-//!   the app for everyone: the final answer, its files, and the core's own
-//!   notices about either or about the conversation (its goal). The rule for an answer is where it went, not what
-//!   its turn began with: one that a worker's end opened goes to where the
-//!   person wrote last. Never a text written on the way to an answer, an
+//!   the app for everyone and speaks to them ([`Core::speaks_to`]): the final
+//!   answer, its files, and the core's own notices about either or about the
+//!   conversation (its goal). The rule for an answer is where it went, not
+//!   what its turn began with: one that a worker's end opened goes to where
+//!   the person wrote last. Never a text written on the way to an answer, an
 //!   internal message, or anything for one person alone.
-//! - **Once.** Each has the id of what it copies. An answer that this topic
-//!   got as its own is not copied, nor one that went to two places of the app
-//!   a second time.
+//! - **When it is in the app.** The core decides where an answer goes, once,
+//!   and when: it is copied after it was handed to the app
+//!   ([`Core::given`]; whether a device fetched it does not matter), and what
+//!   a Stop or a pause holds has no copy. That is asked again as it is sent.
 //! - **To the topic of this conversation**, whichever window of the app it was
 //!   written in or shown in.
 //! - **By the way an answer goes** (`telegram.rs`): the same writes, format,
 //!   pacing, budget and rate limit. Without a sound. When deliveries go
 //!   through the shared outbox (#2151), copies go with them, and this file's
 //!   receipts end.
-//! - **At most once.** `sending` is on the disk before the write. A start that
-//!   finds it takes it as sent, and so is one whose answer was lost. Only what
-//!   is proven not sent (no connection, a rate limit) stays owed, for a day.
+//! - **At most once.** The place in it that the write ends at is on the disk
+//!   before the write. A start that finds it goes on from there, and so does
+//!   one whose answer was lost: under the heading the first message had, so
+//!   that nothing of it is there twice or missing. Only what is proven not
+//!   sent (no connection, a rate limit) stays owed, for a day.
+//! - **Holding nothing.** One that cannot be marked, or is held, is passed
+//!   over: it takes no place of the bot's writes, and nothing waits for it.
 //! - **In order.** One line: a message goes before what answers it.
 //! - **From here on.** `copies.json` begins at the core's newest id, with no
 //!   history. It begins again so where another release served in between (its
@@ -45,16 +51,17 @@ use std::path::{Path, PathBuf};
 use daimon_core::Core;
 use daimon_core::files::MAX_FILE_BYTES;
 use daimon_core::host::HostHandle;
-use daimon_core::ids::{DeliveryId, Timestamp};
+use daimon_core::ids::{DeliveryId, HumanId, Timestamp};
 use daimon_core::model::{
-    Attachment, Audience, Author, Delivery, DeliveryKind, DeliveryState, InputKind, Original,
-    ResolveAction, ReturnAddress, Surface, TurnFile,
+    Audience, Author, Delivery, DeliveryKind, DeliveryState, InputKind, Original, ResolveAction,
+    ReturnAddress, Surface, TurnFile,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::stream::{number, visible_to};
-use crate::{Config, call, media, now};
+use crate::stream::number;
+use crate::telegram::Wording;
+use crate::{Config, call, now};
 
 /// How long a copy that could not be sent stays owed: as long as what the
 /// person attached is kept.
@@ -66,12 +73,33 @@ const MOST: usize = 256;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Owed {
     id: String,
-    /// The message of it that comes next: a long text or a file takes its own.
-    next: u32,
-    /// That one is on its way, or was when the process ended.
-    sending: bool,
     /// Since when.
     since: u64,
+    /// Up to where it was sent: bytes of its text (the heading too), and then
+    /// one for each file.
+    at: usize,
+    /// Up to where the write goes that is on its way, or was when the process
+    /// ended.
+    to: Option<usize>,
+    /// The heading its first message had.
+    heading: Option<String>,
+}
+
+impl Owed {
+    fn new(id: String, since: u64) -> Self {
+        Self {
+            id,
+            since,
+            at: 0,
+            to: None,
+            heading: None,
+        }
+    }
+
+    /// What was on its way may be there: never written again.
+    fn went(&mut self) {
+        self.at = self.to.take().unwrap_or(self.at);
+    }
 }
 
 /// What is kept.
@@ -85,8 +113,8 @@ struct Kept {
     first: u64,
     /// Everything up to this id was looked at.
     seen: u64,
-    /// Except these: a text of a turn that goes on, which may prove to be the
-    /// answer.
+    /// Except these: what the app does not have yet, and a text of a turn that
+    /// goes on, which may prove to be the answer.
     waits: BTreeSet<String>,
     owed: Vec<Owed>,
     /// The Telegram message of what the person wrote.
@@ -120,14 +148,15 @@ pub(crate) struct Copies {
     kept: Kept,
     /// The core's outbox position looked at.
     after: Option<u64>,
+    /// The record could not be written, which is told once.
+    unwritten: bool,
 }
 
 /// One message of a copy, as the send loop writes any other. The delivery is
 /// of the loop alone: the core never had it.
 pub(crate) struct Copy {
     pub delivery: Delivery,
-    /// What its text goes on from.
-    pub before: String,
+    pub wording: Wording,
     /// Nothing more of it follows.
     pub last: bool,
 }
@@ -155,23 +184,20 @@ impl Copies {
             Err(_) => None,
         };
         let mut kept = kept.unwrap_or_else(|| Kept::from_here(of, sequence));
-        for owed in kept.owed.iter_mut().filter(|o| o.sending) {
-            // It may be there: never written again.
-            owed.next += 1;
-            owed.sending = false;
-        }
-        let copies = Self {
+        kept.owed.iter_mut().for_each(Owed::went);
+        let mut copies = Self {
             path,
             ready: config.ready_file.clone(),
             kept,
             after: None,
+            unwritten: false,
         };
         copies.save();
         copies
     }
 
     /// Written whole and synced, then renamed into place.
-    fn save(&self) -> bool {
+    fn save(&mut self) -> bool {
         let new = self.path.with_extension("json.new");
         let write = || -> std::io::Result<()> {
             let mut f = std::fs::File::create(&new)?;
@@ -183,20 +209,21 @@ impl Copies {
             }
             Ok(())
         };
-        match write() {
-            Ok(()) => true,
-            Err(e) => {
-                eprintln!("daimon-entry: {} is not written: {e}", self.path.display());
-                false
-            }
+        let written = write();
+        if let Err(e) = &written
+            && !self.unwritten
+        {
+            eprintln!("daimon-entry: {} is not written: {e}", self.path.display());
         }
+        self.unwritten = written.is_err();
+        written.is_ok()
     }
 
     /// Looks at what the core recorded since the last time. False when the
     /// core is gone.
     pub(crate) fn look(&mut self, handle: &HostHandle, config: &Config) -> bool {
         let (after, kept) = (self.after, self.kept.clone());
-        let human = config.human.clone();
+        let human = human(config);
         let Some(news) = call(handle, move |core, _| {
             let (_, at) = core.store().outbox_bounds().ok()?;
             (after != Some(at)).then(|| (at, core.sequence(), found(core, &kept, &human)))
@@ -209,12 +236,8 @@ impl Copies {
             self.after = Some(at);
             self.kept.seen = sequence;
             self.kept.waits = waits;
-            self.kept.owed.extend(owed.into_iter().map(|id| Owed {
-                id,
-                next: 0,
-                sending: false,
-                since,
-            }));
+            let owed = owed.into_iter().map(|id| Owed::new(id, since));
+            self.kept.owed.extend(owed);
         }
         let me = u64::from(std::process::id());
         if self.kept.pid != Some(me) && served(&self.ready) == Some(me) {
@@ -238,43 +261,60 @@ impl Copies {
         true
     }
 
-    /// Whether anything is owed. `words`: only whether the next is what the
-    /// person wrote, which goes before any answer.
-    pub(crate) fn owes(&self, words: bool) -> bool {
-        (self.kept.owed.first()).is_some_and(|o| !words || o.id.starts_with("o-") && o.next == 0)
+    /// Whether anything is owed.
+    pub(crate) fn owes(&self) -> bool {
+        !self.kept.owed.is_empty()
     }
 
-    /// The next message to write, marked as on its way on the disk. None when
-    /// nothing is owed, or it cannot be marked.
-    pub(crate) fn next(&mut self, handle: &HostHandle, config: &Config) -> Option<Copy> {
-        loop {
-            let owed = self.kept.owed.first()?.clone();
-            let who = crate::body::name_of_human(config);
-            let (home, messages) = (config.conversation.id.clone(), self.kept.messages.clone());
-            let copy = call(handle, move |core, _| {
-                message(core, &owed, &home, who.as_deref(), &messages)
-            })?;
-            let Some(copy) = copy else {
-                // Nothing more of it.
-                self.kept.owed.remove(0);
-                if !self.save() {
-                    return None;
+    /// The next message to write, marked as on its way on the disk. `words`:
+    /// only if it is what the person wrote, which goes before any answer. None
+    /// when nothing can go now, or it cannot be marked.
+    pub(crate) fn next(
+        &mut self,
+        handle: &HostHandle,
+        config: &Config,
+        words: bool,
+    ) -> Option<Copy> {
+        let kept = self.kept.clone();
+        let (human, who) = (human(config), crate::body::name_of_human(config));
+        let (over, next) = call(handle, move |core, _| {
+            let mut over = Vec::new();
+            for owed in &kept.owed {
+                match message(core, owed, &kept, &human, who.as_deref()) {
+                    Next::Over => over.push(owed.id.clone()),
+                    Next::Held => {}
+                    Next::Is(copy, owed) => return (over, Some((copy, owed))),
                 }
-                continue;
-            };
-            self.kept.owed.first_mut()?.sending = true;
-            if self.save() {
-                return Some(copy);
             }
-            self.kept.owed.first_mut()?.sending = false;
+            (over, None)
+        })?;
+        self.kept.owed.retain(|o| !over.contains(&o.id));
+        let next = next.filter(|(_, o)| !words || o.id.starts_with("o-") && o.at == 0);
+        let Some((copy, marked)) = next else {
+            if !over.is_empty() {
+                self.save();
+            }
             return None;
+        };
+        let owed = self.kept.owed.iter_mut().find(|o| o.id == marked.id)?;
+        let was = std::mem::replace(owed, marked);
+        if self.save() {
+            return Some(*copy);
         }
+        if let Some(owed) = self.kept.owed.iter_mut().find(|o| o.id == was.id) {
+            *owed = was;
+        }
+        None
+    }
+
+    fn on_its_way(&mut self) -> Option<&mut Owed> {
+        self.kept.owed.iter_mut().find(|o| o.to.is_some())
     }
 
     /// Proven not sent: it is owed as it was.
     pub(crate) fn unsent(&mut self) {
-        if let Some(o) = self.kept.owed.first_mut() {
-            o.sending = false;
+        if let Some(o) = self.on_its_way() {
+            o.to = None;
         }
         self.save();
     }
@@ -282,28 +322,35 @@ impl Copies {
     /// It is there as this message, or nobody can tell: either way it is
     /// never written again.
     pub(crate) fn sent(&mut self, message: Option<String>, last: bool) {
-        let Some(o) = self.kept.owed.first_mut() else {
+        let Some(o) = self.on_its_way() else {
             return;
         };
-        o.sending = false;
-        o.next += 1;
-        if let Some(message) = message.filter(|_| o.next == 1 && o.id.starts_with("o-")) {
-            self.kept.messages.push((o.id.clone(), message));
+        let (id, first) = (o.id.clone(), o.at == 0);
+        o.went();
+        if let Some(message) = message.filter(|_| first && id.starts_with("o-")) {
+            self.kept.messages.push((id.clone(), message));
             let many = self.kept.messages.len().saturating_sub(MOST);
             self.kept.messages.drain(..many);
         }
         if last {
-            self.kept.owed.remove(0);
+            self.kept.owed.retain(|o| o.id != id);
         }
         self.save();
     }
 }
 
+/// The paired person.
+fn human(config: &Config) -> Author {
+    Author::Human {
+        id: HumanId::new(&config.human),
+    }
+}
+
 /// Whether it is what the paired person wrote in the app, for everyone here.
-fn written(o: &Original, home: &str, human: &str) -> bool {
+fn written(o: &Original, home: &str, human: &Author) -> bool {
     o.conversation.0 == home
         && o.surface == Surface::Web
-        && matches!(&o.author, Author::Human { id } if id.0 == human)
+        && o.author == *human
         && o.audience == Audience::Everyone
         // The same message given again: they wrote it once.
         && o.again.is_none()
@@ -316,7 +363,7 @@ enum Verdict {
     No,
 }
 
-fn verdict(core: &Core, d: &Delivery, human: &str, kept: &Kept) -> Verdict {
+fn verdict(core: &Core, d: &Delivery, human: &Author) -> Verdict {
     let dismissed = DeliveryState::Resolved {
         action: ResolveAction::Dismissed,
     };
@@ -326,63 +373,26 @@ fn verdict(core: &Core, d: &Delivery, human: &str, kept: &Kept) -> Verdict {
     {
         return Verdict::No;
     }
-    let same = |x: &&Delivery| (&x.turn, &x.late) == (&d.turn, &d.late);
-    let answers = |x: &Delivery| matches!(x.kind, DeliveryKind::Answer | DeliveryKind::File);
-    let known = d.turn.is_some() || d.late.is_some();
-    let here = known
-        && core.deliveries().filter(same).any(|x| {
-            x.destination.surface == Surface::Telegram
-                && answers(x)
-                && visible_to(&x.audience, human)
-        });
-    let twice = core.deliveries().any(|x| {
-        x.destination.surface == Surface::Web
-            && x.audience == d.audience
-            && number(&x.id.0) < number(&d.id.0)
-            && known
-            && same(&x)
-            && (x.kind, x.part, x.parts, &x.text) == (d.kind, d.part, d.parts, &d.text)
-            && x.file.as_ref().map(|f| &f.digest) == d.file.as_ref().map(|f| &f.digest)
-    });
-    let ok = match d.kind {
+    let copied = match d.kind {
         DeliveryKind::Progress => {
             let goes_on = (d.turn.as_ref()).is_some_and(|t| core.turn_goes_on(t));
             return if goes_on { Verdict::Wait } else { Verdict::No };
         }
         DeliveryKind::Answer => !on_the_way(core, d),
         DeliveryKind::File => true,
-        // About what was copied, beside an answer that is, or of its own.
+        // One about no message that names the place it answers is what a
+        // command of the app got.
         DeliveryKind::Notice => {
-            let about = core.originals().any(|o| {
-                d.covers.contains(&o.id)
-                    && written(o, &kept.of, human)
-                    && number(&o.id.0).is_some_and(|n| n >= kept.first)
-            });
-            let beside = d.turn.is_some()
-                && core.deliveries().filter(same).any(|x| {
-                    x.destination.surface == Surface::Web && x.audience == d.audience && answers(x)
-                });
-            // Of the conversation itself (its goal, a Stop), which the core says
-            // only where a person wrote last. What answers a command names it.
-            let own = d.turn.is_none()
-                && d.covers.is_empty()
-                && d.conversation.is_some()
-                && d.destination.message.is_none();
-            about || beside || own
+            let of_the_conversation = d.conversation.is_some() && d.destination.message.is_none();
+            d.turn.is_some() || !d.covers.is_empty() || of_the_conversation
         }
     };
-    // What was said to somebody else alone, as what they wrote.
-    let answers_human = |paired: bool| {
-        core.originals().any(|o| {
-            d.covers.contains(&o.id)
-                && matches!(&o.author, Author::Human { id } if (id.0 == human) == paired)
-        })
-    };
-    let theirs = answers_human(false) && !answers_human(true);
-    if ok && !here && !twice && !theirs {
+    if !copied || !core.speaks_to(d, human) {
+        Verdict::No
+    } else if core.given(d) {
         Verdict::Copy
     } else {
-        Verdict::No
+        Verdict::Wait
     }
 }
 
@@ -403,7 +413,7 @@ fn on_the_way(core: &Core, d: &Delivery) -> bool {
 }
 
 /// What is new to copy, in order, and what is not known yet.
-fn found(core: &Core, kept: &Kept, human: &str) -> (Vec<String>, BTreeSet<String>) {
+fn found(core: &Core, kept: &Kept, human: &Author) -> (Vec<String>, BTreeSet<String>) {
     let new = |id: &str| {
         number(id).filter(|n| *n > kept.seen && *n >= kept.first || kept.waits.contains(id))
     };
@@ -412,7 +422,7 @@ fn found(core: &Core, kept: &Kept, human: &str) -> (Vec<String>, BTreeSet<String
     // An answer goes after everything recorded before its last part.
     let mut last: BTreeMap<_, u64> = BTreeMap::new();
     for (n, d) in core.deliveries().filter_map(|d| Some((new(&d.id.0)?, d))) {
-        match verdict(core, d, human, kept) {
+        match verdict(core, d, human) {
             Verdict::No => {}
             Verdict::Wait => {
                 waits.insert(d.id.0.clone());
@@ -476,91 +486,92 @@ fn heading(o: &Original, who: Option<&str>) -> String {
     who.map_or_else(|| said.clone(), |who| format!("{who} · {said}"))
 }
 
-/// Without the lines that tell the model where the person marked a picture
-/// (`web_files` in `ingress.rs`): the mark is in the app.
-fn own_words(mut text: &str) -> &str {
-    while text.starts_with(crate::ingress::MARKED) {
-        text = text.split_once('\n').map_or("", |(_, rest)| rest);
-    }
-    text
+/// What the person wrote, without the lines that the door wrote before it for
+/// the model, of where they marked a picture (`WebFiles` in `ingress.rs`): the
+/// mark is in the app.
+fn own_words(o: &Original) -> &str {
+    let marked = o.envelope.as_ref().and_then(|e| e.marked).unwrap_or(0);
+    // A text of only marks lost the end of its last line.
+    o.text.get(marked..).unwrap_or("")
 }
 
-/// One message of a copy: words, or a file.
-enum Piece {
-    Words(String, String),
-    File(TurnFile),
+/// What there is to write of something that is owed.
+enum Next {
+    /// Nothing more.
+    Over,
+    /// Nothing now.
+    Held,
+    /// This, and how it is owed while it is on its way.
+    Is(Box<Copy>, Owed),
 }
 
-fn words(text: &str) -> Vec<Piece> {
-    if text.trim().is_empty() {
-        return Vec::new();
-    }
-    let limit = Surface::Telegram.text_limit().unwrap_or(usize::MAX);
-    let mut before = String::new();
-    let mut out = Vec::new();
-    for part in daimon_core::segment::segments(text, limit) {
-        out.push(Piece::Words(before.clone(), part.clone()));
-        before.push_str(&part);
-    }
-    out
-}
-
-fn attached(f: &Attachment) -> TurnFile {
-    TurnFile {
-        path: String::new(),
-        name: f.name.clone(),
-        media_type: f.media_type.clone(),
-        bytes: f.bytes,
-        digest: f.digest.clone(),
-        audience: None,
-    }
-}
-
-/// The message that is next of what is owed, or none when there is no more.
-fn message(
-    core: &Core,
-    owed: &Owed,
-    home: &str,
-    who: Option<&str>,
-    messages: &[(String, String)],
-) -> Option<Copy> {
+/// The message that is next of what is owed.
+fn message(core: &Core, owed: &Owed, kept: &Kept, human: &Author, who: Option<&str>) -> Next {
     let of = |id: &str| {
-        messages
-            .iter()
-            .find(|(o, _)| o == id)
-            .map(|(_, m)| m.clone())
+        let mut all = kept.messages.iter();
+        all.find(|(o, _)| o == id).map(|(_, m)| m.clone())
     };
-    let (pieces, to) = if let Some(o) = core.originals().find(|o| o.id.0 == owed.id) {
-        let said = own_words(media::without_note(&o.text, &o.attachments));
-        let text = format!("**{}**\n{said}", heading(o, who));
-        let mut pieces = words(text.trim_end());
-        pieces.extend(o.attachments.iter().map(|f| Piece::File(attached(f))));
-        (pieces, of(&owed.id))
+    let mut heading_now = owed.heading.clone();
+    let (text, files, to) = if let Some(o) = core.originals().find(|o| o.id.0 == owed.id) {
+        let heading = heading_now.get_or_insert_with(|| heading(o, who));
+        let text = format!("{heading}\n{}", own_words(o));
+        let files = o.attachments.iter().map(|f| TurnFile {
+            path: String::new(),
+            name: f.name.clone(),
+            media_type: f.media_type.clone(),
+            bytes: f.bytes,
+            digest: f.digest.clone(),
+            audience: None,
+        });
+        (text.trim_end().to_owned(), files.collect(), of(&owed.id))
     } else {
-        let d = core.deliveries().find(|d| d.id.0 == owed.id)?;
-        let pieces = match &d.file {
-            Some(file) => vec![Piece::File(file.clone())],
-            None => words(&d.text),
+        let Some(d) = core.deliveries().find(|d| d.id.0 == owed.id) else {
+            return Next::Over;
         };
-        (pieces, d.covers.iter().find_map(|o| of(&o.0)))
+        match verdict(core, d, human) {
+            Verdict::Copy => {}
+            Verdict::Wait => return Next::Held,
+            Verdict::No => return Next::Over,
+        }
+        // The text of a file is its name.
+        let files: Vec<TurnFile> = d.file.iter().cloned().collect();
+        let empty = !files.is_empty() || d.text.trim().is_empty();
+        let text = if empty { String::new() } else { d.text.clone() };
+        (text, files, d.covers.iter().find_map(|o| of(&o.0)))
     };
-    let last = pieces.len() <= owed.next as usize + 1;
-    let piece = pieces.into_iter().nth(usize::try_from(owed.next).ok()?)?;
-    let (text, file, before) = match piece {
-        Piece::Words(before, text) => (text, None, before),
-        Piece::File(file) => (file.name.clone(), Some(file), String::new()),
+    let all = text.len() + files.len();
+    let (end, part, file) = if let Some(rest) = text.get(owed.at..).filter(|t| !t.is_empty()) {
+        let limit = Surface::Telegram.text_limit().unwrap_or(usize::MAX);
+        let parts = daimon_core::segment::segments(rest, limit);
+        let part = parts.into_iter().next().unwrap_or_default();
+        (owed.at + part.len(), part, None)
+    } else {
+        let next = owed.at.checked_sub(text.len());
+        let Some(file) = next.and_then(|n| files.get(n)) else {
+            return Next::Over;
+        };
+        (owed.at + 1, file.name.clone(), Some(file.clone()))
     };
-    Some(Copy {
-        before,
-        last,
+    let wording = match &heading_now {
+        Some(heading) => Wording::Theirs {
+            heading: heading.len().saturating_sub(owed.at),
+        },
+        None => Wording::Markdown {
+            before: text.get(..owed.at).unwrap_or_default().to_owned(),
+            after: text.get(end..).unwrap_or_default().to_owned(),
+        },
+    };
+    let copy = Copy {
+        wording,
+        last: end >= all,
         delivery: Delivery {
-            id: DeliveryId::new(format!("copy:{}:{}", owed.id, owed.next)),
+            id: DeliveryId::new(format!("copy:{}:{}", owed.id, owed.at)),
             conversation: None,
             turn: None,
             covers: Vec::new(),
             destination: ReturnAddress {
                 surface: Surface::Telegram,
-                conversation: home.to_owned(),
+                conversation: kept.of.clone(),
                 message: to,
             },
             audience: Audience::Everyone,
@@ -571,7 +582,7 @@ fn message(
             } else {
                 DeliveryKind::Answer
             },
-            text,
+            text: part,
             file,
             state: DeliveryState::Pending,
             created_at: Timestamp(owed.since),
@@ -580,7 +591,13 @@ fn message(
             progress: None,
             quiet: true,
         },
-    })
+    };
+    let marked = Owed {
+        to: Some(end),
+        heading: heading_now,
+        ..owed.clone()
+    };
+    Next::Is(Box::new(copy), marked)
 }
 
 /// The bytes of a file that is sent: the core's own, the copy the app was

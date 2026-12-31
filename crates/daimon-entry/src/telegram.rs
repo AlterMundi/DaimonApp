@@ -118,6 +118,11 @@ impl Pace {
         Self { every, last: None }
     }
 
+    /// Whether a reply may go now; it takes no turn.
+    fn ready(&self) -> bool {
+        self.last.is_none_or(|at| at.elapsed() >= self.every)
+    }
+
     fn take(&mut self, idle: Duration) -> bool {
         if self.every.is_zero() {
             return true;
@@ -189,9 +194,13 @@ impl Account {
         }
     }
 
-    /// Until when no write of the bot may go, if any.
+    /// Until when no write of the bot may go, if any: a rate limit, or no
+    /// place left. It takes none.
     fn held(&mut self) -> Option<Instant> {
-        match self.with(|s, bot, now| Ok(s.bot_hold(bot, now)?.map(|t| t - now))) {
+        match self.with(|s, bot, now| {
+            let until = s.bot_busy(bot, now, false, Self::BUDGET)?;
+            Ok(until.map(|t| t.saturating_sub(now)))
+        }) {
             Some(left) => left.map(|ms| Instant::now() + Duration::from_millis(ms)),
             None => Some(Instant::now() + Self::UNREADABLE),
         }
@@ -207,6 +216,24 @@ impl Account {
     fn rate_limited(&mut self, secs: u64) {
         let _ = self.with(|s, bot, now| s.bot_rate_limited(bot, now + secs * 1_000));
     }
+}
+
+/// What a text is, for how it is shown.
+pub(crate) enum Wording {
+    /// Of a message that is read back by its words when a person answers it.
+    AsItIs,
+    /// The daimon's markdown, cut out of between these.
+    Markdown { before: String, after: String },
+    /// What a person wrote, as they wrote it, under a heading of so many bytes.
+    Theirs { heading: usize },
+}
+
+impl Wording {
+    /// Markdown that is whole.
+    const WHOLE: Self = Self::Markdown {
+        before: String::new(),
+        after: String::new(),
+    };
 }
 
 /// How the texts go: as Telegram's HTML, or as they are where Telegram or an
@@ -227,13 +254,23 @@ impl Format {
     /// How many refused texts are kept: each is sent again at once.
     const KEPT: usize = 64;
 
-    /// Writes `text` in `body`; `before` is what it goes on from.
-    fn put(&self, body: &mut Value, before: &str, text: &str) {
+    /// Writes `text` in `body`.
+    fn put(&self, body: &mut Value, wording: &Wording, text: &str) {
         let edit = body.get("message_id").is_some();
-        if self.refused.contains(text) || edit && self.bare_edits {
-            body["text"] = json!(text);
-        } else {
-            body["text"] = json!(daimon_telegram_text::render_after(before, text));
+        let bare = self.refused.contains(text) || edit && self.bare_edits;
+        let html = match wording {
+            _ if bare => None,
+            Wording::AsItIs => None,
+            Wording::Markdown { before, after } => {
+                Some(daimon_telegram_text::render_part(before, text, after))
+            }
+            Wording::Theirs { heading } => {
+                let (heading, words) = text.split_at_checked(*heading).unwrap_or((text, ""));
+                Some(daimon_telegram_text::render_said(heading, words))
+            }
+        };
+        body["text"] = json!(html.as_deref().unwrap_or(text));
+        if html.is_some() {
             body["parse_mode"] = json!("HTML");
         }
     }
@@ -445,20 +482,24 @@ pub(crate) fn run(
             return;
         }
         // What the person wrote in the app, before any answer.
-        let mut wait = false;
-        while !wait && copies.owes(true) {
-            wait = !copy(
+        let wait = loop {
+            match copy(
                 handle,
                 config,
                 &mut copies,
+                true,
                 &mut Sender {
                     pace: &mut pace,
                     account: &mut account,
                     format: &mut format,
                     as_document: &mut as_document,
                 },
-            );
-        }
+            ) {
+                Copied::Sent => {}
+                Copied::Later => break true,
+                Copied::Nothing => break false,
+            }
+        };
         // A text that may still prove to be the answer waits for that, and one
         // whose message is on its way for its id.
         let (early, pending): (Vec<_>, Vec<_>) = call(handle, |core, now| {
@@ -515,7 +556,7 @@ pub(crate) fn run(
                 handle,
                 config,
                 &d,
-                spoken(handle, &d).as_deref(),
+                &wording(handle, &d),
                 &mut format,
                 as_document.contains(&d.id),
             ) else {
@@ -564,19 +605,23 @@ pub(crate) fn run(
         }
         // The rest of the app's: one at a time, so an answer of this topic
         // that comes meanwhile goes before it.
-        if !replies_owed && !held && copies.owes(false) {
-            copy(
+        if !replies_owed && !held {
+            held = match copy(
                 handle,
                 config,
                 &mut copies,
+                false,
                 &mut Sender {
                     pace: &mut pace,
                     account: &mut account,
                     format: &mut format,
                     as_document: &mut as_document,
                 },
-            );
-            held = copies.owes(false);
+            ) {
+                Copied::Sent => copies.owes(),
+                Copied::Later => true,
+                Copied::Nothing => false,
+            };
         }
         // A created topic whose owner is not recorded yet: only the record
         // is retried (nothing is written to Telegram).
@@ -775,7 +820,7 @@ struct Opening {
 impl Opening {
     fn send(config: &Config, w: StatusWrite, format: &Format) -> Self {
         let mut body = place(&w.to);
-        format.put(&mut body, "", &w.text);
+        format.put(&mut body, &Wording::WHOLE, &w.text);
         body["disable_notification"] = json!(true);
         let (tx, answer) = mpsc::channel();
         let (config, bytes) = (config.clone(), body.to_string());
@@ -909,7 +954,7 @@ fn progress(
         .message
         .as_ref()
         .map_or_else(|| place(&write.to), |m| standing(&write.to, m));
-    format.put(&mut body, "", &write.text);
+    format.put(&mut body, &Wording::WHOLE, &write.text);
     let method = if write.message.is_some() {
         "editMessageText"
     } else {
@@ -976,7 +1021,7 @@ fn take_out(
 ) -> bool {
     let mut body = standing(&r.to, &r.message);
     let method = if let Some(text) = &r.text {
-        format.put(&mut body, "", text);
+        format.put(&mut body, &Wording::WHOLE, text);
         "editMessageText"
     } else {
         "deleteMessage"
@@ -1033,7 +1078,7 @@ fn line(
     let method = if w.text.is_empty() {
         "deleteMessage"
     } else {
-        format.put(&mut body, "", &w.text);
+        format.put(&mut body, &Wording::WHOLE, &w.text);
         "editMessageText"
     };
     let bytes = body.to_string();
@@ -1743,14 +1788,13 @@ struct Sender<'a> {
     as_document: &'a mut BTreeSet<DeliveryId>,
 }
 
-/// One POST of a delivery, its text rendered from `before` on (as it is with
-/// none) or its file. With it, whether its format was refused; `None` where
+/// One POST of a delivery, its text or its file. With it, whether its format was refused; `None` where
 /// the file is refused as what it is.
 fn write(
     handle: &HostHandle,
     config: &Config,
     d: &Delivery,
-    before: Option<&str>,
+    wording: &Wording,
     format: &mut Format,
     document: bool,
 ) -> Option<(Sent, bool)> {
@@ -1758,10 +1802,7 @@ fn write(
         return send_file(handle, config, d, file, document).map(|sent| (sent, false));
     }
     let mut body = address(d);
-    match before {
-        Some(before) => format.put(&mut body, before, &d.text),
-        None => body["text"] = json!(d.text),
-    }
+    format.put(&mut body, wording, &d.text);
     if let Some(buttons) = buttons(handle, config, d) {
         body["reply_markup"] = buttons;
     }
@@ -1777,29 +1818,50 @@ fn write(
     Some((sent, misread))
 }
 
+/// What became of asking for the next copy.
+enum Copied {
+    Sent,
+    /// It waits: for the pacing, the budget, or to be tried again.
+    Later,
+    /// There is none that can go, and nothing waits for one.
+    Nothing,
+}
+
 /// Writes the next message of what is copied from the app, as any reply is
-/// written ([`crate::copies`]). False when it waits.
-fn copy(handle: &HostHandle, config: &Config, copies: &mut Copies, by: &mut Sender<'_>) -> bool {
-    if by.account.held().is_some() || !by.pace.reply() || !by.account.write(false) {
-        return false;
+/// written ([`crate::copies`]). It is marked before it takes a turn of the
+/// pacing or a place of the budget: one that cannot be takes neither.
+fn copy(
+    handle: &HostHandle,
+    config: &Config,
+    copies: &mut Copies,
+    words: bool,
+    by: &mut Sender<'_>,
+) -> Copied {
+    if !copies.owes() {
+        return Copied::Nothing;
     }
-    let Some(next) = copies.next(handle, config) else {
-        return !copies.owes(false);
+    if !by.pace.ready() || by.account.held().is_some() {
+        return Copied::Later;
+    }
+    let Some(next) = copies.next(handle, config, words) else {
+        return Copied::Nothing;
     };
+    if !by.pace.reply() || !by.account.write(false) {
+        copies.unsent();
+        return Copied::Later;
+    }
     let d = next.delivery;
     let document = by.as_document.contains(&d.id);
-    // What is read back by its words when a person answers it, as it is.
-    let raw = crate::pending::view(&d.text).is_some();
-    let before = (!raw).then_some(next.before.as_str());
-    let Some((sent, misread)) = write(handle, config, &d, before, by.format, document) else {
+    let Some((sent, misread)) = write(handle, config, &d, &next.wording, by.format, document)
+    else {
         by.as_document.insert(d.id);
         copies.unsent();
-        return false;
+        return Copied::Later;
     };
     limit(by.account, &sent);
     if misread || matches!(sent, Sent::Refused | Sent::Answered { status: 429, .. }) {
         copies.unsent();
-        return false;
+        return Copied::Later;
     }
     if !matches!(sent, Sent::Answered { status: 200, .. }) {
         eprintln!(
@@ -1809,16 +1871,21 @@ fn copy(handle: &HostHandle, config: &Config, copies: &mut Copies, by: &mut Send
     }
     by.as_document.remove(&d.id);
     copies.sent(new_message(&sent), next.last);
-    true
+    Copied::Sent
 }
 
-/// What a text goes on from, to show its format. `None` for what is read back
-/// by its words when a person answers it (`/pending`, `/status`): as it is.
-fn spoken(handle: &HostHandle, d: &Delivery) -> Option<String> {
+/// How the text of a delivery is shown: the daimon's markdown, except what is
+/// read back by its words when a person answers it (`/pending`, `/status`).
+fn wording(handle: &HostHandle, d: &Delivery) -> Wording {
     let d = d.clone();
     call(handle, move |core, _| {
-        (crate::pending::view(core.notice_begins(&d)).is_none()).then(|| core.text_before(&d))
-    })?
+        if crate::pending::view(core.notice_begins(&d)).is_some() {
+            return Wording::AsItIs;
+        }
+        let (before, after) = core.text_around(&d);
+        Wording::Markdown { before, after }
+    })
+    .unwrap_or(Wording::AsItIs)
 }
 
 /// Where a delivery goes, as the Bot API names it.

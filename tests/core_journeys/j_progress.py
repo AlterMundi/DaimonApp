@@ -451,6 +451,7 @@ def relay_filter():
                'its own, formatted': post('editMessageText', **here, text='<b>x</b>', parse_mode='HTML'),
                'in another format': post('editMessageText', **here, text='x', parse_mode='MarkdownV2'),
                'more fields': post('editMessageText', **here, text='x', reply_markup={}),
+               'deletes with a format': post('deleteMessage', **here, parse_mode='HTML'),
                'deletes another': post('deleteMessage', chat_id=CHAT, message_id=5),
                'deletes its own': post('deleteMessage', **here)}
         want = dict.fromkeys(got, 403) | {'its own': 200, 'its own, formatted': 200, 'deletes its own': 200}

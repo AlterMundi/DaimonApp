@@ -63,7 +63,7 @@ CREATE_TOPIC = 'createForumTopic'
 # only a message this relay sent here, with only these fields.
 CHANGES = {'editMessageText': {'chat_id', 'message_id', 'text'}, 'deleteMessage': {'chat_id', 'message_id'}}
 # How the text of an edit is read, if it says so: as a message's own.
-FORMAT = {'parse_mode'}
+FORMAT = {'editMessageText': {'parse_mode'}}
 CREATE_TOPIC_FIELDS = {'chat_id', 'name', 'icon_color', 'icon_custom_emoji_id'}
 # The person's /rename of this conversation's own topic (#1825): only its
 # chat and thread, and only a new name, or only an icon: a custom emoji's id,
@@ -418,7 +418,7 @@ def main():
                     note({'refused': method, 'reason': 'not a message of this conversation'})
                     return self.reply(403, {'ok': False, 'description': 'relay: not a message of this conversation'})
             elif method in CHANGES and self.path == '/bot/' + method:
-                if (not isinstance(payload, dict) or set(payload) - FORMAT != CHANGES[method]
+                if (not isinstance(payload, dict) or set(payload) - FORMAT.get(method, set()) != CHANGES[method]
                         or 'parse_mode' in payload and payload['parse_mode'] != 'HTML'
                         or payload['chat_id'] != a.chat or payload['message_id'] not in mine
                         or isinstance(payload['message_id'], bool)):

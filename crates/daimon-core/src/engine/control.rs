@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use super::hand_over::Hand;
 use super::held::{Ask, Until};
+use super::queue::admission;
 use super::{ConformanceRecord, Core, Effect, Resume, binding_key, conformance_key};
 use crate::contract::{
     ContinuationDecision, ContinuationRefusal, ControllerOp, ControllerRefusal, ControllerReply,
@@ -3396,6 +3397,59 @@ impl Core {
         self.state.deliveries.values()
     }
 
+    /// Whether the surface a delivery is for is done with it: it was given
+    /// it (or may have been), and nothing holds it. A late text of a stopped
+    /// or paused conversation is not, whatever became of it, as in
+    /// [`Core::pending_deliveries`].
+    #[must_use]
+    pub fn given(&self, d: &Delivery) -> bool {
+        let owed = matches!(
+            d.state,
+            DeliveryState::Pending | DeliveryState::Sending { .. }
+        );
+        !owed && !self.late_text_waits(d)
+    }
+
+    /// Whether a delivery speaks to this person: they wrote something it
+    /// answers or, where it names nothing, something its turn began with.
+    /// What no person's message opened (the end of a worker, a goal's step)
+    /// goes to whoever wrote last before it, so it speaks to them. False
+    /// where the record does not say.
+    #[must_use]
+    pub fn speaks_to(&self, d: &Delivery, person: &Author) -> bool {
+        let turn = d.turn.as_ref().and_then(|t| self.state.turns.get(t));
+        let about = match turn {
+            Some(turn) if d.covers.is_empty() => &turn.originals,
+            None if d.turn.is_some() => return false,
+            _ => &d.covers,
+        };
+        let mut people = Vec::new();
+        for id in about {
+            // What returns to a person's message is about that message.
+            let of = self.state.originals.get(id).and_then(|o| {
+                let theirs = o.refers_to.as_ref().unwrap_or(&o.id);
+                self.state.originals.get(theirs)
+            });
+            match of {
+                Some(o) if o.author.is_human() => people.push(&o.author),
+                Some(_) => {}
+                None => return false,
+            }
+        }
+        if !people.is_empty() {
+            return people.contains(&person);
+        }
+        let Some(c) = (d.conversation.as_ref()).or(turn.map(|t| &t.conversation)) else {
+            return false;
+        };
+        let here = self.address_of(c);
+        (self.state.originals.values())
+            .filter(|o| o.conversation == here && o.author.is_human())
+            .filter(|o| o.receipts.reception <= d.created_at)
+            .max_by(|a, b| admission(a).cmp(&admission(b)))
+            .is_some_and(|o| &o.author == person)
+    }
+
     /// Whether a turn has not ended: what it said may still prove to be its
     /// answer.
     #[must_use]
@@ -3403,30 +3457,34 @@ impl Core {
         self.state.turns.get(turn).is_some_and(Turn::is_live)
     }
 
-    /// What the parts before this one say of the text it goes on with: a
-    /// surface that shows the format needs to know what the cut left open.
-    /// Empty for a first part, and for one whose text begins with it.
+    /// What the parts before and after this one say of the text it is a cut
+    /// of: a surface that shows the format needs the whole to know which
+    /// marks are pairs. Empty where that text begins or ends with it.
     #[must_use]
-    pub fn text_before(&self, d: &Delivery) -> String {
-        if d.part == 0 || d.turn.is_none() && d.late.is_none() {
-            return String::new();
+    pub fn text_around(&self, d: &Delivery) -> (String, String) {
+        if d.parts < 2 || d.turn.is_none() && d.late.is_none() {
+            return (String::new(), String::new());
         }
         // A part that is cut is longer than half of what a message holds
         // (`crate::segment`); a shorter one ended its text.
         let half = d.destination.surface.text_limit().unwrap_or(0) / 2;
-        let mut before: Vec<&Delivery> = (self.state.deliveries.values())
-            .filter(|x| x.part < d.part && x.parts == d.parts && x.kind == d.kind)
+        let cut = |x: &&Delivery| x.text.encode_utf16().count() > half;
+        let mut all: Vec<&Delivery> = (self.state.deliveries.values())
+            .filter(|x| x.parts == d.parts && x.kind == d.kind)
             .filter(|x| (&x.turn, &x.late, x.said) == (&d.turn, &d.late, d.said))
             .filter(|x| x.destination.conversation == d.destination.conversation)
             .filter(|x| x.destination.surface == d.destination.surface && x.audience == d.audience)
             .collect();
-        before.sort_by_key(|x| std::cmp::Reverse(x.part));
-        let mut cut: Vec<&str> = (before.iter())
-            .take_while(|x| x.text.encode_utf16().count() > half)
-            .map(|x| x.text.as_str())
-            .collect();
-        cut.reverse();
-        cut.concat()
+        all.sort_by_key(|x| x.part);
+        let (before, rest) = all.split_at(all.partition_point(|x| x.part < d.part));
+        let begun = before.iter().rev().take_while(|x| cut(x)).count();
+        let ended = rest.iter().take_while(|x| cut(x)).count();
+        let text = |all: &[&Delivery]| all.iter().map(|x| x.text.as_str()).collect();
+        let after = &rest[..rest.len().min(ended + 1)];
+        (
+            text(&before[before.len() - begun..]),
+            text(after.get(1..).unwrap_or_default()),
+        )
     }
 
     /// The notices of the core's own (no turn wrote them) made since then for

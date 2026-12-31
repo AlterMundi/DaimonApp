@@ -269,6 +269,10 @@ pub struct SurfaceEnvelope {
     /// the surface does not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<Order>,
+    /// How many bytes of the text the door itself wrote, before the author's
+    /// words, of where they marked a picture. Absent: none, or not recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marked: Option<usize>,
 }
 
 /// The client a person wrote from and its class of device, in the client's
@@ -392,6 +396,7 @@ impl SurfaceEnvelope {
             quoted: None,
             client: None,
             taken_at: None,
+            marked: None,
             order: (m["date"].as_u64().zip(update["update_id"].as_u64()))
                 .map(|(s, update)| Order::telegram(Timestamp(s * 1_000), update)),
         }

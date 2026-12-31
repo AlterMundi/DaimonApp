@@ -1618,24 +1618,21 @@ fn evidenced(mut incoming: Incoming, evidence: AuthorEvidence, p: &Value) -> Inc
 /// The most a file of an app original may weigh, as a Telegram file.
 const MAX_WEB_FILE: u64 = 20 * 1024 * 1024;
 
-/// How the line begins that tells the model where a picture was marked.
-pub(crate) const MARKED: &str = "[The person marked a point on ";
-
 /// The files an app original brings (`SabioAstra` r4 #1797-3): staged by the
 /// Gateway beside the flag store, kept here under their digest, as a
 /// Telegram file is. The text says which point the person marked on a
 /// picture, and which file could not be taken: never silently dropped.
-fn web_files(config: &Config, p: &Value) -> (Vec<daimon_core::model::Attachment>, Vec<String>) {
+fn web_files(config: &Config, p: &Value) -> WebFiles {
     let mut kept = Vec::new();
-    let mut said = Vec::new();
+    let (mut marked, mut said) = (Vec::new(), Vec::new());
     for f in p["files"].as_array().into_iter().flatten() {
         let name = f["name"].as_str().unwrap_or("file").to_owned();
         let at = |field: &str| f["point"][field].as_u64();
         if let (Some(x), Some(y), Some(width), Some(height)) =
             (at("x"), at("y"), at("width"), at("height"))
         {
-            said.push(format!(
-                "{MARKED}{name}: x={x}, y={y} of its {width} by {height} pixels, from the top-left corner. A mark drawn in the picture itself is part of the picture.]"
+            marked.push(format!(
+                "[The person marked a point on {name}: x={x}, y={y} of its {width} by {height} pixels, from the top-left corner. A mark drawn in the picture itself is part of the picture.]"
             ));
         }
         let taken = f["sha256"]
@@ -1670,22 +1667,44 @@ fn web_files(config: &Config, p: &Value) -> (Vec<daimon_core::model::Attachment>
             )),
         }
     }
-    (kept, said)
+    let lines = |of: &[String]| of.iter().fold(String::new(), |all, l| all + l + "\n");
+    WebFiles {
+        kept,
+        marked: lines(&marked),
+        said: lines(&said),
+    }
 }
 
-/// The text of an app message with what is said of its files before it.
-fn with_files(said: &[String], text: &str) -> String {
-    let text = if said.is_empty() {
-        text.to_owned()
-    } else {
-        format!("{}\n{text}", said.join("\n"))
-    };
-    text.trim_end().to_owned()
+/// The files of an app original, and the lines the model reads before its
+/// words: where a picture was marked, which the app shows on it, and which
+/// file could not be taken.
+struct WebFiles {
+    kept: Vec<daimon_core::model::Attachment>,
+    marked: String,
+    said: String,
+}
+
+impl WebFiles {
+    fn text(&self, words: &str) -> String {
+        let text = format!("{}{}{words}", self.marked, self.said);
+        text.trim_end().to_owned()
+    }
+
+    /// Adds them to their original, and how much of its text the marks are.
+    fn put(self, incoming: &mut Incoming) {
+        if let Some(envelope) = &mut incoming.envelope {
+            envelope.marked = (!self.marked.is_empty()).then_some(self.marked.len());
+        }
+        if !self.kept.is_empty() && incoming.kind == InputKind::Text {
+            incoming.kind = InputKind::File;
+        }
+        incoming.attachments = self.kept;
+    }
 }
 
 /// A DaimonApp submission, text or voice transcript, with its files,
 /// answered in the app.
-fn web(config: &Config, p: &Value) -> Item {
+pub(crate) fn web(config: &Config, p: &Value) -> Item {
     let text = p["text"].as_str().unwrap_or_default();
     let no_files = p["files"].as_array().is_none_or(Vec::is_empty);
     // A typed control journaled as a message by an older Gateway is still
@@ -1701,9 +1720,9 @@ fn web(config: &Config, p: &Value) -> Item {
             }
         }
     }
-    let (files, said) = web_files(config, p);
-    let text = with_files(&said, text);
-    if text.trim().is_empty() && files.is_empty() {
+    let files = web_files(config, p);
+    let text = files.text(text);
+    if text.trim().is_empty() && files.kept.is_empty() {
         return Item::Refused("a web submission with no text".into());
     }
     let Some(id) = p["client_id"].as_str().filter(|id| !id.is_empty()) else {
@@ -1727,10 +1746,8 @@ fn web(config: &Config, p: &Value) -> Item {
     );
     if p["voice"] == true {
         incoming.kind = InputKind::VoiceTranscript;
-    } else if !files.is_empty() {
-        incoming.kind = InputKind::File;
     }
-    incoming.attachments = files;
+    files.put(&mut incoming);
     Item::Original(Box::new(incoming))
 }
 
@@ -1874,17 +1891,14 @@ fn returned(config: &Config, entry: EntryPoint, p: &Value, dedup: &str) -> Item 
                     return item;
                 }
                 let (author, evidence) = app_author(config, p);
-                let (files, said) = web_files(config, p);
-                let text = with_files(&said, text);
+                let files = web_files(config, p);
+                let text = files.text(text);
                 let mut incoming = evidenced(
                     incoming(config, author, Surface::Web, &text, address, dedup),
                     evidence,
                     p,
                 );
-                if !files.is_empty() {
-                    incoming.kind = InputKind::File;
-                }
-                incoming.attachments = files;
+                files.put(&mut incoming);
                 Item::Original(Box::new(incoming))
             }
             None => Item::Refused(format!("a routed instruction {dedup} with no return")),

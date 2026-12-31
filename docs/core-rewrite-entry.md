@@ -2560,6 +2560,9 @@ edits.
   Telegram counts what is left once the marks are read, which is never more. A
   block of code, a bold or a code that the cut leaves open goes on in the next
   message; every message is well formed by itself.
+- **Nothing that is read is lost** but the marks of a format that is shown. A
+  mark is one only in a pair, whole in its line; a block of code needs its last
+  line. `2**10`, `src/**/*.rs` or a block still being written stay as they are.
 - **A format that Telegram refuses** proves that nothing was published. The same
   text goes once more as it was written: one message, nothing uncertain.
 - **What is read back by its words** when a person answers it (`/pending`,
@@ -2583,19 +2586,28 @@ under that message.
 - **What.** The message and its files; the final answer and its files; the
   core's own notices about either, and about the conversation itself (its goal, a
   Stop), which the core says only where a person wrote last. An answer is copied
-  by where it went, so one that a worker's end opened is too. Not a text written
-  on the way to an answer, nothing for one person
-  alone, nothing of somebody else, no answer to a command, and nothing that this
-  topic already got as its own. Of a recording, its words.
+  by where it went, so one that a worker's end opened is too. Whom it speaks to
+  is of the core's record (`Core::speaks_to`): with an author that is not known
+  to be the paired person, it is not copied. Not a text written on the way to an
+  answer, nothing for one person alone and no answer to a command. Of a
+  recording, its words.
+- **When.** Once it was handed to the app (`Core::given`), whether or not a
+  device fetched it: with the app closed, Telegram has it. A late text that a
+  Stop or a pause holds has no copy until it is released.
+- **As they wrote it.** Under a heading in bold, their words go with no format
+  read in them. Only the lines that the door wrote before them, of where they
+  marked a picture, are not shown: their length is in the original's envelope.
 - **A copy is no record of the core.** It is no original, no delivery and no
   obligation: it starts, answers and closes nothing, and no turn waits for it.
 - **Where.** The topic of the conversation that owns the turn, whichever window
   of the app it was written in.
 - **How.** By the send loop, as an answer: the same format, pacing, budget and
-  rate limit, without a sound. A message goes before what answers it.
+  rate limit, without a sound. A message goes before what answers it. One that
+  cannot be marked or is held takes no turn and holds nothing else.
 - **Once.** `copies.json`, in the entry's directory, has the id of each one owed
-  and marks it before the write. A restart, or an answer that was lost, counts as
-  sent. Only what is proven not sent is owed, for a day.
+  and marks before each write how far in it the write goes, with the heading it
+  has. A restart, or an answer that was lost, counts as sent and goes on from
+  there. Only what is proven not sent is owed, for a day.
 - **From here on.** The first start copies no history. After a release that knows
   nothing of this served, it begins again from there: what was copied is not sent
   again, and what was missed is not told late. An earlier release does not read
