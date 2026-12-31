@@ -16,7 +16,8 @@ from .private_state import private_directory, read_json, write_json
 from scripts.speech_render import directory, sync_directory, lock, RenderError
 
 
-# How long the app of a person stays theirs after they last used it.
+# What `expires` of an app is ahead of its last day of use. It ends nothing: the app
+# of a person stays theirs until they remove it. A release before this one read it as an end.
 APP_LIFE = 30 * 86400
 # Each v1 name has exactly the permission of the route that it is another name of.
 V1_NAMES = {'topics':'sessions', 'changes':'events', 'commands':'commands', 'files':'files', 'voice':'voice',
@@ -168,7 +169,8 @@ class Grants:
     def alive(self, grant):
         """Whether a grant gives access now. The kind says whose standing it has:
         an enrolled device has what its grant names, under the authority of the
-        receiving profile; the app of a person has what their Home session has."""
+        receiving profile; the app of a person has what their Home session has,
+        until they remove it."""
         now, kind = time.time(), grant.get('kind')
         if kind == 'app':
             if (self.home is None or not self.home.enabled or grant.get('human') != self.provider.human
@@ -186,7 +188,7 @@ class Grants:
             and grant.get('authority') == current
             and type(grant.get('human')) is int
             and type(grant.get('expires')) is int
-            and now < grant['expires'] <= now + 30 * 86400
+            and (kind == 'app' or now < grant['expires'] <= now + 30 * 86400)
             and isinstance(grant.get('csrf'), str)
             and re.fullmatch(r'[A-Za-z0-9_-]{43}', grant['csrf']) is not None
             and type(grant.get('workspace_access', False)) is bool
@@ -195,7 +197,7 @@ class Grants:
             and self.provider.authorized(grant['human']))
 
     def used(self, ident, grant):
-        """The app of a person as it is used: it lives on from its last day of use,
+        """The app of a person as it is used: its last day of use is written,
         and it can what the person can now. A removed one is never written again."""
         if grant['expires'] < time.time() + APP_LIFE - 86400:
             with lock(self.root / 'owner-mutation.lock'):

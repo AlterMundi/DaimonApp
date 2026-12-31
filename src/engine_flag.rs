@@ -403,6 +403,12 @@ impl EngineFlag {
         Ok(self.goes_on.keys().cloned().chain(said).collect())
     }
 
+    /// Whether nobody answers there now, nor will: it stays, and this engine is
+    /// switched off.
+    pub(crate) fn nobody_answers(&self, k: SessionKey) -> Result<bool> {
+        Ok(self.asleep(k)? && self.stays(k)?.is_some())
+    }
+
     /// What this person sent there and nobody took
     /// ([`FlagStore::untold`]).
     pub(crate) fn untold(&self, k: SessionKey, human: i64) -> Result<Vec<JournalEntry>> {

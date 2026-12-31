@@ -529,6 +529,7 @@ const BOT_STATE: &[(&str, Writer)] = &[
     ("held_original_notice", Writer::Instruction),
     // Crosscheck 7d: an instruction R3 carried back under its topic's Stop.
     ("stop_held_carry", Writer::Instruction),
+    ("choice_waits", Writer::Instruction),
     ("stalled_queue_seen", Writer::Instruction),
     ("original_delivery", Writer::Instruction),
     ("delivery_failure_notice", Writer::Instruction),
