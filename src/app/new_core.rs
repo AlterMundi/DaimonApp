@@ -554,7 +554,15 @@ pub(super) fn stays_text(shared: &AppShared, stays: Stays, stop: bool, engine: b
     };
     match (stays, spanish) {
         (Stays::In(new), true) => {
-            let place = title(new).map_or("otra conversación".into(), |t| format!("«{t}»"));
+            let Some(place) = title(new).map(|t| format!("«{t}»")) else {
+                return if stop {
+                    format!("Acá no hay nada en marcha: esta conversación sigue en otra. {read}")
+                } else {
+                    format!(
+                        "En esta conversación ya no contesta nadie: sigue en otra, que no puedo nombrar. Tu mensaje queda guardado acá, pero no se entrega solo ni se va a contestar después. {read} Si no la encontrás en tu lista, abrí una conversación nueva y escribilo ahí."
+                    )
+                };
+            };
             if stop {
                 format!("Acá no hay nada en marcha: esta conversación sigue en {place}. {read}")
             } else {
@@ -564,7 +572,17 @@ pub(super) fn stays_text(shared: &AppShared, stays: Stays, stop: bool, engine: b
             }
         }
         (Stays::In(new), false) => {
-            let place = title(new).map_or("another conversation".into(), |t| format!("“{t}”"));
+            let Some(place) = title(new).map(|t| format!("“{t}”")) else {
+                return if stop {
+                    format!(
+                        "Nothing is running here: this conversation goes on in another one. {read}"
+                    )
+                } else {
+                    format!(
+                        "Nobody answers in this conversation any more: it goes on in another one, which I cannot name. Your message is kept here, but it is not delivered by itself and will not be answered later. {read} If you do not find it in your list, open a new conversation and write it there."
+                    )
+                };
+            };
             if stop {
                 format!("Nothing is running here: this conversation goes on in {place}. {read}")
             } else {
@@ -606,35 +624,93 @@ pub(super) fn stays_text(shared: &AppShared, stays: Stays, stop: bool, engine: b
     }
 }
 
-/// What came lately from this person to a conversation that stays, with this
-/// engine switched off: until where it goes, and what they are to be told, if
-/// they were not a moment ago. `None`: it is not one that stays.
-pub(super) fn stays_asleep(
-    shared: &AppShared,
-    k: SessionKey,
-    stop: bool,
-) -> Result<Option<(u64, Option<String>)>> {
-    let flag = &shared.engine_flag;
-    if !flag.asleep(k)? {
-        return Ok(None);
-    }
-    let (Some(stays), Some(until)) = (flag.stays(k)?, flag.last_item(k)?) else {
-        return Ok(None);
-    };
-    let now = crate::engine_flag::now();
-    let told = flag
-        .last_told(k)?
-        .is_some_and(|at| now.saturating_sub(at) < STAYS_SAID_MS);
-    let text = (stop || !told).then(|| stays_text(shared, stays, stop, false));
-    Ok(Some((until, text)))
+/// What a person sent, at one address, to a conversation that stays with this
+/// engine switched off, and is to be told of.
+pub(super) struct Untold {
+    /// What they are told; none where they were a moment ago.
+    pub(super) text: Option<String>,
+    /// The answer's id, and the message it answers.
+    pub(super) id: String,
+    client: Option<String>,
+    seqs: Vec<u64>,
+    /// When they were told, if they were.
+    told_at: u64,
 }
 
-/// Closes what they were told of. A failure leaves it waiting: the next pass
-/// tells them again and closes it (`tell_those_that_stay`).
-pub(super) fn close_told(shared: &AppShared, k: SessionKey, human: i64, until: u64) {
-    if let Err(error) = shared.engine_flag.close_told(k, human, until) {
-        tracing::warn!("What a person wrote where nobody answers is not closed yet: {error:#}");
+/// What they are to be told there of all that came at `address` until `before`:
+/// of a Stop, its own answer. Closed with [`close_told`] once they were, and
+/// never before. `None`: it is not one that stays.
+pub(super) fn untold(
+    shared: &AppShared,
+    k: SessionKey,
+    human: i64,
+    address: &str,
+    before: u64,
+) -> Result<Option<Vec<Untold>>> {
+    let flag = &shared.engine_flag;
+    // The general is where the being is: it does not stay.
+    let general = shared.config.interaction.as_ref().map(|cfg| cfg.entry());
+    if !flag.asleep(k)? || general == Some(k) {
+        return Ok(None);
     }
+    let Some(stays) = flag.stays(k)? else {
+        return Ok(None);
+    };
+    let mut waits = flag.untold(k, human)?;
+    waits.retain(|e| e.address() == address && e.at <= before);
+    let (stops, rest): (Vec<_>, Vec<_>) = waits.into_iter().partition(|e| e.is_stop());
+    let mut all = Vec::new();
+    for (sent, stop) in [(rest, false), (stops, true)] {
+        let Some(last) = sent.last() else {
+            continue;
+        };
+        let told = flag.last_told(k, human, address)?.filter(|at| {
+            let since = |e: &daimon_engine_flag::JournalEntry| e.at.saturating_sub(*at);
+            !stop && sent.iter().all(|e| since(e) < STAYS_SAID_MS)
+        });
+        let field = |v: &Value| v.as_str().map(str::to_owned);
+        let client =
+            field(&last.payload["return"]["message"]).or_else(|| field(&last.payload["client_id"]));
+        all.push(Untold {
+            text: (told.is_none()).then(|| stays_text(shared, stays, stop, false)),
+            id: format!("stays-{}", last.seq),
+            client,
+            seqs: sent.iter().map(|e| e.seq).collect(),
+            told_at: told.unwrap_or_else(crate::engine_flag::now),
+        });
+    }
+    Ok(Some(all))
+}
+
+/// Closes what they were told of. A failure is only logged: the next pass
+/// tells them again and closes it (`tell_those_that_stay`).
+pub(super) fn close_told(shared: &AppShared, k: SessionKey, human: i64, of: &Untold) {
+    if let Err(error) = shared
+        .engine_flag
+        .close_told(k, human, &of.seqs, of.told_at)
+    {
+        tracing::warn!("What they were told of is not closed yet: {error:#}");
+    }
+}
+
+/// Tells them in the app, at the conversation they wrote in: once, also when a
+/// cut came before it was closed.
+pub(super) fn tell_in_app(
+    app: &App,
+    k: SessionKey,
+    human: i64,
+    address: &str,
+    of: &Untold,
+) -> Result<()> {
+    if let Some(text) = &of.text
+        && !said_in_app(app, k, &of.id)?
+    {
+        let at = address.strip_prefix("web:").filter(|at| !at.is_empty());
+        let (key, client) = (crate::engine_flag::key(k), of.client.as_deref());
+        answer_at(app, &of.id, &key, at, client, text.clone())?;
+    }
+    close_told(&app.shared, k, human, of);
+    Ok(())
 }
 
 /// What a person is told of a message to a conversation of the switched-off
@@ -717,22 +793,18 @@ pub(super) fn say_asleep(app: &App, k: SessionKey, client: &str, at: Option<Sess
     if !app.shared.engine_flag.asleep(k).unwrap_or(false) {
         return;
     }
-    let stays = stays_asleep(&app.shared, k, false).unwrap_or_else(|error| {
-        tracing::warn!("Whether a conversation stays is not known: {error:#}");
-        None
-    });
-    let text = match &stays {
-        Some((_, text)) => text.clone(),
-        None => asleep_text(app, k, human, false).map(str::to_owned),
-    };
-    let until = stays.map(|(until, _)| until);
-    let Some(text) = text else {
-        if let Some(until) = until {
-            close_told(&app.shared, k, human, until);
+    let at = at.map(|at| format!("{}:{}", at.chat_id, at.thread_id));
+    match tells_in_app(app, k, human, client) {
+        Ok(false) => {}
+        Ok(true) => return,
+        Err(error) => {
+            tracing::warn!("Not told yet that nobody answers where they wrote: {error:#}");
+            return;
         }
+    }
+    let Some(text) = asleep_text(app, k, human, false).map(str::to_owned) else {
         return;
     };
-    let at = at.map(|at| format!("{}:{}", at.chat_id, at.thread_id));
     let said = answer_at(
         app,
         &format!("asleep-{client}"),
@@ -741,13 +813,27 @@ pub(super) fn say_asleep(app: &App, k: SessionKey, client: &str, at: Option<Sess
         Some(client),
         text,
     );
-    match (said, until) {
-        (Ok(()), Some(until)) => close_told(&app.shared, k, human, until),
-        (Ok(()), None) => {}
-        (Err(error), _) => {
-            tracing::warn!("Could not say that the old engine is off: {error:#}");
-        }
+    if let Err(error) = said {
+        tracing::warn!("Could not say that the old engine is off: {error:#}");
     }
+}
+
+/// Tells who wrote `client` in the app to a conversation that stays, at the
+/// place they wrote it in. False: it does not stay.
+fn tells_in_app(app: &App, k: SessionKey, human: i64, client: &str) -> Result<bool> {
+    let sent = app.shared.engine_flag.untold(k, human)?;
+    let one = sent.iter().rfind(|e| {
+        let p = &e.payload;
+        p["return"]["message"] == client || p["client_id"] == client
+    });
+    let address = one.map_or("web:".into(), daimon_engine_flag::JournalEntry::address);
+    let Some(all) = untold(&app.shared, k, human, &address, u64::MAX)? else {
+        return Ok(false);
+    };
+    for of in &all {
+        tell_in_app(app, k, human, &address, of)?;
+    }
+    Ok(true)
 }
 
 /// Says something of this Gateway's own, about `k`, where its person is: in the

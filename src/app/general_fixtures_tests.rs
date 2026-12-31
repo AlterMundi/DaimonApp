@@ -3405,6 +3405,11 @@ async fn who_asks_a_conversation_that_stays_reads_where_to_send_it() {
             .into_iter()
             .collect();
         x.ledger.say_stays(&[format!("{HUMAN}:5")]).unwrap();
+        // The new engine has the one it goes on in.
+        let on = daimon_engine_flag::ConversationKey::topic(HUMAN, 6);
+        x.ledger
+            .assign(&on, daimon_engine_flag::Engine::New, 1)
+            .unwrap();
         x.app = App::bootstrap(x.fixture.config.clone()).await.unwrap();
         x.asks(consultation).await;
         x.looks(std::time::Duration::from_secs(3600));

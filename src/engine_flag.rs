@@ -203,6 +203,8 @@ pub(crate) struct EngineFlag {
     global_stop: GlobalStop,
     /// `EngineFlagConfig::goes_on`.
     goes_on: BTreeMap<String, SessionKey>,
+    /// When it failed to tell a person, at an address, that nobody answers.
+    not_told: Mutex<BTreeMap<String, Instant>>,
     /// The instructions this process sent through a door. A restart sends
     /// the open ones once more, and the door finds the same originals.
     handed: Mutex<BTreeMap<String, (Handed, Instant)>>,
@@ -271,6 +273,7 @@ impl EngineFlag {
             off: false,
             global_stop: GlobalStop::Off,
             goes_on: BTreeMap::new(),
+            not_told: Mutex::default(),
             handed: Mutex::default(),
             overdue: Mutex::default(),
             waits: Mutex::default(),
@@ -294,6 +297,17 @@ impl EngineFlag {
         let goes_on = goes_on(config)?;
         let mut store =
             FlagStore::open(&config.store).context("Could not open the engine flag store")?;
+        let said = store.stays()?;
+        for (old, new) in goes_on.iter().filter(|_| config.old_engine_off) {
+            if said.iter().any(|one| one == key(*new).as_str())
+                && store.owner(&key(*new))?.engine != Some(Engine::New)
+            {
+                tracing::warn!(
+                    "[engine_flag] goes_on: {old} goes on in {}, which stays too (moves.text): its person is not sent there",
+                    key(*new)
+                );
+            }
+        }
         // This process starts: the handlers of an earlier one are gone and
         // can no longer write, so their direct admissions stop holding rest.
         store
@@ -309,6 +323,7 @@ impl EngineFlag {
             off: config.old_engine_off,
             global_stop: GlobalStop::asked(config.global_stop.as_deref()),
             goes_on,
+            not_told: Mutex::default(),
             handed: Mutex::default(),
             overdue: Mutex::default(),
             waits: Mutex::default(),
@@ -351,38 +366,90 @@ impl EngineFlag {
 
     /// Whether a conversation of this engine stays with it, and where it goes
     /// on: by `goes_on`, or because whoever moves the others says so. Never one
-    /// that the new engine has, or that moves now.
+    /// that the new engine has, or that moves now. Nobody is sent where nobody
+    /// answers either: it goes on nowhere then.
     pub(crate) fn stays(&self, k: SessionKey) -> Result<Option<Stays>> {
         let id = key(k);
         let named = self.goes_on.get(id.as_str());
-        let stays = match named {
-            Some(new) => Some(Stays::In(*new)),
-            None => (self.with(|s| s.stays())?)
-                .is_some_and(|all| all.iter().any(|one| one == id.as_str()))
-                .then_some(Stays::Nowhere),
-        };
-        Ok(match stays {
-            Some(_) if self.foreign(k)? || self.handover_in_progress(k)? => None,
-            stays => stays,
-        })
+        let said = (self.with(|s| s.stays())?).unwrap_or_default();
+        if named.is_none() && !said.iter().any(|one| one == id.as_str())
+            || self.foreign(k)?
+            || self.handover_in_progress(k)?
+        {
+            return Ok(None);
+        }
+        Ok(Some(match named {
+            Some(new) if self.answers(*new, &said)? => Stays::In(*new),
+            _ => Stays::Nowhere,
+        }))
     }
 
-    /// The last item that came for the conversation.
-    pub(crate) fn last_item(&self, k: SessionKey) -> Result<Option<u64>> {
-        Ok(self.with(|s| s.last_item(&key(k)))?.flatten())
+    /// Whether somebody answers in a conversation, or it opens when its person
+    /// writes there. `said`: the ones that stay ([`FlagStore::stays`]).
+    fn answers(&self, k: SessionKey, said: &[String]) -> Result<bool> {
+        Ok(!self.off
+            || self.foreign(k)?
+            || self.handover_in_progress(k)?
+            || self.opens_asleep()? && !said.iter().any(|one| one == key(k).as_str()))
     }
 
-    /// Closes what this person wrote, up to `seq`, in one that stays, once they
-    /// were told: it is kept, and no engine takes it later.
-    pub(crate) fn close_told(&self, k: SessionKey, human: i64, seq: u64) -> Result<u64> {
+    /// The conversations that stay with this engine while it is switched off,
+    /// or could: [`EngineFlag::stays`] says of each.
+    pub(crate) fn all_that_stay(&self) -> Result<std::collections::BTreeSet<String>> {
+        if !self.off {
+            return Ok(Default::default());
+        }
+        let said = (self.with(|s| s.stays())?).unwrap_or_default();
+        Ok(self.goes_on.keys().cloned().chain(said).collect())
+    }
+
+    /// What this person sent there and nobody took
+    /// ([`FlagStore::untold`]).
+    pub(crate) fn untold(&self, k: SessionKey, human: i64) -> Result<Vec<JournalEntry>> {
+        Ok(self.with(|s| s.untold(&key(k), human))?.unwrap_or_default())
+    }
+
+    /// Closes these, once they were told ([`FlagStore::close_told`]).
+    pub(crate) fn close_told(
+        &self,
+        k: SessionKey,
+        human: i64,
+        seqs: &[u64],
+        told_at: u64,
+    ) -> Result<u64> {
         Ok(self
-            .with(|s| s.close_told(&key(k), human, seq))?
+            .with(|s| s.close_told(&key(k), human, seqs, told_at, now()))?
             .unwrap_or_default())
     }
 
-    /// When the last thing came that was closed so.
-    pub(crate) fn last_told(&self, k: SessionKey) -> Result<Option<u64>> {
-        Ok(self.with(|s| s.last_told(&key(k)))?.flatten())
+    /// When they were told so last at that address.
+    pub(crate) fn last_told(
+        &self,
+        k: SessionKey,
+        human: i64,
+        address: &str,
+    ) -> Result<Option<u64>> {
+        Ok(self
+            .with(|s| s.last_told(&key(k), human, address))?
+            .flatten())
+    }
+
+    /// Whether to try again to tell them at that address: not right after it
+    /// failed.
+    pub(crate) fn may_tell_again(&self, at: &str) -> bool {
+        const AGAIN: std::time::Duration = std::time::Duration::from_secs(30);
+        let failed = self.not_told.lock().expect("told mutex poisoned");
+        failed.get(at).is_none_or(|since| since.elapsed() >= AGAIN)
+    }
+
+    /// Whether they could be told at that address.
+    pub(crate) fn tried_to_tell(&self, at: String, told: bool) {
+        let mut failed = self.not_told.lock().expect("told mutex poisoned");
+        if told {
+            failed.remove(&at);
+        } else {
+            failed.insert(at, Instant::now());
+        }
     }
 
     /// The new core serves here: a conversation of it at least, or this
@@ -1742,6 +1809,9 @@ mod tests {
         driver
             .say_stays(&["100:7", "100:8"].map(String::from))
             .unwrap();
+        // Nobody answers in the one they go on in, until the new engine has it.
+        assert_eq!(f.stays(topic(7)).unwrap(), Some(Stays::Nowhere));
+        driver.assign(&key(topic(9)), Engine::New, now()).unwrap();
         let stays = |thread| f.stays(topic(thread)).unwrap();
         assert_eq!(
             [7, 8, 9, 6].map(stays),

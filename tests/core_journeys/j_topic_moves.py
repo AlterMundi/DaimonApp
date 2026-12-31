@@ -2591,7 +2591,7 @@ def v56():
         x.j.admit('Which word? [fixture:reply=the word is tamarind]', topic=61)
         wait('the one it goes on in opens', lambda: posts(x, 61, 'the word is tamarind'), 200)
         time.sleep(15)
-        kept_ = lambda t: [d for d, in sql_read(x.store, f"SELECT count(*) FROM journal WHERE conversation = '{key(x.chat, t)}' AND taken_by = 'nobody'")]  # noqa: E731
+        kept_ = lambda t: [d for d, in sql_read(x.store, f"SELECT count(*) FROM told WHERE conversation = '{key(x.chat, t)}'")]  # noqa: E731
         why = [' '.join(b['text'] for _, b in events_of(x, c)) for c in (roses, grass)]
         everything = lambda t: ' '.join(gateway(x, t, ''))  # noqa: E731
         asleep = {'told': [len(nobody(t)) for t in (60, 62)], 'where': ['write it in “Orchard”' in nobody(60)[0], 'open a new conversation' in nobody(62)[0]],

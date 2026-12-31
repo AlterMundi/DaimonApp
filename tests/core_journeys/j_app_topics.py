@@ -257,13 +257,13 @@ def t7():
         wait('they are told', told, 60)
         x.write('#Alpha And now?')
         time.sleep(15)
-        rows = lambda: sqlite3.connect(x.store).execute("SELECT count(*), sum(taken_by = 'nobody') FROM journal WHERE conversation = '100:7'").fetchall()  # noqa: E731
+        rows = lambda: sqlite3.connect(x.store).execute("SELECT count(*), (SELECT count(*) FROM journal WHERE conversation = '100:7') FROM told WHERE conversation = '100:7'").fetchall()  # noqa: E731
         asleep = {'told': len(told()), 'where': 'it goes on in “' in told()[0], 'kept': rows(), 'alerts': h.told(), 'moves': move_of(h, 7)['state']}
         switched(x, False)
         time.sleep(15)
         report('T7 one that stays says in the app that nobody answers there and where it goes on, and what was sent to it is kept and never runs', {
             **asleep, 'ran': ran() - before, 'answers': sum(len(x.answers('A-tamarind', k)) for k in (GENERAL, '100:7'))},
-            {'told': 1, 'where': True, 'kept': [(2, 2)], 'alerts': [], 'moves': None, 'ran': 0, 'answers': 0})
+            {'told': 1, 'where': True, 'kept': [(2, 0)], 'alerts': [], 'moves': None, 'ran': 0, 'answers': 0})
 
 
 if __name__ == '__main__':

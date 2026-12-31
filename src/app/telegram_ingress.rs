@@ -770,51 +770,71 @@ async fn say_asleep(app: &App, update: &Update) {
     }
     let stop =
         stops(app, update) || typed_text(update).is_some_and(crate::stop_phrase::is_stop_order);
-    let stays = super::new_core::stays_asleep(shared, key, stop).unwrap_or_else(|error| {
-        tracing::warn!("Whether a conversation stays is not known: {error:#}");
-        None
-    });
-    let text = match &stays {
-        Some((_, text)) => text.clone(),
-        None => super::new_core::asleep_text(app, key, from.id, stop).map(str::to_owned),
-    };
-    if let Some(text) = text
+    match tells(app, key, from.id, "telegram", u64::MAX).await {
+        Ok(false) => {}
+        Ok(true) => return,
+        Err(error) => {
+            tracing::warn!("Not told yet that nobody answers where they wrote: {error:#}");
+            return;
+        }
+    }
+    if let Some(text) = super::new_core::asleep_text(app, key, from.id, stop)
         && let Err(error) = app
-            .send_plain_status(message.chat.id, message.message_thread_id, &text)
+            .send_plain_status(message.chat.id, message.message_thread_id, text)
             .await
     {
         tracing::warn!("Could not say that the old engine is off: {error:#}");
-        return;
-    }
-    if let Some((until, _)) = stays {
-        super::new_core::close_told(shared, key, from.id, until);
     }
 }
 
-/// What the paired human wrote in one that stays and that nobody told them of
-/// yet: the word on it failed, or it stays since after they wrote. They are told
-/// where they are, and it is closed.
+/// Tells a person, where they wrote it, what becomes of what they sent to a
+/// conversation that stays, and closes it. False: it does not stay.
+async fn tells(app: &App, key: SessionKey, human: i64, address: &str, before: u64) -> Result<bool> {
+    let shared = &app.shared;
+    let Some(all) = super::new_core::untold(shared, key, human, address, before)? else {
+        return Ok(false);
+    };
+    for of in &all {
+        if address != "telegram" {
+            super::new_core::tell_in_app(app, key, human, address, of)?;
+            continue;
+        }
+        if let Some(text) = &of.text {
+            super::new_core::say_where_they_are(app, key, &of.id, text).await?;
+        }
+        super::new_core::close_told(shared, key, human, of);
+    }
+    Ok(true)
+}
+
+/// What the paired human sent to one that stays and that nobody told them of
+/// yet, words and controls: the word on it failed, or it stays since after they
+/// wrote. They are told where they wrote it, and it is closed. One that fails
+/// holds no other, and waits before it is tried again.
 pub(super) async fn tell_those_that_stay(app: &App) -> Result<()> {
     let shared = &app.shared;
     let Some(cfg) = shared.config.interaction.as_ref() else {
         return Ok(());
     };
-    for held in shared.engine_flag.held(cfg.human_id)? {
-        let key = conversation_key(held.conversation.as_str());
-        let Some(key) = key.filter(|k| k.chat_id == cfg.chat_id) else {
+    // Whoever took a later message is about to say it.
+    let before = crate::engine_flag::now().saturating_sub(30_000);
+    for id in shared.engine_flag.all_that_stay()? {
+        let Some(key) = conversation_key(&id).filter(|k| k.chat_id == cfg.chat_id) else {
             continue;
         };
-        // Whoever took the message is about to say it.
-        let old = crate::engine_flag::now().saturating_sub(held.at) >= 30_000;
-        if !held.person || !old {
-            continue;
-        }
-        if let Some((until, text)) = super::new_core::stays_asleep(shared, key, false)? {
-            if let Some(text) = text {
-                let id = format!("stays-{}", held.seq);
-                super::new_core::say_where_they_are(app, key, &id, &text).await?;
+        let waits = shared.engine_flag.untold(key, cfg.human_id)?;
+        let old = waits.iter().filter(|e| e.at <= before);
+        let addresses: std::collections::BTreeSet<_> = old.map(|e| e.address()).collect();
+        for address in addresses {
+            let at = format!("{id} {address}");
+            if !shared.engine_flag.may_tell_again(&at) {
+                continue;
             }
-            super::new_core::close_told(shared, key, cfg.human_id, until);
+            let told = tells(app, key, cfg.human_id, &address, before).await;
+            if let Err(error) = &told {
+                tracing::warn!("Not told yet that nobody answers where they wrote: {error:#}");
+            }
+            shared.engine_flag.tried_to_tell(at, told.is_ok());
         }
     }
     Ok(())

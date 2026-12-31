@@ -447,10 +447,12 @@ async fn who_waits_is_told_in_the_app_that_nobody_opens_the_topic() {
 async fn a_conversation_that_stays_tells_the_truth_and_nothing_of_it_runs_later() {
     use crate::config::HumanRequestLanguage::{En, Es};
     use crate::engine_flag::Route;
+    // Where it goes on: one with its name, one that has none here, one that
+    // sleeps and stays too, and none.
     for (language, goes_on, says) in [
         (
             En,
-            true,
+            "named",
             &[
                 "Nobody answers",
                 "goes on in “Orchard”",
@@ -459,7 +461,23 @@ async fn a_conversation_that_stays_tells_the_truth_and_nothing_of_it_runs_later(
         ),
         (
             En,
-            false,
+            "unnamed",
+            &[
+                "goes on in another one, which I cannot name",
+                "open a new conversation and write it there",
+            ],
+        ),
+        (
+            En,
+            "stays too",
+            &[
+                "any more. Your message",
+                "To go on, open a new conversation",
+            ],
+        ),
+        (
+            En,
+            "",
             &[
                 "Nobody answers",
                 "open a new conversation and write it there",
@@ -467,7 +485,15 @@ async fn a_conversation_that_stays_tells_the_truth_and_nothing_of_it_runs_later(
         ),
         (
             Es,
-            true,
+            "unnamed",
+            &[
+                "sigue en otra, que no puedo nombrar",
+                "abrí una conversación nueva",
+            ],
+        ),
+        (
+            Es,
+            "named",
             &[
                 "ya no contesta nadie",
                 "sigue en «Orchard»",
@@ -476,7 +502,7 @@ async fn a_conversation_that_stays_tells_the_truth_and_nothing_of_it_runs_later(
         ),
         (
             Es,
-            false,
+            "",
             &["ya no contesta nadie", "abrí una conversación nueva"],
         ),
     ] {
@@ -486,10 +512,20 @@ async fn a_conversation_that_stays_tells_the_truth_and_nothing_of_it_runs_later(
         let orchard = SessionKey::new(100, Some(9));
         for (k, title) in [(B, "Garden"), (orchard, "Orchard")] {
             store.ensure_session(k, 100, defaults).unwrap();
-            store.set_explicit_session_title(k, title).unwrap();
+            if k == B || goes_on != "unnamed" {
+                store.set_explicit_session_title(k, title).unwrap();
+            }
         }
         let old = key(B).as_str().to_owned();
-        driver.say_stays(std::slice::from_ref(&old)).unwrap();
+        if goes_on == "stays too" {
+            driver.say_stays(&[old.clone(), "100:9".into()]).unwrap();
+            // Whoever opens the topics is there: only that it stays says it.
+            driver.opener_worked(now()).unwrap();
+            driver.mover_looked(now()).unwrap();
+        } else {
+            driver.say_stays(std::slice::from_ref(&old)).unwrap();
+            driver.assign(&key(orchard), Engine::New, now()).unwrap();
+        }
         let open = |off: bool| {
             let config = EngineFlagConfig {
                 store: dir.path().join("flag.sqlite"),
@@ -499,7 +535,7 @@ async fn a_conversation_that_stays_tells_the_truth_and_nothing_of_it_runs_later(
                 new_topic_door: Some("/run/t{thread}/door.sock".into()),
                 old_engine_off: off,
                 global_stop: None,
-                goes_on: (goes_on.then(|| (old.clone(), "100:9".to_owned())))
+                goes_on: ((!goes_on.is_empty()).then(|| (old.clone(), "100:9".to_owned())))
                     .into_iter()
                     .collect(),
             };
@@ -524,20 +560,39 @@ async fn a_conversation_that_stays_tells_the_truth_and_nothing_of_it_runs_later(
         }
         let told = shown(&app);
         assert_eq!(told.len(), 1, "{told:?}");
-        for part in says.iter().chain(&["#Garden: "]) {
-            assert!(told[0].contains(part), "{part}: {told:?}");
+        assert!(told[0].contains("#Garden: "), "{told:?}");
+        // All of it, which the list cuts.
+        let whole = "SELECT assistant_text FROM turns WHERE prompt LIKE '[answer of the new core%'";
+        let conn = rusqlite::Connection::open(db.path()).unwrap();
+        let whole: String = conn.query_row(whole, [], |r| r.get(0)).unwrap();
+        for part in says {
+            assert!(whole.contains(part), "{part}: {whole}");
         }
         for promise in ["opening", "abriendo", "when it opens", "cuando abra"] {
-            assert!(!told[0].contains(promise), "{told:?}");
+            assert!(!whole.contains(promise), "{whole}");
         }
         // Both are closed, and nothing of it is opened.
-        assert!(driver.held(100).unwrap().is_empty());
-        assert_eq!(driver.journal(&key(B)).unwrap().len(), 2, "and kept");
+        assert!(driver.journal(&key(B)).unwrap().is_empty());
+        for id in ["web:one", "web:two"] {
+            assert!(driver.admitted(id).unwrap().is_some(), "and kept");
+        }
+        // The same one sent again is no other.
+        assert_eq!(writes(&app, "two"), Route::Journaled);
+        new_core::say_asleep(&app, B, "two", None);
+        assert_eq!(shown(&app), told);
         // A Stop has its own answer, also right after another one.
-        let (_, stop) = new_core::stays_asleep(&app.shared, B, true)
-            .unwrap()
+        let order = || json!({"op": "stop", "author": 100, "client_id": "stop"});
+        let (flag, kind) = (&app.shared.engine_flag, IngressKind::Control);
+        flag.admit(B, EntryPoint::Web, kind, "web:stop", order)
             .unwrap();
-        let stop = stop.unwrap();
+        new_core::say_asleep(&app, B, "stop", None);
+        let told = shown(&app);
+        assert_eq!(told.len(), 2, "{told:?}");
+        let stop = told.iter().find_map(|t| {
+            t.strip_prefix("#Garden: ")
+                .filter(|t| t.contains("mar") || t.starts_with("Nothing"))
+        });
+        let stop = stop.unwrap_or_else(|| panic!("{told:?}"));
         let nothing = if matches!(language, Es) {
             "Acá no hay nada en marcha"
         } else {
@@ -546,16 +601,17 @@ async fn a_conversation_that_stays_tells_the_truth_and_nothing_of_it_runs_later(
         assert!(stop.starts_with(nothing), "{stop}");
         // One that this engine would not say is not one that stays.
         assert!(
-            new_core::stays_asleep(&app.shared, orchard, false)
-                .unwrap()
-                .is_none()
+            goes_on == "stays too"
+                || new_core::untold(&app.shared, orchard, 100, "web:", u64::MAX)
+                    .unwrap()
+                    .is_none()
         );
 
         // The old engine again: it answers what comes now, and none of that.
         let shared = Arc::get_mut(&mut app.shared).unwrap();
         shared.engine_flag = open(false);
         assert!(
-            new_core::stays_asleep(&app.shared, B, false)
+            new_core::untold(&app.shared, B, 100, "web:", u64::MAX)
                 .unwrap()
                 .is_none()
         );
@@ -632,6 +688,272 @@ fn kept_file(app: &App, dir: &TempDir) -> crate::files::FileReference {
     .remove(0)
 }
 
+/// Bee, that stays, and Cow too, on a host with Telegram and the app.
+struct Staying {
+    app: App,
+    db: NamedTempFile,
+    dir: TempDir,
+    driver: FlagStore,
+    api: (String, Arc<StdMutex<Vec<String>>>),
+}
+
+const COW: SessionKey = SessionKey {
+    chat_id: 100,
+    thread_id: 9,
+};
+
+impl Staying {
+    async fn new() -> Self {
+        let (app, db, dir, driver) = general_with_bee(Engine::Old);
+        app.shared
+            .store
+            .ensure_session(COW, 100, &app.shared.session_defaults)
+            .unwrap();
+        driver
+            .say_stays(&[B, COW].map(|k| key(k).as_str().to_owned()))
+            .unwrap();
+        let api = telegram_stub().await;
+        let mut one = Self {
+            app,
+            db,
+            dir,
+            driver,
+            api,
+        };
+        one.starts(true);
+        one
+    }
+
+    /// The Gateway starts again, and each surface works or does not.
+    fn starts(&mut self, serves: bool) {
+        let shared = Arc::get_mut(&mut self.app.shared).unwrap();
+        shared.config.telegram.human_request_language = crate::config::HumanRequestLanguage::En;
+        let nowhere = "http://127.0.0.1:1".to_owned();
+        let api = if serves { self.api.0.clone() } else { nowhere };
+        shared.telegram = crate::telegram::TelegramClient::new("t".into(), api);
+        shared.engine_flag = EngineFlag::open(Some(&EngineFlagConfig {
+            store: self.dir.path().join("flag.sqlite"),
+            topics: vec!["*".into()],
+            cross_engine: false,
+            doors: Default::default(),
+            new_topic_door: None,
+            old_engine_off: true,
+            global_stop: None,
+            goes_on: Default::default(),
+        }))
+        .unwrap()
+        .into();
+        shared.engine_flag.name_store(self.db.path()).unwrap();
+        self.app_serves(serves);
+    }
+
+    fn app_serves(&self, serves: bool) {
+        let sql = if serves {
+            "DROP TRIGGER IF EXISTS full"
+        } else {
+            "CREATE TRIGGER IF NOT EXISTS full BEFORE INSERT ON turns WHEN NEW.prompt LIKE '[answer of the new core%' BEGIN SELECT RAISE(FAIL, 'full'); END"
+        };
+        let conn = rusqlite::Connection::open(self.db.path()).unwrap();
+        conn.execute_batch(sql).unwrap();
+    }
+
+    fn flag_sql(&self, sql: &str) {
+        flag_db(&self.dir).execute_batch(sql).unwrap();
+    }
+
+    async fn telegram(&self, k: SessionKey, id: i64, text: &str) {
+        let update = serde_json::from_value(tg_update(k, id, text)).unwrap();
+        telegram_ingress::run_journaled_update(&self.app, update).await;
+    }
+
+    async fn from_app(&self, text: &str) {
+        let line = web_submit(&self.app, &format!("#Bee {text}"), Value::Null);
+        conversation_inputs::command_input(&self.app, 100, &line)
+            .await
+            .unwrap();
+        // Words go to the topic on a task of their own.
+        for _ in 0..100 {
+            if flag_db(&self.dir)
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM journal UNION ALL SELECT 1 FROM told WHERE told_at > 0)",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+
+    /// What was said in Telegram, and in the app.
+    fn said(&self) -> (Vec<String>, Vec<String>) {
+        let calls = self.api.1.lock().unwrap();
+        let sent = calls.iter().filter_map(|c| c.strip_prefix("sendMessage "));
+        let text = |c: &str| serde_json::from_str::<Value>(c).unwrap()["text"].to_string();
+        (sent.map(text).collect(), shown(&self.app))
+    }
+
+    fn counts(&self) -> (usize, usize) {
+        let (telegram, app) = self.said();
+        (telegram.len(), app.len())
+    }
+
+    fn waits(&self, k: SessionKey) -> usize {
+        self.driver.journal(&key(k)).unwrap().len()
+    }
+
+    /// The pass that tells who was not told, once whoever took it is not about to.
+    async fn pass(&self) {
+        self.flag_sql("UPDATE journal SET at = at - 61000");
+        telegram_ingress::tell_those_that_stay(&self.app)
+            .await
+            .unwrap();
+    }
+}
+
+/// Each thing they sent, words and controls, is told where they sent it. If it
+/// cannot be, it waits, holds no other one, and is told after a restart.
+#[tokio::test]
+async fn whatever_they_sent_is_told_after_a_failure_and_a_restart() {
+    let (words, stop) = ("Nobody answers in this conversation", "Nothing is running");
+    for (telegram, text, says) in [
+        (true, "Hello", words),
+        (true, "/resume", words),
+        (true, "/status", words),
+        (true, "a button", words),
+        (true, "/stop", stop),
+        (false, "Hello", words),
+        (false, "/resume", words),
+        (false, "/stop", stop),
+    ] {
+        let case = format!("{telegram} {text}");
+        let mut x = Staying::new().await;
+        x.starts(false);
+        if text == "a button" {
+            let mut press = tg_update(B, 5, "Which?");
+            let message = press["message"].take();
+            press["callback_query"] =
+                json!({"id": "p", "from": message["from"], "message": message, "data": "x"});
+            let press = serde_json::from_value(press).unwrap();
+            telegram_ingress::run_journaled_update(&x.app, press).await;
+        } else if telegram {
+            x.telegram(B, 5, text).await;
+        } else {
+            x.from_app(text).await;
+        }
+        assert_eq!((x.waits(B), x.counts()), (1, (0, 0)), "{case}");
+        x.pass().await;
+        assert_eq!((x.waits(B), x.counts()), (1, (0, 0)), "{case}");
+        let place = if telegram { "telegram" } else { "web:100:7" };
+        let at = format!("{} {place}", key(B));
+        let flag = &x.app.shared.engine_flag;
+        assert!(!flag.may_tell_again(&at), "{case}: not at each pass");
+        flag.tried_to_tell(at, true);
+        // Another conversation, on the surface that works, is told meanwhile.
+        let other = json!({"text": "Hi", "author": 100, "client_id": "cow"});
+        let (flag, tg) = (&x.app.shared.engine_flag, tg_update(COW, 6, "Hi"));
+        if telegram {
+            x.app_serves(true);
+            flag.admit(COW, EntryPoint::Web, IngressKind::Human, "web:cow", || {
+                other
+            })
+        } else {
+            let api = x.api.0.clone();
+            let shared = Arc::get_mut(&mut x.app.shared).unwrap();
+            shared.telegram = crate::telegram::TelegramClient::new("t".into(), api);
+            let flag = &shared.engine_flag;
+            flag.admit(COW, EntryPoint::Telegram, IngressKind::Human, "tg:6", || tg)
+        }
+        .unwrap();
+        // Bee is due again too, and fails again before Cow.
+        x.pass().await;
+        let one = if telegram { (0, 1) } else { (1, 0) };
+        assert_eq!(
+            (x.waits(B), x.waits(COW), x.counts()),
+            (1, 0, one),
+            "{case}"
+        );
+
+        x.starts(true);
+        for _ in 0..2 {
+            x.pass().await;
+        }
+        assert_eq!((x.waits(B), x.counts()), (0, (1, 1)), "{case}");
+        let (there, here) = x.said();
+        let told = if telegram { &there } else { &here };
+        assert!(told[0].contains(says), "{case}: {told:?}");
+        // The old engine again: none of it.
+        x.driver.old_engine_off(false).unwrap();
+        assert!(x.driver.claim(Engine::Old, now(), 9).unwrap().is_empty());
+    }
+}
+
+/// What they read in Telegram answers nothing that they write in the app, nor
+/// the other way. At one place it answers what comes within a minute of it, and
+/// what it answers so makes that no longer.
+#[tokio::test]
+async fn one_notice_answers_only_what_was_written_where_it_is_read() {
+    for telegram_first in [true, false] {
+        let x = Staying::new().await;
+        for n in 0..2 {
+            for telegram in [telegram_first, !telegram_first] {
+                if telegram {
+                    x.telegram(B, 10 + n, "Hello").await;
+                } else {
+                    x.from_app("Hello").await;
+                }
+            }
+            assert_eq!(
+                (x.waits(B), x.counts()),
+                (0, (1, 1)),
+                "{telegram_first} {n}"
+            );
+        }
+        let times = "SELECT count(DISTINCT told_at), count(*) FROM told";
+        let row = |r: &rusqlite::Row<'_>| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?));
+        let all = flag_db(&x.dir).query_row(times, [], row).unwrap();
+        assert_eq!(all, (2, 4), "the moment of the two notices");
+        x.flag_sql("UPDATE told SET told_at = told_at - 61000");
+        x.telegram(B, 20, "Hello?").await;
+        assert_eq!(x.counts(), (2, 1), "{telegram_first}");
+        x.from_app("Hello?").await;
+        assert_eq!(x.counts(), (2, 2), "{telegram_first}");
+        // What another person reads answers nothing of theirs.
+        assert_eq!(x.driver.last_told(&key(B), 7, "telegram").unwrap(), None);
+    }
+}
+
+/// A cut after they were told and before it is closed: it is closed later, and
+/// never without a word. In the app it is not said again.
+#[tokio::test]
+async fn a_cut_after_the_notice_closes_nothing_in_silence() {
+    let mut x = Staying::new().await;
+    x.flag_sql("CREATE TRIGGER cut BEFORE INSERT ON told BEGIN SELECT RAISE(FAIL, 'cut'); END");
+    x.telegram(B, 5, "Hello").await;
+    x.from_app("Hello").await;
+    assert_eq!((x.waits(B), x.counts()), (2, (1, 1)));
+    x.flag_sql("DROP TRIGGER cut");
+    x.starts(true);
+    // Also if it would say it in other words now.
+    let shared = Arc::get_mut(&mut x.app.shared).unwrap();
+    shared.config.telegram.human_request_language = crate::config::HumanRequestLanguage::Es;
+    for _ in 0..2 {
+        x.pass().await;
+    }
+    assert_eq!((x.waits(B), x.counts()), (0, (2, 1)));
+    // Their words are where they always were, whatever becomes of that row.
+    x.flag_sql("DELETE FROM told");
+    let conn = rusqlite::Connection::open(x.db.path()).unwrap();
+    let read = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(
+        read("SELECT count(*) FROM interaction_sources WHERE doc LIKE '%Hello%'"),
+        1
+    );
+}
+
 /// The general, too, with the files of the message as the new engine reads them.
 #[tokio::test]
 async fn a_message_from_the_app_begins_the_move_of_the_general() {
@@ -672,6 +994,7 @@ async fn words_like_an_order_keep_their_file_when_they_wait_in_the_journal() {
                 new_topic_door: None,
                 old_engine_off: true,
                 global_stop: None,
+                goes_on: Default::default(),
             }))
             .unwrap()
             .into();

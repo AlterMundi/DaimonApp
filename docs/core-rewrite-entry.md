@@ -2108,11 +2108,23 @@ an opener that does not know who sleeps serves is asked once a release that does
 or in `moves.text` (`CHAT:THREAD` and the reason), which goes on nowhere. `goes_on` is written there alone: the Gateway and the mover both read it, and it needs
 nothing in `text`. The mover says to the store on each tick which ones stay (`daimon-engine-flag STORE stays KEY...`), and the Gateway reads that. What a person sends to one
 of them, in Telegram or in the app, is answered by the Gateway: nobody answers there any more, what they wrote is kept and is not delivered by itself, what was said there can still be
-read, and where to go on, the conversation by its title or a new one. It is said once for what comes together (a minute), in the language of the host, and
-a Stop has its own answer. Once it is told, what they wrote is closed in the journal (`taken_by = 'nobody'`): it is kept there for good, and neither engine
-ever takes it, also with the old engine on again or if the conversation moves after all. If it cannot be told, it waits and is told at the next pass. Nobody is woken for it. Who commissions
+read, and where to go on: the conversation by its title, or a new one. Nobody is sent where nobody answers either: if NEW stays too, or the new engine has it not and nobody
+opens it, they are told to open a new one. The Gateway looks at each message, and says so in its log when it starts; the mover says it as a trouble while it is so. One with no
+title here is said as such, with what to do if they do not find it. It is said once for what comes together: for what they send, at the place where they read it, within a
+minute of when they were told. Telegram and the app are two places. A Stop has its own answer.
+
+Once they were told, what they sent (words, files, commands, a pressed button, a Stop) leaves the journal in one step, for the table `told`: the row, the place and the moment
+of the notice. No engine takes it, also with the old engine on again or if the conversation moves after all; and an earlier release reads the journal alone, so it never gets it,
+whatever waits before it. If it cannot be told, it waits, and is told at the same place at a later pass; one that fails holds no other. A cut between the notice and the close
+repeats it in Telegram, and not in the app; it never closes anything in silence. The same thing sent again by Telegram or the app is the same one for 30 days after the notice.
+Then the row is forgotten. Its words are not: they stay in the chat and in the Gateway's own store, which nothing here deletes (`incoming_updates` for Telegram, `interaction_sources`
+for what the app sends to a Topic). *Limit:* an earlier release does not know what is in `told`. After going back to one, the same thing sent again enters as new, as it does
+with a row that `compact` deleted.
+
+Nobody is woken for it. Who commissions
 something to one reads where to send it, and it is `blocked`. With the old engine on, one of `goes_on` whose earlier session is not there says the same instead of a promise to
 try again, and what was written ends there unsent; one of `text` says that it is not certain that it can go on.
+The general is never one of these.
 `moves.stay` is another thing: somebody moves that one by hand, or the sweep does, closed, and what is written there waits for it. A Gateway from before this
 does not start with `goes_on` in its configuration: take it out before going back to one.
 

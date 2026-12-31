@@ -716,6 +716,26 @@ class Which(unittest.TestCase):
         Moves(self.host, open_topic).tick()
         self.assertEqual(published[1:], [()])
 
+    def test_nobody_is_sent_where_nobody_answers_either(self):
+        (self.at / 'gateway.toml').write_text((self.at / 'gateway.toml').read_text().replace('[interaction]', '[engine_flag.goes_on]\n"100:61" = "100:60"\n[interaction]'))
+        base, flagged = self.moves.conf, self.host.flagged
+        self.host.flagged = lambda what, *a: [] if what == 'moves' else flagged(what, *a)
+        for off, more, served in ((True, {'text': {'100:60': 'a decision'}}, False), (True, {'stay': ['100:60']}, False), (True, {}, True), (False, {'text': {'100:60': 'a decision'}}, True)):
+            with self.subTest(off=off, **more):
+                self.host.conf['moves'], self.host.off, self.host.troubles, self.host.told = {**base, **more}, off, [], []
+                self.moves = Moves(self.host, open_topic)
+                self.moves.measure = lambda *_: None
+                self.moves.tick()
+                self.assertEqual(['100:61 goes on in 100:60' in t for t in self.host.troubles], [] if served else [True])
+                self.assertEqual(self.moves.onward('100:61'), '100:60' if served else None)
+        self.host.conf['moves'], self.host.off = {**base, 'text': {'100:60': 'a decision'}}, True
+        self.moves = Moves(self.host, open_topic)
+        self.moves.measure = lambda *_: None
+        self.moves.tick()
+        self.asked(t61=6)
+        self.moves.leave()
+        self.assertIn('It does not go on in another one.', self.host.told[-1][-1])
+
     def test_two_causes_that_take_turns_are_each_said_once(self):
         self.sleeps(t60=5)
         for name in ('host', 'room', 'host', 'room'):
