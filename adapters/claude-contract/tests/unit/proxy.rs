@@ -121,7 +121,7 @@ fn a_message_waits_for_what_the_proxy_says() {
     let socket = dir.join("s.sock");
     let _ = std::fs::remove_file(&socket);
     let at = socket.display().to_string();
-    let proxy = Proxy::configured(&args(&[ON], &[("ANTHROPIC_UNIX_SOCKET", &at), URL, PLAN]))
+    let mut proxy = Proxy::configured(&args(&[ON], &[("ANTHROPIC_UNIX_SOCKET", &at), URL, PLAN]))
         .unwrap()
         .unwrap();
     let down: Vec<_> = [true, false]
@@ -167,49 +167,79 @@ fn a_message_waits_for_what_the_proxy_says() {
     }
 }
 
-/// What stands at the socket may name what pays for the turn; a name that is
-/// none, and an answer that recorded nothing, say nothing.
+/// What stands at the socket may name what pays for the turn, by one of its two
+/// names, whole and in a head that ends. From then on what is not that is
+/// unknown, never the name before; one that never names any says nothing.
 #[test]
 fn it_may_name_what_pays_for_the_turn() {
     let dir = std::env::temp_dir().join(format!("seat-proxy-route-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let socket = dir.join("s.sock");
-    let _ = std::fs::remove_file(&socket);
-    let at = socket.display().to_string();
-    let env = [("ANTHROPIC_UNIX_SOCKET", &*at), URL, PLAN];
-    let proxy = Proxy::configured(&args(&[ON], &env)).unwrap().unwrap();
-    let listener = UnixListener::bind(&socket).unwrap();
-    let answers = [
-        ("204 No Content\r\nX-Daimon-Route: own", Some("own")),
-        ("204 No Content\r\nContent-Length: 0", None),
-        ("204 No Content\r\nX-Daimon-Route: Not a name", None),
-        ("403 No\r\nX-Daimon-Route: own", None),
+    let long = |n: usize| {
+        format!(
+            "204 No\r\nX: {}\r\nX-Daimon-Route: own\r\n\r\n",
+            "x".repeat(n)
+        )
+    };
+    let head = |rest: &str| format!("204 No Content\r\n{rest}\r\n\r\n");
+    let (none, own) = (head("Content-Length: 0"), head("X-Daimon-Route: own"));
+    // "HTTP/1.1 " goes before each: the first ends with the last byte read.
+    let most = 4096 - "HTTP/1.1 ".len() - long(0).len();
+    let unknown = Some("unknown");
+    // Each is one proxy, and what it says to a message and then to another.
+    let proxies = [
+        vec![(none.clone(), None), (none.clone(), None)],
+        vec![(own.clone(), Some("own")), (none.clone(), unknown)],
+        vec![
+            (head("x-daimon-route:pool"), Some("pool")),
+            // Not confirmed: whatever it names, it told nothing of this turn.
+            ("529 No\r\nX-Daimon-Route: own\r\n\r\n".into(), unknown),
+        ],
+        vec![("403 No\r\nX-Daimon-Route: own\r\n\r\n".into(), None)],
+        // Cut in the name, after it, and before the head ends.
+        vec![("204 No\r\nX-Daimon-Route: po".into(), unknown)],
+        vec![("204 No\r\nX-Daimon-Route: pool".into(), unknown)],
+        vec![("204 No\r\nX-Daimon-Route: pool\r\n".into(), unknown)],
+        vec![("204 No\r\nContent-Le".into(), None)],
+        vec![(long(most), Some("own")), (own.clone(), Some("own"))],
+        vec![(long(most + 1), unknown), (none, unknown)],
+        // Not one of its names, or not one name.
+        vec![(head("X-Daimon-Route: slot-1"), unknown)],
+        vec![(head("X-Daimon-Route: Own"), unknown)],
+        vec![(head("X-Daimon-Route:"), unknown)],
+        vec![(head("X-Daimon-Route: own\r\nX-Daimon-Route: pool"), unknown)],
     ];
-    let serve = std::thread::spawn(move || {
-        for (answer, _) in answers {
-            let (mut line, _) = listener.accept().unwrap();
-            let mut said = String::new();
-            while !said.ends_with('}') {
-                let mut piece = [0; 1024];
-                let n = line.read(&mut piece).unwrap();
-                said.push_str(std::str::from_utf8(&piece[..n]).unwrap());
+    for (i, says) in proxies.into_iter().enumerate() {
+        let socket = dir.join(format!("{i}.sock"));
+        let _ = std::fs::remove_file(&socket);
+        let at = socket.display().to_string();
+        let env = [("ANTHROPIC_UNIX_SOCKET", &*at), URL, PLAN];
+        let mut proxy = Proxy::configured(&args(&[ON], &env)).unwrap().unwrap();
+        let listener = UnixListener::bind(&socket).unwrap();
+        let answers: Vec<String> = says.iter().map(|(a, _)| a.clone()).collect();
+        let serve = std::thread::spawn(move || {
+            for answer in answers {
+                let (mut line, _) = listener.accept().unwrap();
+                let mut said = String::new();
+                while !said.ends_with('}') {
+                    let mut piece = [0; 1024];
+                    let n = line.read(&mut piece).unwrap();
+                    said.push_str(std::str::from_utf8(&piece[..n]).unwrap());
+                }
+                // Its status line alone, and the rest a moment later.
+                let (first, rest) = answer.split_once("\r\n").unwrap();
+                line.write_all(format!("HTTP/1.1 {first}\r\n").as_bytes())
+                    .unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                let _ = line.write_all(rest.as_bytes());
             }
-            // Its status line alone, and the rest a moment later.
-            let (first, rest) = answer.split_once("\r\n").unwrap();
-            line.write_all(format!("HTTP/1.1 {first}\r\n").as_bytes())
-                .unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            let _ = line.write_all(format!("{rest}\r\n\r\n").as_bytes());
+        });
+        for (answer, named) in says {
+            let said = proxy.announce("n", "hi", false);
+            assert_eq!(said, Ok(named), "{i}: {:.60}", answer);
         }
-    });
-    let named: Vec<_> = answers
-        .iter()
-        .map(|_| proxy.announce("n", "hi", false).unwrap())
-        .collect();
-    serve.join().unwrap();
+        serve.join().unwrap();
+    }
     let _ = std::fs::remove_dir_all(&dir);
-    let wanted: Vec<_> = answers.iter().map(|(_, n)| n.map(str::to_owned)).collect();
-    assert_eq!(named, wanted);
 }
 
 /// One that listens and hangs: with its queue full, where connecting itself
@@ -222,7 +252,7 @@ fn one_that_hangs_cannot_be_reached_and_takes_one_wait() {
     let told = |socket: &std::path::Path| {
         let at = socket.display().to_string();
         let env = [("ANTHROPIC_UNIX_SOCKET", &*at), URL, PLAN];
-        let proxy = Proxy::configured(&args(&[ON], &env)).unwrap().unwrap();
+        let mut proxy = Proxy::configured(&args(&[ON], &env)).unwrap().unwrap();
         for human in [true, false] {
             let began = Instant::now();
             let e = proxy.announce("n", "hi", human).unwrap_err();

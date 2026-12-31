@@ -314,8 +314,8 @@ impl Backend for Claude {
     fn submit(&mut self, kit: &mut Kit, text: &str) -> Result<(), String> {
         self.0.submit(kit, text)
     }
-    fn steer(&mut self, _kit: &mut Kit, attempt: &AttemptId, text: &str) -> Result<(), String> {
-        self.0.steer(attempt, text)
+    fn steer(&mut self, kit: &mut Kit, attempt: &AttemptId, text: &str) -> Result<(), String> {
+        self.0.steer(kit, attempt, text)
     }
     fn result_follows_stop(&self) -> bool {
         true

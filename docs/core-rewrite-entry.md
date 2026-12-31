@@ -2215,11 +2215,16 @@ as the entry starts, and so is the socket without `seat-proxy=on`.
   `"humanSignal": "heuristic"` is not needed, and is not to be used.
 - **What pays.** Something else may stand at that socket and choose between two
   ways to pay: the pool, and a login of the body's own for when the pool's host
-  cannot be reached. It names the one that serves the turn in the header
-  `X-Daimon-Route` of its 204, and the entry shows that name as `seat` in
-  `/v1/health` and in `/status`. It is what was said as the last message was
-  given: a change in the middle of a turn shows at the next one. The seat proxy
-  names none, and then nothing is shown.
+  cannot be reached (`adapters/claude/seat-route.py`). It names the one that
+  serves the turn, `own` or `pool`, in the header `X-Daimon-Route` of its 204,
+  and the entry shows that name as `seat` in `/v1/health` and in `/status`. It
+  is what was said as the last message was given to Claude, also one that
+  joined a turn, and no proof of payment: a change between two messages shows
+  at the next one. Once it has named one, a message whose answer names neither
+  of them (none, another word, a head that did not end, or no confirmation) is
+  shown as `unknown`. The seat proxy never names any, and then nothing is
+  shown. The seat of an account pool is told by `/status`
+  alone, not by the health.
 - **When the proxy does not confirm it.** It would count the turn as
   automatic. A person's message is then not given to Claude: it is refused
   before any work, so the core keeps it, tells the person that it was not

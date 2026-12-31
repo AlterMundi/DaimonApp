@@ -195,8 +195,9 @@ pub struct Sdk {
     /// began the turn: a message that joins it counts as the turn does,
     /// whoever wrote it, as in the old engine.
     proxy: Option<Proxy>,
-    /// What pays for the turn, where the proxy named it.
-    route: Option<String>,
+    /// What pays for the message shown last, where the proxy is one that names
+    /// it, until the message is given to Claude (`paid_by`).
+    route: Option<&'static str>,
     human: bool,
     /// The native session took a turn: its history must exist.
     started: bool,
@@ -1111,7 +1112,8 @@ impl Sdk {
     /// sent to Claude before this, and an error means that nothing is: here
     /// the seat proxy is told of the message.
     pub fn show(&mut self, text: &str, pictures: &[Picture], steer: bool) -> Result<(), String> {
-        if let Some(proxy) = &self.proxy {
+        self.route = None;
+        if let Some(proxy) = &mut self.proxy {
             self.route = proxy.announce(&self.native, text, self.human)?;
         }
         if !steer {
@@ -1132,9 +1134,7 @@ impl Sdk {
     }
 
     pub fn submit(&mut self, kit: &mut Kit, text: &str) -> Result<(), String> {
-        if let Some(route) = &self.route {
-            kit.report("seat.json", &json!({ "slot": route }));
-        }
+        let route = self.route.take();
         self.interrupting = false;
         self.last.clear();
         self.past.extend(self.steers.drain(..).map(|(id, _)| id));
@@ -1149,12 +1149,14 @@ impl Sdk {
             self.wake_cut();
         }
         self.prompt = self.send_user(text, self.waking.is_some())?;
+        paid_by(kit, route);
         self.unserved = true;
         self.reached = false;
         Ok(())
     }
 
-    pub fn steer(&mut self, attempt: &AttemptId, text: &str) -> Result<(), String> {
+    pub fn steer(&mut self, kit: &Kit, attempt: &AttemptId, text: &str) -> Result<(), String> {
+        let route = self.route.take();
         if self.interrupting {
             // It would run after the Stop, as a turn of its own.
             return Err("the turn is being stopped".into());
@@ -1164,6 +1166,7 @@ impl Sdk {
             return Err("Claude does not cancel queued messages".into());
         }
         let id = self.write(text)?;
+        paid_by(kit, route);
         self.steers.push((id, attempt.clone()));
         self.unserved = false; // the prompt alone is no longer the turn
         Ok(())
@@ -1800,6 +1803,15 @@ fn context(message: &Value) -> Option<(String, u64)> {
         message["model"].as_str()?.into(),
         read + of("output_tokens"),
     ))
+}
+
+/// Reports what pays for a message that Claude was given, whether it began a
+/// turn or joined one, where the proxy is one that names it. `names` tells it
+/// from the seat of the account pool, which the health does not show.
+fn paid_by(kit: &Kit, route: Option<&str>) {
+    if let Some(route) = route {
+        kit.report("seat.json", &json!({ "slot": route, "names": "route" }));
+    }
 }
 
 /// The context window of this model, as a result names it (`NAME[1m]` too).

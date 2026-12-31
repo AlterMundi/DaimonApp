@@ -28,8 +28,9 @@
 //! What stands at the socket may choose between more than one way to pay, as a
 //! body does that has a login of its own for when the pool's host cannot be
 //! reached. It then names the one that serves the turn in the header of
-//! [`ROUTE`], and the entry's health shows it (`seat`). One that names none, as
-//! the seat proxy itself, is not shown.
+//! [`ROUTE`], and the entry's health shows it (`seat`). Once it has, a message
+//! whose answer names none of [`ROUTES`] is shown as [`UNKNOWN`], never as the
+//! one before. The seat proxy itself names none ever, and is not shown.
 
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::os::unix::net::UnixStream;
@@ -52,9 +53,13 @@ const SUBSCRIPTIONS: [&str; 4] = ["pro", "max", "team", "enterprise"];
 const WAIT: Duration = Duration::from_secs(3);
 /// How the proxy's answer begins once it has recorded what it was told.
 const RECORDED: &[u8] = b"HTTP/1.1 204";
-/// The header with which it may name what pays for this turn.
+/// The header with which it may name what pays for this turn, and the names
+/// it has (`adapters/claude/seat-route.py`).
 const ROUTE: &str = "x-daimon-route";
-/// More than this of an answer is not read for that name.
+const ROUTES: [&str; 2] = ["own", "pool"];
+/// What is said where one that names them did not name it.
+pub const UNKNOWN: &str = "unknown";
+/// A head longer than this names nothing.
 const HEAD: usize = 4096;
 /// What the proxy says of a session that its breaker holds (`BREAKER_HELD` in
 /// `adapters/claude/account-pool.py`): it asked no provider.
@@ -74,6 +79,8 @@ enum Untold {
 pub struct Proxy {
     socket: PathBuf,
     subscription: String,
+    /// It has named what pays, well or badly: it is no seat proxy alone.
+    names: bool,
 }
 
 impl Proxy {
@@ -125,6 +132,7 @@ impl Proxy {
         Ok(Some(Self {
             socket,
             subscription: subscription.into(),
+            names: false,
         }))
     }
 
@@ -144,15 +152,18 @@ impl Proxy {
 
     /// Tells the proxy who began the turn that this text opens or joins. An
     /// error means that the text must not go to Claude now; else what pays for
-    /// the turn, where the proxy named it.
+    /// the turn, or [`UNKNOWN`], where the proxy is one that names it.
     pub fn announce(
-        &self,
+        &mut self,
         native: &str,
         text: &str,
         human: bool,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<&'static str>, String> {
         match self.tell(native, text, human) {
-            Ok(route) => Ok(route),
+            Ok(route) => {
+                self.names |= route.is_some();
+                Ok(self.named(route))
+            }
             Err(Untold::Unreachable(why)) => {
                 Err(format!("the seat proxy cannot be reached: {why}"))
             }
@@ -165,14 +176,18 @@ impl Proxy {
                 eprintln!(
                     "the seat proxy did not confirm an automatic turn; it counts as one anyway"
                 );
-                Ok(None)
+                Ok(self.named(None))
             }
         }
     }
 
+    fn named(&self, route: Option<&'static str>) -> Option<&'static str> {
+        route.or(self.names.then_some(UNKNOWN))
+    }
+
     /// Only the session, the text's hash and the origin cross. Telling it
     /// twice is harmless.
-    fn tell(&self, native: &str, text: &str, human: bool) -> Result<Option<String>, Untold> {
+    fn tell(&self, native: &str, text: &str, human: bool) -> Result<Option<&'static str>, Untold> {
         let body = json!({ "session": native, "textSha256": digest(text),
                            "origin": if human { "human" } else { "automatic" } })
         .to_string();
@@ -230,14 +245,18 @@ fn left(until: Instant) -> std::io::Result<Duration> {
 }
 
 /// What pays for the turn, by the name that a proxy with more than one way
-/// gives it in its answer.
-fn route(head: &[u8]) -> Option<String> {
-    let head = std::str::from_utf8(head).ok()?;
-    let mut lines = head.split("\r\n").skip(1).filter_map(|l| l.split_once(':'));
-    let (_, name) = lines.find(|(k, _)| k.eq_ignore_ascii_case(ROUTE))?;
-    let name = name.trim();
-    let plain = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
-    (matches!(name.len(), 1..=32) && name.chars().all(plain)).then(|| name.into())
+/// gives it in its answer: none where it has no such header, and [`UNKNOWN`]
+/// where that is not one whole name of [`ROUTES`], or the head did not end.
+fn route(said: &[u8]) -> Option<&'static str> {
+    let said = &said[..said.len().min(HEAD)];
+    let end = said.windows(4).position(|w| w == b"\r\n\r\n");
+    let head = String::from_utf8_lossy(&said[..end.unwrap_or(said.len())]);
+    let lines = head.split("\r\n").skip(1).filter_map(|l| l.split_once(':'));
+    let mut names = lines.filter(|(k, _)| k.eq_ignore_ascii_case(ROUTE));
+    let (_, name) = names.next()?;
+    let alone = end.is_some() && names.next().is_none();
+    let known = ROUTES.into_iter().find(|r| alone && *r == name.trim());
+    known.or(Some(UNKNOWN))
 }
 
 /// Writes the request and reads the start of its answer until then: its head
