@@ -179,11 +179,8 @@ impl Store {
         Ok(())
     }
 
-    /// Archive or restore an exact list of threads of one chat. One receipt per
-    /// item: archived, already_archived, restored, not_archived or refused
-    /// (with its detail). The batch commits as one transaction. The same
-    /// request_id returns its retained receipts and writes nothing; reusing it
-    /// for a different selection is an error.
+    /// The same with what is unsettled refused, as the tests ask it.
+    #[cfg(test)]
     pub(crate) fn session_archive_apply(
         &self,
         scope: &ArchiveScope,
@@ -204,6 +201,11 @@ impl Store {
         )
     }
 
+    /// Archive or restore an exact list of threads of one chat. One receipt per
+    /// item: archived, already_archived, restored, not_archived or refused
+    /// (with its detail). The batch commits as one transaction. The same
+    /// request_id returns its retained receipts and writes nothing; reusing it
+    /// for a different selection is an error.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn session_archive_apply_deciding(
         &self,
