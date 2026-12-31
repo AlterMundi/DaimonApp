@@ -3796,6 +3796,23 @@ still refuses the archive. Dismissal and archive commit together. The receipt
 records the owner, decision, attempt, and unknown preservation; it does not
 claim non-delivery. Neither archiving nor restoring resubmits that original.
 
+With the old engine switched off (`old_engine_off`), a topic that still sleeps
+may keep messages that never ended, and nothing is left that could end them.
+The owner can archive that one topic and close them:
+
+```sh
+daimon-gateway --control PROFILE topics archive --chat CHAT --request-id ID \
+  --close-unsettled --reason OWNER_DECISION -- THREAD
+```
+
+It closes only messages in phase `uncertain` or `retained_unsent`: they become
+`cancelled`, each with the decision and the phase it was in, and the receipt
+lists them (`closed_unsettled`). It claims neither delivery nor non-delivery.
+Nothing is sent, also when the topic is restored. A busy session, a queued or running turn, a message that is queued,
+submitting or steering, a Stop, a move in progress, or something written to the
+topic that waits to open it still refuses. This option also counts only before
+`--reason`.
+
 Default lists omit archived sessions: controller `targets` and capabilities,
 `topics list`, and the observer candidate and inventory views. A
 `session_request` to an archived session is refused with "archived; restore

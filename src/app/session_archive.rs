@@ -3,10 +3,10 @@
 //! session controller operations 'archive' and 'restore'. Both write Gateway
 //! state only and make no Telegram call.
 use super::*;
-use crate::store::{ArchiveAction, ArchiveScope};
+use crate::store::{ArchiveAction, ArchiveScope, Unsettled};
 use serde_json::{Value, json};
 
-pub(super) const OWNER_USAGE: &str = "Use: topics archive --chat CHAT --request-id ID [--dismiss-unknown-attempt INSTRUCTION_UUID] --reason TEXT [--] THREAD [THREAD...] | topics restore --chat CHAT --request-id ID [--reason TEXT] [--] THREAD [THREAD...] | topics archived [--chat CHAT]";
+pub(super) const OWNER_USAGE: &str = "Use: topics archive --chat CHAT --request-id ID [--dismiss-unknown-attempt INSTRUCTION_UUID | --close-unsettled] --reason TEXT [--] THREAD [THREAD...] | topics restore --chat CHAT --request-id ID [--reason TEXT] [--] THREAD [THREAD...] | topics archived [--chat CHAT]";
 
 static ARCHIVE_WRITER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -42,11 +42,12 @@ pub(super) async fn owner_command(app: &App, human: i64, args: &str) -> Result<V
         bail!(OWNER_USAGE)
     };
     let (mut chat, mut request_id) = (None, None);
-    let mut dismiss = None;
+    let mut unsettled = Unsettled::Refuse;
     let (mut reason, mut threads): (Vec<&str>, Vec<i64>) = (vec![], vec![]);
     // The command arrives as one line of words, so what the owner quoted in the
-    // reason cannot be told from an option. The one that ends an attempt counts
-    // only before the reason; after it, it is what the owner wrote.
+    // reason cannot be told from an option. Those that decide what
+    // is done with unsettled work count only before the reason; after it, they are
+    // what the owner wrote.
     let (mut in_reason, mut separated, mut reason_seen) = (false, false, false);
     let mut index = 0;
     while index < rest.len() {
@@ -67,11 +68,17 @@ pub(super) async fn owner_command(app: &App, human: i64, args: &str) -> Result<V
                 index += 1;
             }
             "--dismiss-unknown-attempt" if !reason_seen => {
-                anyhow::ensure!(dismiss.is_none(), "{OWNER_USAGE}");
-                dismiss = Some(uuid::Uuid::parse_str(
+                anyhow::ensure!(unsettled == Unsettled::Refuse, "{OWNER_USAGE}");
+                unsettled = Unsettled::Dismiss(uuid::Uuid::parse_str(
                     rest.get(index + 1).context(OWNER_USAGE)?,
                 )?);
                 index += 2;
+                in_reason = false;
+            }
+            "--close-unsettled" if !reason_seen => {
+                anyhow::ensure!(unsettled == Unsettled::Refuse, "{OWNER_USAGE}");
+                unsettled = Unsettled::Close;
+                index += 1;
                 in_reason = false;
             }
             "--" => {
@@ -103,7 +110,10 @@ pub(super) async fn owner_command(app: &App, human: i64, args: &str) -> Result<V
     match *verb {
         "archived" => {
             anyhow::ensure!(
-                request_id.is_none() && reason.is_none() && threads.is_empty() && dismiss.is_none(),
+                request_id.is_none()
+                    && reason.is_none()
+                    && threads.is_empty()
+                    && unsettled == Unsettled::Refuse,
                 "{OWNER_USAGE}"
             );
             app.shared.store.session_archive_list(human, chat)
@@ -112,7 +122,7 @@ pub(super) async fn owner_command(app: &App, human: i64, args: &str) -> Result<V
             let action = ArchiveAction::parse(verb).context(OWNER_USAGE)?;
             let chat = chat.context(OWNER_USAGE)?;
             let request_id = request_id.context(OWNER_USAGE)?;
-            apply_with_dismissal(
+            apply_deciding(
                 app,
                 &owner_scope(app, human),
                 action,
@@ -120,11 +130,28 @@ pub(super) async fn owner_command(app: &App, human: i64, args: &str) -> Result<V
                 reason.as_deref(),
                 chat,
                 &threads,
-                dismiss,
+                unsettled,
             )
             .await
         }
     }
+}
+
+/// What never ended in a topic is closed so only where nothing can end it any more:
+/// this engine is switched off, the topic is still its own, it is not being
+/// moved, and nothing that was said or commissioned to it waits to open it.
+fn still_asleep(app: &App, human: i64, key: SessionKey) -> Result<()> {
+    let flag = &app.shared.engine_flag;
+    anyhow::ensure!(
+        flag.asleep(key)? && !flag.handover_in_progress(key)?,
+        "Unsettled work is closed only in a topic that sleeps with the old engine switched off"
+    );
+    let id = crate::engine_flag::key(key);
+    anyhow::ensure!(
+        !(flag.held(human)?.iter()).any(|held| held.conversation == id),
+        "Something was written or commissioned to this topic and waits to open it"
+    );
+    Ok(())
 }
 
 async fn apply(
@@ -136,11 +163,21 @@ async fn apply(
     chat: i64,
     threads: &[i64],
 ) -> Result<Value> {
-    apply_with_dismissal(app, scope, action, request_id, reason, chat, threads, None).await
+    apply_deciding(
+        app,
+        scope,
+        action,
+        request_id,
+        reason,
+        chat,
+        threads,
+        Unsettled::Refuse,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn apply_with_dismissal(
+async fn apply_deciding(
     app: &App,
     scope: &ArchiveScope,
     action: ArchiveAction,
@@ -148,10 +185,16 @@ async fn apply_with_dismissal(
     reason: Option<&str>,
     chat: i64,
     threads: &[i64],
-    dismiss: Option<uuid::Uuid>,
+    unsettled: Unsettled,
 ) -> Result<Value> {
     let _writer = ARCHIVE_WRITER.lock().await;
-    let _direct = if let Some(selected) = threads.first().filter(|_| dismiss.is_some()) {
+    if unsettled == Unsettled::Close
+        && let [thread] = threads
+    {
+        still_asleep(app, scope.human, SessionKey::new(chat, Some(*thread)))?;
+    }
+    let dismisses = matches!(unsettled, Unsettled::Dismiss(_));
+    let _direct = if let Some(selected) = threads.first().filter(|_| dismisses) {
         let key = SessionKey {
             chat_id: chat,
             thread_id: *selected,
@@ -175,13 +218,9 @@ async fn apply_with_dismissal(
         None
     };
     let store = &app.shared.store;
-    let mut document = if dismiss.is_some() {
-        store.session_archive_apply_with_dismissal(
-            scope, action, request_id, reason, chat, threads, dismiss,
-        )?
-    } else {
-        store.session_archive_apply(scope, action, request_id, reason, chat, threads)?
-    };
+    let mut document = store.session_archive_apply_deciding(
+        scope, action, request_id, reason, chat, threads, unsettled,
+    )?;
     if action != ArchiveAction::Archive {
         return Ok(document);
     }
@@ -616,6 +655,95 @@ mod tests {
         assert_eq!(receipt["outcome"], "archived");
         assert_eq!(receipt["dismissal"]["reason"], quoted);
         assert_eq!(phase(), "cancelled");
+    }
+
+    #[tokio::test]
+    async fn unsettled_work_is_closed_only_in_a_topic_that_sleeps() {
+        use crate::engine_flag::{EngineFlag, EngineFlagConfig, EntryPoint, IngressKind};
+        let (mut app, db, _telegram) = app_without_telegram();
+        let topic = SessionKey::new(100, Some(7));
+        let defaults = super::super::tests::sample_defaults();
+        let session = (app.shared.store.ensure_session(topic, 100, &defaults))
+            .unwrap()
+            .id;
+        let side = rusqlite::Connection::open(db.path()).unwrap();
+        side.execute(
+            "INSERT INTO interaction_sources(id,human_id,channel,event_id,origin_chat,origin_thread,doc,created_at)
+             VALUES('original',100,'telegram:fixture','event',100,7,'{}','test')",
+            [],
+        )
+        .unwrap();
+        side.execute(
+            "INSERT INTO interaction_instructions(id,input_id,session_id,sequence,phase,doc,instance_id)
+             VALUES('left','original',?1,1,'uncertain','{}','fixture')",
+            [session],
+        )
+        .unwrap();
+        let run = |app: &App, words: &str| {
+            let (app, words) = (app.clone(), format!("topics archive --chat 100 {words}"));
+            async move { stopping::command(&app, 100, &words, None).await }
+        };
+        let close = "--close-unsettled --reason not used -- 7";
+        // The old engine runs: it can still end what it left.
+        assert!(
+            run(&app, &format!("--request-id on {close}"))
+                .await
+                .is_err()
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let off = |name: &str| {
+            let config = EngineFlagConfig {
+                store: dir.path().join(name),
+                topics: vec!["*".into()],
+                cross_engine: false,
+                doors: Default::default(),
+                new_topic_door: None,
+                old_engine_off: true,
+                global_stop: None,
+            };
+            EngineFlag::open(Some(&config)).unwrap()
+        };
+        let set = |app: &mut App, flag: EngineFlag| {
+            Arc::get_mut(&mut app.shared).unwrap().engine_flag = flag.into();
+        };
+        // Something waits to open it.
+        let flag = off("waits.sqlite");
+        let said = || json!({"text": "Hello", "author": 100, "client_id": "one"});
+        flag.admit(topic, EntryPoint::Web, IngressKind::Human, "web:one", said)
+            .unwrap();
+        set(&mut app, flag);
+        assert!(
+            run(&app, &format!("--request-id waits {close}"))
+                .await
+                .is_err()
+        );
+
+        set(&mut app, off("sleeps.sqlite"));
+        // After the reason they are words of it, and one decision is taken.
+        let quoted = "--request-id quoted --reason do not --close-unsettled -- 7";
+        let refused = run(&app, quoted).await.unwrap();
+        assert_eq!(refused["receipts"][0]["detail"], "unsettled_work");
+        let both = format!(
+            "--request-id both --dismiss-unknown-attempt {} {close}",
+            uuid::Uuid::new_v4()
+        );
+        assert!(run(&app, &both).await.is_err());
+        let done = run(&app, &format!("--request-id close {close}"))
+            .await
+            .unwrap();
+        let receipt = &done["receipts"][0];
+        assert_eq!(receipt["outcome"], "archived");
+        assert_eq!(
+            receipt["closed_unsettled"]["phases_before"]["uncertain"][0],
+            "left"
+        );
+        let phase: String = side
+            .query_row("SELECT phase FROM interaction_instructions", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(phase, "cancelled");
     }
 
     #[tokio::test]
