@@ -142,8 +142,8 @@ V41. two copies of its last session are under one directory, the same or one the
     of the other: it opens, and the whole one is what is handed over.
 V42. its only turn failed at its delivery, so the Gateway has the answer and no completed turn,
     and the transcript ends before that answer: it goes on in the other harness, and is
-    told where its message and that answer are, that its person may never have received
-    it, and to give it to them.
+    told where its message and that answer are, that whether its person received it is not
+    known, and to give it to them if it turns out that they do not know it.
 V43. its last session is of one harness and a newer turn failed on the other before it had
     one: it opens on that other, and the new core has the session with the harness it ran on,
     which is not one to go on with there.
@@ -1882,12 +1882,12 @@ def v42():
         ended(h, 60, 'moved')
         at = h.state / 'daimon-t60'
         [seed] = [s for p in (at / 'core/adapter').glob('native-*.json') if (s := json.loads(p.read_text()).get('seed'))]
-        [given], [turns] = at.glob('handover-*.previous.md'), at.glob('handover-*.turns.md')
+        [given], [turns], [apart] = (at.glob(f'handover-*.{what}.md') for what in ('previous', 'turns', 'answer'))
         only = 'Only the Gateway has this.'
         counts = {'harness': json.loads((at / 'entry.json').read_text())['conversation']['harness'], 'answers': len(posts(x, 60, 'the word is tamarind')),
-                  'told_where': [str(given) in seed, str(turns) in seed], 'its_message': 'Remember the word tamarind' in given.read_text(),
-                  'its_answer': [only in given.read_text(), turns.read_text().count(only)], 'told_of_it': 'Its person may never have received it: give it to them when you next talk.' in seed, 'said_it_had_none': 'answered nothing' in seed}
-        assert counts == {'harness': host_entry.OTHER, 'answers': 1, 'told_where': [True, True], 'its_message': True, 'its_answer': [False, 1], 'told_of_it': True, 'said_it_had_none': False}, counts
+                  'told_where': [seed.count(str(p)) for p in (given, turns, apart)], 'its_message': 'Remember the word tamarind' in given.read_text(),
+                  'its_answer': [p.read_text().count(only) for p in (given, turns, apart)], 'told_of_it': 'do not say that they did, nor that they did not, and give it to them if it turns out that they do not know it.' in seed, 'said_it_had_none': 'answered nothing' in seed}
+        assert counts == {'harness': host_entry.OTHER, 'answers': 1, 'told_where': [1, 1, 1], 'its_message': True, 'its_answer': [0, 0, 1], 'told_of_it': True, 'said_it_had_none': False}, counts
         report('V42 an answer that only the Gateway has crosses with the Topic, which is told of it', counts)
 
 

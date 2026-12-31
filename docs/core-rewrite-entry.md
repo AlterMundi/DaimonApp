@@ -1958,8 +1958,10 @@ transcript beside the times of the last completed turn that the Gateway has for 
 decides nothing, because the Gateway's rows are no proof of what ran there: it has completed ones, under the name of the session, for
 answers of the new core, which never were in the transcript, and others that it noted after they ran. Whoever tries the move first
 looks at it by hand: where the Gateway's last completed turn began after the last exchange, its answer has to be found in the
-transcript before that topic moves. A history with messages and no answer does not cross, whatever the Gateway has of its turns: one that failed at
-its delivery may have its answer there.
+transcript before that topic moves. A history with messages and no answer crosses with `handover-ID.turns.md`, what the Gateway kept of all its turns,
+unless the Gateway has a completed turn of that session. The last answer that the Gateway has can be with none of its turns (it is kept
+before it is delivered): then it always crosses, alone in `handover-ID.answer.md`, whatever the transcript has or lacks. The seed says where it is, that it may
+be the same one that is in the history, and that whether its person received it is not known.
 A model or effort that the Gateway does not set is not set in the entry either: it is the
 harness's default, not the one of the model topic. A Gateway from before
 `continuity next` cannot say it: no topic moves until it is updated.

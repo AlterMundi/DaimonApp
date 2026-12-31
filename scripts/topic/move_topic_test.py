@@ -1280,24 +1280,77 @@ class Which(unittest.TestCase):
         self.assertIn('word for word (1 and 1)', seed)
         self.assertEqual(list(files), ['previous.md'])
 
-    def test_an_answer_that_no_turn_has_crosses_once_and_only_a_failed_delivery_is_told_as_one(self):
-        """The Gateway keeps an answer before it delivers it, and a turn whose delivery failed is left without it."""
-        only, never, unknown = 'In the barn.', 'may never have received it: give it to them', 'received it is not known: do not say'
-        done, bare, failed = ('completed', only), ('completed', None), ('failed', None)
-        for before, last, there, told in (([], only, 1, never), ([], '  ', 0, None), ([('completed', 'Yes.')], only, 1, never),
-                                          # A turn has it: it was delivered, and one that failed later has none of its own.
-                                          ([done], only, 1, None), ([('completed', only + ' \n')], only, 1, None), ([done], only + '\n', 1, None),
-                                          # Whose it is cannot be told: a completed one is without its answer, or came after.
-                                          ([bare], only, 1, unknown)):
+    ONLY = 'In the barn.'
+    NEUTRAL = ('It may also be in the history that you have, and then it is the same one. Whether its person received it is not known: '
+               'do not say that they did, nor that they did not, and give it to them if it turns out that they do not know it.')
+
+    @staticmethod
+    def rollout(*said):
+        return ''.join(json.dumps({'type': 'response_item', 'timestamp': 'T', 'payload': {'type': 'message', 'role': role, 'content': [{'text': text}]}}) + '\n' for role, text in said)
+
+    def apart(self, seed, files, *beside):
+        """That the answer that no turn has is in a file of its own, once, and what the Topic is told of it."""
+        self.assertEqual(sorted(files), sorted(['answer.md', *beside]))
+        self.assertEqual(files['answer.md'], f'### The last answer that the Gateway has for this conversation\n\n{self.ONLY}\n')
+        self.assertEqual((seed.count('.answer.md'), seed.count(self.NEUTRAL)), (1, 1))
+        self.assertNotRegex(seed, 'delivery|never have received|when you next talk|got none from you')
+
+    def test_the_last_answer_that_no_turn_has_crosses_alone_whatever_its_transcript_has(self):
+        """Of SabioAstra: a turn completed with its answer and the next one failed, on a session whose transcript ends before that answer, or has it as it writes it."""
+        asked = [('user', 'Where is the well?'), ('assistant', 'Behind the barn.'), ('user', 'And the rake?')]
+        for to, (name, transcript, beside) in itertools.product(('claude', 'codex'), (
+                ('without it', self.rollout(*asked), ['previous.md']), ('with it', self.rollout(*asked, ('assistant', self.ONLY)), ['previous.md']),
+                ('with a part of it', self.rollout(*asked, ('assistant', 'In the')), ['previous.md']))):
+            with self.subTest(name, to=to):
+                self.apart(*self.crossed(('failed', True), to=to, before=[('completed', 'Behind the barn.')], last_answer=self.ONLY, transcript=transcript), *beside)
+                self.assertTrue(self.moves.verdict(KEY)['moves'])
+        # Without a whole transcript there is no history on the same harness, and it crosses all the same.
+        for name, transcript in (('no answer', self.rollout(('user', 'And the rake?'))), ('no input', self.rollout(('assistant', 'Behind the barn.'))), ('empty', ''), ('cut', self.rollout(*asked) + '{"cut'), ('absent', None)):
+            with self.subTest(name, to='codex'):
+                seed, files = self.crossed(('failed', True), to='codex', last_answer=self.ONLY, transcript=transcript)
+                self.assertIn('was not found whole', seed)
+                self.apart(seed, files)
+        # The same on another one, of a session that no turn names: its turns are there.
+        with self.subTest('discarded', to='claude'):
+            seed, files = self.crossed(('failed', True), named_by=[60], last_answer=self.ONLY, transcript=None)
+            self.apart(seed, files, 'turns.md')
+            self.assertNotIn(self.ONLY, files['turns.md'])
+
+    def test_the_last_answer_crosses_whole_where_claude_wrote_it_in_parts(self):
+        """Of SabioAstra: one part of a message has the words of the last answer, and is no answer; and one answer is in several rows."""
+        first, second = self.said('user', '10:00:00', 'Where is the well?'), self.said('user', '10:01:00', 'And the rake?')
+        whole = f'{self.ONLY} Only there.'
+        for name, text, before in (('a part of an earlier one has the same words', first + self.said('assistant', '10:00:30', self.ONLY, ' Only there.') + second, [('completed', whole)]),
+                                   ('a row of an earlier one has', first + self.said('assistant', '10:00:30', self.ONLY, uuid='a') + self.said('assistant', '10:00:30', ' Only there.', uuid='b') + second, [('completed', whole)]),
+                                   ('it is there in parts', second + self.said('assistant', '10:01:30', 'In ', 'the barn.'), ())):
+            for to in ('claude', 'codex'):
+                with self.subTest(name, to=to):
+                    path, write = self.at / f'native-claude/project/{NATIVE}.jsonl', self.cell
+                    with mock.patch.object(self, 'cell', lambda *a: (write(*a), path.write_text(text))):
+                        seed, files = self.crossed(('failed', True), last='claude', to=to, last_answer=self.ONLY, before=before)
+                    self.apart(seed, files, 'previous.md')
+                    self.assertIn('And the rake?', files['previous.md'])
+
+    def test_an_answer_that_no_turn_has_is_told_the_same_whatever_is_known_of_its_turn(self):
+        with contextlib.closing(sqlite3.connect(self.at / 'old')) as db, db:
+            db.execute('CREATE TABLE telegram_turn_answers(turn_id)')
+        for name, before, after, receipt in (('failed', (), (), False), ('failed with its receipt', (), (), True), ('one before is without its answer', [('completed', None)], (), False),
+                                             ('one completed after it', (), [('completed', 'Yes.')], False)):
+            with self.subTest(name):
+                with contextlib.closing(sqlite3.connect(self.at / 'old')) as db, db:
+                    db.execute('DELETE FROM telegram_turn_answers')
+                    db.executemany('INSERT INTO telegram_turn_answers VALUES(?)', [(5,)] * receipt)
+                seed, files = self.crossed(('failed', True), last_answer=self.ONLY, before=before, after=after)
+                self.apart(seed, files, 'previous.md', 'turns.md')
+                self.assertIn('which does not say that it got none', seed)
+                self.assertEqual([said in files['turns.md'] for said in ('No answer is recorded in this row.', 'It has no answer.', self.ONLY)], [True, False, False])
+        # A turn has it, or there is none.
+        for before, last, there in (([('completed', self.ONLY)], self.ONLY, 1), ([('completed', self.ONLY + ' \n')], self.ONLY, 1), ([('completed', self.ONLY)], self.ONLY + '\n', 1), ((), '  ', 0)):
             with self.subTest(before=before, last=last):
                 seed, files = self.crossed(('failed', True), last_answer=last, before=before)
-                self.assertEqual((files['turns.md'].count(only), never in seed, unknown in seed), (there, told == never, told == unknown))
-        # The completed one after it did not write this answer, or it would have it.
-        seed, _ = self.crossed(('failed', True), last_answer=only, after=[('completed', 'Yes.')])
-        self.assertEqual((never in seed, unknown in seed), (False, True))
-        # Its transcript has it: that is what crosses, and nothing is said twice.
+                self.assertEqual((sorted(files), files['turns.md'].count(self.ONLY), 'Whether its person' in seed, 'got none from you' in seed), (['previous.md', 'turns.md'], there, False, True))
         seed, files = self.crossed(('completed', True), last_answer='Behind the barn.')
-        self.assertEqual((list(files), files['previous.md'].count('Behind the barn.'), never in seed, unknown in seed), (['previous.md'], 1, False, False))
+        self.assertEqual((list(files), 'Whether its person' in seed), (['previous.md'], False))
 
     def test_a_transcript_where_nothing_was_said_is_no_history_and_the_turns_are(self):
         meta = json.dumps({'type': 'session_meta', 'payload': {'id': NATIVE}}) + '\n'
