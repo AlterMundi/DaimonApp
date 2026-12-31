@@ -745,6 +745,14 @@ pub struct Failure {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub submission_attempted: Option<bool>,
+    /// Of `speech.read`: another voice can read it, if the person asks for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub backup_available: Option<bool>,
+    /// Which one: the `speech_provider` to ask for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub backup_provider: Option<String>,
 }
 
 /// Body of `home.publish` and `home.set-visibility`. args is Home's own action

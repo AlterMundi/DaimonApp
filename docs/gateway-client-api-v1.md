@@ -68,6 +68,10 @@ Each v1 original route has the device permission of its interaction route;
 `original.updates` reads the receipt first and has the receipt's permission. A
 device descriptor lists only what that permission allows.
 
+When the voice of `speech.read` cannot read, the refusal says whether another one can
+(`backup_available`, `backup_provider`). It is never used by itself: the client shows it,
+and asks again with it as `speech_provider`, from the same offset, when the person wants.
+
 The names from `topic.list` to `request.decide` are for the native app. Each is
 another name of the route beside it: the same handler and the same permission.
 The page still calls its own route; that route goes in the change that moves

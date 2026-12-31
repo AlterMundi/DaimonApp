@@ -158,6 +158,14 @@
     "failure": {
       "description": "The body of an answer that is not a success.",
       "properties": {
+        "backup_available": {
+          "description": "Of `speech.read`: another voice can read it, if the person asks for it.",
+          "type": "boolean"
+        },
+        "backup_provider": {
+          "description": "Which one: the `speech_provider` to ask for.",
+          "type": "string"
+        },
         "code": {
           "description": "A word for the client. `not_submitted`: the Gateway refused the original.",
           "type": "string"
