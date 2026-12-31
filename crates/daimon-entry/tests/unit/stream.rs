@@ -1035,105 +1035,109 @@ fn the_row_that_proves_to_be_the_answer_is_named() {
 }
 
 /// An answer given at two places, that split it each in its own way, is told
-/// once, whole, as one of them has it, in whatever order they are acknowledged.
+/// once, whole, as one of them has it, in whatever order they are acknowledged
+/// and also where the second one comes after the first was told.
 #[test]
 fn an_answer_given_at_two_places_is_told_once_and_whole() {
     use daimon_core::ids::DeliveryId;
-    type States<'a> = Vec<Box<dyn Fn(u32) -> DeliveryState + 'a>>;
-    let gone = || DeliveryState::Resolved {
-        action: ResolveAction::Dismissed,
-    };
-    // `[First, End]` in three pieces in the topic, and in two in the app
-    let topic = [(4, "Fir"), (5, "st"), (6, "End")];
-    let app = [(7, "First"), (8, "End")];
-    let look = |state: &dyn Fn(u32) -> DeliveryState| {
-        let one = |(web, texts): (bool, &[(u32, &str)])| {
-            let parts = u32::try_from(texts.len()).unwrap_or_default();
-            (0..)
-                .zip(texts)
-                .map(move |(part, (n, text))| (web, part, parts, *n, (*text).to_owned()))
-                .collect::<Vec<_>>()
-        };
+    // What there is of each delivery: `.` not yet, `p` said on the way, `w`
+    // waits, `y` seen, `u` nobody knows, `x` given up. `[First, End]` in three
+    // pieces in the topic, and in two in the app.
+    let texts = [
+        ("Fir", 0, 3),
+        ("st", 1, 3),
+        ("End", 2, 3),
+        ("First", 0, 2),
+        ("End", 1, 2),
+    ];
+    let look = |states: &str| {
         let mut all = Vec::new();
-        for (web, part, parts, n, text) in [(false, &topic[..]), (true, &app[..])]
-            .into_iter()
-            .flat_map(one)
-        {
-            let mut one = answer(&[], state(n));
+        for ((n, (text, part, parts)), is) in (4u32..).zip(texts).zip(states.chars()) {
+            let state = match is {
+                '.' => continue,
+                'w' => DeliveryState::Pending,
+                'u' => DeliveryState::Uncertain {
+                    since: Timestamp(11),
+                    revision: 1,
+                },
+                'x' => DeliveryState::Resolved {
+                    action: ResolveAction::Dismissed,
+                },
+                _ => published(),
+            };
+            let mut one = answer(&[], state);
             one.id = DeliveryId::new(format!("d-e{n:010}"));
-            (one.text, one.part, one.parts) = (text, part, parts);
-            if web {
+            (one.text, one.part, one.parts) = (text.into(), part, parts);
+            if is == 'p' {
+                one.kind = DeliveryKind::Progress;
+            }
+            if n > 6 {
                 (one.destination.surface, one.destination.conversation) =
                     (Surface::Web, "100:0".into());
             }
             all.push(one);
         }
+        let ended = !states.contains('p') || states.contains('y');
         let mut obs = observed(all);
-        obs.turns = vec![turn(2, false, Some(completed()))];
+        obs.turns = vec![turn(2, false, ended.then(completed))];
         rows(&obs, "-1001:8", "e", "100", Timestamp(20))
     };
-    let pending = || DeliveryState::Pending;
-    let lost = || DeliveryState::Uncertain {
-        since: Timestamp(11),
-        revision: 1,
-    };
-    let when = |yes: bool, other: DeliveryState| if yes { published() } else { other };
-    let cases: [(&str, States<'_>, Vec<u32>); 6] = [
+    for (case, passes, want) in [
+        ("both at once", &["yyyyy"][..], &[4, 5, 6][..]),
+        ("the app first", &["wwwyy", "yyyyy"], &[7, 8]),
         (
-            "both at once",
-            vec![Box::new(|_| published())],
-            vec![4, 5, 6],
+            "the topic begins, the app ends",
+            &["ywwww", "ywwyy", "yyyyy"],
+            &[7, 8],
         ),
         (
-            "the app first",
-            vec![
-                Box::new(|n| when(n > 6, pending())),
-                Box::new(|_| published()),
-            ],
-            vec![7, 8],
+            "the app comes when the topic began",
+            &["yww..", "ywwyy", "yyyyy"],
+            &[7, 8],
         ),
         (
-            "one piece of the topic, then the app",
-            vec![
-                Box::new(|n| when(n == 4, pending())),
-                Box::new(|n| when(n == 4 || n > 6, pending())),
-                Box::new(|_| published()),
-            ],
-            vec![7, 8],
+            "the app comes when the topic was told",
+            &["yyy..", "yyyyy"],
+            &[4, 5, 6],
         ),
         (
-            "the topic never whole",
-            vec![Box::new(|n| when(n != 5, gone()))],
-            vec![7, 8],
+            "in its place, and told elsewhere before",
+            &["...pp", "yyypp", "yyyyy"],
+            &[4, 5, 6],
         ),
         (
-            "the app given up",
-            vec![Box::new(|n| when(n < 7, gone()))],
-            vec![4, 5, 6],
+            "in its place, and given elsewhere after",
+            &["...pp", "...yy", "yyyyy"],
+            &[8],
         ),
+        ("the topic never whole", &["yxyyy"], &[7, 8]),
+        ("the app given up", &["yyyxx"], &[4, 5, 6]),
+        ("none is whole: what most is there", &["uyyuy"], &[5, 6]),
+        ("one fails, and there is no other", &["yuy.."], &[4, 6]),
         (
-            "none is whole: what most is there",
-            vec![Box::new(|n| when(n == 4 || n == 7, lost()))],
-            vec![7],
+            "it failed, and the other one comes whole",
+            &["yuy..", "yuyyy", "yyyyy"],
+            &[4, 6, 7, 8],
         ),
-    ];
-    for (case, passes, want) in cases {
+    ] {
         let dir = ok(tempfile::tempdir());
         let path = store(dir.path(), true);
         let mut w = ok(Writer::new(&path, "100", "-1001:8"));
-        for state in &passes {
-            ok(w.write(&look(state)));
+        for states in passes {
+            ok(w.write(&look(states)));
         }
-        let answers = || -> Vec<String> {
+        let answers = || -> Vec<u32> {
             let all = told(&path).into_iter();
-            all.filter(|t| t.ends_with(" answer")).collect()
+            let mut all: Vec<_> = (all)
+                .filter(|t| t.ends_with(" answer") || t.ends_with(":answer"))
+                .map(|t| ok(t[3..13].parse()))
+                .collect();
+            all.sort_unstable();
+            all
         };
-        let want: Vec<_> = want.iter().map(|n| format!("d-e{n:010} answer")).collect();
         assert_eq!(answers(), want, "{case}");
         let mut again = ok(Writer::new(&path, "100", "-1001:8"));
-        if let Some(state) = passes.last() {
-            ok(again.write(&look(state)));
-        }
+        ok(again.write(&look(passes[passes.len() - 1])));
         assert_eq!(answers(), want, "{case}, after a restart");
     }
 }

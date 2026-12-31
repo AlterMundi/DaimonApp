@@ -93,8 +93,9 @@ S28. what the being sends over Matrix (its signed echo, #1829): one row, whole
      restart; the message that waits still waits. One that the store refused,
      and then could not be read, is kept however old it is and comes later.
 S29. one answer given at two places, to a message of the app that was read late
-     and to one of the topic, each in pieces of its own: its rows are those of
-     one place, whole, also after a restart.
+     and to one of the topic, each in pieces of its own: the app has it once,
+     as one place has it, whole, by its rows or by a name; also where the second
+     place comes after the first has a piece, and after a restart.
 S26. (only with the earlier release's programs) a store where that column is:
      the earlier entry and the Gateway write and read on, the Gateway exports a
      topic, and this release goes on after them.
@@ -523,10 +524,66 @@ def cut_answer_in_the_app():
         assert whole(g, event) == text, whole(g, event)[-40:]
 
 
+SLOW = """#!/usr/bin/env python3
+import json, subprocess, sys, threading, time
+READS = %r
+worker = subprocess.Popen([%r, *sys.argv[1:]], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+lock = threading.Lock()
+
+
+def say(line):
+    with lock:
+        print(line, end='', flush=True)
+
+
+def asks():
+    for line in sys.stdin:
+        r = json.loads(line)
+        if READS and r.get('op') == 'steer':
+            say(json.dumps({'event': 'steer_read', 'attempt': r['input']['attempt']}) + chr(10))
+        worker.stdin.write(line)
+        worker.stdin.flush()
+    worker.stdin.close()
+
+
+threading.Thread(target=asks, daemon=True).start()
+held, ended = [], False
+for line in worker.stdout:
+    event = json.loads(line)['event']
+    if event == 'steered':
+        if ended:
+            threading.Timer(3, say, [line]).start()
+        else:
+            held.append(line)
+        continue
+    say(line)
+    if event == 'outcome':
+        ended = True
+        for line in held:
+            threading.Timer(3, say, [line]).start()
+"""
+
+
+def says_later(reads):
+    """The adapter, that says it took a message in three seconds after the end
+    of the turn; `reads`: that the model read it, at once."""
+    def made(root):
+        path = root / 'slow.py'
+        path.write_text(SLOW % (reads, str(pathlib.Path(sys.argv[2]).resolve())))
+        path.chmod(0o700)
+        return {'program': str(path), 'profile': 'words', 'args': []}
+    return made
+
+
 def at_two_places():
     words = {'program': str(pathlib.Path(sys.argv[2]).resolve()), 'profile': 'words', 'args': []}
-    for texts in ('Final~4500', 'First~4500+End'):
-        with Gateway() as g, rig(g, adapter=words) as x:
+    for texts, adapter, tail in (('Final~4500', words, None), ('First~4500+End', words, None),
+                                 # The app gets it once the topic has its first piece.
+                                 ('Final~4500', says_later(False), 7), ('Final', says_later(True), None)):
+        with Gateway() as g, rig(g, adapter=adapter) as x:
+            if tail:
+                x.bot.retry_after = tail
+                x.bot.limit_when = lambda method, body: method == 'sendMessage' and 300 < len(body.get('text', '')) < 500
             objective = f'Build it [fixture:texts={texts},slow=1800,linger=1800,steer_ack_late]'
             x.say(f'/goal {objective}', control={'command': '/goal', 'args': objective})
             turn = wait('a step of the goal', lambda: [t for t in x.observe()['turns'] if t['state'] == 'running'])[0]['id']
@@ -541,22 +598,23 @@ def at_two_places():
                 mine = [d for d in x.observe()['deliveries'] if d['kind'] == 'answer' and d['turn'] == turn]
                 return mine if {d['destination']['surface'] for d in mine} == {'web', 'telegram'} and all(
                     d['state']['state'] == 'published' for d in mine) else None
-            mine = wait('the answer at both', given, 60)
-            at = {s: ''.join(d['text'] for d in sorted(mine, key=lambda d: d['part']) if d['destination']['surface'] == s)
-                  for s in ('web', 'telegram')}
-            assert at['web'] == at['telegram'] and len(mine) > 2 * len(texts.split('+')), [(d['part'], len(d['text'])) for d in mine]
+            mine = sorted(wait('the answer at both', given, 60), key=lambda d: d['part'])
+            assert not tail or any(w['x_limited'] for w in x.bot.writes)
+            places = {s: [d for d in mine if d['destination']['surface'] == s] for s in ('web', 'telegram')}
+            text = {''.join(d['text'] for d in at) for at in places.values()}
+            assert len(text) == 1, [(d['part'], len(d['text'])) for d in mine]
             time.sleep(2)
 
-            def rows():
-                return [e['doc']['delivery'] for e in g.mine() if e['kind'] == 'reply'
-                        and e['doc']['kind'] == 'answer' and e['doc']['local_turn'] == turn]
-            first = rows()
-            whole_at = {tuple(d['id'] for d in sorted(mine, key=lambda d: d['part']) if d['destination']['surface'] == s)
-                        for s in ('web', 'telegram')}
-            assert tuple(first) in whole_at, (first, whole_at)
+            def told():
+                """What the app has as the answer: its own rows, and those that are named."""
+                mine = [e for e in g.mine() if e['source'] == 'core_deliveries' and e['doc'].get('local_turn') == turn]
+                return [e['doc'].get('answer') or e['doc']['delivery'] for e in mine
+                        if e['doc'].get('answer') or e['doc'].get('kind') == 'answer']
+            first = told()
+            assert first in [[d['id'] for d in at] for at in places.values()], (texts, first, places)
             x.restart()
             time.sleep(3)
-            assert rows() == first, (rows(), first)
+            assert told() == first, (told(), first)
 
 
 def beside_the_earlier_release():

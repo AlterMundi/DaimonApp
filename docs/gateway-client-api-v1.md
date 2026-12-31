@@ -391,8 +391,10 @@ readers are not switched yet.
   the answer from there on, as one with `kind: "answer"` that came at that moment.
   Where the answer has a message of its own, it is a `reply` with
   `kind: "answer"`, also if the same words are there as said on the way: then
-  they are shown twice, and only that one is the answer. An answer that was given
-  at two places of the conversation comes once, as one of them has it. A `progress` reply that
+  they are shown twice, and only that one is the answer. An answer comes
+  when all its pieces were acknowledged, and once: where it was given at two
+  places of the conversation, as one of them has it. Only after a delivery that
+  failed can a part of it come first, and then the whole. A `progress` reply that
   no `status` names is, so far, only what was said on the way; nothing follows
   from it about the turn. An earlier release wrote neither for an answer whose
   words were there, and those of before the first start of this one stay so.

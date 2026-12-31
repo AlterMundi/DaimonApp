@@ -157,9 +157,12 @@ pub(crate) struct Row {
 pub(crate) enum Only {
     #[default]
     Always,
-    /// Not if one of these is there: the same answer, at another place, or its
-    /// words as an earlier release left them.
+    /// Not if one of these is there: the words of an answer, as an earlier
+    /// release left them.
     Without(Vec<String>),
+    /// Not if one of these was told as the answer: it is the same one, at
+    /// another place.
+    First(Vec<String>),
     /// Not if the Gateway already shows this message of the app here, as it
     /// does with what was said by voice.
     Unless(String),
@@ -487,12 +490,12 @@ fn seen_at(d: &Delivery) -> Option<u64> {
     }
 }
 
-/// How an answer that was given at more than one place is told: once, whole, as
-/// one place has it. Each place splits it in its own way, and a message read
-/// late gets it again where it was written. Of each of its deliveries, those
-/// that keep it out where one is there; none, if it is not told now. An answer
-/// at one place alone is not here.
-fn copies<'a>(all: impl Iterator<Item = &'a Delivery>) -> HashMap<&'a str, Option<Vec<String>>> {
+/// How the answer of a turn is told: once, whole, as one place has it. Each
+/// place splits it in its own way, and a message that was read late gets it
+/// again where it was written, also after the other one was told. Of each of its
+/// deliveries, those of the other places: where one of them was told as the
+/// answer, this one is not. None, if it is not told now.
+fn told_as<'a>(all: impl Iterator<Item = &'a Delivery>) -> HashMap<&'a str, Option<Vec<String>>> {
     let mut turns: HashMap<&TurnId, Vec<Vec<&Delivery>>> = HashMap::new();
     for d in all.filter(|d| d.kind == DeliveryKind::Answer && d.late.is_none()) {
         let Some(turn) = &d.turn else { continue };
@@ -511,50 +514,52 @@ fn copies<'a>(all: impl Iterator<Item = &'a Delivery>) -> HashMap<&'a str, Optio
     let whole = |at: &[&Delivery]| {
         at.iter().all(|d| seen_at(d).is_some()) && at.iter().map(|d| d.part).eq(0..at[0].parts)
     };
-    // Nothing of it waits for a person, nor was given up.
-    let comes = |at: &[&Delivery]| {
-        let open = |d: &&Delivery| {
-            let waits = matches!(
+    // Some of it waits for a person, or was given up.
+    let fails = |at: &[&Delivery]| {
+        let waits = |d: &Delivery| {
+            matches!(
                 d.state,
                 DeliveryState::Pending | DeliveryState::Sending { .. }
-            );
-            waits || seen_at(d).is_some()
+            )
         };
-        at.iter().all(open)
+        at.iter().any(|d| !waits(d) && seen_at(d).is_none())
     };
     let there = |at: &[&Delivery]| -> usize {
         let seen = at.iter().filter(|d| seen_at(d).is_some());
         seen.map(|d| d.text.chars().count()).sum()
     };
     let mut out = HashMap::new();
-    for mut places in turns.into_values().filter(|places| places.len() > 1) {
+    for mut places in turns.into_values() {
         for at in &mut places {
             at.sort_by_key(|d| d.part);
         }
-        let said: Vec<_> = places.iter().map(|at| words(at)).collect();
+        let said: Vec<_> = match places.len() {
+            1 => vec![String::new()],
+            _ => places.iter().map(|at| words(at)).collect(),
+        };
         for (n, at) in places.iter().enumerate() {
             let same: Vec<usize> = (0..places.len()).filter(|m| said[*m] == said[n]).collect();
-            if same.len() == 1 {
-                continue;
-            }
-            let ends: Vec<usize> = (same.iter().copied())
-                .filter(|m| whole(&places[*m]))
-                .collect();
             let told = if whole(at) {
-                let others = ends.iter().filter(|m| **m != n);
+                // One that fails keeps this one out no more: it lacks words.
                 Some(
-                    others
-                        .flat_map(|m| places[*m].iter().map(|d| d.id.0.clone()))
+                    same.iter()
+                        .filter(|m| !fails(&places[**m]))
+                        .copied()
                         .collect(),
                 )
-            } else if !ends.is_empty() || same.iter().any(|m| comes(&places[*m])) {
-                None
-            } else {
-                // None is whole and none will be: the one that has most of it.
+            } else if same.iter().all(|m| fails(&places[*m])) {
+                // None is whole, nor will be by itself: the one with most of it.
                 let most = same.iter().rev().max_by_key(|m| there(&places[**m]));
-                (most == Some(&n)).then(Vec::new)
+                (most == Some(&n)).then(|| same.clone())
+            } else {
+                None
             };
-            out.extend(at.iter().map(|d| (d.id.0.as_str(), told.clone())));
+            let others = told.map(|told: Vec<usize>| {
+                let others = told.into_iter().filter(|m| *m != n);
+                let ids = others.flat_map(|m| places[m].iter().map(|d| d.id.0.clone()));
+                ids.collect::<Vec<_>>()
+            });
+            out.extend(at.iter().map(|d| (d.id.0.as_str(), others.clone())));
         }
     }
     out
@@ -762,7 +767,7 @@ pub(crate) fn rows(
     let shown = |d: &Delivery| {
         d.destination.shows(home) && visible_to(&d.audience, human) && made_here(&d.id.0, space)
     };
-    let copies = copies(obs.deliveries.iter().filter(|d| shown(d)));
+    let told_as = told_as(obs.deliveries.iter().filter(|d| shown(d)));
     for d in &obs.deliveries {
         let running = |t: &daimon_core::ids::TurnId| {
             obs.turns
@@ -788,7 +793,7 @@ pub(crate) fn rows(
                 *last = at.max(*last);
             }
         }
-        let Some(others_have) = copies
+        let Some(others_have) = told_as
             .get(d.id.0.as_str())
             .cloned()
             .unwrap_or(Some(Vec::new()))
@@ -831,7 +836,7 @@ pub(crate) fn rows(
             only: if others_have.is_empty() {
                 Only::Always
             } else {
-                Only::Without(others_have.clone())
+                Only::First(others_have.clone())
             },
         });
         if kind == "answer" && is_last(&obs.deliveries, d) {
@@ -1179,10 +1184,17 @@ impl Writer {
                             |x| x.get::<_, bool>(0),
                         )
                         .map_err(failed)?,
+                    Only::First(others) => {
+                        let mut none = true;
+                        for id in others {
+                            none &= !is_answer(&tx, &scope, id).map_err(failed)?;
+                        }
+                        none
+                    }
                     Only::Proves(local, others) => {
                         let mut none = true;
-                        for key in others {
-                            none &= !has(key)?;
+                        for id in others {
+                            none &= !is_answer(&tx, &scope, id).map_err(failed)?;
                         }
                         let was: Option<String> = there
                             .query_row(params![r.source, format!("{scope}{local}"), "reply"], |x| {
@@ -1271,6 +1283,20 @@ impl Writer {
         }
         Ok(Some(done))
     }
+}
+
+/// Whether the app has this delivery as the answer: by its own row, or by the
+/// status that names the one that was said on the way.
+fn is_answer(tx: &Connection, scope: &str, id: &str) -> rusqlite::Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM integrator_stream
+         WHERE source='core_deliveries' AND source_key=?1 AND kind='reply'
+         AND json_extract(doc,'$.kind')='answer')
+         OR EXISTS(SELECT 1 FROM integrator_stream
+         WHERE source='core_deliveries' AND source_key=?2 AND kind='status')",
+        params![format!("{scope}{id}"), format!("{scope}{id}:answer")],
+        |x| x.get(0),
+    )
 }
 
 /// Writes the whole text of a row that cuts it, in the row itself.
