@@ -360,6 +360,11 @@ const LAST_LINES_MS: u64 = 2_000;
 /// How many messages of earlier turns are remembered.
 const PAST: usize = 256;
 
+/// Whether Claude says it of its session, and not of a subagent.
+fn of_session(v: &Value) -> bool {
+    v["parent_tool_use_id"].is_null() && v["agent_id"].is_null()
+}
+
 impl Sdk {
     /// Starts Claude, and records where its arguments put the standing text
     /// once Claude answered the start (its `initialize`), refused included.
@@ -1511,11 +1516,7 @@ impl Sdk {
             // What Claude does while it says nothing: it compacts, asks its
             // model, or neither. Only the first is told, and its end where
             // no compaction came of it. A subagent's own is not the session's.
-            "system"
-                if v["subtype"] == "status"
-                    && v["parent_tool_use_id"].is_null()
-                    && v["agent_id"].is_null() =>
-            {
+            "system" if v["subtype"] == "status" && of_session(v) => {
                 let now = v["status"] == "compacting";
                 if now != std::mem::replace(&mut self.compacts, now) {
                     out.push(Native::Compacting(now));
@@ -1523,8 +1524,8 @@ impl Sdk {
             }
             // Claude compacted its context (auto or /compact): what the
             // summary lost goes with the next prompt (#1802), unless its
-            // hooks asked for it already.
-            "system" if v["subtype"] == "compact_boundary" => {
+            // hooks asked for it already. A subagent's own is not the session's.
+            "system" if v["subtype"] == "compact_boundary" && of_session(v) => {
                 self.compacts = false;
                 self.restore_over();
                 if !std::mem::take(&mut self.hooked) {
