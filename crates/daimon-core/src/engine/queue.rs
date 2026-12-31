@@ -632,6 +632,7 @@ impl Core {
             }
             s.state = SessionState::Fenced { reason };
             self.put_session(s);
+            self.unsettled_by(sid);
             self.emit(EventKind::SessionState {
                 session: sid.clone(),
                 state: "fenced".into(),

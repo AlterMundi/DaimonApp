@@ -182,6 +182,8 @@ fn only_what_is_for_everyone_and_of_the_paired_person_is_copied() {
     assert!(!copied(&all, json!({"speaks_to": "another"})));
     assert!(!copied(&all, json!({"speaks_to": "unknown"})));
     assert!(!copied(&all, json!({})), "of an earlier release");
+    let late = json!({"speaks_to": "paired", "late": "l1"});
+    assert!(!copied(&all, late), "after its turn");
     let pending = json!({"speaks_to": "paired", "state": {"state": "pending"}});
     assert!(matches!(
         verdict(&core, &delivery(&all, pending)),

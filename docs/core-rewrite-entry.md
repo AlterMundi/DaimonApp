@@ -2688,23 +2688,29 @@ under that message.
   core's own notices about either, and about the conversation itself (its goal, a
   Stop), which the core says only where a person wrote last. An answer is copied
   by where it went, so one that a worker's end opened is too. Not a text written on the way to an
-  answer, nothing for one person alone and no answer to a command. Of a
+  answer, nothing for one person alone and no answer to a command. A text that
+  comes after its turn is only in the client where the turn was answered. Of a
   recording, its words.
 - **Whose.** A message is the paired person's by the identifier they have on its
   client, and `Core::wrote_paired` is the one that says so: the same identifier
   on another client may be somebody else. Whom an answer speaks to is decided
   where it is made and written with it (`speaks_to` of the delivery): `paired`,
   `another` or `unknown`. It is of the messages it answers; of a goal's step,
-  fixed as the step begins, that of the turn before it, which its late texts
-  keep; and of a notice about the conversation, or a message of the core to it,
+  fixed as the step begins, that of the turn before it; and of a notice about the conversation, or a message of the core to it,
   that of the message which gives it its place. Only `paired` is copied. A record
   of an earlier release does not say it, so it is not copied; an earlier release
   reads a record that does.
-- **When.** Once our side published it for the app (`Core::given`), whether or
-  not a device fetched it: with the app closed, Telegram has it. That is no proof
-  of receipt: an uncertain delivery counts too, which the app may not have. A
-  late text that a
-  Stop or a pause holds has no copy until it is released.
+- **When.** Once our side published it for the app, whether or not a device
+  fetched it: with the app closed, Telegram has it. That is no proof of receipt:
+  an uncertain delivery counts too, which the app may not have.
+- **Decided once.** A message may be sent into a turn that runs, and its harness
+  say only after the answer that it took it: then the answer speaks to that one
+  too. While that is not known (`Core::may_answer_more`), the answer and its
+  files wait, and what comes after them, in order; the app has them already.
+  That ends as the attempt does: the harness says it, or the worker that comes
+  after it. Where nobody can say it, because that one knows nothing, or the
+  session does not open or was replaced, the delivery is written as `unknown` and
+  is not copied, whoever wrote.
 - **As they wrote it.** Under a heading in bold, their words go with no format
   read in them. Only the lines that the door wrote before them, of where they
   marked a picture, are not shown: their length is in the original's envelope.

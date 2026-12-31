@@ -3434,20 +3434,6 @@ impl Core {
         self.state.deliveries.values()
     }
 
-    /// Whether the surface a delivery is for is done with it: it was given
-    /// it, or may have been (an uncertain one: no proof of receipt), and nothing
-    /// holds it. A late text of a stopped
-    /// or paused conversation is not, whatever became of it, as in
-    /// [`Core::pending_deliveries`].
-    #[must_use]
-    pub fn given(&self, d: &Delivery) -> bool {
-        let owed = matches!(
-            d.state,
-            DeliveryState::Pending | DeliveryState::Sending { .. }
-        );
-        !owed && !self.late_text_waits(d)
-    }
-
     /// Whether a turn has not ended: what it said may still prove to be its
     /// answer.
     #[must_use]

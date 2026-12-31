@@ -48,7 +48,7 @@
 //! | `slow_interrupt=MS` | confirm an interrupt only after MS |
 //! | `consulted_private=HUMAN` | the consulted side adds a part only HUMAN may see |
 //! | `private_only=HUMAN` | every part of the answer is restricted to HUMAN |
-//! | `steer_ack_late` | acknowledge incorporated steers only after the outcome |
+//! | `steer_ack_late` / `steer_ack_late=MS` | acknowledge incorporated steers only after the outcome, MS later |
 //! | `typed` | with `texts`: while the next one is awaited, send its first half as a draft |
 //! | `draft=TEXT` | send TEXT as a draft (progress) when the turn starts |
 //! | `background=MS` | report a background task of the harness as the turn ends, which ends (and is recorded as ended) MS later |
@@ -137,7 +137,7 @@ struct Directives {
     tool_steps: bool,
     step_delay_ms: Option<u64>,
     finish_after: Option<u32>,
-    steer_ack_late: bool,
+    steer_ack_late: Option<u64>,
     draft: Option<String>,
     texts: Vec<String>,
     typed: bool,
@@ -237,7 +237,7 @@ fn parse(text: &str) -> Directives {
                 "slow_interrupt" => d.slow_interrupt_ms = value.parse().ok(),
                 "consulted_private" => d.consulted_private = Some(value),
                 "private_only" => d.private_only = Some(value),
-                "steer_ack_late" => d.steer_ack_late = true,
+                "steer_ack_late" => d.steer_ack_late = Some(value.parse().unwrap_or(0)),
                 "draft" => d.draft = Some(filled(&value)),
                 "texts" => d.texts = value.split('+').map(filled).collect(),
                 "typed" => d.typed = true,
@@ -497,6 +497,8 @@ enum Timer {
     Background(String),
     /// Text of a turn's work, after it.
     Late(TurnId, String),
+    /// The acknowledgement of a steer.
+    Steered(AttemptId),
 }
 
 pub struct Fixture {
@@ -660,6 +662,11 @@ impl Fixture {
                         turn: Some(turn),
                         text,
                     }),
+                    Timer::Steered(attempt) => Self::emit(&AdapterEvent::Steered {
+                        attempt,
+                        ack: SteerAck::Incorporated,
+                        unread: false,
+                    }),
                     Timer::Background(task) => {
                         self.record.background_ended.push(task.clone());
                         self.persist();
@@ -816,6 +823,8 @@ impl Fixture {
                         slow_ms,
                         hold,
                         late,
+                        steer_ack_late,
+                        file,
                         ..
                     } = parse(&self.goal.objective);
                     self.current = Some(Current {
@@ -826,6 +835,8 @@ impl Fixture {
                             slow_ms,
                             hold,
                             late,
+                            steer_ack_late,
+                            file,
                             ..Directives::default()
                         },
                         committed: true,
@@ -1381,8 +1392,8 @@ impl Fixture {
         if c.directives.steer_drop {
             return; // the harness loses it: no record, no acknowledgement
         }
-        let silent = c.directives.steer_silent || c.directives.steer_ack_late;
-        if c.directives.steer_ack_late {
+        let silent = c.directives.steer_silent || c.directives.steer_ack_late.is_some();
+        if c.directives.steer_ack_late.is_some() {
             c.late_acks.push(input.attempt.clone());
         }
         c.steered.push(input.clone());
@@ -1647,6 +1658,7 @@ impl Fixture {
         let external = c.directives.external.clone();
         let hook_delay = c.directives.hook_delay_ms;
         let late_acks = c.late_acks.clone();
+        let ack_after = c.directives.steer_ack_late.unwrap_or(0);
         self.subagent |= c.directives.subagent;
         if let Some(ms) = c.directives.background_ms {
             // Started by the turn, it goes on after it (#1846): reported as
@@ -1696,6 +1708,11 @@ impl Fixture {
             stopped_early: None,
         });
         for attempt in late_acks {
+            if ack_after > 0 {
+                let at = Instant::now() + Duration::from_millis(ack_after);
+                self.timers.push((at, Timer::Steered(attempt)));
+                continue;
+            }
             Self::emit(&AdapterEvent::Steered {
                 attempt,
                 ack: SteerAck::Incorporated,
