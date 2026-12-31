@@ -194,6 +194,22 @@ fn it_is_sent_once_when_all_of_its_conditions_hold_with_no_turn_of_the_asker() {
     assert_eq!((asked_c2(&s), told(&s).len()), (1, 0));
 }
 
+/// A request asked for after its mark was written waited until it expired:
+/// the file was looked at as one that has to change.
+#[test]
+fn a_mark_that_is_there_before_the_call_counts() {
+    let (mut s, one, _, turn) = sim(Store::memory().unwrap());
+    hold(&mut s, &one, &turn, "c2", vec![mark()]);
+    s.advance(0);
+    let (_, _, watch) = s.watches.last().expect("the mark is looked at");
+    let Watch::File { since, .. } = watch else {
+        panic!("{watch:?}");
+    };
+    assert_eq!(since.0, 0, "no matter when it was written");
+    look(&mut s, true);
+    assert_eq!(asked_c2(&s), 1);
+}
+
 #[test]
 fn one_for_a_conversation_outside_is_the_entrys_to_publish_only_once_it_is_sent() {
     let (mut s, one, _, turn) = sim(Store::memory().unwrap());
