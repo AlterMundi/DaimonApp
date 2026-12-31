@@ -2023,6 +2023,22 @@ fn a_blocked_commission_is_shown_once() {
     assert_eq!(shown(&s, "Blocked: commission"), 2);
 }
 
+/// What was asked of another conversation and is blocked there is listed, and
+/// does not say that the topic waits for the person: nothing is asked of them.
+#[test]
+fn what_is_blocked_between_conversations_does_not_wait_for_the_person() {
+    let (mut s, asker, _, id) = asked();
+    let waits = |s: &Sim| s.core.topic_status(&c("c1")).unwrap().waiting_for_human;
+    report(&mut s, &asker, None, &id, ReportState::Blocked, "a machine");
+    assert_eq!(s.core.blocked_commissions(&c("c1")).len(), 1);
+    assert!(!waits(&s));
+    s.say("c1", "go on");
+    let (turn, _) = s.start(&asker);
+    for_person(&mut s, &asker, &turn, "pay the domain", "it expires");
+    assert_eq!(s.core.blocked_commissions(&c("c1")).len(), 2);
+    assert!(waits(&s));
+}
+
 /// The documents of an earlier release open as they are, and are rewritten as
 /// they were: the new fields are absent until they are used.
 #[test]
@@ -2035,8 +2051,8 @@ fn earlier_documents_open_unchanged() {
     let _: fn(Store, daimon_core::CoreConfig, Timestamp) -> Result<Core, _> = Core::open;
 }
 
-/// `topic_status` reads indexed queue counts, human wait (same rule as
-/// `/pending`), and indexed latest exchange without scanning history.
+/// `topic_status` reads indexed queue counts, human wait (what was opened for
+/// the person), and indexed latest exchange without scanning history.
 #[test]
 fn topic_status_tracks_indexed_queue_exchange_and_pending() {
     let mut s = Sim::new();

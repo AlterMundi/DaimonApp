@@ -454,6 +454,11 @@ impl Core {
             .collect()
     }
 
+    /// Whether something that was opened for the person is open there.
+    pub(crate) fn waits_for_person(&self, conv: &ConversationId) -> bool {
+        self.blocked(conv).into_iter().any(for_person)
+    }
+
     fn blocked(&self, conv: &ConversationId) -> Vec<&Consultation> {
         // What one kept for a project needs of the person is asked here too.
         let at = self.family(conv);
