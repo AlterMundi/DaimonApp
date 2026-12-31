@@ -532,6 +532,16 @@ class Receiver:
             db.execute('UPDATE attempts SET state=?,updated=? WHERE delivery_id=?',
                        ('receipted', int(time.time()), delivery_id))
 
+    def takes_withheld(self):
+        """Whether the service's contract offers `withheld`. One before revision 1.1 has no
+        such route; any other error propagates before a claim, like a failed service call."""
+        try:
+            return 'withheld' in self.client.call('GET', '/v1/contract', 'Contract')['receipt_outcomes']
+        except AlertsUnavailable as error:
+            if str(error) != 'not_found':
+                raise
+            return False
+
     def reconcile(self):
         with self.database() as db:
             rows = db.execute("SELECT * FROM attempts WHERE receipt IS NOT NULL AND state!='receipted' LIMIT 10").fetchall()
@@ -659,6 +669,10 @@ class Receiver:
             elif current['processing_state'] == 'resolved':
                 # Resolved with work not confirmed safe: the open notice carries that loss.
                 value = {**value, 'work_preserved': False}
+        # Asked before any local or service claim, so a failure here strands nothing.
+        unsent = {'outcome': 'failed'}
+        if withhold and self.takes_withheld():
+            unsent = {'outcome': 'withheld', 'withheld_reason': withhold}
         with self.database() as db:
             db.execute("DELETE FROM attempts WHERE state='receipted' AND updated<?", (int(time.time()) - 30 * 86400,))
             db.execute('DELETE FROM withheld WHERE delivery_id NOT IN (SELECT delivery_id FROM attempts)')
@@ -684,11 +698,11 @@ class Receiver:
         self.authorized()
         if self.closed.is_set():
             return
-        # A withheld notice is never sent: v1 records it as a final non-delivery
-        # (failed, no message reference); the journal keeps the actual reason.
+        # A withheld notice is never sent: it is a final `withheld` with its reason, or where the
+        # service does not offer that, `failed`. The journal keeps the reason either way.
         card = self.cards.pointer(value) if self.cards is not None and not withhold else None
         result = {'request_id': request_id,
-                  **({'outcome': 'failed'} if withhold
+                  **(unsent if withhold
                      else self.sender.send(value, card=card) if card else self.sender.send(value))}
         validate(result, 'ReceiptInput')
         with self.database() as db:

@@ -2,9 +2,9 @@
 
 Telecodex consumes `daimon-alerts/v1` from
 [AlterMundi/daimon-alerts](https://github.com/AlterMundi/daimon-alerts), pinned for
-qualification to `8a7d66977d2efdfc954f8a7fad2d499e01da6973`. The vendored schema
-is `dashboard/contracts/daimon-alerts-v1.json`, SHA256
-`d1a2f3773cfcbbbaccc98e9490647b0e35f0ad4233b235bce223058d06b58602`.
+qualification to `281576877cc778bc3eb051a3c002f5072c59946c` (contract revision 1.1). The
+vendored schema is `dashboard/contracts/daimon-alerts-v1.json`, SHA256
+`d2554157fd61715375dbf342dc723e310549183de8f9d18d5c803ec90f7b9be9`.
 Schema origin is that repository's MIT-licensed consumer contract. Keep the pin,
 schema and integration fixtures coherent when extending the protocol.
 
@@ -91,10 +91,17 @@ the incident simply leaves the human's Telegram notices and the Sessions view, a
 resolution reason stays in the service record and the daimon report. A notice not sent for these reasons is *withheld*:
 the receiver records the withholding intent before its claim, as for a send,
 and then a final non-delivery, so it can never
-be sent late or twice. v1 has no withheld outcome, so the service receipt is
-`failed` without a message reference; the local journal keeps the actual reason
+be sent late or twice. Where the service's `GET /v1/contract` offers `withheld`
+(revision 1.1), that is the outcome, with the reason as its `withheld_reason`, so what
+was held on purpose is not counted as a failed send. An earlier service answers 404
+there and gets `failed` without a message reference, as before. Any other error stops
+the tick with nothing claimed. Either way
+the local journal keeps the actual reason
 (`resolved_within_grace`, `already_resolved`, `daimon_handles`, `resolution_silent`), and
-Sessions shows it as `withheld`, not as a failed send.
+Sessions shows it as `withheld`, not as a failed send. Earlier `failed` receipts are
+not rewritten. An incident carries its deliveries, so a consumer with the schema of
+before cannot read one that has a `withheld`: every web that reads the same scope takes
+this version before the first one writes it, and none goes back.
 
 ## Questbook cards for the responsible human
 
