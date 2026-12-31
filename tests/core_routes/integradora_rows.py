@@ -111,7 +111,8 @@ def who_and_with_what():
                 ('Said aloud', 'Ada (your paired human, through DaimonApp web with Holodeck on a headset, authenticated by the gateway) (voice transcript)'),
                 ('A report changed', 'module:heartbeat')]:
             assert line(x, needle).startswith(frame), (needle, line(x, needle))
-        assert not x.texts('Here in the app') and x.texts('Seen the report'), 'answered on another surface'
+        # What was written in the app, and its answer, is in Telegram too.
+        wait('the answers of the app in the topic', lambda: x.texts('Here in the app') and x.texts('Here for the voice'), 60)
 
 
 def the_general_on_claude():
