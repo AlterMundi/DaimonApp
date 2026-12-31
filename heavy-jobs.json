@@ -1,0 +1,28 @@
+{"jobs": {
+  "core": {
+    "setup": "bash scripts/heavy_setup.sh rust-toolchain.toml",
+    "parts": [
+      {"name": "crates", "where": "colab", "minutes": 90, "fallback": false, "run": "/usr/bin/python3 -B scripts/heavy_jobs.py ci core"}
+    ]
+  },
+  "root": {
+    "setup": "bash scripts/heavy_setup.sh rust-toolchain.toml",
+    "parts": [
+      {"name": "tests", "where": "colab", "minutes": 90, "fallback": false, "run": "/usr/bin/python3 -B scripts/heavy_jobs.py ci text-check"}
+    ]
+  },
+  "journeys": {
+    "setup": "bash scripts/heavy_setup.sh rust-toolchain.toml",
+    "parts": [
+      {"name": "routes", "where": "colab", "minutes": 180, "fallback": false, "run": "/usr/bin/python3 -B scripts/heavy_jobs.py ci core-routes/journeys-old core-routes/parity-old core-routes/parity-new core-routes/kit-1 core-routes/rollback"},
+      {"name": "routes-new", "where": "colab", "minutes": 180, "fallback": false, "run": "/usr/bin/python3 -B scripts/heavy_jobs.py ci core-routes/journeys-new core-routes/kit-2 core-routes/soak core-routes/agent-sdk text-io-reverse-door"},
+      {"name": "entry", "where": "colab", "minutes": 180, "fallback": false, "run": "/usr/bin/python3 -B scripts/heavy_jobs.py ci text-io-production-entry text-io-topic-moves text-io-old-engine core-routes/stop-pool"}
+    ]
+  },
+  "script": {
+    "setup": "bash scripts/heavy_setup.sh rust-toolchain.toml",
+    "parts": [
+      {"name": "script", "where": "colab", "minutes": 180, "fallback": false, "run": "/usr/bin/python3 -B scripts/heavy_jobs.py script"}
+    ]
+  }
+}}
