@@ -1814,6 +1814,31 @@ fn heartbeat(config: &Config, p: &Value, text: &str) -> Item {
 /// conversation what it learned, through the owner socket entry point.
 pub(crate) const HARVEST: &str = "harvest";
 
+/// The one report of the being's day, which its memory (DMK) composes after the
+/// last sleep and brings through the owner socket entry point, once a day.
+const DAILY_REPORT: &str = "daily_report";
+
+/// The report of the day. `wake: false`: there is nothing to judge, and it is a
+/// notice in the conversation, with no turn. `wake: true`: the being judges what
+/// it brings, in a routine turn whose answer is shown in the conversation, as the
+/// heartbeat's. Who composes it knows which: without it, nothing is supposed.
+/// Not one of [`daimon_core::model::is_routine`]: this one is there to be read.
+fn daily_report(config: &Config, p: &Value, text: &str, dedup: String) -> Item {
+    let place = home(config, None);
+    match p["wake"].as_bool() {
+        None => Item::Refused("a daily report that does not say whether it wakes".into()),
+        Some(false) => Item::Tell(place, text.into()),
+        Some(true) => {
+            let author = Author::Module {
+                name: DAILY_REPORT.into(),
+            };
+            let mut report = incoming(config, author, Surface::Internal, text, place, dedup);
+            report.wake = WakeClass::Routine;
+            Item::Original(Box::new(report))
+        }
+    }
+}
+
 /// A return or routed instruction for the conversation, journaled under
 /// `dedup` (the key of an attention return whose payload names none).
 fn returned(config: &Config, entry: EntryPoint, p: &Value, dedup: &str) -> Item {
@@ -1828,12 +1853,15 @@ fn returned(config: &Config, entry: EntryPoint, p: &Value, dedup: &str) -> Item 
     let Some(instruction) = p["instruction"].as_str() else {
         // An attention return (alert, inbox, mailbox) or another module's,
         // attributed to the module that names itself, from a closed list:
-        // the core's alerts (#1824), and the owner's sleep harvest, only
-        // through the owner's own write path (the owner socket entry point:
-        // the flag store is the owner's file). Each is its own: one whose
-        // payload names no key keeps the journal's, never a shared one that
-        // would make later ones copies.
+        // the core's alerts (#1824), and the owner's sleep harvest and daily
+        // report, only through the owner's own write path (the owner socket
+        // entry point: the flag store is the owner's file). Each is its own:
+        // one whose payload names no key keeps the journal's, never a shared
+        // one that would make later ones copies.
         let dedup = p["dedup"].as_str().unwrap_or(dedup).into();
+        if p["module"] == DAILY_REPORT && entry == EntryPoint::OwnerSocket {
+            return daily_report(config, p, text, dedup);
+        }
         let module = match (p["module"].as_str(), entry) {
             (Some("alerts"), _) => "alerts",
             (Some(HARVEST), EntryPoint::OwnerSocket) => HARVEST,
