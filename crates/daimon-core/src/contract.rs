@@ -29,7 +29,7 @@ pub struct ContractVersion {
 /// The contract version this core implements.
 pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 1,
-    minor: 32,
+    minor: 33,
 };
 
 impl ContractVersion {
@@ -1414,6 +1414,16 @@ pub enum AdapterEvent {
         /// The turn that ran when it happened, if any.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         turn: Option<TurnId>,
+    },
+    /// The harness began to compact its context while the turn runs, or left
+    /// it without having compacted (1.33): the model says nothing meanwhile.
+    /// [`AdapterEvent::Compacted`] and the turn's end finish it too.
+    /// Optional: an adapter that cannot tell never sends it.
+    Compacting {
+        /// The turn that waits for it.
+        turn: TurnId,
+        /// Whether it compacts now.
+        now: bool,
     },
     /// The harness compacted and waits, before its model goes on, for what
     /// the core gives back (1.24): [`Request::Restore`]. An adapter that got

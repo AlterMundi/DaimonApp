@@ -33,7 +33,11 @@ use crate::{Config, Flag, call, now};
 
 /// What the Gateway is given for one delivery. A file travels as a file
 /// (its bytes staged beside the flag store by [`hand`]), never as its name.
-pub(crate) fn handed(config: &Config, d: &Delivery) -> GatewayDelivery {
+pub(crate) fn handed(
+    config: &Config,
+    d: &Delivery,
+    asked_by: Option<serde_json::Value>,
+) -> GatewayDelivery {
     GatewayDelivery {
         id: d.id.0.clone(),
         conversation: ConversationKey::new(&config.conversation.id),
@@ -44,6 +48,7 @@ pub(crate) fn handed(config: &Config, d: &Delivery) -> GatewayDelivery {
         part: d.part,
         parts: d.parts,
         receipt: None,
+        asked_by,
         file: d.file.as_ref().map(|f| GatewayFile {
             name: f.name.clone(),
             media_type: f.media_type.clone(),
@@ -70,7 +75,15 @@ pub(crate) enum Handed {
 /// Hands one delivery that is `sending` (or left so by a crash) to the
 /// Gateway: its file's bytes first, then the delivery, then its publication.
 fn hand(handle: &HostHandle, config: &Config, flag: &Flag, d: &Delivery) -> Handed {
-    let given = handed(config, d);
+    let home = config.conversation.id.clone();
+    let said = d.clone();
+    let Some(whose) = call(handle, move |core, _| {
+        // Only what a turn says can be of somebody else.
+        (said.turn.is_some()).then(|| crate::stream::asked_by(&core.observe(), &home, &said))
+    }) else {
+        return Handed::Transient;
+    };
+    let given = handed(config, d, whose.flatten());
     if let Some(file) = &d.file {
         let digest = file.digest.clone();
         let bytes = match call(handle, move |core, _| core.file(&digest)) {

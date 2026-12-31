@@ -153,7 +153,8 @@ text formats.
    without exercising its class proves nothing about it.
 6. **Unconditional.** The gate runs every journey on every pull request to
    the core, an adapter or a module, not only when CI's path filter selects
-   its job.
+   its job: once, when the pull request is ready for review. A draft has not
+   passed the gate, and cannot merge.
 
 | Id | Journey | Protects | Classes | Implemented today by (all in CI) |
 |---|---|---|---|---|
@@ -1023,7 +1024,7 @@ in `prepare`, `continue`, `restore` and the requests, `project_given`, the
 `project` call and an `open_failed` that says the session is `gone`; 1.31 who
 still has a session, in `open_failed`; 1.32 an input's `surface` may be the word
 of a client that the core does not name (lowercase letters, digits and hyphens,
-at most 32; #1787). 1.18 to 1.20 are of no release.
+at most 32; #1787); 1.33 `compacting`. 1.18 to 1.20 are of no release.
 
 ### Long requests of other conversations by reference (#1802)
 
@@ -1136,6 +1137,12 @@ call. The summary is the harness's, and it loses the live conversation with
 the human. The core holds the whole record, so it repairs what the summary
 lost:
 
+- An adapter that hears its harness begin to compact while a turn runs says
+  `compacting(turn, now)` (1.33): `now` false where it left it without having
+  compacted. `compacted` and the turn's end finish it too. The turn keeps when
+  (`Turn.compacting`), its status line says "Compacting", and the app's stream
+  has it. Claude says it of its automatic ones (`status`), Codex of each
+  and Muse of each (its item starts); Antigravity's SDK says only the end.
 - An adapter that sees a native compaction sends `compacted(turn?)`. The core
   marks the session (`Session.compacted`, durable).
 - The next prompt of the session, a submitted turn (`prepare.continuity`) or

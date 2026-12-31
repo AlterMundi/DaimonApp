@@ -163,6 +163,10 @@ class GoalRead(unittest.TestCase):
         self.write([status("a", met=False, sentinel=True), status("b", met=True)])
         self.assertEqual(self.read()["status"], "complete")  # Ended: no pause to rule out.
 
+    def test_the_goal_of_an_earlier_session_needs_no_console(self):
+        self.write([status("a", met=False, sentinel=True)])
+        self.assertEqual(goal_read.read(self.projects, SESSION, consoles=self.projects / 'none', earlier=True)["goal"]["status"], "active")
+
 
 if __name__ == "__main__":
     unittest.main()

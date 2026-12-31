@@ -1745,6 +1745,7 @@ fn carry_more(
             shared_turn: Vec::new(),
             handed: None,
             also_for: None,
+            set_off_by: None,
             answered_for: None,
             opened_at: opened,
             id: ConsultationId::new(format!("c-{id}")),

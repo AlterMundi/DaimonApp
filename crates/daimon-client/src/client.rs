@@ -39,7 +39,8 @@ pub struct Device {
     pub origin: String,
     /// The path it is served under.
     pub prefix: String,
-    /// When the grant ends, in seconds since 1970.
+    /// What the Gateway said of its end when it was given, in seconds since 1970; 0: it
+    /// has none. It decides nothing: an access ended when the Gateway says so.
     pub expires: i64,
     authorization: String,
     csrf: String,
@@ -106,6 +107,15 @@ pub enum Error {
     /// Nothing is known now; the same read may be asked again.
     #[error("unavailable: {0}")]
     Unavailable(String),
+    /// The voice that reads cannot now, and there is another one. It never reads
+    /// by itself: only when the person asks for it.
+    #[error("the voice is not available: {detail}")]
+    NoVoice {
+        /// What happened.
+        detail: String,
+        /// The other one, to give to [`Client::listen`].
+        backup: String,
+    },
 }
 
 /// One paired conversation, read and written with a device grant.
@@ -333,27 +343,44 @@ impl Client {
 
     /// `speech.read`: a part of a text of the stream read aloud, from an offset
     /// that starts at 0 and that each part gives for the next one. `whole` is the
-    /// text as it is seen, which says that it is still the same.
-    pub async fn listen(&self, seq: i64, whole: &str, offset: u64) -> Result<Spoken, Error> {
+    /// text as it is seen, which says that it is still the same. `voice` is the one
+    /// that [`Error::NoVoice`] named and the person asked for; without it, reads the
+    /// one that they have chosen.
+    pub async fn listen(
+        &self,
+        seq: i64,
+        whole: &str,
+        offset: u64,
+        voice: Option<&str>,
+    ) -> Result<Spoken, Error> {
         let lost = |e: reqwest::Error| Error::Unavailable(e.without_url().to_string());
-        let request = self.act("/speech").timeout(SPEECH_DEADLINE).json(&json!({
+        let mut body = json!({
             "source": format!("stream:{seq}"),
             "revision": format!("{:x}", Sha256::digest(whole)),
             "offset": offset,
-        }));
+        });
+        if let Some(voice) = voice {
+            body["speech_provider"] = json!(voice);
+        }
+        let request = self.act("/speech").timeout(SPEECH_DEADLINE).json(&body);
         let response = request.send().await.map_err(lost)?;
         let status = response.status();
         if !status.is_success() {
             let body = response.bytes().await.unwrap_or_default();
-            return Err(failure(
-                status,
-                serde_json::from_slice(&body).unwrap_or_default(),
-            ));
+            let mut body: v1::Failure = serde_json::from_slice(&body).unwrap_or_default();
+            let other = body.backup_provider.take();
+            let other = other.filter(|_| body.backup_available == Some(true));
+            return Err(match (failure(status, body), other) {
+                (Error::Unavailable(detail), Some(backup)) => Error::NoVoice { detail, backup },
+                (error, _) => error,
+            });
         }
         let next = response.headers().get("x-presentation-next-offset");
         let next = next.and_then(|n| n.to_str().ok()?.parse().ok());
+        let voice = response.headers().get("x-speech-provider");
+        let voice = voice.and_then(|v| Some(v.to_str().ok()?.to_owned()));
         let audio = response.bytes().await.map_err(lost)?.to_vec();
-        Ok(Spoken { audio, next })
+        Ok(Spoken { audio, next, voice })
     }
 
     /// `original.receipt`: where one original stands.
@@ -406,6 +433,8 @@ pub struct Spoken {
     pub audio: Vec<u8>,
     /// Where the next part starts. None: this was the last.
     pub next: Option<u64>,
+    /// Who read it, as the Gateway names them.
+    pub voice: Option<String>,
 }
 
 impl fmt::Debug for Spoken {
@@ -413,6 +442,7 @@ impl fmt::Debug for Spoken {
         f.debug_struct("Spoken")
             .field("bytes", &self.audio.len())
             .field("next", &self.next)
+            .field("voice", &self.voice)
             .finish()
     }
 }

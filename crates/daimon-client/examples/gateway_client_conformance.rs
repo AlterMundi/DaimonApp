@@ -38,6 +38,7 @@ fn told<T: serde::Serialize>(answer: Result<T, Error>) -> Value {
         Error::Unsent(_) => "unsent",
         Error::Refused(_) => "refused",
         Error::Unavailable(_) => "unavailable",
+        Error::NoVoice { .. } => "no_voice",
     };
     json!({"ok": true, "error": word, "detail": error.to_string()})
 }

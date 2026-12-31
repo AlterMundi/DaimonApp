@@ -17,7 +17,7 @@
 //! and retry them as before; the retry is accepted here only once this
 //! engine owns the conversation again and took the journal item itself.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -112,7 +112,51 @@ pub struct EngineFlagConfig {
     /// there that could serve does not read a pause (`installed::GlobalStop`).
     #[serde(default)]
     pub global_stop: Option<PathBuf>,
+    /// The conversations that nobody can move (`CHAT:OLD` = `CHAT:NEW`): what a
+    /// person writes in one is answered, by this Gateway, with that nobody
+    /// answers there. NEW is a note for whoever reads this file: nothing reads
+    /// it. Whoever moves the others (`scripts/topic/move_topic.py`) reads this
+    /// too and leaves them. With the old engine on, only where the session of
+    /// one is not there. A Gateway from before this refuses to start with it.
+    #[serde(default)]
+    pub goes_on: BTreeMap<String, String>,
 }
+
+/// The conversations of `goes_on`, as they are written everywhere else.
+fn goes_on(config: &EngineFlagConfig) -> Result<BTreeSet<String>> {
+    let topic = |name: &String| {
+        name.split_once(':')
+            .and_then(|(chat, thread)| {
+                Some(SessionKey {
+                    chat_id: chat.parse().ok()?,
+                    thread_id: thread.parse().ok()?,
+                })
+            })
+            .is_some_and(|k| k.thread_id > 0 && key(k).as_str() == name)
+    };
+    for name in config.goes_on.keys() {
+        anyhow::ensure!(
+            topic(name),
+            "[engine_flag] goes_on: {name} is not CHAT:THREAD of a Topic"
+        );
+    }
+    Ok(config.goes_on.keys().cloned().collect())
+}
+
+/// What became of a notice that is not recorded yet, in this process.
+#[derive(Default)]
+struct Offered {
+    /// Telegram has it: only its record is missing.
+    taken: bool,
+    /// How many times Telegram did not take it.
+    refused: u32,
+    /// Not before this.
+    again: Option<Instant>,
+}
+
+/// A notice that Telegram did not take so many times is offered no more until
+/// this starts again.
+const OFFERS: u32 = 3;
 
 /// What the new engine's door did with a request of this engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,7 +188,7 @@ pub(crate) enum Route {
 pub(crate) struct EngineFlag {
     store: Option<Mutex<FlagStore>>,
     /// Opted-in conversations (`EngineFlagConfig::topics`).
-    topics: std::collections::BTreeSet<String>,
+    topics: BTreeSet<String>,
     /// `EngineFlagConfig::cross_engine`.
     cross_engine: bool,
     /// `EngineFlagConfig::doors`.
@@ -158,11 +202,15 @@ pub(crate) struct EngineFlag {
     off: bool,
     /// `EngineFlagConfig::global_stop`.
     global_stop: GlobalStop,
+    /// `EngineFlagConfig::goes_on`.
+    goes_on: BTreeSet<String>,
+    /// The notices that nobody answers which are not recorded yet, by their id.
+    not_told: Mutex<BTreeMap<String, Offered>>,
     /// The instructions this process sent through a door. A restart sends
     /// the open ones once more, and the door finds the same originals.
     handed: Mutex<BTreeMap<String, (Handed, Instant)>>,
     /// Those that crossed with their Topic and whose wait ended with no word.
-    overdue: Mutex<std::collections::BTreeSet<String>>,
+    overdue: Mutex<BTreeSet<String>>,
     /// Since when this process sees each request of the new engine wait as
     /// it does ([`EngineFlag::waits_since`]).
     waits: Mutex<BTreeMap<String, (String, Instant)>>,
@@ -218,13 +266,15 @@ impl EngineFlag {
     pub(crate) fn disabled() -> Self {
         Self {
             store: None,
-            topics: std::collections::BTreeSet::new(),
+            topics: BTreeSet::new(),
             cross_engine: false,
             doors: BTreeMap::new(),
             new_topic_door: None,
             path: None,
             off: false,
             global_stop: GlobalStop::Off,
+            goes_on: BTreeSet::new(),
+            not_told: Mutex::default(),
             handed: Mutex::default(),
             overdue: Mutex::default(),
             waits: Mutex::default(),
@@ -245,6 +295,7 @@ impl EngineFlag {
                 .is_none_or(|door| door.starts_with('/') && door.contains("{thread}")),
             "[engine_flag] new_topic_door is an absolute path with {{thread}}"
         );
+        let goes_on = goes_on(config)?;
         let mut store =
             FlagStore::open(&config.store).context("Could not open the engine flag store")?;
         // This process starts: the handlers of an earlier one are gone and
@@ -261,6 +312,8 @@ impl EngineFlag {
             path: Some(config.store.clone()),
             off: config.old_engine_off,
             global_stop: GlobalStop::asked(config.global_stop.as_deref()),
+            goes_on,
+            not_told: Mutex::default(),
             handed: Mutex::default(),
             overdue: Mutex::default(),
             waits: Mutex::default(),
@@ -299,6 +352,89 @@ impl EngineFlag {
     /// what arrives for it waits, and the person is told so.
     pub(crate) fn asleep(&self, k: SessionKey) -> Result<bool> {
         Ok(self.off && !self.foreign(k)?)
+    }
+
+    /// Whether a conversation of this engine stays with it: by `goes_on`, or
+    /// because whoever moves the others says so. Never one that the new engine
+    /// has, or that moves now.
+    pub(crate) fn stays(&self, k: SessionKey) -> Result<bool> {
+        let id = key(k);
+        let said = (self.with(|s| s.stays())?).unwrap_or_default();
+        Ok(
+            (self.goes_on.contains(id.as_str()) || said.iter().any(|one| one == id.as_str()))
+                && !self.foreign(k)?
+                && !self.handover_in_progress(k)?,
+        )
+    }
+
+    /// The conversations that stay with this engine while it is switched off,
+    /// or could: [`EngineFlag::stays`] says of each.
+    pub(crate) fn all_that_stay(&self) -> Result<BTreeSet<String>> {
+        if !self.off {
+            return Ok(Default::default());
+        }
+        let said = (self.with(|s| s.stays())?).unwrap_or_default();
+        Ok(self.goes_on.iter().cloned().chain(said).collect())
+    }
+
+    /// Whether nobody answers there now, nor will: it stays, and this engine is
+    /// switched off.
+    pub(crate) fn nobody_answers(&self, k: SessionKey) -> Result<bool> {
+        Ok(self.asleep(k)? && self.stays(k)?)
+    }
+
+    /// What this person sent there and nobody took
+    /// ([`FlagStore::untold`]).
+    pub(crate) fn untold(&self, k: SessionKey, human: i64) -> Result<Vec<JournalEntry>> {
+        Ok(self.with(|s| s.untold(&key(k), human))?.unwrap_or_default())
+    }
+
+    /// Closes one, once they were told at `address` ([`FlagStore::close_told`]).
+    pub(crate) fn close_told(
+        &self,
+        k: SessionKey,
+        human: i64,
+        seq: u64,
+        address: &str,
+    ) -> Result<()> {
+        self.with(|s| s.close_told(&key(k), human, seq, address, now()))
+            .map(drop)
+    }
+
+    /// Whether to offer this notice now: not before its time, nor once Telegram
+    /// did not take it [`OFFERS`] times.
+    pub(crate) fn may_tell_again(&self, id: &str) -> bool {
+        let offered = self.not_told.lock().expect("told mutex poisoned");
+        offered.get(id).is_none_or(|one| {
+            one.refused < OFFERS && one.again.is_none_or(|at| Instant::now() >= at)
+        })
+    }
+
+    /// Whether Telegram has it already.
+    pub(crate) fn telegram_took(&self, id: &str) -> bool {
+        let offered = self.not_told.lock().expect("told mutex poisoned");
+        offered.get(id).is_some_and(|one| one.taken)
+    }
+
+    /// Whether Telegram took this notice, which was offered to it now.
+    pub(crate) fn offered(&self, id: &str, taken: bool) {
+        let mut offered = self.not_told.lock().expect("told mutex poisoned");
+        let one = offered.entry(id.to_owned()).or_default();
+        one.taken = taken;
+        one.refused += u32::from(!taken);
+    }
+
+    /// This notice is recorded, or it is looked at again after so long.
+    /// Returns whether it is offered no more.
+    pub(crate) fn tried_to_tell(&self, id: &str, again: Option<Duration>) -> bool {
+        let mut offered = self.not_told.lock().expect("told mutex poisoned");
+        let Some(after) = again else {
+            offered.remove(id);
+            return false;
+        };
+        let one = offered.entry(id.to_owned()).or_default();
+        one.again = Some(Instant::now() + after);
+        one.refused >= OFFERS
     }
 
     /// The new core serves here: a conversation of it at least, or this
@@ -1310,6 +1446,7 @@ mod tests {
             old_engine_off: false,
             new_topic_door: None,
             global_stop: None,
+            goes_on: Default::default(),
         }))
         .unwrap();
         assert_eq!(
@@ -1393,6 +1530,7 @@ mod tests {
                 old_engine_off: false,
                 new_topic_door: None,
                 global_stop: None,
+                goes_on: Default::default(),
             }))
             .unwrap();
             assert!(f.foreign(rewrite).unwrap());
@@ -1420,6 +1558,7 @@ mod tests {
             doors: Default::default(),
             old_engine_off: false,
             global_stop: None,
+            goes_on: Default::default(),
             new_topic_door: None,
         }))
         .unwrap();
@@ -1447,6 +1586,7 @@ mod tests {
                 doors: Default::default(),
                 old_engine_off: off,
                 global_stop: None,
+                goes_on: Default::default(),
                 new_topic_door: None,
             }))
             .unwrap()
@@ -1498,6 +1638,7 @@ mod tests {
             old_engine_off: false,
             new_topic_door: None,
             global_stop: None,
+            goes_on: Default::default(),
         }))
         .unwrap();
         assert_eq!(f.door(rewrite).unwrap(), Some(door));
@@ -1539,6 +1680,7 @@ mod tests {
             doors: Default::default(),
             new_topic_door: door.map(str::to_string),
             global_stop: None,
+            goes_on: Default::default(),
             old_engine_off: false,
         };
         for bad in ["door.sock", "/run/door.sock"] {
@@ -1583,6 +1725,7 @@ mod tests {
             old_engine_off: false,
             new_topic_door: None,
             global_stop: None,
+            goes_on: Default::default(),
         }))
         .unwrap();
         let mut answered = |id: &str| {
@@ -1611,6 +1754,52 @@ mod tests {
         assert!(f.results(topic(9), "kept").unwrap().is_empty());
     }
 
+    /// A conversation stays because `goes_on` has it, which is refused where it
+    /// is written badly, or because whoever moves the others says so. None of
+    /// them once the new engine has it, or while it moves.
+    #[test]
+    fn a_conversation_stays_where_its_owner_says_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flag.sqlite");
+        let with = |goes_on: &[&str]| {
+            EngineFlag::open(Some(&EngineFlagConfig {
+                store: path.clone(),
+                topics: vec!["*".into()],
+                cross_engine: false,
+                doors: Default::default(),
+                old_engine_off: true,
+                new_topic_door: None,
+                global_stop: None,
+                goes_on: (goes_on.iter())
+                    .map(|old| (old.to_string(), "100:9".to_owned()))
+                    .collect(),
+            }))
+        };
+        for bad in ["garden", "100", "100:07", "+100:7", "100:0"] {
+            assert!(with(&[bad]).is_err(), "{bad:?}");
+        }
+        let topic = |thread| SessionKey::new(100, Some(thread));
+        let f = with(&["100:7", "100:6"]).unwrap();
+        let mut driver = FlagStore::open(&path).unwrap();
+        driver
+            .say_stays(&["100:7", "100:8"].map(String::from))
+            .unwrap();
+        let stays = |thread| f.stays(topic(thread)).unwrap();
+        assert_eq!([6, 7, 8, 9].map(stays), [true, true, true, false]);
+        let h = driver
+            .begin(&key(topic(8)), Engine::New, now(), 60_000)
+            .unwrap();
+        assert!(!stays(8), "it moves");
+        driver.abort(&h.id, "x", now()).unwrap();
+        assert!(stays(8));
+        for thread in [6, 8] {
+            driver
+                .assign(&key(topic(thread)), Engine::New, now())
+                .unwrap();
+            assert!(!stays(thread), "it is of the new one");
+        }
+    }
+
     /// A topic with leave moves at its message, once: only opted in, with the
     /// door of those topics, at rest, and never for an item applied from the
     /// journal. Its requests find the door that its entry was given.
@@ -1628,6 +1817,7 @@ mod tests {
                 old_engine_off,
                 new_topic_door: door.map(str::to_string),
                 global_stop: None,
+                goes_on: Default::default(),
             }))
             .unwrap()
         };
@@ -1679,6 +1869,7 @@ mod tests {
             old_engine_off: false,
             new_topic_door: None,
             global_stop: None,
+            goes_on: Default::default(),
         }))
         .unwrap();
         const OTHER: SessionKey = SessionKey {
@@ -1735,6 +1926,7 @@ mod tests {
                 old_engine_off,
                 new_topic_door: None,
                 global_stop: None,
+                goes_on: Default::default(),
             }))
             .unwrap()
         };

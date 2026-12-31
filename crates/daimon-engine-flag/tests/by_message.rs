@@ -295,6 +295,29 @@ fn a_commission_of_the_new_core_opens_one_that_sleeps() {
     );
 }
 
+/// A question about a Stop, or an order with words after it, is something that
+/// is to be answered: what waits before it goes on waiting, and stands stopped
+/// by nobody.
+#[test]
+fn a_question_about_a_stop_stops_nothing_that_waits() {
+    for (command, args) in [
+        ("/stop", "status"),
+        ("/stop", "status 0199a1b2-0000-7000-8000-000000000001"),
+        ("/interrupt", "and look at this"),
+    ] {
+        let (mut s, a, _) = asleep(&[]);
+        writes(&mut s, "words", 5);
+        let order = json!({"message": {"from": {"id": 1}, "text": format!("{command} {args}")}, "x_control": {"command": command, "args": args}});
+        let (door, kind) = (EntryPoint::Telegram, IngressKind::Control);
+        s.journal_for_owner(&a, door, kind, "query", &order, 6)
+            .unwrap();
+        let [held] = &s.held(1).unwrap()[..] else {
+            panic!("{command} {args}: it waits")
+        };
+        assert_eq!((held.person, held.stopped, held.items), (true, false, 2));
+    }
+}
+
 /// Conversation 9 of the new core commissions these to 7, which sleeps.
 fn asleep(ids: &[&str]) -> (FlagStore, ConversationKey, ConversationKey) {
     let mut s = FlagStore::memory().unwrap();

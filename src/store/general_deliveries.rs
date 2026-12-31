@@ -1227,6 +1227,7 @@ mod tests {
                     None,
                     Vec::new(),
                     None,
+                    None,
                 )
                 .unwrap();
             assert!(fresh && store.queue_portable_turn(&input).unwrap());

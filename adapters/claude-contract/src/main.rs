@@ -311,11 +311,14 @@ impl Backend for Claude {
     fn show(&mut self, text: &str, pictures: Vec<Picture>, steer: bool) -> Result<(), String> {
         self.0.show(text, &pictures, steer)
     }
+    fn withhold(&mut self) {
+        self.0.withhold();
+    }
     fn submit(&mut self, kit: &mut Kit, text: &str) -> Result<(), String> {
         self.0.submit(kit, text)
     }
-    fn steer(&mut self, _kit: &mut Kit, attempt: &AttemptId, text: &str) -> Result<(), String> {
-        self.0.steer(attempt, text)
+    fn steer(&mut self, kit: &mut Kit, attempt: &AttemptId, text: &str) -> Result<(), String> {
+        self.0.steer(kit, attempt, text)
     }
     fn result_follows_stop(&self) -> bool {
         true
@@ -329,7 +332,7 @@ impl Backend for Claude {
         generation: u64,
         value: serde_json::Value,
     ) -> Vec<daimon_adapter_kit::Native> {
-        self.0.translate(generation, &value, kit.project.as_deref())
+        self.0.translate(kit, generation, &value)
     }
     /// Every process of Claude starts with our `SubagentStart` hook.
     fn gives_subagents(&self) -> bool {
@@ -348,8 +351,8 @@ impl Backend for Claude {
         let stopped = self.0.transcript();
         stopped.map_or_else(String::new, |t| transcript::after_quota(Path::new(&t)))
     }
-    fn answer_stop(&mut self, _kit: &mut Kit, token: &str, prompt: Option<&str>) {
-        self.0.answer_stop(token, prompt);
+    fn answer_stop(&mut self, kit: &mut Kit, token: &str, prompt: Option<&str>) {
+        self.0.answer_stop(kit, token, prompt);
     }
     fn answer_tool(&mut self, _kit: &mut Kit, token: &str, refuse: Option<&str>) {
         self.0.answer_tool(token, refuse);

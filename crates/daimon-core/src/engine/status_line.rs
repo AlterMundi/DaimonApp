@@ -65,6 +65,8 @@ impl Core {
     fn status_line(&self, t: &Turn, now: Timestamp) -> String {
         let state = if t.interrupt_requested.is_some() {
             "Stopping"
+        } else if t.compacting.is_some_and(|c| c.until.is_none()) {
+            "Compacting"
         } else {
             "Working"
         };

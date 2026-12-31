@@ -31,7 +31,9 @@ P. the account pool's seat is the only way to pay a topic's Claude has, and
    owner's component, a body of another machine, and renews an idle login.
    And the topic of such a body, whose Claude goes out through the seat proxy:
    which of its turns count as a person's, no quota, a broken socket and a
-   proxy that is started again.
+   proxy that is started again. And with a router at that socket, what
+   /status and health say pays: what it named for the last message, or that
+   it is unknown. Health says it of a router only.
 T. a server of the list that does not connect is told to the model in every
    turn, and shown in /status and health. The person is sent nothing by
    itself. The turns run.
@@ -123,6 +125,9 @@ SERVER = {'command': sys.executable, 'args': [MCP_SERVER]}
 
 
 ROUTES = [('Claude', 'claude-agent-sdk'), ('Codex', 'codex'), ('Antigravity', 'acp-antigravity'), ('Muse', 'acp-muse')]
+
+
+CLAUDES = [('Claude', 'claude-agent-sdk'), ("Claude's own stream", 'claude-sdk')]
 
 
 def production(entry):
@@ -1245,6 +1250,8 @@ def seat():
             named = {k.split('=')[0] for k in keys}
             assert not named & set(env), sorted(named & set(env))
             assert [e for (e,) in pool.rows('SELECT email FROM pins')] == [pool.email(slot)], pool.rows('SELECT * FROM pins')
+            # Told to who asks how it stands; the health is as with no pool.
+            assert paying(x) == (None, slot), paying(x)
             slots.append(slot)
             x.restart()
         assert slots[0] == slots[1], slots
@@ -1361,21 +1368,136 @@ def lent_seat():
 
 
 @contextlib.contextmanager
-def far_topic(args=None, provider=None, **core):
+def far_topic(args=None, provider=None, route='claude-agent-sdk', **core):
     """A topic of a body with no login: its Claude goes out through the seat
     proxy; yields the proxy, with its pool, and the topic. `args`: of a real
     Claude (`seat_proxy_real.py`), whose provider is false all the same."""
     from pool_checks import Proxied
-    p = Proxied(BIN, 'claude-agent-sdk', provider)
+    p = Proxied(BIN, route, provider)
 
     def adapter(_):
-        given = args(p.root) if args else entry_adapter(BIN, 'claude-agent-sdk')['args']
+        given = args(p.root) if args else entry_adapter(BIN, route)['args']
         return {'args': [*given, *[a for o in p.options() for a in ('--option', o)], *[a for e in p.way() for a in ('--env', e)]]}
     try:
-        with topic('claude-agent-sdk', adapter, core={'retry_backoff_ms': 3000, 'wait_backoff_ms': 0, **core}) as x:
+        with topic(route, adapter, core={'retry_backoff_ms': 3000, 'wait_backoff_ms': 0, **core}) as x:
             yield p, x
     finally:
         p.done()
+
+
+def paying(x):
+    """What pays, by the health and by /status."""
+    lines = [line.removeprefix('Seat: ') for line in status(x) if line.startswith('Seat: ')]
+    assert len(lines) < 2, lines
+    return x.health().get('seat', {}).get('slot'), lines[0] if lines else None
+
+
+@contextlib.contextmanager
+def routed(route, **core):
+    """A topic whose Claude speaks to a router (`adapters/claude/seat-route.py`);
+    yields it and `says`, which sets the bytes it answers from now on to who
+    tells it of a message, and gives how many were told."""
+    from pool_checks import far
+    now, told = [b''], []
+
+    class Router(far().Provider):
+        def do_POST(self):
+            if self.path != '/daimon/turn-origin':
+                return super().do_POST()
+            told.append(json.loads(self.rfile.read(int(self.headers['content-length'])))['origin'])
+            self.wfile.write(now[0])
+            self.close_connection = True
+
+    def says(line, code='204 No Content', end='\r\n\r\n'):
+        now[0] = f'HTTP/1.1 {code}\r\n{line}{end}'.encode()
+        return told
+    with far_topic(route=route, **core) as (p, x), p.instead(Router):
+        yield x, says
+
+
+NAMED, NOTHING = 'X-Daimon-Route: ', 'Content-Length: 0'
+
+
+def what_pays(route):
+    with routed(route, automatic_limit=1, human_goal_limit=1) as (x, says):
+        def after(text, *answer, **how):
+            told = len(says(*answer, **how))
+            x.say(text)
+            wait(f'the answer to {text}', lambda: settled(x, text))
+            assert says(*answer, **how)[told:] == ['human'], 'not told once of it'
+            return paying(x)
+        assert after('Work one', NOTHING) == (None, None), 'it named nothing yet'
+        assert after('Work two', NAMED + 'own') == ('own', 'own')
+        assert after('Work three', NOTHING) == ('unknown', 'unknown'), paying(x)
+        assert after('Work four', NAMED + 'pool') == ('pool', 'pool')
+        assert after('Work five', NAMED + 'po', end='') == ('unknown', 'unknown'), paying(x)
+        assert after('Work six', NAMED + 'own') == ('own', 'own')
+        # A turn that nobody confirmed runs all the same where no person began it.
+        told = len(says(NOTHING, code='529 Overloaded'))
+        x.say('/goal Paint the hull', control={'command': '/goal', 'args': 'Paint the hull'})
+        wait('a turn by itself', lambda: any(t['continuation'] and t['result'] for t in x.observe()['turns']))
+        assert set(says(NOTHING, code='529 Overloaded')[told:]) == {'automatic'}, 'that was no turn by itself'
+        assert paying(x) == ('unknown', 'unknown'), paying(x)
+        x.say('/goal clear', control={'command': '/goal', 'args': 'clear'})
+        wait('the goal is cleared', lambda: x.texts('Goal cleared'))
+        wait('at rest', lambda: all(t['result'] for t in x.observe()['turns']))
+        # Another Claude starts knowing nothing of this.
+        x.restart()
+        assert after('Work seven', NOTHING) == (None, None), paying(x)
+        assert after('Work eight', NAMED + 'po', end='') == ('unknown', 'unknown'), paying(x)
+
+
+def what_pays_joined(route):
+    with routed(route) as (x, says):
+        told = says(NAMED + 'own')
+        x.say('Work one [fixture:slow=9000]')
+        wait('the turn at work', lambda: any(t['state'] == 'running' for t in x.observe()['turns']) and len(told) == 1)
+        time.sleep(1.5)
+        assert paying(x) == ('own', 'own'), paying(x)
+        for n, (text, answer, named) in enumerate((('And two', NAMED + 'pool', 'pool'), ('And three', NOTHING, 'unknown'), ('And four', NAMED + 'own', 'own')), 2):
+            says(answer)
+            x.say(text)
+            wait(f'{text} joins', lambda n=n: len(told) == n)
+            time.sleep(0.5)
+            assert paying(x) == (named, named), (text, paying(x))
+        assert not settled(x, 'Work one'), 'the turn ended before: nothing joined it'
+        wait('all are answered', lambda: all(settled(x, t) for t in ('Work one', 'And two', 'And three', 'And four')))
+        assert len(x.observe()['turns']) == 1 and len(told) == 4 and paying(x) == ('own', 'own'), (x.observe()['turns'], told, paying(x))
+
+
+def what_pays_at_the_hook(route):
+    """The next steps of a goal are given in the answer to Claude's Stop hook,
+    with no prompt of their own: each says what pays too."""
+    def at_the_hook(x):
+        """How many texts Claude was given by its Stop hook, by its own record."""
+        return sum(line.count('Stop hook feedback:') for p in x.root.rglob('*.jsonl') for line in p.read_text(errors='replace').splitlines())
+
+    with routed(route, automatic_limit=99, human_goal_limit=3) as (x, says):
+        told = says(NAMED + 'own')
+        objective = 'Paint the hull [fixture:slow=9000]'
+        x.say('/goal Paint the hull', control={'command': '/goal', 'args': objective})
+        wait('its first step, by a prompt', lambda: len(told) == 1 and given(x, 'Paint the hull'))
+        wait('what pays for it', lambda: paying(x) == ('own', 'own'))
+        for n, (answer, named) in enumerate(((NAMED + 'pool', 'pool'), (NOTHING, 'unknown')), 1):
+            assert at_the_hook(x) == n - 1, 'the step before ended too soon to see this one begin'
+            says(answer)
+            wait(f'step {n} by the hook', lambda n=n: at_the_hook(x) == n)
+            time.sleep(0.5)
+            assert paying(x) == (named, named), (n, paying(x))
+            assert (at_the_hook(x), told) == (n, ['automatic'] * (n + 1)), 'something else was given meanwhile'
+        # The brake lets the last hook go with no text: that changes nothing. Its
+        # notice waits for a first message of a person: here there is none.
+        says(NAMED + 'own')
+        wait('the loop brake', lambda: any(g['braked'] for g in x.observe()['goals']))
+        assert (paying(x), at_the_hook(x), len(told)) == (('unknown', 'unknown'), 2, 3), (paying(x), at_the_hook(x), told)
+
+
+def what_pays_plain(route):
+    with far_topic(route=route) as (_, x):
+        for text in ('Work one', 'Work two'):
+            x.say(text)
+            wait('its answer', lambda text=text: settled(x, text))
+            assert paying(x) == (None, None), paying(x)
 
 
 def refused_and_kept(x, text, why):
@@ -2003,6 +2125,10 @@ if __name__ == '__main__':
          ('P Claude through the seat proxy: with a broken socket the message is kept, and answered once', far_broken_socket),
          ('P Claude through the seat proxy: with one that hangs the message is kept, and answered once', far_proxy_hangs),
          ('P Claude through the seat proxy: started again between turns, it serves the same session', far_proxy_again),
+         *((f'P {name} through a router: what pays is what it named for the last message, or unknown', lambda r=r: what_pays(r)) for name, r in CLAUDES),
+         *((f'P {name} through a router: a message that joins a turn says what pays too', lambda r=r: what_pays_joined(r)) for name, r in CLAUDES),
+         *((f'P {name} through a router: a step of a goal given at the Stop hook says what pays too', lambda r=r: what_pays_at_the_hook(r)) for name, r in CLAUDES),
+         *((f'P {name} through the seat proxy alone: nothing is said of what pays', lambda r=r: what_pays_plain(r)) for name, r in CLAUDES),
          ('T Claude: a server that does not connect is told to the model each turn and shown in /status', lambda: server_down('claude-agent-sdk')),
          ('T Claude: a server slower than a new Claude waits is had by the same process', server_slow),
          ('Q Claude: the subagents a quota cut stopped are named in the next prompt', stopped_by_quota),

@@ -87,6 +87,7 @@ impl General {
                 None,
                 Vec::new(),
                 None,
+                None,
             )
             .unwrap();
         assert!(self.store.queue_portable_turn(&input).unwrap());

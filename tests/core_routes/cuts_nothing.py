@@ -10,6 +10,9 @@ N3. A command in the background of Codex, of which the core has no list: the
     new effort waits for it, the person is told so, messages are served
     meanwhile, and what it brings is not lost.
 N4. The same, and `cd`.
+N5. A message that enters a turn that Claude opened by itself: one end is of
+    both, and nothing is held after it (two Topics could neither start again
+    nor cross to another release for a day).
 
 usage: cuts_nothing.py <daimon-test-entry> <daimon-reference-adapter>
 (the other binaries are taken from beside them)
@@ -78,6 +81,17 @@ def own_turn(route):
         goes(x)
 
 
+def enters_its_own(route):
+    with Moves(route) as x:
+        x.say(f'Go [fixture:background=600,wake_slow=5000,wake_folds=1,wake_text={REPORT}]')
+        wait('the answer', lambda: x.texts('Go'))
+        wait('the turn of its own', lambda: 'began' in x.own_turns())
+        x.say('Meanwhile')
+        wait('the answer', lambda: x.texts('Read meanwhile'), 30)
+        time.sleep(1)
+        goes(x)
+
+
 def begins_between():
     with Moves('codex') as x:
         x.say('Go')
@@ -124,6 +138,7 @@ def terminal(move):
 if __name__ == '__main__':
     run([
         *((f'N1 {r}: a turn of its own holds a move', lambda r=r: own_turn(r)) for r in CLAUDE),
+        *((f'N5 {r}: nothing is held after a turn of its own that took in a message', lambda r=r: enters_its_own(r)) for r in CLAUDE),
         ('N2 codex: so does a subagent that begins meanwhile', begins_between),
         ('N3 codex: a new effort waits for a command that only the adapter knows', lambda: terminal(False)),
         ('N4 codex: a move is refused for it', lambda: terminal(True)),

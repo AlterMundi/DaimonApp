@@ -258,10 +258,10 @@ impl FlagStore {
     }
 
     /// The item already admitted under `dedup`, in whatever conversation,
-    /// journal and commands alike: a submission sent again keeps the
+    /// journal and commands alike, or closed there: a submission sent again keeps the
     /// conversation it went to first.
     pub fn admitted(&self, dedup: &str) -> Result<Option<JournalEntry>, FlagError> {
-        for table in ["journal", "commands"] {
+        for table in ["journal", "told", "commands"] {
             let found = entries(
                 &self.conn,
                 &format!(

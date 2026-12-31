@@ -106,6 +106,29 @@ if(require.main===module)(async()=>{
     assert.deepEqual(receipt(),['done'],name);
     if(name==='voice')assert.deepEqual(topicThread(k.events).filter(item=>item.role==='user').map(item=>[item.text,item.input_id]),[['Spoken','v-1']]);
   }
+  // 0b. Said by voice with a file: once its words are there they are the message's,
+  // and its file is read where those words came.
+  {
+    const k=journal(),files=[{name:'plan.png',media_type:'image/png',bytes:7,sha256:'a'.repeat(64)}];
+    k.add('b','original','conversation_inputs','v-2','',{channel:'conversation',role:'human',input_id:'v-2',phase:'preparing',voice:true,files});
+    k.add('b','status','conversation_inputs','v-2:retained','Look at it',{input_id:'v-2',phase:'retained',files});
+    k.add('b','status','core_originals','o-2:accepted',null,{input_id:'o-2',event_id:'v-2',local_turn:'t-1',phase:'accepted'});
+    const words=k.events.find(event=>event.text==='Look at it');
+    assert.deepEqual(topicThread(k.events).map(item=>[item.text,item.seq,item.files]),[['Look at it',words.seq,files]]);
+  }
+  // An original that says how long it is has the rest in its own event; one that does not, in the history.
+  for(const [said,want] of [[{chars:4274,cut:true},[false,true]],[{chars:4000},[false,undefined]],[{},[true,undefined]]]){
+    const k=journal();
+    k.add('b','original','conversation_inputs','v-3','x'.repeat(4000),{channel:'conversation',role:'human',input_id:'v-3',phase:'retained',...said});
+    assert.deepEqual(topicThread(k.events).map(item=>[item.more,item.cut]),[want]);
+  }
+  // 0c. What it said on its own rounds, or for another, is not offered to be heard.
+  {
+    const k=journal(),say=(id,more)=>k.add('b','reply','core_deliveries',id,id,{delivery:id,kind:'answer',local_turn:'t-1',...more});
+    say('For you');say('Its round',{asked_by:{kind:'heartbeat'}});
+    k.add('b','reply','audit_log','9','A round in the general',{kind:'original_notice',notice:true,asked_by:{kind:'heartbeat'}});
+    assert.deepEqual(topicThread(k.events).map(item=>[item.text,item.spoken===true]),[['For you',true],['Its round',false],['A round in the general',false]]);
+  }
   // 1. Order: interleaved topics and integrator items, a steer recorded after
   // its turn's reply, console replies, an unconfirmed original answered in the
   // console, an authored goal round, an original carried as late context and
@@ -377,12 +400,20 @@ if(require.main===module)(async()=>{
     born.setSessions(born.getSessions().concat({...born.getSessions()[0],id:topicId,title:'Lab',destination:null,latest_reply:null,view_available:true}));
     await born.control.refresh('binding');await settle();born.byText('Lab').click();await settle();
     const boxes=()=>log(born).children.map(box=>[box.children[0].textContent,/human-message/.test(box.className),box.dataset.receipt,box.dataset.pending,box.children[1].textContent]);
-    assert.deepEqual(boxes().map(box=>[box[0],box[1],box[4]]),[['A peer · kkkkkkkk',false,'The tide is at nine.'],['Input',true,'I am the person'],['A member of the tribe',false,'And mine?']]);
+    assert.deepEqual(boxes().map(box=>[box[0],box[1],box[4]]),[['A peer · kkkkkkkk',false,'The tide is at nine.'],['Input · Telegram',true,'I am the person'],['A member of the tribe',false,'And mine?']]);
     assert.deepEqual(boxes()[0].slice(2,4),[undefined,undefined],'Nothing is told to wait for a mail');
     assert.deepEqual(IntegratorStream.thread(c.events.filter(event=>event.kind==='original')).map(item=>item.matrix_event).sort(),['m-1',undefined,undefined],'The id by which Gateway presents it goes with it');
     assert(boxes()[2][2]||boxes()[2][3],'A request waits for its answer');
+    const coverage='<daimon-result>{"requests":[],"covered":[]}</daimon-result>';
+    c.add(topicId,'reply','core_deliveries','matrix:'+'a'.repeat(64),'Mensaje a mis otros cuerpos\n\nThe tide\n'+coverage,{kind:'notice',sent:'matrix',engine:'new'});await born.control.refresh('binding');await settle();
+    const sent=log(born).children.find(box=>box.children[1].textContent.includes(coverage)),tribe=()=>boxes().find(box=>box[0]==='A member of the tribe');
+    assert.deepEqual([sent.children[0].textContent,sent.dataset.sessionAnswer],['Matrix',undefined],'What it sent over Matrix is no answer, and to whom is said by its words');
+    assert(sent.children[1].textContent.endsWith(coverage),'Its words are shown exactly');
+    const long='tide'.repeat(1200)+'\n'+coverage,page={schema:'daimon.gateway-stream/v1',seq:1,text:long};
+    for(const [mark,want] of [[true,long],[undefined,long.slice(0,long.lastIndexOf('\n'))]])assert.equal(await IntegratorStream.whole(async()=>page,{seq:1,role:'assistant',sent:mark}),want);
+    assert(tribe()&&tribe()[2]!=='done','and answers nobody');
     core('status','o-1:answered',null,{input_id:'o-1',phase:'answered',published:true});await born.control.refresh('binding');await settle();
-    assert.deepEqual(boxes()[2].slice(2,4),['done',undefined]);
+    assert.deepEqual(tribe().slice(2,4),['done',undefined]);
   }
 
   // The integrating conversation keeps its own timeline: it is told the latest

@@ -1084,6 +1084,7 @@ impl Store {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn conversation_input_capture_files(
         &self,
@@ -1098,7 +1099,39 @@ impl Store {
         files: Vec<crate::files::FileReference>,
         paired_actor: bool,
     ) -> Result<(ConversationInput, bool)> {
-        self.capture_original_mode(
+        self.conversation_input_capture_from(
+            human,
+            entry,
+            binding,
+            id,
+            text,
+            reply,
+            visual,
+            playback,
+            files,
+            paired_actor,
+            None,
+        )
+    }
+
+    /// The same, with the client it was written from: what is told of the new
+    /// original (its stream event) has it from the first.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conversation_input_capture_from(
+        &self,
+        human: i64,
+        entry: SessionKey,
+        binding: &str,
+        id: &str,
+        text: &str,
+        reply: Option<ConversationReply>,
+        visual: Option<crate::visual::VisualSelection>,
+        playback: Option<ConversationPlayback>,
+        files: Vec<crate::files::FileReference>,
+        paired_actor: bool,
+        client: Option<crate::client_surface::ClientSurface>,
+    ) -> Result<(ConversationInput, bool)> {
+        self.capture_original_from(
             human,
             entry,
             binding,
@@ -1114,6 +1147,7 @@ impl Store {
             None,
             None,
             paired_actor.then_some(SelectedRoute::PairedOriginal),
+            client,
         )
     }
 
@@ -1129,6 +1163,7 @@ impl Store {
         sender: &crate::interaction::MatrixDestination,
         recipient: &crate::interaction::MatrixDestination,
         host_access: bool,
+        client: Option<crate::client_surface::ClientSurface>,
     ) -> Result<(ConversationInput, bool)> {
         use crate::interaction::MatrixDestination::Body;
         sender.validate()?;
@@ -1148,7 +1183,7 @@ impl Store {
             recipient: recipient.clone(),
             thread_id: Uuid::new_v5(&Uuid::NAMESPACE_OID, &thread_key).to_string(),
         };
-        self.capture_original_mode(
+        self.capture_original_from(
             human,
             entry,
             binding,
@@ -1164,6 +1199,7 @@ impl Store {
             None,
             None,
             Some(SelectedRoute::Signed(selection, host_access)),
+            client,
         )
     }
 
@@ -2686,6 +2722,7 @@ impl Store {
         Ok(input.phase == "awaiting_target" && eligible_on(&conn, &input).is_ok())
     }
 
+    #[cfg(test)]
     /// Record the client surface of a freshly captured original once, before
     /// it is delivered. A retry never replaces what the first capture recorded.
     pub fn conversation_input_record_client(
@@ -5354,6 +5391,7 @@ mod tests {
                 &sender,
                 &receiver,
                 false,
+                None,
             )
             .unwrap();
         assert!(fresh);
@@ -5369,6 +5407,7 @@ mod tests {
                     &sender,
                     &body("other"),
                     false,
+                    None
                 )
                 .is_err()
         );
@@ -5383,6 +5422,7 @@ mod tests {
                     &sender,
                     &receiver,
                     true,
+                    None
                 )
                 .is_err()
         );
@@ -5408,6 +5448,7 @@ mod tests {
                 &sender,
                 &receiver,
                 false,
+                None,
             )
             .unwrap();
         assert!(!fresh);
@@ -5502,6 +5543,7 @@ mod tests {
                     &sender,
                     &receiver,
                     true,
+                    None,
                 )
                 .unwrap();
             let selection = input.private_matrix.as_ref().unwrap();

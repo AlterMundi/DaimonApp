@@ -34,13 +34,14 @@ pub(crate) const GATEWAY_DELIVERIES: &str =
     part INTEGER NOT NULL, parts INTEGER NOT NULL, at INTEGER NOT NULL,
     receipt TEXT, delivered_at INTEGER, file_name TEXT, file_type TEXT, file_sha256 TEXT,
     file_bytes INTEGER, tries INTEGER NOT NULL DEFAULT 0, retry_at INTEGER NOT NULL DEFAULT 0,
-    failure TEXT, PRIMARY KEY(conversation, id))";
+    failure TEXT, asked_by TEXT, PRIMARY KEY(conversation, id))";
 
 /// Columns added to `gateway_answers` after it was first created.
-pub(crate) const GATEWAY_COLUMNS: [(&str, &str); 3] = [
+pub(crate) const GATEWAY_COLUMNS: [(&str, &str); 4] = [
     ("tries", "INTEGER NOT NULL DEFAULT 0"),
     ("retry_at", "INTEGER NOT NULL DEFAULT 0"),
     ("failure", "TEXT"),
+    ("asked_by", "TEXT"),
 ];
 
 /// How long a delivery the Gateway failed to show waits before it is tried
@@ -248,13 +249,17 @@ pub struct GatewayDelivery {
     pub parts: u32,
     /// The Gateway's receipt, once shown.
     pub receipt: Option<String>,
+    /// Whose it is, when what it says was not said to the person, as the
+    /// stream says it (`asked_by`). No part of what the delivery is.
+    #[serde(default)]
+    pub asked_by: Option<serde_json::Value>,
     /// The file it sends, staged beside the store.
     #[serde(default)]
     pub file: Option<GatewayFile>,
 }
 
 const COLUMNS: &str = "id, conversation, surface, destination, message, text, part, parts, receipt,
-    file_name, file_type, file_sha256, file_bytes";
+    file_name, file_type, file_sha256, file_bytes, asked_by";
 
 fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<GatewayDelivery> {
     Ok(GatewayDelivery {
@@ -267,6 +272,7 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<GatewayDelivery> {
         part: u32::try_from(u(r.get(6)?)).unwrap_or(0),
         parts: u32::try_from(u(r.get(7)?)).unwrap_or(1),
         receipt: r.get(8)?,
+        asked_by: (r.get::<_, Option<String>>(13)?).and_then(|w| serde_json::from_str(&w).ok()),
         file: match (
             r.get::<_, Option<String>>(9)?,
             r.get::<_, Option<String>>(10)?,
@@ -320,8 +326,9 @@ impl FlagStore {
         }
         self.conn.execute(
             "INSERT INTO gateway_answers(id, conversation, surface, destination, message,
-               text, part, parts, at, file_name, file_type, file_sha256, file_bytes)
-               VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+               text, part, parts, at, file_name, file_type, file_sha256, file_bytes,
+               asked_by)
+               VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 d.id,
                 d.conversation.as_str(),
@@ -336,6 +343,7 @@ impl FlagStore {
                 d.file.as_ref().map(|f| f.media_type.as_str()),
                 d.file.as_ref().map(|f| f.sha256.as_str()),
                 d.file.as_ref().map(|f| i(f.bytes)),
+                d.asked_by.as_ref().map(ToString::to_string),
             ],
         )?;
         Ok(receipt)
@@ -559,6 +567,7 @@ mod tests {
             part: 0,
             parts: 1,
             receipt: None,
+            asked_by: None,
             file: None,
         }
     }

@@ -217,6 +217,16 @@ impl Offer {
         }
     }
 
+    /// What the harness's own definition of a server left to it limits
+    /// (`enabled_tools`), for the report. Null: nothing.
+    pub fn kept_with(&mut self, name: &str, field: &str, value: &Value) {
+        for entry in self.report.iter_mut().filter(|e| e["name"] == name) {
+            if entry["provided_by"] == "harness" && !value.is_null() {
+                entry[field] = value.clone();
+            }
+        }
+    }
+
     /// Takes out a server this harness cannot run as selected.
     pub fn leave_out(&mut self, name: &str, reason: &str) {
         self.servers.retain(|s| s.name != name);

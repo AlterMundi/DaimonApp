@@ -262,6 +262,28 @@ async fn a_read_tells_an_ended_access_from_the_rest() {
 }
 
 #[tokio::test]
+async fn another_voice_reads_only_when_it_is_asked_for() {
+    let refused = json!({"detail": "Local voice is unavailable", "speech_provider": "local-command",
+        "backup_available": true, "backup_provider": "openai"});
+    let (client, asked) = served(http("503 Service Unavailable", &refused.to_string())).await;
+    let came = client.listen(7, "Hello", 0, None).await;
+    assert!(
+        matches!(&came, Err(Error::NoVoice { backup, .. }) if backup == "openai"),
+        "{came:?}"
+    );
+    assert!(!asked.await.unwrap().contains("speech_provider"));
+    let none = json!({"detail": "Local voice is unavailable", "backup_available": false});
+    let (client, _asked) = served(http("503 Service Unavailable", &none.to_string())).await;
+    let came = client.listen(7, "Hello", 0, None).await;
+    assert!(matches!(came, Err(Error::Unavailable(_))), "{came:?}");
+    let (client, asked) = served(http("200 OK", "sound")).await;
+    let part = client.listen(7, "Hello", 3, Some("openai")).await.unwrap();
+    assert_eq!(part.audio, b"sound");
+    let asked = asked.await.unwrap();
+    assert!(asked.contains(r#""speech_provider":"openai""#) && asked.contains(r#""offset":3"#));
+}
+
+#[tokio::test]
 async fn what_a_later_gateway_adds_is_passed_over() {
     let page = json!({"schema": "daimon.gateway-stream/v1", "after": 7, "more": false, "new": 1,
         "instructions": {"i": {"status": "a_new_word", "local_turn": null, "new": 1}},

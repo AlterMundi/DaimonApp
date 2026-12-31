@@ -61,6 +61,7 @@ mod labels;
 mod ledger;
 mod maintenance;
 mod media;
+mod moved;
 mod operator;
 mod pause;
 mod pending;
@@ -834,8 +835,12 @@ impl Reports {
             ("skills", "skills.json", false),
             // Only one whose harness says it: its version and the qualified one.
             ("harness", "harness.json", false),
+            // Only of what chooses at the socket between ways to pay: the
+            // seat of an account pool is told by `/status` alone.
+            ("seat", "seat.json", false),
         ] {
-            if let Some(report) = self.latest(file) {
+            let shown = |r: &serde_json::Value| field != "seat" || r["names"] == "route";
+            if let Some(report) = self.latest(file).filter(shown) {
                 health[field] = report;
             } else if expected {
                 health[field] = json!("not reported by the adapter");
@@ -1389,7 +1394,14 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
             &mut core,
             &flag,
             &key,
-            &mut |h| handover::translated(&config, h),
+            &mut |h| {
+                handover::translated(&config, h, &|| {
+                    flag.with(|s| s.stopped_asleep(&key))
+                        .ok_or("engine flag store poisoned")?
+                        .map(|stop| stop.map(|e| Timestamp(e.at)))
+                        .map_err(|e| e.to_string())
+                })
+            },
             &mut || std::thread::sleep(Duration::from_millis(250)),
         )?;
         if let handover::Held::Aborted(reason) = ended {
@@ -1472,6 +1484,10 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
         let (handle, config, flag) = (handle.clone(), config.clone(), flag.clone());
         std::thread::spawn(move || gateway::run(&handle, &config, &flag));
     }
+    {
+        let (handle, config) = (handle.clone(), config.clone());
+        std::thread::spawn(move || moved::run(&handle, &config));
+    }
     if config.alerts.is_some() {
         let state = alert_store::load(&config)?;
         let (handle, config, flag, identity, reports, crossing) = (
@@ -1494,14 +1510,28 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
             );
         });
     }
+    let publisher = publication::configured(
+        config.matrix_publication.as_ref(),
+        config.publication_socket.as_ref(),
+    )?
+    .map(|(cfg, path)| {
+        let (human, conversation) = (&config.human, &config.conversation.id);
+        publication::Publisher::open(cfg, &config.dir, human, conversation)
+            .map(|publisher| (Arc::new(publisher), path))
+    })
+    .transpose()?;
     if let Some(app) = app.clone() {
         let writer = app_writer(&config)?;
+        // Before the socket serves: nothing is published that it does not see.
+        let echoes = (publisher.as_ref())
+            .map(|(publisher, _)| publication::Echoes::of(publisher))
+            .transpose()?;
         let (handle, config, space) = (
             handle.clone(),
             config.clone(),
             core_config(&config).id_space,
         );
-        std::thread::spawn(move || stream::run(&handle, &config, &space, &app, writer));
+        std::thread::spawn(move || stream::run(&handle, &config, &space, &app, writer, echoes));
     }
     if let Some(identity) = standing.clone() {
         let (handle, config) = (handle.clone(), config.clone());
@@ -1518,16 +1548,7 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
         let (handle, config) = (handle.clone(), config.clone());
         std::thread::spawn(move || maintenance::watch(&handle, &config));
     }
-    if let Some((cfg, path)) = publication::configured(
-        config.matrix_publication.as_ref(),
-        config.publication_socket.as_ref(),
-    )? {
-        let publisher = Arc::new(publication::Publisher::open(
-            cfg,
-            &config.dir,
-            &config.human,
-            &config.conversation.id,
-        )?);
+    if let Some((publisher, path)) = publisher {
         let listener = door::open(&path)?;
         let socket = Arc::new(publication::Socket {
             handle: handle.clone(),
@@ -2021,6 +2042,13 @@ mod tests {
         write(&own, "mcp-servers.json", theirs.clone(), SystemTime::now());
         write(&own, "skills.json", skills.clone(), SystemTime::now());
         assert_eq!(health(), json!({"mcp_servers": theirs, "skills": skills}));
+        // The seat of a pool is not of the health; what a router chose is.
+        let seat = json!({"harness": "other", "slot": "s1"});
+        write(&own, "seat.json", seat, SystemTime::now());
+        assert_eq!(health(), json!({"mcp_servers": theirs, "skills": skills}));
+        let seat = json!({"harness": "other", "slot": "own", "names": "route"});
+        write(&own, "seat.json", seat.clone(), SystemTime::now());
+        assert_eq!(health()["seat"], seat);
         // In one directory, what another harness wrote is not this one's.
         let mine = json!({"harness": "h", "servers": []});
         write(&shared, "mcp-servers.json", mine.clone(), SystemTime::now());

@@ -882,6 +882,17 @@ pub enum TurnState {
     },
 }
 
+/// When a harness compacted while a turn ran: the model says nothing
+/// meanwhile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Compacting {
+    /// When it began.
+    pub since: Timestamp,
+    /// When it ended, once it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<Timestamp>,
+}
+
 /// One adapter execution; at most one per session (A.3 Turn).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Turn {
@@ -955,6 +966,9 @@ pub struct Turn {
     /// The status line of its progress message (#1931).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_line: Option<StatusLine>,
+    /// The latest time its harness compacted while it ran (1.33).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacting: Option<Compacting>,
     /// It tried whether a conversation held for its failed turns works again
     /// (#1833): what it left cut is told when the hold ends.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1033,6 +1047,13 @@ impl Turn {
     /// given again.
     pub fn cut_by_pause(&self) -> bool {
         self.for_pause && matches!(self.interrupt_requested, Some((_, InterruptReason::Hold)))
+    }
+
+    /// Its harness left the compaction it was in, or nobody sees it any more.
+    pub fn compacts_no_more(&mut self, now: Timestamp) {
+        if let Some(c) = self.compacting.as_mut().filter(|c| c.until.is_none()) {
+            c.until = Some(now);
+        }
     }
 
     /// True while the turn may still produce an outcome.
@@ -1527,6 +1548,12 @@ pub struct Consultation {
     /// too or since: who. What comes of it is no ground of the person's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub also_for: Option<Author>,
+    /// Whose the turn was that opened it, if not the person's ([`whose_turn`]):
+    /// its rounds or its alerts, another conversation that asked it for
+    /// something, a being of the tribe, or whose the commission was that came
+    /// back. It only says what comes of it; it gives and takes no authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_off_by: Option<Author>,
     /// The message of the person's that it hands over word for word, to go
     /// once to each conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1650,7 +1677,55 @@ impl PersonAsked {
     }
 }
 
+/// Whether a module speaks for nobody: the rounds that a conversation makes by
+/// itself, or its alerts.
+pub fn is_routine(module: &str) -> bool {
+    matches!(module, "heartbeat" | "alerts")
+}
+
+/// Whose an original is, if it is not the person's: a conversation that asked
+/// and waits, another being of the tribe, by whichever way it wrote, or what a
+/// conversation does by itself. `None`: the person's, or not known, which goes
+/// on with the person. The one list of it: what a conversation starts and what
+/// it answers are told by the same. It says whose; it gives and takes no authority.
+pub fn anothers(author: &Author, surface: Surface, asked: bool) -> Option<Author> {
+    let being = || Author::Human {
+        id: crate::ids::HumanId::new(TRIBE_MEMBER),
+    };
+    match author {
+        // One that nobody waits for is no request.
+        Author::Session { .. } => asked.then(|| author.clone()),
+        // On Matrix, a member of the tribe, whatever identifier it was kept under.
+        Author::Human { id } => (surface == Surface::Matrix || id.0 == TRIBE_MEMBER).then(being),
+        Author::Module { name } => {
+            (name == PEER_MESSAGES || is_routine(name)).then(|| author.clone())
+        }
+        _ => None,
+    }
+}
+
+/// Whose a turn is, of whose each thing in it is, with what goes with each: only
+/// if all of them are known, or it is the person's too. Somebody who asked is
+/// named before a round that came with it.
+pub fn whose_turn<T>(all: impl Iterator<Item = Option<(Author, T)>>) -> Option<(Author, T)> {
+    let mut all: Vec<_> = all.collect::<Option<_>>()?;
+    let asked = |(by, _): &(Author, T)| !matches!(by, Author::Module { name } if is_routine(name));
+    let at = all.iter().position(asked).unwrap_or(0);
+    (!all.is_empty()).then(|| all.swap_remove(at))
+}
+
 impl Consultation {
+    /// Whose what comes of it is, if it is not the person's ([`anothers`]). One
+    /// of the person's goal is theirs.
+    pub fn whose(&self) -> Option<Author> {
+        if self.goal_revision.is_some() {
+            return None;
+        }
+        // One that an earlier release opened says only for whom it was asked.
+        let by = || anothers(&self.effective_author, Surface::Internal, true);
+        self.set_off_by.clone().or_else(by)
+    }
+
     /// The last result its owner was given, closed or not.
     pub fn last_return(&self) -> Option<&OriginalId> {
         match &self.state {
@@ -2470,7 +2545,8 @@ pub enum FileGiven {
 /// A conversation stop requested by the human (C8).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct StopRecord {
-    /// Who stopped it.
+    /// Who stopped it. A module: nobody did, and it moved here closed until
+    /// its person opens it ([`Self::keeps_closed`]).
     pub by: Author,
     /// What the door said of `by`, when it said anything.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2498,6 +2574,30 @@ pub struct StopRecord {
     /// since. A goal paused apart from the Stop stays paused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused_goal: Option<u64>,
+}
+
+impl StopRecord {
+    /// The hold of a conversation that whoever moves them left closed: no
+    /// person stopped it, so its person does not know, and is told at what
+    /// they write.
+    #[must_use]
+    pub fn keeps_closed(by: &str, at: Timestamp) -> Self {
+        Self::settled(Author::Module { name: by.into() }, at)
+    }
+
+    /// A Stop with nothing left to end, that whoever gave it knows of.
+    #[must_use]
+    pub fn settled(by: Author, at: Timestamp) -> Self {
+        Self {
+            by,
+            evidence: None,
+            at,
+            confirmed_at: Some(at),
+            said: true,
+            resume: None,
+            paused_goal: None,
+        }
+    }
 }
 
 /// The pause of everything (`crate::engine::pause`), as one conversation has

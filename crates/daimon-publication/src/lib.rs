@@ -297,6 +297,7 @@ pub fn init(database: &mut Connection) -> Result<()> {
          not_after_ms INTEGER NOT NULL,confirmed_at_ms INTEGER);
          CREATE INDEX IF NOT EXISTS conversation_matrix_publication_owner
          ON conversation_matrix_publications(human_id,entry_session);
+         CREATE TABLE IF NOT EXISTS conversation_matrix_publication_owed(sequence INTEGER PRIMARY KEY);
          CREATE TABLE IF NOT EXISTS conversation_matrix_publication_retention(
          human_id INTEGER NOT NULL,entry_session INTEGER NOT NULL REFERENCES sessions(id),
          retired_deadline_ms INTEGER NOT NULL,PRIMARY KEY(human_id,entry_session));")?;
@@ -582,23 +583,26 @@ fn validate_completion_anchor(
 
 /// Retires at most [`RETIRE_BATCH`] eligible confirmed copies at `at` behind the
 /// conversation's deadline fence, in the caller's transaction; returns how many.
+/// A publication with a part that a view is still owed stays whole.
 pub fn retire_on(conn: &Connection, human: i64, session: i64, at: i64) -> Result<usize> {
+    const ELIGIBLE: &str = "FROM conversation_matrix_publications AS p
+        WHERE human_id=?1 AND entry_session=?2 AND confirmed_at_ms IS NOT NULL
+        AND not_after_ms<=?3 AND confirmed_at_ms<=?3 AND NOT EXISTS (
+        SELECT 1 FROM conversation_matrix_publication_owed AS o
+        JOIN conversation_matrix_publications AS q ON q.sequence=o.sequence
+        WHERE q.human_id=p.human_id AND q.entry_session=p.entry_session AND q.not_after_ms=p.not_after_ms
+        AND json_extract(q.request,'$.binding_sha256')=json_extract(p.request,'$.binding_sha256'))
+        ORDER BY sequence LIMIT ?4";
     // Constant-size deadline fence replaces per-message tombstones. Keep it in
     // the same caller transaction as deletion, including on clock regression.
-    conn.execute("INSERT INTO conversation_matrix_publication_retention(human_id,entry_session,retired_deadline_ms,completion_floor_ms)
-        SELECT ?1,?2,COALESCE(max(not_after_ms),0),0 FROM (
-        SELECT not_after_ms FROM conversation_matrix_publications
-        WHERE human_id=?1 AND entry_session=?2 AND confirmed_at_ms IS NOT NULL
-        AND not_after_ms<=?3 AND confirmed_at_ms<=?3 ORDER BY sequence LIMIT ?4) WHERE true
-        ON CONFLICT(human_id,entry_session) DO UPDATE SET retired_deadline_ms=max(retired_deadline_ms,excluded.retired_deadline_ms)",
-        params![human,session,at.saturating_sub(RETAIN_MS),RETIRE_BATCH])?;
+    let before = at.saturating_sub(RETAIN_MS);
+    conn.execute(&format!("INSERT INTO conversation_matrix_publication_retention(human_id,entry_session,retired_deadline_ms,completion_floor_ms)
+        SELECT ?1,?2,COALESCE(max(not_after_ms),0),0 FROM (SELECT not_after_ms {ELIGIBLE}) WHERE true
+        ON CONFLICT(human_id,entry_session) DO UPDATE SET retired_deadline_ms=max(retired_deadline_ms,excluded.retired_deadline_ms)"),
+        params![human,session,before,RETIRE_BATCH])?;
     Ok(conn.execute(
-        "DELETE FROM conversation_matrix_publications WHERE sequence IN (
-        SELECT sequence FROM conversation_matrix_publications
-        WHERE human_id=?1 AND entry_session=?2 AND confirmed_at_ms IS NOT NULL
-        AND not_after_ms <= ?3 AND confirmed_at_ms <= ?3
-        ORDER BY sequence LIMIT ?4)",
-        params![human, session, at.saturating_sub(RETAIN_MS), RETIRE_BATCH],
+        &format!("DELETE FROM conversation_matrix_publications WHERE sequence IN (SELECT sequence {ELIGIBLE})"),
+        params![human, session, before, RETIRE_BATCH],
     )?)
 }
 

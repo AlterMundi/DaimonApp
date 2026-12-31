@@ -18,7 +18,7 @@
   },
   "subjects": [
     {
-      "match": "(?:^| )(?:matrix_body)(?: |$)",
+      "match": "(?:^| )(?:matrix_body|embodiment_retired)(?: |$)",
       "key": "signature"
     },
     {
@@ -87,7 +87,8 @@
         "authentication_failed": "I lost access to a service I need, so a task is paused.",
         "access_denied": "A service refused my access, so a task is paused.",
         "rate_limited": "A service asked me to slow down, so some answers may take longer.",
-        "storage_pressure": "Free space is running low; if it fills up, some tasks could fail."
+        "storage_pressure": "Free space is running low; if it fills up, some tasks could fail.",
+        "embodiment_retired": "This body of mine was retired by those who sign for us: it no longer signs or exchanges memory with my other bodies. What I wrote after that is still on this machine."
       },
       "human_next": {
         "default": "When you can, write to me and I will tell you what I need.",
@@ -129,7 +130,8 @@
         "authentication_failed": "Perdí el acceso a un servicio que necesito, así que una tarea quedó en pausa.",
         "access_denied": "Un servicio me negó el acceso, así que una tarea quedó en pausa.",
         "rate_limited": "Un servicio me pidió que vaya más despacio, así que algunas respuestas pueden tardar más.",
-        "storage_pressure": "Queda poco espacio libre; si se llena, algunas tareas podrían fallar."
+        "storage_pressure": "Queda poco espacio libre; si se llena, algunas tareas podrían fallar.",
+        "embodiment_retired": "Este cuerpo mío fue dado de baja por quienes firman por nosotros: ya no firma ni intercambia memoria con mis otros cuerpos. Lo que escribí después sigue guardado en este equipo."
       },
       "human_next": {
         "default": "Cuando puedas, escribime y te cuento qué necesito.",

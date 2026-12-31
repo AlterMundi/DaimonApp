@@ -524,9 +524,10 @@ impl Store {
         visual: Option<crate::visual::VisualSelection>,
         files: Vec<crate::files::FileReference>,
         voice: Option<ConversationVoice>,
+        client: Option<crate::client_surface::ClientSurface>,
     ) -> Result<(ConversationInput, bool)> {
         self.capture_portable_turn_with_context(
-            human, entry, binding, id, text, body, visual, files, voice, None, None,
+            human, entry, binding, id, text, body, visual, files, voice, None, None, client,
         )
     }
 
@@ -548,6 +549,7 @@ impl Store {
         voice: Option<ConversationVoice>,
         reply: Option<super::ConversationReply>,
         playback: Option<ConversationPlayback>,
+        client: Option<crate::client_surface::ClientSurface>,
     ) -> Result<(ConversationInput, bool)> {
         body.validate()?;
         if let Some(reply) = &reply {
@@ -580,7 +582,7 @@ impl Store {
                 "A portable voice original carries only its committed transcript and clip"
             );
         }
-        self.capture_original_mode(
+        self.capture_original_from(
             human,
             entry,
             binding,
@@ -596,6 +598,7 @@ impl Store {
             None,
             None,
             Some(SelectedRoute::Portable(Selection::claude(body, binding)?)),
+            client,
         )
     }
 

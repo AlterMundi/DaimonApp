@@ -3,6 +3,7 @@ scripts/topic/daimon-release
 scripts/topic/releases.py
 scripts/topic/open_topic.py
 scripts/topic/move_topic.py
+scripts/topic/sweep.py
 scripts/topic/move_dry.py
 scripts/topic/owed.py
 scripts/topic/deploy-topic.sh
