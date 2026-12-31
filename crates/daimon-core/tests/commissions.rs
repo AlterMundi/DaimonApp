@@ -241,15 +241,19 @@ fn an_end_before_the_registration_counts() {
     worker(&mut s, &sid, &turn, "quick", "/w/q.done");
     s.complete(&sid, &turn, "started");
     s.advance(0);
-    let since: Vec<Timestamp> = s
+    let looked: Vec<(Timestamp, bool)> = s
         .watches
         .iter()
         .map(|(_, _, w)| match w {
-            Watch::File { since, .. } => *since,
+            Watch::File { since, filling, .. } => (*since, *filling),
             Watch::Unit { .. } => panic!("{w:?}"),
         })
         .collect();
-    assert_eq!(since, [Timestamp(0)], "older than its registration counts");
+    assert_eq!(
+        looked,
+        [(Timestamp(0), true)],
+        "older than its registration counts, but not before its code is written"
+    );
     look(&mut s, &[("/w/q.done", "0")]);
     assert!(next(&mut s, &sid).is_some());
 }
