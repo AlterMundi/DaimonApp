@@ -766,7 +766,7 @@ impl Staying {
         telegram_ingress::run_journaled_update(&self.app, update).await;
     }
 
-    async fn from_app(&self, text: &str) {
+    async fn in_app(&self, text: &str) {
         let line = web_submit(&self.app, &format!("#Bee {text}"), Value::Null);
         conversation_inputs::command_input(&self.app, 100, &line)
             .await
@@ -842,7 +842,7 @@ async fn whatever_they_sent_is_told_after_a_failure_and_a_restart() {
         } else if telegram {
             x.telegram(B, 5, text).await;
         } else {
-            x.from_app(text).await;
+            x.in_app(text).await;
         }
         assert_eq!((x.waits(B), x.counts()), (1, (0, 0)), "{case}");
         x.pass().await;
@@ -903,7 +903,7 @@ async fn one_notice_answers_only_what_was_written_where_it_is_read() {
                 if telegram {
                     x.telegram(B, 10 + n, "Hello").await;
                 } else {
-                    x.from_app("Hello").await;
+                    x.in_app("Hello").await;
                 }
             }
             assert_eq!(
@@ -919,7 +919,7 @@ async fn one_notice_answers_only_what_was_written_where_it_is_read() {
         x.flag_sql("UPDATE told SET told_at = told_at - 61000");
         x.telegram(B, 20, "Hello?").await;
         assert_eq!(x.counts(), (2, 1), "{telegram_first}");
-        x.from_app("Hello?").await;
+        x.in_app("Hello?").await;
         assert_eq!(x.counts(), (2, 2), "{telegram_first}");
         // What another person reads answers nothing of theirs.
         assert_eq!(x.driver.last_told(&key(B), 7, "telegram").unwrap(), None);
@@ -933,7 +933,7 @@ async fn a_cut_after_the_notice_closes_nothing_in_silence() {
     let mut x = Staying::new().await;
     x.flag_sql("CREATE TRIGGER cut BEFORE INSERT ON told BEGIN SELECT RAISE(FAIL, 'cut'); END");
     x.telegram(B, 5, "Hello").await;
-    x.from_app("Hello").await;
+    x.in_app("Hello").await;
     assert_eq!((x.waits(B), x.counts()), (2, (1, 1)));
     x.flag_sql("DROP TRIGGER cut");
     x.starts(true);
