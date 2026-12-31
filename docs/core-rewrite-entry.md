@@ -2703,14 +2703,12 @@ under that message.
 - **When.** Once our side published it for the app, whether or not a device
   fetched it: with the app closed, Telegram has it. That is no proof of receipt:
   an uncertain delivery counts too, which the app may not have.
-- **Decided once.** A message may be sent into a turn that runs, and its harness
-  say only after the answer that it took it: then the answer speaks to that one
-  too. While that is not known (`Core::may_answer_more`), the answer and its
-  files wait, and what comes after them, in order; the app has them already.
-  That ends as the attempt does: the harness says it, or the worker that comes
-  after it. Where nobody can say it, because that one knows nothing, or the
-  session does not open or was replaced, the delivery is written as `unknown` and
-  is not copied, whoever wrote.
+- **Nothing that is known later.** A message may be sent into a turn that runs,
+  and its harness not have said, as the turn ends, whether it took it. Then whom
+  the answer speaks to is not known, and what that turn gives is `unknown` for
+  good (`Turn::took_unsaid`): its answer, its files, and what is made or revised
+  once the harness says it. None of it is copied. The app has all of it, nothing
+  waits, and the message itself is copied if the paired person wrote it.
 - **As they wrote it.** Under a heading in bold, their words go with no format
   read in them. Only the lines that the door wrote before them, of where they
   marked a picture, are not shown: their length is in the original's envelope.
