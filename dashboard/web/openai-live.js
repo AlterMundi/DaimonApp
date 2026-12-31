@@ -13,15 +13,18 @@ window.PublicLiveConversation=(()=>{
     let durable=Promise.resolve(),uploads=Promise.resolve(),persisting=0,sourceBoundary;
     let captureLocks,releaseMicrophone;
     let restored,restoring,historyBefore,historyGeneration=0,historyFailed,answeredVisit;
-    let replacementReview,voiceContinuation,outputLevel=0,inputLevel=0;
+    let replacementReview,voiceContinuation,voiceBackup,outputLevel=0,inputLevel=0;
     const inputMeter=window.ConversationVoiceMode?.meter?.(value=>{inputLevel=value;state();});
     const digest=async blob=>[...new Uint8Array(await crypto.subtle.digest('SHA-256',await blob.arrayBuffer()))].map(v=>v.toString(16).padStart(2,'0')).join('');
     // View updates have no transport/capture authority. In particular a failed
     // Avatar/notice renderer cannot interrupt Stop before closing is cleared.
     const present=(callback,value)=>{try{callback(value);}catch{/* Keep owned audio cleanup running. */}};
+    const isSpanish=()=>/^es(?:-|$)/i.test(String((typeof navigator!=='undefined'&&navigator?.language)||(typeof document!=='undefined'&&document.documentElement?.lang)||''));
+    const backupNoticeText=backup=>!backup?'':backup.reason==='local_command_read_aloud_only'?(isSpanish()?'La conversación en vivo usa OpenAI; Ratios es para leer respuestas.':'Live conversation uses OpenAI; Ratios is for reading replies.'):(typeof backup.message==='string'?backup.message:'');
     const state=message=>present(onState,{active,starting,working:closing,untilStop:continuity,pending:originals.size>0,floor:false,
       reviewRequired:!!replacementReview&&replacementReview.binding===getBinding(),
       reconnecting:!closing&&(renewing||peer?.connectionState==='disconnected'),
+      voiceNotice:active&&!closing?backupNoticeText(voiceBackup):'',
       audioEnabled:audible,audioPaused:paused,playback:paused?'paused':audible&&outputLevel>0?'playing':'idle',outputLevel:paused||!audible?0:outputLevel,inputLevel:active&&!closing?inputLevel:0,...(message?{message}:{})});
     const notify=()=>present(onRecovery,[...originals.values()]);
     const usage=value=>{try{onUsage({visit,binding,...value});}catch{/* Diagnostics never fail voice cleanup. */}};
@@ -182,7 +185,7 @@ window.PublicLiveConversation=(()=>{
       // Keep every physical visit's recovery fence until its automatic upload
       // queue settles, without holding Stop/navigation on network completion.
       const retired=unlock;unlock=undefined;uploads.then(()=>retired?.(),()=>retired?.());
-      closing=false;state(completionMessage||message);notify();
+      closing=false;voiceBackup=undefined;state(completionMessage||message);notify();
     }
     let shortExpiries=0;
     async function renew({finalized=false}={}){
@@ -226,7 +229,7 @@ window.PublicLiveConversation=(()=>{
       if(renewal&&(logical!==logicalGeneration||!media||!unlock))return false;
       if(!renewal){logicalGeneration++;captureLocks=new Map();continuity=false;shortExpiries=0;}
       starting=true;const owned=++epoch;binding=getBinding();visit=crypto.randomUUID();answeredVisit=undefined;
-      completionMessage=undefined;
+      completionMessage=undefined;voiceBackup=undefined;
       const backend=getBackend(),voiceParent=renewal?.id||(continuation&&voiceContinuation?.binding===binding?voiceContinuation.id:undefined);
       usage({});
       const current=()=>owned===epoch&&(active||starting)&&!closing&&binding===getBinding();
@@ -314,6 +317,7 @@ window.PublicLiveConversation=(()=>{
             const value=JSON.parse(event.data);
             if(value.type==='prepared'){
               continuity=backend==='native'&&value.admission?.continuous_renewal===true;
+              voiceBackup=value.admission?.voice_backup;
               for(const reason of value.admission?.source_close_reasons||[])if(typeof reason==='string'&&/^source_[a-z_]{1,40}$/.test(reason))sourceReasons.add(reason);
               priorVoiceContinuation=voiceContinuation;
               voiceContinuation=value.admission?.voice_choice?{id:visit,binding}:undefined;replacementReview=undefined;preparedResolve(value);}

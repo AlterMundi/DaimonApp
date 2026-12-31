@@ -32,7 +32,7 @@ class Server(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path!='/api/interaction/audio':self.send_error(404);return
         request=json.loads(self.rfile.read(int(self.headers['Content-Length'])));offset=request['offset'];part=parts[offset];index=list(parts).index(offset)%len(durations)
-        assert request['source']==SOURCE['id'] and request['revision']==SOURCE['revision'] and request['stream'] and request['speech_provider']=='openai'
+        assert request['source']==SOURCE['id'] and request['revision']==SOURCE['revision'] and request['stream'] and 'speech_provider' not in request
         requests.append({'offset':offset,'received_at':time.monotonic(),'received_epoch_ms':time.time()*1000})
         self.send_response(200)
         headers={'Content-Type':'application/x-ndjson','X-Audio-Encoding':'pcm_s16le','X-Speech-Provider':'openai','X-Presentation-Source':SOURCE['id'],'X-Presentation-Revision':SOURCE['revision'],'X-Presentation-Offset':str(offset),'X-Presentation-End-Offset':str(offset+len(part['text'])),'X-Presentation-Next-Offset':str(part['next_offset']) if part['next_offset'] is not None else '', 'X-Presentation-Text-Sha256':hashlib.sha256(part['text'].encode()).hexdigest()}
