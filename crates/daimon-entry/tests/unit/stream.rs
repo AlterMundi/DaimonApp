@@ -297,7 +297,7 @@ fn only_a_delivery_for_everyone_or_the_paired_human_is_shown() {
 
 // ---- review of #1849, round 2 ----------------------------------------
 
-use daimon_core::model::DeliveryState;
+use daimon_core::model::{DeliveryState, ProgressText, ResolveAction};
 
 fn observed(deliveries: Vec<daimon_core::model::Delivery>) -> Observation {
     Observation {
@@ -492,8 +492,10 @@ fn what_a_turn_says_is_told_while_it_runs_and_once() {
     ];
     ended[0].parts = 2;
     (ended[2].part, ended[2].parts) = (1, 2);
-    assert_eq!(write(&mut w, true, ended.clone()).new, 1);
-    let all = [&live[..], &["t-e0000000002:completed"]].concat();
+    ended[1].progress = Some(ProgressText::Gone);
+    assert_eq!(write(&mut w, true, ended.clone()).new, 2);
+    let own = ["d-e0000000005 answer"];
+    let all = [&live[..], &own, &["t-e0000000002:completed"]].concat();
     assert_eq!(told(&path), all);
     // A restart finds the same.
     let mut again = ok(Writer::new(&path, "100", "-1001:8"));
@@ -580,7 +582,6 @@ fn a_turn_whose_harness_compacts_says_so_while_it_runs() {
 /// settled as seen) is a reply in the app.
 #[test]
 fn only_an_acknowledged_reply_is_written() {
-    use daimon_core::model::ResolveAction;
     let now = Timestamp(20);
     let shown = |state: DeliveryState| {
         rows(
@@ -760,6 +761,383 @@ fn an_end_that_was_told_is_not_told_again_with_the_answer() {
             "t-e0000000002:running",
         ];
         assert_eq!(all, want, "seen while it ran: {before}");
+    }
+}
+
+/// The last text of a turn is its answer once, in whatever pass that is seen:
+/// named where it was said on the way and is the same delivery, with a row of
+/// its own where it is another one. Never because something says the same.
+#[test]
+fn the_row_that_proves_to_be_the_answer_is_named() {
+    let of = |n: u32, kind, text: &str, state| {
+        let mut one = answer(&[], state);
+        (one.id, one.kind) = (
+            daimon_core::ids::DeliveryId::new(format!("d-e{n:010}")),
+            kind,
+        );
+        one.text = text.into();
+        one
+    };
+    let (progress, said) = (DeliveryKind::Progress, DeliveryKind::Answer);
+    let seen = |n, kind, text| of(n, kind, text, published());
+    let id = |n: u32| daimon_core::ids::DeliveryId::new(format!("d-e{n:010}"));
+    // the text of a progress message that an answer took, and that answer
+    let gone = |n, text| {
+        let mut one = seen(n, progress, text);
+        one.progress = Some(ProgressText::Gone);
+        one
+    };
+    let moves = |n, to| {
+        let mut one = seen(n, progress, "World");
+        one.progress = Some(ProgressText::Moved { to: id(to) });
+        one
+    };
+    // the same answer for a message read late, that came by the app's general
+    let elsewhere = |n, text| {
+        let mut one = seen(n, said, text);
+        (one.destination.surface, one.destination.conversation) = (Surface::Web, "100:0".into());
+        one
+    };
+    let apart = |n, text| {
+        let mut one = seen(n, said, text);
+        one.late = Some("late".into());
+        one
+    };
+    let part = |mut one: daimon_core::model::Delivery, part| {
+        (one.part, one.parts) = (part, 2);
+        one.said = Some(part);
+        one
+    };
+    let last = |mut one: daimon_core::model::Delivery| {
+        (one.part, one.parts) = (1, 2);
+        one
+    };
+    let piece = |mut one: daimon_core::model::Delivery, part| {
+        (one.part, one.parts, one.said) = (part, 2, Some(3));
+        one
+    };
+    let settled = DeliveryState::Resolved {
+        action: ResolveAction::Settled,
+    };
+    let dismissed = DeliveryState::Resolved {
+        action: ResolveAction::Dismissed,
+    };
+    // what there was while it ran; how it ended; the rows named and the answers written
+    for (case, ran, ended, named, written) in [
+        (
+            "its own row",
+            vec![seen(4, progress, "I look"), seen(5, progress, "World")],
+            vec![seen(4, progress, "I look"), seen(5, said, "World")],
+            vec![5],
+            vec![],
+        ),
+        (
+            "sent apart, and its words were there",
+            vec![seen(5, progress, "World")],
+            vec![gone(5, "World"), seen(6, said, "World")],
+            vec![],
+            vec![6],
+        ),
+        (
+            "the same, seen before it is taken out",
+            vec![seen(5, progress, "World")],
+            vec![moves(5, 6), seen(6, said, "World")],
+            vec![],
+            vec![6],
+        ),
+        (
+            "the same, settled by a person",
+            vec![seen(5, progress, "World")],
+            vec![
+                seen(5, progress, "World"),
+                of(6, said, "World", settled.clone()),
+            ],
+            vec![],
+            vec![6],
+        ),
+        (
+            "only the second place has it, and the words stay there",
+            vec![seen(5, progress, "World")],
+            vec![seen(5, progress, "World"), elsewhere(7, "World")],
+            vec![],
+            vec![7],
+        ),
+        (
+            "two texts that say the same",
+            vec![seen(5, progress, "World"), seen(6, progress, "World")],
+            vec![
+                part(seen(5, said, "World"), 0),
+                gone(6, "World"),
+                last(seen(7, said, "World")),
+            ],
+            vec![],
+            vec![7],
+        ),
+        (
+            "written outside the turn, and it says what was said",
+            vec![seen(4, progress, "I look"), seen(5, progress, "World")],
+            vec![
+                seen(4, progress, "I look"),
+                gone(5, "World"),
+                seen(6, said, "World"),
+                apart(7, "I look"),
+                apart(8, "World"),
+            ],
+            vec![],
+            vec![6, 7, 8],
+        ),
+        (
+            "sent apart, and its words were never there",
+            vec![],
+            vec![gone(5, "World"), seen(6, said, "World")],
+            vec![],
+            vec![6],
+        ),
+        (
+            "two texts, and only the first was there",
+            vec![seen(5, progress, "World")],
+            vec![
+                part(seen(5, said, "World"), 0),
+                part(seen(6, said, "and more"), 1),
+            ],
+            vec![],
+            vec![6],
+        ),
+        (
+            "two texts, both there and in place",
+            vec![seen(5, progress, "World"), seen(6, progress, "and more")],
+            vec![
+                part(seen(5, said, "World"), 0),
+                part(seen(6, said, "and more"), 1),
+            ],
+            vec![6],
+            vec![],
+        ),
+        (
+            "one text in two pieces",
+            vec![seen(5, progress, "World"), seen(6, progress, "and more")],
+            vec![
+                piece(seen(5, said, "World"), 0),
+                piece(seen(6, said, "and more"), 1),
+            ],
+            vec![5, 6],
+            vec![],
+        ),
+        (
+            "it waits for another one",
+            vec![seen(5, progress, "World")],
+            vec![seen(5, progress, "World")],
+            vec![],
+            vec![],
+        ),
+        (
+            "nobody saw it",
+            vec![seen(5, progress, "World")],
+            vec![
+                seen(5, progress, "World"),
+                of(6, said, "World", dismissed.clone()),
+            ],
+            vec![],
+            vec![],
+        ),
+    ] {
+        let dir = ok(tempfile::tempdir());
+        let path = store(dir.path(), true);
+        let look = |deliveries, result| {
+            let mut obs = observed(deliveries);
+            obs.turns = vec![turn(2, false, result)];
+            rows(&obs, "-1001:8", "e", "100", Timestamp(20))
+        };
+        let mut w = ok(Writer::new(&path, "100", "-1001:8"));
+        ok(w.write(&look(ran, None)));
+        // what is still to be acknowledged says nothing yet
+        let mut waits = ended.clone();
+        for d in waits.iter_mut().filter(|d| d.kind == said && d.id != id(5)) {
+            d.state = DeliveryState::Pending;
+        }
+        ok(w.write(&look(waits, Some(completed()))));
+        let ended = look(ended, Some(completed()));
+        ok(w.write(&ended));
+        let docs = || -> Vec<(String, String, Value)> {
+            let conn = ok(Connection::open(&path));
+            let mut all =
+                ok(conn.prepare("SELECT kind,source,doc FROM integrator_stream ORDER BY seq"));
+            let all = ok(all.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?))));
+            all.map(ok)
+                .map(|(kind, source, doc)| (kind, source, ok(serde_json::from_str(&doc))))
+                .collect()
+        };
+        let ids = |all: Vec<i32>| -> Vec<Value> {
+            all.into_iter()
+                .map(|n| json!(format!("d-e{n:010}")))
+                .collect()
+        };
+        let there = docs();
+        let status = there
+            .iter()
+            .filter(|(k, s, _)| k == "status" && s == "core_deliveries");
+        let status: Vec<_> = status.map(|(_, _, doc)| doc["answer"].clone()).collect();
+        assert_eq!(status, ids(named), "{case}");
+        let answers = there.iter().filter(|(_, _, doc)| doc["kind"] == "answer");
+        let answers: Vec<_> = answers.map(|(_, _, doc)| doc["delivery"].clone()).collect();
+        assert_eq!(answers, ids(written), "{case}");
+        // each one named is a reply that is there
+        for id in &status {
+            assert!(
+                there.iter().any(|(_, _, doc)| doc["delivery"] == *id),
+                "{case}"
+            );
+        }
+        // a restart says nothing more
+        let mut again = ok(Writer::new(&path, "100", "-1001:8"));
+        let done = ok(ok(again.write(&ended)).ok_or("waits"));
+        assert_eq!((done.new, done.conflicting), (0, 0), "{case}");
+        assert_eq!(docs(), there, "{case}");
+    }
+}
+
+/// Which delivery is the answer is not known where it is given at two places:
+/// the stream says what an earlier release says of it, and names none.
+#[test]
+fn an_answer_given_at_two_places_is_told_as_before() {
+    use daimon_core::ids::DeliveryId;
+    let of = |n: u32, kind, text: &str, state| {
+        let mut one = answer(&[], state);
+        (one.id, one.kind) = (DeliveryId::new(format!("d-e{n:010}")), kind);
+        one.text = text.into();
+        one
+    };
+    let (progress, said) = (DeliveryKind::Progress, DeliveryKind::Answer);
+    let app = |n, text, state| {
+        let mut one = of(n, said, text, state);
+        (one.destination.surface, one.destination.conversation) = (Surface::Web, "100:0".into());
+        one
+    };
+    let here = |n, kind, text| of(n, kind, text, published());
+    let words = || here(4, progress, "World");
+    let waits = DeliveryState::Pending;
+    for (case, passes, want) in [
+        (
+            "one took the words that were there: the other has a row",
+            vec![
+                vec![words()],
+                vec![here(4, said, "World"), app(5, "World", waits.clone())],
+                vec![here(4, said, "World"), app(5, "World", published())],
+            ],
+            vec!["d-e0000000005"],
+        ),
+        (
+            "sent apart, and its words were there",
+            vec![
+                vec![words()],
+                vec![
+                    words(),
+                    here(5, said, "World"),
+                    app(6, "World", published()),
+                ],
+            ],
+            vec![],
+        ),
+        (
+            "its words were not there: each place has it",
+            vec![vec![here(5, said, "World"), app(6, "World", published())]],
+            vec!["d-e0000000005", "d-e0000000006"],
+        ),
+        (
+            "the limit: told before the second place had it",
+            vec![
+                vec![words()],
+                vec![here(4, said, "World")],
+                vec![here(4, said, "World"), app(5, "World", published())],
+            ],
+            vec!["d-e0000000004:answer", "d-e0000000005"],
+        ),
+    ] {
+        let dir = ok(tempfile::tempdir());
+        let path = store(dir.path(), true);
+        let look = |deliveries: &Vec<daimon_core::model::Delivery>| {
+            let ended = deliveries.iter().any(|d| d.kind == said);
+            let mut obs = observed(deliveries.clone());
+            obs.turns = vec![turn(2, false, ended.then(completed))];
+            rows(&obs, "-1001:8", "e", "100", Timestamp(20))
+        };
+        let answers = || -> Vec<String> {
+            let all = told(&path).into_iter();
+            all.filter(|t| t.ends_with(" answer") || t.ends_with(":answer"))
+                .map(|t| {
+                    t.trim_start_matches("e:")
+                        .trim_end_matches(" answer")
+                        .to_owned()
+                })
+                .collect()
+        };
+        let mut w = ok(Writer::new(&path, "100", "-1001:8"));
+        for one in &passes {
+            ok(w.write(&look(one)));
+        }
+        assert_eq!(answers(), want, "{case}");
+        let mut again = ok(Writer::new(&path, "100", "-1001:8"));
+        ok(again.write(&look(&passes[passes.len() - 1])));
+        assert_eq!(answers(), want, "{case}, after a restart");
+    }
+}
+
+/// An answer of before this release stays as it was told, or left out, and is not
+/// named: it would be news of long ago. One that was open then is told.
+#[test]
+fn the_answers_of_before_stay_as_they_were_told() {
+    use daimon_core::ids::DeliveryId;
+    let one = |n: u32, kind, text: &str, state| {
+        let mut one = answer(&[], state);
+        (one.id, one.kind) = (DeliveryId::new(format!("d-e{n:010}")), kind);
+        one.text = text.into();
+        one
+    };
+    let (progress, said) = (DeliveryKind::Progress, DeliveryKind::Answer);
+    // its words were there, and it is another message; it is the same one
+    for (last, own, name) in [
+        (6, "d-e0000000006 answer", None),
+        (5, "", Some("d-e0000000005:answer")),
+    ] {
+        for (before, open) in [(true, false), (true, true), (false, false)] {
+            let dir = ok(tempfile::tempdir());
+            let path = store(dir.path(), true);
+            let look = |deliveries: Vec<_>, result, since: &Point| {
+                let mut obs = observed(deliveries);
+                obs.turns = vec![turn(2, false, result)];
+                let mut all = rows(&obs, "-1001:8", "e", "100", Timestamp(20));
+                as_before(&mut all, &obs, since);
+                all
+            };
+            let waits = observed(vec![one(last, said, "World", DeliveryState::Pending)]);
+            let none = observed(Vec::new());
+            let point = Point::after(
+                "",
+                if before { 9 } else { 1 },
+                if open { &waits } else { &none },
+            );
+            let mut w = ok(Writer::new(&path, "100", "-1001:8"));
+            ok(w.write(&look(
+                vec![one(5, progress, "World", published())],
+                None,
+                &point,
+            )));
+            let mut ended = vec![one(last, said, "World", published())];
+            if last == 6 {
+                ended.push(one(5, progress, "World", published()));
+            }
+            ok(w.write(&look(ended, Some(completed()), &point)));
+            let told = told(&path);
+            let is = |what: &str| told.iter().any(|t| t == what);
+            let now = !before || open;
+            assert!(is("d-e0000000005 progress"), "{told:?}");
+            assert_eq!(is(own), now && last == 6, "{last} {before} {open} {told:?}");
+            assert_eq!(
+                name.is_some_and(is),
+                now && last == 5,
+                "{last} {before} {open} {told:?}"
+            );
+        }
     }
 }
 

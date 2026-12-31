@@ -383,6 +383,24 @@ readers are not switched yet.
   `matrix:MESSAGE`): a client that reads both shows it once.
   Who wrote over Matrix has `name` too, when the owner's labels registry names
   that being.
+  What a turn says while it runs is a `reply` with `kind: "progress"`. The answer
+  of the turn is its last text, which may be in pieces, and it is said in one of
+  two ways. Where that text is the same delivery that was said on the way, its
+  `reply` is not written again: a `status` of `core_deliveries` comes with its
+  `doc.delivery` in `answer`, once, which may be after the end of the turn. It is
+  the answer from there on, as one with `kind: "answer"` that came at that moment.
+  Where the answer has a message of its own, it is a `reply` with
+  `kind: "answer"`, also if the same words are there as said on the way: then
+  they are shown twice, and only that one is the answer. A `progress` reply
+  that no `status` names is, so far, only what was said on the way; nothing
+  follows from it about the turn. One limit: where an answer is given at two
+  places of the conversation (to a message of the app that was read late, and
+  to one of Telegram), which of its deliveries is the answer is not said. It is
+  not named, unless it was told before the second place had it, and the `reply`
+  of each place comes or not as in an earlier release: a client can have it
+  twice, or only as said on the way. An earlier release wrote neither for an
+  answer whose words were there, and those of before the first start of this
+  one stay so.
   What it says in a turn that serves nothing of the person has `asked_by`, with
   whose it is in `kind`: `topic` (another conversation, with `conversation` and
   `name`), `being` (another being, or somebody of the tribe, with `author` and

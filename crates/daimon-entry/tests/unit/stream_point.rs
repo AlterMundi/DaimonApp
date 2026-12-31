@@ -362,3 +362,34 @@ fn health_says_what_the_rows_wait_for() {
     switch.waits(None);
     assert_eq!(switch.health()["ok"], true);
 }
+
+/// From where the answers are told as this release tells them is decided at its
+/// first start, also where the app had its stream before, and no later start,
+/// nor an earlier release between two of them, moves it.
+#[test]
+fn where_the_answers_change_is_decided_once() {
+    let dir = ok(tempfile::tempdir());
+    let first = {
+        let mut core = core(dir.path(), 7, 10);
+        // the stream was there from before
+        let point = Point::after(OF, 2, &observed(&[]));
+        ok(point.save(&mut core, Timestamp(10)));
+        let switch = Switch::open(&mut core, Timestamp(10), OF);
+        assert_eq!(
+            (switch.answers.first, switch.answers.told("d-e0000000007")),
+            (8, false)
+        );
+        assert!(switch.answers.told("d-e0000000008"));
+        switch.answers.clone()
+    };
+    let mut again = core(dir.path(), 30, 20);
+    assert_eq!(Switch::open(&mut again, Timestamp(20), OF).answers, first);
+    // one of another conversation, or that is not whole, is decided again
+    let there = again.sequence() + 1;
+    assert_eq!(
+        Switch::open(&mut again, Timestamp(21), "100/-1001:9/")
+            .answers
+            .first,
+        there
+    );
+}
