@@ -284,11 +284,11 @@ def as_it_happens():
         x.restart()
         time.sleep(3)
         assert g.mine() == events and said(events) == ['I look first.', 'It is built.'], kinds(g.mine())
-        # Both were there as said on the way; each is named once as the answer,
-        # also the last one, which has a message of its own in Telegram.
+        # Both were there as said on the way. The last one, which has a message
+        # of its own in Telegram, is named as the answer, once.
         there = [e['doc']['delivery'] for e in events if e['kind'] == 'reply' and e['doc']['kind'] == 'progress']
         named = [e['doc']['answer'] for e in events if e['kind'] == 'status' and e['source'] == 'core_deliveries']
-        assert len(there) == 2 and sorted(named) == sorted(there), (there, named)
+        assert len(there) == 2 and named == there[1:], (there, named)
         items = g.thread()
         assert [(i['role'], i.get('receipt')) for i in items] == [('user', 'done'), ('assistant', None), ('assistant', None)], items
 

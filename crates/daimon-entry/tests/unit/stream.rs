@@ -493,8 +493,8 @@ fn what_a_turn_says_is_told_while_it_runs_and_once() {
     (ended[2].part, ended[2].parts) = (1, 2);
     ended[1].progress = Some(ProgressText::Gone);
     ended[2].took = Some(ended[1].id.clone());
-    assert_eq!(write(&mut w, true, ended.clone()).new, 3);
-    let named = ["d-e0000000003:answer", "d-e0000000004:answer"];
+    assert_eq!(write(&mut w, true, ended.clone()).new, 2);
+    let named = ["d-e0000000004:answer"];
     let all = [&live[..], &named, &["t-e0000000002:completed"]].concat();
     assert_eq!(told(&path), all);
     // A restart finds the same.
@@ -813,6 +813,10 @@ fn the_row_that_proves_to_be_the_answer_is_named() {
         one.said = one.took.is_none().then_some(part);
         one
     };
+    let piece = |mut one: daimon_core::model::Delivery, part| {
+        (one.part, one.parts, one.said) = (part, 2, Some(3));
+        one
+    };
     let settled = DeliveryState::Resolved {
         action: ResolveAction::Settled,
     };
@@ -893,14 +897,14 @@ fn the_row_that_proves_to_be_the_answer_is_named() {
             vec![7],
         ),
         (
-            "two parts that say the same",
+            "two texts that say the same",
             vec![seen(5, progress, "World"), seen(6, progress, "World")],
             vec![
                 part(seen(5, said, "World"), 0),
                 gone(6, "World"),
                 part(took(7, "World", 6, published()), 1),
             ],
-            vec![5, 6],
+            vec![6],
             vec![],
         ),
         (
@@ -931,11 +935,34 @@ fn the_row_that_proves_to_be_the_answer_is_named() {
             vec![6],
         ),
         (
-            "two parts, one of them there",
+            "two texts, and only the first was there",
             vec![seen(5, progress, "World")],
-            vec![seen(5, said, "World"), seen(6, said, "and more")],
-            vec![5],
+            vec![
+                part(seen(5, said, "World"), 0),
+                part(seen(6, said, "and more"), 1),
+            ],
+            vec![],
             vec![6],
+        ),
+        (
+            "two texts, both there and in place",
+            vec![seen(5, progress, "World"), seen(6, progress, "and more")],
+            vec![
+                part(seen(5, said, "World"), 0),
+                part(seen(6, said, "and more"), 1),
+            ],
+            vec![6],
+            vec![],
+        ),
+        (
+            "one text in two pieces",
+            vec![seen(5, progress, "World"), seen(6, progress, "and more")],
+            vec![
+                piece(seen(5, said, "World"), 0),
+                piece(seen(6, said, "and more"), 1),
+            ],
+            vec![5, 6],
+            vec![],
         ),
         (
             "it waits for another one",

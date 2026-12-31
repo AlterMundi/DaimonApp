@@ -68,10 +68,11 @@
 //!   Telegram has it, as a `progress` reply that answers nothing: it keeps its
 //!   key and stays as it was written when it proves to be a part of the answer,
 //!   and an answer with the same words, sent as a message of its own, is not
-//!   written again. Then a status (`ID:answer`) says of that row that it is
-//!   the answer, once for each row, because the core made it so: the same
-//!   delivery, or the one that the answer took (`Delivery::took`). Never
-//!   because the words are the same. A text written outside any turn is of its
+//!   written again. Then a status (`ID:answer`) says of the row with the last
+//!   text of the turn that it is the answer, once for each row, because the
+//!   core made it so: the same delivery, or the one that the answer took
+//!   (`Delivery::took`). Never because the words are the same. The texts
+//!   before it were only said on the way. A text written outside any turn is of its
 //!   own, whatever it says. After the turn none is written any more. A step of the goal
 //!   is told to run from its start, though it said nothing yet.
 //! - **Settled by hand is said so.** An answer whose acknowledgement was lost
@@ -474,6 +475,23 @@ fn took<'a>(all: &'a [Delivery], d: &'a Delivery) -> Option<&'a DeliveryId> {
     })
 }
 
+/// Whether it is the last text of its turn, or a piece of it. The core makes
+/// all that a turn said on the way parts of its result, and only the last one
+/// is what the person waits for: the others stay where they were said.
+fn is_last(all: &[Delivery], d: &Delivery) -> bool {
+    let beside = |x: &&Delivery| {
+        x.kind == d.kind
+            && x.late.is_none()
+            && x.turn == d.turn
+            && x.audience == d.audience
+            && (x.destination.surface, &x.destination.conversation)
+                == (d.destination.surface, &d.destination.conversation)
+    };
+    (all.iter().filter(beside))
+        .find(|x| x.part + 1 == x.parts)
+        .is_some_and(|last| last.id == d.id || d.said.is_some() && last.said == d.said)
+}
+
 /// The same for an answer of before the core kept which text it took: those of
 /// its turn that say the same and were taken by one, or by whoever settled it.
 /// It is not written twice; which one it was is not said.
@@ -745,7 +763,7 @@ pub(crate) fn rows(
                 Only::Without(before.clone())
             },
         });
-        if kind == "answer" {
+        if kind == "answer" && (took.is_some() || is_last(&obs.deliveries, d)) {
             // It took that one, or is that one itself.
             let it = took.unwrap_or(&d.id).0.clone();
             let mut doc = json!({"local_turn": turn, "conversation": home, "engine": "new",
