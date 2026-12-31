@@ -617,7 +617,17 @@ function fixture({nativeChoice=false,entryReview=false,modeMismatch=false,review
   assert.equal(noticeEl.hidden,true,'voiceNotice clears when Live session ends');
   mode.close();
  }
- // Exercise real voice-studio.js for local-command model-swap compatibility and disabled audition.
+ // Verify Spanish localization of Live voiceNotice in openai-live.js.
+ {
+  const esNotice=fixture({voiceBackup:{provider:'openai-live',voice:'cedar',configured_voice:'profunda_octava',reason:'local_command_read_aloud_only',message:backupMsg}});
+  esNotice.navigator.language='es-AR';
+  await esNotice.start();
+  const esActive=esNotice.states.find(s=>s.active===true&&s.voiceNotice==='La conversación en vivo usa OpenAI; Ratios es para leer respuestas.');
+  assert(esActive,'Expected Spanish Live voiceNotice when navigator.language is es-AR');
+  await esNotice.engine.hold();
+ }
+ // Exercise real voice-studio.js for local-command model-swap compatibility, disabled audition,
+ // zero display of raw profunda_octava id (button & unnamed saved option), and reading-only Use copy.
  {
   const mk=tag=>({tagName:tag.toUpperCase(),children:[],dataset:{},attributes:{},handlers:{},style:{},value:'',textContent:'',disabled:false,hidden:false,
     classList:{add(){},remove(){},toggle(){}},
@@ -638,22 +648,25 @@ function fixture({nativeChoice=false,entryReview=false,modeMismatch=false,review
   const container=mk('div');
   const previewPosts=[];
   const oldRevId='11111111-1111-4111-8111-111111111111';
+  let voiceState={
+    generation:1,
+    active:oldRevId,
+    audition_available:true,
+    compatible_models:['gpt-live-1.1'],
+    profiles:[
+      {provider:'openai',api:'gpt-live',model:'gpt-live-1.1',voice:'cedar'},
+      {provider:'local-command',api:'read-aloud',model:'ratios-t2-es-ar',voice:'profunda_octava'},
+    ],
+    versions:[{
+      id:oldRevId,delivery:'',
+      profile:{provider:'local-command',api:'read-aloud',model:'ratios-v2-es-ar',voice:'profunda_octava'},
+    }],
+  };
   const api=async(route,body)=>{
-    if(route==='interaction/avatars/voice'&&!body){
-      return {
-        generation:1,
-        active:oldRevId,
-        audition_available:true,
-        compatible_models:['gpt-live-1.1'],
-        profiles:[
-          {provider:'openai',api:'gpt-live',model:'gpt-live-1.1',voice:'cedar'},
-          {provider:'local-command',api:'read-aloud',model:'ratios-t2-es-ar',voice:'profunda_octava'},
-        ],
-        versions:[{
-          id:oldRevId,name:'Profunda octava',delivery:'',
-          profile:{provider:'local-command',api:'read-aloud',model:'ratios-v2-es-ar',voice:'profunda_octava'},
-        }],
-      };
+    if(route==='interaction/avatars/voice'&&!body)return voiceState;
+    if(route==='interaction/avatars/voice'&&body?.action==='use'){
+      voiceState={...voiceState,generation:voiceState.generation+1,active:body.id};
+      return {generation:voiceState.generation,active:voiceState.active,versions:voiceState.versions};
     }
     if(route==='interaction/avatars/voice/previews'){
       if(body)previewPosts.push(body);
@@ -675,6 +688,16 @@ function fixture({nativeChoice=false,entryReview=false,modeMismatch=false,review
   assert.equal(listenBtn.disabled,true,'Listen preview button must be disabled for local-command profile');
   const localBtn=findAll(container,c=>c.tagName==='BUTTON'&&c.dataset?.voice==='profunda_octava')[0];
   assert(localBtn,'Expected local-command voice button');
+  assert.equal(localBtn.textContent,'Ratios','Local-command button must show Ratios, never raw voice id');
+  const savedOptions=findAll(container,c=>c.tagName==='OPTION');
+  assert(savedOptions.some(o=>o.textContent.includes('Ratios')),'Unnamed saved local revision must fall back to Ratios');
+  const allVisibleText=findAll(container,c=>typeof c.textContent==='string').map(c=>c.textContent).join('\n');
+  assert(!allVisibleText.includes('profunda_octava'),'Voice Studio must never display raw profunda_octava id');
+  useBtn.handlers.click();
+  await new Promise(r=>setTimeout(r,20));
+  const statusText=findAll(container,c=>c.attributes?.role==='status').map(c=>c.textContent).join('\n');
+  assert(statusText.includes('Chosen for reading replies aloud. Live voice chats use OpenAI.'),'Reading-only Use confirmation must accurately state reading-only scope');
+  assert(!statusText.includes('next voice chat'),'Reading-only Use confirmation must not promise next voice chat');
   localBtn.handlers.click();
   await new Promise(r=>setTimeout(r,20));
   assert.equal(previewPosts.length,0,'Clicking a Ratios local-command voice must not call OpenAI preview audition');

@@ -808,7 +808,7 @@ class Companion(unittest.TestCase):
     def test_explicit_speech_profile_has_no_default_fallback_and_reuses_capacity(self):
         from unittest.mock import AsyncMock
         from dashboard.speech import Speech
-        selected={**self.body,'speech_provider':'openai'}
+        selected={**self.body,'speech_provider':'openai','speech_backup':True}
         self.assertEqual(self.client.post('/api/interaction/audio',json=selected,headers=self.headers).status_code,409)
         self.assertEqual(self.speech.calls,[])
         binding=self.root/'openai-route.json'
@@ -823,6 +823,7 @@ class Companion(unittest.TestCase):
             engines.append(engine)
             return b'qualified synthetic audio',{'audio_sha256':'c'*64}
         with patch.object(Speech,'render',render):
+            self.assertEqual(self.client.post('/api/interaction/audio',json={**self.body,'speech_provider':'openai'},headers=self.headers).status_code,409)
             response=self.client.post('/api/interaction/audio',json=selected,headers=self.headers)
             self.assertEqual(response.status_code,200);self.assertEqual(response.headers['x-speech-provider'],'openai-realtime')
             self.assertEqual(engines[-1].binding,binding)
@@ -902,7 +903,7 @@ class Companion(unittest.TestCase):
         self.client.close();self.client=self.client_for()
         openai.write_text(binding.read_text())  # The file changes after the start.
         for body in ({},{'stream':True}):
-            asked=self.client.post('/api/interaction/audio',json={**self.body,**body,'speech_provider':'openai'},headers=self.headers)
+            asked=self.client.post('/api/interaction/audio',json={**self.body,**body,'speech_provider':'openai','speech_backup':True},headers=self.headers)
             self.assertEqual(asked.status_code,409,asked.text)
         with self.assertRaisesRegex(ValueError,'Realtime route'):
             create_app({**self.config,'speech_openai':{'binding':str(binding)}},self.provider,lambda raw,bot:int(raw))
@@ -974,7 +975,7 @@ class Companion(unittest.TestCase):
         async def render(engine,source,*,before_synthesis=None):
             engines.append(engine);rendered_parts.append(source);return b'synthetic audio',{'audio_sha256':'c'*64}
         with patch('dashboard.voice_studio.configured_profiles',return_value=[profile]),patch.object(Speech,'render',render):
-            response=self.client.post('/api/interaction/audio',json={**self.body,'speech_provider':'openai'},headers=self.headers)
+            response=self.client.post('/api/interaction/audio',json={**self.body,'speech_provider':'openai','speech_backup':True},headers=self.headers)
             self.assertEqual(response.status_code,200,response.text)
             self.assertEqual(engines[-1].receiving_route()['voice'],'willow')
             self.assertIn('Calm.',engines[-1].receiving_route()['instruction'])
@@ -986,18 +987,18 @@ class Companion(unittest.TestCase):
             self.assertEqual(self.provider.source['text'][:first_end],rendered_parts[-1]['text'])
             canonical={**self.provider.source,'offset':first_end,'text':self.provider.source['text'][first_end:]}
             self.assertEqual(second_end,speech_part(canonical,240)['next_offset'])
-            self.assertEqual(self.client.post('/api/interaction/audio',json={**self.body,'speech_provider':'openai','text':'forged'},headers=self.headers).status_code,409)
+            self.assertEqual(self.client.post('/api/interaction/audio',json={**self.body,'speech_provider':'openai','speech_backup':True,'text':'forged'},headers=self.headers).status_code,409)
             # A live prefix has already reserved its full range in LiveSpeech.
             # Do not shorten it behind that cursor or pre-admit a later gap.
             live={**self.provider.source,'kind':'integrator_live','offset':320,
                   'text':('A complete frozen provisional sentence. '*25),'next_offset':None}
             with patch.object(self.provider,'presentation_part',return_value=live):
-                provisional=self.client.post('/api/interaction/audio',json={**self.body,'offset':320,'speech_provider':'openai'},headers=self.headers)
+                provisional=self.client.post('/api/interaction/audio',json={**self.body,'offset':320,'speech_provider':'openai','speech_backup':True},headers=self.headers)
             self.assertEqual(provisional.status_code,200,provisional.text)
             self.assertGreater(len(rendered_parts[-1]['text']),240)
             self.assertLessEqual(len(rendered_parts[-1]['text']),640)
             self.assertEqual(provisional.headers['x-presentation-lookahead-offset'],'')
-            streamed=self.client.post('/api/interaction/audio',json={**self.body,'speech_provider':'openai','stream':True},headers=self.headers)
+            streamed=self.client.post('/api/interaction/audio',json={**self.body,'speech_provider':'openai','speech_backup':True,'stream':True},headers=self.headers)
             self.assertEqual(streamed.status_code,200,streamed.text)
             self.assertTrue(streamed.headers['content-type'].startswith('audio/wav'))
             self.assertEqual(engines[-1].receiving_route()['voice'],'willow')

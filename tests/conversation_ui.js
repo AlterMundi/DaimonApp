@@ -194,7 +194,7 @@ function boot(readOnly=false,standalone=false,options={}) {
       items:selected.map(source), cursor:{delivery:0,native:selected.at(-1) || cursor},
       newest:{delivery:0,native:Math.max(0,...selected)}, more:numbers.length > 8};
   };
-  const context = vm.createContext({performance:options.monotonic?{now:options.monotonic}:performance,crypto:require("node:crypto").webcrypto,Date:optionsForFixture.confirmNow===undefined?Date:class extends Date{static now(){return optionsForFixture.confirmNow;}},window:{navigator:{mediaSession,clipboard:options.copyRich?{write:async items=>{copied.push(await (await items[0].data['text/plain']).text());}}:{writeText:async text=>{if(options.copyDenied)throw Error("Clipboard permission denied");copied.push(text);}}},ClipboardItem:options.copyRich?class{constructor(data){this.data=data;}}:undefined,localStorage:options.followStorage?{getItem:key=>options.followStorage.get(key)??null,setItem:(key,value)=>options.followStorage.set(key,value)}:undefined,addEventListener(name,fn) {subscribe(windowEvents,name,fn);}}, document,
+  const context = vm.createContext({performance:options.monotonic?{now:options.monotonic}:performance,crypto:require("node:crypto").webcrypto,Date:optionsForFixture.confirmNow===undefined?Date:class extends Date{static now(){return optionsForFixture.confirmNow;}},window:{navigator:{language:options.language||'en',mediaSession,clipboard:options.copyRich?{write:async items=>{copied.push(await (await items[0].data['text/plain']).text());}}:{writeText:async text=>{if(options.copyDenied)throw Error("Clipboard permission denied");copied.push(text);}}},ClipboardItem:options.copyRich?class{constructor(data){this.data=data;}}:undefined,localStorage:options.followStorage?{getItem:key=>options.followStorage.get(key)??null,setItem:(key,value)=>options.followStorage.set(key,value)}:undefined,addEventListener(name,fn) {subscribe(windowEvents,name,fn);}}, document,
     location:{href:"https://fixture.invalid/?view=conversation"}, history:{replaceState() {}},
     URL, URLSearchParams, Event, AbortController, setTimeout:timeout, clearTimeout:cancelTimeout, TextEncoder, Blob, crypto:options.immediateHash?{...require("node:crypto"),subtle:{digest:(_algorithm,bytes)=>Promise.resolve(require("node:crypto").createHash('sha256').update(new Uint8Array(bytes)).digest())}}:options.hashHold?{...require("node:crypto"),subtle:{digest:(algorithm,bytes)=>options.hashHold.active?new Promise(resolve=>options.hashHold.releases.push(()=>resolve(require("node:crypto").createHash('sha256').update(bytes).digest()))):require("node:crypto").subtle.digest(algorithm,bytes)}}:require("node:crypto"),
     fetch:(_route, options) => {
@@ -704,13 +704,14 @@ function boot(readOnly=false,standalone=false,options={}) {
   assert.equal(admissionNotice(),'','The same originals settled through ordinary reads');
   assert.equal(directVoice.nativePosts.length,0);
   directVoice.continuous().mode.close();
-  const openaiOnly=boot(false,true,{capture:true,openaiConversation:true,progressive:true,immediateHash:true});openaiOnly.audio();await openaiOnly.ui.refresh();
+  const openaiOnly=boot(false,true,{capture:true,openaiConversation:true,openaiSpeechBackup:true,progressive:true,immediateHash:true});openaiOnly.audio();await openaiOnly.ui.refresh();
   assert.equal(openaiOnly.nodes.get('#conversation-services-choice').hidden,false);
   const services=openaiOnly.nodes.get('#conversation-services-engine');services.value='openai';services.handlers.change();
   assert.equal(openaiOnly.transcriptionProfile(),'openai');
+  const openaiSpeechSelect=openaiOnly.nodes.get('#conversation-speech-engine');openaiSpeechSelect.value='openai';openaiSpeechSelect.handlers.change();
   const openaiCard=openaiOnly.nodes.get('#conversation-timeline').children.find(c=>c.dataset.sourceId==='native:8');await openaiCard.children[3].children[1].handlers.click();
   await until(()=>openaiOnly.audioCalls.length===1);
-  assert.equal(openaiOnly.audioCalls[0].speech_provider,'openai');assert.equal(openaiOnly.audioCalls[0].stream,undefined,'Batch OpenAI WAV must not silently use the default Qwen stream');
+  assert.equal(openaiOnly.audioCalls[0].speech_provider,'openai');assert.equal(openaiOnly.audioCalls[0].speech_backup,true);assert.equal(openaiOnly.audioCalls[0].stream,undefined,'Batch OpenAI WAV must not silently use the default Qwen stream');
   services.value='current';services.handlers.change();assert.equal(openaiOnly.transcriptionProfile(),'openai','Do not switch the provider of an active preparation');
   const editable=boot(false,true,{capture:true});await editable.ui.refresh();const editableInput=editable.nodes.get('#conversation-message');const selectionEdits=[];editableInput.setSelectionRange=(a,b)=>selectionEdits.push([a,b]);
   const captureDraft={id:'edited-capture',binding:'fixture',active:true,editable:true,text:'Automatic opening'};
@@ -3197,7 +3198,7 @@ function boot(readOnly=false,standalone=false,options={}) {
     const speechChoiceBox=l.nodes.get('#conversation-speech-choice');
     const speechEngine=l.nodes.get('#conversation-speech-engine');
     assert.equal(speechChoiceBox.hidden,false,'Read-aloud voice selector should be visible in Settings');
-    assert.equal(speechEngine.value,'local','Default read-aloud voice in Settings is Ratios (local)');
+    assert.equal(speechEngine.value,'default','Default read-aloud voice in Settings is default (Ratios)');
     const cards=l.nodes.get('#conversation-answers').children;
     const findButtons=el=>el.children.flatMap(c=>[...(c.handlers?.click?[c]:[]),...findButtons(c)]);
     const listenBtn=findButtons(cards[0]).find(b=>b.textContent==='Listen');
@@ -3217,9 +3218,9 @@ function boot(readOnly=false,standalone=false,options={}) {
     assert.equal(l.audioCalls[1].speech_provider,'openai');
     assert.equal(l.audioCalls[1].speech_backup,true);
     assert.equal(l.audioCalls[1].source,l.audioCalls[0].source);
-    // Stop playback and switch back to Ratios (local) in Settings -> omits speech_provider and speech_backup.
+    // Stop playback and switch back to Ratios (default) in Settings -> omits speech_provider and speech_backup.
     l.ui.stop();
-    speechEngine.value='local';
+    speechEngine.value='default';
     speechEngine.handlers.change();
     localOpts.localBackupFailure=false;
     const nextListen=findButtons(cards[1]).find(b=>b.textContent==='Listen');
@@ -3269,6 +3270,72 @@ function boot(readOnly=false,standalone=false,options={}) {
     assert.equal(resumed.speech_provider,'openai');
     assert.equal(resumed.speech_backup,true);
     p.ui.stop();
+  }
+  // SabioAstra Case 1 (SabioFable §6 cut): speechDefaultProvider='gemini-tts' with ASR
+  // voice_services_default='openai' and no Settings change -> Listen sends NO speech_provider
+  // and NO speech_backup on BOTH initial and continuation offsets!
+  {
+    const longText='Lectura con Gemini por defecto aunque ASR use OpenAI. '.repeat(8);
+    const geminiOpts={openaiDefault:true,openaiConversation:true,speechDefaultProvider:'gemini-tts',openaiSpeechBackup:true,incremental:true};
+    const g=boot(false,false,geminiOpts);g.audio();
+    g.replyTexts.set('native:8',longText);
+    await g.ui.refresh(true);await settle();
+    const findButtons=el=>el.children?el.children.flatMap(c=>[...(c.handlers?.click?[c]:[]),...findButtons(c)]):[];
+    const card=g.nodes.get('#conversation-answers').children.find(c=>c.dataset?.sourceId==='native:8')||g.nodes.get('#conversation-answers').children[0];
+    const listenBtn=findButtons(card).find(b=>b.textContent==='Listen');
+    await listenBtn.handlers.click();await settle();
+    assert.equal(g.audioCalls[0].source,'native:8');
+    assert.equal(g.audioCalls[0].offset,0);
+    assert.equal(g.audioCalls[0].speech_provider,undefined,'Default non-OpenAI reader (gemini-tts) must NEVER send speech_provider');
+    assert.equal(g.audioCalls[0].speech_backup,undefined,'Default non-OpenAI reader (gemini-tts) must NEVER send speech_backup');
+    // Continuation offset (120) also omits speech_provider and speech_backup!
+    const contCall=g.audioCalls.find(c=>c.offset===120);
+    assert(contCall,'Expected continuation prefetch for offset 120');
+    assert.equal(contCall.speech_provider,undefined,'Continuation offset must omit speech_provider');
+    assert.equal(contCall.speech_backup,undefined,'Continuation offset must omit speech_backup');
+    g.ui.stop();
+  }
+  // SabioAstra Case 2 (binding scope): OpenAI backup choice stays active across same-binding
+  // polls, and resets back to default (with any pending audio error cleared) when binding changes!
+  {
+    const bindOpts={binding:'fixture',openaiOnly:true,openaiDefault:true,openaiConversation:true,openaiSpeechBackup:true,speechDefaultProvider:'local-command'};
+    const b=boot(false,false,bindOpts);b.audio();
+    await b.ui.refresh(true);await settle();
+    const findButtons=el=>el.children?el.children.flatMap(c=>[...(c.handlers?.click?[c]:[]),...findButtons(c)]):[];
+    const speechEngine=b.nodes.get('#conversation-speech-engine');
+    speechEngine.value='openai';
+    speechEngine.handlers.change();
+    // Same-binding poll preserves OpenAI backup choice.
+    await b.ui.refresh(true);await settle();
+    assert.equal(speechEngine.value,'openai','Same-binding poll must preserve explicit OpenAI choice');
+    const firstCard=b.nodes.get('#conversation-answers').children[0];
+    await findButtons(firstCard).find(btn=>btn.textContent==='Listen').handlers.click();await settle();
+    assert.equal(b.audioCalls.at(-1).speech_provider,'openai');
+    assert.equal(b.audioCalls.at(-1).speech_backup,true);
+    b.ui.stop();
+    // Switch binding from 'fixture' -> 'second': MUST reset speechChoice to 'default'!
+    bindOpts.binding='second';
+    b.addReplies(1);
+    await b.ui.refresh(true);await settle();
+    assert.equal(speechEngine.value,'default','Binding transition must reset Read-aloud voice back to default');
+    const secondCard=b.nodes.get('#conversation-answers').children[0];
+    await findButtons(secondCard).find(btn=>btn.textContent==='Listen').handlers.click();await settle();
+    const afterBind=b.audioCalls.at(-1);
+    assert.equal(afterBind.source,'native:9');
+    assert.equal(afterBind.speech_provider,undefined,'After binding change, Listen must NOT send speech_provider');
+    assert.equal(afterBind.speech_backup,undefined,'After binding change, Listen must NOT send speech_backup');
+    b.ui.stop();
+  }
+  // Spanish localization of Ratios 503 failure copy in conversation.js
+  {
+    const esOpts={language:'es-AR',openaiOnly:true,openaiDefault:true,openaiConversation:true,speechDefaultProvider:'local-command',openaiSpeechBackup:true,localBackupFailure:true};
+    const es=boot(false,false,esOpts);es.audio();
+    await es.ui.refresh(true);await settle();
+    const findButtons=el=>el.children?el.children.flatMap(c=>[...(c.handlers?.click?[c]:[]),...findButtons(c)]):[];
+    const card=es.nodes.get('#conversation-answers').children[0];
+    await findButtons(card).find(btn=>btn.textContent==='Listen').handlers.click();await settle();
+    assert.equal(es.nodes.get('#conversation-state').textContent,'Ratios no responde. Podés elegir OpenAI en Ajustes.');
+    es.ui.stop();
   }
   console.log('Reading again: lost read, silent channel, background and return, one at a time and always an end passed.');
 }).catch(error=>{console.error(error);process.exitCode=1;});

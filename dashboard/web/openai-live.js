@@ -19,10 +19,12 @@ window.PublicLiveConversation=(()=>{
     // View updates have no transport/capture authority. In particular a failed
     // Avatar/notice renderer cannot interrupt Stop before closing is cleared.
     const present=(callback,value)=>{try{callback(value);}catch{/* Keep owned audio cleanup running. */}};
+    const isSpanish=()=>/^es(?:-|$)/i.test(String((typeof navigator!=='undefined'&&navigator?.language)||(typeof document!=='undefined'&&document.documentElement?.lang)||''));
+    const backupNoticeText=backup=>!backup?'':backup.reason==='local_command_read_aloud_only'?(isSpanish()?'La conversación en vivo usa OpenAI; Ratios es para leer respuestas.':'Live conversation uses OpenAI; Ratios is for reading replies.'):(typeof backup.message==='string'?backup.message:'');
     const state=message=>present(onState,{active,starting,working:closing,untilStop:continuity,pending:originals.size>0,floor:false,
       reviewRequired:!!replacementReview&&replacementReview.binding===getBinding(),
       reconnecting:!closing&&(renewing||peer?.connectionState==='disconnected'),
-      voiceNotice:active&&!closing&&typeof voiceBackup?.message==='string'?voiceBackup.message:'',
+      voiceNotice:active&&!closing?backupNoticeText(voiceBackup):'',
       audioEnabled:audible,audioPaused:paused,playback:paused?'paused':audible&&outputLevel>0?'playing':'idle',outputLevel:paused||!audible?0:outputLevel,inputLevel:active&&!closing?inputLevel:0,...(message?{message}:{})});
     const notify=()=>present(onRecovery,[...originals.values()]);
     const usage=value=>{try{onUsage({visit,binding,...value});}catch{/* Diagnostics never fail voice cleanup. */}};

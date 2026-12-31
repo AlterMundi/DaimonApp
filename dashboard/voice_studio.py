@@ -32,7 +32,7 @@ def configured_live_profiles(config):
             for name in dict.fromkeys((voice,*approved))]
 
 
-def configured_local_profiles(config):
+def configured_local_profiles(config, fallback=None):
     speech_cfg=config.get('speech')
     if not isinstance(speech_cfg,dict) or not isinstance(speech_cfg.get('binding'),str):
         return []
@@ -46,15 +46,15 @@ def configured_local_profiles(config):
     try:
         selected=speech_route(binding)
     except (OSError,ValueError,RenderError):
-        return []
+        return copy.deepcopy(list(fallback)) if fallback else []
     if selected['provider']!='local-command':
-        return []
+        return copy.deepcopy(list(fallback)) if fallback else []
     return [{'provider':'local-command','api':'read-aloud',
              'model':selected['model'],'voice':selected['voice']}]
 
 
-def configured_profiles(config):
-    return [*configured_live_profiles(config), *configured_local_profiles(config)]
+def configured_profiles(config, local_fallback=None):
+    return [*configured_live_profiles(config), *configured_local_profiles(config, fallback=local_fallback)]
 
 
 def choice(revision,profile):

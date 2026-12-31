@@ -453,7 +453,6 @@ main > #conversation { display:flex;flex:1;flex-direction:column;min-height:0; }
 .message-time { display:block; margin-top:6px; text-align:right; font-size:11px; line-height:1.4; opacity:.65; font-variant-numeric:tabular-nums; white-space:nowrap; }
 .message-time[hidden] { display:none; }
 .reply-error { font-size:14px;color:var(--warn);display:flex;flex-wrap:wrap;align-items:center;gap:8px; }
-.speech-backup-retry { min-height:32px;padding:4px 10px;font-size:13px; }
 #conversation-player { flex-shrink:0;border-top:2px solid var(--accent);padding:10px 0 0; }
 #conversation-player strong { overflow-wrap:anywhere;min-width:0; }
 #conversation-audio { width:100%;max-width:100%;margin-top:8px; }

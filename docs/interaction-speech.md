@@ -38,21 +38,24 @@ private route JSON file using absolute local paths:
   "command": ["/absolute/private/local-tts-wrapper"],
   "digest_files": ["/absolute/private/model.weights"],
   "cache_root": "/absolute/private/speech-cache",
-  "timeout_seconds": 30
+  "timeout_seconds": 45
 }
 ```
 
 The wrapper runs inside `unshare -r -n -p -f --kill-child=SIGKILL` (isolated
 user, network and PID namespaces) with a minimal environment (`PATH`, `LANG`,
 `LC_ALL`), stays in the renderer's process group so
-supervisor timeouts or cancellations kill the entire descendant tree atomically,
+supervisor timeouts or cancellations kill the entire descendant tree atomically
+(45 s inner renderer timeout, 60 s outer supervisor deadline; observed baseline
+synthesis took `9.4 s` for a `240`-character Spanish passage),
 reads bounded JSON (`schema`, `text`, `language`, `voice`) on stdin, and writes
 complete mono 16-bit PCM WAV (up to 48 kHz, bounded to 8 MiB and 120 seconds) to
 stdout. Cache identity hashes `model`, `command[0]` bytes, and every regular
 file in `digest_files` (missing or non-regular assets fail closed). Streaming
 output is rejected (`streaming_output=true` refuses startup); `incremental_segments`
-defaults to `true` (explicit `false` refuses startup) so replies chunk into
-240-character parts with a certified lookahead boundary.
+defaults to `true` (explicit `false` refuses startup) so replies target
+240-character chunks with a certified lookahead boundary (a splitting target, not
+a hard bound, because a whole Markdown span can exceed 240 characters).
 
 ### Reading default rule
 
@@ -63,28 +66,37 @@ readable `local-command` route in `[speech]` and fails closed at startup;
 `[speech]` holds a `local-command` route without `speech_default="local"`), and
 otherwise a readable `[speech]` binding is required (failing closed if
 unreadable or missing) where `local-command` always wins over
-`voice_services_default="openai"`.
+`voice_services_default="openai"`. `#Rewrite` owns setting `speech_default` on
+every installation and retiring the omitted-`speech_default` legacy branch at
+activation.
 
 | Setting | Decides | Notes |
 | --- | --- | --- |
 | `speech_default` | Which engine reads replies by default (`local`, `openai`, `current`) | Independent of ASR/Live. `local` requires a readable `local-command` route in `[speech]` and refuses startup on failure. |
 | `[speech]` | Primary local/current read-aloud route binding | Active when `speech_default="local"`, `speech_default="current"`, or `voice_services_only` is unset. Never falls back to OpenAI on unreadable/missing file. |
-| `[speech_openai]` | OpenAI `openai-realtime` read-aloud route | Serves as explicit OpenAI backup when Ratios is default, or primary when OpenAI is default. |
-| `voice_services_default` | ASR / Live conversation default (`current` or `openai`) | Does not override a configured `local-command` reading route. |
+| `[speech_openai]` | OpenAI `openai-realtime` read-aloud route | Serves as explicit OpenAI backup when a non-OpenAI reader is default, or primary when OpenAI is default. |
+| `voice_services_default` | ASR / Live conversation default (`current` or `openai`) | Never overrides a configured `local-command` or `speech_default="current"` reading route. |
 | `voice_services_only` | Retires legacy non-OpenAI ASR and legacy `[speech]` when `"openai"` | Kept for OpenAI-only retirement of legacy providers; combine with `speech_default="local"` for Ratios read-aloud + OpenAI ASR/Live. |
 
-When `local-command` is the default reader:
-- Failing local synthesis returns HTTP `503` with `X-Speech-Provider: local-command`,
+Server-owned reading selection:
+- Failing local synthesis (including a transient missing or unreadable route file
+  after startup) returns HTTP `503` with `X-Speech-Provider: local-command`,
   `X-Speech-Backup-Available: openai` (when configured) and zero automatic OpenAI
   fallback.
-- Web clients select **Ratios (default)** or **OpenAI (backup)** in Conversation
-  Settings. To stop mixed-version open browser tabs from triggering unintended
-  paid OpenAI synthesis, `POST /api/interaction/audio` requires
-  `speech_backup: true` alongside `speech_provider: "openai"` (old tabs without
-  it receive HTTP `409` before any provider call).
+- Web clients never send a computed `speech_provider`. In the default state they
+  omit `speech_provider` and `speech_backup` so the server decides. Only when a
+  person explicitly chooses **OpenAI** in Conversation Settings for the current
+  `binding` does the page send `speech_provider: "openai"` with
+  `speech_backup: true` (resetting back to default on binding change or access
+  reset). Whenever the configured reading default is not OpenAI (`local-command`
+  or `current`), `POST /api/interaction/audio` rejects `speech_provider: "openai"`
+  without `speech_backup: true` with HTTP `409` before any provider call. On
+  unchanged OpenAI-only installations, legacy open tabs sending
+  `speech_provider: "openai"` without `speech_backup` still receive
+  `X-Speech-Provider: openai`.
 - Native DaimonApp clients use `POST /api/gateway/v1/speech`: omitting
-  `speech_provider` uses Ratios; sending `speech_provider: "openai"` uses the
-  explicit OpenAI backup.
+  `speech_provider` uses the server default; sending `speech_provider: "openai"`
+  uses the explicit OpenAI backup.
 
 ## Current OpenAI configuration
 

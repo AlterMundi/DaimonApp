@@ -84,6 +84,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         raise ValueError('Legacy current speech is retired under voice_services_only="openai"; select local or openai')
     local_speech = None
     has_local_command = False
+    startup_local_profiles = []
     if config.get('speech'):
         if speech_default == 'local':
             local_speech = Speech(config['speech'])
@@ -99,6 +100,8 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
                 raise ValueError('Local command speech requires incremental_segments=true')
             local_speech.provider = 'local-command'
             has_local_command = True
+            startup_local_profiles = [{'provider': 'local-command', 'api': 'read-aloud',
+                                       'model': local_route['model'], 'voice': local_route['voice']}]
         elif not only_openai:
             local_speech = Speech(config['speech'])
             try:
@@ -112,6 +115,8 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
                     raise ValueError('Local command speech requires incremental_segments=true')
                 local_speech.provider = 'local-command'
                 has_local_command = True
+                startup_local_profiles = [{'provider': 'local-command', 'api': 'read-aloud',
+                                           'model': candidate_route['model'], 'voice': candidate_route['voice']}]
         elif speech_default is None:
             # Under voice_services_only="openai" without speech_default, [speech] is retired.
             # Refuse startup if [speech] actually points to a local-command route so an
@@ -270,6 +275,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         provider.close()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.configured_local_profiles = startup_local_profiles
 
     @app.middleware('http')
     async def boundaries(request, call_next):
@@ -802,7 +808,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
                 'can_view_coordination':coordination.enabled and (dict(session).get('scope') is None or dict(session).get('coordination_access') is True),
                 'can_listen':default_speech is not None,
                 'speech_default_provider':default_speech_provider,
-                'can_openai_speech_backup':bool(default_speech_provider=='local-command' and openai_speech is not None and dict(session).get('scope')!='monitor_readonly'),
+                'can_openai_speech_backup':bool(default_speech is not None and default_speech_profile!='openai' and openai_speech is not None and dict(session).get('scope')!='monitor_readonly'),
                 'voice_services_default':services_default,
                 'avatar_voice_default':'gpt-live-native' if native_avatar_default else None,
                 'can_openai_conversation':bool(openai_speech and 'openai' in getattr(provider,'receiver',{}).get('voice',{}).get('transcription_profiles',{}) and dict(session).get('scope')!='monitor_readonly'),
@@ -1678,10 +1684,13 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
             speech_backup = body.get('speech_backup', False)
             if speech_backup and profile != 'openai':
                 raise ValueError('speech_backup applies only to explicit OpenAI speech')
-            if (default_speech_provider == 'local-command'
+            if (default_speech_profile != 'openai'
                     and request.url.path.endswith('/api/interaction/audio')
                     and profile == 'openai' and not speech_backup):
-                raise HTTPException(409, 'Refresh the page to use Ratios by default, or choose OpenAI in Settings.')
+                guard_detail = ('Refresh the page to use Ratios by default, or choose OpenAI in Settings.'
+                                if default_speech_provider == 'local-command'
+                                else 'Refresh the page to use the default voice, or choose OpenAI in Settings.')
+                raise HTTPException(409, guard_detail)
             if only_openai:
                 allowed_profiles = ('local', 'openai') if has_local_command else ('openai',)
                 if profile not in allowed_profiles:
@@ -1713,16 +1722,17 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
             )
 
         expect_local = profile == 'local' or (default_speech_provider == 'local-command' and profile != 'openai')
+        local_fallback = getattr(app.state, 'configured_local_profiles', None)
         try:
             if profile=='openai':
                 from .voice_studio import configured_profiles
                 revision=await run_in_threadpool(app.state.avatar_workshop.voice_for_conversation,
-                    session['human'],configured_profiles(config))
+                    session['human'],configured_profiles(config, local_fallback=local_fallback))
                 if revision is not None and revision['profile']['provider']=='openai':
                     engine=engine.selected_voice(config,revision)
             elif profile=='local' and hasattr(app.state,'avatar_workshop'):
                 from .voice_studio import configured_local_profiles
-                local_profiles=configured_local_profiles(config)
+                local_profiles=configured_local_profiles(config, fallback=local_fallback)
                 if local_profiles:
                     try:
                         revision=await run_in_threadpool(app.state.avatar_workshop.voice_for_conversation,
@@ -1750,6 +1760,14 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
             if expect_local:
                 return local_speech_unavailable()
             raise HTTPException(409, 'Selected result changed or is unavailable; refresh the conversation') from None
+        # Old open master tabs on OpenAI-only installations send speech_provider="openai"
+        # without speech_backup and assert X-Speech-Provider === "openai".
+        legacy_openai_header = (
+            profile == 'openai'
+            and body.get('speech_provider') == 'openai'
+            and not speech_backup
+            and request.url.path.endswith('/api/interaction/audio')
+        )
         async def authorize_synthesis():
             require_session_reply_grant(await authorize_async(request), body['source'])
 
@@ -1784,7 +1802,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
                     yield json.dumps({'type':'error','message':'Speech stopped. Text remains available; no automatic retry.'})+'\n'
             return StreamingResponse(audio_frames(),media_type='application/x-ndjson',headers={
                 'Cache-Control':'no-store','X-Accel-Buffering':'no',
-                'X-Speech-Provider':actual_provider,'X-Presentation-Source':body['source'],'X-Presentation-Revision':body['revision'],
+                'X-Speech-Provider':'openai' if legacy_openai_header else actual_provider,'X-Presentation-Source':body['source'],'X-Presentation-Revision':body['revision'],
                 'X-Presentation-Offset':str(body['offset']),
                 'X-Presentation-Next-Offset':str(selected['next_offset']) if selected['next_offset'] is not None else '',
                 'X-Presentation-End-Offset':str(body['offset']+len(selected['text'])),
@@ -1808,7 +1826,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         require_session_reply_grant(await authorize_async(request), body['source'])
         rendered_provider = (rendered.get('provider') if isinstance(rendered, dict) else None) or actual_provider
         return Response(data, media_type='audio/wav', headers={
-            'X-Speech-Provider':rendered_provider,'X-Presentation-Source':body['source'], 'X-Presentation-Revision':body['revision'],
+            'X-Speech-Provider':'openai' if legacy_openai_header else rendered_provider,'X-Presentation-Source':body['source'], 'X-Presentation-Revision':body['revision'],
             'X-Presentation-Offset':str(body['offset']),
             'X-Presentation-Next-Offset':str(selected['next_offset']) if selected['next_offset'] is not None else '',
             'X-Audio-Sha256':rendered['audio_sha256'], 'X-Playback-Observation':'not_observed',

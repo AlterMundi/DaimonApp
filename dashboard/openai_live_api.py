@@ -92,7 +92,7 @@ def install(app, config, provider, authorize, origins):
     def conversation_delivery():
         if 'speech_openai' not in config:
             from .voice_studio import configured_local_profiles
-            if configured_local_profiles(config):
+            if configured_local_profiles(config, fallback=getattr(app.state, 'configured_local_profiles', None)):
                 return ''
         reading=route(Path(config['speech_openai']['binding']))
         output_voice=selected.get('session_options',{}).get('audio',{}).get('output',{}).get('voice')
@@ -351,8 +351,9 @@ def install(app, config, provider, authorize, origins):
                 await asyncio.to_thread(client.prepare_transport)
                 from .voice_studio import configured_live_profiles,configured_local_profiles,configured_profiles,choice,apply_choice
                 live_profiles=configured_live_profiles(config)
-                local_profiles=configured_local_profiles(config)
-                profiles=configured_profiles(config)
+                local_fallback=getattr(app.state,'configured_local_profiles',None)
+                local_profiles=configured_local_profiles(config,fallback=local_fallback)
+                profiles=configured_profiles(config,local_fallback=local_fallback)
                 workshop=getattr(app.state,'avatar_workshop',None)
                 voice_choice=None
                 voice_backup=None

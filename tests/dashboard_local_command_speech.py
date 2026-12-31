@@ -785,6 +785,216 @@ time.sleep(30)
         frozen_t2 = local_engine.selected_voice(cfg, compatible_local)
         self.assertEqual(frozen_t2.receiving_route()['model'], 'ratios-t2-es-ar')
 
+    def test_non_openai_current_reading_default_rejects_unmarked_openai_and_serves_gemini_default(self):
+        # SabioAstra Case 1: speech_default="current", [speech]=gemini-tts,
+        # voice_services_default="openai", no voice_services_only, [speech_openai] present.
+        gemini_binding = self.root / 'gemini-route.json'
+        gemini_binding.write_text(json.dumps({
+            'schema': renderer.SCHEMA,
+            'provider': 'gemini-tts',
+            'model': 'gemini-3.8-flash-tts',
+            'voice': 'Charon',
+            'language': 'es-AR',
+            'credential_file': str(self.root / 'unused-key'),
+            'cache_root': str(self.root / 'gemini-cache'),
+        }))
+        gemini_binding.chmod(0o600)
+        cfg = self.base_config()
+        cfg['speech_default'] = 'current'
+        cfg.pop('voice_services_only', None)
+        cfg['voice_services_default'] = 'openai'
+        cfg['speech'] = {'binding': str(gemini_binding), 'incremental_segments': True}
+        _, client, headers = self.authenticated_client(cfg)
+
+        caps = client.get('/api/interaction', headers=headers).json()
+        self.assertEqual(caps['speech_default_provider'], 'gemini-tts')
+        self.assertTrue(caps['can_openai_speech_backup'])
+        self.assertEqual(caps['voice_services_default'], 'openai')
+
+        seen = []
+
+        async def spy_render(engine, source):
+            prov = engine.receiving_route()['provider']
+            seen.append((prov, source['offset']))
+            data = wav_bytes(rate=24000, frames=2400)
+            return data, {'provider': prov, 'audio_sha256': hashlib.sha256(data).hexdigest()}
+
+        body = {'source': 'native:1', 'revision': self.provider.revision, 'offset': 0}
+        with patch.object(Speech, '_render', spy_render):
+            # Omitted speech_provider -> HTTP 200 gemini-tts!
+            default_res = client.post('/api/interaction/audio', json=body, headers=headers)
+            self.assertEqual(default_res.status_code, 200, default_res.text)
+            self.assertEqual(default_res.headers['x-speech-provider'], 'gemini-tts')
+
+            # Unmarked speech_provider='openai' WITHOUT speech_backup=true -> HTTP 409 (initial & continuation!)
+            for off in (0, 240):
+                unmarked = client.post(
+                    '/api/interaction/audio',
+                    json={**body, 'offset': off, 'speech_provider': 'openai'},
+                    headers=headers,
+                )
+                self.assertEqual(unmarked.status_code, 409, unmarked.text)
+            self.assertEqual(seen, [('gemini-tts', 0)], 'Unmarked OpenAI must be refused before any provider call')
+
+            # Explicit OpenAI backup (speech_provider='openai', speech_backup=True) -> HTTP 200 openai-realtime!
+            explicit = client.post(
+                '/api/interaction/audio',
+                json={**body, 'speech_provider': 'openai', 'speech_backup': True},
+                headers=headers,
+            )
+            self.assertEqual(explicit.status_code, 200, explicit.text)
+            self.assertEqual(explicit.headers['x-speech-provider'], 'openai-realtime')
+
+            # Frozen native contract /api/gateway/v1/speech still accepts explicit speech_provider='openai' directly
+            native_res = client.post(
+                '/api/gateway/v1/speech',
+                json={**body, 'speech_provider': 'openai'},
+                headers=headers,
+            )
+            self.assertEqual(native_res.status_code, 200, native_res.text)
+            self.assertEqual(native_res.headers['x-speech-provider'], 'openai-realtime')
+
+    def test_transient_local_route_outage_preserves_explicit_openai_recovery_and_live_backup(self):
+        # Follow-up 1: removing the local route binding AFTER startup must NEVER break
+        # explicit OpenAI recovery (on both web & native endpoints) or Live voice_backup
+        # for BOTH a saved local voice AND saved OpenAI Willow, while still refusing a
+        # genuinely incompatible saved voice!
+        for saved_mode in ('saved_local', 'saved_willow'):
+            with self.subTest(saved_mode=saved_mode):
+                FakeLiveClient.instances.clear()
+                self.write_local_route(self.synth_ok)
+                sub = self.root / f'outage-{saved_mode}'
+                sub.mkdir(mode=0o700)
+                cfg = self.base_config(state_dir=str(sub))
+                app, client, headers = self.authenticated_client(cfg)
+                profiles = configured_profiles(cfg)
+                local_profile = next(p for p in profiles if p['provider'] == 'local-command')
+                willow_profile = next(p for p in profiles if p['provider'] == 'openai' and p['voice'] == 'willow')
+                rev_id = str(uuid.uuid4())
+                if saved_mode == 'saved_local':
+                    app.state.avatar_workshop.voice_save(100, rev_id, local_profile, '', None, 0, 'Ratios')
+                    expected_audio_provider = 'openai-realtime'
+                    expected_live_voice = 'cedar'
+                else:
+                    app.state.avatar_workshop.voice_save(100, rev_id, willow_profile, 'Warm and clear.', None, 0, 'Willow')
+                    expected_audio_provider = 'openai-live'
+                    expected_live_voice = 'willow'
+                app.state.avatar_workshop.voice_select(100, rev_id, 1, profiles)
+
+                # Simulate transient route outage AFTER startup
+                self.local_binding.unlink()
+                body = {'source': 'native:1', 'revision': self.provider.revision, 'offset': 0}
+
+                async def spy_render(engine, source):
+                    prov = engine.receiving_route()['provider']
+                    data = wav_bytes(rate=24000, frames=2400)
+                    return data, {'provider': prov, 'audio_sha256': hashlib.sha256(data).hexdigest()}
+
+                with patch.object(Speech, '_render', spy_render):
+                    # 1. Ordinary Listen still returns 503 with backup_available=true
+                    default_res = client.post('/api/interaction/audio', json=body, headers=headers)
+                    self.assertEqual(default_res.status_code, 503, default_res.text)
+                    self.assertTrue(default_res.json()['backup_available'])
+                    self.assertEqual(default_res.json()['backup_provider'], 'openai')
+
+                    # 2. Explicit OpenAI backup returns 200 on BOTH /api/interaction/audio and /api/gateway/v1/speech!
+                    web_recovery = client.post(
+                        '/api/interaction/audio',
+                        json={**body, 'speech_provider': 'openai', 'speech_backup': True},
+                        headers=headers,
+                    )
+                    self.assertEqual(web_recovery.status_code, 200, web_recovery.text)
+                    self.assertEqual(web_recovery.headers['x-speech-provider'], expected_audio_provider)
+
+                    native_recovery = client.post(
+                        '/api/gateway/v1/speech',
+                        json={**body, 'speech_provider': 'openai'},
+                        headers=headers,
+                    )
+                    self.assertEqual(native_recovery.status_code, 200, native_recovery.text)
+                    self.assertEqual(native_recovery.headers['x-speech-provider'], expected_audio_provider)
+
+                # 3. Live returns prepared WITH admission['voice_backup'] during the route outage!
+                with patch('dashboard.openai_live_api.OpenAILive', FakeLiveClient):
+                    with client.websocket_connect('/api/interaction/voice/gpt-live', headers=headers) as ws:
+                        ws.send_json({
+                            'id': str(uuid.uuid4()),
+                            'binding': self.provider.binding,
+                            'csrf': headers['X-Dashboard-CSRF'],
+                            'backend': 'native',
+                            'voice_start': 'new',
+                        })
+                        prepared = None
+                        for _ in range(5):
+                            msg = ws.receive_json()
+                            if msg['type'] == 'prepared':
+                                prepared = msg
+                                break
+                        self.assertIsNotNone(prepared, f'Expected prepared during outage for {saved_mode}')
+                        admission = prepared['admission']
+                        self.assertEqual(admission['voice_choice']['profile']['voice'], expected_live_voice)
+                        self.assertIn('voice_backup', admission)
+                        self.assertEqual(admission['voice_backup']['voice'], expected_live_voice)
+                        self.assertEqual(admission['voice_backup']['configured_voice'], 'profunda_octava')
+                        ws.send_json({'type': 'close', 'reason': 'user_stopped'})
+
+        # 4. Genuine incompatible saved voice is STILL refused (HTTP 409) during a route outage!
+        self.write_local_route(self.synth_ok)
+        sub_bad = self.root / 'outage-incompatible'
+        sub_bad.mkdir(mode=0o700)
+        cfg_bad = self.base_config(state_dir=str(sub_bad))
+        app_bad, client_bad, headers_bad = self.authenticated_client(cfg_bad)
+        unconfigured_profile = {'provider': 'openai', 'api': 'gpt-live', 'model': 'gpt-live-1.1', 'voice': 'stone'}
+        bad_id = str(uuid.uuid4())
+        app_bad.state.avatar_workshop.voice_save(100, bad_id, unconfigured_profile, '', None, 0, 'Stone')
+        app_bad.state.avatar_workshop.voice_select(100, bad_id, 1, [unconfigured_profile])
+        self.local_binding.unlink()
+        refused = client_bad.post(
+            '/api/interaction/audio',
+            json={'source': 'native:1', 'revision': self.provider.revision, 'offset': 0,
+                  'speech_provider': 'openai', 'speech_backup': True},
+            headers=headers_bad,
+        )
+        self.assertEqual(refused.status_code, 409)
+
+    def test_openai_only_legacy_master_tab_receives_literal_openai_header(self):
+        # Follow-up 3: unchanged OpenAI-only installations serving an already-open master tab
+        # (which sends speech_provider='openai' without speech_backup and asserts
+        # X-Speech-Provider === 'openai') keep receiving literal 'openai' on buffered & streaming.
+        cfg = self.base_config()
+        cfg.pop('speech', None)
+        cfg.pop('speech_default', None)
+        cfg['voice_services_only'] = 'openai'
+        cfg['voice_services_default'] = 'openai'
+        cfg['speech_openai'] = {'binding': str(self.openai_binding), 'incremental_segments': True, 'streaming_output': True}
+        _, client, headers = self.authenticated_client(cfg)
+        body = {'source': 'native:1', 'revision': self.provider.revision, 'offset': 0}
+
+        async def spy_render(engine, source):
+            data = wav_bytes(rate=24000, frames=2400)
+            return data, {'provider': 'openai-realtime', 'audio_sha256': hashlib.sha256(data).hexdigest()}
+
+        async def spy_stream(engine, source):
+            yield {'type': 'audio', 'sequence': 0, 'data': 'AQACAA==', 'sha256': 'synthetic'}
+            yield {'type': 'end', 'audio_bytes': 4, 'audio_sha256': 'synthetic',
+                   'format': {'encoding': 'pcm_s16le', 'sample_rate_hz': 24000, 'channels': 1}}
+
+        with patch.object(Speech, '_render', spy_render), patch.object(Speech, 'stream', spy_stream):
+            # Old master tab (buffered): sends speech_provider='openai' without speech_backup -> literal 'openai'
+            legacy_wav = client.post('/api/interaction/audio', json={**body, 'speech_provider': 'openai'}, headers=headers)
+            self.assertEqual(legacy_wav.status_code, 200, legacy_wav.text)
+            self.assertEqual(legacy_wav.headers['x-speech-provider'], 'openai')
+
+            # Old master tab (streaming): sends stream=True + speech_provider='openai' -> literal 'openai'
+            legacy_stream = client.post('/api/interaction/audio', json={**body, 'stream': True, 'speech_provider': 'openai'}, headers=headers)
+            self.assertEqual(legacy_stream.status_code, 200, legacy_stream.text)
+            self.assertEqual(legacy_stream.headers['x-speech-provider'], 'openai')
+
+            # New client omitting speech_provider -> truthful 'openai-realtime'
+            modern = client.post('/api/interaction/audio', json=body, headers=headers)
+            self.assertEqual(modern.status_code, 200, modern.text)
+            self.assertEqual(modern.headers['x-speech-provider'], 'openai-realtime')
+
 
 if __name__ == '__main__':
     unittest.main()

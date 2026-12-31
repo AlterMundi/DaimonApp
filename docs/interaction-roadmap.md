@@ -35,11 +35,18 @@ It does not copy the current app. What it may not break:
 
 **Voice:** Ratios reads replies aloud by default via the generic `local-command` route,
 with OpenAI kept as an explicit backup selectable in Settings and zero automatic fallback
-(Nicolás, 31 December 2026; supersedes the 30 December 2026 OpenAI read-aloud default).
+(supersedes the 30 December 2026 OpenAI read-aloud default). Nicolás's exact direction on
+31 December 2026:
+- `2026-12-31 04:40 UTC`: «tiene sentido que dejes todo eso montado de manera que ya empiece a ser tu voz?? y la iremos mejorando con cada avance»
+- `2026-12-31 04:46 UTC`: «no mantengamos openai como voz por defecto ni para conversación en vivo, que todo vaya por ratios. Que openai sea el backup»
+- `2026-12-31 05:37 UTC`: «"escuchar con openai" que sea un setting en settings de la app, no?»
+- `2026-12-31 05:41 UTC`: «no hace falta que diga profunda_octave en ningún lado. Puede decir Ratios la opción y OpenAI la otra»
+
 Reading aloud and transcribing a clip change provider with their route file (#2118), and
-the native app uses the same contract (`/api/gateway/v1/speech`). Trying Gemini as the
-voice is noted for later in #302, with no date. The live conversation stays with OpenAI
-until the continuous voice of the native app.
+the native app uses the same contract (`/api/gateway/v1/speech`). `#Rewrite` owns setting
+`speech_default` explicitly on every installation and retiring the omitted-`speech_default`
+legacy branch at activation. Trying Gemini as the voice is noted for later in #302, with no
+date. Live voice conversation remains on OpenAI until continuous local voice is ready.
 
 ## One release for every Topic —25December2026
 

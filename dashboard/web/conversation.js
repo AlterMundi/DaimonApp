@@ -182,29 +182,43 @@ window.Conversation = (() => {
     let voiceEnabled=false,voiceSuspended=false,captureBusy=false,voiceBusy=false,voiceContext,voiceMode,conversationOnly=false,voiceModePrevious,voiceSession,continuousEnabled=false,nativeEnabled=false,nativeVoiceSession,legacyVoiceSession;
     let providerVoiceSession,codexVoiceSession,publicLiveSession,voiceChoice='provider',codexEnabled=false,publicLiveEnabled=false,publicLiveResponsesEnabled=false,publicLiveNativeEnabled=false,providerNativeEnabled=false,providerContinuousEnabled=false,providerVoiceAvailable=false;
     const voiceEngine=$('#conversation-voice-engine'),voiceChoiceBox=$('#conversation-voice-choice');
-    let conversationServices='current',openaiConversationAvailable=false,lastVoiceCapabilities,servicesDefaultApplied=false,speechChoice='local';
+    let conversationServices='current',openaiConversationAvailable=false,lastVoiceCapabilities,servicesDefaultApplied=false,speechChoice='default';
+    const isSpanish=()=>/^es(?:-|$)/i.test(String(window.navigator?.language||(typeof document!=='undefined'?document.documentElement?.lang:'')||''));
+    const say=(en,es)=>isSpanish()?es:en;
     const servicesEngine=$('#conversation-services-engine'),servicesChoice=$('#conversation-services-choice');
     const speechEngine=$('#conversation-speech-engine'),speechChoiceBox=$('#conversation-speech-choice');
     function applyConversationServices(){
       const useOpenAI=conversationServices==='openai';
       const localDefault=lastVoiceCapabilities?.speech_default_provider==='local-command';
-      const backupAvailable=localDefault&&lastVoiceCapabilities?.can_openai_speech_backup===true&&!readOnly;
-      if(!backupAvailable)speechChoice='local';
-      const useOpenAISpeech=localDefault?(backupAvailable&&speechChoice==='openai'):useOpenAI;
+      const backupAvailable=lastVoiceCapabilities?.can_openai_speech_backup===true&&!readOnly;
+      if(!backupAvailable)speechChoice='default';
+      const useOpenAIBackup=backupAvailable&&speechChoice==='openai';
       if(lastVoiceCapabilities){
-        canStreamSpeech=canListen&&!!(useOpenAISpeech?lastVoiceCapabilities.openai_can_stream_speech:(localDefault?lastVoiceCapabilities.can_stream_speech:(lastVoiceCapabilities.previous_can_stream_speech??lastVoiceCapabilities.can_stream_speech)));
-        canSpeakLive=canListen&&(useOpenAISpeech?lastVoiceCapabilities.openai_speech_live_response:(localDefault?lastVoiceCapabilities.can_speak_live_response:(lastVoiceCapabilities.previous_can_speak_live_response??lastVoiceCapabilities.can_speak_live_response)))===true;
+        canStreamSpeech=canListen&&!!(useOpenAIBackup?lastVoiceCapabilities.openai_can_stream_speech:lastVoiceCapabilities.can_stream_speech);
+        canSpeakLive=canListen&&(useOpenAIBackup?lastVoiceCapabilities.openai_speech_live_response:lastVoiceCapabilities.can_speak_live_response)===true;
         microphone?.configure(lastVoiceCapabilities.can_speak,!useOpenAI&&(lastVoiceCapabilities.previous_can_stream_transcribe??lastVoiceCapabilities.can_stream_transcribe),lastVoiceCapabilities.streaming_transcription_mode,useOpenAI&&lastVoiceCapabilities.openai_can_stream_transcribe);
       }
-      if(speechChoiceBox)speechChoiceBox.hidden=!backupAvailable;
-      if(speechEngine){speechEngine.value=speechChoice;speechEngine.disabled=captureBusy||voiceBusy||!!active||!!speechWait||!!voiceSession?.active||!!microphone?.ownsSend();}
+      if(speechChoiceBox){
+        speechChoiceBox.hidden=!backupAvailable;
+        const speechLabel=speechChoiceBox.querySelector?.('label');
+        if(speechLabel)speechLabel.textContent=say('Read-aloud voice','Voz para leer respuestas');
+        const speechNote=speechChoiceBox.querySelector?.('.note');
+        if(speechNote)speechNote.textContent=say('OpenAI uses the API credit balance.','OpenAI usa el saldo de créditos de la API.');
+      }
+      if(speechEngine){
+        speechEngine.setAttribute?.('aria-label',say('Read-aloud voice','Voz para leer respuestas'));
+        const defaultOption=speechEngine.querySelector?.('option[value="default"]');
+        if(defaultOption)defaultOption.textContent=localDefault?'Ratios':say('Default voice','Voz por defecto');
+        speechEngine.value=speechChoice;
+        speechEngine.disabled=captureBusy||voiceBusy||!!active||!!speechWait||!!voiceSession?.active||!!microphone?.ownsSend();
+      }
       if(servicesChoice)servicesChoice.hidden=lastVoiceCapabilities?.voice_services_only==='openai'||!openaiConversationAvailable&&conversationServices==='current';
       const previousOption=servicesEngine?.querySelector?.('option[value="current"]');if(previousOption)previousOption.textContent=lastVoiceCapabilities?.voice_services_default==='openai'?'Previous voice':'Current voice';
       if(servicesEngine){servicesEngine.value=conversationServices;servicesEngine.disabled=captureBusy||voiceBusy||!!active||!!speechWait||!!voiceSession?.active||!!microphone?.ownsSend();}
     }
     speechEngine?.addEventListener('change',()=>{
-      const backupAvailable=lastVoiceCapabilities?.speech_default_provider==='local-command'&&lastVoiceCapabilities?.can_openai_speech_backup===true&&!readOnly;
-      if(captureBusy||voiceBusy||active||speechWait||voiceSession?.active||microphone?.ownsSend()||!['local','openai'].includes(speechEngine.value)||speechEngine.value==='openai'&&!backupAvailable){speechEngine.value=speechChoice;return;}
+      const backupAvailable=lastVoiceCapabilities?.can_openai_speech_backup===true&&!readOnly;
+      if(captureBusy||voiceBusy||active||speechWait||voiceSession?.active||microphone?.ownsSend()||!['default','openai'].includes(speechEngine.value)||speechEngine.value==='openai'&&!backupAvailable){speechEngine.value=speechChoice;return;}
       stop();clearAudioError();speechChoice=speechEngine.value;
       applyConversationServices();
     });
@@ -2367,7 +2381,7 @@ window.Conversation = (() => {
         hostSurface?.disconnect();draftState?.bind();avatarWorkshop?.reset();
         onUnauthorized?.(error);
         workspace?.reset();
-        pause("access");stop();clearAudioError();speechChoice='local'; cards.clear();clearProgress();clearText(); initialized = false; resetInputs(); requestControls.reset(); internalControls?.reset(); taskControls?.reset(); microphone?.reset(); visual?.reset();attachedFiles?.reset();
+        pause("access");stop();clearAudioError();speechChoice='default'; cards.clear();clearProgress();clearText(); initialized = false; resetInputs(); requestControls.reset(); internalControls?.reset(); taskControls?.reset(); microphone?.reset(); visual?.reset();attachedFiles?.reset();
         $("#conversation-answers").replaceChildren();
         $("#conversation-results").replaceChildren();
       } else if(!keepNative&&!(standalone && voiceEnabled && !voiceSuspended && transientConnectionError(error)))pause("observation");
@@ -2505,7 +2519,7 @@ window.Conversation = (() => {
       const value = await api(`interaction?${new URLSearchParams({...cursor, direction})}`);
       if (binding && value.binding !== binding) {
         draftState?.bind();
-        hostedTopic=undefined;workspace?.reset();clearVoiceQueue();stop(); cards.clear();clearProgress();clearText(); initialized = false; resetInputs(); requestControls.reset(); internalControls?.reset(); taskControls?.reset(); microphone?.reset(); visual?.reset();attachedFiles?.reset();
+        hostedTopic=undefined;workspace?.reset();clearVoiceQueue();stop();clearAudioError();speechChoice='default'; cards.clear();clearProgress();clearText(); initialized = false; resetInputs(); requestControls.reset(); internalControls?.reset(); taskControls?.reset(); microphone?.reset(); visual?.reset();attachedFiles?.reset();
         newest = {delivery:0,native:0,matrix:0,inbox:0,responses:0,publications:0};
         $("#conversation-answers").replaceChildren(); $("#conversation-results").replaceChildren();
       }
@@ -2906,27 +2920,28 @@ window.Conversation = (() => {
       audioErrorCard=card;
     }
     async function requestAudio(source,offset,controller,onBufferedPart){
-      const localDefault=lastVoiceCapabilities?.speech_default_provider==='local-command';
-      const useOpenAIBackup=localDefault&&speechChoice==='openai'&&lastVoiceCapabilities?.can_openai_speech_backup===true&&!readOnly;
-      const deadline=setTimeout(()=>controller.abort(),145000),speechProvider=useOpenAIBackup?'openai':(localDefault?undefined:(conversationServices==='openai'?'openai':undefined));
+      const useOpenAIBackup=speechChoice==='openai'&&lastVoiceCapabilities?.can_openai_speech_backup===true&&!readOnly;
+      const deadline=setTimeout(()=>controller.abort(),145000);
       const requestBody={source:source.id,revision:source.revision,offset};
-      if(speechProvider){requestBody.speech_provider=speechProvider;if(useOpenAIBackup)requestBody.speech_backup=true;}
-      else if(!localDefault && lastVoiceCapabilities?.voice_services_default==='openai')requestBody.speech_provider='current';
+      if(useOpenAIBackup){requestBody.speech_provider='openai';requestBody.speech_backup=true;}
       if(canStreamSpeech && window.NativeSpeechAudio?.progressive!==false && source.kind!=="native_question" && window.SpeechStream?.available())requestBody.stream=true;
       try{
         const response = await fetch("api/interaction/audio", {method:"POST",credentials:"same-origin",
           headers:headers(),signal:controller.signal,body:JSON.stringify(requestBody)});
         if (!response.ok) {
           const value = await response.json().catch(()=>({}));
-          const error = new Error(value.detail || "Audio unavailable. Continue reading or refresh.");
+          const detail = response.status === 503 && value.speech_provider === "local-command"
+            ? (value.backup_available
+                ? say("Ratios is not responding. You can choose OpenAI in Settings.", "Ratios no responde. Podés elegir OpenAI en Ajustes.")
+                : say("Ratios is not responding. Your text remains available.", "Ratios no responde. Tu texto sigue disponible."))
+            : (value.detail || say("Audio unavailable. Continue reading or refresh.", "El audio no está disponible. Seguí leyendo o actualizá."));
+          const error = new Error(detail);
           error.status = response.status;
           throw error;
         }
         const receivedProvider=response.headers.get("x-speech-provider");
-        if(speechProvider){
-          const expected=speechProvider==="openai"?["openai","openai-realtime","openai-live"]:speechProvider==="local"?["local","local-command"]:[speechProvider];
-          if(!expected.includes(receivedProvider))throw Error("Selected speech provider unavailable; no fallback");
-        }
+        if(useOpenAIBackup && !["openai","openai-realtime","openai-live"].includes(receivedProvider))
+          throw Error(say("Selected speech provider unavailable.", "El proveedor de voz elegido no está disponible."));
         if (response.headers.get("x-presentation-source") !== source.id
             || response.headers.get("x-presentation-revision") !== source.revision
             || response.headers.get("x-presentation-offset") !== String(offset)) throw new Error("Audio source mismatch");
