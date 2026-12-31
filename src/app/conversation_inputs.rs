@@ -1536,10 +1536,9 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
                 request.playback,
                 request.client,
             )?;
-            if fresh {
-                if !boxed(|| stop_general(app, &input)).await? && !steer_general(app, &input)? {
-                    boxed(|| admit_portable(app, &input)).await?;
-                }
+            if fresh && !boxed(|| stop_general(app, &input)).await? && !steer_general(app, &input)?
+            {
+                boxed(|| admit_portable(app, &input)).await?;
             }
             return response(
                 app,

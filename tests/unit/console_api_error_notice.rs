@@ -238,6 +238,7 @@ fn a_general_api_error_notice_is_settled_with_its_turn() -> Result<()> {
         None,
         Vec::new(),
         None,
+        None,
     )?;
     assert!(store.queue_portable_turn(&input)?);
     assert!(store.conversation_input_claim_queue_start(100, &id)?);

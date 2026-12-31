@@ -1084,6 +1084,7 @@ impl Store {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn conversation_input_capture_files(
         &self,
