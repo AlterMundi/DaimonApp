@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from .companion import permitted
+from .companion import permitted, registered_human
 
 
 # Share only TLS connections. Sending each request directly through the
@@ -93,7 +93,7 @@ class HomeAuth:
         self.binding = config['origin'] + config.get('prefix', '/sessions')
         if 'application_id' in config:
             self.binding += ':' + config['application_id']
-        self.human_ref = self.selected.get('human_ref', 'human:telegram:' + str(provider.human))
+        self.human_ref = registered_human(config, provider.human)
         if (not isinstance(self.human_ref, str) or not re.fullmatch(r'human:[A-Za-z0-9:._/-]{1,240}', self.human_ref)
                 or 'application_id' in config and 'human_ref' not in self.selected):
             raise ValueError('Select the exact registered shared human reference')

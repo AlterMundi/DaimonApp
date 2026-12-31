@@ -1108,6 +1108,12 @@ class Companion(unittest.TestCase):
         self.assertFalse(self.grants.alive({**lasting,'expires':int(time.time())+60}))
         with patch.dict(self.config,{'origin':'https://elsewhere.example.test'}):
             self.assertFalse(self.grants.alive(lasting))
+        # The same number given to another person is another person, with a Home or without it.
+        for selected in ({'human_ref':'human:somebody-else'},{'human_ref':'human:somebody-else','enabled':False}):
+            with patch.dict(self.config,{'shared_auth':selected}):
+                self.assertFalse(self.grants.alive(lasting))
+        with patch.dict(self.config,{'shared_auth':{'human_ref':'human:telegram:'+str(self.provider.human)}}):
+            self.assertTrue(self.grants.alive(lasting),'The same one, named')
         self.provider.allowed=False;self.assertFalse(self.grants.alive(lasting));self.provider.allowed=True
         self.assertTrue(self.grants.alive(lasting))
         # Only that: no end said, another scope, or anything that is not a time gives nothing.

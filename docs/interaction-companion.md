@@ -32,7 +32,8 @@ native authentication, other session history or the server grant directory.
 For a device of the person that has to go on without anybody's care, use
 `--until-removed` instead of `--seconds`. Its grant has no end (`"expires": null`):
 it keeps its access until `revoke GRANT_ID`, which ends it at once. It is bound to the
-application, its address and its human, not to the settings of the receiving profile:
+application, its address and its registered human (`shared_auth.human_ref`, also with no
+Home; by default `human:telegram:NUMBER`), not to the settings of the receiving profile:
 an update or a change of those needs no `reauthorize`. It needs no Home, so it also works where the
 login of the person cannot be reached. Its device file says `"expires": 0`. There is
 nothing to renew in it, and a read-only monitor cannot have it. A release from before

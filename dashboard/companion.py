@@ -63,6 +63,11 @@ def authority(config, provider):
         separators=(',', ':')).encode()).hexdigest()
 
 
+def registered_human(config, human):
+    """Who the person is: a number can be given to somebody else, and this names one."""
+    return config.get('shared_auth', {}).get('human_ref', 'human:telegram:' + str(human))
+
+
 def enrolled_for(grant, config, provider):
     """What an enrolled grant has to name. One that keeps its access until it is removed is
     for the application and its person, not for the settings of the receiving profile, so
@@ -70,7 +75,7 @@ def enrolled_for(grant, config, provider):
     if grant.get('expires', 0) is not None:
         return authority(config, provider)
     return hashlib.sha256(json.dumps(['until-removed', application_identity(config, provider), config['origin'],
-        config.get('prefix', '/sessions'), provider.human], separators=(',', ':')).encode()).hexdigest()
+        config.get('prefix', '/sessions'), registered_human(config, provider.human), provider.human], separators=(',', ':')).encode()).hexdigest()
 
 
 def permitted(method, path, scope='interaction_only', artifact_access=False, alerts_access=False, coordination_access=False, coordination_control_access=False, workspace_access=False, native_decision_access=False):
