@@ -105,8 +105,8 @@ The native DaimonApp becomes a device of the person with their existing login:
 The grant (`kind: "app"`, in the companion grants) names the device and keeps no
 permission: at each use the app can do what the person's Home session can do at that
 moment, and it speaks as them. What it submits carries the surface `daimonapp` and the
-accepted device, whatever the app says. It ends thirty days after its last use, or at
-once when the person removes it. Only the person in their own browser accepts,
+accepted device, whatever the app says. It has no end: it lasts until the person removes
+it, and then it ends at once. `expires` only tells the last use, thirty days before it. Only the person in their own browser accepts,
 lists (`GET /api/gateway/v1/devices`) and removes (`POST .../devices/{id}/remove`).
 
 The descriptor tells an app whose it is: `client.person`, a digest of what the grant was

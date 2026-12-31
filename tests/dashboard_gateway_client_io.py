@@ -643,6 +643,27 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
         self.assertEqual(part(0, digest('')).status_code, 409)
         self.assertEqual(part(1, digest(visible), who=self.device()).status_code, 403, 'As the Topic itself')
 
+    def test_a_part_knows_from_the_complete_reply_whether_it_opens_a_block(self):
+        whole = 'El total aprobado es\n18. Queda el pago.\n\n18. Un punto.\n19. Otro.'
+        digest = hashlib.sha256(whole.encode()).hexdigest()
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.executescript('''CREATE TABLE integrator_stream(seq INTEGER PRIMARY KEY AUTOINCREMENT,human_id INTEGER,
+                session_id INTEGER,kind TEXT,source TEXT,source_key TEXT,at TEXT,text TEXT,doc TEXT,whole TEXT);
+                CREATE TABLE audit_log(action TEXT,details_json TEXT);''')
+            db.execute("INSERT INTO integrator_stream(human_id,session_id,kind,source,source_key,at,text,doc) VALUES(100,2,'reply','core_deliveries','100/100:7/d-1','t',?,?)",
+                       (whole, json.dumps({'kind': 'answer'})))
+        ident = self.provider.identity(next(row for row in self.provider.bindings() if row['id'] == 2))
+        def page(_, revision, event, text_offset):
+            text = whole[text_offset:text_offset + 25]
+            return {'revision': revision, 'title': 'Worker', 'items': [{'id': 'd' * 32, 'position': event, 'kind': 'message', 'role': 'assistant',
+                    'pending': False, 'offset': text_offset, 'characters': len(whole), 'text': text}]}
+        soft, real, second = whole.index('\n18. Queda'), whole.index('\n\n18. Un'), whole.index('\n19.')
+        with patch.object(self.provider, 'session_view', side_effect=page):
+            for source in ('stream:1', f'session-message:{ident}:3:' + 'd' * 32):
+                got = [self.provider.presentation_part(source, digest, at)['line_start']
+                       for at in (0, 5, soft, soft + 1, real, real + 1, real + 2, second, second + 1)]
+                self.assertEqual(got, [True, False, False, False, True, True, True, True, True], source)
+
     def test_what_the_gateway_shows_for_the_new_core_is_read_and_heard_whole(self):
         # A general with no native thread: the event keeps 4000 characters, and the Gateway's own row all of them.
         whole, origin = ('ñandú 🌟 ' * 700).strip(), {'chat_id': 100, 'thread_id': 7, 'message_id': None}

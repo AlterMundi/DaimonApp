@@ -18,7 +18,7 @@ import time
 import tomllib
 
 from scripts.activity_indicator import Native, Rollout, linked_child, readonly, timestamp, read_topic_inventory, topic_activity_inventory, pending_requests, goal_recovery_state, read_owner_json, inventory_source, read_core_states
-from scripts.speech_render import RenderError, lock, sync_directory
+from scripts.speech_render import RenderError, lock, opens_block, sync_directory
 from .media_retention import RetentionUnavailable
 from .private_state import read_json
 
@@ -739,8 +739,16 @@ class Provider:
         end = offset + len(text)
         if not text or end > characters:
             raise ProviderUnavailable('Selected session reply changed')
+        before = ''
+        while len(before) < offset:                     # what this part continues
+            earlier = self.session_view(ident, revision=revision, event=position, text_offset=len(before))
+            said = (earlier.get('items') or [{}])[0].get('text')
+            if earlier.get('revision') != revision or not isinstance(said, str) or not said:
+                raise ProviderUnavailable('Selected session reply changed')
+            before += said
         return {'schema':'telecodex.presentation-part/v1', 'id':source, 'revision':revision,
             'kind':'session_message', 'label':str(view.get('title') or 'Session')[:200],
+            'line_start': opens_block(before[:offset] + value['text'], offset),
             'entry_binding':[self.human, {'chat_id':row['chat_id'], 'thread_id':row['thread_id']}, row['id'], revision],
             'text':text, 'offset':offset, 'next_offset':end if end < characters else None,
             'current':True, 'playback':'not_observed'}
@@ -819,7 +827,8 @@ class Provider:
             text = view['text'][offset:offset+1600]
             end = offset+len(text)
             return {**view,'schema':'telecodex.presentation-part/v1','text':text,
-                'offset':offset,'next_offset':end if end<len(view['text']) else None}
+                'offset':offset,'next_offset':end if end<len(view['text']) else None,
+                'line_start': opens_block(view['text'], offset)}
         if source.startswith('request:'):
             view = self.conversation_request_detail(source[8:], offset, revision)
             if (view.get('revision') != revision or view.get('offset') != offset
@@ -1270,6 +1279,7 @@ class Provider:
             'kind': 'session_message', 'label': str(title or 'Conversation')[:200],
             'entry_binding': [self.human, {'chat_id': chat, 'thread_id': thread}, row['session_id'], revision],
             'text': said, 'offset': offset, 'next_offset': end if end < len(text) else None,
+            'line_start': opens_block(text, offset),
             'current': True, 'playback': 'not_observed'}
 
     def stream_file(self, seq, sha256):

@@ -18,7 +18,11 @@ import json
 import os
 from pathlib import Path
 import re
+import selectors
+import signal
 import stat
+import struct
+import subprocess
 import sys
 import tempfile
 import time
@@ -32,6 +36,7 @@ SCHEMA = 'telecodex.speech-route/v1'
 ENDPOINT = 'https://877104f7-e885-42b9-8de8-f6e4c6303969.invocation.api.nvcf.nvidia.com/v1/audio/synthesize'
 MAX_INPUT = 32768
 MAX_AUDIO = 8 * 1024 * 1024
+LOCAL_COMMAND_ENV = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8'}
 # Public GPT-Live models. New sessions default to gpt-live-1.1. OpenAI deprecated
 # gpt-live-1 on 2026-12-01 with shutdown on 2027-06-01; it stays selectable only
 # by explicit configuration until then. Recorded gpt-live-1 history stays valid.
@@ -71,15 +76,38 @@ class RenderError(Exception):
     """Controlled error codes only; provider payloads and URLs never escape."""
 
 
-def spoken_markdown(text, language):
+def _markdown():
+    from markdown_it import MarkdownIt
+    return MarkdownIt('default', {'html': False, 'linkify': False, 'typographer': False, 'maxNesting': 20})
+
+
+def opens_block(text, offset):
+    """Whether what is left of `text` at `offset` may be read as Markdown of its own.
+
+    The complete text decides, never the part: a line break does not end a
+    paragraph, and there "18. ..." is the text of a sentence, not a list.
+    """
+    if offset == 0:
+        return True
+    start = offset + len(text[offset:]) - len(text[offset:].lstrip())
+    line_begin = text.rfind('\n', 0, start) + 1
+    if line_begin < offset and text[line_begin:offset].strip():
+        return False                                    # the middle of a line
+    # The parser counts lines after it makes every line ending one LF.
+    line = len(re.findall(r'\r\n|\r|\n', text[:line_begin]))
+    return not any(token.map and token.map[0] < line < token.map[1]
+                   for token in _markdown().parse(text) if token.type in ('inline', 'fence', 'code_block'))
+
+
+def spoken_markdown(text, language, *, line_start=True):
     """Project source Markdown to speech, retaining labels and literal code.
 
     This never changes the canonical text/hash returned to the owning client.
     URL destinations and formatting delimiters are not spoken instructions.
+    When `line_start` is False, the first non-empty line continues an existing
+    line and must not open a synthetic Markdown block (list, quote, heading).
     """
-    from markdown_it import MarkdownIt
-    parser = MarkdownIt('default', {'html': False, 'linkify': False,
-                                    'typographer': False, 'maxNesting': 20})
+    parser = _markdown()
     link_word = 'enlace' if language.split('-')[0] == 'es' else 'link'
     def visible(tokens):
         out = []
@@ -97,7 +125,15 @@ def spoken_markdown(text, language):
             elif token.type in ('softbreak', 'hardbreak', 'hr') or (token.block and token.nesting == -1):
                 out.append('\n')
         return ''.join(out)
-    result = visible(parser.parse(text)).strip()
+    sentinel = None
+    source_text = text
+    if not line_start and not text.lstrip(' \t').startswith(('\n', '\r')):
+        sentinel = next(chr(cp) for cp in range(0xE000, 0xF900) if chr(cp) not in text)
+        source_text = sentinel + ' ' + text
+    rendered = visible(parser.parse(source_text))
+    if sentinel is not None and rendered.startswith(sentinel):
+        rendered = rendered[len(sentinel):]
+    result = rendered.strip()
     if not result:
         raise RenderError('empty-spoken-text')
     return re.match(r'^\s*', text).group() + result + re.search(r'\s*$', text).group()
@@ -210,9 +246,10 @@ def route(path):
     value = json.loads(canonical(path)) if isinstance(path,dict) else json.loads(private_bytes(path, 16384))
     allowed = {'schema', 'provider', 'cache_root', 'env_file', 'voice', 'language',
                'endpoint', 'timeout_seconds', 'audio_retention_seconds', 'audio_cache_max_bytes', 'audio_cache_max_entries',
-               'credential_file', 'model', 'instruction', 'rate', 'pitch', 'ssml_breaks', 'purpose'}
+               'credential_file', 'model', 'instruction', 'rate', 'pitch', 'ssml_breaks', 'purpose',
+               'command', 'digest_files'}
     if (not isinstance(value, dict) or set(value) - allowed or value.get('schema') != SCHEMA
-            or value.get('provider') not in ('nvidia-magpie', 'qwen-tts', 'openai-realtime', 'openai-live', 'gemini-tts')
+            or value.get('provider') not in ('nvidia-magpie', 'qwen-tts', 'openai-realtime', 'openai-live', 'gemini-tts', 'local-command')
             or not isinstance(value.get('cache_root'), str)
             or not Path(value['cache_root']).is_absolute()
             or not isinstance(value.get('voice'), str)
@@ -222,56 +259,73 @@ def route(path):
         raise RenderError('invalid-speech-route')
     if 'purpose' in value and (value['provider']!='openai-live' or value['purpose']!='read-aloud'):
         raise RenderError('invalid-speech-purpose')
-    credential_key = 'env_file' if value['provider'] == 'nvidia-magpie' else 'credential_file'
-    if not isinstance(value.get(credential_key), str) or not Path(value[credential_key]).is_absolute():
+    if value['provider'] != 'local-command' and set(value) & {'command', 'digest_files'}:
         raise RenderError('invalid-speech-route')
-    if value['provider'] == 'nvidia-magpie':
-        if (not re.fullmatch(r'Magpie-Multilingual\.[A-Za-z0-9.-]{1,96}', value['voice'])
-                or set(value) & {'credential_file', 'model', 'instruction', 'rate', 'pitch', 'ssml_breaks'}):
+    if value['provider'] == 'local-command':
+        command = value.get('command')
+        digest_files = value.get('digest_files', [])
+        if (set(value) & {'endpoint', 'credential_file', 'env_file', 'instruction', 'rate', 'pitch', 'ssml_breaks', 'purpose'}
+                or not isinstance(command, list) or not 1 <= len(command) <= 64
+                or any(not isinstance(arg, str) or not arg or '\0' in arg for arg in command)
+                or not Path(command[0]).is_absolute()
+                or not isinstance(value.get('model'), str)
+                or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}', value['model'])
+                or not isinstance(digest_files, list) or len(digest_files) > 64
+                or any(not isinstance(item, str) or not item or '\0' in item or not Path(item).is_absolute()
+                       for item in digest_files)):
             raise RenderError('invalid-speech-route')
-    elif value['provider']=='qwen-tts' and (not isinstance(value.get('model'), str)
-          or not re.fullmatch(r'qwen-[A-Za-z0-9_.-]{1,96}', value['model'])
-          or not isinstance(value.get('instruction', ''), str)
-          or len(value.get('instruction', '')) > 500
-          or type(value.get('ssml_breaks', False)) is not bool
-          or any(type(value.get(k, 1.0)) not in (int, float)
-                 or not 0.5 <= value.get(k, 1.0) <= 2 for k in ('rate', 'pitch'))):
-        raise RenderError('invalid-speech-route')
-    if value['provider']=='openai-realtime' and (
-            value.get('model') not in ('gpt-realtime-2.1-mini','gpt-realtime-2.1')
-            or value['voice'] not in ('alloy','ash','ballad','coral','echo','sage','shimmer','verse','marin','cedar')
-            or not isinstance(value.get('instruction',''),str) or len(value.get('instruction',''))>500
-            or set(value)&{'env_file','rate','pitch','ssml_breaks'}):
-        raise RenderError('invalid-speech-route')
-    if value['provider']=='openai-live' and (
-            value.get('model') not in LIVE_MODELS or not isinstance(value.get('instruction',''),str)
-            or len(value.get('instruction','').encode())>2048
-            or set(value)&{'env_file','rate','pitch','ssml_breaks'}):
-        raise RenderError('invalid-speech-route')
-    if value['provider']=='gemini-tts' and (
-            value.get('model') not in GEMINI_SPEECH_MODELS
-            or not isinstance(value.get('instruction',''),str) or len(value.get('instruction',''))>500
-            or value.get('endpoint',GEMINI_SPEECH)!=GEMINI_SPEECH
-            or set(value)&{'env_file','rate','pitch','ssml_breaks'}):
-        raise RenderError('invalid-speech-route')
-    endpoint = value.get('endpoint', ENDPOINT if value['provider'] == 'nvidia-magpie' else
-                         'wss://api.openai.com/v1/realtime' if value['provider']=='openai-realtime' else
-                         'wss://api.openai.com/v1/live/sessions' if value['provider']=='openai-live' else
-                         GEMINI_SPEECH if value['provider']=='gemini-tts' else None)
-    if not isinstance(endpoint, str):
-        raise RenderError('invalid-synthesis-endpoint')
-    parsed = urlsplit(endpoint)
-    if value['provider'] in ('openai-realtime','openai-live'):
-        path='/v1/live/sessions' if value['provider']=='openai-live' else '/v1/realtime'
-        if (parsed.username or parsed.password or parsed.query or parsed.fragment
-                or parsed.path!=path or not (
-                    parsed.scheme=='wss' and parsed.hostname=='api.openai.com' and parsed.port in (None,443)
-                    or parsed.scheme=='ws' and parsed.hostname in ('127.0.0.1','::1','localhost'))):
+        endpoint = None
+    else:
+        credential_key = 'env_file' if value['provider'] == 'nvidia-magpie' else 'credential_file'
+        if not isinstance(value.get(credential_key), str) or not Path(value[credential_key]).is_absolute():
+            raise RenderError('invalid-speech-route')
+        if value['provider'] == 'nvidia-magpie':
+            if (not re.fullmatch(r'Magpie-Multilingual\.[A-Za-z0-9.-]{1,96}', value['voice'])
+                    or set(value) & {'credential_file', 'model', 'instruction', 'rate', 'pitch', 'ssml_breaks'}):
+                raise RenderError('invalid-speech-route')
+        elif value['provider']=='qwen-tts' and (not isinstance(value.get('model'), str)
+              or not re.fullmatch(r'qwen-[A-Za-z0-9_.-]{1,96}', value['model'])
+              or not isinstance(value.get('instruction', ''), str)
+              or len(value.get('instruction', '')) > 500
+              or type(value.get('ssml_breaks', False)) is not bool
+              or any(type(value.get(k, 1.0)) not in (int, float)
+                     or not 0.5 <= value.get(k, 1.0) <= 2 for k in ('rate', 'pitch'))):
+            raise RenderError('invalid-speech-route')
+        if value['provider']=='openai-realtime' and (
+                value.get('model') not in ('gpt-realtime-2.1-mini','gpt-realtime-2.1')
+                or value['voice'] not in ('alloy','ash','ballad','coral','echo','sage','shimmer','verse','marin','cedar')
+                or not isinstance(value.get('instruction',''),str) or len(value.get('instruction',''))>500
+                or set(value)&{'env_file','rate','pitch','ssml_breaks'}):
+            raise RenderError('invalid-speech-route')
+        if value['provider']=='openai-live' and (
+                value.get('model') not in LIVE_MODELS or not isinstance(value.get('instruction',''),str)
+                or len(value.get('instruction','').encode())>2048
+                or set(value)&{'env_file','rate','pitch','ssml_breaks'}):
+            raise RenderError('invalid-speech-route')
+        if value['provider']=='gemini-tts' and (
+                value.get('model') not in GEMINI_SPEECH_MODELS
+                or not isinstance(value.get('instruction',''),str) or len(value.get('instruction',''))>500
+                or value.get('endpoint',GEMINI_SPEECH)!=GEMINI_SPEECH
+                or set(value)&{'env_file','rate','pitch','ssml_breaks'}):
+            raise RenderError('invalid-speech-route')
+        endpoint = value.get('endpoint', ENDPOINT if value['provider'] == 'nvidia-magpie' else
+                             'wss://api.openai.com/v1/realtime' if value['provider']=='openai-realtime' else
+                             'wss://api.openai.com/v1/live/sessions' if value['provider']=='openai-live' else
+                             GEMINI_SPEECH if value['provider']=='gemini-tts' else None)
+        if not isinstance(endpoint, str):
             raise RenderError('invalid-synthesis-endpoint')
-    elif (parsed.username or parsed.password or parsed.query or parsed.fragment
-            or not parsed.hostname or parsed.scheme not in ('http', 'https')
-            or (parsed.scheme == 'http' and parsed.hostname not in ('127.0.0.1', '::1', 'localhost'))):
-        raise RenderError('invalid-synthesis-endpoint')
+        parsed = urlsplit(endpoint)
+        if value['provider'] in ('openai-realtime','openai-live'):
+            path='/v1/live/sessions' if value['provider']=='openai-live' else '/v1/realtime'
+            if (parsed.username or parsed.password or parsed.query or parsed.fragment
+                    or parsed.path!=path or not (
+                        parsed.scheme=='wss' and parsed.hostname=='api.openai.com' and parsed.port in (None,443)
+                        or parsed.scheme=='ws' and parsed.hostname in ('127.0.0.1','::1','localhost'))):
+                raise RenderError('invalid-synthesis-endpoint')
+        elif (parsed.username or parsed.password or parsed.query or parsed.fragment
+                or not parsed.hostname or parsed.scheme not in ('http', 'https')
+                or (parsed.scheme == 'http' and parsed.hostname not in ('127.0.0.1', '::1', 'localhost'))):
+            raise RenderError('invalid-synthesis-endpoint')
     timeout = value.get('timeout_seconds', 30 if value['provider']=='openai-live' else 45)
     if type(timeout) is not int or not 1 <= timeout <= (30 if value['provider']=='openai-live' and value.get('purpose')!='read-aloud' else 120):
         raise RenderError('invalid-synthesis-deadline')
@@ -282,6 +336,8 @@ def route(path):
             or type(value.get('audio_cache_max_bytes', 256 * 1024 * 1024)) is not int
             or not MAX_AUDIO <= value.get('audio_cache_max_bytes', 256 * 1024 * 1024) <= 1024 * 1024 * 1024):
         raise RenderError('invalid-audio-retention')
+    if value['provider'] == 'local-command':
+        return {**value, 'timeout_seconds': timeout}
     return {**value, 'endpoint': endpoint, 'timeout_seconds': timeout}
 
 
@@ -436,21 +492,177 @@ def credential(path):
     raise RenderError('synthesis-credential-unavailable')
 
 
-def audio_info(data):
+def _wav_pcm16_fmt(data):
+    if len(data) < 44 or data[:4] != b'RIFF' or data[8:12] != b'WAVE':
+        raise RenderError('invalid-synthesized-audio')
+    pos = 12
+    limit = len(data)
+    while pos + 8 <= limit:
+        chunk_id = data[pos:pos + 4]
+        chunk_size = struct.unpack_from('<I', data, pos + 4)[0]
+        start = pos + 8
+        end = start + chunk_size
+        if end > limit:
+            raise RenderError('invalid-synthesized-audio')
+        if chunk_id == b'fmt ':
+            if chunk_size < 16:
+                raise RenderError('invalid-synthesized-audio')
+            audio_format, channels, _rate, _byte_rate, block_align, bits_per_sample = struct.unpack_from(
+                '<HHIIHH', data, start
+            )
+            if audio_format != 1 or channels != 1 or bits_per_sample != 16 or block_align != channels * 2:
+                raise RenderError('unexpected-synthesized-format')
+            return
+        pos = end + (chunk_size & 1)
+    raise RenderError('invalid-synthesized-audio')
+
+
+def audio_info(data, *, provider=None):
     if not 44 <= len(data) <= MAX_AUDIO:
         raise RenderError('invalid-synthesized-audio')
+    _wav_pcm16_fmt(data)
+    allowed_rates = (22050, 24000, 48000) if provider == 'local-command' else (22050, 24000)
     try:
         with wave.open(io.BytesIO(data), 'rb') as source:
             frames = source.getnframes()
             rate = source.getframerate()
             if ((source.getnchannels(), source.getsampwidth(), source.getcomptype()) != (1, 2, 'NONE')
-                    or rate not in (22050, 24000)):
+                    or rate not in allowed_rates):
                 raise RenderError('unexpected-synthesized-format')
             if not 0 < frames <= 120 * rate or len(source.readframes(frames + 1)) != frames * 2:
                 raise RenderError('incomplete-synthesized-audio')
             return {'sample_rate_hz': rate, 'channels': 1, 'audio_millis': frames * 1000 // rate}
     except (wave.Error, EOFError):
         raise RenderError('invalid-synthesized-audio') from None
+
+
+def _file_sha256(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        raise RenderError('local-command-asset-unavailable') from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise RenderError('local-command-asset-unavailable')
+        digest = hashlib.sha256()
+        with os.fdopen(fd, 'rb') as handle:
+            fd = None
+            while chunk := handle.read(1024 * 1024):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        raise RenderError('local-command-asset-unavailable') from None
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def local_command_render(config, fields, *, cancel=None):
+    payload = canonical(fields)
+    if len(payload) > MAX_INPUT:
+        raise RenderError('speech-request-bound')
+    try:
+        # Keep unshare in the renderer's process group so an outer supervisor
+        # killpg kills it immediately, while a private PID namespace with
+        # --kill-child=SIGKILL tears down the command and every descendant on
+        # either inner timeout or outer SIGKILL.
+        proc = subprocess.Popen(
+            ['unshare', '-r', '-n', '-p', '-f', '--kill-child=SIGKILL', '--', *config['command']],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=dict(LOCAL_COMMAND_ENV),
+        )
+    except OSError:
+        raise RenderError('local-command-isolation-unavailable') from None
+    sel = selectors.DefaultSelector()
+    output = bytearray()
+    offset = 0
+    view = memoryview(payload)
+    deadline = time.monotonic() + config['timeout_seconds']
+    try:
+        os.set_blocking(proc.stdin.fileno(), False)
+        os.set_blocking(proc.stdout.fileno(), False)
+        sel.register(proc.stdin, selectors.EVENT_WRITE)
+        sel.register(proc.stdout, selectors.EVENT_READ)
+        while sel.get_map():
+            if cancel is not None and cancel.is_set():
+                raise RenderError('local-command-cancelled')
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RenderError('local-command-timeout')
+            wait = min(remaining, 0.2) if cancel is not None else remaining
+            events = sel.select(timeout=wait)
+            if not events:
+                if cancel is not None and cancel.is_set():
+                    raise RenderError('local-command-cancelled')
+                if time.monotonic() >= deadline:
+                    raise RenderError('local-command-timeout')
+                continue
+            for key, _ in events:
+                if key.fileobj is proc.stdin:
+                    try:
+                        written = os.write(proc.stdin.fileno(), view[offset:])
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        sel.unregister(proc.stdin)
+                        try:
+                            proc.stdin.close()
+                        except OSError:
+                            pass
+                        continue
+                    offset += written
+                    if offset >= len(payload):
+                        sel.unregister(proc.stdin)
+                        try:
+                            proc.stdin.close()
+                        except OSError:
+                            pass
+                elif key.fileobj is proc.stdout:
+                    try:
+                        chunk = os.read(proc.stdout.fileno(), min(65536, MAX_AUDIO + 1 - len(output)))
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        raise RenderError('local-command-failed') from None
+                    if not chunk:
+                        sel.unregister(proc.stdout)
+                        try:
+                            proc.stdout.close()
+                        except OSError:
+                            pass
+                    else:
+                        output.extend(chunk)
+                        if len(output) > MAX_AUDIO:
+                            raise RenderError('synthesized-audio-bound')
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RenderError('local-command-timeout')
+        try:
+            code = proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            raise RenderError('local-command-timeout') from None
+        if code != 0:
+            raise RenderError('local-command-failed')
+        return bytes(output)
+    finally:
+        sel.close()
+        for pipe in (proc.stdin, proc.stdout):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def multipart(fields):
@@ -478,17 +690,38 @@ def qwen_wav(data):
 
 
 def render_plan(binding, request):
-    if (not isinstance(request, dict) or set(request) != {'scope', 'text'}
+    if (not isinstance(request, dict) or not {'scope', 'text'} <= set(request) <= {'scope', 'text', 'line_start'}
             or not isinstance(request['scope'], str) or not 1 <= len(request['scope']) <= 128
             or not isinstance(request['text'], str) or not request['text'].strip()
+            or type(request.get('line_start', True)) is not bool
             or len(request['text']) > 1800 or '\0' in request['text']):
         raise RenderError('invalid-speech-request')
     config = route(binding)
-    spoken = spoken_markdown(request['text'], config['language'])
-    fields = {'text': spoken, 'language': config['language'], 'voice': config['voice'],
-              'encoding': 'LINEAR_PCM', 'sample_rate_hz': '22050'}
-    identity = {'schema': 'telecodex.speech-render/v1', 'scope': request['scope'],
-                'provider': config['provider'], 'endpoint': config['endpoint'], 'fields': fields}
+    spoken = spoken_markdown(request['text'], config['language'], line_start=request.get('line_start', True))
+    if config['provider'] == 'local-command':
+        fields = {'schema': SCHEMA, 'text': spoken, 'language': config['language'], 'voice': config['voice']}
+        if len(canonical(fields)) > MAX_INPUT:
+            raise RenderError('speech-request-bound')
+        assets = [
+            {'path': config['command'][0], 'sha256': _file_sha256(config['command'][0])},
+            *[{'path': item, 'sha256': _file_sha256(item)} for item in config.get('digest_files', ())],
+        ]
+        identity = {
+            'schema': 'telecodex.speech-render/v1',
+            'scope': request['scope'],
+            'provider': config['provider'],
+            'model': config['model'],
+            'voice': config['voice'],
+            'language': config['language'],
+            'command': config['command'],
+            'assets': assets,
+            'fields': fields,
+        }
+    else:
+        fields = {'text': spoken, 'language': config['language'], 'voice': config['voice'],
+                  'encoding': 'LINEAR_PCM', 'sample_rate_hz': '22050'}
+        identity = {'schema': 'telecodex.speech-render/v1', 'scope': request['scope'],
+                    'provider': config['provider'], 'endpoint': config['endpoint'], 'fields': fields}
     if config['provider'] == 'qwen-tts':
         fields = {'model': config['model'], 'input': {
             'text': qwen_text(spoken, config), 'voice': config['voice'], 'format': 'wav', 'sample_rate': 24000,
@@ -550,7 +783,7 @@ def _receipt(state, ident, request, config):
 
 def _read_rendered_wav(audio_file, state_file, state):
     data = private_bytes(audio_file, MAX_AUDIO)
-    if sha(data) != state['audio_sha256'] or audio_info(data) != state['format']:
+    if sha(data) != state['audio_sha256'] or audio_info(data, provider=state.get('provider')) != state['format']:
         raise RenderError('retained-render-integrity-failed')
     state['last_used_at'] = time.time()
     write_state(state_file, state)
@@ -604,7 +837,9 @@ def render(binding, request, *, cancel=None, allow_regenerate=True, on_pcm=None)
             generation = state.get('generation', 1) + 1
         if audio_file.exists() or audio_file.is_symlink():
             raise RenderError('orphan-render-no-automatic-retry')
-        if config['provider'] in ('qwen-tts','openai-live',*PCM_PROVIDERS):
+        if config['provider'] == 'local-command':
+            token = None
+        elif config['provider'] in ('qwen-tts','openai-live',*PCM_PROVIDERS):
             token = private_bytes(config['credential_file'], 16384).decode().strip()
             if not token or any(c.isspace() for c in token):
                 raise RenderError('synthesis-credential-unavailable')
@@ -627,7 +862,9 @@ def render(binding, request, *, cancel=None, allow_regenerate=True, on_pcm=None)
         try:
             # A redirect handler is disabled below; ordinary urlopen follows 307/308
             # differently across versions and must not define credential authority.
-            if config['provider']=='openai-live':
+            if config['provider'] == 'local-command':
+                data = local_command_render(config, fields, cancel=cancel)
+            elif config['provider']=='openai-live':
                 try:
                     from . import openai_live_speech
                 except ImportError:
@@ -663,7 +900,7 @@ def render(binding, request, *, cancel=None, allow_regenerate=True, on_pcm=None)
                 data = qwen_wav(fetch(Request(url), config['timeout_seconds']))
             else:
                 data = fetch(http, config['timeout_seconds'])
-            info = audio_info(data)
+            info = audio_info(data, provider=config['provider'])
             atomic(audio_file, data)
             state.update(phase='rendered', audio_sha256=sha(data), audio_bytes=len(data),
                          format=info, request_millis=int((time.monotonic() - started) * 1000))
@@ -846,7 +1083,7 @@ def realtime_stream(binding, request, emit):
                   'sha256':sha(part)})
             sequence += 1
     # The same durable intent guards streaming, buffered and cache requests.
-    rendered = render(binding, {k:request[k] for k in ('scope','text')}, on_pcm=send)
+    rendered = render(binding, {k:request[k] for k in ('scope','text','line_start') if k in request}, on_pcm=send)
     if not count:raise RenderError('empty-streamed-speech')
     emit({'type':'end', 'audio_bytes':count, 'audio_sha256':digest.hexdigest(),
           'format':{'encoding':'pcm_s16le','sample_rate_hz':24000,'channels':1},
@@ -855,10 +1092,11 @@ def realtime_stream(binding, request, emit):
 
 def stream_render(binding, request, emit):
     """One durable SSE attempt, cache reuse and bounded encoded output; no playback."""
-    if (not isinstance(request, dict) or set(request) not in ({'scope','text'}, {'scope','text','timing'})
+    if (not isinstance(request, dict) or not {'scope','text'} <= set(request) <= {'scope','text','timing','line_start'}
             or not isinstance(request['scope'], str) or not 1 <= len(request['scope']) <= 128
             or not isinstance(request['text'], str) or not request['text'].strip()
             or type(request.get('timing',False)) is not bool
+            or type(request.get('line_start',True)) is not bool
             or len(request['text']) > 1800 or '\0' in request['text']):
         raise RenderError('invalid-speech-request')
     config = route(binding)
@@ -866,7 +1104,7 @@ def stream_render(binding, request, emit):
         return realtime_stream(binding, request, emit)
     if config['provider'] != 'qwen-tts':
         raise RenderError('streaming-provider-unavailable')
-    spoken = spoken_markdown(request['text'], config['language'])
+    spoken = spoken_markdown(request['text'], config['language'], line_start=request.get('line_start', True))
     fields = {'model': config['model'], 'input': {
         'text': qwen_text(spoken, config), 'voice': config['voice'], 'format': 'mp3', 'sample_rate': 24000,
         'language_hints': [config['language'].split('-')[0]], 'rate': config.get('rate', 1.0),
@@ -975,6 +1213,7 @@ def fetch(request, timeout, *, json_response=False):
 
 def result(state, audio_file, cached):
     return {'schema': 'telecodex.speech-audio/v1', 'render_id': state['identity_sha256'],
+            'provider': state['provider'],
             'audio_path': str(audio_file), 'audio_sha256': state['audio_sha256'],
             'text_sha256': state['text_sha256'], 'voice': state['voice'],
             'language': state['language'], 'format': state['format'],
@@ -1008,17 +1247,23 @@ def main():
             stream_render(selected,json.loads(raw),lambda value: print(json.dumps(value,separators=(',',':')),flush=True))
             return 0
         if args.preview_route or args.reading_route:
-            import signal
             import threading
             body=json.loads(raw)
             if not isinstance(body,dict) or set(body)!={'route','request'}:raise RenderError('invalid-preview-request')
             selected=route(body['route'])
-            if selected['provider']!='openai-live':raise RenderError('preview-provider-mismatch')
-            if (selected.get('purpose')=='read-aloud')!=args.reading_route:raise RenderError('speech-purpose-mismatch')
+            if args.preview_route:
+                if selected['provider']!='openai-live':raise RenderError('preview-provider-mismatch')
+                if selected.get('purpose')=='read-aloud':raise RenderError('speech-purpose-mismatch')
+            else:
+                if selected['provider']=='openai-live':
+                    if selected.get('purpose')!='read-aloud':raise RenderError('speech-purpose-mismatch')
+                elif selected['provider']!='local-command':
+                    raise RenderError('preview-provider-mismatch')
             cancelled=threading.Event()
             signal.signal(signal.SIGTERM,lambda *_:cancelled.set())
             signal.signal(signal.SIGINT,lambda *_:cancelled.set())
-            value=render(selected,body['request'],cancel=cancelled,allow_regenerate=False)
+            value=render(selected,body['request'],cancel=cancelled,
+                         allow_regenerate=(args.reading_route and selected['provider']=='local-command'))
         else:value = render(selected, json.loads(raw))
         print(json.dumps(value))
         return 0

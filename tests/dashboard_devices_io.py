@@ -272,7 +272,7 @@ class Devices(unittest.TestCase):
         enrolled = self.device['grant_id']
         self.assertEqual(self.client.post(f'{BASE}/{enrolled}/remove', json={}, headers=self.browser).status_code, 404)
 
-    def test_it_lives_thirty_days_from_its_last_use(self):
+    def test_it_has_no_end_and_its_last_use_is_told(self):
         self.pair()
         grant = json.loads(self.path().read_text())
         self.path().write_text(json.dumps({**grant, 'expires': int(time.time()) + 60}))
@@ -280,9 +280,14 @@ class Devices(unittest.TestCase):
         renewed = json.loads(self.path().read_text())
         self.assertGreater(renewed['expires'], time.time() + APP_LIFE - 60)
         self.assertEqual({**renewed, 'expires': 0}, {**grant, 'expires': 0})
-        self.path().write_text(json.dumps({**grant, 'expires': int(time.time()) - 1}))
-        self.assertEqual(self.client.get('/api/gateway/v1', headers=self.app).status_code, 401)
-        self.assertEqual(self.client.get(BASE, headers=self.browser).json(), {'devices': []})
+        # Put away for a hundred days: it is still listed, and it enters as before.
+        long_ago = int(time.time()) - 100 * 86400
+        self.path().write_text(json.dumps({**grant, 'expires': long_ago + APP_LIFE}))
+        one, = self.client.get(BASE, headers=self.browser).json()['devices']
+        self.assertEqual(one['used'], long_ago)
+        self.assertEqual(self.client.get('/api/gateway/v1', headers=self.app).status_code, 200)
+        one, = self.client.get(BASE, headers=self.browser).json()['devices']
+        self.assertGreater(one['used'], time.time() - 60)
 
     def test_what_was_refused_late_or_unknown_gives_nothing(self):
         self.assertEqual(self.claim().status_code, 404)
