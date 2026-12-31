@@ -335,7 +335,13 @@ impl Core {
                 }
                 self.on_background(sid, tasks, &ids, &ended, &told);
             }
-            AdapterEvent::Compacted { .. } => self.on_compacted(sid),
+            AdapterEvent::Compacting { turn, now } => self.compacting(sid, &turn, now),
+            AdapterEvent::Compacted { turn } => {
+                if let Some(turn) = turn {
+                    self.compacting(sid, &turn, false);
+                }
+                self.on_compacted(sid);
+            }
             AdapterEvent::RestoreRequest { request } => self.on_restore_request(sid, request),
             AdapterEvent::Restored { request, bytes } => self.on_restored(sid, &request, bytes),
             AdapterEvent::NotRestored { why } => self.not_restored(sid, why),
@@ -773,6 +779,7 @@ impl Core {
             turn.refused = self.take_files(&turn, files);
         }
         turn.for_another = self.acts_for(&turn.conversation, Some(&turn)).is_some();
+        turn.compacts_no_more(self.now);
         turn.state = TurnState::Finished {
             result,
             at: self.now,
@@ -1875,6 +1882,8 @@ impl Core {
         t.state = TurnState::Recovering;
         t.deadline = self.turn_deadline();
         t.clock.worked = self.listened;
+        // Nobody sees whether it still compacts; the next one says it again.
+        t.compacts_no_more(self.now);
         self.put_turn(t);
     }
 

@@ -91,9 +91,9 @@ def ok(x, command):
     return answer['result']
 
 
-def request(index=0, text=None, count=1, obligation=b'native obligation'):
+def request(index=0, text=None, count=1, obligation=b'native obligation', later=0):
     binding = hashlib.sha256(obligation).hexdigest()
-    not_after = 4102444800000
+    not_after = 4102444800000 + later
     return {'schema': 'dm.visibility.publication/v1',
             'publication_id': str(uuid.uuid5(uuid.NAMESPACE_URL, f'dm:visibility:{binding}:{not_after}:{index}')),
             'binding_sha256': binding, 'not_after_ms': not_after, 'surface_ref': RESOURCE['surface_ref'],

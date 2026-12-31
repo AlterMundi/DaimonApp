@@ -6,6 +6,7 @@
   open_topic.py retry N     try again one that did not open twice (N is `t` and its thread, as status names it)
   open_topic.py check       before it is switched on: what the gate says of a common Topic with the model's settings. It opens nothing
   open_topic.py moves       with `moves` set, the Topics of the old engine: which move at their next message, which do not, and why
+  open_topic.py sweep WHAT  start, stop, status, report: the Topics of the old engine that sleep move with nobody writing (sweep.py). Off until started
   open_topic.py close N     stop one by hand, if it is idle. Its state stays, and the next message opens it again
 
 So that a Topic does not attend: `/stop` in it, which holds until `/resume`. `systemctl stop` does not keep one down that has unfinished work: it is
@@ -85,6 +86,7 @@ import uuid
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import move_topic  # noqa: E402
 import releases  # noqa: E402
+import sweep  # noqa: E402
 from owed import owed  # noqa: E402
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -328,7 +330,8 @@ class Host:
 
     # ---- its files -----------------------------------------------------
 
-    def ports(self, at):
+    def pairs(self, at=None):
+        """Every pair of `ports` that one more Topic could take now: no entry has it, nor anything else of this machine."""
         used = set()
         for path in STATE.glob('daimon-*/entry.json*'):
             if path.parent == at:
@@ -341,7 +344,12 @@ class Host:
             with contextlib.suppress(OSError), socket.socket() as a, socket.socket() as b:
                 a.bind(('127.0.0.1', port))
                 b.bind(('127.0.0.1', port + 1))
-                return str(port), str(port + 1)
+                yield str(port), str(port + 1)
+
+    def ports(self, at):
+        with contextlib.closing(self.pairs(at)) as free:
+            for pair in free:
+                return pair
         raise Refused('no free ports')
 
     def stage(self, name, at, record, like=None, handover=None):
@@ -621,9 +629,13 @@ class Host:
         since = max(record['opened'][-1:], default=0) * 1000
         return bool(self.read(at / 'core/core.sqlite', "SELECT 1 FROM docs WHERE kind = 'original' AND json_extract(body, '$.receipts.incorporation') >= ? LIMIT 1", since))
 
+    def rests(self, at, record):
+        """Whether nothing is given to its harness until its person sends /resume: they stopped it, or it moved here closed (sweep.py). It serves as it is."""
+        return bool(self.read(at / 'core/core.sqlite', "SELECT 1 FROM docs WHERE kind = 'conversation' AND id = ? AND json_extract(body, '$.stop') IS NOT NULL", record['conversation']))
+
     def look(self, at, record, waits):
         """One that runs: whether the harness has what came. Until then it is not served."""
-        if not waits and (record['state'] == 'served' or not owed(at / 'core/core.sqlite')['not_taken'] or self.works(at, record)):
+        if not waits and (record['state'] == 'served' or not owed(at / 'core/core.sqlite')['not_taken'] or self.works(at, record) or self.rests(at, record)):
             if record['state'] != 'served' or record['alert'] or record['seen']:
                 record.update(state='served', tries=0, said={}, why=None, seen=0)
                 record['alert'] = ended(record['alert'], 'The new Topic has its entry, and its harness took what came to it.')
@@ -837,12 +849,13 @@ def tick(host):
             names += [name] if unsettled(name, at, record) else []
         except sqlite3.Error as e:
             host.troubles.append(f'the store of {name} cannot be read: {e}')
+    did = False
     for name in dict.fromkeys(names):
         w = waiting.get(name)
         if w and w['conversation'] in ours.values() and ours.get(name) != w['conversation']:
             continue  # set up by hand, under another name
         try:
-            if host.care(name, w):
+            if did := host.care(name, w):
                 break
         except Exception as e:  # noqa: BLE001 - one Topic that breaks never holds the others
             traceback.print_exc()
@@ -852,6 +865,11 @@ def tick(host):
     except Exception as e:  # noqa: BLE001 - the memory never holds a Topic
         traceback.print_exc()
         host.troubles.append(f'the enrolment in the memory: {type(e).__name__}: {e}'[:300])
+    try:  # whoever waits goes first
+        did or {f'daimon-{name}' for name in waiting} - units or sweep.Sweep(host, sys.modules[__name__]).tick()
+    except Exception as e:  # noqa: BLE001 - nor does the sweep
+        traceback.print_exc()
+        host.troubles.append(f'the sweep: {type(e).__name__}: {e}'[:300])
     looked = STATE / 'daimon-open-topic/looked'
     if not looked.exists() or time.time() - looked.stat().st_mtime > 3600:
         looked.touch()
@@ -876,10 +894,13 @@ def ticks(conf):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--config', type=pathlib.Path, default=HOME / '.config/daimon-core/open-topic.json')
-    p.add_argument('action', choices=('tick', 'status', 'check', 'moves', 'retry', 'close'))
-    p.add_argument('name', nargs='?', help='t and the thread of the Topic')
+    p.add_argument('action', choices=('tick', 'status', 'check', 'moves', 'sweep', 'retry', 'close'))
+    p.add_argument('name', nargs='?', help='t and the thread of the Topic; of sweep: start, stop, status or report')
     a = p.parse_args()
-    if (a.action in ('retry', 'close')) != bool(a.name) or a.name and not re.fullmatch(r't[1-9]\d*', a.name):
+    if a.action == 'sweep':
+        if a.name not in ('start', 'stop', 'status', 'report'):
+            p.error('sweep takes one of start, stop, status and report')
+    elif (a.action in ('retry', 'close')) != bool(a.name) or a.name and not re.fullmatch(r't[1-9]\d*', a.name):
         p.error('retry and close take the name of one Topic: t and its thread')
     if not a.config.exists():
         print(f'off: {a.config} does not exist')
@@ -914,6 +935,14 @@ def main():
                 broken({}, [f'{a.config.name} cannot be read: {e}'])
                 raise
             return ticks(conf)
+        if a.action == 'sweep':
+            swept = sweep.Sweep(Host(json.loads(a.config.read_text())), sys.modules[__name__])
+            if swept.moves.conf is None:
+                sys.exit('off: no moves in its configuration')
+            if a.name in ('start', 'stop') and (why := getattr(swept, a.name)()):
+                sys.exit(f'not started: {why}')
+            print(swept.report() if a.name == 'report' else json.dumps(swept.status(), indent=1))
+            return 0
         if a.action == 'check':
             Host(json.loads(a.config.read_text())).common(now=True)
             print(json.loads((work / 'common.verdict').read_text())['said'])

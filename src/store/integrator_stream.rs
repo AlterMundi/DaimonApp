@@ -15,8 +15,10 @@
 //! neither registered nor excluded. See docs/gateway-client-api-v1.md.
 use super::*;
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-/// Bound of the text retained per event; the source row keeps the whole text.
+/// Bound of the column `text` of an event; one that fills it is whole in the
+/// column `whole`, and whoever reads the event is given that one.
 pub(crate) const TEXT_BOUND: usize = 4000;
 /// Largest page one read returns.
 pub(crate) const PAGE_BOUND: i64 = 256;
@@ -252,6 +254,10 @@ struct Event {
     key: &'static str,
     text: &'static str,
     doc: &'static str,
+    /// Document of the app's original that the event is of: it names what was
+    /// uploaded with it (`doc.files`) and the client it was written from
+    /// (`doc.client`). Empty for any other event.
+    original: &'static str,
     /// Historical time of an existing row; None when this event is not backfilled.
     history: Option<&'static str>,
     backfill_where: &'static str,
@@ -279,6 +285,7 @@ const fn event(trigger: &'static str, table: &'static str, on: &'static str) -> 
         key: "",
         text: "NULL",
         doc: "NULL",
+        original: "",
         history: None,
         backfill_where: "1",
         before: "",
@@ -303,6 +310,7 @@ const EVENTS: &[Event] = &[
               'origin',json_object('chat_id',NEW.origin_chat,'thread_id',NEW.origin_thread,'message_id',NEW.origin_message),\
               'voice',json(CASE WHEN json_type({doc},'$.transcription')='object' THEN 'true' ELSE 'false' END),\
               'conversation_input',CASE WHEN NEW.channel='conversation' THEN NEW.event_id END)",
+        original: "(SELECT c.doc FROM conversation_inputs c WHERE NEW.channel='conversation' AND c.id=NEW.event_id AND json_valid(c.doc))",
         history: Some("NEW.created_at"),
         ..event(
             "integrator_stream_interaction_sources_insert",
@@ -337,6 +345,7 @@ const EVENTS: &[Event] = &[
               'voice',json(CASE WHEN json_type({doc},'$.voice')='object' THEN 'true' ELSE 'false' END),\
               'foreground_dialogue',json_extract({doc},'$.foreground_dialogue'),\
               'reply_to',json_extract({doc},'$.reply.source'))",
+        original: "{doc}",
         history: Some("NEW.created_at"),
         ..event(
             "integrator_stream_conversation_inputs_insert",
@@ -345,7 +354,8 @@ const EVENTS: &[Event] = &[
         )
     },
     // Each phase of a Conversation original; a voice transcript arrives with
-    // its phase change and is carried as the event text.
+    // its phase change and is carried as the event text. It names the files
+    // too: a client that shows the words where they came opens them there.
     Event {
         when: "NEW.phase IS NOT OLD.phase OR json_extract({doc},'$.text') IS NOT json_extract({olddoc},'$.text')",
         session: "NEW.session_id",
@@ -354,6 +364,7 @@ const EVENTS: &[Event] = &[
         doc: "json_object('input_id',NEW.id,'phase',NEW.phase,'previous',OLD.phase,'local_turn',NEW.local_turn,\
               'retired',NEW.retired,'routing',json(json_extract({doc},'$.routing')),\
               'focus_session',json_extract({doc},'$.focus.session'))",
+        original: "CASE WHEN json_extract({doc},'$.text') IS NOT json_extract({olddoc},'$.text') THEN {doc} END",
         ..event(
             "integrator_stream_conversation_inputs_update",
             "conversation_inputs",
@@ -428,11 +439,12 @@ const EVENTS: &[Event] = &[
         kind: "'reply'",
         key: NATIVE_KEY,
         text: "NEW.text",
-        doc: "json_object('local_turn',NEW.local_turn,'native_thread',NEW.native_thread,'native_turn',NEW.native_turn,\
+        doc: "json_patch(json_object('local_turn',NEW.local_turn,'native_thread',NEW.native_thread,'native_turn',NEW.native_turn,\
               'item',NEW.item_id,'harness',(SELECT execution_harness FROM turns WHERE id=NEW.local_turn),\
               'internal',json(CASE WHEN NEW.internal_handoff=1 THEN 'true' ELSE 'false' END),\
               'result',(SELECT r.id FROM interaction_results r WHERE r.native_thread=NEW.native_thread AND r.native_turn=NEW.native_turn AND r.item_id=NEW.item_id),\
-              'claim',json((SELECT CASE WHEN json_valid(r.claim) THEN r.claim END FROM interaction_results r WHERE r.native_thread=NEW.native_thread AND r.native_turn=NEW.native_turn AND r.item_id=NEW.item_id)))",
+              'claim',json((SELECT CASE WHEN json_valid(r.claim) THEN r.claim END FROM interaction_results r WHERE r.native_thread=NEW.native_thread AND r.native_turn=NEW.native_turn AND r.item_id=NEW.item_id))),\
+              json_object('asked_by',json((SELECT asked_by FROM turns WHERE id=NEW.local_turn))))",
         history: Some("NEW.observed_at"),
         backfill_where: "NEW.phase='final_answer'",
         unless: " AND NOT EXISTS(SELECT 1 FROM integrator_stream x WHERE x.kind='reply' AND x.source='interaction_results' AND x.source_key=e.source_key)\
@@ -502,7 +514,8 @@ const EVENTS: &[Event] = &[
         kind: "'reply'",
         key: "CAST(NEW.id AS TEXT)",
         text: "NEW.assistant_text",
-        doc: "json_object('local_turn',NEW.id,'harness',NEW.execution_harness,'native_thread',NEW.native_thread_id)",
+        doc: "json_patch(json_object('local_turn',NEW.id,'harness',NEW.execution_harness,'native_thread',NEW.native_thread_id),\
+              json_object('asked_by',json(NEW.asked_by)))",
         history: Some("COALESCE(NEW.completed_at,NEW.started_at)"),
         backfill_where: "NEW.status='completed' AND COALESCE(NEW.assistant_text,'')!=''\
                          AND NOT EXISTS(SELECT 1 FROM interaction_native_messages m WHERE m.local_turn=NEW.id AND m.phase='final_answer')\
@@ -838,7 +851,7 @@ const EVENTS: &[Event] = &[
         text: "json_extract({doc},'$.text')",
         doc: "json_patch(json_object('kind','original_notice','notice',json('true'),\
               'origin',json(json_extract({doc},'$.origin'))),\
-              json_object('files',json(json_extract({doc},'$.files'))))",
+              json_object('files',json(json_extract({doc},'$.files')),'asked_by',json(json_extract({doc},'$.asked_by'))))",
         ..event(
             "integrator_stream_original_notices_insert",
             "audit_log",
@@ -862,6 +875,36 @@ fn expand(event: &Event, sql: &str) -> String {
         .replace("DERIVED", DERIVED_PUBLICATION_KINDS)
 }
 
+/// What the event says, with the files that came with it named as every other
+/// event names them and the client as it was reported. One without files, or
+/// whose client did not say, says nothing of them.
+fn said(event: &Event) -> String {
+    if event.original.is_empty() {
+        return event.doc.to_owned();
+    }
+    format!(
+        "json_patch({doc},json_object('client',json(json_extract({original},'$.client')),'files',json((SELECT CASE WHEN count(*)>0 THEN json_group_array(json_object(\
+         'name',json_extract(f.value,'$.name'),'media_type',json_extract(f.value,'$.mime'),\
+         'bytes',json_extract(f.value,'$.size'),'sha256',json_extract(f.value,'$.sha256'))) END \
+         FROM json_each(COALESCE(json_extract({original},'$.files'),'[]')) AS f))))",
+        doc = event.doc,
+        original = event.original
+    )
+}
+
+/// The start of the text, what the event says and the whole text (`text,doc,whole`),
+/// as the core writes them of its own: a text that fills the bound is whole in
+/// its own event, which says how long it is and whether what a page carries is
+/// only the start. Every event is written with it, so none offers what it has not.
+fn bounded() -> String {
+    format!(
+        "substr(e.text,1,{TEXT_BOUND}),\
+         CASE WHEN length(e.text)>{TEXT_BOUND} THEN json_set(COALESCE(e.doc,'{{}}'),'$.cut',json('true'),'$.chars',length(e.text)) \
+         WHEN length(e.text)={TEXT_BOUND} THEN json_set(COALESCE(e.doc,'{{}}'),'$.chars',length(e.text)) ELSE e.doc END,\
+         CASE WHEN length(e.text)>={TEXT_BOUND} THEN e.text END"
+    )
+}
+
 fn projection(event: &Event, at: &str) -> String {
     expand(
         event,
@@ -874,7 +917,7 @@ fn projection(event: &Event, at: &str) -> String {
             source = event.table,
             key = event.key,
             text = event.text,
-            doc = event.doc,
+            doc = said(event),
         ),
     )
 }
@@ -889,9 +932,10 @@ fn trigger_sql(event: &Event) -> String {
         String::new()
     } else {
         format!(
-            "INSERT INTO integrator_stream(human_id,session_id,kind,source,source_key,at,text,doc)
-             SELECT e.human_id,e.session_id,e.kind,e.source,e.source_key,e.at,substr(e.text,1,{TEXT_BOUND}),e.doc
+            "INSERT INTO integrator_stream(human_id,session_id,kind,source,source_key,at,text,doc,whole)
+             SELECT e.human_id,e.session_id,e.kind,e.source,e.source_key,e.at,{}
              FROM ({}) AS e WHERE {GUARD}{};",
+            bounded(),
             projection(event, NOW),
             event.unless
         )
@@ -924,9 +968,10 @@ fn backfill_select(tables: &[&str]) -> Option<String> {
         .collect();
     (!parts.is_empty()).then(|| {
         format!(
-            "SELECT e.human_id,e.session_id,e.kind,e.source,e.source_key,e.at,substr(e.text,1,{TEXT_BOUND}),e.doc
+            "SELECT e.human_id,e.session_id,e.kind,e.source,e.source_key,e.at,{}
              FROM ({}) AS e WHERE {GUARD}
              ORDER BY e.at,CASE e.kind WHEN 'original' THEN 0 WHEN 'status' THEN 1 ELSE 2 END,e.source,e.source_key",
+            bounded(),
             parts.join(" UNION ALL ")
         )
     })
@@ -956,6 +1001,15 @@ pub(super) fn init_on(conn: &Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS integrator_stream_topic ON integrator_stream(human_id,session_id,seq);
          CREATE TABLE IF NOT EXISTS integrator_stream_backfills(source TEXT PRIMARY KEY,completed_at TEXT NOT NULL);",
     )?;
+    // The core adds it too, whoever comes first.
+    let whole: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('integrator_stream') WHERE name='whole')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !whole {
+        conn.execute_batch("ALTER TABLE integrator_stream ADD COLUMN whole TEXT")?;
+    }
     for event in EVENTS {
         let wanted = trigger_sql(event);
         // One that another release made may say less: this one's takes its place.
@@ -1008,7 +1062,7 @@ pub(super) fn init_on(conn: &Connection) -> Result<()> {
     if let Some(select) = backfill_select(&missing) {
         conn.execute(
             &format!(
-                "INSERT OR IGNORE INTO integrator_stream(human_id,session_id,kind,source,source_key,at,text,doc) {select}"
+                "INSERT OR IGNORE INTO integrator_stream(human_id,session_id,kind,source,source_key,at,text,doc,whole) {select}"
             ),
             [],
         )
@@ -1020,19 +1074,104 @@ pub(super) fn init_on(conn: &Connection) -> Result<()> {
             params![table, now_string()],
         )?;
     }
+    complete(conn)
+}
+
+/// The words of the events that fill the bound and were written by a release that
+/// did not keep them whole: they are taken from the row that each one is of, only
+/// if it still begins with what the event says. One whose row says something else
+/// now, or is gone, says that it is only the start (`doc.only_start`). What the
+/// new core wrote is completed by its entry, when it starts.
+///
+/// Each event says by itself if it is still to be done, and no mark says that all
+/// were: a release put back for a while writes more of them.
+/// This is only for as long as an older release can still write here: it is
+/// retired with the old engine.
+fn complete(conn: &Connection) -> Result<()> {
+    let mut short: BTreeMap<String, Vec<(i64, String, String)>> = BTreeMap::new();
+    let mut rows = conn.prepare(
+        "SELECT source,seq,source_key,text FROM integrator_stream
+         WHERE whole IS NULL AND length(text)>=?1
+           AND json_extract(CASE WHEN json_valid(doc) THEN doc END,'$.only_start') IS NULL",
+    )?;
+    for row in rows.query_map([TEXT_BOUND], |r| {
+        Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)))
+    })? {
+        let (source, one) = row?;
+        short.entry(source).or_default().push(one);
+    }
+    let mut keep = conn.prepare(
+        "UPDATE integrator_stream SET whole=?2,doc=json_set(CASE WHEN json_valid(doc) THEN doc ELSE '{}' END,'$.chars',length(?2)) WHERE seq=?1",
+    )?;
+    let mut mark = conn.prepare(
+        "UPDATE integrator_stream SET doc=json_set(CASE WHEN json_valid(doc) THEN doc ELSE '{}' END,'$.only_start',json('true')) WHERE seq=?1",
+    )?;
+    for (source, events) in short {
+        let mut words: HashMap<String, String> = HashMap::new();
+        let mut asked = HashSet::new();
+        if !EVENTS.iter().any(|event| event.table == source) {
+            continue;
+        }
+        for event in EVENTS.iter().filter(|event| event.table == source) {
+            let select = expand(
+                event,
+                &format!(
+                    "SELECT k,t FROM (SELECT {} AS k,{} AS t FROM {} AS NEW) WHERE k IS NOT NULL AND length(t)>={TEXT_BOUND}",
+                    event.key, event.text, event.table
+                ),
+            );
+            // What only a change says has no row of its own to be read from.
+            if event.key == "NULL" || select.contains("OLD.") || !asked.insert(select.clone()) {
+                continue;
+            }
+            let mut there = conn.prepare(&select)?;
+            for row in there.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))? {
+                let (key, text): (String, String) = row?;
+                words.insert(key, text);
+            }
+        }
+        for (seq, key, start) in events {
+            // A status is of the row that it names before its phase.
+            let of = || words.get(key.rsplit_once(':')?.0);
+            let whole = words.get(&key).or_else(of);
+            match whole.filter(|whole| whole.starts_with(&start)) {
+                Some(whole) => keep.execute(params![seq, whole])?,
+                None => mark.execute([seq])?,
+            };
+        }
+    }
     Ok(())
+}
+
+/// What an event says to whoever reads it: all its words. Of one that has only
+/// their start, that start, which says so and offers no more.
+fn told(text: Option<String>, mut doc: Value, whole: Option<String>) -> (Option<String>, Value) {
+    if let Some(whole) = whole {
+        if let Some(doc) = doc.as_object_mut() {
+            doc.remove("cut");
+            doc.insert("chars".into(), whole.chars().count().into());
+        }
+        return (Some(whole), doc);
+    }
+    if doc["only_start"] != true {
+        return (text, doc);
+    }
+    let start = text.map(|text| text.chars().take(TEXT_BOUND - 2).chain(['…']).collect());
+    (start, doc)
 }
 
 fn page_on(conn: &Connection, human: i64, after: i64, limit: i64) -> Result<Value> {
     anyhow::ensure!(after >= 0, "Invalid stream cursor");
     let limit = limit.clamp(1, PAGE_BOUND);
     let mut statement = conn.prepare(
-        "SELECT seq,session_id,kind,source,source_key,at,text,doc FROM integrator_stream
+        "SELECT seq,session_id,kind,source,source_key,at,text,doc,whole FROM integrator_stream
          WHERE human_id=?1 AND seq>?2 ORDER BY seq LIMIT ?3",
     )?;
     let mut items = statement
         .query_map(params![human, after, limit + 1], |row| {
             let doc: Option<String> = row.get(7)?;
+            let doc = doc.and_then(|doc| serde_json::from_str(&doc).ok());
+            let (text, doc) = told(row.get(6)?, doc.unwrap_or(Value::Null), row.get(8)?);
             Ok(json!({
                 "seq": row.get::<_, i64>(0)?,
                 "session_id": row.get::<_, Option<i64>>(1)?,
@@ -1040,8 +1179,8 @@ fn page_on(conn: &Connection, human: i64, after: i64, limit: i64) -> Result<Valu
                 "source": row.get::<_, String>(3)?,
                 "key": row.get::<_, String>(4)?,
                 "at": row.get::<_, String>(5)?,
-                "text": row.get::<_, Option<String>>(6)?,
-                "doc": doc.and_then(|doc| serde_json::from_str::<Value>(&doc).ok()).unwrap_or(Value::Null),
+                "text": text,
+                "doc": doc,
             }))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1170,6 +1309,285 @@ mod tests {
         rows.iter()
             .find(|row| row.kind == kind && row.source == source && row.key == key)
             .unwrap_or_else(|| panic!("no {kind} {source} {key} in {rows:#?}"))
+    }
+
+    #[test]
+    fn both_events_of_an_app_original_name_its_files_and_its_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        let store = open(&path);
+        let general = topic(&store, 7, "general");
+        let target = topic(&store, 9, "target");
+        let shot = dir.path().join("shot.jpg");
+        std::fs::write(&shot, b"\xff\xd8\xff the garden").unwrap();
+        let download = crate::models::LocalAttachment {
+            path: shot,
+            file_name: "shot.jpg".into(),
+            mime_type: Some("image/jpeg".into()),
+            kind: crate::models::AttachmentKind::Image,
+            transcript: None,
+        };
+        let kept = crate::files::retain_downloads(&path, &[download]).unwrap();
+        let (sha, bytes) = (kept[0].sha256.clone(), kept[0].size);
+        let kept = json!(kept);
+        for (id, files) in [
+            ("with", Some(&kept)),
+            ("empty", Some(&json!([]))),
+            ("none", None),
+        ] {
+            let mut doc = json!({"id":id,"human":100,"entry":general.key,"session":general.id,
+                "native":"general","epoch":"initial","text":"look","paired_actor":true,
+                "question_versions":{},"reply":{"source":"session:9","revision":""},
+                "phase":"retained","local_turn":null,"retired":false});
+            if let Some(files) = files {
+                doc["files"] = files.clone();
+                doc["client"] = json!({"surface":"daimonapp","device":"phone"});
+            }
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO conversation_inputs(id,human_id,session_id,native_thread,phase,doc,instance_id,created_at)
+                     VALUES(?1,100,?2,'general','retained',?3,'here','2026-12-31T06:31:26Z')",
+                    params![id, general.id, doc.to_string()],
+                )
+                .unwrap();
+            let mut said = source("conversation", id, target.id, "look");
+            said.origin.message_id = None;
+            store
+                .interaction_admit(&said, target.key, RequestRelation::New)
+                .unwrap();
+        }
+        // another channel may call its own events the same
+        store
+            .interaction_admit(
+                &source("local-session", "with", target.id, "look"),
+                target.key,
+                RequestRelation::New,
+            )
+            .unwrap();
+        let rows = rows(&store);
+        let of = |source: &str, name: &str, id: &str| -> Vec<&Value> {
+            let mine = rows
+                .iter()
+                .filter(|r| r.kind == "original" && r.source == source);
+            mine.map(|r| &r.doc).filter(|d| d[name] == id).collect()
+        };
+        let named =
+            json!([{"name":"shot.jpg","media_type":"image/jpeg","bytes":bytes,"sha256":sha}]);
+        for (source, name) in [
+            ("conversation_inputs", "input_id"),
+            ("interaction_sources", "conversation_input"),
+        ] {
+            let [with] = of(source, name, "with")[..] else {
+                panic!("{source} {rows:#?}")
+            };
+            assert_eq!(with["files"], named, "{source}");
+            assert_eq!(
+                with["client"],
+                json!({"surface":"daimonapp","device":"phone"}),
+                "{source}"
+            );
+            assert_eq!(with["voice"], json!(false), "the rest is as it was");
+            for id in ["empty", "none"] {
+                let [without] = of(source, name, id)[..] else {
+                    panic!("{source} {id} {rows:#?}")
+                };
+                assert!(without.get("files").is_none(), "{source} {id}");
+                assert_eq!(
+                    without.get("client").is_some(),
+                    id == "empty",
+                    "{source} {id}"
+                );
+            }
+        }
+        let [other] = of("interaction_sources", "channel", "local-session")[..] else {
+            panic!("{rows:#?}")
+        };
+        assert!(other.get("files").is_none() && other.get("client").is_none());
+    }
+
+    /// An original that a page cuts is whole in its own events: what was
+    /// written, what a recording says once it is written down, and its copy in
+    /// the topic. The event says how long it is and whether it is cut.
+    #[test]
+    fn an_original_is_whole_in_the_events_that_show_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        let long = |n: usize| "ñ".repeat(n - 1) + ".";
+        let sizes = [TEXT_BOUND - 1, TEXT_BOUND, TEXT_BOUND + 274];
+        let kept = |store: &Store| -> Vec<(String, String, Value, Option<String>)> {
+            let conn = store.conn.lock().unwrap();
+            let mut all = conn
+                .prepare(
+                    "SELECT source||':'||kind,text,doc,whole FROM integrator_stream
+                     WHERE text IS NOT NULL AND text<>'' ORDER BY seq",
+                )
+                .unwrap();
+            let rows = all.query_map([], |r| {
+                let doc: String = r.get(2)?;
+                let doc = serde_json::from_str(&doc).unwrap();
+                Ok((r.get(0)?, r.get(1)?, doc, r.get(3)?))
+            });
+            rows.unwrap().map(|r| r.unwrap()).collect()
+        };
+        let check = |rows: &[(String, String, Value, Option<String>)], of: &str| {
+            let of: Vec<_> = rows.iter().filter(|r| r.0 == of).collect();
+            assert_eq!(of.len(), sizes.len(), "{rows:#?}");
+            for ((_, text, doc, whole), size) in of.into_iter().zip(sizes) {
+                let all = long(size);
+                assert_eq!(*text, all.chars().take(TEXT_BOUND).collect::<String>());
+                assert_eq!(doc.get("cut"), (size > TEXT_BOUND).then_some(&json!(true)));
+                let fills = size >= TEXT_BOUND;
+                assert_eq!(doc.get("chars"), fills.then(|| json!(size)).as_ref());
+                assert_eq!(*whole, fills.then_some(all));
+            }
+        };
+        let store = open(&path);
+        let general = topic(&store, 7, "general");
+        let target = topic(&store, 9, "target");
+        for (n, size) in sizes.into_iter().enumerate() {
+            let doc = |text: &str| {
+                json!({"id":format!("in-{n}"),"human":100,"entry":general.key,"session":general.id,
+                    "native":"general","epoch":"initial","text":text,"paired_actor":true,
+                    "question_versions":{},"phase":"retained","local_turn":null,"retired":false})
+            };
+            let said = doc(&long(size)).to_string();
+            let conn = store.conn.lock().unwrap();
+            for (id, first) in [
+                (format!("in-{n}"), said.clone()),
+                (format!("voice-{n}"), doc("").to_string()),
+            ] {
+                conn.execute(
+                    "INSERT INTO conversation_inputs(id,human_id,session_id,native_thread,phase,doc,instance_id,created_at)
+                     VALUES(?1,100,?2,'general','preparing',?3,'here','2026-12-31T06:31:26Z')",
+                    params![id, general.id, first],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "UPDATE conversation_inputs SET phase='retained',doc=?2 WHERE id=?1",
+                params![format!("voice-{n}"), said],
+            )
+            .unwrap();
+            drop(conn);
+            let mut there = source("conversation", &format!("in-{n}"), target.id, &long(size));
+            there.origin.message_id = None;
+            store
+                .interaction_admit(&there, target.key, RequestRelation::New)
+                .unwrap();
+        }
+        let rows = kept(&store);
+        for of in [
+            "conversation_inputs:original",
+            "conversation_inputs:status",
+            "interaction_sources:original",
+        ] {
+            check(&rows, of);
+        }
+        // The same from a history written before there was a stream.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TABLE integrator_stream; DROP TABLE integrator_stream_backfills;")
+            .unwrap();
+        init_on(&store.conn.lock().unwrap()).unwrap();
+        check(&kept(&store), "interaction_sources:original");
+    }
+
+    /// What an earlier release wrote gives all its words too, from the row that
+    /// each event is of, also a status whose original went on to another phase.
+    #[test]
+    fn an_event_of_an_earlier_release_gives_all_its_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        let long = |of: &str| format!("{of} {}.", "ñ".repeat(TEXT_BOUND + 270));
+        let store = open(&path);
+        let general = topic(&store, 7, "general");
+        {
+            let conn = store.conn.lock().unwrap();
+            let doc = |id: &str, text: &str| json!({"id": id, "text": text}).to_string();
+            for id in ["said", "changed"] {
+                conn.execute(
+                    "INSERT INTO conversation_inputs(id,human_id,session_id,native_thread,phase,doc,instance_id,created_at)
+                     VALUES(?1,100,?2,'general','preparing',?3,'here','2026-12-31T06:31:26Z')",
+                    params![id, general.id, doc(id, "")],
+                )
+                .unwrap();
+                for phase in ["retained", "accepted"] {
+                    conn.execute(
+                        "UPDATE conversation_inputs SET phase=?2,doc=?3 WHERE id=?1",
+                        params![id, phase, doc(id, &long(id))],
+                    )
+                    .unwrap();
+                }
+            }
+            // as that release left it
+            conn.execute_batch(
+                "UPDATE integrator_stream SET whole=NULL,doc=json_remove(doc,'$.cut','$.chars');
+                 UPDATE conversation_inputs SET doc=json_set(doc,'$.text','other words') WHERE id='changed';
+                 DELETE FROM integrator_stream WHERE text='other words';",
+            )
+            .unwrap();
+            let short =
+                "SELECT count(*) FROM integrator_stream WHERE length(text)=4000 AND whole IS NULL";
+            let short: i64 = conn.query_row(short, [], |r| r.get(0)).unwrap();
+            assert_eq!(short, 2);
+        }
+        drop(store);
+        let store = open(&path);
+        let told = || {
+            let page = store.integrator_stream_page(100, 0, 100).unwrap();
+            let items = page["items"].as_array().unwrap().clone();
+            let of = |e: &Value| e["text"].as_str().is_some_and(|text| text.len() > 20);
+            let all: Vec<Value> = items.into_iter().filter(of).collect();
+            all
+        };
+        let [said, changed] = &told()[..] else {
+            panic!("{:#?}", told())
+        };
+        assert_eq!(said["text"], long("said"));
+        assert_eq!(said["doc"]["chars"], long("said").chars().count());
+        assert_eq!(said["doc"].get("cut"), None);
+        // the start of the other is all there is: it says so, and offers no more
+        let start: String = long("changed").chars().take(TEXT_BOUND - 2).collect();
+        assert_eq!(changed["text"], format!("{start}…"));
+        assert_eq!(changed["doc"]["only_start"], true);
+        assert_eq!(changed["doc"].get("chars"), None);
+        // That release is put back, and writes one more: once this one returns, it
+        // is whole too, and what was already settled stays as it was.
+        let before = told();
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO conversation_inputs(id,human_id,session_id,native_thread,phase,doc,instance_id,created_at)
+                 VALUES('between',100,?1,'general','accepted',?2,'here','2026-12-31T07:31:26Z')",
+                params![general.id, json!({"id": "between", "text": long("between")}).to_string()],
+            )
+            .unwrap();
+            let made = conn
+                .execute(
+                    "UPDATE integrator_stream SET whole=NULL,doc=json_remove(doc,'$.cut','$.chars')
+                     WHERE source_key LIKE 'between%' AND length(text)=4000",
+                    [],
+                )
+                .unwrap();
+            assert!(made > 0);
+        }
+        drop(store);
+        let store = open(&path);
+        let page = store.integrator_stream_page(100, 0, 100).unwrap();
+        let after: Vec<&Value> = (page["items"].as_array().unwrap().iter())
+            .filter(|e| e["text"].as_str().is_some_and(|text| text.len() > 20))
+            .collect();
+        assert_eq!(after[..2], [&before[0], &before[1]]);
+        assert!(after.len() > 2);
+        for one in &after[2..] {
+            assert_eq!(one["text"], long("between"));
+            assert_eq!(one["doc"].get("cut"), None);
+        }
     }
 
     #[test]

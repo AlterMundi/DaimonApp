@@ -13,7 +13,8 @@ use daimon_core::contract::{
 };
 use daimon_core::ids::{ConversationId, SessionId, TurnId};
 use daimon_core::model::{
-    Audience, Author, InterruptCause, RefusalReason, ReturnAddress, Surface, TurnResult, WakeClass,
+    Audience, Author, DeliveryKind, InterruptCause, Phase, RefusalReason, ReturnAddress, Surface,
+    TurnResult, WakeClass,
 };
 use daimon_core::project::{Guide, KnownProject, Look, Projects};
 use daimon_core::{CoreConfig, Store};
@@ -596,6 +597,63 @@ fn a_project_is_given_no_turn_away_from_its_parent() {
     assert!(!serves(&w) && queued(&w));
     assert!(w.s.ended.is_empty());
     w.rest();
+}
+
+/// Found by the random orders below: a move whose answer never came, asked
+/// again after the turn of a person's message was withdrawn for it, and again
+/// with no answer. The message is served all the same.
+#[test]
+fn what_a_person_wrote_between_two_moves_with_no_answer_is_served() {
+    let (done, silent) = (Op::Does(0, Move::Done), Op::Does(0, Move::Silent(false)));
+    let wrote = [Op::Moves(0), silent, Op::Says, done];
+    // At once, and with time to pass before the second one.
+    for between in [&[][..], &[Op::Waits(20_000)]] {
+        let mut w = World::new(false);
+        let then = [Op::Moves(0), done, silent];
+        for op in wrote.iter().chain(between).chain(&then) {
+            w.step(*op);
+        }
+        w.rest();
+        answered_once(&w);
+    }
+}
+
+/// What the person wrote first has its answer, and only one.
+fn answered_once(w: &World) {
+    let o = w.s.obs();
+    let first = (o.originals.iter())
+        .find(|o| matches!(o.author, Author::Human { .. }))
+        .unwrap();
+    assert_eq!((&first.phase, first.answers), (&Phase::Answered, 1));
+    let answers = (o.deliveries.iter())
+        .filter(|d| d.kind == DeliveryKind::Answer && d.covers.contains(&first.id));
+    assert_eq!(answers.count(), 1);
+}
+
+/// The second move is refused in words, leaves nothing behind that waits, and
+/// is taken once the harness started again.
+#[test]
+fn a_move_asked_of_a_harness_that_starts_again_is_refused_and_taken_after() {
+    let mut w = World::new(false);
+    for op in [
+        Op::Moves(1),
+        Op::Does(0, Move::Silent(false)),
+        Op::Says,
+        Op::Does(0, Move::Done),
+    ] {
+        w.step(op);
+    }
+    let refused = w.s.core.check_relocate(&c("p")).unwrap_err().to_string();
+    assert!(refused.contains("start again first"), "{refused}");
+    let t = w.s.t();
+    assert!(w.s.core.relocate(t, &c("p"), PLACES[1].into()).is_err());
+    assert_eq!(w.s.obs().conversations[0].relocating_to, None);
+    w.rest();
+    answered_once(&w);
+    w.s.core.check_relocate(&c("p")).unwrap();
+    w.step(Op::Moves(1));
+    w.rest();
+    assert_eq!(w.s.obs().conversations[0].workspace, PLACES[1]);
 }
 
 fn op() -> impl Strategy<Value = Op> {

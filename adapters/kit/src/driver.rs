@@ -255,6 +255,8 @@ pub enum Native {
     StopHook(String),
     /// The native process went away.
     Gone,
+    /// The harness began to compact its context, or left it (1.33).
+    Compacting(bool),
     /// The harness compacted its context by itself (1.13, #1802): earlier
     /// messages are now its own summary.
     Compacted,
@@ -402,6 +404,9 @@ pub trait Backend {
     fn show(&mut self, _text: &str, _pictures: Vec<Picture>, _steer: bool) -> Result<(), String> {
         Ok(())
     }
+    /// The text shown last is not written after all: the journal could not
+    /// record it.
+    fn withhold(&mut self) {}
     /// Writes a committed prompt.
     fn submit(&mut self, kit: &mut Kit, text: &str) -> Result<(), String>;
     /// The harness says when the model reads a steer it joined
@@ -2524,6 +2529,7 @@ impl<B: Backend> Driver<B> {
         }
         if !self.save() {
             // The journal could not record the exposure: the prompt is not sent.
+            self.b.withhold();
             self.end_turn(TurnResult::RefusedBeforeWork {
                 reason: RefusalReason::Unavailable,
                 reset: None,
@@ -2694,6 +2700,7 @@ impl<B: Backend> Driver<B> {
         }
         if !self.save() {
             // Not written to the journal, not written to the harness.
+            self.b.withhold();
             decline(input.attempt);
             return;
         }
@@ -3083,6 +3090,11 @@ impl<B: Backend> Driver<B> {
                 let retry = Some(Instant::now() + Duration::from_millis(500));
                 self.sync_pending = Some((self.goal.revision, retry));
             }
+            Native::Compacting(now) => {
+                if let Some(turn) = self.turn.as_ref().map(|a| a.id.clone()) {
+                    Kit::emit(&AdapterEvent::Compacting { turn, now });
+                }
+            }
             Native::Compacted => {
                 self.compacted = true;
                 let turn = self.turn.as_ref().map(|a| a.id.clone());
@@ -3362,7 +3374,12 @@ impl<B: Backend> Driver<B> {
             return self.ended(&End::Completed);
         }
         self.tools.clear();
-        if !self.in_turn() {
+        if self.in_turn() {
+            // Our message entered a turn that the harness had opened by
+            // itself, and one end is of both.
+            self.outside = false;
+            self.outside_draft.clear();
+        } else {
             self.outside_over();
         }
         let Some(a) = self.turn.as_mut() else { return };

@@ -497,12 +497,10 @@ def owned_by_the_new_core(binary, flag, rust):
                'files': [{'name': 'plano ñ.pdf', 'media_type': 'application/pdf', 'bytes': len(body), 'sha256': digest}]}
         before = client('stream_after', after=0)['value']['after']
         with closing(sqlite3.connect(provider.receiver['db_path'])) as db, db:
-            # As the new core does before it writes the first one.
-            db.execute('ALTER TABLE integrator_stream ADD COLUMN whole TEXT')
             db.execute("INSERT INTO integrator_stream(human_id, kind, source, source_key, at, text, doc, whole)"
                        " VALUES(100, 'reply', 'core_deliveries', '100/100:1/d-1', '2026-12-29T00:00:00Z', ?, ?, ?)", (whole[:4000], json.dumps(doc), whole))
         [event] = client('stream_after', after=before)['value']['items']
-        assert (event['text'], event['doc']) == (whole[:4000], doc), event
+        assert (event['text'], event['doc']) == (whole, {k: v for k, v in doc.items() if k != 'cut'}), event
         assert client('event_text', seq=event['seq'])['value'] == whole
         assert client('event_text', seq=event['seq'] + 1)['error'] == 'refused'
         assert client('file', event=event)['error'] == 'denied'

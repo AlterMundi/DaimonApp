@@ -38,6 +38,7 @@ fn app_where(says: Option<&str>) -> (App, NamedTempFile, TempDir, FlagStore) {
             doors: Default::default(),
             old_engine_off: true,
             global_stop,
+            goes_on: Default::default(),
             new_topic_door: None,
         }))
         .unwrap(),

@@ -244,6 +244,44 @@ fn the_end_of_a_cut_claude_ends_its_background_work() {
     assert!(sdk.exited(8).is_empty());
 }
 
+/// Claude says that it compacts before it has compacted, and no more once it
+/// goes on, also where nothing came of it. What it says beside it tells
+/// nothing.
+#[test]
+fn that_it_compacts_is_told_as_it_begins_and_once() {
+    let mut sdk = Sdk::default();
+    let status =
+        |s: serde_json::Value| json!({ "type": "system", "subtype": "status", "status": s });
+    let mut told = |v: &serde_json::Value| -> Vec<String> {
+        let out = sdk.frame(v, None);
+        out.iter().map(|n| format!("{n:?}")).collect()
+    };
+    let none: [&str; 0] = [];
+    assert_eq!(told(&status(json!("requesting"))), none);
+    assert_eq!(told(&status(json!("compacting"))), ["Compacting(true)"]);
+    assert_eq!(told(&status(json!("compacting"))), none);
+    let over = json!({ "type": "system", "subtype": "compact_boundary" });
+    assert_eq!(told(&over), ["Compacted"]);
+    assert_eq!(told(&status(json!(null))), none);
+    assert_eq!(told(&status(json!("compacting"))), ["Compacting(true)"]);
+    let mut left = status(json!(null));
+    left["compact_result"] = json!("failed");
+    assert_eq!(told(&left), ["Compacting(false)"]);
+    // A subagent's own is not the session's, and hides none of it.
+    for of in ["parent_tool_use_id", "agent_id"] {
+        for s in [json!("compacting"), json!(null)] {
+            let mut its = status(s);
+            its[of] = json!("sub");
+            assert_eq!(told(&its), none);
+        }
+    }
+    assert_eq!(told(&status(json!("compacting"))), ["Compacting(true)"]);
+    let mut its = status(json!(null));
+    its["agent_id"] = json!("sub");
+    assert_eq!(told(&its), none);
+    assert_eq!(told(&status(json!(null))), ["Compacting(false)"]);
+}
+
 /// Claude says `system/init` with every prompt on the same process: it does
 /// not end the tasks that still run (#1801 review r2, point 2). A new
 /// process starts with none.
@@ -807,4 +845,24 @@ fn the_longest_block_fits_in_the_hooks() {
     };
     let told = s.answer_restore("t", Some(&"y".repeat(80_000)));
     assert!(matches!(told, Handed::Nothing(why) if why.contains("too long")));
+}
+
+/// What was announced for a prompt that waits goes with that prompt: neither a
+/// hook of the native turn before it nor a message that is not given takes it.
+/// With nothing waiting, a text that is not given leaves nothing.
+#[test]
+fn what_was_announced_goes_with_its_text() {
+    let shown = || Some(("Do it".to_string(), "own"));
+    let mut sdk = Sdk {
+        route: shown(),
+        held: Some(("Do it".into(), json!({}))),
+        ..Sdk::default()
+    };
+    sdk.withhold();
+    assert!(sdk.held.is_some() && sdk.route == shown());
+    sdk.process_ended();
+    assert!(sdk.held.is_none() && sdk.route.is_none());
+    sdk.route = shown();
+    sdk.withhold();
+    assert_eq!(sdk.route, None);
 }

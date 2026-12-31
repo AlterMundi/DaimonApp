@@ -2,7 +2,7 @@
 //! conversations (#1785): the answers it shows in DaimonApp and the app
 //! originals it journaled for the new core.
 use super::*;
-use serde_json::json;
+use serde_json::{Value, json};
 
 impl Store {
     /// Shows a new-core answer in the app conversation of `entry`, where the
@@ -28,6 +28,7 @@ impl Store {
         delivery: &str,
         conversation: &str,
         text: &str,
+        asked_by: Option<&Value>,
         file: Option<&daimon_engine_flag::GatewayFile>,
         keeps: bool,
     ) -> Result<String> {
@@ -87,6 +88,9 @@ impl Store {
             if let Some(file) = file {
                 details["files"] = json!([file]);
             }
+            if let Some(whose) = asked_by {
+                details["asked_by"] = whose.clone();
+            }
             tx.execute(
                 "INSERT INTO audit_log(actor_user_id, action, details_json, created_at)
                  VALUES (NULL, 'canonical_routing_notice', ?1, ?2)",
@@ -99,15 +103,16 @@ impl Store {
         let now = now_string();
         tx.execute(
             "INSERT INTO turns(session_id, from_user_id, prompt, status, assistant_text, started_at,
-               completed_at, native_thread_id, execution_harness)
-             VALUES(?1, ?2, ?3, 'completed', ?4, ?5, ?5, ?6, 'codex')",
+               completed_at, native_thread_id, execution_harness, asked_by)
+             VALUES(?1, ?2, ?3, 'completed', ?4, ?5, ?5, ?6, 'codex', ?7)",
             params![
                 session,
                 human,
                 format!("[answer of the new core's {conversation}]"),
                 on_thread,
                 now,
-                native
+                native,
+                asked_by.map(ToString::to_string)
             ],
         )?;
         let local = tx.last_insert_rowid();
@@ -222,12 +227,12 @@ mod tests {
         let (_file, s, entry) = store();
         s.set_session_codex_thread(entry, "entry-native").unwrap();
         let first = s
-            .new_core_answer_show(100, entry, "e-d1", "100:8", "hola", None, true)
+            .new_core_answer_show(100, entry, "e-d1", "100:8", "hola", None, None, true)
             .unwrap();
         assert!(first.starts_with("native:"), "{first}");
         // The same delivery again: the same receipt, nothing new.
         let again = s
-            .new_core_answer_show(100, entry, "e-d1", "100:8", "hola", None, true)
+            .new_core_answer_show(100, entry, "e-d1", "100:8", "hola", None, None, true)
             .unwrap();
         assert_eq!(first, again);
         let page = s
@@ -263,6 +268,7 @@ mod tests {
                 "100:8",
                 "from eight",
                 None,
+                None,
                 true,
             )
             .unwrap();
@@ -274,13 +280,23 @@ mod tests {
                 "100:9",
                 "from nine",
                 None,
+                None,
                 true,
             )
             .unwrap();
         assert_ne!(eight, nine);
         assert!(
-            s.new_core_answer_show(100, entry, "d-e0000000007", "100:8", "changed", None, true)
-                .is_err()
+            s.new_core_answer_show(
+                100,
+                entry,
+                "d-e0000000007",
+                "100:8",
+                "changed",
+                None,
+                None,
+                true
+            )
+            .is_err()
         );
         let page = s
             .interaction_presentation_page_publications(
@@ -300,11 +316,11 @@ mod tests {
     fn without_a_native_thread_the_answer_is_a_visible_notice_once() {
         let (_file, s, entry) = store();
         let first = s
-            .new_core_answer_show(100, entry, "e-d2", "100:8", "hola", None, true)
+            .new_core_answer_show(100, entry, "e-d2", "100:8", "hola", None, None, true)
             .unwrap();
         assert!(first.starts_with("notice:"), "{first}");
         assert_eq!(
-            s.new_core_answer_show(100, entry, "e-d2", "100:8", "hola", None, true)
+            s.new_core_answer_show(100, entry, "e-d2", "100:8", "hola", None, None, true)
                 .unwrap(),
             first
         );
@@ -334,7 +350,7 @@ mod tests {
             bytes: 7,
         };
         let show = |id: &str, file, keeps| {
-            s.new_core_answer_show(100, entry, id, "100:1", "the plot", file, keeps)
+            s.new_core_answer_show(100, entry, id, "100:1", "the plot", None, file, keeps)
                 .unwrap()
         };
         let first = show("d1", Some(&plot), false);
@@ -378,6 +394,44 @@ mod tests {
         assert!(
             said.contains("plot.png: this Gateway keeps no files"),
             "{said}"
+        );
+    }
+
+    /// An answer that is not the person's says whose it is wherever the app
+    /// reads it, on a thread or with none; one of the person's says nothing.
+    #[test]
+    fn an_answer_that_is_not_the_persons_says_whose_it_is() {
+        let (_file, s, entry) = store();
+        let round = json!({"kind": "heartbeat"});
+        let show = |id: &str, whose| {
+            s.new_core_answer_show(100, entry, id, "100:8", id, whose, None, true)
+                .unwrap()
+        };
+        show("a round", Some(&round));
+        show("an answer", None);
+        s.set_session_codex_thread(entry, "entry-native").unwrap();
+        show("a round on a thread", Some(&round));
+        show("an answer on a thread", None);
+        let conn = s.conn.lock().unwrap();
+        let said: Vec<(String, Value)> = conn
+            .prepare("SELECT text, doc FROM integrator_stream WHERE kind='reply' ORDER BY seq")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .map(|(text, doc)| {
+                let doc: Value = serde_json::from_str(&doc).unwrap();
+                (text, doc.get("asked_by").cloned().unwrap_or_default())
+            })
+            .collect();
+        assert_eq!(
+            said,
+            [
+                ("a round".into(), round.clone()),
+                ("an answer".into(), Value::Null),
+                ("a round on a thread".into(), round),
+                ("an answer on a thread".into(), Value::Null),
+            ]
         );
     }
 }

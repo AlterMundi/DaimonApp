@@ -16,7 +16,8 @@ from .private_state import private_directory, read_json, write_json
 from scripts.speech_render import directory, sync_directory, lock, RenderError
 
 
-# How long the app of a person stays theirs after they last used it.
+# What `expires` of an app is ahead of its last day of use. It ends nothing: the app
+# of a person stays theirs until they remove it. A release before this one read it as an end.
 APP_LIFE = 30 * 86400
 # Each v1 name has exactly the permission of the route that it is another name of.
 V1_NAMES = {'topics':'sessions', 'changes':'events', 'commands':'commands', 'files':'files', 'voice':'voice',
@@ -47,10 +48,34 @@ def application_identity(config, provider):
     return {'application_id': ident, 'human_ref': human_ref}
 
 
+def current(grant, now):
+    """Whether the time of an enrolled grant goes on. None is a device that keeps its access
+    until it is removed; a grant without the name, or with anything else, has none."""
+    end = grant.get('expires', 0)
+    if end is None:
+        return grant.get('scope') == 'interaction_only'
+    return type(end) is int and now < end <= now + 30 * 86400
+
+
 def authority(config, provider):
     return hashlib.sha256(json.dumps([application_identity(config, provider), config['origin'],
         config.get('prefix', '/sessions'), provider.binding_bytes.hex()],
         separators=(',', ':')).encode()).hexdigest()
+
+
+def registered_human(config, human):
+    """Who the person is: a number can be given to somebody else, and this names one."""
+    return config.get('shared_auth', {}).get('human_ref', 'human:telegram:' + str(human))
+
+
+def enrolled_for(grant, config, provider):
+    """What an enrolled grant has to name. One that keeps its access until it is removed is
+    for the application and its person, not for the settings of the receiving profile, so
+    no update or change of those takes it away."""
+    if grant.get('expires', 0) is not None:
+        return authority(config, provider)
+    return hashlib.sha256(json.dumps(['until-removed', application_identity(config, provider), config['origin'],
+        config.get('prefix', '/sessions'), registered_human(config, provider.human), provider.human], separators=(',', ':')).encode()).hexdigest()
 
 
 def permitted(method, path, scope='interaction_only', artifact_access=False, alerts_access=False, coordination_access=False, coordination_control_access=False, workspace_access=False, native_decision_access=False):
@@ -168,25 +193,25 @@ class Grants:
     def alive(self, grant):
         """Whether a grant gives access now. The kind says whose standing it has:
         an enrolled device has what its grant names, under the authority of the
-        receiving profile; the app of a person has what their Home session has."""
+        receiving profile; the app of a person has what their Home session has,
+        until they remove it."""
         now, kind = time.time(), grant.get('kind')
         if kind == 'app':
             if (self.home is None or not self.home.enabled or grant.get('human') != self.provider.human
                     or grant.get('device') not in Provider.CLIENT_DEVICES or not isinstance(grant.get('label'), str)
                     or type(grant.get('made')) is not int):
                 return False
-            current = self.home.authority()
+            whose = self.home.authority()
         elif kind is None:
-            current = authority(self.config, self.provider)
+            whose = enrolled_for(grant, self.config, self.provider)
         else:
             return False
         return (grant.get('schema') == 'telecodex.companion-grant/v1'
             and grant.get('scope') in ('interaction_only','monitor_readonly')
             and grant.get('presentation_profile', self.default_profile) in ('simple','explorer')
-            and grant.get('authority') == current
+            and grant.get('authority') == whose
             and type(grant.get('human')) is int
-            and type(grant.get('expires')) is int
-            and now < grant['expires'] <= now + 30 * 86400
+            and (type(grant.get('expires')) is int if kind == 'app' else current(grant, now))
             and isinstance(grant.get('csrf'), str)
             and re.fullmatch(r'[A-Za-z0-9_-]{43}', grant['csrf']) is not None
             and type(grant.get('workspace_access', False)) is bool
@@ -195,7 +220,7 @@ class Grants:
             and self.provider.authorized(grant['human']))
 
     def used(self, ident, grant):
-        """The app of a person as it is used: it lives on from its last day of use,
+        """The app of a person as it is used: its last day of use is written,
         and it can what the person can now. A removed one is never written again."""
         if grant['expires'] < time.time() + APP_LIFE - 86400:
             with lock(self.root / 'owner-mutation.lock'):
@@ -210,12 +235,14 @@ class Grants:
                 'expires': grant['expires'], **self.home.standing()}
 
     def enroll(self, label, output, seconds, *, scope='interaction_only', profile=None, artifact_access=False, coordination_access=False, workspace_access=False):
+        """A new device of the owner. Without seconds it keeps its access until it is removed."""
         profile = self.default_profile if profile is None else profile
         if profile not in ('simple','explorer'):
             raise ValueError('Unknown companion presentation profile')
         if (scope not in ('interaction_only','monitor_readonly') or self.root is None or not isinstance(label, str) or not 1 <= len(label) <= 64
                 or any(ord(c) < 32 for c in label)
-                or type(seconds) is not int or not 60 <= seconds <= 30 * 86400):
+                or seconds is not None and (type(seconds) is not int or not 60 <= seconds <= 30 * 86400)
+                or seconds is None and scope != 'interaction_only'):
             raise ValueError('Enabled companion route, bounded label and lifetime required')
         if type(artifact_access) is not bool or artifact_access and scope != 'interaction_only':
             raise ValueError('File access requires an interaction device')
@@ -236,9 +263,10 @@ class Grants:
         token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         ident = hashlib.sha256(token.encode()).hexdigest()
         grant = {'schema':'telecodex.companion-grant/v1', 'scope':scope,
-            'label':label, 'human':human, 'authority':authority(self.config, self.provider),
+            'label':label, 'human':human,
             'presentation_profile':profile,
-            'expires':int(time.time()) + seconds, 'csrf':csrf}
+            'expires':None if seconds is None else int(time.time()) + seconds, 'csrf':csrf}
+        grant['authority'] = enrolled_for(grant, self.config, self.provider)
         if workspace_access:
             grant['workspace_access'] = True
         if artifact_access:
@@ -248,7 +276,8 @@ class Grants:
         credential = {'schema':'telecodex.companion-device/v1',
             'origin':self.config['origin'], 'prefix':self.config.get('prefix', '/sessions'),
             'authorization':'Companion ' + token, 'csrf':csrf,
-            'expires':grant['expires'], 'grant_id':ident}
+            # A client reads a number here. It ends nothing: the grant does.
+            'expires':grant['expires'] or 0, 'grant_id':ident}
         if scope == 'monitor_readonly':
             credential['scope'] = scope
         self.provider.assert_binding()
@@ -284,11 +313,10 @@ class Grants:
             now = time.time()
             if (not isinstance(grant,dict) or grant.get('schema') != 'telecodex.companion-grant/v1'
                     or grant.get('scope') != 'interaction_only'
-                    or grant.get('authority') != authority(self.config, self.provider)
+                    or grant.get('authority') != enrolled_for(grant, self.config, self.provider)
                     or type(grant.get('human')) is not int
                     or grant.get('human') != self.provider.human
-                    or type(grant.get('expires')) is not int
-                    or not now < grant['expires'] <= now + 30 * 86400
+                    or not current(grant, now)
                     or not self.provider.authorized(grant['human'])):
                 raise ValueError('Existing current owner interaction grant required')
             self.provider.assert_binding()
@@ -359,28 +387,28 @@ class Grants:
             self.provider.assert_binding()
             path = self.root / (ident + '.json')
             grant = read_json(path)
-            current = authority(self.config,self.provider)
+            if not isinstance(grant,dict):
+                raise ValueError('Existing grant required')
+            receiving = enrolled_for(grant,self.config,self.provider)
             now = int(time.time())
-            if (not isinstance(grant,dict)
-                    or grant.get('schema') != 'telecodex.companion-grant/v1'
+            if (grant.get('schema') != 'telecodex.companion-grant/v1'
                     or grant.get('scope') not in ('interaction_only','monitor_readonly')
-                    or grant.get('authority') not in (previous_authority,current)
+                    or grant.get('authority') not in (previous_authority,receiving)
                     or type(grant.get('human')) is not int or grant['human'] != self.provider.human
-                    or type(grant.get('expires')) is not int
-                    or not now < grant['expires'] <= now + 30*86400
+                    or not current(grant, now)
                     or not isinstance(grant.get('csrf'),str)
                     or not re.fullmatch(r'[A-Za-z0-9_-]{43}',grant['csrf'])
                     or not self.provider.authorized(grant['human'])):
                 raise ValueError('Existing unexpired same-human grant and exact old authority required')
             self.provider.presentation_list(0,0)
             self.provider.assert_binding()
-            if (authority(self.config,self.provider) != current
+            if (enrolled_for(grant,self.config,self.provider) != receiving
                     or grant['human'] != self.provider.human
                     or not self.provider.authorized(grant['human'])):
                 raise ValueError('Receiving profile changed during explicit adoption')
-            changed = grant['authority'] != current
+            changed = grant['authority'] != receiving
             if changed:
-                write_json(path,{**grant,'authority':current})
+                write_json(path,{**grant,'authority':receiving})
             return {'grant_id':ident,'scope':grant['scope'],'expires':grant['expires'],
                     'reauthorized':changed,'already_current':not changed}
 
@@ -393,8 +421,8 @@ class Grants:
             self.provider.assert_binding()
             path=self.root/(ident+'.json');grant=read_json(path)
             if (not isinstance(grant,dict) or grant.get('schema')!='telecodex.companion-grant/v1' or grant.get('scope')!='interaction_only'
-                    or grant.get('authority')!=authority(self.config,self.provider)
-                    or grant.get('human')!=self.provider.human or type(grant.get('expires')) is not int or grant['expires']<=time.time()
+                    or grant.get('authority')!=enrolled_for(grant,self.config,self.provider)
+                    or grant.get('human')!=self.provider.human or not current(grant, time.time())
                     or not self.provider.authorized(self.provider.human)):
                 raise ValueError('Current same-human interaction grant required')
             write_json(path,{**grant,'artifact_access':allow})
@@ -409,8 +437,8 @@ class Grants:
             self.provider.assert_binding()
             path=self.root/(ident+'.json');grant=read_json(path)
             if (not isinstance(grant,dict) or grant.get('schema')!='telecodex.companion-grant/v1' or grant.get('scope')!='interaction_only'
-                    or grant.get('authority')!=authority(self.config,self.provider)
-                    or grant.get('human')!=self.provider.human or type(grant.get('expires')) is not int or grant['expires']<=time.time()
+                    or grant.get('authority')!=enrolled_for(grant,self.config,self.provider)
+                    or grant.get('human')!=self.provider.human or not current(grant, time.time())
                     or not self.provider.authorized(self.provider.human)):
                 raise ValueError('Current same-human interaction grant required')
             if control:
@@ -433,7 +461,10 @@ def main():
     enroll = commands.add_parser('enroll')
     enroll.add_argument('--label', required=True)
     enroll.add_argument('--output', required=True, type=Path)
-    enroll.add_argument('--seconds', type=int, default=86400)
+    life = enroll.add_mutually_exclusive_group()
+    life.add_argument('--seconds', type=int, default=86400)
+    life.add_argument('--until-removed', dest='seconds', action='store_const', const=None,
+        help='No end: it keeps its access until revoke; only for an interaction device')
     enroll.add_argument('--scope', choices=['interaction_only','monitor_readonly'], default='interaction_only')
     enroll.add_argument('--profile', choices=['simple','explorer'])
     enroll.add_argument('--artifact-access', action='store_true')

@@ -43,6 +43,28 @@ impl Core {
         })
     }
 
+    /// The same where nobody chose anything: the entry sees that the worker
+    /// has what is no longer in use (its Matrix body), and says so for as long
+    /// as it sees it. It is asked once, and no person is told that a choice of
+    /// theirs waits. One that was asked already keeps what is known of it.
+    pub fn restart_unasked(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+    ) -> Result<(), CoreError> {
+        self.run(now, |core| {
+            let sid = core.conversation(conversation)?.session;
+            if sid.as_ref().is_some_and(|s| core.restarts.contains_key(s)) {
+                return Ok(());
+            }
+            core.restart_at_rest(now, conversation)?;
+            if let Some(told) = sid.and_then(|s| core.restarts.get_mut(&s)) {
+                *told = true; // There is nothing to tell.
+            }
+            Ok(())
+        })
+    }
+
     /// Ends the worker that is to be replaced, before a turn starts on it.
     /// True where it takes nothing now: it ends, or may still say that it
     /// rests.
@@ -95,6 +117,13 @@ impl Core {
     /// A session that is shut, and whose worker once opened it, opens again
     /// with another, once this one may be ended.
     pub(crate) fn restart_shut(&mut self, id: &ConversationId, sid: &SessionId) {
+        if self.starts_again(sid) && self.link(sid).leaving().is_none() && !self.stopped(id) {
+            self.restart_first(id, sid);
+        }
+    }
+
+    /// Whether the session is shut and still has the worker that once opened it.
+    pub(crate) fn starts_again(&self, sid: &SessionId) -> bool {
         let shut = (self.state.sessions.get(sid)).is_some_and(|s| {
             matches!(
                 &s.state,
@@ -103,10 +132,7 @@ impl Core {
                 }
             )
         });
-        let link = self.link(sid);
-        if shut && link.opened && link.leaving().is_none() && !self.stopped(id) {
-            self.restart_first(id, sid);
-        }
+        shut && self.link(sid).opened
     }
 
     /// What the core itself knows to run, in words for a person: a turn, or a

@@ -324,6 +324,13 @@ impl TelegramClient {
             .map(|message| Some((message, context)))
     }
 
+    /// Whether Telegram asked to wait, and a message to this chat would: longer
+    /// than their ordinary pace.
+    pub(crate) async fn rests(&self, chat: i64) -> bool {
+        let (state, now) = (self.outbound.state.lock().await, Instant::now());
+        state.next_available_at(chat, now) > now + outbound_interval_for_chat(chat)
+    }
+
     pub(crate) async fn wait_projection(&self, chat: i64) -> Result<()> {
         self.check_adapter()?;
         self.outbound.wait(chat).await;

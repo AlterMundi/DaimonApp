@@ -17,7 +17,7 @@ program = ast.parse(
 )
 
 
-def selected(paths, previous=None):
+def selected(paths, previous=None, keys=("text", "audio", "activity", "matrix_host")):
     current = WORKFLOW.read_text()
     scope = dict(re=re, files=paths, current=current, previous=previous or current)
     for node in program.body:
@@ -36,6 +36,8 @@ def selected(paths, previous=None):
                     "header_changed",
                     "text_ci_changed",
                     "text",
+                    "audio_own",
+                    "core",
                     "audio",
                     "activity",
                     "matrix_host",
@@ -52,7 +54,7 @@ def selected(paths, previous=None):
                 ),
                 scope,
             )
-    return {key for key in ("text", "audio", "activity", "matrix_host") if scope[key]}
+    return {key for key in keys if scope[key]}
 
 
 class MatrixHostScope(unittest.TestCase):
@@ -201,6 +203,13 @@ class MatrixHostScope(unittest.TestCase):
         workflow = WORKFLOW.read_text()
         self.assertIn("consultation_directions_io.py", workflow)
         self.assertIn("claude_general_attention_io.py", workflow)
+
+    def test_a_draft_has_the_core_only_when_it_touches_what_that_job_builds_or_runs(self):
+        for path in ("crates/daimon-core/src/lib.rs", "adapters/kit/src/render.rs", "tests/core_journeys/j_direct.py",
+                     "tests/topic_dmk_io.py", "scripts/topic/releases.py", "docs/ecosystem-capability-catalog.md", "Cargo.lock"):
+            self.assertTrue(selected([path], keys=("core",)), path)
+        for path in ("dashboard/app.py", "src/app.rs", "docs/alerts.md", "tests/dashboard_io.py"):
+            self.assertFalse(selected([path], keys=("core",)), path)
 
     def test_unrelated_native_features_and_self_check_keep_their_owning_jobs(self):
         self.assertIn("audio", selected(["src/transcribe.rs"]))

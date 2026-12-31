@@ -232,6 +232,16 @@ fn confirmed_copies_retire_after_a_day_and_never_come_back() {
     assert_eq!(acked["publication_acknowledged"], true);
     // Repeating the acknowledgment changes nothing.
     ok(confirm(&x.conn, 100, 1, &x.cfg, &r.publication_id, &sha));
+    // What a view is still owed is kept, however old.
+    let owed = "INSERT INTO conversation_matrix_publication_owed
+         SELECT sequence FROM conversation_matrix_publications";
+    ok(x.conn.execute(owed, []));
+    let tx = ok(x.conn.transaction());
+    let late = Some(NOT_AFTER + RETAIN_MS + 1);
+    assert_eq!(ok(retire(&tx, 100, 1, late))["retired"], 0);
+    ok(tx.commit());
+    ok(x.conn
+        .execute("DELETE FROM conversation_matrix_publication_owed", []));
     // Not yet a day after the native deadline: kept.
     let tx = ok(x.conn.transaction());
     assert_eq!(ok(retire(&tx, 100, 1, Some(NOT_AFTER)))["retired"], 0);

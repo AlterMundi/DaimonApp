@@ -58,11 +58,13 @@ window.ConversationVoiceMode=(()=>{
     const caption=document.createElement('p');caption.className='voice-mode-caption';
     const admission=document.createElement('p');admission.classList.add('voice-mode-detection');admission.id='voice-mode-admission';admission.hidden=true;
     admission.setAttribute('role','status');
+    const voiceNotice=document.createElement('p');voiceNotice.className='voice-mode-detection';voiceNotice.dataset.voiceNotice='true';voiceNotice.hidden=true;
+    voiceNotice.setAttribute('role','status');
     const speak=document.createElement('button');speak.type='button';speak.textContent='Speak again';
     const back=document.createElement('button');back.type='button';back.textContent='Back to conversation';
     const review=document.createElement('button');review.type='button';review.hidden=true;
     const controls=document.createElement('div');controls.className='voice-mode-controls';controls.append(review,speak,back);
-    dialog.append(heading,hint,stage,status,detection,admission,caption,controls);document.body.append(dialog);
+    dialog.append(heading,hint,stage,status,detection,voiceNotice,admission,caption,controls);document.body.append(dialog);
     let available=false,opened=false,marker,timer,rearm,lastClose,waiting=false,heard=false,phase='idle',pending=false,playing=false,remaining,normal,continuous=false,listening=false,preparing=false,directPending=false,directWorking=false,directMessage,detectorId,detectionText,recentEnd;
     const detectionLabels={waiting_speech:'Waiting for speech',speaking:'Voice detected',waiting_endpoint:'Voice detected',waiting_analysis:'Processing your recording',waiting_transcript:'Processing your recording',finishing:'Saving your recording',confirming:'Sending your recording',confirmed:'Recording sent',foreground_saved:'Recording saved',review:'Check your recording in the conversation'};
     let audioPaused=false,audioEnabled=true,reconnecting=false,untilStop=false;
@@ -115,6 +117,7 @@ window.ConversationVoiceMode=(()=>{
       if(opened || !available || document.hidden || !canEnter())return;
       if(onEnter()===false)return;
       opened=true;untilStop=false;audioPaused=false;audioEnabled=true;reconnecting=false;detectorId=detectionText=recentEnd=undefined;detection.textContent='';detection.hidden=true;waiting=false;heard=false;pending=false;directPending=false;directWorking=false;directMessage=undefined;listening=false;preparing=false;phase='idle';playing=false;remaining=undefined;
+      voiceNotice.textContent='';voiceNotice.hidden=true;
       admission.textContent='';admission.hidden=true;
       entryState();
       marker=document.createComment('portrait return');portrait.before(marker);stage.append(portrait);
@@ -144,6 +147,11 @@ window.ConversationVoiceMode=(()=>{
         const state=value.continuousState;
         if(typeof state.untilStop==='boolean'&&state.untilStop!==untilStop){untilStop=state.untilStop;armClose();}
         if(Object.hasOwn(state,'message'))directMessage=state.message;
+        if(continuous&&Object.hasOwn(state,'voiceNotice')){
+          const note=typeof state.voiceNotice==='string'?state.voiceNotice:'';
+          if(voiceNotice.textContent!==note)voiceNotice.textContent=note;
+          voiceNotice.hidden=!note;
+        }
         if(typeof state.active==='boolean')listening=state.active;
         if(typeof state.starting==='boolean')preparing=state.starting;
         if(typeof state.reconnecting==='boolean')reconnecting=state.reconnecting;

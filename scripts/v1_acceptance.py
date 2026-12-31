@@ -29,7 +29,8 @@ requires, unless SKIPS says why not.
       skipped and nothing failed.
   python3 -B scripts/v1_acceptance.py --release COMMIT [--bin DIR]
       fetches (gh) the record of that commit's run on master and fails unless
-      the whole run passed: no record, no release. With --bin, the core's
+      the whole run passed, there or on that same merge in its pull request
+      (`tested_in`): no record, no release. With --bin, the core's
       binaries in DIR must have been built from that commit, unchanged.
 """
 import ast
@@ -523,6 +524,13 @@ def record(commit, text):
             'rows': {r.id: r.status for r in rows(text)[0] if r.v1}}
 
 
+def merge(commit):
+    """What a commit is made of, whatever its own name: a pull request is tested on a merge that master makes again."""
+    head = git('cat-file', '-p', commit).split('\n\n', 1)[0].splitlines()
+    of = lambda what: [line.split()[1] for line in head if line.startswith(what + ' ')]
+    return {'tree': of('tree')[0], 'parents': of('parent')}
+
+
 def read_record(path, commit):
     """The record at `path`, refused unless it is a complete one of `commit`."""
     got = json.loads(pathlib.Path(path).read_text())
@@ -608,7 +616,7 @@ def main():
         print('classes:', ', '.join(f'{k} {v}' for k, v in sorted(counts.items())))
         print(f"v1 (keep, core): {v1['shown']} shown on the production entry, {v1['missing']} missing")
     if out and not errors and ran is not None and not not_run:
-        pathlib.Path(out).write_text(json.dumps(record(git('rev-parse', 'HEAD').strip(), text), indent=1) + '\n')
+        pathlib.Path(out).write_text(json.dumps({**record(git('rev-parse', 'HEAD').strip(), text), **merge('HEAD')}, indent=1) + '\n')
     sys.exit(1 if errors else 0)
 
 

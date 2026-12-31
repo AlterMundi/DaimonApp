@@ -83,10 +83,14 @@ S24. files, both ways: named with type, size and digest, and read by the event
      that names them, once their message is long settled too; not with another
      digest, by another event, nor for another person; gone, only the name and
      the size are left. The note of it for the model is not in the message.
-S25. an answer over the 4000 characters: its row keeps its size and says how
-     long the whole is, and the whole is read by its event.
+S25. an answer over the 4000 characters: its event has all its words and says
+     how many, and so does whoever asks for them by the event.
 S27. the same asked in the app with this topic selected: exactly the answer,
      before the Gateway shows it, whatever words it repeats.
+S28. what the being sends over Matrix (its signed echo, #1829): one row, whole
+     once its parts are, with its exact words, also after a repeat and a
+     restart; the message that waits still waits. One that the store refused,
+     and then could not be read, is kept however old it is and comes later.
 S26. (only with the earlier release's programs) a store where that column is:
      the earlier entry and the Gateway write and read on, the Gateway exports a
      topic, and this release goes on after them.
@@ -113,6 +117,7 @@ sys.path.insert(0, str(ROOT / 'tests'))
 
 import own_processes
 from harness import run
+import j_publication as publication
 from j_files import BIN, CHAT, THREAD, Rig, kept, wait
 
 HUMAN = 100
@@ -477,11 +482,11 @@ def cut_answer():
     with Gateway() as g, rig(g) as x:
         reply = long_answer(g, x)
         text = whole(g, reply)
-        assert len(reply['text']) == 4000 and LONG.strip() in text and text.startswith(reply['text']), len(text)
-        assert (reply['doc']['cut'], reply['doc']['chars']) == (True, len(text)) and 'whole' not in reply, reply
-        # The original has the same words: the same bound, and the same read.
+        assert len(text) > 4000 and LONG.strip() in text and reply['text'] == text, len(text)
+        assert reply['doc']['chars'] == len(text) and 'cut' not in reply['doc'] and 'whole' not in reply, reply
+        # The original has the same words: the same page, and the same read.
         original = next(e for e in g.mine() if e['kind'] == 'original')
-        assert original['doc']['cut'] and LONG in whole(g, original)
+        assert 'cut' not in original['doc'] and LONG in original['text'] and whole(g, original) == original['text'], original
         x.restart()
         time.sleep(3)
         assert whole(g, reply) == text
@@ -507,7 +512,7 @@ ECHO = '#Topic: ' * 500 + 'FINAL'
 def cut_answer_in_the_app():
     with Gateway() as g, rig(g) as x:
         event, text = asked_in_the_app(g, x, ECHO, 1)
-        assert text.count('FINAL') == 1 and event['doc']['cut'], event
+        assert text.count('FINAL') == 1 and event['text'] == text and 'cut' not in event['doc'], event
         assert whole(g, event) == text, whole(g, event)[-40:]
 
 
@@ -543,7 +548,7 @@ def beside_the_earlier_release():
         x.restart()
         third = long_answer(g, x, 4)
         assert noted in g.mine()
-        assert third['doc']['cut'] and whole(g, reply) == text, third
+        assert third['text'] == whole(g, third) and 'cut' not in third['doc'] and whole(g, reply) == text, third
         # What the earlier one cut is whole now too.
         assert LONG.strip() in whole(g, again)
         assert whole(g, app) == app_text and 'cut' not in app['doc'], app
@@ -972,6 +977,110 @@ def never_input():
             assert Gateway.counts(db) == g.sources, (Gateway.counts(db), g.sources)
 
 
+def sent_to_others():
+    with Gateway() as g, rig(g, matrix_publication=publication.setup,
+                             publication_socket=lambda root: str(root / 'owner' / 'publication.sock')) as x:
+        publication.serving(x)
+
+        def commit(*parts, of=None, later=0):
+            for index, text in enumerate(parts):
+                echo = publication.request(index, text, len(parts), (of or parts[0]).encode(), later)
+                receipt = publication.ok(x, 'matrix publication commit ' + publication.canonical(echo))
+                publication.ok(x, f"matrix publication confirm {echo['publication_id']} {receipt['request_sha256']}")
+
+        def journal(sql):
+            with closing(sqlite3.connect(x.root / 'entry' / 'publications.sqlite', timeout=20)) as db, db:
+                db.execute(sql)
+
+        def store(sql):
+            with closing(sqlite3.connect(g.db, timeout=20)) as db, db:
+                db.execute(sql)
+
+        def stream():
+            return health(x)['app_stream']['ok']
+
+        def echoes():
+            return [e['text'] for e in g.mine() if (e['doc'] or {}).get('sent') == 'matrix']
+        direct, tribe = ('Mensaje directo a Noodles\n\nHello',), ('Mensaje a la tribu\n\nThe tide ', 'is at nine.')
+        x.say('Tell them [fixture:hold]')
+        wait('the turn', lambda: any(t['state'] != 'finished' and not t.get('result') for t in x.observe()['turns']))
+        commit(*direct)
+        commit(*tribe)
+        all_of_them = [''.join(direct), ''.join(tribe)]
+        wait('both echoes', lambda: echoes() == all_of_them)
+        items = g.thread()
+        assert [i['text'] for i in items if i.get('sent')] == all_of_them, items
+        assert not any(i.get('spoken') or i.get('turn') for i in items if i.get('sent')), items
+        [asked] = [i for i in items if i['text'].startswith('Tell them')]
+        assert asked['pending'] and asked['receipt'] == 'working', asked
+        x.say('/stop', control={'command': '/stop', 'args': ''})
+        wait('the stop', lambda: any(c['stopped'] for c in x.observe()['conversations']))
+        commit(*direct)
+        x.restart()
+        x.say('/resume', control={'command': '/resume', 'args': ''})
+        x.say('Go on [fixture:reply=After the restart]')
+        wait('the answer', lambda: any(e['text'] == 'After the restart' for e in g.mine()))
+        assert echoes() == all_of_them, echoes()
+        # Refused by the store, old, and then not readable: it is owed all along.
+        ours = ('Mensaje a mis otros cuerpos\n\nHello, ', 'me\n<daimon-result>{"requests":[],"covered":[]}</daimon-result>')
+        store("CREATE TRIGGER no_echo BEFORE INSERT ON integrator_stream WHEN NEW.source_key LIKE '%/matrix:%' "
+              "BEGIN SELECT RAISE(ABORT,'not now'); END")
+        commit(*ours)
+        wait('the refusal', lambda: not stream())
+        journal('UPDATE conversation_matrix_publications SET not_after_ms=1,confirmed_at_ms=1')
+        assert publication.ok(x, 'matrix publication retire')['retired'] == 3, 'only what the app has'
+        journal("UPDATE conversation_matrix_publications SET request=json_set(request,'$.part_count','two')")
+        store('DROP TRIGGER no_echo')
+        x.say('And now [fixture:reply=Only this]')
+        wait('the answer', lambda: any(e['text'] == 'Only this' for e in g.mine()))
+        assert echoes() == all_of_them and not stream(), (echoes(), health(x))
+        journal("UPDATE conversation_matrix_publications SET request=json_set(request,'$.part_count',2)")
+        wait('what was owed', lambda: echoes() == [*all_of_them, ''.join(ours)])
+        wait('its health', stream)
+        assert [i['text'] for i in g.thread() if i.get('sent')][-1] == ''.join(ours), g.thread()
+        journal('UPDATE conversation_matrix_publications SET not_after_ms=1,confirmed_at_ms=1')
+        assert publication.ok(x, 'matrix publication retire')['retired'] == 2
+
+        # Each one is owed until its own row has all its words, whoever has its place.
+        def owed():
+            with closing(sqlite3.connect(x.root / 'entry' / 'publications.sqlite', timeout=20)) as db:
+                return [r[0] for r in db.execute(
+                    "SELECT substr(json_extract(p.request,'$.text'),-1) FROM conversation_matrix_publication_owed "
+                    'JOIN conversation_matrix_publications AS p USING(sequence) ORDER BY sequence')]
+
+        def put(column, was, now):
+            store(f"UPDATE integrator_stream SET {column}='{now}' WHERE {column}='{was}'")
+        journal('CREATE TRIGGER still BEFORE DELETE ON conversation_matrix_publication_owed '
+                "BEGIN SELECT RAISE(ABORT,'not now'); END")
+        long, short, same = 'a' * 4000, 'The short 2', 'The same 3'
+        for text in (long + '1', short, same):
+            commit(text)
+        wait('their rows', lambda: echoes()[-3:] == [long + '1', short, same])
+        assert owed() == ['1', '2', '3'], owed()
+        x.entry.kill()
+        x.entry.wait(10)
+        journal('DROP TRIGGER still')
+        put('whole', long + '1', long + '9')
+        put('text', short, 'Other words')
+        x.start()
+        wait('what is there', lambda: owed() == ['1', '2'])
+        wait('its health', lambda: not stream())
+        journal('UPDATE conversation_matrix_publications SET not_after_ms=1,confirmed_at_ms=1')
+        assert publication.ok(x, 'matrix publication retire')['retired'] == 1
+        assert owed() == ['1', '2'], owed()
+        put('whole', long + '9', long + '1')
+        put('text', 'Other words', short)
+        wait('what was owed', lambda: owed() == [])
+        wait('its health', stream)
+        # One key, two obligations: the second is not there by the first one's row.
+        commit('One 4', of='one binding')
+        wait('the first', lambda: echoes()[-1] == 'One 4' and owed() == [])
+        commit('Another 5', of='one binding', later=1)
+        commit('A last 6')
+        wait('the last', lambda: echoes()[-1] == 'A last 6' and owed() == ['5'])
+        assert not stream() and 'Another 5' not in echoes(), (echoes(), health(x))
+
+
 if __name__ == '__main__':
     assert OLD, 'usage: j_app_stream.py <daimon-entry> <daimon-reference-adapter> <telecodex (release)>'
     if len(sys.argv) > 4:
@@ -1003,4 +1112,5 @@ if __name__ == '__main__':
          ('S23 a delivery settled by hand ends the wait of its message', settled_by_hand),
          ('S24 a file of a message and of an answer, read by its event', files_both_ways),
          ('S25 an answer cut in its row is read whole', cut_answer),
-         ('S27 one asked in the app too, exactly, before the Gateway shows it', cut_answer_in_the_app)])
+         ('S27 one asked in the app too, exactly, before the Gateway shows it', cut_answer_in_the_app),
+         ('S28 what the being sends over Matrix is there once, whole', sent_to_others)])

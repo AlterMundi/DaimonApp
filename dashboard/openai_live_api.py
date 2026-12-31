@@ -90,6 +90,10 @@ def install(app, config, provider, authorize, origins):
     match_voice=selected.get('match_conversation_voice',False)
     if type(match_voice) is not bool:raise ValueError('Select explicit shared Conversation voice delivery')
     def conversation_delivery():
+        if 'speech_openai' not in config:
+            from .voice_studio import configured_local_profiles
+            if configured_local_profiles(config, fallback=getattr(app.state, 'configured_local_profiles', None)):
+                return ''
         reading=route(Path(config['speech_openai']['binding']))
         output_voice=selected.get('session_options',{}).get('audio',{}).get('output',{}).get('voice')
         if reading['provider']!='openai-realtime' or reading['voice']!=output_voice:
@@ -345,22 +349,45 @@ def install(app, config, provider, authorize, origins):
                 # Validate this explicitly configured project file before mic
                 # permission; never discover or reinterpret Codex credentials.
                 await asyncio.to_thread(client.prepare_transport)
-                from .voice_studio import configured_profiles,choice,apply_choice
-                profiles=configured_profiles(config)
+                from .voice_studio import configured_live_profiles,configured_local_profiles,configured_profiles,choice,apply_choice
+                live_profiles=configured_live_profiles(config)
+                local_fallback=getattr(app.state,'configured_local_profiles',None)
+                local_profiles=configured_local_profiles(config,fallback=local_fallback)
+                profiles=configured_profiles(config,local_fallback=local_fallback)
                 workshop=getattr(app.state,'avatar_workshop',None)
                 voice_choice=None
+                voice_backup=None
                 select_current_voice=match_voice and native_backend and not meta.get('renewal')
-                if select_current_voice and (not profiles or workshop is None):
+                if select_current_voice and (not live_profiles or workshop is None):
                     raise ValueError('Current Conversation voice is unavailable')
-                if profiles and workshop is not None:
+                if live_profiles and workshop is not None:
                     revision=await asyncio.to_thread(workshop.voice_for_conversation,human,profiles) if select_current_voice or meta.get('voice_start')=='new' else None
-                    voice_choice=choice(revision,revision['profile'] if revision is not None else profiles[0])
+                    if revision is not None and revision['profile']['provider']=='local-command':
+                        voice_choice=choice(None,live_profiles[0])
+                        voice_backup={'provider':'openai-live','voice':live_profiles[0]['voice'],
+                            'reason':'local_command_read_aloud_only',
+                            'configured_voice':revision['profile']['voice'],
+                            'message':'Live conversation uses OpenAI; Ratios is for reading replies.'}
+                    else:
+                        voice_choice=choice(revision,revision['profile'] if revision is not None else live_profiles[0])
+                        if local_profiles:
+                            voice_backup={'provider':'openai-live','voice':voice_choice['profile']['voice'],
+                                'reason':'local_command_read_aloud_only',
+                                'configured_voice':local_profiles[0]['voice'],
+                                'message':'Live conversation uses OpenAI; Ratios is for reading replies.'}
+                elif local_profiles and live_profiles:
+                    voice_backup={'provider':'openai-live','voice':live_profiles[0]['voice'],
+                        'reason':'local_command_read_aloud_only',
+                        'configured_voice':local_profiles[0]['voice'],
+                        'message':'Live conversation uses OpenAI; Ratios is for reading replies.'}
                 admission=await asyncio.to_thread(history.prepare,visit,human,owner,seconds,
                     resume_spec=spec if resume=='stored_fork' else None,
                     backend_mode='native' if native_backend else 'responses',replacement=meta.get('replacement'),
                     voice_choice=voice_choice,select_current_voice=select_current_voice,voice_continuation=meta.get('voice_continuation'),
                     renewal=meta.get('renewal'),
                     conversation_delivery=await asyncio.to_thread(conversation_delivery) if select_current_voice else None)
+                if voice_backup is not None and isinstance(admission.get('voice_choice'),dict):
+                    voice_backup['voice']=admission['voice_choice']['profile']['voice']
                 admitted=True
                 startup_stage='configuration'
                 delivery=admission.pop('conversation_delivery',initial_delivery if match_voice and native_backend else None)
@@ -369,7 +396,7 @@ def install(app, config, provider, authorize, origins):
                     if len(instructions.encode())>8192:
                         raise ValueError('Voice delivery exceeds the existing instruction bound')
                     spec={**spec,'instructions':instructions}
-                if 'voice_choice' in admission:spec=apply_choice(spec,admission['voice_choice'],profiles)
+                if 'voice_choice' in admission:spec=apply_choice(spec,admission['voice_choice'],live_profiles)
                 if native_backend:
                     startup_stage='native_context'
                     await send({'type':'context_preparing','id':visit,
@@ -390,6 +417,9 @@ def install(app, config, provider, authorize, origins):
                     admission['remaining_seconds']=max(1,int(current['admission']['expires']-time.monotonic()))
                 admission['continuous_renewal']=continuous_renewal and native_backend
                 admission['source_close_reasons']=sorted(history.source_close_reasons)
+                if voice_backup is not None:
+                    live_voice=admission.get('voice_choice',{}).get('profile',{}).get('voice') or voice_backup['voice']
+                    admission['voice_backup']={**voice_backup,'voice':live_voice}
                 startup_stage='offer'
                 await send({'type':'prepared','id':visit,'binding':binding,'admission':admission,
                     'mode':'public_live_native_comparison' if native_backend else 'public_live_responses_comparison',

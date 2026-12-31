@@ -2025,7 +2025,8 @@ def app_files(x):
     r = post('/api/interaction/files', report_file, {'x-file-reference': quote(json.dumps(ref))})
     assert r.status_code == 200, r.text
     body = {'id': ident, 'binding': app.binding, 'text': 'Look at these [fixture:reply=I looked at them]',
-            'reply': app.topic(x.rewrite), 'visual': visual, 'files': [ref]}
+            'reply': app.topic(x.rewrite), 'visual': visual, 'files': [ref],
+            'client': {'surface': 'daimonapp-web', 'device': 'phone'}}
     for _ in range(2):  # sent again under its id
         app.call('/api/interaction/inputs', body)
     [o] = wait('the message at the topic', lambda: [o for o in x.kept() if 'Look at these' in o['text']], 60)
@@ -2047,6 +2048,17 @@ def app_files(x):
               'from_a_stranger': len(x.originals(lambda o: 'stranger' in o['text']))}
     assert counts == {'pictures_in_order': 8, 'files': 1, 'given_to_the_topic': 1, 'answers_in_the_app': 1, 'telegram_posts': 0,
                       'read_by_the_general': 0, 'from_a_stranger': 0}, counts
+    # Both events of the message name the file, and it is read by them.
+    with sqlite3.connect(x.j.root / 'state.sqlite', timeout=20) as db:
+        events = db.execute("SELECT seq,source,doc FROM integrator_stream WHERE kind='original' AND text LIKE 'Look at these%' "
+                            "AND source IN ('conversation_inputs','interaction_sources') ORDER BY seq").fetchall()
+    assert [source for _, source, _ in events] == ['conversation_inputs', 'interaction_sources'], events
+    named = {'name': ref['name'], 'media_type': ref['mime'], 'bytes': ref['size'], 'sha256': ref['sha256']}
+    for seq, source, doc in events:
+        assert json.loads(doc).get('files') == [named], (source, doc)
+        assert json.loads(doc).get('client') == {'surface': 'daimonapp-web', 'device': 'phone'}, (source, doc)
+        r = app.client.get(f"/api/gateway/v1/stream/{seq}/files/{ref['sha256']}", headers=app.headers)
+        assert (r.status_code, r.content) == (200, report_file), (source, r.status_code)
     report('W DaimonApp with pictures, their points and a file to a topic, from the person alone', counts)
 
     # A file or a picture the Gateway's store lost: the app says which one to

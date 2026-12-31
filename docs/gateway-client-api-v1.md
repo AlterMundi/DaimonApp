@@ -68,6 +68,10 @@ Each v1 original route has the device permission of its interaction route;
 `original.updates` reads the receipt first and has the receipt's permission. A
 device descriptor lists only what that permission allows.
 
+When the voice of `speech.read` cannot read, the refusal says whether another one can
+(`backup_available`, `backup_provider`). It is never used by itself: the client shows it,
+and asks again with it as `speech_provider`, from the same offset, when the person wants.
+
 The names from `topic.list` to `request.decide` are for the native app. Each is
 another name of the route beside it: the same handler and the same permission.
 The page still calls its own route; that route goes in the change that moves
@@ -101,8 +105,8 @@ The native DaimonApp becomes a device of the person with their existing login:
 The grant (`kind: "app"`, in the companion grants) names the device and keeps no
 permission: at each use the app can do what the person's Home session can do at that
 moment, and it speaks as them. What it submits carries the surface `daimonapp` and the
-accepted device, whatever the app says. It ends thirty days after its last use, or at
-once when the person removes it. Only the person in their own browser accepts,
+accepted device, whatever the app says. It has no end: it lasts until the person removes
+it, and then it ends at once. `expires` only tells the last use, thirty days before it. Only the person in their own browser accepts,
 lists (`GET /api/gateway/v1/devices`) and removes (`POST .../devices/{id}/remove`).
 
 The descriptor tells an app whose it is: `client.person`, a digest of what the grant was
@@ -125,6 +129,11 @@ person's own app stays `daimonapp` with its accepted device, and `voice` is told
 Gateway-authored inputs have none. Holodeck's native bridge should pass
 `{"surface": "holodeck"}` to `LocalClient.submit`; an original without
 `client` keeps no surface.
+
+The stream says it back in `doc.client`, as it was reported, in both events of an
+original of the app or the web (`conversation_inputs`, `interaction_sources`). What
+came from Telegram has none and is known by its `channel` (`telegram:…`). A client
+shows it beside the hour of the message.
 
 ## When it was given
 
@@ -372,6 +381,22 @@ readers are not switched yet.
   status, since nothing waits for it there). `doc.message_id` is the id under
   which the presentation has the same message (`matrix-inbox:MESSAGE` or
   `matrix:MESSAGE`): a client that reads both shows it once.
+  Who wrote over Matrix has `name` too, when the owner's labels registry names
+  that being.
+  What it says in a turn that serves nothing of the person has `asked_by`, with
+  whose it is in `kind`: `topic` (another conversation, with `conversation` and
+  `name`), `being` (another being, or somebody of the tribe, with `author` and
+  `name` when they are known) or `heartbeat` (its own rounds and alerts). The
+  result of a request that it made has whom that request was made for, also its
+  own rounds. An answer that the app's general shows for a home with no Telegram
+  has it too, from the Gateway's sources. A client
+  can show these apart, and they are not read aloud by themselves. One without
+  it is of the person, of their goal, or whose it was is not known. A notice
+  never has it: what waits for the person comes as one.
+  What the being itself says over Matrix, to the tribe, to another being or to
+  its other bodies, is a `reply` of `core_deliveries` with `kind: "notice"` and
+  `sent: "matrix"`, under the send that it echoes: a client shows it as Matrix,
+  never as an answer, with its text exactly as it is, which says to whom it went.
   Limit (owner: #1787): an answer that the conversation reads with its own
   tools (`matrix_status`, `matrix_reported`) never reaches the new core as an
   original, so it has no row; the presentation has it, with its author. While
@@ -384,8 +409,7 @@ readers are not switched yet.
   (the topic, or the integrating entry session for a Conversation original),
   `kind` (`original`, `reply` or `status`), `source` and `source_key` (the
   source table and row; a status key includes its phase, one row per
-  transition), `at` (UTC, trigger time), `text` (at most 4000 characters; the
-  source keeps the whole text) and `doc` (links: channel, role `human`,
+  transition), `at` (UTC, trigger time), `text` (all its words) and `doc` (links: channel, role `human`,
   `authored` or `peer`, `input_id`, `instruction`, `local_turn`, native
   item, publication kind). An original is followed to its reply through
   `input_id` → instruction → `local_turn`.
@@ -453,23 +477,30 @@ topic identity when the event's session is one of the owner's bindings. It has
 the permission of `original.list` and reads the journal read-only. The owner
 socket also serves `input stream SEQ` (forward only).
 
-**Whole texts and files** (events of the new core). `text` keeps at most 4000
-characters. `doc.cut: true` says that it is only the beginning, and `doc.chars`
-how many characters the whole has; the page of events never carries the whole.
-`event.text` returns it (`eventText`: `{schema, seq, text}`), from the column
-`whole` of the event's row, also for what was asked in the app. `doc.files` names what came with a message or an answer,
+**Whole texts and files.** `text` has all the words of the event, however long
+they are: a client shortens on its screen what it does not want to show at once.
+An event of 4000 characters or more says how many it has in `doc.chars`. The page
+does not cut them, so no event of this release says `doc.cut`; one of an earlier
+release said with it that `text` was only the first 4000. What an earlier release
+kept cut is completed once, when the Gateway starts, from the row that the event is
+of. If that row has other words now, `doc.only_start: true` says that the start is
+all there is, and `text` ends in `…`. What the new core wrote is completed by its
+entry when it starts; until then it says `doc.cut`. `event.text` returns the same words
+(`eventText`: `{schema, seq, text}`), for clients that ask for them. `doc.files` names what came with a message or an answer,
 `[{name, media_type, bytes, sha256}]`, and `file.read` gives the bytes of one of
 them, as `application/octet-stream`. Both read an event of the paired owner only
 (404 otherwise); `event.text` has the permission of `stream.events`, and
 `file.read` needs also the permission of the daimon's files (`artifact_access` of
-a device). The bytes are kept beside the store of the engine flag for 30 days
+a device). The original of an app or the web names what was uploaded with it in the same
+way, in both its events (`conversation_inputs`, and `interaction_sources` in the
+topic it goes to), and what was said by voice also in the status that brings its
+words, so that a client that shows them where they came opens the file there; one from before this release does not. The bytes are kept beside the store of the engine flag for 30 days
 and up to 5 GB for each host, the oldest going first, never one that a delivery
 still owes nor one staged in the last hour (the 5 GB are what each hourly sweep
 goes back to, not a ceiling at every moment); a file over 50 MB is only named. 410 says that they are not kept, and
 503 to ask again: the event still has the name and the size. An event that an
-earlier release wrote has no `files`, and its `cut` is not said: `event.text`
-gives the whole text of a full one once its entry started with this release, and
-410 before. `by_hand` (`settled`, `dismissed`) in a status says that a person
+earlier release wrote has no `files`. `event.text` says 410 of one that has only
+its start. `by_hand` (`settled`, `dismissed`) in a status says that a person
 decided how a delivery whose acknowledgement was lost ended.
 
 ### Topic view: a filter over the stream
@@ -512,8 +543,8 @@ memory, and reads only what is missing of what is seen.
   declaration is metadata, as in the per-topic reader. At most 60 messages
   are put in the DOM on selection; scrolling shows earlier ones from memory
   (at most 240 in the DOM).
-- **Exact events on demand.** Listen, Continue reading (an event keeps 4000
-  characters) and the reply to the latest request question resolve the
+- **Exact events on demand.** Listen, Continue reading (of an event that an
+  earlier release kept cut) and the reply to the latest request question resolve the
   message in the per-topic history (`interaction/sessions/{id}`) only when
   pressed, and then use its existing part reads and Listen source. That
   history does not have what the new core wrote, so its own event is read: a

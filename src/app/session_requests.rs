@@ -1303,7 +1303,7 @@ pub(super) fn answer_new_engine_within(app: &App, patience: Patience) -> Result<
             continue;
         };
         let event = format!("{id}:gateway:{what}:{}", standing.target.id);
-        if what == "unopened" {
+        if matches!(what, "unopened" | "stays") {
             let text = format!("[Gateway] The request is blocked. {why}");
             if let Err(error) = flag.tell_asked(&taken.obligation.executor, what, true, &text) {
                 tracing::warn!(request = %id, "A notice to the new engine waits: {error:#}");
@@ -1361,6 +1361,20 @@ fn notice(
     };
     let queued =
         std::time::Duration::from_millis(crate::engine_flag::now().saturating_sub(taken.taken_at));
+    let target = standing.target.target;
+    let nobody = flag.nobody_answers(target).unwrap_or(false);
+    if let (State::Queued, None, true) = (&standing.state, &door, nobody) {
+        let said = |e: &String| e.contains(daimon_engine_flag::OPENER);
+        return (seen >= patience.ended && !taken.events.iter().any(said)).then(|| {
+            (
+                false,
+                "stays",
+                "Nobody answers in that topic any more: it stays with the engine that is \
+                 switched off. Yours is not delivered: withdraw it."
+                    .to_string(),
+            )
+        });
+    }
     match (&standing.state, door) {
         (State::Decided(why), _) => Some((true, "decided", why.clone())),
         (State::Ended(why), _) if seen >= patience.ended => {

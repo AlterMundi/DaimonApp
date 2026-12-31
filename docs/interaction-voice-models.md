@@ -54,16 +54,20 @@ The delay goes from the end of the caller's voice to the first audible reply.
 
 ## What is used
 
-`gpt-live-1.1` stays the default for talking. Reading aloud and transcribing change
-provider with their route file ([speech](interaction-speech.md)). Talking does not:
-GPT-Live goes from the browser over WebRTC and Gemini through our server, so one
-switch for both belongs to the voice of the native app (#1788).
+Ratios (`local-command`) is the default reader for replies when configured, with
+`openai-realtime` (`gpt-realtime-2.1-mini`) kept as an explicit backup selectable in
+Settings and zero automatic fallback. `gpt-live-1.1` stays the default for live talking
+(with an explicit in-modal notice that live conversation uses OpenAI while Ratios is for
+reading replies). Reading aloud and transcribing change provider with their route file
+([speech](interaction-speech.md)). Talking does not: GPT-Live goes from the browser over
+WebRTC and Gemini through our server, so one switch for both belongs to the voice of the
+native app (#1788).
 
 Known limit of a GPT-Live reading: it ends early only when the transcript is the
 text word by word. The provider may write a number another way ("17:45",
 "diecisiete cuarenta y cinco"), and then the session stays open, and billed,
 until its deadline. Similar words cannot tell a number said in part from one
-said whole, so no looser comparison ends a reading. The reader in use is
-`openai-realtime`, which reports its own end.
+said whole, so no looser comparison ends a reading. The OpenAI backup reader in
+use is `openai-realtime`, which reports its own end.
 Before a person uses that GPT-Live reader again, its cost comes first: refuse
 the selection or shorten the deadline.

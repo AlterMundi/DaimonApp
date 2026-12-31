@@ -5,6 +5,7 @@ import fcntl
 import io
 import json
 import pathlib
+import socket
 import sqlite3
 import subprocess
 import tempfile
@@ -288,6 +289,18 @@ class Case(unittest.TestCase):
         with self.assertRaises(open_topic.Refused):
             self.host().stage('t60', self.at(), NEW('100:60', 'Garden'))
         self.assertFalse(list(self.at().glob('*.next')))
+
+    def test_only_a_pair_that_one_more_topic_could_take_is_free(self):
+        """Neither one that an entry has, nor one that something else of this machine uses."""
+        host = self.host()
+        for first in range(20000, 30000, 10):  # what the host of the test has in use is not of it
+            host.conf['ports'] = [first, first + 7]
+            if len(free := [int(a) for a, _ in host.pairs()]) == 4:
+                break
+        with socket.socket() as used:
+            used.bind(('127.0.0.1', free[0] + 1))
+            self.assertEqual([int(a) for a, _ in host.pairs()], free[1:])
+            self.assertEqual(int(host.ports(None)[0]), free[1])
 
     def test_two_topics_never_share_ports(self):
         host = self.host()

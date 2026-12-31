@@ -4,6 +4,7 @@ import hashlib,json,sqlite3,sys,uuid
 import time
 from unittest.mock import patch
 from pathlib import Path
+from urllib.parse import quote
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from fastapi.testclient import TestClient
 from dashboard.app import create_app
@@ -81,11 +82,12 @@ class Browser:
         return body['id'],r.json()
     def status(self,ident):
         r=self.client.get('/api/interaction/inputs/'+ident,headers=self.headers);assert r.status_code==200,r.text;return r.json()
-    def voice(self,reply=None,playback=None):
+    def voice(self,reply=None,playback=None,*,files=None):
         clip=audio();ident=str(uuid.uuid4())
         h={**self.headers,'content-type':'audio/wav','x-input-id':ident,'x-input-binding':self.binding,'x-audio-sha256':hashlib.sha256(clip).hexdigest()}
         if reply:h.update({'x-reply-source':('context:' if reply.get('context_only') else '')+reply['source'],'x-reply-revision':reply['revision']})
         if playback:h['x-playback-context']=json.dumps(playback)
+        if files:h['x-file-references']=quote(json.dumps(files),safe='')
         r=self.client.post('/api/interaction/voice',content=clip,headers=h);assert r.status_code==200,r.text
         return ident,r.json()
     def get(self,path):

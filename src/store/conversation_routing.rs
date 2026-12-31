@@ -742,8 +742,11 @@ impl Store {
     }
 
     /// Those that wait and need not any more. Each keeps its mark until it is
-    /// decided again.
-    pub(crate) fn conversation_choices_freed(&self) -> Result<Vec<(String, i64)>> {
+    /// decided again. Where `nobody` answers there is nothing to wait for.
+    pub(crate) fn conversation_choices_freed(
+        &self,
+        nobody: &dyn Fn(SessionKey) -> Result<bool>,
+    ) -> Result<Vec<(String, i64)>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let mut freed = vec![];
         for (id, human, _) in waiting_choices_on(&conn, None)? {
@@ -768,7 +771,7 @@ impl Store {
                 };
                 let moved = |k| self.may_be_moved(k);
                 let pin = choice_on(&conn, human, &id, &input, target, &moved)?;
-                Ok(pin != ConversationPin::Held)
+                Ok(pin != ConversationPin::Held || nobody(target)?)
             };
             if free().unwrap_or(false) {
                 freed.push((id, human));
@@ -1545,6 +1548,7 @@ mod tests {
                 doors: Default::default(),
                 old_engine_off: false,
                 global_stop: None,
+                goes_on: Default::default(),
                 new_topic_door: None,
             }))
             .unwrap();

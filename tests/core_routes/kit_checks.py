@@ -280,7 +280,7 @@ K94 A long text of another conversation (a session_request, a consultation)
 K96 A compaction of the harness's own context is told to the core with its
     turn, and the continuity block the core gives with the next prompt reaches
     the harness first, framed as the Gateway's record; a prompt without one has
-    none (#1802).
+    none (#1802). Where the harness says that it begins, so is the core told.
 K100 The adapter reports the models that the harness itself lists, for the entry
     to check a person's choice, and Codex gets the chosen effort.
 K101 The report tool, called by the harness, opens something for the person
@@ -4864,6 +4864,15 @@ def k96(route):
         a.run('t1', 'Long work [fixture:compact]')
         told = [e for e in a.seen if e['event'] == 'compacted']
         assert told and told[0].get('turn') == 't1', f'the compaction was not told with its turn: {told}, of {a.seen}'
+        if route != 'agy-sdk':  # it says only the end
+            began = [e for e in a.seen if e['event'] in ('compacting', 'compacted')][0]
+            assert began == {**began, 'event': 'compacting', 'turn': 't1', 'now': True}, f'its start was not told: {a.seen}'
+        if route == 'claude-sdk':  # one whose end nobody told hides no later one, in the same process
+            a.run('t2', 'Long work [fixture:compact=unsaid]')
+            for t in ('t3', 't4'):
+                a.run(t, 'Long work [fixture:compact]')
+            told = [(e['turn'], e['event']) for e in a.seen if e['event'] in ('compacting', 'compacted') and e['turn'] != 't1']
+            assert told == [('t2', 'compacting'), *((t, e) for t in ('t3', 't4') for e in ('compacting', 'compacted'))], told
         prepare, commit = turn('t2', 'And now?')
         prepare['continuity'] = 'Last exchanges with the human:\n- human:1 wrote: Carbon plans [fixture:reply_empty]'
         a.w.send(prepare)
@@ -4891,7 +4900,7 @@ def k103(route):
         a.open()
         assert answer(a.run('t1', 'Work [fixture:compact=sub]'))
         a.run('t2', 'Plain')
-        assert not [e for e in a.seen if e['event'] in ('restore_request', 'restored', 'compacted')], a.seen
+        assert not [e for e in a.seen if e['event'] in ('restore_request', 'restored', 'compacting', 'compacted')], a.seen
         record = json.loads(next(a.state.glob('native-*.json')).read_text())
         assert not any(r['parts'] for r in record.get('restored', [])), record['restored']
 

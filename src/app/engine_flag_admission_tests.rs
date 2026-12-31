@@ -37,6 +37,7 @@ fn flagged_app_cross(cross_engine: bool) -> (App, NamedTempFile, TempDir, FlagSt
         doors: Default::default(),
         old_engine_off: false,
         global_stop: None,
+        goes_on: Default::default(),
         new_topic_door: None,
     }))
     .unwrap()
@@ -436,6 +437,14 @@ fn flag_db(dir: &TempDir) -> rusqlite::Connection {
 /// A Telegram API that accepts every call (a sent message is message 1), and
 /// the calls it received, in order (method and body).
 pub(super) async fn telegram_stub() -> (String, Arc<StdMutex<Vec<String>>>) {
+    telegram_that_refuses(Default::default()).await
+}
+
+/// The same, which first answers so many messages with that it takes none for a
+/// second.
+async fn telegram_that_refuses(
+    messages: Arc<std::sync::atomic::AtomicUsize>,
+) -> (String, Arc<StdMutex<Vec<String>>>) {
     let calls = Arc::new(StdMutex::new(Vec::new()));
     let log = calls.clone();
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -443,7 +452,7 @@ pub(super) async fn telegram_stub() -> (String, Arc<StdMutex<Vec<String>>>) {
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move {
         while let Ok((mut socket, _)) = listener.accept().await {
-            let log = log.clone();
+            let (log, messages) = (log.clone(), messages.clone());
             tokio::spawn(async move {
                 let mut request = Vec::new();
                 let mut buffer = [0u8; 4096];
@@ -474,10 +483,25 @@ pub(super) async fn telegram_stub() -> (String, Arc<StdMutex<Vec<String>>>) {
                 let method = text.split_whitespace().nth(1).unwrap_or_default();
                 let method = method.rsplit('/').next().unwrap_or_default().to_string();
                 let sent = text.split("\r\n\r\n").nth(1).unwrap_or_default();
-                log.lock().unwrap().push(format!("{method} {sent}"));
-                let body = r#"{"ok":true,"result":{"message_id":1,"date":0,"chat":{"id":100,"type":"supergroup"}}}"#;
+                use std::sync::atomic::Ordering::SeqCst;
+                let less = |left: usize| left.checked_sub(1);
+                let (status, body) = if method == "sendMessage"
+                    && messages.fetch_update(SeqCst, SeqCst, less).is_ok()
+                {
+                    log.lock().unwrap().push(format!("refused {sent}"));
+                    (
+                        "429 Too Many Requests",
+                        r#"{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 1","parameters":{"retry_after":1}}"#,
+                    )
+                } else {
+                    log.lock().unwrap().push(format!("{method} {sent}"));
+                    (
+                        "200 OK",
+                        r#"{"ok":true,"result":{"message_id":1,"date":0,"chat":{"id":100,"type":"supergroup"}}}"#,
+                    )
+                };
                 let reply = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = socket.write_all(reply.as_bytes()).await;
@@ -1009,6 +1033,7 @@ async fn a_new_core_answer_is_shown_in_the_app_once_with_a_receipt() {
         part: 0,
         parts: 1,
         receipt: None,
+        asked_by: None,
         file: None,
     };
     driver.hand_to_gateway(&answer, now()).unwrap();
@@ -1086,6 +1111,7 @@ async fn an_answer_that_arrives_while_its_command_is_told_unconfirmed_follows_it
         part: 0,
         parts: 1,
         receipt: None,
+        asked_by: None,
         file: None,
     };
     driver.hand_to_gateway(&answer, now()).unwrap();
@@ -1159,6 +1185,7 @@ async fn a_new_core_answer_file_is_retained_for_the_app() {
         part: 0,
         parts: 1,
         receipt: None,
+        asked_by: None,
         file: Some(daimon_engine_flag::GatewayFile {
             name: "report.txt".into(),
             media_type: "text/plain".into(),
@@ -1224,6 +1251,7 @@ async fn a_new_core_file_without_a_thread_ends_with_a_notice() {
         part: 0,
         parts: 1,
         receipt: None,
+        asked_by: None,
         file: Some(daimon_engine_flag::GatewayFile {
             name: "report.txt".into(),
             media_type: "text/plain".into(),
@@ -1301,6 +1329,7 @@ async fn failing_new_core_answers_never_block_later_ones() {
             part: 0,
             parts: 1,
             receipt: None,
+            asked_by: None,
             file: None,
         }
     };
@@ -2503,6 +2532,7 @@ impl FailedClip {
             old_engine_off: false,
             new_topic_door: None,
             global_stop: None,
+            goes_on: Default::default(),
         }))
         .unwrap()
         .into();
@@ -3104,6 +3134,7 @@ async fn a_submission_sent_again_keeps_its_first_conversation() {
                 doors: Default::default(),
                 old_engine_off: false,
                 global_stop: None,
+                goes_on: Default::default(),
                 new_topic_door: None,
             }))
             .unwrap(),
@@ -3412,6 +3443,7 @@ async fn a_topic_the_human_opens_is_born_on_the_new_engine_only_with_the_switch(
             new_topic_door: on.then(|| "/run/t{thread}/door.sock".into()),
             old_engine_off: false,
             global_stop: None,
+            goes_on: Default::default(),
         }))
         .unwrap()
         .into();
@@ -3479,6 +3511,7 @@ async fn a_topic_the_new_engine_does_not_take_waits_for_it_with_this_one_off() {
                 new_topic_door: Some("/run/t{thread}/door.sock".into()),
                 old_engine_off: off,
                 global_stop: None,
+                goes_on: Default::default(),
             }))
             .unwrap();
             flag.name_store(db.path()).unwrap();
@@ -3591,6 +3624,7 @@ async fn a_topic_the_new_engine_created_is_known_by_its_name() {
             new_topic_door: door,
             old_engine_off: false,
             global_stop: None,
+            goes_on: Default::default(),
         }))
         .unwrap()
         .into();

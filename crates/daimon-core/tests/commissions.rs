@@ -836,6 +836,147 @@ fn asked_of(busy: bool) -> (Sim, SessionId, SessionId, String, Option<TurnId>) {
     (s, asker, executor, id, working)
 }
 
+/// What a conversation asks on its own rounds says so, and so does what it asks
+/// once that comes back, also after a restart of the core. It gives no authority,
+/// and what is asked for the person, or beside a message of theirs, never says it.
+#[test]
+fn what_is_asked_on_a_round_says_so() {
+    let mut s = Sim::new();
+    let asker = s.conversation("c1", "alpha");
+    let executor = s.conversation("c2", "beta");
+    let t = s.t();
+    s.core.set_reachable(t, &c("c1"), vec![c("c2")]).unwrap();
+    let round = Some(Author::Module {
+        name: "heartbeat".into(),
+    });
+    s.module("c1", "look around");
+    let (turn, _) = s.start(&asker);
+    let id = consult(&mut s, &asker, &turn, "c2", "is it ready?");
+    let first = commission(&s, &id);
+    assert_eq!(first.set_off_by, round);
+    assert_eq!((first.original.clone(), first.another()), (None, None));
+    let kept = serde_json::to_value(&first).unwrap();
+    assert_eq!(serde_json::from_value::<Consultation>(kept).unwrap(), first);
+    s.complete(&asker, &turn, "asked");
+    // Whoever was asked, and asks another, does it for the same round.
+    let (theirs, _) = next(&mut s, &executor).unwrap();
+    let work = worker(&mut s, &executor, &theirs, "tests", "/w/t.done");
+    assert_eq!(commission(&s, &work).set_off_by, round);
+    s.complete(&executor, &theirs, "It is.");
+    let (back, _) = next(&mut s, &asker).expect("it comes back");
+    let again = consult(&mut s, &asker, &back, "c2", "and now?");
+    assert_eq!(commission(&s, &again).set_off_by, round);
+    s.complete(&asker, &back, "asked again");
+    // For the person, with a round in the same turn too.
+    s.say("c1", "get a verdict");
+    let (turn, _) = s.start(&asker);
+    let id = consult(&mut s, &asker, &turn, "c2", "is it?");
+    assert_eq!(commission(&s, &id).set_off_by, None);
+}
+
+/// Whoever a turn is of, if not the person: a conversation that asked, a being
+/// of the tribe, on Matrix or told by the messages module, or a round. What the
+/// turn starts says it, and so does what comes of that, one step after another
+/// and across a restart. A message of the person in the turn makes it theirs.
+#[test]
+fn what_is_started_for_somebody_else_says_so() {
+    use daimon_core::ids::HumanId;
+    use daimon_core::model::{Audience, InputKind, PEER_MESSAGES, Surface, TRIBE_MEMBER, anothers};
+    let module = |name: &str| Author::Module { name: name.into() };
+    let being = |id: &str| Author::Human {
+        id: HumanId::new(id),
+    };
+    let asks = Author::Session {
+        id: "100:7".into(),
+        name: Some("Seven".into()),
+        request: "r1".into(),
+        parent: None,
+        depth: 0,
+        arbiter: false,
+        words: None,
+    };
+    for (author, surface, whose) in [
+        (asks.clone(), Surface::Internal, asks),
+        (being("ana"), Surface::Matrix, being(TRIBE_MEMBER)),
+        (
+            module(PEER_MESSAGES),
+            Surface::Internal,
+            module(PEER_MESSAGES),
+        ),
+        (module("heartbeat"), Surface::Internal, module("heartbeat")),
+        (module("alerts"), Surface::Internal, module("alerts")),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.sqlite");
+        let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
+        let sid = s.conversation("c1", "alpha");
+        let other = s.conversation("c2", "beta");
+        let t = s.t();
+        s.core.set_reachable(t, &c("c1"), vec![c("c2")]).unwrap();
+        let says = |s: &mut Sim, text: &str| {
+            if matches!(author, Author::Session { .. }) {
+                return s.request_from("c1", text, author.clone());
+            }
+            let (kind, by) = (InputKind::Text, author.clone());
+            s.say_as("c1", text, surface, kind, by, Audience::Everyone)
+        };
+        let of = Some(whose.clone());
+        let asked = says(&mut s, "is it ready?");
+        let o = s.original(&asked);
+        let direct = anothers(&o.author, o.surface, o.obligation.is_some());
+        assert_eq!(direct, of, "what it answers");
+        let (turn, _) = next(&mut s, &sid).unwrap();
+        let first = worker(&mut s, &sid, &turn, "tests", "/w/t.done");
+        assert_eq!(commission(&s, &first).whose(), of, "its worker");
+        s.complete(&sid, &turn, "not yet");
+        let now = s.now;
+        drop(s);
+        let mut s = Sim::reopen(&path, config(), caps(), now + 10);
+        s.boot(&sid);
+        s.boot(&other);
+        assert_eq!(commission(&s, &first).whose(), of, "after a restart");
+        look(&mut s, &[("/w/t.done", "0")]);
+        let (back, _) = next(&mut s, &sid).expect("it comes back");
+        let again = consult(&mut s, &sid, &back, "c2", "is it good?");
+        assert_eq!(commission(&s, &again).whose(), of, "what it asks then");
+        s.complete(&sid, &back, "asked");
+        let (theirs, _) = next(&mut s, &other).unwrap();
+        let work = worker(&mut s, &other, &theirs, "more", "/w/m.done");
+        assert_eq!(commission(&s, &work).whose(), of, "whoever it asked");
+        s.complete(&other, &theirs, "It is.");
+        let (last, _) = next(&mut s, &sid).expect("it comes back too");
+        s.complete(&sid, &last, "ready");
+        s.say("c1", "get a verdict");
+        let (turn, _) = s.start(&sid);
+        let mine = worker(&mut s, &sid, &turn, "verdict", "/w/v.done");
+        assert_eq!(commission(&s, &mine).whose(), None, "the person's");
+    }
+}
+
+/// Of all that a turn has, one that is not known makes it the person's, and
+/// somebody who asked is named before a round.
+#[test]
+fn a_turn_is_somebody_elses_only_if_all_of_it_is() {
+    use daimon_core::model::{TRIBE_MEMBER, whose_turn};
+    let round = Author::Module {
+        name: "heartbeat".into(),
+    };
+    let being = Author::Human {
+        id: daimon_core::ids::HumanId::new(TRIBE_MEMBER),
+    };
+    let of = |all: &[Option<&Author>]| {
+        let all = all.iter().map(|by| Some(((*by)?.clone(), ())));
+        whose_turn(all).map(|(by, ())| by)
+    };
+    let (r, b) = (Some(&round), Some(&being));
+    assert_eq!(of(&[]), None);
+    assert_eq!(of(&[r]), r.cloned());
+    assert_eq!(of(&[r, b, r]), b.cloned());
+    for with_the_person in [[None, r], [r, None], [b, None]] {
+        assert_eq!(of(&with_the_person), None);
+    }
+}
+
 /// "Not yet, tests running": the commission stays open, the executor's own
 /// worker wakes it, and the verdict arrives with no second question.
 #[test]
