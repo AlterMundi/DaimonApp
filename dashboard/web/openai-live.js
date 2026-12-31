@@ -300,7 +300,7 @@ window.PublicLiveConversation=(()=>{
         }).catch(()=>granted(false));
         if(!await wait(locked,3000))throw Error('Microphone capture is owned by another page');
         const url=new URL('api/interaction/voice/gpt-live',window.location.href);url.protocol=url.protocol==='https:'?'wss:':'ws:';
-        const transport=socket=new WebSocket(url);let preparedResolve,answerResolve,readyResolve,priorVoiceContinuation;const sourceReasons=new Set();
+        const transport=socket=new WebSocket(url);let preparedResolve,answerResolve,readyResolve,priorVoiceContinuation,voiceBackup;const sourceReasons=new Set();
         const prepared=new Promise(resolve=>{preparedResolve=resolve;}),answer=new Promise(resolve=>{answerResolve=resolve;}),ready=new Promise(resolve=>{readyResolve=resolve;});
         const sourceReady=Promise.race([ready,aborted]);sourceReady.catch(()=>{});
         transport.onopen=()=>{if(current())transport.send(JSON.stringify({id:visit,binding,csrf:headers()['X-Dashboard-CSRF']||headers()['x-dashboard-csrf'],
@@ -314,6 +314,7 @@ window.PublicLiveConversation=(()=>{
             const value=JSON.parse(event.data);
             if(value.type==='prepared'){
               continuity=backend==='native'&&value.admission?.continuous_renewal===true;
+              voiceBackup=value.admission?.voice_backup;
               for(const reason of value.admission?.source_close_reasons||[])if(typeof reason==='string'&&/^source_[a-z_]{1,40}$/.test(reason))sourceReasons.add(reason);
               priorVoiceContinuation=voiceContinuation;
               voiceContinuation=value.admission?.voice_choice?{id:visit,binding}:undefined;replacementReview=undefined;preparedResolve(value);}
@@ -408,7 +409,7 @@ window.PublicLiveConversation=(()=>{
         if(!current())throw Error('Voice activation ended');
         peer=new RTCPeerConnection();channel=peer.createDataChannel('oai-events');
         let sessionId,started=false,connected=false,leaseReady=typeof window.__DaimonCaptureConnection!=='function';
-        const listening=()=>{if(current()&&!renewing&&started&&connected&&leaseReady){starting=false;active=true;state('Listening');readyResolve();}};
+        const listening=()=>{if(current()&&!renewing&&started&&connected&&leaseReady){starting=false;active=true;state(voiceBackup?.message?'Listening · '+voiceBackup.message:'Listening');readyResolve();}};
         channel.onmessage=event=>{
           if(!current()||typeof event.data!=='string'||event.data.length>1024*1024)return;
           try{

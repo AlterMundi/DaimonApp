@@ -107,6 +107,12 @@ class Speech:
         self.streaming = config.get('streaming_output',False)
         if type(self.streaming) is not bool:
             raise ValueError('streaming_output must be a boolean')
+        if self.streaming:
+            try:
+                if speech_render.route(self.binding)['provider'] == 'local-command':
+                    raise ValueError('Local command speech cannot declare streaming_output')
+            except (OSError, speech_render.RenderError):
+                pass
         self.word_timestamps = config.get('word_timestamps',False)
         if type(self.word_timestamps) is not bool:
             raise ValueError('word_timestamps must be a boolean')
@@ -120,19 +126,49 @@ class Speech:
         """Freeze the actor's selected voice for this reading; share existing quotas."""
         from .voice_studio import configured_profiles, choice, compatible_profile
         frozen=choice(revision,revision['profile'])
-        # Read with the configured model; an earlier GPT-Live revision keeps its voice.
+        # Read with the configured model; an earlier revision keeps its voice.
         current=compatible_profile(frozen['profile'],configured_profiles(config))
         if current is None:
             raise SpeechUnavailable('Selected voice is unavailable; no fallback')
         base=speech_render.route(self.binding)
-        if base['provider']!='openai-realtime':
+        if current['provider']=='local-command':
+            if base['provider']=='local-command':
+                local_base=base
+            else:
+                local_cfg=config.get('speech')
+                if not isinstance(local_cfg,dict) or not isinstance(local_cfg.get('binding'),str):
+                    raise SpeechUnavailable('Selected local voice requires the configured local-command reader')
+                local_base=speech_render.route(Path(local_cfg['binding']))
+                if local_base['provider']!='local-command':
+                    raise SpeechUnavailable('Selected local voice requires the configured local-command reader')
+            if local_base['voice']!=current['voice'] or local_base['model']!=current['model']:
+                raise SpeechUnavailable('Selected local voice is unavailable; no fallback')
+            result=copy.copy(self)
+            result.frozen_route=speech_render.route(local_base)
+            result.provider='local-command'
+            result.streaming=False
+            return result
+        if base['provider']=='openai-realtime':
+            openai_base=base
+        elif base['provider']=='local-command':
+            openai_cfg=config.get('speech_openai')
+            if not isinstance(openai_cfg,dict) or not isinstance(openai_cfg.get('binding'),str):
+                raise SpeechUnavailable('Selected voice requires the configured OpenAI reader')
+            openai_base=speech_render.route(Path(openai_cfg['binding']))
+            if openai_base['provider']!='openai-realtime':
+                raise SpeechUnavailable('Selected voice requires the configured OpenAI reader')
+        else:
             raise SpeechUnavailable('Selected voice requires the configured OpenAI reader')
-        route={k:base[k] for k in ('schema','cache_root','language','audio_retention_seconds','audio_cache_max_bytes') if k in base}
+        api_key_file=config.get('openai_live',{}).get('api_key_file')
+        if not isinstance(api_key_file,str):
+            raise SpeechUnavailable('Selected voice requires the configured OpenAI Live credentials')
+        route={k:openai_base[k] for k in ('schema','cache_root','language','audio_retention_seconds','audio_cache_max_bytes') if k in openai_base}
         route.update(provider='openai-live',model=current['model'],voice=current['voice'],
-            credential_file=config['openai_live']['api_key_file'],purpose='read-aloud',timeout_seconds=120,
-            instruction=base.get('instruction','')+'\n'+frozen['delivery'])
+            credential_file=api_key_file,purpose='read-aloud',timeout_seconds=120,
+            instruction=openai_base.get('instruction','')+'\n'+frozen['delivery'])
         result=copy.copy(self)
         result.frozen_route=speech_render.route(route)
+        result.provider='openai-live'
         result.timeout=120
         result.streaming=False  # Frozen Live readings must never stream the default voice.
         return result
@@ -171,9 +207,11 @@ class Speech:
                     await before_synthesis()
             original = await retain_io(retention.begin, source, 'assistant', 'audio/wav', speech_render.MAX_AUDIO) if retention else None
             fallback = None
+            fallback_provider = None
             try:
                 if original:
                     route = self.receiving_route()
+                    fallback_provider = route['provider']
                     payload = speech_request(source, route['language'])
                     _, _, ident = speech_render.render_plan(route, payload)
                     fallback = Path(route['cache_root']) / ident
@@ -190,7 +228,7 @@ class Speech:
                     if fallback and not original.used:
                         try:
                             data = speech_render.private_bytes(fallback / 'audio.wav', speech_render.MAX_AUDIO)
-                            speech_render.audio_info(data)
+                            speech_render.audio_info(data, provider=fallback_provider)
                             await retain_io(original.append, data)
                         except (OSError, ValueError, speech_render.RenderError):
                             pass
@@ -236,6 +274,7 @@ class Speech:
         render_id = result.get('render_id', '')
         if (result.get('schema') != 'telecodex.speech-audio/v1'
                 or not isinstance(render_id, str) or not re.fullmatch(r'[a-f0-9]{64}', render_id)
+                or result.get('provider') not in (None, route['provider'])
                 or result.get('text_sha256') != hashlib.sha256(text.encode()).hexdigest()
                 or result.get('voice') != route['voice'] or result.get('language') != route['language']):
             raise SpeechUnavailable('Speech render source mismatch')
@@ -248,13 +287,15 @@ class Speech:
                 raise SpeechUnavailable('Speech artifact directory unavailable')
         data = speech_render.private_bytes(audio, speech_render.MAX_AUDIO)
         if (hashlib.sha256(data).hexdigest() != result.get('audio_sha256')
-                or speech_render.audio_info(data) != result.get('format')):
+                or speech_render.audio_info(data, provider=route['provider']) != result.get('format')):
             raise SpeechUnavailable('Speech artifact integrity failed')
         return data, result
 
     async def stream(self, source):
         if not self.streaming or self.capacity.locked():
             raise SpeechUnavailable('Streaming speech unavailable or occupied')
+        if self.receiving_route()['provider'] == 'local-command':
+            raise SpeechUnavailable('Local command speech cannot stream')
         async with self.capacity:
             retention = getattr(self, 'media_retention', None)
             pcm = self.receiving_route()['provider'] in speech_render.PCM_PROVIDERS

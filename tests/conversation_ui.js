@@ -190,7 +190,7 @@ function boot(readOnly=false,standalone=false,options={}) {
       .filter(n => direction === "after" ? n > cursor : !cursor || n < cursor);
     if (direction === "before") numbers.reverse();
     const selected = numbers.slice(0, 8);
-    return {binding:options.binding||"fixture", csrf:"synthetic",can_view_coordination:options.budgetsGranted===true,can_converse_native:options.nativeVoice===true,can_converse_codex:options.webRtcDriver?.engine==='codex',can_converse_public_live:options.webRtcDriver?.engine==='gpt-live',can_converse:options.continuous===true,can_converse_continuous:options.continuous===true, response_draft:options.responseDraft, can_listen:true,voice_services_default:options.openaiDefault?'openai':'current',can_openai_conversation:options.openaiConversation===true,openai_speech_live_response:options.openaiConversation===true,openai_can_stream_transcribe:options.openaiCaptions===true,can_openai_live_result:options.liveResult===true,can_openai_converse_continuous:options.openaiCanonical===true,can_previous_live_result:options.previousLiveResult===true,can_reply_updates:true,can_speak_live_response:options.liveSpeech===true,can_report_playback:options.playback===true,can_report_word_position:options.wordTiming===true,can_stream_speech:options.openaiDefault?false:options.progressive===true,previous_can_stream_speech:options.progressive===true,can_download_files:options.fileAccess===true,can_open_stream_files:options.streamFiles===true,artifacts:options.artifacts,presentation_profile:presentationProfile,
+    return {binding:options.binding||"fixture", csrf:"synthetic",can_view_coordination:options.budgetsGranted===true,can_converse_native:options.nativeVoice===true,can_converse_codex:options.webRtcDriver?.engine==='codex',can_converse_public_live:options.webRtcDriver?.engine==='gpt-live',can_converse:options.continuous===true,can_converse_continuous:options.continuous===true, response_draft:options.responseDraft, can_listen:true,voice_services_default:options.openaiDefault?'openai':'current',voice_services_only:options.openaiOnly?'openai':null,speech_default_provider:options.speechDefaultProvider||null,can_openai_speech_backup:options.openaiSpeechBackup===true,can_openai_conversation:options.openaiConversation===true,openai_can_stream_speech:options.openaiStreamSpeech===true,openai_speech_live_response:options.openaiConversation===true,openai_can_stream_transcribe:options.openaiCaptions===true,can_openai_live_result:options.liveResult===true,can_openai_converse_continuous:options.openaiCanonical===true,can_previous_live_result:options.previousLiveResult===true,can_reply_updates:true,can_speak_live_response:options.liveSpeech===true,can_report_playback:options.playback===true,can_report_word_position:options.wordTiming===true,can_stream_speech:options.speechDefaultProvider==='local-command'?false:(options.openaiDefault?false:options.progressive===true),previous_can_stream_speech:options.progressive===true,can_download_files:options.fileAccess===true,can_open_stream_files:options.streamFiles===true,artifacts:options.artifacts,presentation_profile:presentationProfile,
       items:selected.map(source), cursor:{delivery:0,native:selected.at(-1) || cursor},
       newest:{delivery:0,native:Math.max(0,...selected)}, more:numbers.length > 8};
   };
@@ -203,6 +203,9 @@ function boot(readOnly=false,standalone=false,options={}) {
       if(_route.startsWith('api/interaction/artifacts/'))return Promise.resolve(new Response(artifactPayload,{headers:{'Content-Type':artifactMime,'X-Artifact-Sha256':require('node:crypto').createHash('sha256').update(artifactPayload).digest('hex')}}));
       audioCalls.push(JSON.parse(options.body));
       optionsForFixture.preparationSignals?.push(options.signal);
+      if(optionsForFixture.localBackupFailure && !JSON.parse(options.body).speech_provider){
+        return Promise.resolve(new Response(JSON.stringify({detail:'Local voice is unavailable; no automatic fallback. You can listen with the OpenAI backup.',speech_provider:'local-command',backup_available:true,backup_provider:'openai'}),{status:503,headers:{'x-speech-provider':'local-command','x-speech-backup-available':'openai'}}));
+      }
       if(audioFailures){audioFailures--;return Promise.resolve(new Response(JSON.stringify({detail:'Synthetic TTS outage'}),{status:503}));}
       if(renderAudio && JSON.parse(options.body).source.startsWith('live:')){
         const selected=JSON.parse(options.body),end=Number(selected.source.split(':')[4]),text=Array.from(optionsForFixture.liveText||optionsForFixture.responseDraft.text).slice(selected.offset,end).join('');
@@ -224,7 +227,8 @@ function boot(readOnly=false,standalone=false,options={}) {
           if(optionsForFixture.futureReleases && selected.offset>0)return new Promise((resolve,reject)=>{optionsForFixture.futureReleases.set(selected.offset,()=>resolve(response));options.signal.addEventListener('abort',()=>reject(new Error('Synthetic preparation cancelled')),{once:true});});
           return Promise.resolve(response);
         }
-        return Promise.resolve(new Response(data,{headers:{...(selected.speech_provider?{'x-speech-provider':selected.speech_provider}:{}),'x-presentation-source':selected.source,'x-presentation-revision':selected.revision,'x-presentation-offset':String(selected.offset),'x-presentation-next-offset':multipart&&selected.offset===0?'1600':'','x-audio-sha256':hash}}));
+        const providerHeader=selected.speech_provider==='openai'?'openai-realtime':(selected.speech_provider||optionsForFixture.speechDefaultProvider||undefined);
+        return Promise.resolve(new Response(data,{headers:{...(providerHeader?{'x-speech-provider':providerHeader}:{}),'x-presentation-source':selected.source,'x-presentation-revision':selected.revision,'x-presentation-offset':String(selected.offset),'x-presentation-next-offset':multipart&&selected.offset===0?'1600':'','x-audio-sha256':hash}}));
       }
       return new Promise((_resolve, reject) => {
       options.signal.addEventListener("abort", () => reject(new Error("Aborted")), {once:true});
@@ -3181,5 +3185,35 @@ function boot(readOnly=false,standalone=false,options={}) {
   const held=o.holdInputs(),refreshing=o.ui.refresh(true);await held.entered;await settle();
   assert.deepEqual(o.clock.pending(),[],'Nothing is added to a read under way');
   held.release();await refreshing;await settle();assert.deepEqual(o.clock.pending(),[10000]);o.ui.stop();
+  // Local-command default read-aloud under voice_services_only=openai:
+  // sends no speech_provider by default, never falls back automatically on 503,
+  // offers a one-tap OpenAI backup button for that response, and leaves the default unchanged.
+  {
+    const localOpts={openaiOnly:true,openaiDefault:true,openaiConversation:true,openaiStreamSpeech:true,speechDefaultProvider:'local-command',openaiSpeechBackup:true,localBackupFailure:true};
+    const l=boot(false,false,localOpts);l.audio();
+    await l.ui.refresh(true);await settle();
+    const cards=l.nodes.get('#conversation-answers').children;
+    const findButtons=el=>el.children.flatMap(c=>[...(c.handlers?.click?[c]:[]),...findButtons(c)]);
+    const listenBtn=findButtons(cards[0]).find(b=>b.textContent==='Listen');
+    assert(listenBtn,'Expected Listen button on reply card');
+    await listenBtn.handlers.click();await settle();
+    assert.equal(l.audioCalls.length,1,'No automatic fallback on local-command 503');
+    assert.equal(l.audioCalls[0].speech_provider,undefined,'Default local-command omits speech_provider');
+    assert.equal(l.audioCalls[0].stream,undefined,'Local-command never requests stream=true');
+    const backupBtn=findButtons(cards[0]).find(b=>b.className==='speech-backup-retry');
+    assert(backupBtn,'Expected one-tap OpenAI backup button after local-command 503');
+    assert.equal(backupBtn.textContent,'Listen with OpenAI backup');
+    await backupBtn.handlers.click();await settle();
+    assert.equal(l.audioCalls.length,2,'One-tap backup sends explicit OpenAI request');
+    assert.equal(l.audioCalls[1].speech_provider,'openai');
+    assert.equal(l.audioCalls[1].source,l.audioCalls[0].source);
+    // Subsequent listen on another reply returns to local default without mutating global services.
+    localOpts.localBackupFailure=false;
+    const nextListen=findButtons(cards[1]).find(b=>b.textContent==='Listen');
+    await nextListen.handlers.click();await settle();
+    assert.equal(l.audioCalls.length,3);
+    assert.equal(l.audioCalls[2].speech_provider,undefined,'Global default stays on local-command');
+    l.ui.stop();
+  }
   console.log('Reading again: lost read, silent channel, background and return, one at a time and always an end passed.');
 }).catch(error=>{console.error(error);process.exitCode=1;});

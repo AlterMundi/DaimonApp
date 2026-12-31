@@ -824,7 +824,7 @@ class Companion(unittest.TestCase):
             return b'qualified synthetic audio',{'audio_sha256':'c'*64}
         with patch.object(Speech,'render',render):
             response=self.client.post('/api/interaction/audio',json=selected,headers=self.headers)
-            self.assertEqual(response.status_code,200);self.assertEqual(response.headers['x-speech-provider'],'openai')
+            self.assertEqual(response.status_code,200);self.assertEqual(response.headers['x-speech-provider'],'openai-realtime')
             self.assertEqual(engines[-1].binding,binding)
             self.assertEqual(self.client.post('/api/interaction/audio',json=self.body,headers=self.headers).status_code,200)
             self.assertIs(engines[0].capacity,engines[1].capacity)
@@ -841,7 +841,7 @@ class Companion(unittest.TestCase):
         self.assertTrue(caps['previous_can_stream_speech'])
         with patch.object(Speech,'render',render):
             default=self.client.post('/api/interaction/audio',json=self.body,headers=self.headers)
-            self.assertEqual(default.status_code,200);self.assertEqual(default.headers['x-speech-provider'],'openai')
+            self.assertEqual(default.status_code,200);self.assertEqual(default.headers['x-speech-provider'],'openai-realtime')
             self.assertEqual(engines[-1].binding,binding)
             previous=self.client.post('/api/interaction/audio',json={**self.body,'speech_provider':'current'},headers=self.headers)
             self.assertEqual(previous.status_code,200);self.assertEqual(engines[-1].binding,self.speech.binding)
@@ -891,7 +891,7 @@ class Companion(unittest.TestCase):
         with patch.object(Speech,'stream',stream):
             response=self.client.post('/api/interaction/audio',json={**self.body,'stream':True},headers=self.headers)
             self.assertEqual(response.status_code,200,response.text)
-            self.assertEqual((response.headers['x-audio-encoding'],response.headers['x-speech-provider']),('pcm_s16le','current'))
+            self.assertEqual((response.headers['x-audio-encoding'],response.headers['x-speech-provider']),('pcm_s16le','gemini-tts'))
             asked=self.client.post('/api/interaction/audio',json={**self.body,'stream':True,'speech_provider':'openai'},headers=self.headers)
         self.assertEqual(asked.status_code,409)
         openai=self.root/'openai-route.json'
