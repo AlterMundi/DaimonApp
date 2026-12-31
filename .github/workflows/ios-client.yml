@@ -1,10 +1,7 @@
 name: iOS native audio preparation
+# Only by hand: the native application (compaii/daimonapp-native) takes its place.
 on:
-  pull_request:
-    paths: ['clients/ios/**', '!clients/ios/**/*.md', 'clients/android/app/src/main/assets/native-audio.js', '.github/workflows/ios-client.yml']
-  push:
-    branches: [master]
-    paths: ['clients/ios/**', '!clients/ios/**/*.md', 'clients/android/app/src/main/assets/native-audio.js', '.github/workflows/ios-client.yml']
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency:
