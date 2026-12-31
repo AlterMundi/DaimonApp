@@ -865,8 +865,9 @@ def tick(host):
     except Exception as e:  # noqa: BLE001 - the memory never holds a Topic
         traceback.print_exc()
         host.troubles.append(f'the enrolment in the memory: {type(e).__name__}: {e}'[:300])
+    names = {key: name for name, key in ours.items()}  # one set up by hand has another
     try:  # whoever waits goes first
-        did or {f'daimon-{name}' for name in waiting} - units or sweep.Sweep(host, sys.modules[__name__]).tick()
+        did or {f'daimon-{names.get(w["conversation"], name)}' for name, w in waiting.items()} - units or sweep.Sweep(host, sys.modules[__name__]).tick()
     except Exception as e:  # noqa: BLE001 - nor does the sweep
         traceback.print_exc()
         host.troubles.append(f'the sweep: {type(e).__name__}: {e}'[:300])
