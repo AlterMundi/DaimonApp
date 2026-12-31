@@ -864,6 +864,16 @@ class Sdk(Harness):
                 return self.interrupted()
             mark(self.state, 'said')
             self.answer_part(self.said)
+            meant = [ev for ev in self.deferred if d.get('wake_folds') and isinstance(ev, dict) and ev.get('type') == 'user']
+            for ev in meant:  # one native turn and one result for both (seen with 2.1.354)
+                self.deferred.remove(ev)
+                text = self.is_steer(ev)
+                self.native.received('steer', text)
+                self.record('attachment', attachment={'type': 'queued_command', 'commandMode': 'prompt',
+                                                      'prompt': [{'type': 'text', 'text': text}], 'source_uuid': self.sent})
+                self.accepted(text, steer=True)
+                self.said = f'Read meanwhile: {text}'
+                self.answer_part(self.said)
         self.stop_hook(False)
         self.finished()
 
