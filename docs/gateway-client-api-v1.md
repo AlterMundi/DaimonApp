@@ -384,12 +384,12 @@ readers are not switched yet.
   Who wrote over Matrix has `name` too, when the owner's labels registry names
   that being.
   What a turn says while it runs is a `reply` with `kind: "progress"`, and is not
-  written again if it proves to be the answer. The end of the turn (`core_turns`,
-  any `status` but `running`) has in `answer` the `doc.delivery` of each reply
-  that is it, in whatever order they come: one may be there already, as progress,
-  or come later. Of one with the same words sent twice only one row is there. An
-  empty `answer` says that the turn only told how it goes, and what it said is not
-  its answer. An earlier release wrote no `answer`: then it is not known.
+  written again if it proves to be the answer. Then a `status` of
+  `core_deliveries` comes, with the `doc.delivery` of that `reply` in `answer`:
+  it is the answer from there on, as one with `kind: "answer"` that came at that
+  moment. It comes once for each part of the answer, only for what was there as
+  `progress`; what no `status` names was only said on the way. An earlier
+  release wrote none.
   What it says in a turn that serves nothing of the person has `asked_by`, with
   whose it is in `kind`: `topic` (another conversation, with `conversation` and
   `name`), `being` (another being, or somebody of the tribe, with `author` and

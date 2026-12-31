@@ -490,8 +490,9 @@ fn what_a_turn_says_is_told_while_it_runs_and_once() {
     ];
     ended[0].parts = 2;
     (ended[2].part, ended[2].parts) = (1, 2);
-    assert_eq!(write(&mut w, true, ended.clone()).new, 1);
-    let all = [&live[..], &["t-e0000000002:completed"]].concat();
+    assert_eq!(write(&mut w, true, ended.clone()).new, 3);
+    let named = ["d-e0000000003:answer", "d-e0000000005:answer"];
+    let all = [&live[..], &named, &["t-e0000000002:completed"]].concat();
     assert_eq!(told(&path), all);
     // A restart finds the same.
     let mut again = ok(Writer::new(&path, "100", "-1001:8"));
@@ -761,94 +762,128 @@ fn an_end_that_was_told_is_not_told_again_with_the_answer() {
     }
 }
 
-/// The end of a turn says which rows are its answer, whether they are there
-/// already or still to come; of one that only said how it goes, none. A row that
-/// an earlier release wrote says nothing of it, and stays as it is.
+/// What was said on the way and proves to be the answer is named once by its row
+/// that is there, in whatever pass that is known; an answer that was written as
+/// one names itself, and what only said how it goes is not named.
 #[test]
-fn the_end_of_a_turn_names_its_answer() {
-    let of = |id: &str, kind, text: &str, state| {
+fn the_row_that_proves_to_be_the_answer_is_named() {
+    let of = |n: u32, kind, text: &str, state| {
         let mut one = answer(&[], state);
-        (one.id, one.kind) = (daimon_core::ids::DeliveryId::new(id), kind);
+        (one.id, one.kind) = (
+            daimon_core::ids::DeliveryId::new(format!("d-e{n:010}")),
+            kind,
+        );
         one.text = text.into();
         one
     };
-    let (first, last) = ("d-e0000000004", "d-e0000000005");
     let (progress, said) = (DeliveryKind::Progress, DeliveryKind::Answer);
-    let on_its_way = || of(first, progress, "I look", published());
-    let words = |kind| of(last, kind, "World", published());
-    let apart = |state| of("d-e0000000006", said, "World", state);
-    for (case, ended, want, there) in [
+    let seen = |n, kind, text| of(n, kind, text, published());
+    let dismissed = DeliveryState::Resolved {
+        action: ResolveAction::Dismissed,
+    };
+    // what there was while it ran; how it ended; the rows named and the answers written
+    for (case, ran, ended, named, written) in [
         (
-            "still to come",
-            vec![on_its_way(), apart(DeliveryState::Pending)],
-            json!(["d-e0000000006"]),
-            false,
+            "its own row",
+            vec![seen(4, progress, "I look"), seen(5, progress, "World")],
+            vec![seen(4, progress, "I look"), seen(5, said, "World")],
+            vec![5],
+            vec![],
         ),
         (
-            "there since before",
-            vec![on_its_way(), words(said)],
-            json!([last]),
-            true,
+            "sent apart, and its words were there",
+            vec![seen(5, progress, "World")],
+            vec![seen(5, progress, "World"), seen(6, said, "World")],
+            vec![5],
+            vec![],
         ),
         (
-            "there, and sent apart",
-            vec![on_its_way(), words(progress), apart(published())],
-            json!(["d-e0000000006", last]),
-            true,
+            "sent apart, and its words were never there",
+            vec![],
+            vec![seen(5, progress, "World"), seen(6, said, "World")],
+            vec![],
+            vec![6],
+        ),
+        (
+            "two parts, one of them there",
+            vec![seen(5, progress, "World")],
+            vec![seen(5, said, "World"), seen(6, said, "and more")],
+            vec![5],
+            vec![6],
         ),
         (
             "it waits for another one",
-            vec![on_its_way(), words(progress)],
-            json!([]),
-            false,
+            vec![seen(5, progress, "World")],
+            vec![seen(5, progress, "World")],
+            vec![],
+            vec![],
+        ),
+        (
+            "nobody saw it",
+            vec![seen(5, progress, "World")],
+            vec![
+                seen(5, progress, "World"),
+                of(6, said, "World", dismissed.clone()),
+            ],
+            vec![],
+            vec![],
         ),
     ] {
         let dir = ok(tempfile::tempdir());
         let path = store(dir.path(), true);
-        let mut w = ok(Writer::new(&path, "100", "-1001:8"));
         let look = |deliveries, result| {
             let mut obs = observed(deliveries);
             obs.turns = vec![turn(2, false, result)];
             rows(&obs, "-1001:8", "e", "100", Timestamp(20))
         };
-        let runs = ended.iter().filter(|d| d.id.0 != "d-e0000000006");
-        let runs = runs.cloned().map(|mut d| {
-            d.kind = progress;
-            d
-        });
-        ok(w.write(&look(runs.collect(), None)));
+        let mut w = ok(Writer::new(&path, "100", "-1001:8"));
+        ok(w.write(&look(ran, None)));
+        // what is still to be acknowledged says nothing yet
+        let mut waits = ended.clone();
+        for d in waits
+            .iter_mut()
+            .filter(|d| d.kind == said && d.id.0 != "d-e0000000005")
+        {
+            d.state = DeliveryState::Pending;
+        }
+        ok(w.write(&look(waits, Some(completed()))));
         let ended = look(ended, Some(completed()));
         ok(w.write(&ended));
-        let docs = || {
+        let docs = || -> Vec<(String, String, Value)> {
             let conn = ok(Connection::open(&path));
-            let mut all = ok(conn.prepare("SELECT doc FROM integrator_stream ORDER BY seq"));
-            let all = ok(all.query_map([], |r| r.get::<_, String>(0)));
-            let all: Vec<Value> = all.map(|doc| ok(serde_json::from_str(&ok(doc)))).collect();
+            let mut all =
+                ok(conn.prepare("SELECT kind,source,doc FROM integrator_stream ORDER BY seq"));
+            let all = ok(all.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?))));
+            all.map(ok)
+                .map(|(kind, source, doc)| (kind, source, ok(serde_json::from_str(&doc))))
+                .collect()
+        };
+        let ids = |all: Vec<i32>| -> Vec<Value> {
             all.into_iter()
+                .map(|n| json!(format!("d-e{n:010}")))
+                .collect()
         };
-        let end = docs().find(|doc| doc["status"] == "completed");
-        assert_eq!(
-            end.map(|doc| doc["answer"].clone()),
-            Some(want.clone()),
-            "{case}"
-        );
-        let its = |doc: &Value| {
-            want.as_array()
-                .is_some_and(|all| all.contains(&doc["delivery"]))
-        };
-        assert_eq!(docs().filter(its).count(), usize::from(there), "{case}");
-        assert!(docs().all(|doc| doc["status"] != "running" || doc.get("answer").is_none()));
-        // One that an earlier release wrote.
-        let conn = ok(Connection::open(&path));
-        ok(conn.execute(
-            "UPDATE integrator_stream SET doc=json_remove(doc,'$.answer')",
-            [],
-        ));
-        let before: Vec<Value> = docs().collect();
+        let there = docs();
+        let status = there
+            .iter()
+            .filter(|(k, s, _)| k == "status" && s == "core_deliveries");
+        let status: Vec<_> = status.map(|(_, _, doc)| doc["answer"].clone()).collect();
+        assert_eq!(status, ids(named), "{case}");
+        let answers = there.iter().filter(|(_, _, doc)| doc["kind"] == "answer");
+        let answers: Vec<_> = answers.map(|(_, _, doc)| doc["delivery"].clone()).collect();
+        assert_eq!(answers, ids(written), "{case}");
+        // each one named is a reply that is there
+        for id in &status {
+            assert!(
+                there.iter().any(|(_, _, doc)| doc["delivery"] == *id),
+                "{case}"
+            );
+        }
+        // a restart says nothing more
         let mut again = ok(Writer::new(&path, "100", "-1001:8"));
         let done = ok(ok(again.write(&ended)).ok_or("waits"));
         assert_eq!((done.new, done.conflicting), (0, 0), "{case}");
-        assert!(docs().eq(before), "{case}");
+        assert_eq!(docs(), there, "{case}");
     }
 }
 
