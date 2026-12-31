@@ -34,6 +34,7 @@ mod queue;
 mod recall;
 mod restart;
 mod sessions;
+mod speaks;
 pub mod status_line;
 mod topic_goal;
 pub use topic_goal::GIVEN_AGAIN;

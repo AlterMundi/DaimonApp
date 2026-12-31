@@ -73,6 +73,8 @@ fn part(n: u64, turn: u64, original: u64, state: DeliveryState) -> Delivery {
         said: None,
         progress: None,
         quiet: false,
+        speaks_to: None,
+        cut: None,
     }
 }
 

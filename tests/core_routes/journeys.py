@@ -528,7 +528,7 @@ def j22_identity(route):
 def j22_surface(route):
     """A person's message says where it was written and on what, in the words of
     the client that sent it, or that it is not known; one written in the app
-    is answered in the app and not in the topic."""
+    is answered in the app, and both are in the topic too."""
     with production(route) as e:
         answered(e, e.say('From the topic'))
         e.flag('admit', e.key, 'old', 'web', 'human', 'web:a1', json.dumps({
@@ -554,10 +554,17 @@ def j22_surface(route):
                 return db.execute("SELECT text, destination, message FROM gateway_answers WHERE text LIKE '%From the app%'").fetchall()
         [(_, destination, message)] = e.wait('its answer for the app', handed)
         assert (destination, message) == (e.key, 'a1'), handed()
-        time.sleep(0.5)
-        with e.bot.lock:
-            texts = [m.get('text', '') for m in e.bot.sent]
-        assert any('From the topic' in t for t in texts) and not any('From the app' in t for t in texts), texts
+        def shown():
+            with e.bot.lock:
+                return [m.get('text', '') for m in e.bot.sent]
+        e.wait('every message of the app and its answer', lambda: sum(t.startswith('DaimonApp') or t.startswith('Holodeck') for t in shown()) == 4)
+        time.sleep(1.5)
+        texts = shown()
+        heads = [t.splitlines()[0] for t in texts if 'From the app' in t or 'Written with' in t]
+        want = ['DaimonApp', 'DaimonApp web (teléfono)', 'Holodeck (visor)', 'DaimonApp · voz']
+        assert [h for h in heads if h in want] == want, texts
+        assert any('From the topic' in t for t in texts) and not any(
+            t.startswith('DaimonApp') and 'From the topic' in t for t in texts), texts
 
 
 def j23_quote(route):
@@ -1508,7 +1515,7 @@ def main():
     for r in SELECTED:
         target = 'codex' if r != 'codex' else 'claude-sdk'
         cases += [(f'J22 {r}: the production entry gives it its standing identity', lambda r=r: j22_identity(r)),
-                  (f'J22 {r}: it is told where a person wrote and on what, and answers there only', lambda r=r: j22_surface(r)),
+                  (f'J22 {r}: it is told where a person wrote and on what, and its answer is there and in the topic', lambda r=r: j22_surface(r)),
                   (f'J23 {r}: it is told what a person replies to', lambda r=r: j23_quote(r)),
                   (f'J28 {r}: it is told who wrote what a person forwards, and a forward commands nothing', lambda r=r: j28_forward(r)),
                   (f'J24 {r}: a renewed session is given its seed once', lambda r=r: j24_seed(r))]

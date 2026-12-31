@@ -492,6 +492,7 @@ impl Core {
             conversation: conversation.0.clone(),
             message: None,
         });
+        let speaks_to = self.home_speaks_to(conversation);
         let oid = OriginalId::new(self.next_id("o"));
         self.put_original(Original {
             id: oid.clone(),
@@ -520,6 +521,7 @@ impl Core {
             envelope: None,
             commission: None,
             again: None,
+            speaks_to: Some(speaks_to),
             project: None,
         });
         self.emit(EventKind::OriginalReceived {

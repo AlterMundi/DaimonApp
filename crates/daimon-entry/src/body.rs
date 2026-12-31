@@ -107,6 +107,12 @@ fn paired(config: &Config) -> Option<Box<PairedHuman>> {
     }
 }
 
+/// What the paired human is called, if the owner said it.
+pub(crate) fn name_of_human(config: &Config) -> Option<String> {
+    let file = config.human_identity.as_ref()?;
+    described(file).ok()?.name
+}
+
 /// How a publication names the paired human: `human:CLIENT:ID`.
 pub(crate) fn references(config: &Config) -> Vec<String> {
     let human = paired(config).map(|human| human.identifiers);

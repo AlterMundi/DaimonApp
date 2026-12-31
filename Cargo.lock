@@ -408,6 +408,7 @@ dependencies = [
  "daimon-core",
  "daimon-engine-flag",
  "daimon-publication",
+ "daimon-telegram-text",
  "rusqlite",
  "rustix",
  "serde",
@@ -430,6 +431,13 @@ dependencies = [
  "sha2",
  "tempfile",
  "uuid",
+]
+
+[[package]]
+name = "daimon-telegram-text"
+version = "0.1.0"
+dependencies = [
+ "html-escape",
 ]
 
 [[package]]
@@ -2329,6 +2337,7 @@ dependencies = [
  "daimon-a2a",
  "daimon-engine-flag",
  "daimon-publication",
+ "daimon-telegram-text",
  "dotenvy",
  "flate2",
  "futures-util",

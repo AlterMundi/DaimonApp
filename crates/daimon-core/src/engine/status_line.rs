@@ -9,12 +9,12 @@
 //! progress message that way; the first text it completes takes the draft's
 //! place there. None of it is a delivery.
 
-use super::progress::{joined, message, stands};
+use super::progress::{MadeOf, joined, message, stands};
 use super::{Core, Timestamp};
 use crate::error::CoreError;
 use crate::ids::TurnId;
 use crate::model::{Delivery, DeliveryState, ReturnAddress, StatusLine, Surface, Turn};
-use crate::segment::ending;
+use crate::segment::{Cut, ending};
 
 /// Between the texts of a message.
 const GAP: &str = "\n\n";
@@ -35,6 +35,8 @@ pub struct StatusWrite {
     pub message: Option<String>,
     /// All it holds then; empty: it is deleted.
     pub text: String,
+    /// The texts it is made of.
+    pub made_of: MadeOf,
     /// It has the line then; if not, this takes it out.
     pub shows: bool,
 }
@@ -142,9 +144,9 @@ impl Core {
             .iter()
             .find(|d| at.is_some() && message(d) == at)
             .copied();
-        let mut text = match (first, at) {
+        let (mut text, mut made_of) = match (first, at) {
             (Some(first), Some(at)) => joined(&self.in_message(first, at)),
-            _ => String::new(),
+            _ => <(String, MadeOf)>::default(),
         };
         if shows {
             let writing = self.being_written(t, &said);
@@ -161,12 +163,22 @@ impl Core {
             let limit = surface.text_limit().unwrap_or(usize::MAX);
             let units = |s: &str| s.encode_utf16().count();
             let room = limit.saturating_sub(units(&text) + units(&line) + 2 * GAP.len());
-            let writing = writing.map(|w| ending(&w, room, "… "));
-            for piece in writing.iter().chain([&line]).filter(|p| !p.is_empty()) {
+            let writing = writing.map(|w| {
+                let end = ending(&w, room, "… ");
+                // Only its end: which marks are pairs is not known.
+                let cut = (end == w).then(Cut::default);
+                (end, cut)
+            });
+            for (piece, cut) in writing.into_iter().chain([(line, Some(Cut::default()))]) {
+                if piece.is_empty() {
+                    continue;
+                }
                 if !text.is_empty() {
                     text.push_str(GAP);
+                    made_of.push((text.len(), None));
                 }
-                text.push_str(piece);
+                text.push_str(&piece);
+                made_of.push((text.len(), cut));
             }
             if units(&text) > limit {
                 return None;
@@ -183,6 +195,7 @@ impl Core {
             },
             message: at.cloned(),
             text,
+            made_of,
             shows,
         })
     }
@@ -196,7 +209,7 @@ impl Core {
         let mut before: Vec<&Delivery> = said.to_vec();
         before.retain(|d| last.is_some() && d.said == last);
         before.dedup_by_key(|d| d.part);
-        let rest = draft.strip_prefix(&joined(&before)).unwrap_or(&draft);
+        let rest = draft.strip_prefix(&joined(&before).0).unwrap_or(&draft);
         let rest = rest.trim();
         (!rest.is_empty()).then(|| rest.to_string())
     }

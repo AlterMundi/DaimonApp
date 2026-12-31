@@ -2642,6 +2642,95 @@ stays there too, so the chat has it twice. Restart the relay from the same
 package before the new entry serves. Journey:
 `tests/core_journeys/j_progress.py`.
 
+### The format of a text in Telegram
+
+The core keeps what a daimon writes as it wrote it, in markdown: that is what the
+app, the history and the model read. The entry renders it when it sends it
+(`Format` in `crates/daimon-entry/src/telegram.rs`), as Telegram's HTML and with
+the renderer of the old engine, which both now take from
+`crates/daimon-telegram-text`: answers, notices, the progress message and its
+edits.
+
+- **Long texts.** The core cuts a text at 4,096 characters of its markdown, and
+  Telegram counts what is left once the marks are read, which is never more. As
+  it cuts, it writes with each part what the part cannot say of itself
+  (`segment::Cut` in `Delivery::cut`): the block of code it begins in, whether
+  one it leaves open ends later, and whether a line goes on through the cut. A
+  block goes on in the next message; a line that the cut goes through is shown in
+  both as it was written. Nothing is worked out of the parts afterwards. A part
+  of a record of before, or a draft that is shown only by its end, does not say
+  it, and goes as it was written. Every message is well formed by itself, and no
+  text of a progress message takes a mark of another as its own.
+- **Nothing that is read is lost** but the marks of a format that is shown. A
+  mark is one only in a pair, whole in its line; a block of code needs its last
+  line. `2**10`, `src/**/*.rs` or a block still being written stay as they are.
+- **A format that Telegram refuses** proves that nothing was published. The same
+  text goes once more as it was written: one message, nothing uncertain.
+- **What is read back by its words** when a person answers it (`/pending`,
+  `/status`) goes as it is.
+- **The relay** lets an edit through with `parse_mode` `HTML`. A relay of before
+  this refuses it, and nothing is changed by that: the entry makes its edits with
+  no format from there on, until it starts again. So restart the relay from the
+  same package.
+
+Journey: `tests/core_journeys/j_progress.py`, P20 and P21.
+
+### What is written in the app, in Telegram too
+
+A person with more than one client sees the whole conversation in each. What is
+written in Telegram and its answer reach the app by `app_stream`. The other way
+is `crates/daimon-entry/src/copies.rs`: what the paired person writes in the app
+to this conversation, and what is answered there, is once in its Telegram topic,
+under who wrote it and from which client, as the door recorded it. The answer is
+under that message.
+
+- **What.** The message and its files; the final answer and its files; the
+  core's own notices about either, and about the conversation itself (its goal, a
+  Stop), which the core says only where a person wrote last. An answer is copied
+  by where it went, so one that a worker's end opened is too. Not a text written on the way to an
+  answer, nothing for one person alone and no answer to a command. Of a
+  recording, its words.
+- **Whose.** A message is the paired person's by the identifier they have on its
+  client, and `Core::wrote_paired` is the one that says so: the same identifier
+  on another client may be somebody else. Whom an answer speaks to is decided
+  where it is made and written with it (`speaks_to` of the delivery): `paired`,
+  `another` or `unknown`. It is of the messages it answers; of a goal's step,
+  fixed as the step begins, that of the turn before it, which its late texts
+  keep; and of a notice about the conversation, or a message of the core to it,
+  that of the message which gives it its place. Only `paired` is copied. A record
+  of an earlier release does not say it, so it is not copied; an earlier release
+  reads a record that does.
+- **When.** Once our side published it for the app (`Core::given`), whether or
+  not a device fetched it: with the app closed, Telegram has it. That is no proof
+  of receipt: an uncertain delivery counts too, which the app may not have. A
+  late text that a
+  Stop or a pause holds has no copy until it is released.
+- **As they wrote it.** Under a heading in bold, their words go with no format
+  read in them. Only the lines that the door wrote before them, of where they
+  marked a picture, are not shown: their length is in the original's envelope.
+- **A copy is no record of the core.** It is no original, no delivery and no
+  obligation: it starts, answers and closes nothing, and no turn waits for it.
+- **Where.** The topic of the conversation that owns the turn, whichever window
+  of the app it was written in.
+- **How.** By the send loop, as an answer: the same format, pacing, budget and
+  rate limit, without a sound. A message goes before what answers it. One that
+  cannot be marked or is held takes no turn and holds nothing else.
+- **Once.** `copies.json`, in the entry's directory, has the id of each one owed
+  and marks before each write how far in it the write goes, with the heading it
+  has. A restart, or an answer that was lost, counts as sent and goes on from
+  there. Only what is proven not sent is owed, for a day.
+- **From here on.** The first start copies no history. After a release that knows
+  nothing of this served, it begins again from there: what was copied is not sent
+  again, and what was missed is not told late. An earlier release does not read
+  the file, so a way back needs nothing.
+- **Kept.** Ids only, 256 at most. The bytes of a file stay where they were.
+
+When Telegram deliveries go through the shared outbox (#2151), these go with
+them: they are one more thing for that change to take over.
+
+Journeys: `tests/core_journeys/j_copies.py`, X of `j_rewrite_entry.py`, and J22
+of `tests/core_routes/journeys.py`.
+
 ## Requests across engines (`src/ledger.rs`)
 
 - **Old asks new** (the Integradora asks #Rewrite): the old engine registers

@@ -48,6 +48,7 @@ mod app_home;
 mod binding;
 mod body;
 mod commands;
+mod copies;
 mod crossing;
 mod deliveries;
 mod direction;
@@ -1446,6 +1447,9 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
     };
     let conv = ConversationId::new(&config.conversation.id);
     pause::before_serving(&mut core, Timestamp::now(), &conv, &flag);
+    // Before this process says in the ready file that it serves.
+    let mut copies =
+        (config.telegram.is_some()).then(|| copies::Copies::open(&config, core.sequence()));
     let mut host = Host::new(core, Box::new(launcher), Box::new(SystemClock));
     let handle = host.handle();
     let config = Arc::new(config);
@@ -1473,8 +1477,8 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
         std::thread::spawn(move || {
             // Never ahead of a Stop the journal held at start.
             gate.wait();
-            if config.telegram.is_some() {
-                telegram::run(&handle, &config, &flag, &settings);
+            if let Some(copies) = copies.take() {
+                telegram::run(&handle, &config, &flag, &settings, copies);
             } else {
                 app_home::run(&handle, &config, &flag, &settings);
             }

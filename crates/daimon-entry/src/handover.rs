@@ -386,6 +386,8 @@ pub(crate) fn notices(
             said: None,
             progress: None,
             quiet: false,
+            speaks_to: None,
+            cut: None,
         })
         .collect()
 }

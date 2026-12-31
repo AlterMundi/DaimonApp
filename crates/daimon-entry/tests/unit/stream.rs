@@ -341,6 +341,8 @@ fn answer(
         said: None,
         progress: None,
         quiet: false,
+        speaks_to: None,
+        cut: None,
     }
 }
 

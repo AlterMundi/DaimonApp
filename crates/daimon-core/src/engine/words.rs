@@ -146,10 +146,10 @@ impl Core {
             .filter(|p| authorized(p, &o.audience))
             .any(|p| {
                 let texts = surface_texts(o.return_address.surface, &p.text);
-                if texts.iter().all(|t| t.trim().is_empty()) {
+                if texts.iter().all(|(t, _)| t.trim().is_empty()) {
                     return false;
                 }
-                match before.iter().position(|m| *m == texts) {
+                match (before.iter()).position(|m| m.iter().eq(texts.iter().map(|(t, _)| t))) {
                     Some(i) => {
                         before.remove(i);
                         false
@@ -276,13 +276,14 @@ impl Core {
                 && !first.is_some_and(|o| self.steered(tid, o)))
             .then_some(ProgressText::Stands);
             let texts = surface_texts(to.surface, &text);
-            if texts.iter().all(|t| t.trim().is_empty()) {
+            if texts.iter().all(|(t, _)| t.trim().is_empty()) {
                 continue;
             }
             let to = To {
                 address: &to,
                 audience: &audience,
                 covers: &covers,
+                whom: self.speaks_to(&covers),
             };
             self.deliver_message(&by, &to, number, texts, progress.as_ref());
         }
@@ -309,6 +310,7 @@ impl Core {
                 address: &to,
                 audience: &audience,
                 covers: &covers,
+                whom: self.speaks_to(&covers),
             };
             self.system_notice(Some(tid), &to, NO_WORDS.into());
         }

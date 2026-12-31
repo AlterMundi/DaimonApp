@@ -509,6 +509,112 @@ fn late_text_of_a_goal_continuation_goes_where_it_answers() {
     }
 }
 
+/// Review of #2158: whom a goal's step speaks to is fixed as it begins, and
+/// its answer and its late text both keep it, whoever writes meanwhile. The
+/// paired person has another identifier on each client, and somebody else has
+/// theirs of one on the other.
+#[test]
+fn a_goal_continuation_speaks_to_whom_it_began_for() {
+    use daimon_core::contract::{BaseContext, ClientIdentifier, PairedHuman};
+    use daimon_core::model::SpeaksTo;
+    let person = |id: &str| Author::Human {
+        id: daimon_core::ids::HumanId::new(id),
+    };
+    let app = person("person@example.org");
+    for (first, then, speaks_to) in [
+        (
+            (Surface::Web, &app),
+            (Surface::Telegram, "200"),
+            SpeaksTo::Paired,
+        ),
+        (
+            (Surface::Web, &app),
+            (Surface::Web, "100"),
+            SpeaksTo::Paired,
+        ),
+        (
+            (Surface::Web, &person("200")),
+            (Surface::Telegram, "100"),
+            SpeaksTo::Another,
+        ),
+        (
+            (Surface::Web, &person("100")),
+            (Surface::Web, "person@example.org"),
+            SpeaksTo::Another,
+        ),
+    ] {
+        let mut config = common::config();
+        let ids = [("telegram", "100"), ("web", "person@example.org")];
+        config.adapter.base_context = Some(BaseContext {
+            human: Some(Box::new(PairedHuman {
+                name: Some("Person".into()),
+                identifiers: ids
+                    .map(|(client, id)| ClientIdentifier {
+                        client: client.into(),
+                        id: id.into(),
+                    })
+                    .to_vec(),
+            })),
+            ..BaseContext::default()
+        });
+        let mut s = Sim::with(
+            config,
+            daimon_core::Store::memory().unwrap(),
+            common::caps(),
+        );
+        let sid = s.conversation("c1", "alpha");
+        let say = |s: &mut Sim, text: &str, surface: Surface, by: &Author| {
+            s.say_as(
+                "c1",
+                text,
+                surface,
+                InputKind::Text,
+                by.clone(),
+                Audience::Everyone,
+            )
+        };
+        say(&mut s, "start", first.0, first.1);
+        s.serve(&sid, "started");
+        // One that no person asked for changes nothing.
+        let module = Author::Module {
+            name: "alerts".into(),
+        };
+        say(&mut s, "an alert", Surface::Internal, &module);
+        s.serve(&sid, "seen");
+        let t = s.t();
+        s.core
+            .set_goal(t, &c("c1"), "finish it".into(), first.1.clone())
+            .unwrap();
+        let goal_revision = s.obs().goals[0].revision;
+        let request = RequestId::new("r");
+        s.event(
+            &sid,
+            AdapterEvent::ContinuationRequest {
+                request,
+                goal_revision,
+            },
+        );
+        let Some(Request::Continuation {
+            decision: ContinuationDecision::Continue { turn, .. },
+            ..
+        }) = s.take_request(&sid, |r| matches!(r, Request::Continuation { .. }))
+        else {
+            panic!("not continued");
+        };
+        s.complete(&sid, &turn, "left it running");
+        // Somebody else's message, before its late text.
+        say(&mut s, "meanwhile", then.0, &person(then.1));
+        late(&mut s, &sid, "l1", Some(&turn), "the report");
+        let of = |text: &str| {
+            let d = s.core.deliveries().find(|d| d.text == text).unwrap();
+            (d.destination.surface, d.speaks_to)
+        };
+        for text in ["started", "left it running", "the report"] {
+            assert_eq!(of(text), (first.0, Some(speaks_to)), "{text}");
+        }
+    }
+}
+
 #[test]
 fn two_private_destinations_never_share_a_turn() {
     // Two private destinations of one person never share a turn any more
@@ -622,9 +728,21 @@ fn late_text_waits_while_the_conversation_is_stopped() {
     late(&mut s, &sid, "l1", Some(&turn), "the report");
     s.advance(60_000);
     assert!(!texts(&s).contains(&"the report".to_string()));
+    // Nor is it done for whoever shows it elsewhere, before or after.
+    let given = |s: &Sim| {
+        let d = (s.core.deliveries()).find(|d| d.text == "the report");
+        s.core.given(d.unwrap())
+    };
+    assert!(!given(&s));
     let t = s.t();
     s.core.resume(t, &c("c1")).unwrap();
     assert!(texts(&s).contains(&"the report".to_string()));
+    assert!(!given(&s), "released, and not handed over");
+    publish(&mut s);
+    assert!(given(&s));
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    assert!(!given(&s));
 }
 
 #[test]

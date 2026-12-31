@@ -307,8 +307,10 @@ impl Core {
         }
     }
 
-    /// Whether the paired person wrote or forwarded it.
-    pub(crate) fn wrote_paired(&self, o: &Original) -> bool {
+    /// Whether the paired person wrote or forwarded it: the one answer to that,
+    /// by the identifier they have on its client.
+    #[must_use]
+    pub fn wrote_paired(&self, o: &Original) -> bool {
         let Author::Human { id } = &o.author else {
             return false;
         };

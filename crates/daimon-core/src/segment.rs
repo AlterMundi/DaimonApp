@@ -4,6 +4,102 @@
 //! before anything is posted, so each part has its own receipt and a
 //! restart neither reposts a published part nor loses an unposted one.
 
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// A part of a text, and how it stands in it.
+pub type Piece = (String, Cut);
+
+/// What a part of a long text cannot say of itself, for a surface that shows
+/// the text's markdown: written by whoever cuts it, as it is cut. The default
+/// is a whole text.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Cut {
+    /// The line that opened the block of code it begins in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block: Option<String>,
+    /// How many backticks the longest line has that may close a block after
+    /// it: one that is open where it ends goes on, if this is enough.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub closes: usize,
+    /// Its first line began in the part before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub begun: bool,
+    /// Its last line goes on in the part after.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub goes_on: bool,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// The backticks of a line that begins or ends a block of code, and what it
+/// says after them: one word (the language), or nothing. As the renderer has
+/// it (`fence` in `daimon-telegram-text`, which knows nothing of the core); a
+/// test of the entry holds them together.
+fn fence(line: &str) -> Option<(usize, &str)> {
+    let line = line.trim();
+    let info = line.trim_start_matches('`');
+    let ticks = line.len() - info.len();
+    let info = info.trim_start();
+    let one = !info.contains(|c: char| c == '`' || c.is_whitespace());
+    (ticks >= 3 && one).then_some((ticks, info))
+}
+
+/// [`segments`], each with how it stands in `text`. A line that a cut goes
+/// through opens and closes nothing.
+#[must_use]
+pub fn pieces(text: &str, limit: usize) -> Vec<Piece> {
+    let parts = segments(text, limit);
+    let mut lines: Vec<(usize, Option<(usize, &str)>)> = Vec::new();
+    let mut from = 0;
+    let mut cuts: Vec<usize> = Vec::new();
+    for part in &parts {
+        cuts.push(from);
+        from += part.len();
+    }
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        let end = at + line.len();
+        let whole = !cuts.iter().any(|c| at < *c && *c < end);
+        lines.push((at, fence(line).filter(|_| whole)));
+        at = end;
+    }
+    // The longest that closes from each line on.
+    let mut closes = vec![0; lines.len() + 1];
+    for (n, (_, fence)) in lines.iter().enumerate().rev() {
+        let own = fence.filter(|(_, info)| info.is_empty());
+        closes[n] = closes[n + 1].max(own.map_or(0, |(ticks, _)| ticks));
+    }
+    let mut out: Vec<Piece> = Vec::new();
+    let mut open: Option<(usize, &str)> = None;
+    let mut n = 0;
+    for (part, from) in parts.into_iter().zip(cuts) {
+        while let Some((_, fence)) = lines.get(n).filter(|(at, _)| *at < from) {
+            n += 1;
+            open = match (open, fence) {
+                (Some((ticks, _)), Some((t, ""))) if *t >= ticks => None,
+                (None, Some((ticks, info))) if closes[n] >= *ticks => Some((*ticks, info)),
+                (open, _) => open,
+            };
+        }
+        let begun = lines.get(n).map_or(at, |(at, _)| *at) != from;
+        if let Some((_, before)) = out.last_mut() {
+            (before.closes, before.goes_on) = (closes[n], begun);
+        }
+        let block = open.map(|(ticks, info)| format!("{}{info}", "`".repeat(ticks)));
+        let cut = Cut {
+            block,
+            begun,
+            ..Cut::default()
+        };
+        out.push((part, cut));
+    }
+    out
+}
+
 /// A character that belongs to the one before it (a combining mark, a
 /// variation selector, a skin tone, a tag or a joiner): never the first
 /// character of a part.
@@ -164,6 +260,37 @@ mod tests {
             );
         }
         assert!(parts.iter().all(|p| units(p) <= 4_095));
+    }
+
+    #[test]
+    fn a_part_says_what_the_cut_left_open() {
+        let text = "ab\n```rs\nlet a = 1;\nlet b;\n```\nand then the end";
+        let parts = pieces(text, 24);
+        let said: Vec<_> = (parts.iter())
+            .map(|(t, c)| (t.as_str(), c.block.as_deref(), c.closes, c.begun, c.goes_on))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                ("ab\n```rs\nlet a = 1;\n", None, 3, false, false),
+                ("let b;\n```\nand then the ", Some("```rs"), 0, false, true),
+                ("end", None, 0, true, false),
+            ]
+        );
+        // A block that never ends is none, and a whole text says nothing.
+        assert!(
+            pieces("```\naaaa\nbbbb\ncccc", 9)
+                .iter()
+                .all(|(_, c)| c.block.is_none())
+        );
+        assert_eq!(
+            pieces("```\nx", 99),
+            [("```\nx".to_string(), Cut::default())]
+        );
+        assert_eq!(
+            serde_json::to_string(&Cut::default()).ok().as_deref(),
+            Some("{}")
+        );
     }
 
     #[test]

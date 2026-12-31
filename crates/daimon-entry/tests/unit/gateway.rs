@@ -34,6 +34,8 @@ fn the_gateway_gets_the_core_delivery_id_and_its_app_address() {
         said: None,
         progress: None,
         quiet: false,
+        speaks_to: None,
+        cut: None,
     };
     let g = handed(&config, &d, None);
     assert_eq!(
@@ -299,6 +301,8 @@ fn a_file_is_handed_as_a_file() {
         said: None,
         progress: None,
         quiet: false,
+        speaks_to: None,
+        cut: None,
     };
     let g = handed(&config, &d, None);
     assert_eq!(g.text, "", "no file name pretends to be the file");
