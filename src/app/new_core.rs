@@ -532,120 +532,93 @@ pub(super) fn answer_in_app(
 /// topic is being opened.
 const OPENING_SAID_MS: u64 = 10 * 60 * 1_000;
 
-/// The messages that come together to a conversation where nobody answers have
-/// one answer.
-const STAYS_SAID_MS: u64 = 60 * 1_000;
-
 /// What a person reads in a conversation that stays with the old engine: that
-/// nobody answers there, what becomes of what they sent, and where to go on. It
-/// promises nothing. `engine`: the old engine serves, and could not go on here.
+/// nobody answers there, what becomes of what they sent, and where to go on: in
+/// the one that serves it now, by its title, or in another of theirs, with none
+/// named. `engine`: the old engine serves, and could not go on here.
 pub(super) fn stays_text(shared: &AppShared, stays: Stays, stop: bool, engine: bool) -> String {
     let spanish = super::silence::spanish(shared);
-    let title = |new: SessionKey| {
-        let session = shared.store.get_session(new).ok().flatten();
-        session
+    let place = match stays {
+        Stays::In(new) => (shared.store.get_session(new).ok().flatten())
             .and_then(|s| s.session_title)
-            .filter(|t| !t.trim().is_empty())
+            .filter(|t| !t.trim().is_empty()),
+        Stays::Nowhere => None,
     };
     let read = if spanish {
         "Lo que se habló acá se puede seguir leyendo."
     } else {
         "What was said here can still be read."
     };
-    match (stays, spanish) {
-        (Stays::In(new), true) => {
-            let Some(place) = title(new).map(|t| format!("«{t}»")) else {
-                return if stop {
-                    format!("Acá no hay nada en marcha: esta conversación sigue en otra. {read}")
-                } else {
-                    format!(
-                        "En esta conversación ya no contesta nadie: sigue en otra, que no puedo nombrar. Tu mensaje queda guardado acá, pero no se entrega solo ni se va a contestar después. {read} Si no la encontrás en tu lista, abrí una conversación nueva y escribilo ahí."
-                    )
-                };
-            };
-            if stop {
-                format!("Acá no hay nada en marcha: esta conversación sigue en {place}. {read}")
-            } else {
-                format!(
-                    "En esta conversación ya no contesta nadie: sigue en {place}. Tu mensaje queda guardado acá, pero no se entrega solo ni se va a contestar después. Si querés una respuesta, escribilo en {place}. {read}"
-                )
-            }
+    match (place, spanish) {
+        (Some(place), true) if stop => {
+            format!("Acá no hay nada en marcha: esta conversación sigue en «{place}». {read}")
         }
-        (Stays::In(new), false) => {
-            let Some(place) = title(new).map(|t| format!("“{t}”")) else {
-                return if stop {
-                    format!(
-                        "Nothing is running here: this conversation goes on in another one. {read}"
-                    )
-                } else {
-                    format!(
-                        "Nobody answers in this conversation any more: it goes on in another one, which I cannot name. Your message is kept here, but it is not delivered by itself and will not be answered later. {read} If you do not find it in your list, open a new conversation and write it there."
-                    )
-                };
-            };
-            if stop {
-                format!("Nothing is running here: this conversation goes on in {place}. {read}")
-            } else {
-                format!(
-                    "Nobody answers in this conversation any more: it goes on in {place}. Your message is kept here, but it is not delivered by itself and will not be answered later. If you want an answer, write it in {place}. {read}"
-                )
-            }
+        (Some(place), false) if stop => {
+            format!("Nothing is running here: this conversation goes on in “{place}”. {read}")
         }
-        (Stays::Nowhere, true) if engine => {
+        (Some(place), true) => {
             format!(
-                "Tu mensaje quedó guardado, pero esta conversación no pudo seguir: su sesión anterior no está disponible. No es seguro que se pueda recuperar. {read} Para seguir ahora, abrí una conversación nueva."
+                "En esta conversación ya no contesta nadie: sigue en «{place}». Tu mensaje queda guardado acá, pero no se entrega solo ni se va a contestar después. Si querés una respuesta, escribilo en «{place}». {read}"
             )
         }
-        (Stays::Nowhere, false) if engine => {
+        (Some(place), false) => {
             format!(
-                "Your message is kept, but this conversation could not go on: its earlier session is not available. It is not certain that it can be recovered. {read} To go on now, open a new conversation."
+                "Nobody answers in this conversation any more: it goes on in “{place}”. Your message is kept here, but it is not delivered by itself and will not be answered later. If you want an answer, write it in “{place}”. {read}"
             )
         }
-        (Stays::Nowhere, true) if stop => {
+        (None, true) if engine && stays == Stays::Nowhere => {
+            format!(
+                "Tu mensaje quedó guardado, pero esta conversación no pudo seguir: su sesión anterior no está disponible. No es seguro que se pueda recuperar. {read} Para seguir ahora, escribí en otra de tus conversaciones."
+            )
+        }
+        (None, false) if engine && stays == Stays::Nowhere => {
+            format!(
+                "Your message is kept, but this conversation could not go on: its earlier session is not available. It is not certain that it can be recovered. {read} To go on now, write in another of your conversations."
+            )
+        }
+        (None, true) if stop => {
             format!(
                 "Acá no hay nada en marcha, y en esta conversación ya no contesta nadie. {read}"
             )
         }
-        (Stays::Nowhere, false) if stop => {
+        (None, false) if stop => {
             format!(
                 "Nothing is running here, and nobody answers in this conversation any more. {read}"
             )
         }
-        (Stays::Nowhere, true) => {
+        (None, true) => {
             format!(
-                "En esta conversación ya no contesta nadie. Tu mensaje queda guardado acá, pero no se entrega solo ni se va a contestar después. {read} Para seguir, abrí una conversación nueva y escribilo ahí."
+                "En esta conversación ya no contesta nadie. Tu mensaje queda guardado acá, pero no se entrega solo ni se va a contestar después. {read} Para seguir, escribilo en otra de tus conversaciones."
             )
         }
-        (Stays::Nowhere, false) => {
+        (None, false) => {
             format!(
-                "Nobody answers in this conversation any more. Your message is kept here, but it is not delivered by itself and will not be answered later. {read} To go on, open a new conversation and write it there."
+                "Nobody answers in this conversation any more. Your message is kept here, but it is not delivered by itself and will not be answered later. {read} To go on, write it in another of your conversations."
             )
         }
     }
 }
 
-/// What a person sent, at one address, to a conversation that stays with this
-/// engine switched off, and is to be told of.
+/// One thing that a person sent to a conversation that stays with this engine
+/// switched off, and what they are to be told of it.
 pub(super) struct Untold {
-    /// What they are told; none where they were a moment ago.
-    pub(super) text: Option<String>,
-    /// The answer's id, and the message it answers.
+    pub(super) text: String,
+    /// The answer's id: of this message, whoever tells it and whenever.
     pub(super) id: String,
+    /// Where they sent it.
+    pub(super) address: String,
     client: Option<String>,
-    seqs: Vec<u64>,
-    /// When they were told, if they were.
-    told_at: u64,
+    seq: u64,
 }
 
-/// What they are to be told there of all that came at `address` until `before`:
-/// of a Stop, its own answer. Closed with [`close_told`] once they were, and
-/// never before. `None`: it is not one that stays.
+/// What they are to be told of each of these: of a Stop, its own answer. Closed
+/// with [`close_told`] once they were, and never before. `None`: it is not one
+/// that stays.
 pub(super) fn untold(
     shared: &AppShared,
     k: SessionKey,
     human: i64,
-    address: &str,
-    before: u64,
+    which: impl Fn(&daimon_engine_flag::JournalEntry) -> bool,
 ) -> Result<Option<Vec<Untold>>> {
     let flag = &shared.engine_flag;
     // The general is where the being is: it does not stay.
@@ -657,59 +630,39 @@ pub(super) fn untold(
         return Ok(None);
     };
     let mut waits = flag.untold(k, human)?;
-    waits.retain(|e| e.address() == address && e.at <= before);
-    let (stops, rest): (Vec<_>, Vec<_>) = waits.into_iter().partition(|e| e.is_stop());
-    let mut all = Vec::new();
-    for (sent, stop) in [(rest, false), (stops, true)] {
-        let Some(last) = sent.last() else {
-            continue;
-        };
-        let told = flag.last_told(k, human, address)?.filter(|at| {
-            let since = |e: &daimon_engine_flag::JournalEntry| e.at.saturating_sub(*at);
-            !stop && sent.iter().all(|e| since(e) < STAYS_SAID_MS)
-        });
+    waits.retain(which);
+    let one = |e: daimon_engine_flag::JournalEntry| {
         let field = |v: &Value| v.as_str().map(str::to_owned);
-        let client =
-            field(&last.payload["return"]["message"]).or_else(|| field(&last.payload["client_id"]));
-        all.push(Untold {
-            text: (told.is_none()).then(|| stays_text(shared, stays, stop, false)),
-            id: format!("stays-{}", last.seq),
-            client,
-            seqs: sent.iter().map(|e| e.seq).collect(),
-            told_at: told.unwrap_or_else(crate::engine_flag::now),
-        });
-    }
-    Ok(Some(all))
+        Untold {
+            text: stays_text(shared, stays, e.is_stop(), false),
+            id: format!("stays-{}", e.seq),
+            address: e.address(),
+            client: field(&e.payload["return"]["message"])
+                .or_else(|| field(&e.payload["client_id"])),
+            seq: e.seq,
+        }
+    };
+    Ok(Some(waits.into_iter().map(one).collect()))
 }
 
-/// Closes what they were told of. A failure is only logged: the next pass
-/// tells them again and closes it (`tell_those_that_stay`).
-pub(super) fn close_told(shared: &AppShared, k: SessionKey, human: i64, of: &Untold) {
-    if let Err(error) = shared
-        .engine_flag
-        .close_told(k, human, &of.seqs, of.told_at)
-    {
+/// Closes what they were told of, at the address where it was shown. A failure
+/// is only logged: a later pass closes it (`tell_those_that_stay`).
+pub(super) fn close_told(shared: &AppShared, k: SessionKey, human: i64, of: &Untold, shown: &str) {
+    if let Err(error) = shared.engine_flag.close_told(k, human, of.seq, shown) {
         tracing::warn!("What they were told of is not closed yet: {error:#}");
     }
 }
 
-/// Tells them in the app, at the conversation they wrote in: once, also when a
-/// cut came before it was closed.
-pub(super) fn tell_in_app(
-    app: &App,
-    k: SessionKey,
-    human: i64,
-    address: &str,
-    of: &Untold,
-) -> Result<()> {
-    if let Some(text) = &of.text
-        && !said_in_app(app, k, &of.id)?
-    {
-        let at = address.strip_prefix("web:").filter(|at| !at.is_empty());
+/// Tells them in the app, at the conversation of it they wrote in, else at its
+/// general: once, also when a cut came before it was closed.
+pub(super) fn tell_in_app(app: &App, k: SessionKey, human: i64, of: &Untold) -> Result<()> {
+    let place = of.address.strip_prefix("web:").unwrap_or_default();
+    if !said_in_app(app, k, &of.id)? {
+        let at = (!place.is_empty()).then_some(place);
         let (key, client) = (crate::engine_flag::key(k), of.client.as_deref());
-        answer_at(app, &of.id, &key, at, client, text.clone())?;
+        answer_at(app, &of.id, &key, at, client, of.text.clone())?;
     }
-    close_told(&app.shared, k, human, of);
+    close_told(&app.shared, k, human, of, &format!("web:{place}"));
     Ok(())
 }
 
@@ -821,17 +774,15 @@ pub(super) fn say_asleep(app: &App, k: SessionKey, client: &str, at: Option<Sess
 /// Tells who wrote `client` in the app to a conversation that stays, at the
 /// place they wrote it in. False: it does not stay.
 fn tells_in_app(app: &App, k: SessionKey, human: i64, client: &str) -> Result<bool> {
-    let sent = app.shared.engine_flag.untold(k, human)?;
-    let one = sent.iter().rfind(|e| {
+    let Some(all) = untold(&app.shared, k, human, |e| {
         let p = &e.payload;
         p["return"]["message"] == client || p["client_id"] == client
-    });
-    let address = one.map_or("web:".into(), daimon_engine_flag::JournalEntry::address);
-    let Some(all) = untold(&app.shared, k, human, &address, u64::MAX)? else {
+    })?
+    else {
         return Ok(false);
     };
     for of in &all {
-        tell_in_app(app, k, human, &address, of)?;
+        tell_in_app(app, k, human, of)?;
     }
     Ok(true)
 }

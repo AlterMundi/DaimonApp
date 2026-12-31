@@ -184,9 +184,9 @@ V55. what moves it is cut once its goal is off, before the flip and after it, al
     openers are then of an earlier release: the goal is back as it was, or is told once.
 V56. with the old engine off, one that goes on in another (`goes_on`) and one that stays as text
     and goes on nowhere: its person reads that nobody answers there, what becomes of what they wrote
-    and where to write, once, and a Stop has its answer. Whoever commissions something to them reads the
-    same, and it is blocked. Nobody is woken, nothing waits, and the one it goes on in opens. The old
-    engine on again runs nothing of what was written, and answers what comes then.
+    and where to write, once for each message, and a Stop has its answer. The other one is named once
+    it is open, and not before. Whoever commissions something to them reads the same, and it is
+    blocked. Nobody is woken, and nothing waits. The old engine on again runs nothing of what was written, and answers what comes then.
 V57. an earlier session left a goal that did not end: at the message that moves it, its person is told
     of that goal once, as one that is not set, and the Topic is told too. Nothing is taken off or set.
 
@@ -2583,22 +2583,24 @@ def v56():
         for thread in (60, 62):
             x.j.admit('Are you there?', topic=thread)
             wait('its person is told', lambda t=thread: nobody(t), 60)
-            x.j.admit('And now?', topic=thread)
             x.j.admit('/stop', topic=thread)
             wait('its Stop is answered', lambda t=thread: gateway(x, t, 'Nothing is running here'), 60)
-        roses, grass = commissions(x, h, ('Garden', 'roses'), ('Meadow', 'grass'))
-        wait('each is blocked', lambda: [stands(x, c) for c in (roses, grass)] == ['blocked'] * 2, 300)
         x.j.admit('Which word? [fixture:reply=the word is tamarind]', topic=61)
         wait('the one it goes on in opens', lambda: posts(x, 61, 'the word is tamarind'), 200)
+        for thread in (60, 62):
+            x.j.admit('And now?', topic=thread)
+            wait('its person is told again', lambda t=thread: len(nobody(t)) == 2, 60)
+        roses, grass = commissions(x, h, ('Garden', 'roses'), ('Meadow', 'grass'))
+        wait('each is blocked', lambda: [stands(x, c) for c in (roses, grass)] == ['blocked'] * 2, 300)
         time.sleep(15)
         kept_ = lambda t: [d for d, in sql_read(x.store, f"SELECT count(*) FROM told WHERE conversation = '{key(x.chat, t)}'")]  # noqa: E731
         why = [' '.join(b['text'] for _, b in events_of(x, c)) for c in (roses, grass)]
         everything = lambda t: ' '.join(gateway(x, t, ''))  # noqa: E731
-        asleep = {'told': [len(nobody(t)) for t in (60, 62)], 'where': ['write it in “Orchard”' in nobody(60)[0], 'open a new conversation' in nobody(62)[0]],
+        asleep = {'told': [len(nobody(t)) for t in (60, 62)], 'where': [['write it in “Orchard”' in told for told in nobody(t)] + ['another of your conversations' in told for told in nobody(t)] for t in (60, 62)],
                   'promises': [w for t in (60, 62) for w in ('I am opening', 'when it opens', 'moved by hand') if w in everything(t)], 'opener': [posts(x, t) for t in (60, 62)],
-                  'asked': [f'{key(x.chat, 61)}' in why[0] or 'topic 61' in why[0], 'does not go on in another one' in why[1]], 'kept': [kept_(t) for t in (60, 62)], 'waits': [untaken(x, t) for t in (60, 62)],
+                  'asked': [f'{key(x.chat, 61)}' in why[0] or 'topic 61' in why[0], 'Nobody answers for it in another one now' in why[1]], 'kept': [kept_(t) for t in (60, 62)], 'waits': [untaken(x, t) for t in (60, 62)],
                   'moves': [events(x, t) for t in (60, 62)], 'woken': woken(x), 'alerts': h.told(), 'old_turns': turns(x, since)}
-        assert asleep == {'told': [1, 1], 'where': [True, True], 'promises': [], 'opener': [[], []], 'asked': [True, True], 'kept': [[3], [3]], 'waits': [[], []], 'moves': [[], []], 'woken': [], 'alerts': [], 'old_turns': 0}, (asleep, why, everything(60), everything(62))
+        assert asleep == {'told': [2, 2], 'where': [[False, True, True, False], [False, False, True, True]], 'promises': [], 'opener': [[], []], 'asked': [True, True], 'kept': [[3], [3]], 'waits': [[], []], 'moves': [[], []], 'woken': [], 'alerts': [], 'old_turns': 0}, (asleep, why, everything(60), everything(62))
         for word, commission in (('roses', roses), ('grass', grass)):
             x.say(f'No need of commission {commission}, which is still open [fixture:report=declined:not needed]')
             wait(f'the {word} is withdrawn', lambda c=commission: obligation(x, c)[0][1] == 'withdrawn', 60)

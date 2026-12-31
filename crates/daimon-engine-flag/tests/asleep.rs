@@ -403,23 +403,20 @@ fn what_a_person_was_told_nobody_answers_is_kept_and_no_engine_takes_it() {
     };
     let ids = |all: Vec<JournalEntry>| all.into_iter().map(|e| e.dedup).collect::<Vec<_>>();
 
-    // The ones that they were told of, and no other; at the moment they were.
+    // How many of these it closes.
+    let close = |s: &mut FlagStore, key: &ConversationKey, seqs: &[u64], now| {
+        let closed = |seq: &&u64| s.close_told(key, 1, **seq, "telegram", now).unwrap();
+        seqs.iter().filter(closed).count()
+    };
+
+    // The ones that they were told of, and no other.
     let (mut s, garden, _) = asleep();
     let one = write(&mut s, &garden, "one", human, &said(1, "hi"));
     let order = write(&mut s, &garden, "stop", control, &stop);
     write(&mut s, &garden, "later", human, &said(1, "and this"));
-    assert_eq!(s.close_told(&garden, 1, &[order], TOLD, TOLD).unwrap(), 1);
-    assert_eq!(
-        s.last_told(&garden, 1, "telegram").unwrap(),
-        None,
-        "a Stop's answer does not say it all"
-    );
     let both = [one, order];
-    assert_eq!(s.close_told(&garden, 1, &both, TOLD, TOLD).unwrap(), 1);
-    assert_eq!(s.close_told(&garden, 1, &both, TOLD, TOLD).unwrap(), 0);
-    let last = |human, at| s.last_told(&garden, human, at).unwrap();
-    assert_eq!(last(1, "telegram"), Some(TOLD));
-    assert_eq!((last(2, "telegram"), last(1, "web:100:1")), (None, None));
+    assert_eq!(close(&mut s, &garden, &both, TOLD), 2);
+    assert_eq!(close(&mut s, &garden, &both, TOLD), 0);
     assert_eq!(ids(s.untold(&garden, 1).unwrap()), ["later"]);
     assert_eq!(ids(s.journal(&garden).unwrap()), ["later"]);
 
@@ -451,29 +448,29 @@ fn what_a_person_was_told_nobody_answers_is_kept_and_no_engine_takes_it() {
     // then the same one would come in as new.
     let (mut s, garden, _) = asleep();
     let one = write(&mut s, &garden, "one", human, &said(1, "hi"));
-    s.close_told(&garden, 1, &[one], TOLD, TOLD).unwrap();
+    assert_eq!(close(&mut s, &garden, &[one], TOLD), 1);
     // Until then it is not one that was never used.
     assert!(s.assign(&garden, Engine::New, 200).is_err());
     for (now, kept) in [(TOLD + MONTH, true), (TOLD + MONTH + 1, false)] {
-        s.close_told(&garden, 1, &[], now, now).unwrap();
+        assert_eq!(close(&mut s, &garden, &[0], now), 0);
         assert_eq!(s.admitted("one").unwrap().is_some(), kept, "{now}");
     }
     let one = write(&mut s, &garden, "one", human, &said(1, "hi"));
-    s.close_told(&garden, 1, &[one], TOLD, TOLD).unwrap();
+    assert_eq!(close(&mut s, &garden, &[one], TOLD), 1);
     assert_eq!(s.compact(TOLD + 11, 10).unwrap(), 1);
     assert!(s.admitted("one").unwrap().is_none());
 
     // Nor does the new one, if it moves some day.
     let (mut s, garden, _) = asleep();
     let one = write(&mut s, &garden, "one", human, &said(1, "hi"));
-    s.close_told(&garden, 1, &[one], TOLD, TOLD).unwrap();
+    assert_eq!(close(&mut s, &garden, &[one], TOLD), 1);
     let h = s
         .begin_asleep(&garden, 200, 1_000, false, &[])
         .unwrap()
         .unwrap();
     // Nothing is closed while it moves.
     let two = write(&mut s, &garden, "two", human, &said(1, "so?"));
-    assert_eq!(s.close_told(&garden, 1, &[two], TOLD, TOLD).unwrap(), 0);
+    assert_eq!(close(&mut s, &garden, &[two], TOLD), 0);
     flips(&mut s, &h);
     s.flip(&h.id, || 207).unwrap();
     s.release(&h.id, 208).unwrap();
@@ -484,7 +481,7 @@ fn what_a_person_was_told_nobody_answers_is_kept_and_no_engine_takes_it() {
     );
     let three = write(&mut s, &garden, "three", human, &said(1, "more"));
     assert_eq!(
-        s.close_told(&garden, 1, &[three], TOLD, TOLD).unwrap(),
+        close(&mut s, &garden, &[three], TOLD),
         0,
         "it is of the new one"
     );
@@ -511,7 +508,7 @@ fn what_a_person_was_told_nobody_answers_is_kept_and_no_engine_takes_it() {
     }
     let theirs = ids(s.untold(&garden, 1).unwrap());
     assert_eq!(theirs, ["one", "resume", "press", "sticker"]);
-    assert_eq!(s.close_told(&garden, 1, &all, TOLD, TOLD).unwrap(), 4);
+    assert_eq!(close(&mut s, &garden, &all, TOLD), 4);
     s.old_engine_off(false).unwrap();
     let claimed = ids(s.claim(Engine::Old, 200, 9).unwrap());
     assert_eq!(claimed, ["name", "beat", "other"]);
@@ -520,7 +517,7 @@ fn what_a_person_was_told_nobody_answers_is_kept_and_no_engine_takes_it() {
     let (mut s, garden, _) = asleep();
     let one = write(&mut s, &garden, "one", human, &said(1, "hi"));
     s.old_engine_off(false).unwrap();
-    assert_eq!(s.close_told(&garden, 1, &[one], TOLD, TOLD).unwrap(), 0);
+    assert_eq!(close(&mut s, &garden, &[one], TOLD), 0);
 }
 
 #[test]

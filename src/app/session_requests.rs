@@ -1369,7 +1369,7 @@ fn notice(
         let said = |e: &String| e.contains(daimon_engine_flag::OPENER);
         let on = match stays {
             Stays::In(new) => format!("It goes on in topic {}: send it there.", new.thread_id),
-            Stays::Nowhere => "It does not go on in another one.".to_string(),
+            Stays::Nowhere => "Nobody answers for it in another one now.".to_string(),
         };
         return (seen >= patience.ended && !taken.events.iter().any(said)).then(|| {
             (

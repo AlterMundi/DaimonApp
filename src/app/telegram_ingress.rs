@@ -771,9 +771,15 @@ async fn say_asleep(app: &App, update: &Update) {
     }
     let stop =
         stops(app, update) || typed_text(update).is_some_and(crate::stop_phrase::is_stop_order);
-    match tells(app, key, from.id, "telegram", u64::MAX).await {
-        Ok(false) => {}
-        Ok(true) => return,
+    let dedup = format!("tg:{}", update.update_id);
+    match super::new_core::untold(shared, key, from.id, |e| e.dedup == dedup) {
+        Ok(None) => {}
+        Ok(Some(all)) => {
+            for of in &all {
+                tells(app, key, from.id, of).await;
+            }
+            return;
+        }
         Err(error) => {
             tracing::warn!("Not told yet that nobody answers where they wrote: {error:#}");
             return;
@@ -789,23 +795,22 @@ async fn say_asleep(app: &App, update: &Update) {
 }
 
 /// Tells a person, where they wrote it, what becomes of what they sent to a
-/// conversation that stays, and closes it. False: it does not stay.
-async fn tells(app: &App, key: SessionKey, human: i64, address: &str, before: u64) -> Result<bool> {
-    let shared = &app.shared;
-    let Some(all) = super::new_core::untold(shared, key, human, address, before)? else {
-        return Ok(false);
+/// conversation that stays, and closes it. With no Telegram, or where a cut left
+/// it told, it is the app's. Returns whether they were told.
+async fn tells(app: &App, key: SessionKey, human: i64, of: &super::new_core::Untold) -> bool {
+    use super::new_core::{close_told, said_in_app, say_where_they_are, tell_in_app};
+    let told = match said_in_app(app, key, &of.id) {
+        Ok(false) if of.address == "telegram" && app.shared.config.telegram.enabled => {
+            let said = say_where_they_are(app, key, &of.id, &of.text).await;
+            said.map(|()| close_told(&app.shared, key, human, of, "telegram"))
+        }
+        Ok(_) => tell_in_app(app, key, human, of),
+        Err(error) => Err(error),
     };
-    for of in &all {
-        if address != "telegram" {
-            super::new_core::tell_in_app(app, key, human, address, of)?;
-            continue;
-        }
-        if let Some(text) = &of.text {
-            super::new_core::say_where_they_are(app, key, &of.id, text).await?;
-        }
-        super::new_core::close_told(shared, key, human, of);
+    if let Err(error) = &told {
+        tracing::warn!("Not told yet that nobody answers where they wrote: {error:#}");
     }
-    Ok(true)
+    told.is_ok()
 }
 
 /// What the paired human sent to one that stays and that nobody told them of
@@ -823,19 +828,13 @@ pub(super) async fn tell_those_that_stay(app: &App) -> Result<()> {
         let Some(key) = conversation_key(&id).filter(|k| k.chat_id == cfg.chat_id) else {
             continue;
         };
-        let waits = shared.engine_flag.untold(key, cfg.human_id)?;
-        let old = waits.iter().filter(|e| e.at <= before);
-        let addresses: std::collections::BTreeSet<_> = old.map(|e| e.address()).collect();
-        for address in addresses {
-            let at = format!("{id} {address}");
-            if !shared.engine_flag.may_tell_again(&at) {
-                continue;
+        let old = super::new_core::untold(shared, key, cfg.human_id, |e| e.at <= before)?;
+        for of in old.iter().flatten() {
+            let at = format!("{id} {}", of.address);
+            if shared.engine_flag.may_tell_again(&at) {
+                let told = tells(app, key, cfg.human_id, of).await;
+                shared.engine_flag.tried_to_tell(at, told);
             }
-            let told = tells(app, key, cfg.human_id, &address, before).await;
-            if let Err(error) = &told {
-                tracing::warn!("Not told yet that nobody answers where they wrote: {error:#}");
-            }
-            shared.engine_flag.tried_to_tell(at, told.is_ok());
         }
     }
     Ok(())

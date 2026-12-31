@@ -68,8 +68,8 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS owners(conversation TEXT PRIMAR
         state TEXT NOT NULL, obligation TEXT, reason TEXT, receipt TEXT, at INTEGER NOT NULL,
         PRIMARY KEY(requester, consultation));
      CREATE TABLE IF NOT EXISTS told(seq INTEGER PRIMARY KEY, conversation TEXT NOT NULL, entry TEXT NOT NULL,
-        kind TEXT NOT NULL, dedup TEXT NOT NULL, payload TEXT NOT NULL, at INTEGER NOT NULL, human INTEGER NOT NULL,
-        address TEXT NOT NULL, stop INTEGER NOT NULL, told_at INTEGER NOT NULL, UNIQUE(conversation, dedup));
+        kind TEXT NOT NULL, dedup TEXT NOT NULL, payload TEXT NOT NULL, at INTEGER NOT NULL,
+        address TEXT NOT NULL, closed_at INTEGER NOT NULL, UNIQUE(conversation, dedup));
      CREATE INDEX IF NOT EXISTS requests_by_state ON requests(state, at);
      CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY, name TEXT NOT NULL, at INTEGER NOT NULL);";
 
@@ -644,7 +644,7 @@ const TOLD_KEPT_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
 
 fn forget_told(tx: &Transaction<'_>, now: u64, keep_ms: u64) -> Result<usize, FlagError> {
     Ok(tx.execute(
-        "DELETE FROM told WHERE told_at < ?1",
+        "DELETE FROM told WHERE closed_at < ?1",
         params![i(now.saturating_sub(keep_ms))],
     )?)
 }
@@ -2126,59 +2126,40 @@ impl FlagStore {
         untold_in(&self.conn, key, human)
     }
 
-    /// Closes these of what this person sent to a conversation that stays, once
-    /// they were told, at `told_at`, that nobody answers there: they leave the
-    /// journal in one step. No engine takes them, of this release or of an
-    /// earlier one, which reads the journal alone: not this one switched on
-    /// again, nor a new one that the conversation moves to later. Nothing,
-    /// unless it still sleeps and no move goes on. Returns how many it closed.
-    /// What was closed long ago is forgotten.
+    /// Closes one thing that this person sent to a conversation that stays, once
+    /// they were told, at `address` ([`JournalEntry::address`]), that nobody
+    /// answers there: it leaves the journal in one step. No engine takes it, of
+    /// this release or of an earlier one, which reads the journal alone: not this
+    /// one switched on again, nor a new one that the conversation moves to later.
+    /// Nothing, unless it still sleeps and no move goes on. Returns whether it
+    /// closed it. What was closed long ago is forgotten.
     pub fn close_told(
         &mut self,
         key: &ConversationKey,
         human: i64,
-        seqs: &[u64],
-        told_at: u64,
+        seq: u64,
+        address: &str,
         now: u64,
-    ) -> Result<u64, FlagError> {
+    ) -> Result<bool, FlagError> {
         let tx = self.tx()?;
         if !off_in(&tx)?
             || owner_in(&tx, key)?.kept_by() != Engine::Old
             || handover_of(&tx, key)?.is_some()
         {
-            return Ok(0);
+            return Ok(false);
         }
-        let mut closed = 0;
-        for e in untold_in(&tx, key, human)? {
-            if seqs.contains(&e.seq) {
-                closed += tx.execute(
-                    "INSERT INTO told SELECT seq, conversation, entry, kind, dedup, payload, at, ?2, ?3, ?4, ?5
-                     FROM journal WHERE seq = ?1",
-                    params![i(e.seq), human, e.address(), e.is_stop(), i(told_at)],
-                )?;
-                tx.execute("DELETE FROM journal WHERE seq = ?1", params![i(e.seq)])?;
-            }
+        let waits = untold_in(&tx, key, human)?.iter().any(|e| e.seq == seq);
+        if waits {
+            tx.execute(
+                "INSERT INTO told SELECT seq, conversation, entry, kind, dedup, payload, at, ?2, ?3
+                 FROM journal WHERE seq = ?1",
+                params![i(seq), address, i(now)],
+            )?;
+            tx.execute("DELETE FROM journal WHERE seq = ?1", params![i(seq)])?;
         }
         forget_told(&tx, now, TOLD_KEPT_MS)?;
         tx.commit()?;
-        Ok(closed as u64)
-    }
-
-    /// When this person was last told, at that address, that nobody answers in
-    /// this conversation. What a Stop was answered does not say it all, and does
-    /// not count.
-    pub fn last_told(
-        &self,
-        key: &ConversationKey,
-        human: i64,
-        address: &str,
-    ) -> Result<Option<u64>, FlagError> {
-        let at: Option<i64> = self.conn.query_row(
-            "SELECT MAX(told_at) FROM told WHERE conversation = ?1 AND human = ?2 AND address = ?3 AND stop = 0",
-            params![key.as_str(), human, address],
-            |r| r.get(0),
-        )?;
-        Ok(at.map(u))
+        Ok(waits)
     }
 
     /// Whether the conversation may move at a message of now.

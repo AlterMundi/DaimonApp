@@ -702,7 +702,7 @@ class Which(unittest.TestCase):
         self.assertEqual([(key, how) for key, _, how, _ in sorted(self.host.told)], [('100:61', 'blocked'), ('100:62', 'blocked')])
         goes, not_ = (text for *_, text in sorted(self.host.told))
         self.assertIn('It goes on in #T9 (100:9): send it there.', goes)
-        self.assertIn('It does not go on in another one.', not_)
+        self.assertIn('Nobody answers for it in another one now.', not_)
         for text in (goes, not_):
             self.assertIn('is not delivered', text)
             self.assertNotIn('opens later', text)
@@ -719,22 +719,26 @@ class Which(unittest.TestCase):
     def test_nobody_is_sent_where_nobody_answers_either(self):
         (self.at / 'gateway.toml').write_text((self.at / 'gateway.toml').read_text().replace('[interaction]', '[engine_flag.goes_on]\n"100:61" = "100:60"\n[interaction]'))
         base, flagged = self.moves.conf, self.host.flagged
-        self.host.flagged = lambda what, *a: [] if what == 'moves' else flagged(what, *a)
-        for off, more, served in ((True, {'text': {'100:60': 'a decision'}}, False), (True, {'stay': ['100:60']}, False), (True, {}, True), (False, {'text': {'100:60': 'a decision'}}, True)):
-            with self.subTest(off=off, **more):
+        text, stay, only, allow = {'text': {'100:60': 'a decision'}}, {'stay': ['100:60']}, {'only': ['100:61']}, {'allow': []}
+        # Only one that the new engine serves is named, whatever else is said of it. Its owner is told of one that cannot open; not of one that sleeps.
+        for off, more, served, trouble in ((True, text, False, True), (True, stay, False, True), (True, only, False, False), (True, {}, False, False), (False, text, False, False),
+                                           (True, {}, True, False), (True, stay, True, False), (True, {**only, **allow}, True, False)):
+            owners = [['100:60', {'engine': 'new'}]] if served else []
+            self.host.flagged = lambda what, *a, owners=owners: [] if what == 'moves' else owners if what == 'owners' else flagged(what, *a)
+            with self.subTest(off=off, served=served, **more):
                 self.host.conf['moves'], self.host.off, self.host.troubles, self.host.told = {**base, **more}, off, [], []
                 self.moves = Moves(self.host, open_topic)
                 self.moves.measure = lambda *_: None
                 self.moves.tick()
-                self.assertEqual(['100:61 goes on in 100:60' in t for t in self.host.troubles], [] if served else [True])
+                self.assertEqual(['100:61 goes on in 100:60' in t for t in self.host.troubles], [True] if trouble else [])
                 self.assertEqual(self.moves.onward('100:61'), '100:60' if served else None)
-        self.host.conf['moves'], self.host.off = {**base, 'text': {'100:60': 'a decision'}}, True
+        self.host.conf['moves'], self.host.off, self.host.flagged = {**base, **text}, True, lambda what, *a: [] if what in ('moves', 'owners') else flagged(what, *a)
         self.moves = Moves(self.host, open_topic)
         self.moves.measure = lambda *_: None
         self.moves.tick()
         self.asked(t61=6)
         self.moves.leave()
-        self.assertIn('It does not go on in another one.', self.host.told[-1][-1])
+        self.assertIn('Nobody answers for it in another one now.', self.host.told[-1][-1])
 
     def test_two_causes_that_take_turns_are_each_said_once(self):
         self.sleeps(t60=5)

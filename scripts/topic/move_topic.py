@@ -557,11 +557,10 @@ class Moves:
         return sorted({*self.goes_on_in, *self.conf.get('text', {})} - {self.general})
 
     def onward(self, key):
-        """Where one that stays goes on, for whoever wants something of it: with the old engine switched off, one that the new engine serves or that opens
-        when it is written to. The Gateway says the same to its person (`EngineFlag::stays`)."""
+        """Where one that stays goes on, for whoever wants something of it: only one that the new engine serves now. The Gateway says the same to its
+        person (`EngineFlag::stays`)."""
         new = self.goes_on_in.get(key)
-        served = lambda: any(o[1]['engine'] == 'new' and (o[0]['id'] if isinstance(o[0], dict) else o[0]) == new for o in self.host.flagged('owners'))  # noqa: E731
-        return new if new and (not self.off or not self.excluded(new) or served()) else None
+        return new if any(o[1]['engine'] == 'new' and (o[0]['id'] if isinstance(o[0], dict) else o[0]) == new for o in self.host.flagged('owners')) else None
 
     def excluded(self, key, asleep=False):
         if as_text := self.as_text(key):
@@ -802,7 +801,7 @@ class Moves:
             return
         if name == 'stays':
             title, new = self.title(r['conversation']), self.onward(r['conversation'])
-            text = NOBODY.format(name=title, on=f'It goes on in #{self.title(new)} ({new}): send it there.' if new else 'It does not go on in another one.')
+            text = NOBODY.format(name=title, on=f'It goes on in #{self.title(new)} ({new}): send it there.' if new else 'Nobody answers for it in another one now.')
             self.host.flagged('tell-asked', r['conversation'], what, 'blocked', text)
             r['told'].append(mark)
             return self.keep(r)
@@ -1275,9 +1274,9 @@ class Moves:
             self.off, self.held = said['off'], {w['conversation']: w for w in said['held']}
             if (stay := self.staying()) != said.get('stays', stay):
                 self.host.flagged('stays', *stay)
-            for old in self.goes_on_in:
-                if not self.onward(old):
-                    self.host.troubles.append(f'{old} goes on in {self.goes_on_in[old]} (goes_on, in the gateway.toml), where nobody answers: name one that the new engine has, or that opens')
+            for old, new in self.goes_on_in.items():
+                if self.off and self.excluded(new) and not self.onward(old):
+                    self.host.troubles.append(f'{old} goes on in {new} (goes_on, in the gateway.toml), where nobody answers: name one that the new engine has, or that opens')
         for m in self.host.flagged('moves'):
             key, name = m['conversation'], f't{m["conversation"].split(":")[1]}'
             r = self.last(key)

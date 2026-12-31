@@ -22,7 +22,7 @@ T5. the sweep moves one of its Topics asleep, with a goal that it takes off. The
     and the memory asks it from then on.
 T6. the same, where it was kept closed: what they wrote waits, and /resume opens it.
 T7. with the engine before switched off, a Topic that nobody moves goes on in another one:
-    what the person sends it from the app is answered there with that, once, and is kept;
+    what the person sends it from the app is answered there with that, once for each message, and is kept;
     nobody is woken, and the engine before, on again, runs nothing of it.
 
 usage: j_app_topics.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> [T1 ...]
@@ -258,12 +258,12 @@ def t7():
         x.write('#Alpha And now?')
         time.sleep(15)
         rows = lambda: sqlite3.connect(x.store).execute("SELECT count(*), (SELECT count(*) FROM journal WHERE conversation = '100:7') FROM told WHERE conversation = '100:7'").fetchall()  # noqa: E731
-        asleep = {'told': len(told()), 'where': 'it goes on in “' in told()[0], 'kept': rows(), 'alerts': h.told(), 'moves': move_of(h, 7)['state']}
+        asleep = {'told': len(told()), 'where': all('it goes on in “' in t for t in told()), 'kept': rows(), 'alerts': h.told(), 'moves': move_of(h, 7)['state']}
         switched(x, False)
         time.sleep(15)
         report('T7 one that stays says in the app that nobody answers there and where it goes on, and what was sent to it is kept and never runs', {
             **asleep, 'ran': ran() - before, 'answers': sum(len(x.answers('A-tamarind', k)) for k in (GENERAL, '100:7'))},
-            {'told': 1, 'where': True, 'kept': [(2, 0)], 'alerts': [], 'moves': None, 'ran': 0, 'answers': 0})
+            {'told': 2, 'where': True, 'kept': [(2, 0)], 'alerts': [], 'moves': None, 'ran': 0, 'answers': 0})
 
 
 if __name__ == '__main__':

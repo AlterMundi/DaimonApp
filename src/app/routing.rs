@@ -5026,12 +5026,18 @@ mod worker_refusal_tests {
                 new_topic_door: None,
                 old_engine_off: false,
                 global_stop: None,
-                goes_on: [("100:9".into(), "100:10".into())].into(),
+                goes_on: [("100:9", "100:10"), ("100:6", "100:11")]
+                    .map(|(old, new)| (old.into(), new.into()))
+                    .into(),
             }))
             .unwrap()
             .into();
-        let driver = daimon_engine_flag::FlagStore::open(&path).unwrap();
+        let mut driver = daimon_engine_flag::FlagStore::open(&path).unwrap();
         driver.say_stays(&["100:9".into(), "100:8".into()]).unwrap();
+        let orchard = daimon_engine_flag::ConversationKey::topic(100, 10);
+        driver
+            .assign(&orchard, daimon_engine_flag::Engine::New, 1)
+            .unwrap();
         session(&app, 10);
         let store = &app.shared.store;
         store
@@ -5056,6 +5062,8 @@ mod worker_refusal_tests {
                 P::Queued,
                 "It is not certain that it can be recovered",
             ),
+            // The one it goes on in is not served: it is not named.
+            (6, 2, P::Queued, "write in another of your conversations"),
             (7, 1, P::Queued, "te lo va a entregar apenas pueda"),
         ] {
             let before = told().len();

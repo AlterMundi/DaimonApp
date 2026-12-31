@@ -297,17 +297,6 @@ impl EngineFlag {
         let goes_on = goes_on(config)?;
         let mut store =
             FlagStore::open(&config.store).context("Could not open the engine flag store")?;
-        let said = store.stays()?;
-        for (old, new) in goes_on.iter().filter(|_| config.old_engine_off) {
-            if said.iter().any(|one| one == key(*new).as_str())
-                && store.owner(&key(*new))?.engine != Some(Engine::New)
-            {
-                tracing::warn!(
-                    "[engine_flag] goes_on: {old} goes on in {}, which stays too (moves.text): its person is not sent there",
-                    key(*new)
-                );
-            }
-        }
         // This process starts: the handlers of an earlier one are gone and
         // can no longer write, so their direct admissions stop holding rest.
         store
@@ -366,8 +355,8 @@ impl EngineFlag {
 
     /// Whether a conversation of this engine stays with it, and where it goes
     /// on: by `goes_on`, or because whoever moves the others says so. Never one
-    /// that the new engine has, or that moves now. Nobody is sent where nobody
-    /// answers either: it goes on nowhere then.
+    /// that the new engine has, or that moves now. Where it goes on is named only
+    /// while the new engine serves it, as its owner record says.
     pub(crate) fn stays(&self, k: SessionKey) -> Result<Option<Stays>> {
         let id = key(k);
         let named = self.goes_on.get(id.as_str());
@@ -379,18 +368,11 @@ impl EngineFlag {
             return Ok(None);
         }
         Ok(Some(match named {
-            Some(new) if self.answers(*new, &said)? => Stays::In(*new),
+            Some(new) if self.foreign(*new)? && !self.handover_in_progress(*new)? => {
+                Stays::In(*new)
+            }
             _ => Stays::Nowhere,
         }))
-    }
-
-    /// Whether somebody answers in a conversation, or it opens when its person
-    /// writes there. `said`: the ones that stay ([`FlagStore::stays`]).
-    fn answers(&self, k: SessionKey, said: &[String]) -> Result<bool> {
-        Ok(!self.off
-            || self.foreign(k)?
-            || self.handover_in_progress(k)?
-            || self.opens_asleep()? && !said.iter().any(|one| one == key(k).as_str()))
     }
 
     /// The conversations that stay with this engine while it is switched off,
@@ -415,29 +397,16 @@ impl EngineFlag {
         Ok(self.with(|s| s.untold(&key(k), human))?.unwrap_or_default())
     }
 
-    /// Closes these, once they were told ([`FlagStore::close_told`]).
+    /// Closes one, once they were told at `address` ([`FlagStore::close_told`]).
     pub(crate) fn close_told(
         &self,
         k: SessionKey,
         human: i64,
-        seqs: &[u64],
-        told_at: u64,
-    ) -> Result<u64> {
-        Ok(self
-            .with(|s| s.close_told(&key(k), human, seqs, told_at, now()))?
-            .unwrap_or_default())
-    }
-
-    /// When they were told so last at that address.
-    pub(crate) fn last_told(
-        &self,
-        k: SessionKey,
-        human: i64,
+        seq: u64,
         address: &str,
-    ) -> Result<Option<u64>> {
-        Ok(self
-            .with(|s| s.last_told(&key(k), human, address))?
-            .flatten())
+    ) -> Result<()> {
+        self.with(|s| s.close_told(&key(k), human, seq, address, now()))
+            .map(drop)
     }
 
     /// Whether to try again to tell them at that address: not right after it
@@ -1778,7 +1747,8 @@ mod tests {
     /// `goes_on` says where a conversation that nobody moves goes on, and is
     /// refused where it says it badly. The ones that whoever moves the others
     /// says too go on nowhere. None of them once the new engine has it, or
-    /// while it moves.
+    /// while it moves. The other one is named only while the new engine serves it:
+    /// not because its topics open, which does not say that this one would.
     #[test]
     fn a_conversation_that_stays_goes_on_where_its_owner_says() {
         let dir = tempfile::tempdir().unwrap();
@@ -1790,7 +1760,7 @@ mod tests {
                 cross_engine: false,
                 doors: Default::default(),
                 old_engine_off: true,
-                new_topic_door: None,
+                new_topic_door: Some("/run/t{thread}/door.sock".into()),
                 global_stop: None,
                 goes_on: (goes_on.iter())
                     .map(|(old, new)| (old.to_string(), new.to_string()))
@@ -1816,6 +1786,11 @@ mod tests {
             .say_stays(&["100:7", "100:8"].map(String::from))
             .unwrap();
         // Nobody answers in the one they go on in, until the new engine has it.
+        // The mover may refuse it (`moves.stay`, `only`, `allow`), and the store
+        // does not know.
+        driver.opener_worked(now()).unwrap();
+        driver.mover_looked(now()).unwrap();
+        assert!(f.opens_asleep().unwrap());
         assert_eq!(f.stays(topic(7)).unwrap(), Some(Stays::Nowhere));
         driver.assign(&key(topic(9)), Engine::New, now()).unwrap();
         let stays = |thread| f.stays(topic(thread)).unwrap();
@@ -1834,6 +1809,12 @@ mod tests {
         assert_eq!(stays(8), None, "it moves");
         driver.abort(&h.id, "x", now()).unwrap();
         assert_eq!(stays(8), Some(Stays::Nowhere));
+        let h = driver
+            .begin(&key(topic(9)), Engine::Old, now(), 60_000)
+            .unwrap();
+        assert_eq!(stays(7), Some(Stays::Nowhere), "that one moves");
+        driver.abort(&h.id, "x", now()).unwrap();
+        assert_eq!(stays(7), Some(Stays::In(topic(9))));
         for thread in [6, 8] {
             driver
                 .assign(&key(topic(thread)), Engine::New, now())

@@ -896,13 +896,13 @@ async fn who_waits_is_told_in_the_app_that_nobody_opens_the_topic() {
 
 /// Where nobody answers any more the person is told that, where it goes on and
 /// what becomes of what they wrote, in their language and with no promise, once
-/// for the messages that come together. What they wrote is kept and never runs.
+/// for each message. What they wrote is kept and never runs.
 #[tokio::test]
 async fn a_conversation_that_stays_tells_the_truth_and_nothing_of_it_runs_later() {
     use crate::config::HumanRequestLanguage::{En, Es};
     use crate::engine_flag::Route;
-    // Where it goes on: one with its name, one that has none here, one that
-    // sleeps and stays too, and none.
+    // Where it goes on: one that is served, with its name or with none here,
+    // one that sleeps where topics open, and none.
     for (language, goes_on, says) in [
         (
             En,
@@ -917,16 +917,16 @@ async fn a_conversation_that_stays_tells_the_truth_and_nothing_of_it_runs_later(
             En,
             "unnamed",
             &[
-                "goes on in another one, which I cannot name",
-                "open a new conversation and write it there",
+                "Nobody answers in this conversation any more. ",
+                "write it in another of your conversations",
             ],
         ),
         (
             En,
-            "stays too",
+            "asleep",
             &[
                 "any more. Your message",
-                "To go on, open a new conversation",
+                "write it in another of your conversations",
             ],
         ),
         (
@@ -934,15 +934,15 @@ async fn a_conversation_that_stays_tells_the_truth_and_nothing_of_it_runs_later(
             "",
             &[
                 "Nobody answers",
-                "open a new conversation and write it there",
+                "write it in another of your conversations",
             ],
         ),
         (
             Es,
             "unnamed",
             &[
-                "sigue en otra, que no puedo nombrar",
-                "abrí una conversación nueva",
+                "ya no contesta nadie. ",
+                "escribilo en otra de tus conversaciones",
             ],
         ),
         (
@@ -957,7 +957,7 @@ async fn a_conversation_that_stays_tells_the_truth_and_nothing_of_it_runs_later(
         (
             Es,
             "",
-            &["ya no contesta nadie", "abrí una conversación nueva"],
+            &["ya no contesta nadie. ", "otra de tus conversaciones"],
         ),
     ] {
         let (mut app, db, dir, mut driver) = general_on(Engine::New);
@@ -971,13 +971,11 @@ async fn a_conversation_that_stays_tells_the_truth_and_nothing_of_it_runs_later(
             }
         }
         let old = key(B).as_str().to_owned();
-        if goes_on == "stays too" {
-            driver.say_stays(&[old.clone(), "100:9".into()]).unwrap();
-            // Whoever opens the topics is there: only that it stays says it.
+        driver.say_stays(std::slice::from_ref(&old)).unwrap();
+        if goes_on == "asleep" {
             driver.opener_worked(now()).unwrap();
             driver.mover_looked(now()).unwrap();
         } else {
-            driver.say_stays(std::slice::from_ref(&old)).unwrap();
             driver.assign(&key(orchard), Engine::New, now()).unwrap();
         }
         let open = |off: bool| {
@@ -1013,8 +1011,8 @@ async fn a_conversation_that_stays_tells_the_truth_and_nothing_of_it_runs_later(
             new_core::say_asleep(&app, B, id, None);
         }
         let told = shown(&app);
-        assert_eq!(told.len(), 1, "{told:?}");
-        assert!(told[0].contains("#Garden: "), "{told:?}");
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert!(told.iter().all(|t| t.contains("#Garden: ")), "{told:?}");
         // All of it, which the list cuts.
         let whole = "SELECT assistant_text FROM turns WHERE prompt LIKE '[answer of the new core%'";
         let conn = rusqlite::Connection::open(db.path()).unwrap();
@@ -1022,7 +1020,14 @@ async fn a_conversation_that_stays_tells_the_truth_and_nothing_of_it_runs_later(
         for part in says {
             assert!(whole.contains(part), "{part}: {whole}");
         }
-        for promise in ["opening", "abriendo", "when it opens", "cuando abra"] {
+        for promise in [
+            "opening",
+            "abriendo",
+            "when it opens",
+            "cuando abra",
+            "new conversation",
+            "conversación nueva",
+        ] {
             assert!(!whole.contains(promise), "{whole}");
         }
         // Both are closed, and nothing of it is opened.
@@ -1034,14 +1039,14 @@ async fn a_conversation_that_stays_tells_the_truth_and_nothing_of_it_runs_later(
         assert_eq!(writes(&app, "two"), Route::Journaled);
         new_core::say_asleep(&app, B, "two", None);
         assert_eq!(shown(&app), told);
-        // A Stop has its own answer, also right after another one.
+        // A Stop has its own answer.
         let order = || json!({"op": "stop", "author": 100, "client_id": "stop"});
         let (flag, kind) = (&app.shared.engine_flag, IngressKind::Control);
         flag.admit(B, EntryPoint::Web, kind, "web:stop", order)
             .unwrap();
         new_core::say_asleep(&app, B, "stop", None);
         let told = shown(&app);
-        assert_eq!(told.len(), 2, "{told:?}");
+        assert_eq!(told.len(), 3, "{told:?}");
         let stop = told.iter().find_map(|t| {
             t.strip_prefix("#Garden: ")
                 .filter(|t| t.contains("mar") || t.starts_with("Nothing"))
@@ -1055,17 +1060,16 @@ async fn a_conversation_that_stays_tells_the_truth_and_nothing_of_it_runs_later(
         assert!(stop.starts_with(nothing), "{stop}");
         // One that this engine would not say is not one that stays.
         assert!(
-            goes_on == "stays too"
-                || new_core::untold(&app.shared, orchard, 100, "web:", u64::MAX)
-                    .unwrap()
-                    .is_none()
+            new_core::untold(&app.shared, orchard, 100, |_| true)
+                .unwrap()
+                .is_none()
         );
 
         // The old engine again: it answers what comes now, and none of that.
         let shared = Arc::get_mut(&mut app.shared).unwrap();
         shared.engine_flag = open(false);
         assert!(
-            new_core::untold(&app.shared, B, 100, "web:", u64::MAX)
+            new_core::untold(&app.shared, B, 100, |_| true)
                 .unwrap()
                 .is_none()
         );
@@ -1229,7 +1233,7 @@ impl Staying {
         for _ in 0..100 {
             if flag_db(&self.dir)
                 .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM journal UNION ALL SELECT 1 FROM told WHERE told_at > 0)",
+                    "SELECT EXISTS(SELECT 1 FROM journal UNION ALL SELECT 1 FROM told)",
                     [],
                     |r| r.get(0),
                 )
@@ -1253,6 +1257,33 @@ impl Staying {
     fn counts(&self) -> (usize, usize) {
         let (telegram, app) = self.said();
         (telegram.len(), app.len())
+    }
+
+    /// Where it says that each one was told, and the id of its notice.
+    fn closed(&self) -> Vec<(String, String)> {
+        let conn = flag_db(&self.dir);
+        let mut read = conn
+            .prepare("SELECT address, 'stays-' || seq FROM told ORDER BY address, seq")
+            .unwrap();
+        let rows = read.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    fn surfaces(&self) -> Vec<String> {
+        self.closed().into_iter().map(|(at, _)| at).collect()
+    }
+
+    /// The ids of the notices that the app shows.
+    fn notices(&self) -> Vec<String> {
+        let conn = rusqlite::Connection::open(self.db.path()).unwrap();
+        let of = "json_extract(details_json,'$.new_core_delivery')";
+        let mut read = conn
+            .prepare(&format!(
+                "SELECT {of} FROM audit_log WHERE {of} LIKE 'stays-%' ORDER BY id"
+            ))
+            .unwrap();
+        let rows = read.query_map([], |r| r.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
     }
 
     fn waits(&self, k: SessionKey) -> usize {
@@ -1345,38 +1376,99 @@ async fn whatever_they_sent_is_told_after_a_failure_and_a_restart() {
     }
 }
 
-/// What they read in Telegram answers nothing that they write in the app, nor
-/// the other way. At one place it answers what comes within a minute of it, and
-/// what it answers so makes that no longer.
+/// Each message has its own notice, where it was written, however close they come.
 #[tokio::test]
-async fn one_notice_answers_only_what_was_written_where_it_is_read() {
-    for telegram_first in [true, false] {
-        let x = Staying::new().await;
-        for n in 0..2 {
-            for telegram in [telegram_first, !telegram_first] {
-                if telegram {
-                    x.telegram(B, 10 + n, "Hello").await;
-                } else {
-                    x.in_app("Hello").await;
+async fn each_message_has_its_own_notice_where_it_was_written() {
+    let x = Staying::new().await;
+    for n in 1..=2 {
+        x.telegram(B, 10 + n as i64, "Hello").await;
+        x.in_app("Hello").await;
+        assert_eq!((x.waits(B), x.counts()), (0, (n, n)));
+    }
+    let (telegram, app) = ("telegram", "web:100:7");
+    assert_eq!(x.surfaces(), [telegram, telegram, app, app]);
+}
+
+/// Whatever was cut of the first notice, and whether the second message comes
+/// before the recovery or after it, each message has its own notice, and one.
+/// Only what Telegram has and is not recorded is said again there.
+#[tokio::test]
+async fn a_cut_leaves_each_message_with_its_own_notice() {
+    for telegram in [true, false] {
+        for cut in ["before it is shown", "before it is recorded", "after"] {
+            for recovers_first in [true, false] {
+                let case = format!("{telegram} {cut} {recovers_first}");
+                let mut x = Staying::new().await;
+                match cut {
+                    "before it is shown" => x.starts(false),
+                    "before it is recorded" => x.flag_sql(
+                        "CREATE TRIGGER cut BEFORE INSERT ON told BEGIN SELECT RAISE(FAIL, 'cut'); END",
+                    ),
+                    _ => {}
                 }
+                let says = async |x: &Staying, id: i64| {
+                    if telegram {
+                        x.telegram(B, id, "Hello").await;
+                    } else {
+                        x.in_app("Hello").await;
+                    }
+                };
+                says(&x, 5).await;
+                assert_eq!(x.waits(B), usize::from(cut != "after"), "{case}");
+                x.flag_sql("DROP TRIGGER IF EXISTS cut");
+                x.starts(true);
+                if recovers_first {
+                    x.pass().await;
+                }
+                says(&x, 6).await;
+                for _ in 0..2 {
+                    x.pass().await;
+                }
+                let said = if telegram {
+                    let again = usize::from(cut == "before it is recorded");
+                    (2 + again, 0)
+                } else {
+                    let ids: Vec<_> = x.closed().into_iter().map(|(_, id)| id).collect();
+                    let mut shown = x.notices();
+                    shown.sort();
+                    assert_eq!(shown, ids, "{case}");
+                    (0, 2)
+                };
+                assert_eq!((x.waits(B), x.counts()), (0, said), "{case}");
+                assert_eq!(x.surfaces().len(), 2, "{case}");
             }
-            assert_eq!(
-                (x.waits(B), x.counts()),
-                (0, (1, 1)),
-                "{telegram_first} {n}"
+        }
+    }
+}
+
+/// What they wrote in Telegram is told in the app when Telegram is switched off
+/// at the restart, and it is recorded as the app's: also after a cut, and with
+/// Telegram on again, which does not say it a second time.
+#[tokio::test]
+async fn a_notice_is_of_the_surface_that_showed_it() {
+    for cut in [false, true] {
+        let mut x = Staying::new().await;
+        x.starts(false);
+        x.telegram(B, 5, "Hello").await;
+        assert_eq!((x.waits(B), x.counts()), (1, (0, 0)));
+        x.starts(true);
+        let telegram = |x: &mut Staying, on: bool| {
+            let shared = Arc::get_mut(&mut x.app.shared).unwrap();
+            shared.config.telegram.enabled = on;
+        };
+        telegram(&mut x, false);
+        if cut {
+            x.flag_sql(
+                "CREATE TRIGGER cut BEFORE INSERT ON told BEGIN SELECT RAISE(FAIL, 'cut'); END",
             );
         }
-        let times = "SELECT count(DISTINCT told_at), count(*) FROM told";
-        let row = |r: &rusqlite::Row<'_>| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?));
-        let all = flag_db(&x.dir).query_row(times, [], row).unwrap();
-        assert_eq!(all, (2, 4), "the moment of the two notices");
-        x.flag_sql("UPDATE told SET told_at = told_at - 61000");
-        x.telegram(B, 20, "Hello?").await;
-        assert_eq!(x.counts(), (2, 1), "{telegram_first}");
-        x.in_app("Hello?").await;
-        assert_eq!(x.counts(), (2, 2), "{telegram_first}");
-        // What another person reads answers nothing of theirs.
-        assert_eq!(x.driver.last_told(&key(B), 7, "telegram").unwrap(), None);
+        x.pass().await;
+        assert_eq!((x.waits(B), x.counts()), (usize::from(cut), (0, 1)));
+        x.flag_sql("DROP TRIGGER IF EXISTS cut");
+        telegram(&mut x, true);
+        x.pass().await;
+        assert_eq!((x.waits(B), x.counts()), (0, (0, 1)), "{cut}");
+        assert_eq!(x.surfaces(), ["web:"], "{cut}");
     }
 }
 
@@ -1408,7 +1500,8 @@ async fn what_waits_for_a_conversation_that_stays_is_told_the_truth() {
     let after = given_to(&x.app, B, "after");
     routing::dispatch(&x.app, &after, 100).await.unwrap();
     telegram_ingress::release_waiting_choices(&x.app).await;
-    assert_eq!((said("is held for now"), said("Nobody answers")), (1, 1));
+    // Each has its own notice.
+    assert_eq!((said("is held for now"), said("Nobody answers")), (1, 2));
     assert_eq!(x.waits(B), 0);
     for id in [&before, &after] {
         let dedup = format!("instruction:{id}");
