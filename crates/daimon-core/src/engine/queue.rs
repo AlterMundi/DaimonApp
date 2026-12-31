@@ -275,6 +275,7 @@ impl Core {
             envelope: incoming.envelope,
             commission: None,
             again: None,
+            speaks_to: None,
             project: None,
         };
         self.put_original(original);
@@ -929,6 +930,7 @@ impl Core {
             replaced_goal: None,
             for_pause: false,
             closed,
+            speaks_to: None,
         });
         self.emit(EventKind::TurnStarted {
             turn: turn_id.clone(),
@@ -1334,11 +1336,7 @@ impl Core {
     /// place; a project's child has none, and its parent tells of it.
     #[must_use]
     pub fn home_address(&self, conv: &ConversationId) -> Option<ReturnAddress> {
-        self.state
-            .originals
-            .values()
-            .filter(|o| &o.conversation == conv && o.author.is_human())
-            .max_by(|a, b| admission(a).cmp(&admission(b)))
+        self.home_original(conv)
             .map(|o| ReturnAddress {
                 message: None,
                 ..o.return_address.clone()

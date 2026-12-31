@@ -23,6 +23,7 @@ use crate::model::{
     ReturnAddress, SessionState, Spend, Surface, Turn, TurnFile, TurnResult, TurnState,
 };
 use crate::provenance::{Born, Provenance, Statement};
+use crate::segment::{Cut, Piece};
 
 /// What a return appends to the consulted answer: the human's corrections
 /// since the question, as context.
@@ -1088,14 +1089,13 @@ impl Core {
         let text = format!(
             "{why}The work on this message{what} was cut before its end, and I cannot confirm how far it got. I do not repeat it by myself, and the conversation goes on. If it is still needed, ask me to go on with it, or send it again.{whole}"
         );
-        for piece in surface_texts(o.return_address.surface, &text) {
-            self.notice(
-                Some(&o.conversation),
-                o.return_address.clone(),
-                vec![o.id.clone()],
-                piece,
-            );
-        }
+        let (at, covers) = (o.return_address.clone(), vec![o.id.clone()]);
+        self.notice(
+            Some(&o.conversation),
+            at,
+            covers,
+            crate::declaration::strip(&text),
+        );
     }
 
     /// An item no human wrote here (a request, a question, a module's) is told
@@ -1261,6 +1261,7 @@ impl Core {
                     address: &o.return_address,
                     audience: &o.audience,
                     covers: &[],
+                    whom: self.speaks_to(std::slice::from_ref(oid)),
                 };
                 self.deliver_files(turn, files, Stage::Interim, &to);
                 self.unanswered(&o, &turn.id);
@@ -1355,6 +1356,7 @@ impl Core {
                 address: &address,
                 audience: &audience,
                 covers: &covers,
+                whom: self.answers_whom(turn, &covers),
             };
             let by = Provenance::of(Born::Turn(turn));
             let published = self.deliver_parts(&by, stage, &to, &visible);
@@ -1404,6 +1406,7 @@ impl Core {
                 address: &o.return_address,
                 audience: &o.audience,
                 covers: &[],
+                whom: self.speaks_to(std::slice::from_ref(oid)),
             };
             self.deliver_files(&whole, files, Stage::Interim, &to);
             self.unanswered(&o, turn);
@@ -1433,6 +1436,7 @@ impl Core {
                 address: &o.return_address,
                 audience: &o.audience,
                 covers: std::slice::from_ref(oid),
+                whom: self.speaks_to(std::slice::from_ref(oid)),
             };
             let by = Provenance::of(Born::Turn(&whole));
             let published = self.deliver_parts(&by, Stage::Final, &to, &visible);
@@ -1443,6 +1447,7 @@ impl Core {
         } else {
             for mut d in existing {
                 d.covers.push(oid.clone());
+                d.speaks_to = Some(self.speaks_to(&d.covers));
                 self.put_delivery(d);
             }
             // Every part may have been published before.
@@ -2173,15 +2178,15 @@ fn quoted(text: &str) -> String {
 
 /// A text as a surface publishes it: without the worker's declaration, in
 /// pieces within the surface's length limit.
-pub(crate) fn surface_texts(surface: Surface, text: &str) -> Vec<String> {
+pub(crate) fn surface_texts(surface: Surface, text: &str) -> Vec<Piece> {
     let text = if surface == Surface::Internal {
         text.to_string()
     } else {
         crate::declaration::strip(text)
     };
     match surface.text_limit() {
-        Some(limit) => crate::segment::segments(&text, limit),
-        None => vec![text],
+        Some(limit) => crate::segment::pieces(&text, limit),
+        None => vec![(text, Cut::default())],
     }
 }
 

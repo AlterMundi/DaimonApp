@@ -2557,9 +2557,15 @@ the renderer of the old engine, which both now take from
 edits.
 
 - **Long texts.** The core cuts a text at 4,096 characters of its markdown, and
-  Telegram counts what is left once the marks are read, which is never more. A
-  block of code, a bold or a code that the cut leaves open goes on in the next
-  message; every message is well formed by itself.
+  Telegram counts what is left once the marks are read, which is never more. As
+  it cuts, it writes with each part what the part cannot say of itself
+  (`segment::Cut` in `Delivery::cut`): the block of code it begins in, whether
+  one it leaves open ends later, and whether a line goes on through the cut. A
+  block goes on in the next message; a line that the cut goes through is shown in
+  both as it was written. Nothing is worked out of the parts afterwards. A part
+  of a record of before, or a draft that is shown only by its end, does not say
+  it, and goes as it was written. Every message is well formed by itself, and no
+  text of a progress message takes a mark of another as its own.
 - **Nothing that is read is lost** but the marks of a format that is shown. A
   mark is one only in a pair, whole in its line; a block of code needs its last
   line. `2**10`, `src/**/*.rs` or a block still being written stay as they are.
@@ -2586,13 +2592,23 @@ under that message.
 - **What.** The message and its files; the final answer and its files; the
   core's own notices about either, and about the conversation itself (its goal, a
   Stop), which the core says only where a person wrote last. An answer is copied
-  by where it went, so one that a worker's end opened is too. Whom it speaks to
-  is of the core's record (`Core::speaks_to`): with an author that is not known
-  to be the paired person, it is not copied. Not a text written on the way to an
+  by where it went, so one that a worker's end opened is too. Not a text written on the way to an
   answer, nothing for one person alone and no answer to a command. Of a
   recording, its words.
-- **When.** Once it was handed to the app (`Core::given`), whether or not a
-  device fetched it: with the app closed, Telegram has it. A late text that a
+- **Whose.** A message is the paired person's by the identifier they have on its
+  client, and `Core::wrote_paired` is the one that says so: the same identifier
+  on another client may be somebody else. Whom an answer speaks to is decided
+  where it is made and written with it (`speaks_to` of the delivery): `paired`,
+  `another` or `unknown`. It is of the messages it answers; of a goal's step,
+  fixed as the step begins, that of the turn before it, which its late texts
+  keep; and of a notice about the conversation, or a message of the core to it,
+  that of the message which gives it its place. Only `paired` is copied. A record
+  of an earlier release does not say it, so it is not copied; an earlier release
+  reads a record that does.
+- **When.** Once our side published it for the app (`Core::given`), whether or
+  not a device fetched it: with the app closed, Telegram has it. That is no proof
+  of receipt: an uncertain delivery counts too, which the app may not have. A
+  late text that a
   Stop or a pause holds has no copy until it is released.
 - **As they wrote it.** Under a heading in bold, their words go with no format
   read in them. Only the lines that the door wrote before them, of where they

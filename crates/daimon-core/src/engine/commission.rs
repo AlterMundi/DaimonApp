@@ -1057,6 +1057,7 @@ impl Core {
                 conversation: c.from.0.clone(),
                 message: None,
             });
+        let speaks_to = self.home_speaks_to(&c.from);
         self.put_original(Original {
             id: rid.clone(),
             conversation: c.from.clone(),
@@ -1084,6 +1085,7 @@ impl Core {
             envelope: None,
             commission: None,
             again: None,
+            speaks_to: Some(speaks_to),
             project,
         });
         self.emit(EventKind::OriginalReceived {

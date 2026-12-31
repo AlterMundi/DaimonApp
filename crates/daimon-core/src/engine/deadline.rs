@@ -18,8 +18,8 @@ use crate::contract::{AdapterEvent, SteerAck};
 use crate::ids::{ConversationId, Listened, OriginalId, SessionId, Timestamp, TurnId};
 use crate::model::{
     Audience, Author, ConsultationState, Delivery, EarlyStop, InterruptReason, KeptText,
-    ObligationState, Original, Phase, ResultPart, ReturnAddress, Session, Surface, TimeOver, Turn,
-    TurnClock, TurnState,
+    ObligationState, Original, Phase, ResultPart, ReturnAddress, Session, SpeaksTo, Surface,
+    TimeOver, Turn, TurnClock, TurnState,
 };
 use crate::provenance::{Born, Provenance};
 
@@ -282,6 +282,7 @@ impl Core {
                 address: &address,
                 audience: &audience,
                 covers: &covers,
+                whom: self.answers_whom(turn, &covers),
             };
             let by = Provenance::of(Born::Turn(turn));
             let published = self.deliver_parts(&by, stage, &to, &written(&audience));
@@ -298,6 +299,7 @@ impl Core {
                 address: &address,
                 audience: &audience,
                 covers: &covers,
+                whom: self.answers_whom(turn, &covers),
             };
             self.system_notice(Some(&turn.id), &to, stopped.notice(wrote));
         }
@@ -338,6 +340,7 @@ impl Core {
                 address: &address,
                 audience: &audience,
                 covers: &covers,
+                whom: self.answers_whom(turn, &covers),
             };
             let by = Provenance::of(Born::Turn(turn));
             self.deliver_parts(&by, Stage::Unfinished, &to, &[&part]);
@@ -403,6 +406,8 @@ impl Core {
             address: &address,
             audience: &audience,
             covers: &[],
+            whom: (turn.and_then(|t| self.state.turns.get(t)))
+                .map_or(SpeaksTo::Unknown, |t| self.turn_speaks_to(t)),
         };
         let late = Late {
             conversation,
@@ -437,6 +442,7 @@ impl Core {
             address: &address,
             audience: &audience,
             covers: &[],
+            whom: self.home_speaks_to(conversation),
         };
         let delivery = self.system_notice(None, &to, text);
         let late = Late {

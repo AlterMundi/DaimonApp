@@ -13,9 +13,10 @@ use crate::events::EventKind;
 use crate::ids::{ConversationId, DeliveryId, OriginalId, TurnId};
 use crate::model::{
     Audience, Delivery, DeliveryKind, DeliveryState, ProgressText, ResultPart, ReturnAddress,
-    Surface, TurnFile,
+    SpeaksTo, Surface, TurnFile,
 };
 use crate::provenance::Provenance;
+use crate::segment::{Cut, Piece};
 
 /// Whether what is given ends the work it comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +45,8 @@ pub(crate) struct To<'a> {
     pub address: &'a ReturnAddress,
     pub audience: &'a Audience,
     pub covers: &'a [OriginalId],
+    /// Whom it speaks to, also where it covers nothing.
+    pub whom: SpeaksTo,
 }
 
 /// A text a native session wrote outside any turn.
@@ -53,6 +56,11 @@ pub(crate) struct Late<'a> {
     pub id: &'a str,
     /// The turn whose work it may be about.
     pub turn: Option<&'a TurnId>,
+}
+
+/// A text that is not cut.
+fn whole(text: String) -> Piece {
+    (text, Cut::default())
 }
 
 impl Core {
@@ -78,19 +86,20 @@ impl Core {
             address: destination,
             audience,
             covers,
+            whom,
         } = *to;
         let (turn, kind) = (by.turn(), stage.kind());
         let mut said = turn.map_or_else(Vec::new, |t| self.said(t, destination, audience));
         let last = parts.iter().rposition(|p| !p.text.trim().is_empty());
         let on = turn.and_then(|t| self.progress_goes_on(t, covers, &said));
-        let pieces: Vec<(String, Option<Delivery>, bool, Option<u32>)> = parts
+        let pieces: Vec<(Piece, Option<Delivery>, bool, Option<u32>)> = parts
             .iter()
             .enumerate()
             .flat_map(|(i, p)| {
                 let texts = surface_texts(destination.surface, &p.text);
                 let sent = said
                     .iter()
-                    .position(|m| m.iter().map(|d| &d.text).eq(&texts))
+                    .position(|m| m.iter().map(|d| &d.text).eq(texts.iter().map(|(t, _)| t)))
                     .map_or_else(Vec::new, |i| said.remove(i));
                 let mut sent = sent;
                 let apart = Some(i) == last && self.answer_apart(&mut sent);
@@ -112,7 +121,9 @@ impl Core {
                 Some(mut d) if stage == Stage::Final => {
                     d.kind = kind;
                     d.covers = covers.to_vec();
+                    d.speaks_to = Some(whom);
                     (d.part, d.parts) = (i, n);
+                    d.cut = Some(text.1);
                     self.put_delivery(d);
                     taken = true;
                 }
@@ -163,7 +174,7 @@ impl Core {
         }
         for file in files {
             let name = file.name.clone();
-            let id = self.create(by.turn(), to, (0, 1), DeliveryKind::File, name);
+            let id = self.create(by.turn(), to, (0, 1), DeliveryKind::File, whole(name));
             if let Some(mut d) = self.state.deliveries.get(&id).cloned() {
                 d.file = Some(file);
                 self.put_delivery(d);
@@ -178,7 +189,7 @@ impl Core {
         by: &Provenance,
         to: &To<'_>,
         number: u32,
-        texts: Vec<String>,
+        texts: Vec<Piece>,
         progress: Option<&ProgressText>,
     ) {
         let n = u32::try_from(texts.len()).unwrap_or(u32::MAX);
@@ -216,7 +227,14 @@ impl Core {
         to: &To<'_>,
         text: String,
     ) -> DeliveryId {
-        self.create(turn, to, (0, 1), DeliveryKind::Notice, text)
+        // A `<daimon-result>` declaration is evidence for the requesting
+        // side (an internal return keeps it); it never reaches a person.
+        let text = if to.address.surface == Surface::Internal {
+            text
+        } else {
+            crate::declaration::strip(&text)
+        };
+        self.create(turn, to, (0, 1), DeliveryKind::Notice, whole(text))
     }
 
     pub(crate) fn mark_late(&mut self, delivery: &DeliveryId, late: &Late<'_>) {
@@ -263,6 +281,7 @@ impl Core {
             if let Some(mut d) = self.state.deliveries.get(&id).cloned() {
                 d.turn = turn.cloned();
                 d.audience = to.audience.clone();
+                d.speaks_to = Some(to.whom);
                 self.put_delivery(d);
             }
             if let Some(late) = late {
@@ -294,14 +313,19 @@ impl Core {
             return Vec::new();
         }
         let texts = match address.surface.text_limit() {
-            Some(limit) => crate::segment::segments(&text, limit),
-            None => vec![text],
+            Some(limit) => crate::segment::pieces(&text, limit),
+            None => vec![whole(text)],
+        };
+        let speaks_to = match conversation {
+            Some(c) if covers.is_empty() => self.home_speaks_to(c),
+            _ => self.speaks_to(&covers),
         };
         let parts = u32::try_from(texts.len()).unwrap_or(u32::MAX);
         (0..)
             .zip(texts)
             .map(|(part, text)| {
-                self.notice_part(conversation, &address, &covers, text, (part, parts))
+                let to = (&address, &covers[..], speaks_to);
+                self.notice_part(conversation, to, text, (part, parts))
             })
             .collect()
     }
@@ -309,9 +333,8 @@ impl Core {
     fn notice_part(
         &mut self,
         conversation: Option<&ConversationId>,
-        address: &ReturnAddress,
-        covers: &[OriginalId],
-        text: String,
+        (address, covers, speaks_to): (&ReturnAddress, &[OriginalId], SpeaksTo),
+        (text, cut): Piece,
         (part, parts): (u32, u32),
     ) -> DeliveryId {
         let id = crate::ids::DeliveryId::new(self.next_id("d"));
@@ -347,6 +370,8 @@ impl Core {
             said: None,
             progress: None,
             quiet: false,
+            speaks_to: Some(speaks_to),
+            cut: Some(cut),
         });
         self.emit(EventKind::Delivery {
             delivery: id.clone(),
@@ -365,18 +390,11 @@ impl Core {
         to: &To<'_>,
         (part, parts): (u32, u32),
         kind: DeliveryKind,
-        text: String,
+        (text, cut): Piece,
     ) -> DeliveryId {
         let destination = to.address.clone();
         let id = DeliveryId::new(self.next_id("d"));
         let internal = destination.surface == Surface::Internal;
-        // A `<daimon-result>` declaration is evidence for the requesting
-        // side (an internal return keeps it); it never reaches a person.
-        let text = if internal {
-            text
-        } else {
-            crate::declaration::strip(&text)
-        };
         self.put_delivery(Delivery {
             id: id.clone(),
             conversation: None,
@@ -402,6 +420,8 @@ impl Core {
             said: None,
             progress: None,
             quiet: false,
+            speaks_to: Some(to.whom),
+            cut: Some(cut),
         });
         self.emit(EventKind::Delivery {
             delivery: id.clone(),

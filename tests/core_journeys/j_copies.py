@@ -33,6 +33,16 @@ E13. what the person wrote is there with every mark, as they wrote it.
 E14. so is a line of theirs that looks like those of the entry itself.
 E15. and the whole of a long one, once, when the entry is killed between its
     messages and their name is another by then.
+E16. the paired person is who has their identifier on that client, not their
+    name: with another in the app than in Telegram, their messages, answers and
+    late texts are copied, and nothing of somebody whose identifier in the app
+    is theirs in Telegram; from the chosen window and from its own, whoever
+    writes first.
+E17. a step of a goal speaks to whom it began for: its late text too, whoever
+    wrote meanwhile.
+E18. a long block of code cut between messages loses no sign, whichever part is
+    the longer, in Telegram's own answer and in a copy; nor a text with other
+    formats around it.
 
 usage: j_copies.py <daimon-entry> <daimon-reference-adapter>
 (daimon-engine-flag is taken from beside daimon-entry)
@@ -50,17 +60,25 @@ from j_files import CHAT, kept, wait
 WINDOW = f'{CHAT}:1'   # the conversation whose window the app shows
 
 
-def identity(root):
+def identity(root, web='100'):
     path = root / 'human.json'
     path.write_text(json.dumps({'name': 'Person', 'identifiers': [
-        {'client': c, 'id': '100'} for c in ('telegram', 'web')]}))
+        {'client': 'telegram', 'id': '100'}, {'client': 'web', 'id': web}]}))
     path.chmod(0o600)
     return str(path)
 
 
+MAIL = 'person@example.org'
+
+
+def with_mail(root):
+    """The paired person has another identifier in the app."""
+    return identity(root, MAIL)
+
+
 class Rig(j_files.Rig):
-    def __init__(self, **config):
-        super().__init__(human_identity=identity, **config)
+    def __init__(self, who=identity, **config):
+        super().__init__(human_identity=who, **config)
         self.asked = 0
 
     def app(self, text, client=('daimonapp', 'phone'), files=(), author='100', chosen=True, **more):
@@ -453,6 +471,67 @@ def whole_with_another_name():
             assert ''.join(x.chat()[:-1]) == head + long, [t[-40:] + '|' + t[:40] for t in x.chat()]
 
 
+def by_the_identifier_of_each_client():
+    head = 'Person · DaimonApp (teléfono)\n'
+    for chosen in (True, False):
+        for order in ((MAIL, '100'), ('100', MAIL)):
+            with Rig(who=with_mail) as x:
+                for n, author in enumerate(order):
+                    mine = 'Mine' if author == MAIL else 'Theirs'
+                    x.app(f'{mine} [fixture:reply=Answer to {mine},late=150:Late of {mine}]', author=author, chosen=chosen)
+                    wait('the app has both', lambda: len(x.in_app()) == 2 * (n + 1), 30)
+                want = [head + 'Mine [fixture:reply=Answer to Mine,late=150:Late of Mine]', 'Answer to Mine', 'Late of Mine']
+                assert [t for _, t in x.in_app()].count('Late of Theirs') == 1, x.in_app()
+                x.settled(*want)
+
+
+def a_step_of_a_goal():
+    late = 'Late of the step'
+    for author, copied in (('200', False), (MAIL, True)):
+        with Rig(who=with_mail) as x:
+            x.app('Start [fixture:slow=2500,finish_after=1,reply=Begun]', author=author)
+            wait('it works', lambda: any(o['receipts'].get('incorporation') for o in x.humans()))
+            x.say('/goal', control={'command': '/goal', 'args': f'Draft it [fixture:late=2500:{late}]'})
+            step = lambda texts: [t for t in texts if t.startswith('Continuing goal')]
+            app = lambda: [t for _, t in x.in_app()]
+            wait('the step', lambda: step(app()), 40)
+            # The other writes before its late text.
+            if copied:
+                x.app('Meanwhile [fixture:reply=To another]', author='200')
+            else:
+                x.say('Meanwhile [fixture:reply=To the person]')
+            wait('its late text in the app', lambda: late in app(), 40)
+            time.sleep(1.5)
+            got = x.chat()
+            assert (late in got, len(step(got))) == (copied, int(copied)), (author, got)
+            assert 'To another' not in got and ('Begun' in got) == copied, (author, got)
+
+
+def no_sign_lost():
+    line = 'answer = (2)**(3)**(4) # '
+    short, long = 'ñ' * 1700, 'x' * 2450
+    for first, second in ((short, long), (long, short)):
+        body = f'```python\n{line}{first}\n{line}{second}\n```\n**end**'
+        for app in (False, True):
+            with Rig() as x:
+                (x.app if app else x.say)(f'Show [fixture:reply={body}]')
+                # In the app the person's own message has the same words.
+                wait('both parts', lambda: x.chat() and x.chat()[-1].endswith('\nend'), 30)
+                mine = lambda: x.bot.sent[-2:]
+                for m in mine():
+                    assert m['x_html'].startswith('<pre><code class="language-python">'), m['x_html'][:90]
+                    assert '<b>' not in m['x_html'].split('</pre>')[0], m['x_html'][:90]
+                read = ''.join(m['text'] for m in mine())
+                assert read == f'{line}{first}\n{line}{second}\nend', (read[:60], read[-60:])
+    # A cut through a line: it is as it was written, and the rest is formatted.
+    words = '**palabra** ' * 500
+    with Rig() as x:
+        x.say(f'Show [fixture:reply=**So**\n{words}\n**end**]')
+        wait('all of it', lambda: any(m.get('text', '').endswith('\nend') for m in list(x.bot.sent)), 30)
+        shown = ''.join(m['text'] for m in x.bot.sent)
+        assert shown == f'So\n{words}\nend', (shown[:40], shown[-40:])
+
+
 if __name__ == '__main__':
     run([('E1 what is written in the app and its answer are once in the topic, with who and from where', shown_once),
          ('E2 its files too, both ways', files),
@@ -468,4 +547,7 @@ if __name__ == '__main__':
          ('E12 a copy that cannot be marked holds nothing', unmarkable),
          ('E13 what the person wrote is there with every mark', with_every_mark),
          ('E14 a line of theirs like the entry\'s own is there', a_line_like_ours),
-         ('E15 a long message is whole and once after a kill and another name', whole_with_another_name)])
+         ('E15 a long message is whole and once after a kill and another name', whole_with_another_name),
+         ('E16 whose a message is goes by the identifier of each client', by_the_identifier_of_each_client),
+         ('E17 a step of a goal speaks to whom it began for, late or not', a_step_of_a_goal),
+         ('E18 a long answer cut between messages loses no sign', no_sign_lost)])

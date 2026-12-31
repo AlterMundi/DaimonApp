@@ -464,6 +464,7 @@ impl Core {
                 address: &d.destination,
                 audience: &d.audience,
                 covers: &d.covers,
+                whom: d.speaks_to.unwrap_or_default(),
             };
             self.system_notice(d.turn.as_ref(), &to, unconfirmed_notice(&f.name));
         }

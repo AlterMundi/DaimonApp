@@ -52,7 +52,7 @@ use std::io::Write as _;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use daimon_core::engine::progress::ProgressRemoval;
+use daimon_core::engine::progress::{MadeOf, ProgressRemoval};
 use daimon_core::engine::status_line::{StatusEnd, StatusWrite};
 use daimon_core::host::HostHandle;
 use daimon_core::ids::{DeliveryId, OriginalId, Timestamp, TopicCreationId};
@@ -222,18 +222,36 @@ impl Account {
 pub(crate) enum Wording {
     /// Of a message that is read back by its words when a person answers it.
     AsItIs,
-    /// The daimon's markdown, cut out of between these.
-    Markdown { before: String, after: String },
+    /// The daimon's markdown: the texts it is made of.
+    Markdown(MadeOf),
     /// What a person wrote, as they wrote it, under a heading of so many bytes.
     Theirs { heading: usize },
 }
 
-impl Wording {
-    /// Markdown that is whole.
-    const WHOLE: Self = Self::Markdown {
-        before: String::new(),
-        after: String::new(),
-    };
+/// Each text by its own marks; as it is where nobody knows how it was cut.
+fn markdown(text: &str, made_of: &MadeOf) -> String {
+    let mut html = String::new();
+    let mut from = 0;
+    for (end, cut) in made_of {
+        let piece = text.get(from..*end).unwrap_or_default();
+        from = *end;
+        if piece.is_empty() {
+            continue;
+        }
+        html.push_str(&match cut {
+            Some(cut) => {
+                let part = daimon_telegram_text::Part {
+                    block: cut.block.as_deref(),
+                    closes: cut.closes,
+                    begun: cut.begun,
+                    goes_on: cut.goes_on,
+                };
+                daimon_telegram_text::render_part(piece, &part)
+            }
+            None => daimon_telegram_text::render_said("", piece),
+        });
+    }
+    html
 }
 
 /// How the texts go: as Telegram's HTML, or as they are where Telegram or an
@@ -261,9 +279,7 @@ impl Format {
         let html = match wording {
             _ if bare => None,
             Wording::AsItIs => None,
-            Wording::Markdown { before, after } => {
-                Some(daimon_telegram_text::render_part(before, text, after))
-            }
+            Wording::Markdown(made_of) => Some(markdown(text, made_of)),
             Wording::Theirs { heading } => {
                 let (heading, words) = text.split_at_checked(*heading).unwrap_or((text, ""));
                 Some(daimon_telegram_text::render_said(heading, words))
@@ -478,7 +494,7 @@ pub(crate) fn run(
             }
             None => return,
         }
-        if !copies.look(handle, config) {
+        if !copies.look(handle) {
             return;
         }
         // What the person wrote in the app, before any answer.
@@ -820,7 +836,7 @@ struct Opening {
 impl Opening {
     fn send(config: &Config, w: StatusWrite, format: &Format) -> Self {
         let mut body = place(&w.to);
-        format.put(&mut body, &Wording::WHOLE, &w.text);
+        format.put(&mut body, &Wording::Markdown(w.made_of.clone()), &w.text);
         body["disable_notification"] = json!(true);
         let (tx, answer) = mpsc::channel();
         let (config, bytes) = (config.clone(), body.to_string());
@@ -954,7 +970,7 @@ fn progress(
         .message
         .as_ref()
         .map_or_else(|| place(&write.to), |m| standing(&write.to, m));
-    format.put(&mut body, &Wording::WHOLE, &write.text);
+    format.put(&mut body, &Wording::Markdown(write.made_of), &write.text);
     let method = if write.message.is_some() {
         "editMessageText"
     } else {
@@ -1021,7 +1037,7 @@ fn take_out(
 ) -> bool {
     let mut body = standing(&r.to, &r.message);
     let method = if let Some(text) = &r.text {
-        format.put(&mut body, &Wording::WHOLE, text);
+        format.put(&mut body, &Wording::Markdown(r.made_of.clone()), text);
         "editMessageText"
     } else {
         "deleteMessage"
@@ -1078,7 +1094,7 @@ fn line(
     let method = if w.text.is_empty() {
         "deleteMessage"
     } else {
-        format.put(&mut body, &Wording::WHOLE, &w.text);
+        format.put(&mut body, &Wording::Markdown(w.made_of.clone()), &w.text);
         "editMessageText"
     };
     let bytes = body.to_string();
@@ -1882,8 +1898,7 @@ fn wording(handle: &HostHandle, d: &Delivery) -> Wording {
         if crate::pending::view(core.notice_begins(&d)).is_some() {
             return Wording::AsItIs;
         }
-        let (before, after) = core.text_around(&d);
-        Wording::Markdown { before, after }
+        Wording::Markdown(vec![(d.text.len(), d.cut())])
     })
     .unwrap_or(Wording::AsItIs)
 }
@@ -1993,6 +2008,140 @@ fn form(address: &Value, field: &str, file: &TurnFile, bytes: &[u8]) -> (String,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn shown(piece: &daimon_core::segment::Piece) -> String {
+        markdown(&piece.0, &vec![(piece.0.len(), Some(piece.1.clone()))])
+    }
+
+    /// Review of #2158, case 4: the parts the core makes of a text, each by
+    /// itself, show together what the whole shows, whatever the text is and
+    /// wherever it is cut; a line that a cut goes through, as it was written.
+    #[test]
+    fn the_parts_of_a_text_show_what_the_whole_does() {
+        use daimon_telegram_text::{plain, render_markdown_to_html};
+        let bits = [
+            "**",
+            "*",
+            "`",
+            "```",
+            "````",
+            "\n",
+            "\n",
+            "\n",
+            "\n```\n",
+            "\n```rs\n",
+            "\n````\n",
+            " ",
+            "a",
+            "b2",
+            "(2)**(3)**(4)",
+            "**ñ**",
+            "🐆",
+            "[a](https://b)",
+            "``` 30.",
+            "\r\n",
+            "**a b**\n",
+            "- `x` _y_\n",
+        ];
+        let mut seed = 11u64;
+        let mut next = |n: usize| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            usize::try_from(seed >> 33).unwrap_or(0) % n
+        };
+        let bare = |s: &str| s.replace(['\n', '\r'], "");
+        let (mut whole_lines, mut in_code) = (0, 0);
+        for _ in 0..60_000 {
+            let text: String = (0..next(24)).map(|_| bits[next(bits.len())]).collect();
+            let parts = daimon_core::segment::pieces(&text, 4 + next(40));
+            assert_eq!(parts.iter().map(|p| p.0.as_str()).collect::<String>(), text);
+            let cut_lines = parts.iter().any(|(_, c)| c.begun || c.goes_on);
+            // The lines that a cut goes through, and what each part has of them.
+            let mut at = 0;
+            for (n, piece) in parts.iter().enumerate() {
+                let html = shown(piece);
+                let (part, cut) = piece;
+                assert_eq!(cut.begun, at > 0 && !text[..at].ends_with('\n'), "{text:?}");
+                assert_eq!(cut.goes_on, parts.get(n + 1).is_some_and(|p| p.1.begun));
+                at += part.len();
+                if (cut.begun || cut.goes_on) && !part.trim_end_matches('\n').contains('\n') {
+                    let literal = cut.begun && !part.ends_with('\n') || cut.goes_on;
+                    if literal || cut.begun {
+                        assert_eq!(bare(&plain(&html)), bare(part), "{text:?} {piece:?}");
+                    }
+                }
+            }
+            if cut_lines || parts.len() < 2 {
+                continue;
+            }
+            // A part of only marks is shown as it is: nothing would be read.
+            let says = |l: &str| !l.trim().starts_with("```") && l.contains(char::is_alphanumeric);
+            if !parts.iter().all(|p| p.0.lines().any(says)) {
+                continue;
+            }
+            whole_lines += 1;
+            in_code += usize::from(parts.iter().any(|p| p.1.block.is_some()));
+            // A block in two parts is two, one right after the other.
+            let one = |html: &str| {
+                let html = bare(html);
+                let mut blocks = html.split("</code></pre><pre><code");
+                let mut all = blocks.next().unwrap_or_default().to_owned();
+                all.extend(blocks.filter_map(|b| Some(b.split_once('>')?.1)));
+                all
+            };
+            let all = one(&parts.iter().map(shown).collect::<String>());
+            let whole = one(&render_markdown_to_html(&text));
+            assert_eq!(all, whole, "{text:?} {parts:?}");
+        }
+        assert!(
+            whole_lines > 1_000 && in_code > 300,
+            "{whole_lines} {in_code}"
+        );
+    }
+
+    /// The two texts of the review, in both directions, and what nobody knows
+    /// how it was cut.
+    #[test]
+    fn a_long_block_of_code_loses_no_operator() {
+        let line = "answer = (2)**(3)**(4) # ";
+        for (first, second) in [
+            ("ñ".repeat(1_700), "x".repeat(2_450)),
+            ("x".repeat(2_450), "ñ".repeat(1_700)),
+        ] {
+            let text = format!("```python\n{line}{first}\n{line}{second}\n```\n**end**");
+            let parts = daimon_core::segment::pieces(&text, 4_096);
+            assert_eq!(parts.len(), 2);
+            let mut read = String::new();
+            for piece in &parts {
+                let html = shown(piece);
+                assert!(
+                    html.starts_with("<pre><code class=\"language-python\">"),
+                    "{piece:?}"
+                );
+                read.push_str(&daimon_telegram_text::plain(&html));
+            }
+            assert_eq!(read, format!("{line}{first}\n{line}{second}\nend"));
+            assert!(shown(&parts[1]).ends_with("</code></pre>\n<b>end</b>"));
+            let unknown = markdown(&parts[0].0, &vec![(parts[0].0.len(), None)]);
+            assert_eq!(daimon_telegram_text::plain(&unknown), parts[0].0);
+        }
+    }
+
+    /// One of the texts of a progress message has no mark of another's.
+    #[test]
+    fn the_texts_of_one_message_have_each_their_marks() {
+        let (a, b) = ("```\nnot ended **x", "y** and\n```\n**so**");
+        let text = format!("{a}\n\n{b}");
+        let whole = Some(daimon_core::segment::Cut::default());
+        let made_of = vec![
+            (a.len(), whole.clone()),
+            (a.len() + 2, None),
+            (text.len(), whole),
+        ];
+        let html = markdown(&text, &made_of);
+        assert_eq!(html, "```\nnot ended **x\n\ny** and\n```\n<b>so</b>");
+    }
 
     /// the `BrainStorm` conversation, 2026-12-20: Telegram refused every `sendDocument` with a
     /// bare 400, so the document was left uncertain. The boundary was 71

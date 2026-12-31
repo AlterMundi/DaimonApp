@@ -14,6 +14,7 @@ use crate::ids::{OriginalId, TurnId};
 use crate::model::{
     Delivery, DeliveryState, ProgressText, ReturnAddress, Surface, Turn, TurnResult, TurnState,
 };
+use crate::segment::Cut;
 
 /// How long a text of a running turn waits before it is shown as progress: a
 /// turn that ends within it answers with its last text, and those that come
@@ -31,7 +32,13 @@ pub struct ProgressWrite {
     pub message: Option<String>,
     /// All it holds then.
     pub text: String,
+    /// The texts it is made of.
+    pub made_of: MadeOf,
 }
+
+/// Where each of the texts ends that a message is made of, and how it was cut
+/// out of its own ([`Delivery::cut`]): one has no mark of another's.
+pub type MadeOf = Vec<(usize, Option<Cut>)>;
 
 /// Answers that also stand in a progress message, to be taken out of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +51,8 @@ pub struct ProgressRemoval {
     pub message: String,
     /// What is left in it; none deletes it.
     pub text: Option<String>,
+    /// The texts that is made of.
+    pub made_of: MadeOf,
 }
 
 pub(super) fn message(d: &Delivery) -> Option<&String> {
@@ -62,15 +71,17 @@ pub(super) const fn stands(d: &Delivery) -> bool {
 }
 
 /// The texts one below the other; the pieces of one text as they were.
-pub(super) fn joined(texts: &[&Delivery]) -> String {
-    let mut out = String::new();
+pub(super) fn joined(texts: &[&Delivery]) -> (String, MadeOf) {
+    let (mut out, mut made_of) = (String::new(), Vec::new());
     for (i, d) in texts.iter().enumerate() {
         if i > 0 && texts[i - 1].said != d.said {
             out.push_str("\n\n");
+            made_of.push((out.len(), None));
         }
         out.push_str(&d.text);
+        made_of.push((out.len(), d.cut()));
     }
-    out
+    (out, made_of)
 }
 
 impl Core {
@@ -143,7 +154,7 @@ impl Core {
         }
         let all = self.beside(d);
         let limit = d.destination.surface.text_limit().unwrap_or(usize::MAX);
-        let fits = |texts: &[&Delivery]| joined(texts).encode_utf16().count() <= limit;
+        let fits = |texts: &[&Delivery]| joined(texts).0.encode_utf16().count() <= limit;
         let mut to = (all.iter().rev().find_map(|x| message(x)))
             .or_else(|| self.only_writing(d))
             .filter(|_| d.progress != Some(ProgressText::Opens));
@@ -168,11 +179,13 @@ impl Core {
             }
             deliveries.push(x.id.clone());
         }
+        let (text, made_of) = joined(&texts);
         Some(ProgressWrite {
             deliveries,
             to: d.destination.clone(),
             message: to.cloned(),
-            text: joined(&texts),
+            text,
+            made_of,
         })
     }
 
@@ -446,13 +459,15 @@ impl Core {
                 .filter(|x| message(x) == Some(m))
                 .partition(|x| self.to_take_out.contains(&x.id));
             seen.extend(moved.iter().map(|x| &x.id));
+            let (text, made_of) = joined(&left);
             out.insert(
                 (d.destination.conversation.clone(), m.clone()),
                 ProgressRemoval {
                     deliveries: moved.iter().map(|x| x.id.clone()).collect(),
                     to: d.destination.clone(),
                     message: m.clone(),
-                    text: (!left.is_empty()).then(|| joined(&left)),
+                    text: (!left.is_empty()).then_some(text),
+                    made_of,
                 },
             );
         }

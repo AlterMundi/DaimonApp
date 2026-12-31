@@ -809,9 +809,15 @@ impl Fixture {
                             },
                         });
                     }
-                    // Its objective says how long a step takes, whoever starts
-                    // it: this stop hook, or the core with its own prompt.
-                    let Directives { slow_ms, hold, .. } = parse(&self.goal.objective);
+                    // Its objective says how long a step takes and what comes
+                    // after it, whoever starts it: this stop hook, or the core
+                    // with its own prompt.
+                    let Directives {
+                        slow_ms,
+                        hold,
+                        late,
+                        ..
+                    } = parse(&self.goal.objective);
                     self.current = Some(Current {
                         turn: turn.clone(),
                         inputs: Vec::new(),
@@ -819,6 +825,7 @@ impl Fixture {
                         directives: Directives {
                             slow_ms,
                             hold,
+                            late,
                             ..Directives::default()
                         },
                         committed: true,

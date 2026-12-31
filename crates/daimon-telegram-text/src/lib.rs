@@ -16,23 +16,33 @@ use html_escape::encode_safe;
 
 /// The whole of `input` as Telegram's HTML.
 pub fn render_markdown_to_html(input: &str) -> String {
-    render_part("", input, "")
+    render_part(input, &Part::default())
 }
 
-/// `text` as Telegram's HTML, where it is a part of a long text cut between
-/// messages: `before` and `after` are the rest of it. A format that began in
-/// an earlier part goes on in it, and one that ends in a later part begins.
-/// A mark that the cut goes through is shown in both as it was written.
-pub fn render_part(before: &str, text: &str, after: &str) -> String {
-    let whole = format!("{before}{text}{after}");
-    let shown = before.len()..before.len() + text.len();
+/// What a part of a long text, cut between messages, cannot say of itself:
+/// whoever cuts it does. The default is a whole text.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Part<'a> {
+    /// The line that opened the block of code it begins in.
+    pub block: Option<&'a str>,
+    /// The backticks of the longest line after it that may close a block.
+    pub closes: usize,
+    /// Its first line began in the part before.
+    pub begun: bool,
+    /// Its last line goes on in the part after.
+    pub goes_on: bool,
+}
+
+/// `text` as Telegram's HTML, where it is this part of a text: a block of
+/// code goes on through a cut, and a line that a cut goes through is shown in
+/// both parts as it was written, for no part has its marks whole.
+pub fn render_part(text: &str, part: &Part) -> String {
     let mut marked = Marked {
-        text: &whole,
-        cuts: [shown.start, shown.end],
+        text,
         marks: Vec::new(),
     };
-    marked.blocks();
-    let output = marked.shown(&shown);
+    marked.blocks(part);
+    let output = marked.shown();
     // Of only marks nothing would be read, which Telegram refuses.
     if !text.trim().is_empty() && plain(&output).trim().is_empty() {
         encode_safe(text).to_string()
@@ -148,51 +158,56 @@ const DEEP: u32 = 8;
 
 struct Marked<'a> {
     text: &'a str,
-    /// Where the part that is shown begins and ends.
-    cuts: [usize; 2],
     /// The marks taken out, in order, and what is there instead.
     marks: Vec<(Range<usize>, Shown)>,
 }
 
 impl Marked<'_> {
     /// Blocks of code, and the lines that are not in one.
-    fn blocks(&mut self) {
+    fn blocks(&mut self, part: &Part) {
         let mut lines = Vec::new();
         let mut at = 0;
         for line in self.text.split_inclusive('\n') {
             lines.push(at..at + line.len());
             at += line.len();
         }
+        let last = lines.len();
+        let cut = |n: usize| n == 0 && part.begun || n + 1 == last && part.goes_on;
+        let text = self.text;
+        let fences: Vec<_> = (lines.iter().enumerate())
+            .map(|(n, line)| fence(&text[line.clone()]).filter(|_| !cut(n)))
+            .collect();
         // The longest fence that closes from each line on.
-        let mut closing = vec![0; lines.len() + 1];
-        for (n, line) in lines.iter().enumerate().rev() {
-            let own = fence(&self.text[line.clone()]).filter(|(_, info)| info.is_empty());
+        let mut closing = vec![part.closes; last + 1];
+        for (n, own) in fences.iter().enumerate().rev() {
+            let own = own.filter(|(_, info)| info.is_empty());
             closing[n] = closing[n + 1].max(own.map_or(0, |(ticks, _)| ticks));
         }
-        let mut n = 0;
-        while let Some(line) = lines.get(n).cloned() {
-            n += 1;
-            let begun = fence(&self.text[line.clone()]);
-            let Some((ticks, info)) = begun.filter(|(ticks, _)| closing[n] >= *ticks) else {
-                let end = line.start + self.text[line.clone()].trim_end().len();
-                self.inline(line.start..end, 0);
-                continue;
-            };
-            let class = match info {
-                "" => String::new(),
-                info => format!(" class=\"language-{}\"", encode_safe(info)),
-            };
-            let open = Shown::Open(format!("<pre><code{class}>"), "</code></pre>");
-            self.marks.push((line.clone(), open));
-            while let Some(end) = lines.get(n).cloned() {
-                n += 1;
-                let closes = fence(&self.text[end.clone()]);
-                if closes.is_some_and(|(t, info)| t >= ticks && info.is_empty()) {
+        let mut open = part.block.and_then(fence);
+        if let Some((_, info)) = open {
+            self.marks.push((0..0, block(info)));
+        }
+        // Where the line after the one that opened the block begins.
+        let mut content = 0;
+        for (n, line) in lines.into_iter().enumerate() {
+            match (open, fences[n]) {
+                (Some((ticks, _)), Some((t, ""))) if t >= ticks => {
                     // With the line break before it; its own one stays.
-                    let from = line.end.max(end.start.saturating_sub(1));
-                    let to = end.start + self.text[end].trim_end().len();
+                    let from = content.max(line.start.saturating_sub(1));
+                    let to = line.start + text[line].trim_end().len();
                     self.marks.push((from..to, Shown::Close));
-                    break;
+                    open = None;
+                }
+                (Some(_), _) => {}
+                (None, Some((ticks, info))) if closing[n + 1] >= ticks => {
+                    content = line.end;
+                    self.marks.push((line, block(info)));
+                    open = Some((ticks, info));
+                }
+                _ if cut(n) => {}
+                _ => {
+                    let end = line.start + text[line.clone()].trim_end().len();
+                    self.inline(line.start..end, 0);
                 }
             }
         }
@@ -226,9 +241,7 @@ impl Marked<'_> {
                     at = end;
                 }
                 '[' => {
-                    if let Some((label, url)) = link(text, at)
-                        && !self.cuts.iter().any(|c| (at + 1..=url.end).contains(c))
-                    {
+                    if let Some((label, url)) = link(text, at) {
                         let whole = at..url.end + 1;
                         at = whole.end;
                         out.push(Token::Link(whole, label, url));
@@ -327,54 +340,25 @@ impl Marked<'_> {
         against(kind, after, before, "([{", "([{«“")
     }
 
-    /// The part between `part`'s ends, with the formats that are open there.
-    fn shown(&self, part: &Range<usize>) -> String {
+    /// The text with its formats, all closed where it ends.
+    fn shown(&self) -> String {
         let mut output = String::new();
-        let mut open: Vec<(&str, &str)> = Vec::new();
+        let mut open = Vec::new();
         let mut at = 0;
-        let mut begun = false;
         for (mark, shown) in &self.marks {
-            if mark.start >= part.end {
-                break;
-            }
-            if mark.end > part.start {
-                if !begun {
-                    begun = true;
-                    output.extend(open.iter().map(|(tag, _)| *tag));
-                }
-                self.text_of(at.max(part.start)..mark.start, &mut output);
-            }
+            self.text_of(at..mark.start, &mut output);
             at = mark.end;
-            let whole = part.start <= mark.start && mark.end <= part.end;
-            if mark.end > part.start && !whole {
-                self.text_of(
-                    mark.start.max(part.start)..mark.end.min(part.end),
-                    &mut output,
-                );
-            }
             match shown {
                 Shown::Open(tag, close) => {
-                    open.push((tag, close));
-                    if begun {
-                        output.push_str(tag);
-                    }
+                    open.push(*close);
+                    output.push_str(tag);
                 }
-                Shown::Close => {
-                    if let Some((_, close)) = open.pop()
-                        && begun
-                    {
-                        output.push_str(close);
-                    }
-                }
-                Shown::As(text) if whole => output.push_str(text),
-                Shown::As(_) => {}
+                Shown::Close => output.push_str(open.pop().unwrap_or_default()),
+                Shown::As(text) => output.push_str(text),
             }
         }
-        if !begun {
-            output.extend(open.iter().map(|(tag, _)| *tag));
-        }
-        self.text_of(at.max(part.start)..part.end, &mut output);
-        output.extend(open.iter().rev().map(|(_, close)| *close));
+        self.text_of(at..self.text.len(), &mut output);
+        output.extend(open.into_iter().rev());
         output
     }
 
@@ -419,6 +403,15 @@ fn tags(kind: (char, usize)) -> Option<(&'static str, &'static str)> {
         // `__init__.py`
         _ => None,
     }
+}
+
+/// A block of code in this language, or none.
+fn block(info: &str) -> Shown {
+    let class = match info {
+        "" => String::new(),
+        info => format!(" class=\"language-{}\"", encode_safe(info)),
+    };
+    Shown::Open(format!("<pre><code{class}>"), "</code></pre>")
 }
 
 /// The backticks a line of a block of code begins or ends with, and what it
@@ -586,26 +579,31 @@ mod tests {
     }
 
     #[test]
-    fn a_cut_goes_on_with_what_it_left_open() {
-        let (a, b) = ("```rs\nlet a;\nle", "t b;\n```\n**end**");
+    fn a_part_shows_what_its_cut_says_and_no_more() {
+        let part = |text: &str, part: Part| render_part(text, &part);
+        let whole = Part::default();
+        let rs = Some("```rs");
+        // A block goes on in the next part, and one that never ends is none.
         assert_eq!(
-            [render_part("", a, b), render_part(a, b, "")],
-            [
-                "<pre><code class=\"language-rs\">let a;\nle</code></pre>",
-                "<pre><code class=\"language-rs\">t b;</code></pre>\n<b>end</b>"
-            ]
+            part("**a**\n```rs\nlet a;\n", Part { closes: 3, ..whole }),
+            "<b>a</b>\n<pre><code class=\"language-rs\">let a;\n</code></pre>"
         );
-        let (a, b) = ("so **bold ", "words** end");
+        assert_eq!(part("```rs\nlet a;\n", whole), "```rs\nlet a;\n");
         assert_eq!(
-            [render_part("", a, b), render_part(a, b, "")],
-            ["so <b>bold </b>", "<b>words</b> end"]
+            part("(2)**(3)**(4)\n```\n**end**", Part { block: rs, ..whole }),
+            "<pre><code class=\"language-rs\">(2)**(3)**(4)</code></pre>\n<b>end</b>"
         );
-        // What the cut goes through is as it was written, on both sides.
-        let (a, b) = ("see [the ", "site](https://a.b) *");
+        // The line that the cut goes through is as it was written.
+        let cut = Part {
+            begun: true,
+            goes_on: true,
+            ..whole
+        };
         assert_eq!(
-            [render_part("", a, b), render_part(a, b, "*b**")],
-            ["see [the ", "site](https:&#x2F;&#x2F;a.b) *<b></b>"]
+            part("words** x\n**so**\nand **bold ", cut),
+            "words** x\n<b>so</b>\nand **bold "
         );
+        assert_eq!(part("```\n**x**\n```", cut), "```\n<b>x</b>\n```");
     }
 
     /// Whether every tag is closed, in order.
@@ -645,11 +643,11 @@ mod tests {
         all.into_iter().collect()
     }
 
-    /// Any text, cut anywhere: well formed, never empty, no longer to read
+    /// Any text, whole or any part of one: well formed, never empty, no longer to read
     /// than what was written, and with every letter and digit of it. A mark
     /// that is gone is of a format that is shown.
     #[test]
-    fn any_text_cut_anywhere_keeps_all_that_it_says() {
+    fn any_text_and_any_part_keeps_all_that_it_says() {
         let pieces = [
             "**",
             "*",
@@ -703,23 +701,23 @@ mod tests {
                 formats || marks(&plain(&html)) == marks(&text),
                 "{text:?} {html}"
             );
-            let mut cuts: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
-            cuts.push(text.len());
-            let (a, b) = (cuts[next(cuts.len())], cuts[next(cuts.len())]);
-            let (a, b) = (a.min(b), a.max(b));
-            let parts = [(0, a), (a, b), (b, text.len())];
-            for (from, to) in parts {
-                let part = &text[from..to];
-                let html = render_part(&text[..from], part, &text[to..]);
+            for n in 0..4 {
+                let part = Part {
+                    block: [None, Some("```"), Some("````rs")][next(3)],
+                    closes: [0, 3, 4][next(3)],
+                    begun: n & 1 == 1,
+                    goes_on: n & 2 == 2,
+                };
+                let html = render_part(&text, &part);
                 assert!(well_formed(&html), "{text:?} {part:?} {html}");
                 assert!(!html.is_empty());
                 let read = plain(&html);
                 assert!(
-                    units(&read) <= units(part).max(1),
+                    units(&read) <= units(&text).max(1),
                     "{text:?} {part:?} {html}"
                 );
                 // What is read of a part is of that part.
-                let mut left = letters(part);
+                let mut left = letters(&text);
                 for c in letters(&read).chars() {
                     let at = left.find(c);
                     let at = at.unwrap_or_else(|| panic!("{c} more: {text:?} {part:?} {html}"));

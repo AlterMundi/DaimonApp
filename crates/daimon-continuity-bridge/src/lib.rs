@@ -776,6 +776,7 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             dedup: Some(format!("tg:{update}")),
             envelope: Some(SurfaceEnvelope::telegram(&payload)),
             again: None,
+            speaks_to: None,
             commission: None,
             project: None,
         };
@@ -1540,6 +1541,7 @@ fn original(
         dedup: Some(dedup),
         envelope: None,
         again: None,
+        speaks_to: None,
         commission: None,
         project: None,
     })
@@ -1831,6 +1833,8 @@ fn carry_more(
                 said: None,
                 progress: None,
                 quiet: false,
+                speaks_to: None,
+                cut: None,
             };
             put(docs, "delivery", &d.id.0.clone(), &d)?;
         }
@@ -1878,6 +1882,8 @@ fn carry_more(
                 said: None,
                 progress: None,
                 quiet: false,
+                speaks_to: None,
+                cut: None,
             };
             put(docs, "delivery", &x.id.0.clone(), &x)?;
         }

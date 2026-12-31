@@ -1,6 +1,7 @@
 use super::*;
 use daimon_core::engine::Incoming;
 use daimon_core::ids::{ConversationId, HumanId};
+use daimon_core::model::Author;
 use serde_json::json;
 
 fn config(dir: &Path) -> Config {
@@ -101,22 +102,40 @@ fn a_heading_uses_the_words_of_the_app() {
     assert_eq!(heading(&o, None), "DaimonApp");
 }
 
-/// Review of #2158, case 1: what a delivery says is for whoever wrote what it
-/// answers or what its turn began with, never guessed from an empty list. Nor
-/// is anything copied for one person alone, or before the app has it.
+/// Review of #2158, case 1: whose a message is goes by the identifier its
+/// writer has on that client, and whom an answer speaks to by what the core
+/// said when it made it: what does not say is not copied. Nor is anything for
+/// one person alone, or before the app has it.
 #[test]
 fn only_what_is_for_everyone_and_of_the_paired_person_is_copied() {
+    use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().unwrap();
-    let config = config(dir.path());
+    let mut config = config(dir.path());
+    let file = dir.path().join("human.json");
+    let ids = json!([{"client": "telegram", "id": "100"},
+        {"client": "web", "id": "person@example.org"}]);
+    let person = json!({"name": "Person", "identifiers": ids});
+    std::fs::write(&file, person.to_string()).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    config.human_identity = Some(file);
     let store = daimon_core::Store::open(&dir.path().join("core.sqlite")).unwrap();
     let mut core = Core::open(store, crate::core_config(&config), Timestamp::now()).unwrap();
     crate::prepare(&mut core, &config, None).unwrap();
     let kept = Kept::from_here("100:8", core.sequence());
-    let person = human(&config);
     let alone = Audience::Human {
-        id: HumanId::new("100"),
+        id: HumanId::new("person@example.org"),
     };
-    let write = |core: &mut Core, by: &str, audience: &Audience, n: u32| {
+    for (n, (by, audience)) in [
+        ("person@example.org", &Audience::Everyone),
+        ("person@example.org", &alone),
+        ("200", &Audience::Everyone),
+        // Another person, whose name in the app is the paired one's in
+        // Telegram.
+        ("100", &Audience::Everyone),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         core.receive(
             Timestamp::now(),
             Incoming {
@@ -140,53 +159,41 @@ fn only_what_is_for_everyone_and_of_the_paired_person_is_copied() {
             },
         )
         .unwrap();
-    };
-    write(&mut core, "100", &Audience::Everyone, 1);
-    write(&mut core, "100", &alone, 2);
-    write(&mut core, "200", &Audience::Everyone, 3);
-    let id = |core: &Core, n: u32| {
-        let text = format!("message {n}");
-        let mut all = core.originals();
-        all.find(|o| o.text == text).unwrap().id.clone()
-    };
-    assert_eq!(found(&core, &kept, &person).0, [id(&core, 1).0]);
-    let delivery = |core: &Core, covers: &[u32], audience: &Audience, more: Value| {
-        let covers: Vec<_> = covers.iter().map(|n| id(core, *n)).collect();
+    }
+    let first = core.originals().find(|o| o.text == "message 0").unwrap();
+    assert_eq!(found(&core, &kept).0, std::slice::from_ref(&first.id.0));
+    let delivery = |audience: &Audience, more: Value| {
         let mut d = json!({
-            "id": "d-0000000099", "conversation": "100:8", "turn": null, "covers": covers,
+            "id": "d-0000000099", "conversation": "100:8", "turn": null, "covers": [],
             "destination": {"surface": "web", "conversation": "100:1", "message": "m1"},
             "audience": audience, "part": 0, "parts": 1, "kind": "answer", "text": "x",
-            "state": {"state": "published", "message": "r", "at": 1}, "created_at": u64::MAX / 2
+            "state": {"state": "published", "message": "r", "at": 1}, "created_at": 1
         });
         let into = d.as_object_mut().unwrap();
         into.extend(more.as_object().unwrap().clone());
         serde_json::from_value::<Delivery>(d).unwrap()
     };
-    let copied = |core: &Core, covers: &[u32], audience: &Audience, more: Value| {
-        let d = delivery(core, covers, audience, more);
-        matches!(verdict(core, &d, &person), Verdict::Copy)
+    let copied = |audience: &Audience, more: Value| {
+        matches!(verdict(&core, &delivery(audience, more)), Verdict::Copy)
     };
     let all = Audience::Everyone;
-    assert!(copied(&core, &[1], &all, json!({})));
-    assert!(!copied(&core, &[2], &alone, json!({})));
-    assert!(!copied(&core, &[3], &all, json!({})), "to somebody else");
-    assert!(copied(&core, &[1, 3], &all, json!({})), "to both");
-    let unknown = json!({"turn": "t-1", "late": "l1"});
-    assert!(!copied(&core, &[], &all, unknown), "of a turn not known");
-    let pending = json!({"state": {"state": "pending"}});
-    let d = delivery(&core, &[1], &all, pending);
-    assert!(matches!(verdict(&core, &d, &person), Verdict::Wait));
-    // What nobody asked for goes to whoever wrote last.
-    assert!(!copied(&core, &[], &all, json!({})), "200 wrote last");
-    write(&mut core, "100", &Audience::Everyone, 4);
-    assert!(copied(&core, &[], &all, json!({})));
-    let command = json!({"kind": "notice"});
-    assert!(!copied(&core, &[], &all, command), "a command's answer");
+    assert!(copied(&all, json!({"speaks_to": "paired"})));
+    assert!(!copied(&alone, json!({"speaks_to": "paired"})));
+    assert!(!copied(&all, json!({"speaks_to": "another"})));
+    assert!(!copied(&all, json!({"speaks_to": "unknown"})));
+    assert!(!copied(&all, json!({})), "of an earlier release");
+    let pending = json!({"speaks_to": "paired", "state": {"state": "pending"}});
+    assert!(matches!(
+        verdict(&core, &delivery(&all, pending)),
+        Verdict::Wait
+    ));
+    let command = json!({"kind": "notice", "speaks_to": "paired"});
+    assert!(!copied(&all, command), "a command's answer");
 }
 
 /// The next message of what is owed, and how it is owed after it.
-fn next(core: &Core, o: &Owed, kept: &Kept, config: &Config, who: &str) -> Option<(Copy, Owed)> {
-    match message(core, o, kept, &human(config), Some(who)) {
+fn next(core: &Core, o: &Owed, kept: &Kept, who: &str) -> Option<(Copy, Owed)> {
+    match message(core, o, kept, Some(who)) {
         Next::Is(copy, mut owed) => {
             owed.went();
             Some((*copy, owed))
@@ -238,12 +245,12 @@ fn what_the_person_wrote_is_there_once_and_whole() {
         let mut o = Owed::new(core.originals().next().unwrap().id.0.clone(), now());
         let mut read = String::new();
         for who in ["Person", "PersonChanged", "P", "A longer name than any"] {
-            let Some((copy, left)) = next(&core, &o, &kept, &config, who) else {
+            let Some((copy, left)) = next(&core, &o, &kept, who) else {
                 break;
             };
             read.push_str(&copy.delivery.text);
             o = left;
-            assert_eq!(copy.last, next(&core, &o, &kept, &config, who).is_none());
+            assert_eq!(copy.last, next(&core, &o, &kept, who).is_none());
         }
         assert_eq!(read, format!("Person · DaimonApp\n{shown}"));
     }
