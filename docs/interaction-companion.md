@@ -29,6 +29,14 @@ scope and expiry, never the credential. Transfer only that private device file
 through the selected authorized access route. Do not copy bot credentials,
 native authentication, other session history or the server grant directory.
 
+For a device of the person that has to go on without anybody's care, use
+`--until-removed` instead of `--seconds`. Its grant has no end (`"expires": null`):
+it keeps its access while the receiving profile and the human stay the same, until
+`revoke GRANT_ID`, which ends it at once. It needs no Home, so it also works where the
+login of the person cannot be reached. Its device file says `"expires": 0`. There is
+nothing to renew in it, and a read-only monitor cannot have it. A release from before
+this option refuses that one grant and reads the others as before.
+
 The device file supplies the exact HTTPS origin/prefix, `Authorization: Companion
 TOKEN` and `X-Dashboard-CSRF` value. POST requests retain the exact configured
 `Origin`. Input UUIDs, immutable clip hashes, source/revision reply references and
@@ -48,7 +56,7 @@ Grants bind the selected bot, HTTPS origin/prefix and actual receiving authority
 The live human grant and device record are checked again after private I/O,
 including synthesis. Changed authority, expiry, disabled device access, unsafe
 records or revocation deny the next request. Restart retains grants without a
-new token or model call. The default lifetime is one day, bounded to 30 days;
+new token or model call. The default lifetime is one day, bounded to 30 days, or none with `--until-removed`;
 renewal is an explicit owner operation. Disabling the route does not erase records.
 
 Extend an existing interaction-only button enrollment without replacing the

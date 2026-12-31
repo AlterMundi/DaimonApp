@@ -1080,6 +1080,40 @@ class Companion(unittest.TestCase):
         self.assertEqual(self.client.get('/api/state',headers=self.headers).status_code,403)
         self.assertEqual(len(self.speech.calls),0)
 
+    def test_one_enrolled_until_removed_has_no_end_and_removal_cuts_it(self):
+        output=self.root/'lasting.json'
+        receipt=self.grants.enroll('Another host',output,None,artifact_access=True,workspace_access=True)
+        ident=receipt['grant_id'];record=self.root/'grants'/(ident+'.json')
+        self.assertIsNone(receipt['expires']);self.assertIsNone(read_json(record)['expires'])
+        self.assertEqual(read_json(output)['expires'],0,'A client reads a number')
+        self.headers={**self.headers,'authorization':read_json(output)['authorization'],
+                      'x-dashboard-csrf':read_json(output)['csrf']}
+        later=time.time()+365*86400
+        with patch('dashboard.companion.time.time',return_value=later):
+            self.assertEqual(self.client.get('/api/interaction',headers=self.headers).status_code,200)
+            old=self.receipt['grant_id']
+            self.assertFalse(self.grants.alive(read_json(self.root/'grants'/(old+'.json'))))
+        # What the owner changes in it leaves it without an end, and there is nothing to renew.
+        self.grants.artifacts(ident,False);self.grants.workspace(ident,False);self.grants.coordination(ident,True)
+        self.assertIsNone(read_json(record)['expires'])
+        with self.assertRaises(ValueError):self.grants.renew(ident,86400)
+        lasting=read_json(record)
+        # Only that: no end said, another scope, or anything that is not a time gives nothing.
+        for change in ({'expires':False},{'expires':0},{'expires':'never'},{'scope':'monitor_readonly'},
+                       {'authority':'changed'},{'human':101},{'kind':'app'}):
+            self.assertFalse(self.grants.alive({**lasting,**change}),change)
+        self.assertFalse(self.grants.alive({k:v for k,v in lasting.items() if k!='expires'}))
+        with self.assertRaises(ValueError):
+            self.grants.enroll('Monitor',self.root/'monitor.json',None,scope='monitor_readonly')
+        # A request that is being served when it is removed gives nothing either.
+        self.speech.hold=True
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            pending=pool.submit(self.audio)
+            self.assertTrue(self.speech.entered.wait(timeout=4))
+            self.grants.revoke(ident)
+            self.speech.release.set();self.assertEqual(pending.result(timeout=8).status_code,401)
+        self.assertEqual(self.client.get('/api/interaction',headers=self.headers).status_code,401)
+
     def test_renewal_refuses_changed_authority_scope_owner_and_revoked_grants(self):
         original=read_json(self.record)
         for change in ({'authority':'changed'},{'scope':'monitor_readonly'},
