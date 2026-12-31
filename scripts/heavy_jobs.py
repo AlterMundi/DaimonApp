@@ -76,8 +76,9 @@ class Lane:
         """What the machine of a CI job has of its own: its folder for temporary files, its Python, its CODEX_HOME."""
         python = next((s['with']['python-version'] for s in self.steps() if 'setup-python' in s.get('uses', '')), '3.12')
         subprocess.run(['uv', 'venv', '-q', '--seed', '--python', python, str(self.temp / 'python')], check=True)
-        env = {k: v for k, v in os.environ.items() if k not in ('PYTHONPATH', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS')}
+        env = {k: v for k, v in os.environ.items() if k not in ('PYTHONPATH', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS', 'PIP_LOG')}
         self.env = env | {
+            'PIP_CONFIG_FILE': '/dev/null',   # the machine's names a log that only root writes: each line of it became an error of 40
             'PATH': f"{self.temp}/python/bin:{Path.home()}/.cargo/bin:/usr/local/bin:/usr/bin:/bin", 'TMPDIR': str(self.temp), 'RUNNER_TEMP': str(self.temp),
             'GITHUB_STEP_SUMMARY': str(self.temp / 'step-summary'), 'CODEX_HOME': str(self.temp / 'codex-home'), 'USER': Path.home().name,
             'CARGO_TERM_COLOR': 'never', 'CARGO_INCREMENTAL': '0'} | {k: fill(v, self.names) for k, v in self.job.get('env', {}).items()}
