@@ -39,7 +39,8 @@ pub struct Device {
     pub origin: String,
     /// The path it is served under.
     pub prefix: String,
-    /// When the grant ends, in seconds since 1970.
+    /// What the Gateway said of its end when it was given, in seconds since 1970; 0: it
+    /// has none. It decides nothing: an access ended when the Gateway says so.
     pub expires: i64,
     authorization: String,
     csrf: String,
