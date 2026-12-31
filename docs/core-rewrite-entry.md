@@ -2547,6 +2547,30 @@ stays there too, so the chat has it twice. Restart the relay from the same
 package before the new entry serves. Journey:
 `tests/core_journeys/j_progress.py`.
 
+### The format of a text in Telegram
+
+The core keeps what a daimon writes as it wrote it, in markdown: that is what the
+app, the history and the model read. The entry renders it when it sends it
+(`Format` in `crates/daimon-entry/src/telegram.rs`), as Telegram's HTML and with
+the renderer of the old engine, which both now take from
+`crates/daimon-telegram-text`: answers, notices, the progress message and its
+edits.
+
+- **Long texts.** The core cuts a text at 4,096 characters of its markdown, and
+  Telegram counts what is left once the marks are read, which is never more. A
+  block of code, a bold or a code that the cut leaves open goes on in the next
+  message; every message is well formed by itself.
+- **A format that Telegram refuses** proves that nothing was published. The same
+  text goes once more as it was written: one message, nothing uncertain.
+- **What is read back by its words** when a person answers it (`/pending`,
+  `/status`) goes as it is.
+- **The relay** lets an edit through with `parse_mode` `HTML`. A relay of before
+  this refuses it, and nothing is changed by that: the entry makes its edits with
+  no format from there on, until it starts again. So restart the relay from the
+  same package.
+
+Journey: `tests/core_journeys/j_progress.py`, P20 and P21.
+
 ## Requests across engines (`src/ledger.rs`)
 
 - **Old asks new** (the Integradora asks #Rewrite): the old engine registers
