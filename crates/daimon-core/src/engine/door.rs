@@ -346,6 +346,7 @@ impl Core {
             late: None,
             said: None,
             progress: None,
+            took: None,
             quiet: false,
         });
         self.emit(EventKind::Delivery {
@@ -401,6 +402,7 @@ impl Core {
             late: None,
             said: None,
             progress: None,
+            took: None,
             quiet: false,
         });
         self.emit(EventKind::Delivery {

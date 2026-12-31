@@ -387,9 +387,12 @@ readers are not switched yet.
   written again if it proves to be the answer. Then a `status` of
   `core_deliveries` comes, with the `doc.delivery` of that `reply` in `answer`:
   it is the answer from there on, as one with `kind: "answer"` that came at that
-  moment. It comes once for each part of the answer, only for what was there as
-  `progress`; what no `status` names was only said on the way. An earlier
-  release wrote none.
+  moment. It comes once for each of those replies, which may be after the end of
+  its turn. A `progress` reply of `core_deliveries` that no `status` names is, so
+  far, only what was said on the way. Nothing else follows from there being no
+  `status`: not about the turn, nor about an answer that has its own row or that
+  the Gateway wrote. An earlier release wrote none, and an answer that was moved
+  before this one stays as it was.
   What it says in a turn that serves nothing of the person has `asked_by`, with
   whose it is in `kind`: `topic` (another conversation, with `conversation` and
   `name`), `being` (another being, or somebody of the tribe, with `author` and

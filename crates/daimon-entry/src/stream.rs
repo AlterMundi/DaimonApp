@@ -68,9 +68,11 @@
 //!   Telegram has it, as a `progress` reply that answers nothing: it keeps its
 //!   key and stays as it was written when it proves to be a part of the answer,
 //!   and an answer with the same words, sent as a message of its own, is not
-//!   written again. Then a status of the answer (`ID:answer`) says which row
-//!   that was there is it: only the writer knows, that found it there. After
-//!   the turn none is written any more. A step of the goal
+//!   written again. Then a status (`ID:answer`) says of that row that it is
+//!   the answer, once for each row, because the core made it so: the same
+//!   delivery, or the one that the answer took (`Delivery::took`). Never
+//!   because the words are the same. A text written outside any turn is of its
+//!   own, whatever it says. After the turn none is written any more. A step of the goal
 //!   is told to run from its start, though it said nothing yet.
 //! - **Settled by hand is said so.** An answer whose acknowledgement was lost
 //!   and that a person settled as seen, or dismissed, ends the wait of its
@@ -100,10 +102,10 @@ use std::time::Duration;
 use daimon_core::Core;
 use daimon_core::files::MAX_FILE_BYTES;
 use daimon_core::host::HostHandle;
-use daimon_core::ids::{OriginalId, Timestamp, TurnId};
+use daimon_core::ids::{DeliveryId, OriginalId, Timestamp, TurnId};
 use daimon_core::model::{
     Audience, Author, ConsultationState, Delivery, DeliveryKind, DeliveryState, PEER_MESSAGES,
-    ResolveAction, Surface, TRIBE_MEMBER, TurnResult, anothers, whose_turn,
+    ProgressText, ResolveAction, Surface, TRIBE_MEMBER, TurnResult, anothers, whose_turn,
 };
 use daimon_core::observe::{Observation, OriginalView, TurnView};
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, params};
@@ -158,9 +160,8 @@ pub(crate) enum Only {
     /// Not if the Gateway already shows this message of the app here, as it
     /// does with what was said by voice.
     Unless(String),
-    /// Only if one of these replies was written as said on the way, and it is
-    /// named (`answer`): it was the answer. The first is the answer's own.
-    Proves(Vec<String>),
+    /// Only if this reply was written as said on the way.
+    Proves(String),
     /// Only if this one is there: the end of a turn that was told to run. The
     /// same row comes later as `Always` when the turn has something to show.
     With(String),
@@ -454,6 +455,40 @@ fn for_others(obs: &Observation, home: &str) -> HashMap<TurnId, Value> {
     turns.filter_map(|t| Some((t.id.clone(), of(t)?))).collect()
 }
 
+/// The text said on the way that the core made this answer (`Delivery::took`):
+/// its own, or that of the same part of the same answer at another destination,
+/// where a message that was read late gets it again. One that was said on the
+/// way itself (`said`) took none.
+fn took<'a>(all: &'a [Delivery], d: &'a Delivery) -> Option<&'a DeliveryId> {
+    let same = |x: &&Delivery| {
+        x.kind == d.kind
+            && x.late.is_none()
+            && (&x.turn, x.part, x.parts) == (&d.turn, d.part, d.parts)
+            && x.destination != d.destination
+            && x.text == d.text
+    };
+    d.took.as_ref().or_else(|| {
+        (d.said.is_none())
+            .then(|| all.iter().filter(same).find_map(|x| x.took.as_ref()))
+            .flatten()
+    })
+}
+
+/// The same for an answer of before the core kept which text it took: those of
+/// its turn that say the same and were taken by one, or by whoever settled it.
+/// It is not written twice; which one it was is not said.
+fn taken_before(all: &[Delivery], d: &Delivery) -> Vec<String> {
+    let settled = matches!(d.state, DeliveryState::Resolved { .. });
+    (all.iter())
+        .filter(|x| x.kind == DeliveryKind::Progress && x.turn == d.turn && x.text == d.text)
+        .filter(|x| {
+            let gone = Some(ProgressText::Gone);
+            settled || x.progress == gone || matches!(x.progress, Some(ProgressText::Moved { .. }))
+        })
+        .map(|x| x.id.0.clone())
+        .collect()
+}
+
 /// The rows of the conversation `home` in an observation, as the paired
 /// `human` sees them: the people's messages posted in the topic (with
 /// their phase, per attempt), what peers wrote over Matrix, the replies
@@ -667,12 +702,16 @@ pub(crate) fn rows(
         let turn = (d.turn.as_ref())
             .filter(|_| answers || kind == "progress")
             .map(|t| t.0.clone());
-        // The same words of this turn, that were there while it ran.
-        let before = (obs.deliveries.iter())
-            .filter(|x| kind == "answer" && x.kind == DeliveryKind::Progress)
-            .filter(|x| x.turn == d.turn && x.text == d.text && x.id != d.id)
-            .map(|x| x.id.0.clone())
-            .collect::<Vec<_>>();
+        // What was said on the way and the core made this answer, or the same
+        // one where it was given first.
+        let took = (kind == "answer" && d.late.is_none())
+            .then(|| took(&obs.deliveries, d))
+            .flatten();
+        let before = match took {
+            Some(id) => vec![id.0.clone()],
+            None if kind == "answer" && d.late.is_none() => taken_before(&obs.deliveries, d),
+            None => Vec::new(),
+        };
         // Nothing that changes after it is written: the originals a reply
         // covers can grow (a steer acknowledged late), so coverage is the
         // originals' own answered status, not part of the reply.
@@ -707,19 +746,22 @@ pub(crate) fn rows(
             },
         });
         if kind == "answer" {
-            let mut doc = json!({"local_turn": turn, "conversation": home, "engine": "new"});
+            // It took that one, or is that one itself.
+            let it = took.unwrap_or(&d.id).0.clone();
+            let mut doc = json!({"local_turn": turn, "conversation": home, "engine": "new",
+                "answer": it});
             if let Some(who) = d.turn.as_ref().and_then(|t| others.get(t)) {
                 doc["asked_by"] = who.clone();
             }
             out.push(Row {
                 kind: "status",
                 source: "core_deliveries",
-                key: format!("{}:answer", d.id.0),
+                key: format!("{it}:answer"),
                 at,
                 text: None,
                 whole: None,
                 doc,
-                only: Only::Proves([vec![d.id.0.clone()], before].concat()),
+                only: Only::Proves(it),
             });
         }
     }
@@ -1032,7 +1074,6 @@ impl Writer {
                 )
                 .map_err(failed)?;
             for (r, key) in &fresh {
-                let mut doc = r.doc.clone();
                 let mut has = |local: &String| {
                     there
                         .exists(params![r.source, format!("{scope}{local}"), r.kind])
@@ -1050,30 +1091,15 @@ impl Writer {
                             |x| x.get::<_, bool>(0),
                         )
                         .map_err(failed)?,
-                    Only::Proves(keys) => {
-                        let mut it = None;
-                        for (nth, local) in keys.iter().enumerate() {
-                            let was: Option<String> = there
-                                .query_row(
-                                    params![r.source, format!("{scope}{local}"), "reply"],
-                                    |x| x.get(3),
-                                )
-                                .optional()
-                                .map_err(failed)?;
-                            let was = was.and_then(|was| serde_json::from_str::<Value>(&was).ok());
-                            let Some(was) = was else { continue };
-                            if was["kind"] == "progress" {
-                                it = Some(local);
-                            }
-                            // Its own row, written as the answer, says so by itself.
-                            if it.is_some() || nth == 0 {
-                                break;
-                            }
-                        }
-                        if let Some(it) = it {
-                            doc["answer"] = it.as_str().into();
-                        }
-                        it.is_some()
+                    Only::Proves(local) => {
+                        let was: Option<String> = there
+                            .query_row(params![r.source, format!("{scope}{local}"), "reply"], |x| {
+                                x.get(3)
+                            })
+                            .optional()
+                            .map_err(failed)?;
+                        was.and_then(|was| serde_json::from_str::<Value>(&was).ok())
+                            .is_some_and(|was| was["kind"] == "progress")
                     }
                     Only::Without(keys) => {
                         let mut none = true;
@@ -1091,7 +1117,7 @@ impl Writer {
                     }
                     continue;
                 }
-                let (row, doc) = (&doc, doc.to_string());
+                let doc = r.doc.to_string();
                 let n = insert
                     .execute(params![
                         human,
@@ -1119,7 +1145,7 @@ impl Writer {
                     .optional()
                     .map_err(failed)?;
                 let same = held.is_some_and(|(whose, at, text, was)| {
-                    let same = |was: String| was == doc || !r.echo() && said(&was, row);
+                    let same = |was: String| was == doc || !r.echo() && said(&was, &r.doc);
                     (whose, at) == (human, Some(session))
                         && (text == r.text || with_note(r, text.as_deref()))
                         && was.is_some_and(same)

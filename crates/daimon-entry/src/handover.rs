@@ -385,6 +385,7 @@ pub(crate) fn notices(
             late: None,
             said: None,
             progress: None,
+            took: None,
             quiet: false,
         })
         .collect()

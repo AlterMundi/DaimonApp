@@ -297,7 +297,7 @@ fn only_a_delivery_for_everyone_or_the_paired_human_is_shown() {
 
 // ---- review of #1849, round 2 ----------------------------------------
 
-use daimon_core::model::DeliveryState;
+use daimon_core::model::{DeliveryState, ProgressText, ResolveAction};
 
 fn observed(deliveries: Vec<daimon_core::model::Delivery>) -> Observation {
     Observation {
@@ -340,6 +340,7 @@ fn answer(
         late: None,
         said: None,
         progress: None,
+        took: None,
         quiet: false,
     }
 }
@@ -490,8 +491,10 @@ fn what_a_turn_says_is_told_while_it_runs_and_once() {
     ];
     ended[0].parts = 2;
     (ended[2].part, ended[2].parts) = (1, 2);
+    ended[1].progress = Some(ProgressText::Gone);
+    ended[2].took = Some(ended[1].id.clone());
     assert_eq!(write(&mut w, true, ended.clone()).new, 3);
-    let named = ["d-e0000000003:answer", "d-e0000000005:answer"];
+    let named = ["d-e0000000003:answer", "d-e0000000004:answer"];
     let all = [&live[..], &named, &["t-e0000000002:completed"]].concat();
     assert_eq!(told(&path), all);
     // A restart finds the same.
@@ -579,7 +582,6 @@ fn a_turn_whose_harness_compacts_says_so_while_it_runs() {
 /// settled as seen) is a reply in the app.
 #[test]
 fn only_an_acknowledged_reply_is_written() {
-    use daimon_core::model::ResolveAction;
     let now = Timestamp(20);
     let shown = |state: DeliveryState| {
         rows(
@@ -762,9 +764,9 @@ fn an_end_that_was_told_is_not_told_again_with_the_answer() {
     }
 }
 
-/// What was said on the way and proves to be the answer is named once by its row
-/// that is there, in whatever pass that is known; an answer that was written as
-/// one names itself, and what only said how it goes is not named.
+/// What was said on the way is named once as the answer where the core made it
+/// so, in whatever pass that is seen: never because something says the same. An
+/// answer that has its own row says so by itself.
 #[test]
 fn the_row_that_proves_to_be_the_answer_is_named() {
     let of = |n: u32, kind, text: &str, state| {
@@ -778,6 +780,42 @@ fn the_row_that_proves_to_be_the_answer_is_named() {
     };
     let (progress, said) = (DeliveryKind::Progress, DeliveryKind::Answer);
     let seen = |n, kind, text| of(n, kind, text, published());
+    let id = |n: u32| daimon_core::ids::DeliveryId::new(format!("d-e{n:010}"));
+    // the text of a progress message that an answer took, and that answer
+    let gone = |n, text| {
+        let mut one = seen(n, progress, text);
+        one.progress = Some(ProgressText::Gone);
+        one
+    };
+    let moves = |n, to| {
+        let mut one = seen(n, progress, "World");
+        one.progress = Some(ProgressText::Moved { to: id(to) });
+        one
+    };
+    let took = |n, text, was, state| {
+        let mut one = of(n, said, text, state);
+        one.took = Some(id(was));
+        one
+    };
+    // the same answer for a message read late, that came by the app's general
+    let elsewhere = |n, text| {
+        let mut one = seen(n, said, text);
+        (one.destination.surface, one.destination.conversation) = (Surface::Web, "100:0".into());
+        one
+    };
+    let apart = |n, text| {
+        let mut one = seen(n, said, text);
+        one.late = Some("late".into());
+        one
+    };
+    let part = |mut one: daimon_core::model::Delivery, part| {
+        (one.part, one.parts) = (part, 2);
+        one.said = one.took.is_none().then_some(part);
+        one
+    };
+    let settled = DeliveryState::Resolved {
+        action: ResolveAction::Settled,
+    };
     let dismissed = DeliveryState::Resolved {
         action: ResolveAction::Dismissed,
     };
@@ -793,14 +831,102 @@ fn the_row_that_proves_to_be_the_answer_is_named() {
         (
             "sent apart, and its words were there",
             vec![seen(5, progress, "World")],
-            vec![seen(5, progress, "World"), seen(6, said, "World")],
+            vec![gone(5, "World"), took(6, "World", 5, published())],
             vec![5],
+            vec![],
+        ),
+        (
+            "the same, seen before it is taken out",
+            vec![seen(5, progress, "World")],
+            vec![moves(5, 6), took(6, "World", 5, published())],
+            vec![5],
+            vec![],
+        ),
+        (
+            "the same, settled by a person",
+            vec![seen(5, progress, "World")],
+            vec![
+                seen(5, progress, "World"),
+                took(6, "World", 5, settled.clone()),
+            ],
+            vec![5],
+            vec![],
+        ),
+        (
+            "it is given at a second place too",
+            vec![seen(5, progress, "World")],
+            vec![
+                gone(5, "World"),
+                took(6, "World", 5, published()),
+                elsewhere(7, "World"),
+            ],
+            vec![5],
+            vec![],
+        ),
+        (
+            "only the second place has it",
+            vec![seen(5, progress, "World")],
+            vec![
+                moves(5, 6),
+                took(6, "World", 5, dismissed.clone()),
+                elsewhere(7, "World"),
+            ],
+            vec![5],
+            vec![],
+        ),
+        (
+            "the second place has it, and its words were never there",
+            vec![],
+            vec![
+                gone(5, "World"),
+                took(6, "World", 5, dismissed.clone()),
+                elsewhere(7, "World"),
+            ],
+            vec![],
+            vec![7],
+        ),
+        (
+            "nobody took what says the same",
+            vec![seen(5, progress, "World")],
+            vec![seen(5, progress, "World"), elsewhere(7, "World")],
+            vec![],
+            vec![7],
+        ),
+        (
+            "two parts that say the same",
+            vec![seen(5, progress, "World"), seen(6, progress, "World")],
+            vec![
+                part(seen(5, said, "World"), 0),
+                gone(6, "World"),
+                part(took(7, "World", 6, published()), 1),
+            ],
+            vec![5, 6],
+            vec![],
+        ),
+        (
+            "written outside the turn, and it says what was said",
+            vec![seen(4, progress, "I look"), seen(5, progress, "World")],
+            vec![
+                seen(4, progress, "I look"),
+                gone(5, "World"),
+                took(6, "World", 5, published()),
+                apart(7, "I look"),
+                apart(8, "World"),
+            ],
+            vec![5],
+            vec![7, 8],
+        ),
+        (
+            "from before the core kept what it took",
+            vec![seen(5, progress, "World")],
+            vec![gone(5, "World"), seen(6, said, "World")],
+            vec![],
             vec![],
         ),
         (
             "sent apart, and its words were never there",
             vec![],
-            vec![seen(5, progress, "World"), seen(6, said, "World")],
+            vec![gone(5, "World"), took(6, "World", 5, published())],
             vec![],
             vec![6],
         ),
@@ -823,7 +949,7 @@ fn the_row_that_proves_to_be_the_answer_is_named() {
             vec![seen(5, progress, "World")],
             vec![
                 seen(5, progress, "World"),
-                of(6, said, "World", dismissed.clone()),
+                took(6, "World", 5, dismissed.clone()),
             ],
             vec![],
             vec![],
@@ -840,10 +966,7 @@ fn the_row_that_proves_to_be_the_answer_is_named() {
         ok(w.write(&look(ran, None)));
         // what is still to be acknowledged says nothing yet
         let mut waits = ended.clone();
-        for d in waits
-            .iter_mut()
-            .filter(|d| d.kind == said && d.id.0 != "d-e0000000005")
-        {
+        for d in waits.iter_mut().filter(|d| d.kind == said && d.id != id(5)) {
             d.state = DeliveryState::Pending;
         }
         ok(w.write(&look(waits, Some(completed()))));
