@@ -63,6 +63,16 @@ def authority(config, provider):
         separators=(',', ':')).encode()).hexdigest()
 
 
+def enrolled_for(grant, config, provider):
+    """What an enrolled grant has to name. One that keeps its access until it is removed is
+    for the application and its person, not for the settings of the receiving profile, so
+    no update or change of those takes it away."""
+    if grant.get('expires', 0) is not None:
+        return authority(config, provider)
+    return hashlib.sha256(json.dumps(['until-removed', application_identity(config, provider), config['origin'],
+        config.get('prefix', '/sessions'), provider.human], separators=(',', ':')).encode()).hexdigest()
+
+
 def permitted(method, path, scope='interaction_only', artifact_access=False, alerts_access=False, coordination_access=False, coordination_control_access=False, workspace_access=False, native_decision_access=False):
     if path == '/api/gateway/v1':  # The versioned client descriptor; it grants nothing itself.
         return method == 'GET' and scope in ('interaction_only', 'monitor_readonly')
@@ -188,7 +198,7 @@ class Grants:
                 return False
             whose = self.home.authority()
         elif kind is None:
-            whose = authority(self.config, self.provider)
+            whose = enrolled_for(grant, self.config, self.provider)
         else:
             return False
         return (grant.get('schema') == 'telecodex.companion-grant/v1'
@@ -248,9 +258,10 @@ class Grants:
         token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         ident = hashlib.sha256(token.encode()).hexdigest()
         grant = {'schema':'telecodex.companion-grant/v1', 'scope':scope,
-            'label':label, 'human':human, 'authority':authority(self.config, self.provider),
+            'label':label, 'human':human,
             'presentation_profile':profile,
             'expires':None if seconds is None else int(time.time()) + seconds, 'csrf':csrf}
+        grant['authority'] = enrolled_for(grant, self.config, self.provider)
         if workspace_access:
             grant['workspace_access'] = True
         if artifact_access:
@@ -297,7 +308,7 @@ class Grants:
             now = time.time()
             if (not isinstance(grant,dict) or grant.get('schema') != 'telecodex.companion-grant/v1'
                     or grant.get('scope') != 'interaction_only'
-                    or grant.get('authority') != authority(self.config, self.provider)
+                    or grant.get('authority') != enrolled_for(grant, self.config, self.provider)
                     or type(grant.get('human')) is not int
                     or grant.get('human') != self.provider.human
                     or not current(grant, now)
@@ -371,10 +382,11 @@ class Grants:
             self.provider.assert_binding()
             path = self.root / (ident + '.json')
             grant = read_json(path)
-            receiving = authority(self.config,self.provider)
+            if not isinstance(grant,dict):
+                raise ValueError('Existing grant required')
+            receiving = enrolled_for(grant,self.config,self.provider)
             now = int(time.time())
-            if (not isinstance(grant,dict)
-                    or grant.get('schema') != 'telecodex.companion-grant/v1'
+            if (grant.get('schema') != 'telecodex.companion-grant/v1'
                     or grant.get('scope') not in ('interaction_only','monitor_readonly')
                     or grant.get('authority') not in (previous_authority,receiving)
                     or type(grant.get('human')) is not int or grant['human'] != self.provider.human
@@ -385,7 +397,7 @@ class Grants:
                 raise ValueError('Existing unexpired same-human grant and exact old authority required')
             self.provider.presentation_list(0,0)
             self.provider.assert_binding()
-            if (authority(self.config,self.provider) != receiving
+            if (enrolled_for(grant,self.config,self.provider) != receiving
                     or grant['human'] != self.provider.human
                     or not self.provider.authorized(grant['human'])):
                 raise ValueError('Receiving profile changed during explicit adoption')
@@ -404,7 +416,7 @@ class Grants:
             self.provider.assert_binding()
             path=self.root/(ident+'.json');grant=read_json(path)
             if (not isinstance(grant,dict) or grant.get('schema')!='telecodex.companion-grant/v1' or grant.get('scope')!='interaction_only'
-                    or grant.get('authority')!=authority(self.config,self.provider)
+                    or grant.get('authority')!=enrolled_for(grant,self.config,self.provider)
                     or grant.get('human')!=self.provider.human or not current(grant, time.time())
                     or not self.provider.authorized(self.provider.human)):
                 raise ValueError('Current same-human interaction grant required')
@@ -420,7 +432,7 @@ class Grants:
             self.provider.assert_binding()
             path=self.root/(ident+'.json');grant=read_json(path)
             if (not isinstance(grant,dict) or grant.get('schema')!='telecodex.companion-grant/v1' or grant.get('scope')!='interaction_only'
-                    or grant.get('authority')!=authority(self.config,self.provider)
+                    or grant.get('authority')!=enrolled_for(grant,self.config,self.provider)
                     or grant.get('human')!=self.provider.human or not current(grant, time.time())
                     or not self.provider.authorized(self.provider.human)):
                 raise ValueError('Current same-human interaction grant required')

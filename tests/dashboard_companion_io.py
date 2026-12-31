@@ -1097,7 +1097,19 @@ class Companion(unittest.TestCase):
         self.grants.artifacts(ident,False);self.grants.workspace(ident,False);self.grants.coordination(ident,True)
         self.assertIsNone(read_json(record)['expires'])
         with self.assertRaises(ValueError):self.grants.renew(ident,86400)
+        # Nor does a changed receiving profile take it away, as it does the other.
+        selected=self.provider.binding_bytes;self.provider.binding_bytes=b'a profile after an update'
+        self.assertEqual(self.client.get('/api/interaction',headers=self.headers).status_code,200)
+        self.assertFalse(self.grants.alive({**read_json(self.record),'expires':int(time.time())+60}))
+        self.provider.binding_bytes=selected
         lasting=read_json(record)
+        # But it is of this person and address, and a grant with an end cannot pass for one.
+        self.assertFalse(self.grants.alive({**read_json(self.record),'expires':None}))
+        self.assertFalse(self.grants.alive({**lasting,'expires':int(time.time())+60}))
+        with patch.dict(self.config,{'origin':'https://elsewhere.example.test'}):
+            self.assertFalse(self.grants.alive(lasting))
+        self.provider.allowed=False;self.assertFalse(self.grants.alive(lasting));self.provider.allowed=True
+        self.assertTrue(self.grants.alive(lasting))
         # Only that: no end said, another scope, or anything that is not a time gives nothing.
         for change in ({'expires':False},{'expires':0},{'expires':'never'},{'scope':'monitor_readonly'},
                        {'authority':'changed'},{'human':101},{'kind':'app'}):
