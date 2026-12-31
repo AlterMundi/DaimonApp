@@ -912,7 +912,7 @@ impl Core {
             Some(t) => self.tools.get(&t.id).map(|&n| n > 0),
             None => Some(false),
         };
-        let waiting_for_human = !self.blocked_commissions(id).is_empty();
+        let waiting_for_human = self.waits_for_person(id);
         let last_conversation_at = self.state.idx.last_exchange.get(id).copied();
         Some(TopicStatus {
             conversation: id.clone(),
@@ -954,7 +954,9 @@ pub struct TopicStatus {
     /// Whether tools are running on the live turn (`None` when unreported).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools_running: Option<bool>,
-    /// Whether an open item waits for the person (`/pending`).
+    /// Whether an item that was opened for the person is open. What waits for
+    /// another conversation or a worker is in `/pending` too, and asks nothing
+    /// of them.
     pub waiting_for_human: bool,
     /// Stopped by the human.
     pub stopped: bool,
