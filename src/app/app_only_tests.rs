@@ -1502,6 +1502,7 @@ async fn a_notice_is_of_the_surface_that_showed_it() {
         x.pass().await;
         assert_eq!((x.waits(B), x.counts()), (usize::from(cut), (0, 1)));
         x.flag_sql("DROP TRIGGER IF EXISTS cut");
+        x.starts(true);
         telegram(&mut x, true);
         x.pass().await;
         assert_eq!((x.waits(B), x.counts()), (0, (0, 1)), "{cut}");
