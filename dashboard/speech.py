@@ -220,7 +220,7 @@ class Speech:
                     route = self.receiving_route()
                     fallback_provider = route['provider']
                     payload = speech_request(source, route['language'])
-                    _, _, ident = speech_render.render_plan(route, payload)
+                    _, _, ident = await retain_io(speech_render.render_plan, route, payload)
                     fallback = Path(route['cache_root']) / ident
                 data, result = completed if completed is not None else await self._render(source)
                 if original:

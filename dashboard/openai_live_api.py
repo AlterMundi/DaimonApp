@@ -369,8 +369,8 @@ def install(app, config, provider, authorize, origins):
                             'message':'Live conversation uses OpenAI; Ratios is for reading replies.'}
                     else:
                         voice_choice=choice(revision,revision['profile'] if revision is not None else live_profiles[0])
-                        if local_profiles and revision is None:
-                            voice_backup={'provider':'openai-live','voice':live_profiles[0]['voice'],
+                        if local_profiles:
+                            voice_backup={'provider':'openai-live','voice':voice_choice['profile']['voice'],
                                 'reason':'local_command_read_aloud_only',
                                 'configured_voice':local_profiles[0]['voice'],
                                 'message':'Live conversation uses OpenAI; Ratios is for reading replies.'}
@@ -385,6 +385,8 @@ def install(app, config, provider, authorize, origins):
                     voice_choice=voice_choice,select_current_voice=select_current_voice,voice_continuation=meta.get('voice_continuation'),
                     renewal=meta.get('renewal'),
                     conversation_delivery=await asyncio.to_thread(conversation_delivery) if select_current_voice else None)
+                if voice_backup is not None and isinstance(admission.get('voice_choice'),dict):
+                    voice_backup['voice']=admission['voice_choice']['profile']['voice']
                 admitted=True
                 startup_stage='configuration'
                 delivery=admission.pop('conversation_delivery',initial_delivery if match_voice and native_backend else None)

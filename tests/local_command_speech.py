@@ -324,10 +324,19 @@ time.sleep(30)
         time.sleep(1.8)
         self.assertFalse(child_marker.exists(), 'Detached grandchild survived timeout kill')
 
-        # 3. Invalid / truncated WAV, stereo WAV, and stdout > MAX_AUDIO fail cleanly
+        # 3. Invalid / truncated WAV, stereo WAV, 12-bit WAV, IEEE float WAV, and stdout > MAX_AUDIO fail cleanly
+        wav_48k_ok = bytearray(wav_bytes(48000, 1, 4800))
+        wav_48k_12bit = bytes(wav_48k_ok[:34] + (12).to_bytes(2, 'little') + wav_48k_ok[36:])
+        wav_48k_float = bytes(wav_48k_ok[:20] + (3).to_bytes(2, 'little') + wav_48k_ok[22:])
+        with self.assertRaisesRegex(speech.RenderError, 'unexpected-synthesized-format'):
+            speech.audio_info(wav_48k_12bit, provider='local-command')
+        with self.assertRaisesRegex(speech.RenderError, 'unexpected-synthesized-format'):
+            speech.audio_info(wav_48k_float, provider='local-command')
         cases = [
             ('truncated', wav_bytes(48000, 1, 4800)[:-20]),
             ('stereo', wav_bytes(48000, 2, 4800)),
+            ('12bit', wav_48k_12bit),
+            ('float', wav_48k_float),
             ('garbage', b'not a wav file at all'),
         ]
         for name, payload in cases:

@@ -21,6 +21,7 @@ import re
 import selectors
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -460,9 +461,35 @@ def credential(path):
     raise RenderError('synthesis-credential-unavailable')
 
 
+def _wav_pcm16_fmt(data):
+    if len(data) < 44 or data[:4] != b'RIFF' or data[8:12] != b'WAVE':
+        raise RenderError('invalid-synthesized-audio')
+    pos = 12
+    limit = len(data)
+    while pos + 8 <= limit:
+        chunk_id = data[pos:pos + 4]
+        chunk_size = struct.unpack_from('<I', data, pos + 4)[0]
+        start = pos + 8
+        end = start + chunk_size
+        if end > limit:
+            raise RenderError('invalid-synthesized-audio')
+        if chunk_id == b'fmt ':
+            if chunk_size < 16:
+                raise RenderError('invalid-synthesized-audio')
+            audio_format, channels, _rate, _byte_rate, block_align, bits_per_sample = struct.unpack_from(
+                '<HHIIHH', data, start
+            )
+            if audio_format != 1 or channels != 1 or bits_per_sample != 16 or block_align != channels * 2:
+                raise RenderError('unexpected-synthesized-format')
+            return
+        pos = end + (chunk_size & 1)
+    raise RenderError('invalid-synthesized-audio')
+
+
 def audio_info(data, *, provider=None):
     if not 44 <= len(data) <= MAX_AUDIO:
         raise RenderError('invalid-synthesized-audio')
+    _wav_pcm16_fmt(data)
     allowed_rates = (22050, 24000, 48000) if provider == 'local-command' else (22050, 24000)
     try:
         with wave.open(io.BytesIO(data), 'rb') as source:

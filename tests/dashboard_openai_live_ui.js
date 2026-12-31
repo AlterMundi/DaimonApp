@@ -586,12 +586,12 @@ function fixture({nativeChoice=false,entryReview=false,modeMismatch=false,review
  assert.equal(returned.historyStates.at(-1).more,false);
  const vm=require('node:vm');
  const backupMsg='Live conversation uses OpenAI; Ratios is for reading replies.';
- const backupNotice=fixture({voiceBackup:{provider:'openai-live',voice:'cedar',configured_voice:'profunda_octava',reason:'local_command_read_aloud_only',message:backupMsg}});
- await backupNotice.start();
- const activeState=backupNotice.states.find(s=>s.active===true&&s.voiceNotice===backupMsg);
- assert(activeState,'Active Live state should surface voiceNotice for the modal');
- // Exercise real voice-mode.js modal to confirm voiceNotice is visible while listening===true.
- {
+ for(const voiceName of ['cedar','willow']){
+  const backupNotice=fixture({voiceBackup:{provider:'openai-live',voice:voiceName,configured_voice:'profunda_octava',reason:'local_command_read_aloud_only',message:backupMsg}});
+  await backupNotice.start();
+  const activeState=backupNotice.states.find(s=>s.active===true&&s.voiceNotice===backupMsg);
+  assert(activeState,`Active Live state (${voiceName}) should surface voiceNotice for the modal`);
+  // Exercise real voice-mode.js modal to confirm voiceNotice is visible while listening===true.
   const mk=tag=>({tagName:tag.toUpperCase(),children:[],dataset:{},attributes:{},handlers:{},style:{},
     classList:{add(){},remove(){},toggle(){}},
     setAttribute(k,v){this.attributes[k]=String(v);},getAttribute(k){return this.attributes[k]??null;},removeAttribute(k){delete this.attributes[k];},

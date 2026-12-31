@@ -551,9 +551,8 @@ time.sleep(30)
             self.assertEqual(payload['speech_provider'], 'local-command')
             self.assertTrue(payload['backup_available'])
             self.assertEqual(payload['backup_provider'], 'openai')
-            self.assertIn('ratios', payload['detail'].lower())
-            self.assertIn('no automatic fallback', payload['detail'].lower())
-            self.assertIn('settings', payload['detail'].lower())
+            self.assertEqual(payload['detail'], 'Ratios is not responding. You can choose OpenAI in Settings.')
+            self.assertNotIn('no automatic fallback', payload['detail'].lower())
             self.assertEqual(failed.headers['x-speech-provider'], 'local-command')
             self.assertEqual(failed.headers['x-speech-backup-available'], 'openai')
             self.assertEqual(openai_calls, [], 'Failed local-command must NEVER silently fall back to OpenAI')
@@ -568,20 +567,105 @@ time.sleep(30)
             self.assertEqual(retry.headers['x-speech-provider'], 'openai-realtime')
             self.assertEqual(openai_calls, ['openai-realtime'])
 
+    def test_hot_missing_or_unreadable_local_binding_returns_503_with_backup_available(self):
+        _, client, headers = self.authenticated_client(self.base_config())
+        body = {'source': 'native:1', 'revision': self.provider.revision, 'offset': 0}
+
+        # Stale source revision must still return 409 before local route lookup
+        stale = client.post('/api/interaction/audio', json={**body, 'revision': 'stale-rev'}, headers=headers)
+        self.assertEqual(stale.status_code, 409)
+
+        # Delete the local binding AFTER startup -> BOTH web and native endpoints return 503 with backup_available=true
+        self.local_binding.unlink()
+        for endpoint in ('/api/interaction/audio', '/api/gateway/v1/speech'):
+            with self.subTest(case='deleted', endpoint=endpoint):
+                res = client.post(endpoint, json=body, headers=headers)
+                self.assertEqual(res.status_code, 503, res.text)
+                payload = res.json()
+                self.assertEqual(payload['detail'], 'Ratios is not responding. You can choose OpenAI in Settings.')
+                self.assertEqual(payload['speech_provider'], 'local-command')
+                self.assertTrue(payload['backup_available'])
+                self.assertEqual(payload['backup_provider'], 'openai')
+                self.assertEqual(res.headers['x-speech-provider'], 'local-command')
+                self.assertEqual(res.headers['x-speech-backup-available'], 'openai')
+
+        # Corrupt JSON AFTER startup -> still 503 with backup_available=true
+        self.local_binding.write_text('{corrupt')
+        self.local_binding.chmod(0o600)
+        res_corrupt = client.post('/api/interaction/audio', json=body, headers=headers)
+        self.assertEqual(res_corrupt.status_code, 503, res_corrupt.text)
+        self.assertTrue(res_corrupt.json()['backup_available'])
+
+        # Hot-swapping the local binding to a non-local route AFTER startup -> still fails closed with 503!
+        self.local_binding.write_text(self.openai_binding.read_text())
+        self.local_binding.chmod(0o600)
+        res_swap = client.post('/api/interaction/audio', json=body, headers=headers)
+        self.assertEqual(res_swap.status_code, 503, res_swap.text)
+        self.assertEqual(res_swap.json()['speech_provider'], 'local-command')
+        self.assertTrue(res_swap.json()['backup_available'])
+
+    def test_render_plan_runs_off_event_loop_when_media_retention_enabled(self):
+        import threading
+        from dashboard.media_retention import MediaRetention
+
+        thread_uuid = str(uuid.uuid4())
+        retention = MediaRetention({
+            'directory': str(self.root / 'retained-media'),
+            'human_id': 100,
+            'chat_id': 100,
+            'topic_id': 7,
+            'native_thread': thread_uuid,
+            'max_bytes': 16 * 1024 * 1024,
+            'since': '2026-01-01T00:00:00+00:00',
+        })
+        engine = Speech({'binding': str(self.local_binding), 'incremental_segments': True})
+        engine.media_retention = retention
+        source = {
+            'id': 'native:1', 'kind': 'integrator_answer', 'offset': 0,
+            'text': 'Prueba de retención sin bloquear el loop.',
+            'entry_binding': [100, {'chat_id': 100, 'thread_id': 7}, 1, thread_uuid],
+            'revision': self.provider.revision,
+        }
+        plan_threads = []
+        loop_thread = []
+        real_plan = renderer.render_plan
+
+        def spy_plan(*args, **kwargs):
+            plan_threads.append(threading.get_ident())
+            return real_plan(*args, **kwargs)
+
+        async def run_case():
+            loop_thread.append(threading.get_ident())
+            with patch.object(renderer, 'render_plan', spy_plan):
+                data, meta = await engine.render(source)
+                self.assertEqual(meta['provider'], 'local-command')
+                self.assertGreater(len(data), 44)
+
+        asyncio.run(run_case())
+        self.assertTrue(plan_threads, 'Expected render_plan to be called during retained render')
+        self.assertNotIn(loop_thread[0], plan_threads, 'render_plan must run via retain_io off the asyncio event loop')
+
     def test_match_conversation_voice_live_opens_with_openai_backup_without_crashing(self):
-        for select_local_revision in (False, True):
-            with self.subTest(select_local_revision=select_local_revision):
+        for mode in ('none', 'local', 'saved_openai_willow'):
+            with self.subTest(mode=mode):
                 FakeLiveClient.instances.clear()
-                sub = self.root / f'live-case-{int(select_local_revision)}'
+                sub = self.root / f'live-case-{mode}'
                 sub.mkdir(mode=0o700)
                 cfg = self.base_config(state_dir=str(sub))
                 app, client, headers = self.authenticated_client(cfg)
                 profiles = configured_profiles(cfg)
                 local_profile = next(p for p in profiles if p['provider'] == 'local-command')
-                if select_local_revision:
+                willow_profile = next(p for p in profiles if p['provider'] == 'openai' and p['voice'] == 'willow')
+                expected_voice = 'cedar'
+                if mode == 'local':
                     rev_id = str(uuid.uuid4())
                     app.state.avatar_workshop.voice_save(100, rev_id, local_profile, '', None, 0, 'Profunda octava')
                     app.state.avatar_workshop.voice_select(100, rev_id, 1, profiles)
+                elif mode == 'saved_openai_willow':
+                    rev_id = str(uuid.uuid4())
+                    app.state.avatar_workshop.voice_save(100, rev_id, willow_profile, 'Warm and clear.', None, 0, 'Willow')
+                    app.state.avatar_workshop.voice_select(100, rev_id, 1, profiles)
+                    expected_voice = 'willow'
                 with patch('dashboard.openai_live_api.OpenAILive', FakeLiveClient):
                     with client.websocket_connect('/api/interaction/voice/gpt-live', headers=headers) as ws:
                         visit = str(uuid.uuid4())
@@ -601,17 +685,20 @@ time.sleep(30)
                         self.assertIsNotNone(prepared)
                         admission = prepared['admission']
                         self.assertEqual(admission['voice_choice']['profile']['provider'], 'openai')
-                        self.assertEqual(admission['voice_choice']['profile']['voice'], 'cedar')
+                        self.assertEqual(admission['voice_choice']['profile']['voice'], expected_voice)
                         self.assertIn('voice_backup', admission)
                         self.assertEqual(admission['voice_backup']['provider'], 'openai-live')
-                        self.assertEqual(admission['voice_backup']['voice'], 'cedar')
+                        self.assertEqual(admission['voice_backup']['voice'], expected_voice)
                         self.assertEqual(admission['voice_backup']['configured_voice'], 'profunda_octava')
                         self.assertEqual(admission['voice_backup']['reason'], 'local_command_read_aloud_only')
-                        self.assertIn('Ratios', admission['voice_backup']['message'])
+                        self.assertEqual(
+                            admission['voice_backup']['message'],
+                            'Live conversation uses OpenAI; Ratios is for reading replies.',
+                        )
                         ws.send_json({'type': 'offer', 'sdp': 'v=0 offer'})
                         answer = ws.receive_json()
                         self.assertEqual(answer['type'], 'answer')
-                        self.assertEqual(FakeLiveClient.instances[-1].spec['audio']['output']['voice'], 'cedar')
+                        self.assertEqual(FakeLiveClient.instances[-1].spec['audio']['output']['voice'], expected_voice)
                         ws.send_json({'type': 'close', 'reason': 'user_stopped'})
 
     def test_apply_choice_rejects_local_command_for_gpt_live(self):

@@ -44,7 +44,7 @@ private route JSON file using absolute local paths:
 
 The wrapper runs inside `unshare -r -n -p -f --kill-child=SIGKILL` (isolated
 user, network and PID namespaces) with a minimal environment (`PATH`, `LANG`,
-`LC_ALL`, `PYTHONNOUSERSITE=1`), stays in the renderer's process group so
+`LC_ALL`), stays in the renderer's process group so
 supervisor timeouts or cancellations kill the entire descendant tree atomically,
 reads bounded JSON (`schema`, `text`, `language`, `voice`) on stdin, and writes
 complete mono 16-bit PCM WAV (up to 48 kHz, bounded to 8 MiB and 120 seconds) to

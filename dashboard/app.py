@@ -1697,6 +1697,23 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
             canonical = await run_in_threadpool(provider.presentation_part, body['source'], body['revision'], body['offset'])
             if canonical.get('kind')=='integrator_live' and not engine.live_response:
                 raise ValueError('Live speech is not selected')
+        except (ProviderUnavailable, OSError, ValueError, KeyError, SpeechUnavailable, RenderError):
+            raise HTTPException(409, 'Selected result changed or is unavailable; refresh the conversation') from None
+
+        def local_speech_unavailable():
+            backup = openai_speech is not None
+            detail = ('Ratios is not responding. You can choose OpenAI in Settings.'
+                      if backup else 'Ratios is not responding. Your text remains available.')
+            return JSONResponse(
+                {'detail': detail, 'speech_provider': 'local-command',
+                 'backup_available': backup, **({'backup_provider': 'openai'} if backup else {})},
+                status_code=503,
+                headers={'Cache-Control': 'no-store', 'X-Speech-Provider': 'local-command',
+                         **({'X-Speech-Backup-Available': 'openai'} if backup else {})},
+            )
+
+        expect_local = profile == 'local' or (default_speech_provider == 'local-command' and profile != 'openai')
+        try:
             if profile=='openai':
                 from .voice_studio import configured_profiles
                 revision=await run_in_threadpool(app.state.avatar_workshop.voice_for_conversation,
@@ -1715,6 +1732,8 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
                     if revision is not None and revision['profile']['provider']=='local-command':
                         engine=engine.selected_voice(config,revision)
             actual_provider = engine.receiving_route()['provider']
+            if expect_local and actual_provider != 'local-command':
+                return local_speech_unavailable()
             # Live and local-command voices generate finite WAV parts. Keep their
             # chunks short (240 chars) and certify a second future boundary from
             # this same canonical window; clients never guess offsets.
@@ -1728,6 +1747,8 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
                 following = {**canonical, 'offset':selected['next_offset'], 'text':canonical['text'][consumed:]}
                 lookahead = speech_part(following, part_bound)['next_offset']
         except (ProviderUnavailable, OSError, ValueError, KeyError, SpeechUnavailable, RenderError):
+            if expect_local:
+                return local_speech_unavailable()
             raise HTTPException(409, 'Selected result changed or is unavailable; refresh the conversation') from None
         async def authorize_synthesis():
             require_session_reply_grant(await authorize_async(request), body['source'])
@@ -1775,16 +1796,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
             raise HTTPException(507, str(exc)) from None
         except (SpeechUnavailable, RenderError, ProviderUnavailable, OSError, ValueError, KeyError, TimeoutError):
             if actual_provider == 'local-command':
-                backup = openai_speech is not None
-                detail = ('Ratios voice is unavailable; no automatic fallback. You can switch to OpenAI in Settings.'
-                          if backup else 'Ratios voice is unavailable. Your text remains available.')
-                return JSONResponse(
-                    {'detail': detail, 'speech_provider': 'local-command',
-                     'backup_available': backup, **({'backup_provider': 'openai'} if backup else {})},
-                    status_code=503,
-                    headers={'Cache-Control': 'no-store', 'X-Speech-Provider': 'local-command',
-                             **({'X-Speech-Backup-Available': 'openai'} if backup else {})},
-                )
+                return local_speech_unavailable()
             raise HTTPException(409, 'Speech outcome retained; refresh before continuing') from None
         try:
             # Retained text, bindings and correction state are rechecked after synthesis.

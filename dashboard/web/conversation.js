@@ -205,7 +205,7 @@ window.Conversation = (() => {
     speechEngine?.addEventListener('change',()=>{
       const backupAvailable=lastVoiceCapabilities?.speech_default_provider==='local-command'&&lastVoiceCapabilities?.can_openai_speech_backup===true&&!readOnly;
       if(captureBusy||voiceBusy||active||speechWait||voiceSession?.active||microphone?.ownsSend()||!['local','openai'].includes(speechEngine.value)||speechEngine.value==='openai'&&!backupAvailable){speechEngine.value=speechChoice;return;}
-      stop();speechChoice=speechEngine.value;
+      stop();clearAudioError();speechChoice=speechEngine.value;
       applyConversationServices();
     });
     servicesEngine?.addEventListener('change',()=>{
@@ -2367,7 +2367,7 @@ window.Conversation = (() => {
         hostSurface?.disconnect();draftState?.bind();avatarWorkshop?.reset();
         onUnauthorized?.(error);
         workspace?.reset();
-        pause("access");stop();speechChoice='local'; cards.clear();clearProgress();clearText(); initialized = false; resetInputs(); requestControls.reset(); internalControls?.reset(); taskControls?.reset(); microphone?.reset(); visual?.reset();attachedFiles?.reset();
+        pause("access");stop();clearAudioError();speechChoice='local'; cards.clear();clearProgress();clearText(); initialized = false; resetInputs(); requestControls.reset(); internalControls?.reset(); taskControls?.reset(); microphone?.reset(); visual?.reset();attachedFiles?.reset();
         $("#conversation-answers").replaceChildren();
         $("#conversation-results").replaceChildren();
       } else if(!keepNative&&!(standalone && voiceEnabled && !voiceSuspended && transientConnectionError(error)))pause("observation");
@@ -2886,6 +2886,25 @@ window.Conversation = (() => {
         }
       }
     }
+    let audioErrorCard;
+    function clearAudioError(){
+      if(!audioErrorCard)return;
+      if(audioErrorCard.audioError && audioErrorCard.error){
+        audioErrorCard.error.textContent="";
+        audioErrorCard.audioError=false;
+        progressTextControls(audioErrorCard);
+      }
+      audioErrorCard=undefined;
+    }
+    function showAudioError(source,message){
+      clearAudioError();
+      const card=cards.get(source.id);
+      if(!card?.error || card.source.revision!==source.revision)return;
+      card.error.textContent=message;
+      card.audioError=true;
+      progressTextControls(card);
+      audioErrorCard=card;
+    }
     async function requestAudio(source,offset,controller,onBufferedPart){
       const localDefault=lastVoiceCapabilities?.speech_default_provider==='local-command';
       const useOpenAIBackup=localDefault&&speechChoice==='openai'&&lastVoiceCapabilities?.can_openai_speech_backup===true&&!readOnly;
@@ -2994,6 +3013,7 @@ window.Conversation = (() => {
       if(workspaceAudioScope!==undefined&&sessionMuted(source))return;
       window.PcmSpeech?.unlock();
       if(captureBusy)return;
+      clearAudioError();
       const key=preparationKey(source,offset);
       const prepared=queuedPreparations.get(key) || (prefetched?.source?.id===source.id && prefetched.source.revision===source.revision && prefetched.offset===offset?prefetched:undefined);
       const proof=prepared?.continuationCheck;
@@ -3049,8 +3069,10 @@ window.Conversation = (() => {
         if (active !== selected || generation !== owned) return;
         stop();voiceBusy=false;
         if (e.status === 401 || e.status === 403) failed(e);
-        $("#conversation-state").textContent = e.name === "AbortError" ? "Audio preparation ended. Your text replies remain available."
+        const message = e.name === "AbortError" ? "Audio preparation ended. Your text replies remain available."
           : e.message || "Audio unavailable. Text replies remain available.";
+        $("#conversation-state").textContent = message;
+        if (e.name !== "AbortError") showAudioError(source, message);
         return {failed:true,generation};
       } finally { if (requestAbort === controller) requestAbort = undefined;playerStatus(); }
     }
