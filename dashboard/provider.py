@@ -1171,11 +1171,11 @@ class Provider:
         with closing(readonly(self.receiver['db_path'])) as db:
             try:
                 if before is None:
-                    rows = db.execute('''SELECT seq,session_id,kind,source,source_key,at,text,doc
+                    rows = db.execute('''SELECT *
                         FROM integrator_stream WHERE human_id=? AND seq>? ORDER BY seq LIMIT ?''',
                         (self.human, after, limit + 1)).fetchall()
                 else:
-                    rows = db.execute(f'''SELECT seq,session_id,kind,source,source_key,at,text,doc
+                    rows = db.execute(f'''SELECT *
                         FROM integrator_stream WHERE human_id=? AND seq<?{'' if topic is None else ' AND session_id=?'}
                         ORDER BY seq DESC LIMIT ?''',
                         (self.human, before or 2**63 - 1, *(() if topic is None else (only,)), limit + 1)).fetchall()
@@ -1196,16 +1196,29 @@ class Provider:
                 raise ProviderUnavailable('Integrator stream unavailable') from None
         items = []
         for row in rows[:limit]:
+            text, doc = self.stream_told(row, docs[row['seq']])
             items.append({'seq': row['seq'], 'topic': topics.get(row['session_id']),
                           'session_id': row['session_id'], 'kind': row['kind'], 'source': row['source'],
-                          'key': row['source_key'], 'at': row['at'], 'text': row['text'],
-                          'doc': docs[row['seq']]})
+                          'key': row['source_key'], 'at': row['at'], 'text': text, 'doc': doc})
         if before is not None:
             return {'schema': self.STREAM, 'items': items, 'instructions': now, 'after': newest, 'more': later,
                     'before': items[0]['seq'] if items else before, 'earlier': earlier,
                     **({} if topic is None else {'topic': topic})}
         return {'schema': self.STREAM, 'items': items, 'instructions': now,
                 'after': items[-1]['seq'] if items else after, 'more': len(rows) > limit}
+
+    @staticmethod
+    def stream_told(row, doc):
+        """What an event says to whoever reads it, as Gateway's own page: all its words.
+
+        Of one that has only their start, that start, which says so and offers no more.
+        """
+        text, whole = row['text'], row['whole'] if 'whole' in row.keys() else None
+        if whole is not None:
+            return whole, None if doc is None else {**{k: v for k, v in doc.items() if k != 'cut'}, 'chars': len(whole)}
+        if doc and doc.get('only_start') is True and text:
+            return text[:3998] + '…', doc
+        return text, doc
 
     def stream_event(self, seq, db):
         """One event of the paired owner's stream; the permission is that of stream.events."""
@@ -1223,7 +1236,7 @@ class Provider:
         return dict(row), doc if isinstance(doc, dict) else {}
 
     def stream_text(self, seq):
-        """event.text: the whole text of one event, which its page may cut."""
+        """event.text: the whole text of one event. A page has it too; one of an earlier release may have cut it."""
         with closing(readonly(self.receiver['db_path'])) as db:
             row, doc = self.stream_event(seq, db)
             text, whole = row['text'] or '', row.get('whole')

@@ -26,7 +26,7 @@ A11. that topic, born on the new core and with no thread of the engine before, i
 A7. what the person says by voice is written down once, answered once and shown
     once.
 A12. the same with a file: its words are there, and the file opens from where
-    they are. A long one says that it is cut, and all of it is read there too.
+    they are. A long one is whole, also what an earlier release kept cut.
 A13. what it says on its own rounds, in the general and once somebody whom a round
     asked answers, says that it is not the person's; no page offers to hear it.
     So does what the one that was asked says once its own worker ends.
@@ -388,11 +388,25 @@ def spoken_with_a_file(x, general):
         at = f"/api/gateway/v1/stream/{shown['seq']}"
         text = x.b.client.get(f'{at}/text', headers=x.b.headers)
         got = x.b.client.get(f"{at}/files/{file['sha256']}", headers=x.b.headers)
-        told.append([shown['text'] == said[:4000], bool(shown.get('cut')), bool(shown.get('more')), text.status_code,
+        told.append([shown['text'] == said, bool(shown.get('cut')), bool(shown.get('more')), text.status_code,
                      text.status_code == 200 and text.json()['text'] == said, got.status_code, got.content == data])
     hears.write_text(usual)
     report('A12 all that was said is read where it is shown', {'around what a page carries': told},
-           {'around what a page carries': [[True, cut, False, 200, True, 200, True] for cut in (False, False, True)]})
+           {'around what a page carries': [[True, False, False, 200, True, 200, True]] * 3})
+    # The same as an earlier release left it, once the Gateway starts with this one.
+    x.j.stop()
+    with contextlib.closing(sqlite3.connect(x.db, timeout=20)) as db, db:
+        cut = db.execute("""UPDATE integrator_stream SET whole=NULL,doc=json_remove(doc,'$.cut','$.chars')
+            WHERE length(text)=4000 AND source IN ('conversation_inputs','interaction_sources')""").rowcount
+        db.execute("DELETE FROM integrator_stream_backfills WHERE source='whole texts'")
+    x.j.start()
+    x.j.wait_control_socket(x.j.socket)
+    shown = x.message(ident)
+    text = x.b.client.get(f"/api/gateway/v1/stream/{shown['seq']}/text", headers=x.b.headers)
+    report('A12 what an earlier release kept cut is whole too', {
+        'there were': cut > 0, 'shown': shown['text'] == said, 'more': [bool(shown.get('cut')), bool(shown.get('more'))],
+        'read': [text.status_code, text.json().get('text') == said]},
+           {'there were': True, 'shown': True, 'more': [False, False], 'read': [200, True]})
 
 
 def on_its_own(x, general, topic):

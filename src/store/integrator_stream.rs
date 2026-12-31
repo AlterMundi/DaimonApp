@@ -15,9 +15,10 @@
 //! neither registered nor excluded. See docs/gateway-client-api-v1.md.
 use super::*;
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-/// Bound of the text that a page of events carries; the source row keeps the
-/// whole text, and so does the event, for whoever reads it there.
+/// Bound of the column `text` of an event; one that fills it is whole in the
+/// column `whole`, and whoever reads the event is given that one.
 pub(crate) const TEXT_BOUND: usize = 4000;
 /// Largest page one read returns.
 pub(crate) const PAGE_BOUND: i64 = 256;
@@ -1073,19 +1074,111 @@ pub(super) fn init_on(conn: &Connection) -> Result<()> {
             params![table, now_string()],
         )?;
     }
+    complete(conn)
+}
+
+/// The words of the events that fill the bound and were written before the
+/// stream kept them whole: they are taken from the row that each one is of, only
+/// if it still begins with what the event says. One whose row says something else
+/// now, or is gone, says that it is only the start (`doc.only_start`). What the
+/// new core wrote is completed by its entry, when it starts.
+fn complete(conn: &Connection) -> Result<()> {
+    const DONE: &str = "whole texts";
+    let done: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM integrator_stream_backfills WHERE source=?1)",
+        [DONE],
+        |row| row.get(0),
+    )?;
+    if done {
+        return Ok(());
+    }
+    let mut short: BTreeMap<String, Vec<(i64, String, String)>> = BTreeMap::new();
+    let mut rows = conn.prepare(
+        "SELECT source,seq,source_key,text FROM integrator_stream
+         WHERE whole IS NULL AND length(text)>=?1",
+    )?;
+    for row in rows.query_map([TEXT_BOUND], |r| {
+        Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)))
+    })? {
+        let (source, one) = row?;
+        short.entry(source).or_default().push(one);
+    }
+    let mut keep = conn.prepare(
+        "UPDATE integrator_stream SET whole=?2,doc=json_set(CASE WHEN json_valid(doc) THEN doc ELSE '{}' END,'$.chars',length(?2)) WHERE seq=?1",
+    )?;
+    let mut mark = conn.prepare(
+        "UPDATE integrator_stream SET doc=json_set(CASE WHEN json_valid(doc) THEN doc ELSE '{}' END,'$.only_start',json('true')) WHERE seq=?1",
+    )?;
+    for (source, events) in short {
+        let mut words: HashMap<String, String> = HashMap::new();
+        let mut asked = HashSet::new();
+        if !EVENTS.iter().any(|event| event.table == source) {
+            continue;
+        }
+        for event in EVENTS.iter().filter(|event| event.table == source) {
+            let select = expand(
+                event,
+                &format!(
+                    "SELECT k,t FROM (SELECT {} AS k,{} AS t FROM {} AS NEW) WHERE k IS NOT NULL AND length(t)>={TEXT_BOUND}",
+                    event.key, event.text, event.table
+                ),
+            );
+            // What only a change says has no row of its own to be read from.
+            if event.key == "NULL" || select.contains("OLD.") || !asked.insert(select.clone()) {
+                continue;
+            }
+            let mut there = conn.prepare(&select)?;
+            for row in there.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))? {
+                let (key, text): (String, String) = row?;
+                words.insert(key, text);
+            }
+        }
+        for (seq, key, start) in events {
+            // A status is of the row that it names before its phase.
+            let of = || words.get(key.rsplit_once(':')?.0);
+            let whole = words.get(&key).or_else(of);
+            match whole.filter(|whole| whole.starts_with(&start)) {
+                Some(whole) => keep.execute(params![seq, whole])?,
+                None => mark.execute([seq])?,
+            };
+        }
+    }
+    conn.execute(
+        "INSERT INTO integrator_stream_backfills(source,completed_at) VALUES(?1,?2)",
+        params![DONE, now_string()],
+    )?;
     Ok(())
+}
+
+/// What an event says to whoever reads it: all its words. Of one that has only
+/// their start, that start, which says so and offers no more.
+fn told(text: Option<String>, mut doc: Value, whole: Option<String>) -> (Option<String>, Value) {
+    if let Some(whole) = whole {
+        if let Some(doc) = doc.as_object_mut() {
+            doc.remove("cut");
+            doc.insert("chars".into(), whole.chars().count().into());
+        }
+        return (Some(whole), doc);
+    }
+    if doc["only_start"] != true {
+        return (text, doc);
+    }
+    let start = text.map(|text| text.chars().take(TEXT_BOUND - 2).chain(['…']).collect());
+    (start, doc)
 }
 
 fn page_on(conn: &Connection, human: i64, after: i64, limit: i64) -> Result<Value> {
     anyhow::ensure!(after >= 0, "Invalid stream cursor");
     let limit = limit.clamp(1, PAGE_BOUND);
     let mut statement = conn.prepare(
-        "SELECT seq,session_id,kind,source,source_key,at,text,doc FROM integrator_stream
+        "SELECT seq,session_id,kind,source,source_key,at,text,doc,whole FROM integrator_stream
          WHERE human_id=?1 AND seq>?2 ORDER BY seq LIMIT ?3",
     )?;
     let mut items = statement
         .query_map(params![human, after, limit + 1], |row| {
             let doc: Option<String> = row.get(7)?;
+            let doc = doc.and_then(|doc| serde_json::from_str(&doc).ok());
+            let (text, doc) = told(row.get(6)?, doc.unwrap_or(Value::Null), row.get(8)?);
             Ok(json!({
                 "seq": row.get::<_, i64>(0)?,
                 "session_id": row.get::<_, Option<i64>>(1)?,
@@ -1093,8 +1186,8 @@ fn page_on(conn: &Connection, human: i64, after: i64, limit: i64) -> Result<Valu
                 "source": row.get::<_, String>(3)?,
                 "key": row.get::<_, String>(4)?,
                 "at": row.get::<_, String>(5)?,
-                "text": row.get::<_, Option<String>>(6)?,
-                "doc": doc.and_then(|doc| serde_json::from_str::<Value>(&doc).ok()).unwrap_or(Value::Null),
+                "text": text,
+                "doc": doc,
             }))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1409,6 +1502,68 @@ mod tests {
             .unwrap();
         init_on(&store.conn.lock().unwrap()).unwrap();
         check(&kept(&store), "interaction_sources:original");
+    }
+
+    /// What an earlier release wrote gives all its words too, from the row that
+    /// each event is of, also a status whose original went on to another phase.
+    #[test]
+    fn an_event_of_an_earlier_release_gives_all_its_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        let long = |of: &str| format!("{of} {}.", "ñ".repeat(TEXT_BOUND + 270));
+        let store = open(&path);
+        let general = topic(&store, 7, "general");
+        {
+            let conn = store.conn.lock().unwrap();
+            let doc = |id: &str, text: &str| json!({"id": id, "text": text}).to_string();
+            for id in ["said", "changed"] {
+                conn.execute(
+                    "INSERT INTO conversation_inputs(id,human_id,session_id,native_thread,phase,doc,instance_id,created_at)
+                     VALUES(?1,100,?2,'general','preparing',?3,'here','2026-12-31T06:31:26Z')",
+                    params![id, general.id, doc(id, "")],
+                )
+                .unwrap();
+                for phase in ["retained", "accepted"] {
+                    conn.execute(
+                        "UPDATE conversation_inputs SET phase=?2,doc=?3 WHERE id=?1",
+                        params![id, phase, doc(id, &long(id))],
+                    )
+                    .unwrap();
+                }
+            }
+            // as that release left it
+            conn.execute_batch(
+                "UPDATE integrator_stream SET whole=NULL,doc=json_remove(doc,'$.cut','$.chars');
+                 DELETE FROM integrator_stream_backfills WHERE source='whole texts';
+                 UPDATE conversation_inputs SET doc=json_set(doc,'$.text','other words') WHERE id='changed';
+                 DELETE FROM integrator_stream WHERE text='other words';",
+            )
+            .unwrap();
+            let short =
+                "SELECT count(*) FROM integrator_stream WHERE length(text)=4000 AND whole IS NULL";
+            let short: i64 = conn.query_row(short, [], |r| r.get(0)).unwrap();
+            assert_eq!(short, 2);
+        }
+        drop(store);
+        let store = open(&path);
+        let told = || {
+            let page = store.integrator_stream_page(100, 0, 100).unwrap();
+            let items = page["items"].as_array().unwrap().clone();
+            let of = |e: &Value| e["text"].as_str().is_some_and(|text| text.len() > 20);
+            let all: Vec<Value> = items.into_iter().filter(of).collect();
+            all
+        };
+        let [said, changed] = &told()[..] else {
+            panic!("{:#?}", told())
+        };
+        assert_eq!(said["text"], long("said"));
+        assert_eq!(said["doc"]["chars"], long("said").chars().count());
+        assert_eq!(said["doc"].get("cut"), None);
+        // the start of the other is all there is: it says so, and offers no more
+        let start: String = long("changed").chars().take(TEXT_BOUND - 2).collect();
+        assert_eq!(changed["text"], format!("{start}…"));
+        assert_eq!(changed["doc"]["only_start"], true);
+        assert_eq!(changed["doc"].get("chars"), None);
     }
 
     #[test]

@@ -585,7 +585,14 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
         self.assertEqual(text(4).status_code, 410)
         self.assertEqual(self.local.text(1)['text'], long)
         page = valid('streamPage', self.client.get('/api/gateway/v1/stream', headers=self.owner).json())['items']
-        self.assertEqual((len(page[0]['text']), page[0]['doc'], 'whole' in page[0]), (4000, cut, False))
+        self.assertEqual((page[0]['text'], page[0]['doc'], 'whole' in page[0]), (long, {'chars': len(long)}, False))
+        # One whose whole text is not here yet says that it is cut.
+        self.assertEqual([(len(item['text']), item['doc']['cut']) for item in page if item['seq'] == 4], [(4000, True)])
+        with closing(sqlite3.connect(self.db)) as db, db:  # Of an earlier release, and the start is all there is.
+            db.execute('UPDATE integrator_stream SET doc=? WHERE seq=4', (json.dumps({'only_start': True}),))
+        page = valid('streamPage', self.client.get('/api/gateway/v1/stream', headers=self.owner).json())['items']
+        self.assertEqual([(len(item['text']), item['text'][-1]) for item in page if item['seq'] == 4], [(3999, '…')])
+        self.assertEqual(text(4).status_code, 410)
         self.assertEqual([text(seq).status_code for seq in (2, 99, 0)], [404] * 3)  # Another person's, and none.
         self.assertEqual(self.client.get('/api/gateway/v1/stream/1/text').status_code, 401)
         # A file: kept beside the store of the engine flag, for a time.

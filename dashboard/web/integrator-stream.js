@@ -14,17 +14,17 @@
 })(typeof window !== "undefined" ? window : globalThis, ({ status: standing, UNDER_WAY }) => {
   const SCHEMA = "daimon.gateway-stream/v1";
   const PAGE = 256;
-  // The stream keeps at most 4000 characters of an event's text. The history
-  // the page can read has the rest; of an original, and of what the new core
-  // wrote, event.text has it.
+  // An event brings all its words and says how many they are (doc.chars). One
+  // of a store that an earlier release wrote may have only the first 4000: the
+  // history the page can read has the rest; of an original, and of what the
+  // new core wrote, event.text has it.
   const TEXT_BOUND = 4000;
   // Characters, not the UTF-16 units of length: an emoji is one.
   const full = (text) => typeof text === "string" && text.length >= TEXT_BOUND && Array.from(text).length >= TEXT_BOUND;
   // What Gateway shows in a conversation on its own: a status of an original, or
   // what the new core says to one with no native thread to carry it.
   const noticed = (event) => event.source === "audit_log" && event.kind === "reply" && event.doc?.kind === "original_notice";
-  // An original that says how long it is has its whole text too.
-  const rest = ({ source, text, doc }) => (Number.isSafeInteger(doc?.chars) && !source.startsWith("core_")
+  const rest = ({ source, text, doc }) => (Number.isSafeInteger(doc?.chars)
     ? (doc.cut === true ? { more: false, cut: true } : { more: false })
     : source.startsWith("core_") || source === "audit_log"
     ? (doc?.cut === true || full(text) ? { more: false, cut: true } : { more: false }) : { more: full(text) });
