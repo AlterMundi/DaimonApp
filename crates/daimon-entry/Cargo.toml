@@ -21,6 +21,8 @@ daimon-engine-flag = { path = "../daimon-engine-flag" }
 daimon-continuity-bridge = { path = "../daimon-continuity-bridge" }
 # Signed conversation publications to the tribe, shared with the old engine (#1829).
 daimon-publication = { path = "../daimon-publication" }
+# Markdown as Telegram's HTML, shared with the old engine.
+daimon-telegram-text = { path = "../daimon-telegram-text" }
 anyhow = "1.0.98"
 rustix = { version = "1.1.4", features = ["fs", "net", "process"] }
 serde = { version = "1.0.228", features = ["derive"] }

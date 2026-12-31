@@ -35,6 +35,12 @@ P18. a Stop, and a turn that ends with no answer, leave nothing half written.
 P19. Telegram answers the first message of a draft after 7 s: it is the only
      one, the text completed meanwhile goes into it, and an answer that is
      ready is not held for it. Refused for the rate limit, it comes later.
+P20. the format of a text is shown, in the progress message and in the answer,
+     and the core keeps the text as it was written; a block of code that the
+     limit cuts goes on in the next message.
+P21. a format that Telegram refuses, or an edit that a relay of an earlier
+     release does not know, goes once more as it was written: no second
+     message, and nothing left uncertain.
 P12. the relay lets edits and deletions reach only messages it sent here.
 
 usage: j_progress.py <daimon-test-entry> <daimon-reference-adapter>
@@ -442,11 +448,57 @@ def relay_filter():
         got = {'its own': post('editMessageText', **here, text='Changed.'),
                'another': post('editMessageText', chat_id=CHAT, message_id=5, text='x'),
                'another chat': post('editMessageText', chat_id=CHAT - 1, message_id=mine, text='x'),
+               'its own, formatted': post('editMessageText', **here, text='<b>x</b>', parse_mode='HTML'),
+               'in another format': post('editMessageText', **here, text='x', parse_mode='MarkdownV2'),
                'more fields': post('editMessageText', **here, text='x', reply_markup={}),
                'deletes another': post('deleteMessage', chat_id=CHAT, message_id=5),
                'deletes its own': post('deleteMessage', **here)}
-        want = dict.fromkeys(got, 403) | {'its own': 200, 'deletes its own': 200}
+        want = dict.fromkeys(got, 403) | {'its own': 200, 'its own, formatted': 200, 'deletes its own': 200}
         assert got == want and shown(x) == ['Of another topic'], (got, shown(x))
+
+
+def seen(x):
+    """The chat with its formats, as they were sent."""
+    with x.bot.lock:
+        return [m.get('x_html', m['text']) for m in x.bot.sent]
+
+
+def formatted():
+    with Rig() as x:
+        x.say('Go [fixture:texts=**One** of `a_b`.+Two_of_us.+**Built** it.,every=2500,linger=500]')
+        told(x, 'One of a_b.')
+        quiet(x)
+        assert shown(x) == ['One of a_b.\n\nTwo_of_us.', 'Built it.'], shown(x)
+        assert seen(x) == ['<b>One</b> of <code>a_b</code>.\n\nTwo_of_us.', '<b>Built</b> it.'], seen(x)
+        kept = [d['text'] for d in x.observe()['deliveries']]
+        assert sorted(kept) == ['**Built** it.', '**One** of `a_b`.', 'Two_of_us.'], kept
+        code = '```rs\n' + 'let a;\n' * 900 + '```\n**end**'
+        x.say(f'Long [fixture:reply={code}]')
+        quiet(x, 2)
+        first, second = seen(x)[2:]
+        assert all(t.startswith('<pre><code class="language-rs">') and '</code></pre>' in t for t in (first, second)), (first[:60], second[:60])
+        assert second.endswith('<b>end</b>') and '```' not in first + second, second[-60:]
+        assert (first + second).count('let a;') == 900, 'something of it was lost'
+
+
+def misread():
+    for refuse in ('the format', 'the relay'):
+        with Rig() as x:
+            if refuse == 'the format':
+                x.bot.refuses_formats = True
+                x.bot.refuse_when = lambda method, body: 400 if 'x_html' in body else None
+            else:
+                x.bot.refusal = "relay: not a message sent here"
+                x.bot.refuse_when = lambda method, body: 403 if method == 'editMessageText' and 'x_html' in body else None
+            x.say('Go [fixture:texts=**One.**+**Two.**+**Three.**+**Built.**,every=2500,linger=500]')
+            quiet(x)
+            as_it_is = refuse == 'the format'
+            want = ['**One.**\n\n**Two.**\n\n**Three.**', '**Built.**' if as_it_is else 'Built.']
+            assert shown(x) == want, (refuse, shown(x))
+            states = {d['state']['state'] for d in x.observe()['deliveries']}
+            assert states == {'published'}, (refuse, states)
+            tries = [w['x_refused'] for w in writes(x)]
+            assert tries == ([400, None] * 4 if as_it_is else [None, 403, None, None, None]), (refuse, tries)
 
 
 if __name__ == '__main__':
@@ -469,4 +521,6 @@ if __name__ == '__main__':
          ('P17 past the limit the end of what is being written is seen', its_end),
          ('P18 a Stop or a turn with no answer leaves nothing half written', nothing_half_written),
          ('P19 a first message answered late is the only one and holds no answer', slowly_opened),
+         ('P20 the format of a text is shown, also past the limit, and the core keeps it as written', formatted),
+         ('P21 a format that is refused goes once more as it was written', misread),
          ('P12 the relay edits and deletes only what it sent here', relay_filter)])

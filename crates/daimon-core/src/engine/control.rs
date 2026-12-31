@@ -3386,6 +3386,32 @@ impl Core {
         &first.unwrap_or(d).text
     }
 
+    /// What the parts before this one say of the text it goes on with: a
+    /// surface that shows the format needs to know what the cut left open.
+    /// Empty for a first part, and for one whose text begins with it.
+    #[must_use]
+    pub fn text_before(&self, d: &Delivery) -> String {
+        if d.part == 0 || d.turn.is_none() && d.late.is_none() {
+            return String::new();
+        }
+        // A part that is cut is longer than half of what a message holds
+        // (`crate::segment`); a shorter one ended its text.
+        let half = d.destination.surface.text_limit().unwrap_or(0) / 2;
+        let mut before: Vec<&Delivery> = (self.state.deliveries.values())
+            .filter(|x| x.part < d.part && x.parts == d.parts && x.kind == d.kind)
+            .filter(|x| (&x.turn, &x.late, x.said) == (&d.turn, &d.late, d.said))
+            .filter(|x| x.destination.conversation == d.destination.conversation)
+            .filter(|x| x.destination.surface == d.destination.surface && x.audience == d.audience)
+            .collect();
+        before.sort_by_key(|x| std::cmp::Reverse(x.part));
+        let mut cut: Vec<&str> = (before.iter())
+            .take_while(|x| x.text.encode_utf16().count() > half)
+            .map(|x| x.text.as_str())
+            .collect();
+        cut.reverse();
+        cut.concat()
+    }
+
     /// The notices of the core's own (no turn wrote them) made since then for
     /// a conversation's own place on a surface, newest first.
     #[must_use]

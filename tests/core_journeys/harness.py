@@ -69,10 +69,28 @@ MAX_TEXT = 4096
 
 def text_units(body):
     """UTF-16 units of a message's text as Telegram counts it."""
-    text = body.get('text') or ''
-    if (body.get('parse_mode') or '').upper() == 'HTML':
-        text = html.unescape(re.sub(r'<[^>]*>', '', text))
-    return len(text.encode('utf-16-le')) // 2
+    return len((body.get('text') or '').encode('utf-16-le')) // 2
+
+
+def read_format(body):
+    """The text of a message as a person sees it, in `text`, and as it was sent
+    in `x_html`, if it says that it is HTML. Why it is refused, if it is: a tag
+    that is not one of Telegram's, or not closed in its order."""
+    if (body.get('parse_mode') or '').upper() != 'HTML' or 'text' not in body:
+        return None
+    sent, opened = body['text'], []
+    for end, name in re.findall(r'<(/?)([^\s>]*)[^>]*>', sent):
+        if name not in ('a', 'b', 'strong', 'i', 'em', 'u', 's', 'code', 'pre', 'tg-emoji', 'blockquote', 'tg-spoiler'):
+            return f'unsupported start tag "{name}"'
+        if not end:
+            opened.append(name)
+        elif not opened or opened.pop() != name:
+            return f'unexpected end tag "{name}"'
+    if opened:
+        return f'can\'t find end tag corresponding to start tag "{opened[-1]}"'
+    body['x_html'] = sent
+    body['text'] = html.unescape(re.sub(r'<[^>]*>', '', sent))
+    return None
 
 
 def boundary(content_type):
@@ -122,6 +140,8 @@ class FakeBot:
         self.writes = []          # every write attempt, answered or refused
         self.limit_when = None    # predicate (method, body): answer 429 once
         self.refuse_when = None   # predicate (method, body) -> status: refuse every time
+        self.refuses_formats = False  # what refuse_when refuses, it does for the format
+        self.refusal = None       # what it says of what refuse_when refuses
         self.retry_after = 2
         self.drop_when = None     # predicate: publish, then close without answering
         self.slow_when = None     # predicate -> seconds: publish, then answer that much later
@@ -163,6 +183,7 @@ class FakeBot:
                               'editMessageText', 'deleteMessage',
                               'sendChatAction', 'createForumTopic', 'editForumTopic', 'getForumTopicIconStickers'):
                     with bot.lock:
+                        misread = read_format(body)
                         limited = bool(bot.limit_when and bot.limit_when(method, body))
                         if limited:
                             bot.limit_when = None
@@ -171,11 +192,16 @@ class FakeBot:
                                 and text_units(body) > MAX_TEXT)
                         if long:
                             refused = 400
+                        if misread:
+                            refused = 400
+                        elif refused and 'x_html' in body and bot.refuses_formats:
+                            misread = 'refused by the test'
                         bot.writes.append(dict(body, x_method=method, t=time.monotonic(), x_limited=limited,
                                                x_refused=refused))
                     if refused:
                         return self.reply({'ok': False, 'error_code': refused,
-                                           'description': 'Bad Request' + ': message is too long' * long}, refused)
+                                           'description': (bot.refusal or 'Bad Request') + ': message is too long' * long
+                                           + f": can't parse entities: {misread}" * bool(misread)}, refused)
                     if limited:
                         return self.reply({'ok': False, 'error_code': 429, 'description': 'Too Many Requests',
                                            'parameters': {'retry_after': bot.retry_after}}, 429)
@@ -344,10 +370,12 @@ class FakeBot:
             self.deleted.append(found)
         elif found is None:
             return 'message to edit not found'
-        elif found.get('text') == body['text']:
+        elif (found.get('text'), found.get('x_html')) == (body['text'], body.get('x_html')):
             return 'message is not modified: specified new message content is exactly the same'
         else:
             found['text'] = body['text']
+            found.pop('x_html', None)
+            found.update({k: body[k] for k in ('x_html',) if k in body})
         self.edits.append(dict(body, x_method=method, t=time.monotonic()))
         return None
 

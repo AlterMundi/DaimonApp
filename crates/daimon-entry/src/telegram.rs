@@ -32,6 +32,11 @@
 //! knows whether it arrived. Where the relay or Telegram takes no edit, the
 //! next texts begin a new message, silent too.
 //!
+//! Every text goes as Telegram's HTML, rendered from the markdown the core
+//! keeps with the old engine's own renderer (`daimon_telegram_text`), at the
+//! moment it is sent ([`Format`]). A format Telegram refuses proves that
+//! nothing was published: the same text is owed again, and goes as it is.
+//!
 //! One loop owns the bot's writes for this chat (F15, J13). Replies go first:
 //! a reaction or "typing" is written only in a pass that leaves no reply
 //! owed, only on a chat idle for two pacing intervals (every write, reply or
@@ -203,6 +208,76 @@ impl Account {
     }
 }
 
+/// How the texts go: as Telegram's HTML, or as they are where Telegram or an
+/// earlier relay refused that. Only this process knows of a refusal: after a
+/// start the text is refused once more, which publishes nothing either.
+#[derive(Default)]
+struct Format {
+    /// Texts whose format was refused.
+    refused: BTreeSet<String>,
+    /// The last edit that the relay refused.
+    by_relay: Option<String>,
+    /// The relay of an earlier release lets no edit through that says how its
+    /// text is to be read.
+    bare_edits: bool,
+}
+
+impl Format {
+    /// How many refused texts are kept: each is sent again at once.
+    const KEPT: usize = 64;
+
+    /// Writes `text` in `body`; `before` is what it goes on from.
+    fn put(&self, body: &mut Value, before: &str, text: &str) {
+        let edit = body.get("message_id").is_some();
+        if self.refused.contains(text) || edit && self.bare_edits {
+            body["text"] = json!(text);
+        } else {
+            body["text"] = json!(daimon_telegram_text::render_after(before, text));
+            body["parse_mode"] = json!("HTML");
+        }
+    }
+
+    /// Whether this answer refuses the format `text` was sent in, which
+    /// proves it unpublished: it is owed again, as it is.
+    fn is_refused(&mut self, body: &Value, text: &str, sent: &Sent) -> bool {
+        let formatted = body.get("parse_mode").is_some();
+        let edit = body.get("message_id").is_some();
+        let Sent::Answered { status, body } = sent else {
+            return false;
+        };
+        if !formatted {
+            // The same edit passes without it: this relay takes no format.
+            self.bare_edits |= edit && *status == 200 && self.by_relay.as_deref() == Some(text);
+            return false;
+        }
+        let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        let why = v["description"].as_str().unwrap_or("").to_lowercase();
+        let refused = match status {
+            400 => [
+                "parse entities",
+                "too long",
+                "text is empty",
+                "text must be non-empty",
+            ]
+            .iter()
+            .any(|w| why.contains(w)),
+            403 => edit && why.starts_with("relay:"),
+            _ => false,
+        };
+        if refused {
+            eprintln!("daimon-entry: a text goes with no format: {why}");
+            if self.refused.len() >= Self::KEPT {
+                self.refused.clear();
+            }
+            self.refused.insert(text.to_string());
+            if *status == 403 {
+                self.by_relay = Some(text.to_string());
+            }
+        }
+        refused
+    }
+}
+
 /// What the person has been shown of their messages, and what may change.
 #[derive(Default)]
 struct Shown {
@@ -342,12 +417,13 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, settings: &
     // Pictures, videos and sounds refused as such, owed again as documents.
     let mut as_document: BTreeSet<DeliveryId> = BTreeSet::new();
     let mut edits = Edits::default();
+    let mut format = Format::default();
     let mut icons_at: Option<Instant> = None;
     let mut reports: PendingReports<Known> = PendingReports::new();
     let mut seen = wake.seen();
     let mut opening: Option<Opening> = None;
     loop {
-        opened(&mut opening, &mut account, &mut reports);
+        opened(&mut opening, &mut account, &mut format, &mut reports);
         // A result Telegram gave and the core has not recorded comes first:
         // only its record is retried, and nothing new is written before it.
         match record(handle, &mut reports) {
@@ -386,6 +462,7 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, settings: &
                     &d.id,
                     &mut edits,
                     &mut account,
+                    &mut format,
                     &mut reports,
                 ) {
                     Some(Ok(ids)) => together.extend(ids),
@@ -409,6 +486,7 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, settings: &
                 }
                 None => return,
             }
+            let mut misread = false;
             let sent = if let Some(file) = &d.file {
                 let document = as_document.contains(&d.id);
                 let Some(sent) = send_file(handle, config, &d, file, document) else {
@@ -430,26 +508,34 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, settings: &
                 sent
             } else {
                 let mut body = address(&d);
-                body["text"] = json!(d.text);
+                match spoken(handle, &d) {
+                    Some(before) => format.put(&mut body, &before, &d.text),
+                    None => body["text"] = json!(d.text),
+                }
                 if d.quiet {
                     body["disable_notification"] = json!(true);
                 }
                 if let Some(buttons) = buttons(handle, config, &d) {
                     body["reply_markup"] = buttons;
                 }
-                post(
+                let bytes = body.to_string();
+                let sent = post(
                     config,
                     "sendMessage",
                     "application/json",
-                    body.to_string().as_bytes(),
+                    bytes.as_bytes(),
                     TEXT_WAIT,
-                )
+                );
+                misread = format.is_refused(&body, &d.text, &sent);
+                sent
             };
             limit(&mut account, &sent);
             as_document.remove(&d.id);
             let id = d.id.clone();
-            // Known not written: no connection, or a refusal for the rate limit.
-            let unsent = matches!(sent, Sent::Refused | Sent::Answered { status: 429, .. });
+            // Known not written: no connection, or a refusal for the rate limit
+            // or for the format.
+            let unsent =
+                misread || matches!(sent, Sent::Refused | Sent::Answered { status: 429, .. });
             reports.hold(match sent {
                 Sent::Answered { status: 200, body } => {
                     let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
@@ -534,7 +620,7 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, settings: &
                     held = true;
                     break;
                 }
-                if !take_out(config, &r, &mut edits, &mut account) {
+                if !take_out(config, &r, &mut edits, &mut account, &mut format) {
                     held = true;
                     break;
                 }
@@ -566,7 +652,7 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, settings: &
                 if w.message.is_none() {
                     let shown = w.clone();
                     match call(handle, move |core, now| core.status_writing(now, &shown)) {
-                        Some(Ok(())) => opening = Some(Opening::send(config, w)),
+                        Some(Ok(())) => opening = Some(Opening::send(config, w, &format)),
                         Some(Err(e)) => {
                             eprintln!("daimon-entry: a status line not marked: {e}");
                             held = true;
@@ -576,7 +662,15 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, settings: &
                     }
                     continue;
                 }
-                match line(handle, config, w, &mut edits, &mut account, &mut reports) {
+                match line(
+                    handle,
+                    config,
+                    w,
+                    &mut edits,
+                    &mut account,
+                    &mut format,
+                    &mut reports,
+                ) {
                     Some(true) => {}
                     Some(false) => {
                         held = true;
@@ -653,27 +747,27 @@ const OPENING_WAIT: Duration = Duration::from_secs(25);
 /// turn wait to go into it, and nothing else does.
 struct Opening {
     w: StatusWrite,
+    body: Value,
     answer: mpsc::Receiver<Sent>,
 }
 
 impl Opening {
-    fn send(config: &Config, w: StatusWrite) -> Self {
+    fn send(config: &Config, w: StatusWrite, format: &Format) -> Self {
         let mut body = place(&w.to);
-        body["text"] = json!(w.text);
+        format.put(&mut body, "", &w.text);
         body["disable_notification"] = json!(true);
         let (tx, answer) = mpsc::channel();
-        let config = config.clone();
+        let (config, bytes) = (config.clone(), body.to_string());
         std::thread::spawn(move || {
-            let body = body.to_string();
             let _ = tx.send(post(
                 &config,
                 "sendMessage",
                 "application/json",
-                body.as_bytes(),
+                bytes.as_bytes(),
                 OPENING_WAIT,
             ));
         });
-        Self { w, answer }
+        Self { w, body, answer }
     }
 
     fn holds(&self, d: &Delivery) -> bool {
@@ -685,6 +779,7 @@ impl Opening {
 fn opened(
     opening: &mut Option<Opening>,
     account: &mut Account,
+    format: &mut Format,
     reports: &mut PendingReports<Known>,
 ) {
     let sent = match opening.as_ref().map(|o| o.answer.try_recv()) {
@@ -696,7 +791,9 @@ fn opened(
         return;
     };
     limit(account, &sent);
+    let misread = format.is_refused(&o.body, &o.w.text, &sent);
     let end = match (edited(&sent), new_message(&sent)) {
+        _ if misread => StatusEnd::Unsent,
         (Edited::Done, Some(message)) => StatusEnd::Sent(message),
         (Edited::Later | Edited::Refused(_), _) => StatusEnd::Unsent,
         // Perhaps there, and nobody can say which it is: no other is sent.
@@ -766,6 +863,7 @@ fn progress(
     id: &DeliveryId,
     edits: &mut Edits,
     account: &mut Account,
+    format: &mut Format,
     reports: &mut PendingReports<Known>,
 ) -> Option<Result<Vec<DeliveryId>, ()>> {
     let id = id.clone();
@@ -790,7 +888,7 @@ fn progress(
         .message
         .as_ref()
         .map_or_else(|| place(&write.to), |m| standing(&write.to, m));
-    body["text"] = json!(write.text);
+    format.put(&mut body, "", &write.text);
     let method = if write.message.is_some() {
         "editMessageText"
     } else {
@@ -806,8 +904,13 @@ fn progress(
         TEXT_WAIT,
     );
     limit(account, &sent);
+    let misread = format.is_refused(&body, &write.text, &sent);
     let known = if let Some(message) = write.message {
-        let answer = edited(&sent);
+        let answer = if misread {
+            Edited::Later
+        } else {
+            edited(&sent)
+        };
         edits.answered(&answer);
         match answer {
             Edited::Done => Known::Progress(ids.clone(), Some(message)),
@@ -820,6 +923,7 @@ fn progress(
         }
     } else {
         match sent {
+            _ if misread => Known::ProgressUnsent(ids.clone()),
             Sent::Answered { status: 200, .. } => Known::Progress(ids.clone(), new_message(&sent)),
             Sent::Refused | Sent::Answered { status: 429, .. } => {
                 Known::ProgressUnsent(ids.clone())
@@ -847,10 +951,11 @@ fn take_out(
     r: &ProgressRemoval,
     edits: &mut Edits,
     account: &mut Account,
+    format: &mut Format,
 ) -> bool {
     let mut body = standing(&r.to, &r.message);
     let method = if let Some(text) = &r.text {
-        body["text"] = json!(text);
+        format.put(&mut body, "", text);
         "editMessageText"
     } else {
         "deleteMessage"
@@ -864,7 +969,12 @@ fn take_out(
         PROJECTION_WAIT,
     );
     limit(account, &sent);
-    let answer = edited(&sent);
+    let misread = (r.text.as_ref()).is_some_and(|text| format.is_refused(&body, text, &sent));
+    let answer = if misread {
+        Edited::Later
+    } else {
+        edited(&sent)
+    };
     edits.answered(&answer);
     match answer {
         Edited::Done | Edited::Gone => true,
@@ -887,6 +997,7 @@ fn line(
     w: StatusWrite,
     edits: &mut Edits,
     account: &mut Account,
+    format: &mut Format,
     reports: &mut PendingReports<Known>,
 ) -> Option<bool> {
     if w.shows {
@@ -901,7 +1012,7 @@ fn line(
     let method = if w.text.is_empty() {
         "deleteMessage"
     } else {
-        body["text"] = json!(w.text);
+        format.put(&mut body, "", &w.text);
         "editMessageText"
     };
     let bytes = body.to_string();
@@ -913,7 +1024,12 @@ fn line(
         PROJECTION_WAIT,
     );
     limit(account, &sent);
-    let answer = edited(&sent);
+    let misread = format.is_refused(&body, &w.text, &sent);
+    let answer = if misread {
+        Edited::Later
+    } else {
+        edited(&sent)
+    };
     edits.answered(&answer);
     let end = match answer {
         Edited::Done => StatusEnd::Done,
@@ -1595,6 +1711,15 @@ fn buttons(handle: &HostHandle, config: &Config, d: &Delivery) -> Option<Value> 
     let conv = daimon_core::ids::ConversationId::new(&config.conversation.id);
     call(handle, move |core, _| {
         crate::pending::buttons(core, &conv, &view)
+    })?
+}
+
+/// What a text goes on from, to show its format. `None` for what is read back
+/// by its words when a person answers it (`/pending`, `/status`): as it is.
+fn spoken(handle: &HostHandle, d: &Delivery) -> Option<String> {
+    let d = d.clone();
+    call(handle, move |core, _| {
+        (crate::pending::view(core.notice_begins(&d)).is_none()).then(|| core.text_before(&d))
     })?
 }
 
