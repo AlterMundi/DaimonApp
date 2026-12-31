@@ -106,8 +106,8 @@ pub(crate) struct Echoes {
     publisher: Arc<Publisher>,
     /// The commits up to which nothing is left to write.
     seen: Option<u64>,
-    /// Those of the last read, if it was good.
-    read: Option<u64>,
+    /// Those of the last read, if it was good, and how many it gave.
+    read: Option<(u64, usize)>,
     /// Publications whose parts disagree, told once.
     broken: BTreeSet<String>,
 }
@@ -142,18 +142,22 @@ impl Echoes {
                 );
             }
         }
-        self.read = Some(commits);
+        self.read = Some((commits, echoes.len()));
         if echoes.is_empty() {
-            self.seen = self.read;
+            self.seen = Some(commits);
         }
         Ok(echoes)
     }
 
     /// The app has `echoes`, of the last ones given. What it does not have
-    /// stays owed.
+    /// stays owed, and is given again.
     pub(crate) fn written(&mut self, echoes: &[&Echo]) -> anyhow::Result<()> {
         self.publisher.told(echoes)?;
-        self.seen = self.read.take().or(self.seen);
+        if let Some((commits, given)) = self.read.take()
+            && echoes.len() == given
+        {
+            self.seen = Some(commits);
+        }
         Ok(())
     }
 }

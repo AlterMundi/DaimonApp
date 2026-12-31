@@ -33,7 +33,9 @@
 //! - **What the being sent over Matrix is there as such.** The echo of each
 //!   message to the tribe, to another being or to its other bodies
 //!   (`matrix_publication`, #1829) is one row, whole once its parts are committed, under the send it echoes: a
-//!   retry or a restart adds nothing. It is a `notice` with `sent: "matrix"`,
+//!   retry or a restart adds nothing. It is owed, and kept in its journal,
+//!   until that row has these words, all of them; while something else has its
+//!   place, `app_stream` says so. It is a `notice` with `sent: "matrix"`,
 //!   and names no turn: it answers nobody and completes nothing. Its words say
 //!   to whom it went.
 //! - **Only what this core made.** An original, turn or delivery a handover
@@ -162,6 +164,12 @@ pub(crate) enum Only {
 impl Row {
     fn id(&self) -> (&'static str, String, &'static str) {
         (self.source, self.key.clone(), self.kind)
+    }
+
+    /// Whether it is an echo ([`sent`]). It is owed until its own row is
+    /// there, so what is known of its key never stands for it.
+    fn echo(&self) -> bool {
+        self.doc["sent"] == "matrix"
     }
 }
 
@@ -696,6 +704,9 @@ pub(crate) struct Writer {
     /// Keys found holding something else, told once and never taken as
     /// written.
     conflicts: HashSet<(&'static str, String, &'static str)>,
+    /// Of each echo of the last write, in the order they were given, whether
+    /// its own row is there: these words, whole, and nothing else.
+    shown: Vec<bool>,
     /// The session the rows would go under, if it is not there: why.
     lacks: Option<String>,
 }
@@ -747,6 +758,7 @@ impl Writer {
             written: HashSet::new(),
             unmet: HashSet::new(),
             conflicts: HashSet::new(),
+            shown: Vec::new(),
             lacks: None,
         })
     }
@@ -800,14 +812,11 @@ impl Writer {
         read(self.conn()?).map_err(|e| e.to_string())
     }
 
-    /// Whether the store is known to have this row.
-    fn has(&self, row: &Row) -> bool {
-        self.written.contains(&row.id())
-    }
-
     fn unwritten<'a>(&self, rows: &'a [Row]) -> Vec<&'a Row> {
         rows.iter()
-            .filter(|r| !self.written.contains(&r.id()) && !self.conflicts.contains(&r.id()))
+            .filter(|r| {
+                r.echo() || !self.written.contains(&r.id()) && !self.conflicts.contains(&r.id())
+            })
             .filter(|r| !matches!(r.only, Only::With(_)) || !self.unmet.contains(&r.id()))
             .collect()
     }
@@ -817,6 +826,7 @@ impl Writer {
     /// human created and may still use, the binding the dashboard shows a
     /// topic by: the stream of a topic nobody may see is never written.
     pub(crate) fn write(&mut self, rows: &[Row]) -> Result<Option<Written>, String> {
+        self.shown.clear();
         let fresh = self.unwritten(rows);
         let fresh: Vec<_> = fresh.into_iter().map(|r| (r, self.key(r))).collect();
         if fresh.is_empty() {
@@ -862,7 +872,7 @@ impl Writer {
                 return Ok(None);
             }
         };
-        if fresh.iter().any(|(r, _)| r.whole.is_some()) {
+        if fresh.iter().any(|(r, _)| r.whole.is_some() || r.echo()) {
             let sql = "SELECT EXISTS(SELECT 1 FROM pragma_table_info('integrator_stream') WHERE name='whole')";
             if !tx.query_row(sql, [], |r| r.get(0)).map_err(failed)? {
                 tx.execute_batch("ALTER TABLE integrator_stream ADD COLUMN whole TEXT")
@@ -870,6 +880,7 @@ impl Writer {
             }
         }
         let mut done = Written::default();
+        let mut shown = Vec::new();
         let (mut known, mut unmet, mut conflicting) = (Vec::new(), Vec::new(), Vec::new());
         {
             let mut insert = tx
@@ -934,6 +945,7 @@ impl Writer {
                 if n == 1 {
                     done.new += 1;
                     known.push(r.id());
+                    shown.extend(r.echo().then_some(true));
                     keep_whole(&tx, r, key).map_err(failed)?;
                     continue;
                 }
@@ -945,10 +957,14 @@ impl Writer {
                     .optional()
                     .map_err(failed)?;
                 let same = held.is_some_and(|(whose, at, text, was)| {
+                    let same = |was: String| was == doc || !r.echo() && said(&was, &r.doc);
                     (whose, at) == (human, Some(session))
                         && (text == r.text || with_note(r, text.as_deref()))
-                        && was.is_some_and(|was| was == doc || said(&was, &r.doc))
+                        && was.is_some_and(same)
                 });
+                // Of an echo the app is owed every word, not only its start.
+                let same = same && (!r.echo() || holds_whole(&tx, r, key).map_err(failed)?);
+                shown.extend(r.echo().then_some(same));
                 if same {
                     // One an earlier release wrote gets it now.
                     keep_whole(&tx, r, key).map_err(failed)?;
@@ -962,14 +978,16 @@ impl Writer {
         }
         tx.commit().map_err(failed)?;
         self.lacks = None;
+        self.shown = shown;
         self.written.extend(known);
         self.unmet.extend(unmet);
         for (id, key) in conflicting {
-            eprintln!(
-                "daimon-entry: app_stream: {} {key} already holds another row; this one is not written",
-                id.0
-            );
-            self.conflicts.insert(id);
+            let source = id.0;
+            if self.conflicts.insert(id) {
+                eprintln!(
+                    "daimon-entry: app_stream: {source} {key} already holds another row; this one is not written"
+                );
+            }
         }
         Ok(Some(done))
     }
@@ -984,6 +1002,17 @@ fn keep_whole(tx: &Connection, r: &Row, key: &str) -> rusqlite::Result<()> {
         params![whole, r.source, key, r.kind],
     )
     .map(|_| ())
+}
+
+/// Whether the row that is there has this one's whole text, or none of its own
+/// where this one is not cut.
+fn holds_whole(tx: &Connection, r: &Row, key: &str) -> rusqlite::Result<bool> {
+    tx.query_row(
+        "SELECT whole IS ?1 FROM integrator_stream
+         WHERE source=?2 AND source_key=?3 AND kind=?4",
+        params![r.whole, r.source, key, r.kind],
+        |x| x.get(0),
+    )
 }
 
 /// Whether the text that is there is this message's with the model's note of a
@@ -1070,6 +1099,8 @@ pub(crate) fn run(
     let mut from = None;
     // Why what was sent over Matrix is not read, until it is.
     let mut unread: Option<String> = None;
+    // Why some of it is still owed to the app after the last write.
+    let mut owed: Option<String> = None;
     loop {
         let Ok(point) = switch.ready(handle, || writer.told()) else {
             return;
@@ -1095,7 +1126,7 @@ pub(crate) fn run(
         };
         let was_unread = unread.take();
         let sent = echoes.as_mut().map_or(Ok(Vec::new()), Echoes::news);
-        let sent = sent.unwrap_or_else(|e| {
+        let mut sent = sent.unwrap_or_else(|e| {
             unread = Some(format!("what was sent over Matrix is not read: {e}"));
             Vec::new()
         });
@@ -1103,31 +1134,36 @@ pub(crate) fn run(
             if let Some(why) = &unread {
                 eprintln!("daimon-entry: app_stream: {why}; read again later");
             }
-            switch.waits(unread.clone());
+            switch.waits(unread.clone().or(owed.clone()));
         }
+        // In the order of the rows, to know which of them are there.
+        sent.sort_by_key(|echo| echo.at);
         let news = match news {
             None if sent.is_empty() => None,
             None => Some((after, Vec::new())),
             Some((at, rows)) => Some((Some(at), rows)),
         };
         if let Some((at, mut rows)) = news {
-            let as_rows: Vec<_> = sent.iter().map(|echo| self::sent(echo, home)).collect();
-            rows.extend(as_rows.iter().cloned());
+            rows.extend(sent.iter().map(|echo| self::sent(echo, home)));
             rows.sort_by_key(|r| r.at);
             stage_files(config, &writer.unwritten(&rows));
             match writer.write(&rows) {
                 Ok(Some(_)) => {
                     after = at;
-                    // Only what is there: a key that holds something else is still owed.
-                    let there = sent.iter().zip(&as_rows);
-                    let there: Vec<_> = there
-                        .filter(|(_, row)| writer.has(row))
-                        .map(|(echo, _)| echo)
-                        .collect();
-                    if let Some(Err(e)) = echoes.as_mut().map(|e| e.written(&there)) {
-                        unread = Some(format!("what was sent over Matrix is not noted: {e}"));
+                    // Each one by its own row: what another holds the place
+                    // of is still owed.
+                    let there = sent.iter().zip(&writer.shown);
+                    let there: Vec<_> = there.filter(|(_, is)| **is).map(|(e, _)| e).collect();
+                    let left = sent.len() - there.len();
+                    if unread.is_none() {
+                        owed = (left > 0).then(|| {
+                            format!("the app does not show {left} sent over Matrix: something else is in their place")
+                        });
                     }
-                    switch.waits(unread.clone());
+                    if let Some(Err(e)) = echoes.as_mut().map(|e| e.written(&there)) {
+                        owed = Some(format!("what was sent over Matrix is not noted: {e}"));
+                    }
+                    switch.waits(unread.clone().or(owed.clone()));
                 }
                 Ok(None) => switch.waits(writer.lacks.clone()),
                 Err(why) => {

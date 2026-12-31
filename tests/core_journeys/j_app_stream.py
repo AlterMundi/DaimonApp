@@ -982,9 +982,9 @@ def sent_to_others():
                              publication_socket=lambda root: str(root / 'owner' / 'publication.sock')) as x:
         publication.serving(x)
 
-        def commit(*parts):
+        def commit(*parts, of=None, later=0):
             for index, text in enumerate(parts):
-                echo = publication.request(index, text, len(parts), parts[0].encode())
+                echo = publication.request(index, text, len(parts), (of or parts[0]).encode(), later)
                 receipt = publication.ok(x, 'matrix publication commit ' + publication.canonical(echo))
                 publication.ok(x, f"matrix publication confirm {echo['publication_id']} {receipt['request_sha256']}")
 
@@ -1040,6 +1040,45 @@ def sent_to_others():
         assert [i['text'] for i in g.thread() if i.get('sent')][-1] == ''.join(ours), g.thread()
         journal('UPDATE conversation_matrix_publications SET not_after_ms=1,confirmed_at_ms=1')
         assert publication.ok(x, 'matrix publication retire')['retired'] == 2
+
+        # Each one is owed until its own row has all its words, whoever has its place.
+        def owed():
+            with closing(sqlite3.connect(x.root / 'entry' / 'publications.sqlite', timeout=20)) as db:
+                return [r[0] for r in db.execute(
+                    "SELECT substr(json_extract(p.request,'$.text'),-1) FROM conversation_matrix_publication_owed "
+                    'JOIN conversation_matrix_publications AS p USING(sequence) ORDER BY sequence')]
+
+        def put(column, was, now):
+            store(f"UPDATE integrator_stream SET {column}='{now}' WHERE {column}='{was}'")
+        journal('CREATE TRIGGER still BEFORE DELETE ON conversation_matrix_publication_owed '
+                "BEGIN SELECT RAISE(ABORT,'not now'); END")
+        long, short, same = 'a' * 4000, 'The short 2', 'The same 3'
+        for text in (long + '1', short, same):
+            commit(text)
+        wait('their rows', lambda: echoes()[-3:] == [long, short, same])
+        assert owed() == ['1', '2', '3'], owed()
+        x.entry.kill()
+        x.entry.wait(10)
+        journal('DROP TRIGGER still')
+        put('whole', long + '1', long + '9')
+        put('text', short, 'Other words')
+        x.start()
+        wait('what is there', lambda: owed() == ['1', '2'])
+        wait('its health', lambda: not stream())
+        journal('UPDATE conversation_matrix_publications SET not_after_ms=1,confirmed_at_ms=1')
+        assert publication.ok(x, 'matrix publication retire')['retired'] == 1
+        assert owed() == ['1', '2'], owed()
+        put('whole', long + '9', long + '1')
+        put('text', 'Other words', short)
+        wait('what was owed', lambda: owed() == [])
+        wait('its health', stream)
+        # One key, two obligations: the second is not there by the first one's row.
+        commit('One 4', of='one binding')
+        wait('the first', lambda: echoes()[-1] == 'One 4' and owed() == [])
+        commit('Another 5', of='one binding', later=1)
+        commit('A last 6')
+        wait('the last', lambda: echoes()[-1] == 'A last 6' and owed() == ['5'])
+        assert not stream() and 'Another 5' not in echoes(), (echoes(), health(x))
 
 
 if __name__ == '__main__':

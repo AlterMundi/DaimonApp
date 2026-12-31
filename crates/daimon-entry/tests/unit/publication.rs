@@ -148,7 +148,7 @@ fn the_app_is_told_of_each_echo_once_it_is_whole() {
     assert_eq!(texts(&given), all);
     // Only one of them is there: the other is owed still, and after a restart too.
     ok(echoes.written(&[&given[0]]));
-    assert!(ok(echoes.news()).is_empty(), "nothing else was committed");
+    assert_eq!(texts(&ok(echoes.news())), ["To Noodles"]);
     drop((echoes, p));
     let p = Arc::new(publisher(dir.path()));
     let mut echoes = ok(Echoes::of(&p));

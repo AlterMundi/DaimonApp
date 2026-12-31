@@ -815,6 +815,65 @@ fn what_the_being_sent_is_there_once_and_answers_nothing() {
     );
 }
 
+/// An echo is there only by its own row, with every word: not by its key, by
+/// its start, or by another one that came with it.
+#[test]
+fn an_echo_is_shown_only_by_its_own_words() {
+    let dir = ok(tempfile::tempdir());
+    let path = store(dir.path(), true);
+    let echo = |obligation: &str, text: &str| {
+        let echo = Echo {
+            obligation: obligation.repeat(64),
+            text: text.into(),
+            at: 5,
+            parts: Vec::new(),
+        };
+        sent(&echo, "-1001:8")
+    };
+    let long = |end: &str| "a".repeat(TEXT_BOUND) + end;
+    let mine = [
+        echo("a", &long("X")),
+        echo("b", "short"),
+        echo("c", "the same"),
+    ];
+    let mut writer = ok(Writer::new(&path, "100", "-1001:8"));
+    let mut shown = |rows: &[Row]| {
+        ok(writer.write(rows));
+        let known = writer.shown.clone();
+        // A writer that knows nothing says the same.
+        let mut new = ok(Writer::new(&path, "100", "-1001:8"));
+        ok(new.write(rows));
+        assert_eq!(new.shown, known);
+        known
+    };
+    assert_eq!(shown(&mine), [true; 3]);
+    assert_eq!(shown(&mine), [true; 3]);
+    // The same start and length, other words, and one that is not cut.
+    let others = [echo("a", &long("Y")), echo("b", "other"), mine[2].clone()];
+    assert_eq!(shown(&others), [false, false, true]);
+    // Two under one key, that come together.
+    let two = [
+        echo("d", "one"),
+        echo("d", "two"),
+        echo("d", "one"),
+        row("answer", "d-e0000000001", 9),
+    ];
+    assert_eq!(shown(&two), [true, false, true]);
+    // What was changed in the store is seen, and seen again once it is right.
+    let set = |whole: &str| {
+        let conn = ok(Connection::open(&path));
+        ok(conn.execute(
+            "UPDATE integrator_stream SET whole=?1 WHERE whole IS NOT NULL",
+            [whole],
+        ));
+    };
+    set(&long("Y"));
+    assert_eq!(shown(&mine), [false, true, true]);
+    set(&long("X"));
+    assert_eq!(shown(&mine), [true; 3]);
+    assert_eq!(shown(&[row("answer", "d-e0000000002", 9)]), [false; 0]);
+}
+
 /// A message that an earlier release wrote with the model's note stays as it is
 /// and is no conflict, cut in the note too; other words under its key are one.
 #[test]
