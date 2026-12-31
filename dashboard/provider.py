@@ -1280,11 +1280,15 @@ class Provider:
         ref = next((f for f in doc.get('files') or [] if f['sha256'] == sha256), None)
         if ref is None:
             raise ValueError('The event has no such file')
-        try:
-            store = self.receiver['engine_flag']['store']
-            return ref, read_kept(store, ref['sha256'], ref['bytes'], self.MAX_STREAM_FILE)
-        except (KeyError, OSError, ValueError):
-            raise LookupError('The file is no longer kept') from None
+        # What was uploaded with an original is beside the Gateway's store too, and there before the
+        # core of its topic asked for it.
+        for store in ((self.receiver.get('engine_flag') or {}).get('store'), self.receiver['db_path']):
+            try:
+                if store:
+                    return ref, read_kept(store, ref['sha256'], ref['bytes'], self.MAX_STREAM_FILE)
+            except (OSError, ValueError):
+                continue
+        raise LookupError('The file is no longer kept')
 
     def stream_look(self):
         """What one notice channel sees of the store, over a connection of its own."""

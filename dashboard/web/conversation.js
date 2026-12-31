@@ -9,13 +9,13 @@ window.Conversation = (() => {
     if (cls) value.className = cls;
     return value;
   };
-  function messageTime(element, timestamp) {
+  function messageTime(element, timestamp, client) {
     const date = new Date(timestamp);
     element.hidden = !timestamp || !Number.isFinite(date.getTime());
     if(element.hidden)return;
     const locale="en"; // Match the current English UI; full localization is tracked separately.
     const weekday=new Intl.DateTimeFormat(locale,{weekday:"short"}).format(date).replace(/\.$/,"").toLocaleLowerCase(locale);
-    element.textContent=`${weekday} ${String(date.getHours()).padStart(2,"0")}:${String(date.getMinutes()).padStart(2,"0")}`;
+    element.textContent=`${client?client+" · ":""}${weekday} ${String(date.getHours()).padStart(2,"0")}:${String(date.getMinutes()).padStart(2,"0")}`;
     element.dateTime=date.toISOString();
     element.title=date.toLocaleString(locale,{dateStyle:"full",timeStyle:"long",hour12:false});
   }
@@ -585,6 +585,7 @@ window.Conversation = (() => {
         // Its files are opened from the card that shows it, if it has one.
         const own=card||presented(item);
         if(own&&item.files&&!streamFiles.has(own.box))showStreamFiles(own.box,item);
+        if(card&&item.client){card.client=item.client;messageTime(card.time,card.value.received_at,card.client);}
         if(!card&&(at<from||own))return;
         if(!card){
           keep.add(item.id);box=writtenBoxes.get(item.id);
@@ -595,7 +596,7 @@ window.Conversation = (() => {
             const cut=item.cut?window.IntegratorStream.cutControl(item,{api,make:node,current,denied:failed,show:whole=>setReplyText(body,whole)}):undefined;
             const whole=async()=>cut?cut.read():item.text;
             const copied=async()=>{const text=await whole();if(!current())throw Error("This conversation changed. Copy the message again.");return text;};
-            setReplyText(body,item.text);body.hidden=!item.text&&!!item.files;messageTime(time,item.timestamp);
+            setReplyText(body,item.text);body.hidden=!item.text&&!!item.files;messageTime(time,item.timestamp,item.client);
             if(item.text)actions.append(copyButton(copied));
             if(item.spoken&&window.ReplyListen)actions.append(writtenListen(box,item,whole,current));
             box.append(node("h3",item.role==="user"?item.from||"You":item.sent?"Matrix":"Conversation"),body,node("p","","reply-status"),actions);
@@ -1671,7 +1672,7 @@ window.Conversation = (() => {
         card.originalText=undefined;card.originalOffset=undefined;card.autoRevision=undefined;
       }
       card.value = {...card.value, ...value, voice_again:value.voice_again};
-      messageTime(card.time,card.value.received_at);
+      messageTime(card.time,card.value.received_at,card.client);
       if(card.fileList)card.fileList.remove();
       if(card.value.files?.length){card.fileList=node('div');card.fileList.className='input-files';card.value.files.forEach((file,index)=>{const button=node('button',file.name);button.type='button';button.disabled=!attachedFiles;button.addEventListener('click',async()=>{button.disabled=true;try{await attachedFiles.download(file,card.value.id,index);button.textContent=file.name;}catch(error){button.textContent=error.message||'Original file unavailable';}finally{button.disabled=!attachedFiles;}});card.fileList.append(button);});card.imageButton.parentNode.append(card.fileList);}
       card.imageButton.hidden=!card.value.visual;

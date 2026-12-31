@@ -377,7 +377,7 @@ if(require.main===module)(async()=>{
     born.setSessions(born.getSessions().concat({...born.getSessions()[0],id:topicId,title:'Lab',destination:null,latest_reply:null,view_available:true}));
     await born.control.refresh('binding');await settle();born.byText('Lab').click();await settle();
     const boxes=()=>log(born).children.map(box=>[box.children[0].textContent,/human-message/.test(box.className),box.dataset.receipt,box.dataset.pending,box.children[1].textContent]);
-    assert.deepEqual(boxes().map(box=>[box[0],box[1],box[4]]),[['A peer · kkkkkkkk',false,'The tide is at nine.'],['Input',true,'I am the person'],['A member of the tribe',false,'And mine?']]);
+    assert.deepEqual(boxes().map(box=>[box[0],box[1],box[4]]),[['A peer · kkkkkkkk',false,'The tide is at nine.'],['Input · Telegram',true,'I am the person'],['A member of the tribe',false,'And mine?']]);
     assert.deepEqual(boxes()[0].slice(2,4),[undefined,undefined],'Nothing is told to wait for a mail');
     assert.deepEqual(IntegratorStream.thread(c.events.filter(event=>event.kind==='original')).map(item=>item.matrix_event).sort(),['m-1',undefined,undefined],'The id by which Gateway presents it goes with it');
     assert(boxes()[2][2]||boxes()[2][3],'A request waits for its answer');

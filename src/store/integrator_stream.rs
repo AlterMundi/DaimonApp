@@ -252,6 +252,10 @@ struct Event {
     key: &'static str,
     text: &'static str,
     doc: &'static str,
+    /// Document of the app's original that the event is of: it names what was
+    /// uploaded with it (`doc.files`) and the client it was written from
+    /// (`doc.client`). Empty for any other event.
+    original: &'static str,
     /// Historical time of an existing row; None when this event is not backfilled.
     history: Option<&'static str>,
     backfill_where: &'static str,
@@ -279,6 +283,7 @@ const fn event(trigger: &'static str, table: &'static str, on: &'static str) -> 
         key: "",
         text: "NULL",
         doc: "NULL",
+        original: "",
         history: None,
         backfill_where: "1",
         before: "",
@@ -303,6 +308,7 @@ const EVENTS: &[Event] = &[
               'origin',json_object('chat_id',NEW.origin_chat,'thread_id',NEW.origin_thread,'message_id',NEW.origin_message),\
               'voice',json(CASE WHEN json_type({doc},'$.transcription')='object' THEN 'true' ELSE 'false' END),\
               'conversation_input',CASE WHEN NEW.channel='conversation' THEN NEW.event_id END)",
+        original: "(SELECT c.doc FROM conversation_inputs c WHERE NEW.channel='conversation' AND c.id=NEW.event_id AND json_valid(c.doc))",
         history: Some("NEW.created_at"),
         ..event(
             "integrator_stream_interaction_sources_insert",
@@ -337,6 +343,7 @@ const EVENTS: &[Event] = &[
               'voice',json(CASE WHEN json_type({doc},'$.voice')='object' THEN 'true' ELSE 'false' END),\
               'foreground_dialogue',json_extract({doc},'$.foreground_dialogue'),\
               'reply_to',json_extract({doc},'$.reply.source'))",
+        original: "{doc}",
         history: Some("NEW.created_at"),
         ..event(
             "integrator_stream_conversation_inputs_insert",
@@ -862,6 +869,23 @@ fn expand(event: &Event, sql: &str) -> String {
         .replace("DERIVED", DERIVED_PUBLICATION_KINDS)
 }
 
+/// What the event says, with the files that came with it named as every other
+/// event names them and the client as it was reported. One without files, or
+/// whose client did not say, says nothing of them.
+fn said(event: &Event) -> String {
+    if event.original.is_empty() {
+        return event.doc.to_owned();
+    }
+    format!(
+        "json_patch({doc},json_object('client',json(json_extract({original},'$.client')),'files',json((SELECT CASE WHEN count(*)>0 THEN json_group_array(json_object(\
+         'name',json_extract(f.value,'$.name'),'media_type',json_extract(f.value,'$.mime'),\
+         'bytes',json_extract(f.value,'$.size'),'sha256',json_extract(f.value,'$.sha256'))) END \
+         FROM json_each(COALESCE(json_extract({original},'$.files'),'[]')) AS f))))",
+        doc = event.doc,
+        original = event.original
+    )
+}
+
 fn projection(event: &Event, at: &str) -> String {
     expand(
         event,
@@ -874,7 +898,7 @@ fn projection(event: &Event, at: &str) -> String {
             source = event.table,
             key = event.key,
             text = event.text,
-            doc = event.doc,
+            doc = said(event),
         ),
     )
 }
@@ -1170,6 +1194,91 @@ mod tests {
         rows.iter()
             .find(|row| row.kind == kind && row.source == source && row.key == key)
             .unwrap_or_else(|| panic!("no {kind} {source} {key} in {rows:#?}"))
+    }
+
+    #[test]
+    fn both_events_of_an_app_original_name_its_files_and_its_client() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = open(file.path());
+        let general = topic(&store, 7, "general");
+        let target = topic(&store, 9, "target");
+        let sha = "e".repeat(64);
+        let kept = json!([{"file_id":"f","sha256":sha,"name":"shot.jpg","mime":"image/jpeg","size":456847}]);
+        for (id, files) in [
+            ("with", Some(&kept)),
+            ("empty", Some(&json!([]))),
+            ("none", None),
+        ] {
+            let mut doc = json!({"text":"look","reply":{"source":"session:9"}});
+            if let Some(files) = files {
+                doc["files"] = files.clone();
+                doc["client"] = json!({"surface":"daimonapp","device":"phone"});
+            }
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO conversation_inputs(id,human_id,session_id,native_thread,phase,doc,instance_id,created_at)
+                     VALUES(?1,100,?2,'general','retained',?3,'here','2026-12-31T06:31:26Z')",
+                    params![id, general.id, doc.to_string()],
+                )
+                .unwrap();
+            store
+                .interaction_admit(
+                    &source("conversation", id, target.id, "look"),
+                    target.key,
+                    RequestRelation::New,
+                )
+                .unwrap();
+        }
+        // another channel may call its own events the same
+        store
+            .interaction_admit(
+                &source("local-session", "with", target.id, "look"),
+                target.key,
+                RequestRelation::New,
+            )
+            .unwrap();
+        let rows = rows(&store);
+        let of = |source: &str, name: &str, id: &str| -> Vec<&Value> {
+            let mine = rows
+                .iter()
+                .filter(|r| r.kind == "original" && r.source == source);
+            mine.map(|r| &r.doc).filter(|d| d[name] == id).collect()
+        };
+        let named =
+            json!([{"name":"shot.jpg","media_type":"image/jpeg","bytes":456847,"sha256":sha}]);
+        for (source, name) in [
+            ("conversation_inputs", "input_id"),
+            ("interaction_sources", "conversation_input"),
+        ] {
+            let [with] = of(source, name, "with")[..] else {
+                panic!("{source} {rows:#?}")
+            };
+            assert_eq!(with["files"], named, "{source}");
+            assert_eq!(
+                with["client"],
+                json!({"surface":"daimonapp","device":"phone"}),
+                "{source}"
+            );
+            assert_eq!(with["voice"], json!(false), "the rest is as it was");
+            for id in ["empty", "none"] {
+                let [without] = of(source, name, id)[..] else {
+                    panic!("{source} {id} {rows:#?}")
+                };
+                assert!(without.get("files").is_none(), "{source} {id}");
+                assert_eq!(
+                    without.get("client").is_some(),
+                    id == "empty",
+                    "{source} {id}"
+                );
+            }
+        }
+        let [other] = of("interaction_sources", "channel", "local-session")[..] else {
+            panic!("{rows:#?}")
+        };
+        assert!(other.get("files").is_none() && other.get("client").is_none());
     }
 
     #[test]

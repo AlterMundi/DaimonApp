@@ -126,6 +126,11 @@ Gateway-authored inputs have none. Holodeck's native bridge should pass
 `{"surface": "holodeck"}` to `LocalClient.submit`; an original without
 `client` keeps no surface.
 
+The stream says it back in `doc.client`, as it was reported, in both events of an
+original of the app or the web (`conversation_inputs`, `interaction_sources`). What
+came from Telegram has none and is known by its `channel` (`telegram:…`). A client
+shows it beside the hour of the message.
+
 ## When it was given
 
 A client that keeps what the person gives while it has no connection says how old
@@ -466,7 +471,9 @@ how many characters the whole has; the page of events never carries the whole.
 them, as `application/octet-stream`. Both read an event of the paired owner only
 (404 otherwise); `event.text` has the permission of `stream.events`, and
 `file.read` needs also the permission of the daimon's files (`artifact_access` of
-a device). The bytes are kept beside the store of the engine flag for 30 days
+a device). The original of an app or the web names what was uploaded with it in the same
+way, in both its events (`conversation_inputs`, and `interaction_sources` in the
+topic it goes to); one from before this release does not. The bytes are kept beside the store of the engine flag for 30 days
 and up to 5 GB for each host, the oldest going first, never one that a delivery
 still owes nor one staged in the last hour (the 5 GB are what each hourly sweep
 goes back to, not a ceiling at every moment); a file over 50 MB is only named. 410 says that they are not kept, and

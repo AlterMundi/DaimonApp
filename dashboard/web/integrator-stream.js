@@ -31,6 +31,14 @@
       /^[a-f0-9]{64}$/.test(file.sha256) && Number.isSafeInteger(file.bytes) && file.bytes >= 0).slice(0, FILES);
     return files.length ? { files: files.map(({ name, media_type, bytes, sha256 }) => ({ name, media_type, bytes, sha256 })) } : {};
   }
+  // Where the person wrote an original, as the Gateway names it (doc.client);
+  // what came from Telegram is known by its channel.
+  const CLIENTS = { telegram: "Telegram", daimonapp: "DaimonApp", "daimonapp-web": "DaimonApp web", holodeck: "Holodeck" };
+  function clientOf({ doc }) {
+    if (doc?.role !== "human") return {};
+    const surface = doc.client?.surface ?? (String(doc.channel).startsWith("telegram:") ? "telegram" : undefined);
+    return Object.hasOwn(CLIENTS, surface) ? { client: CLIENTS[surface] } : {};
+  }
   // How often instructions that can still change are read again, and how many.
   const CHECK_MS = 30000, CHECKED = 128;
   // An original still waiting for its session. Others are history.
@@ -178,7 +186,7 @@
       const heard = !text.trim() && !files.files;
       if (heard && !(event.source === "conversation_inputs" && d.voice === true)) continue;
       const item = { id: "stream:" + event.seq, seq: event.seq, stream: true, source: event.source, kind: "message",
-        role: "user", text, timestamp: event.at, ...rest(event), ...files };
+        role: "user", text, timestamp: event.at, ...clientOf(event), ...rest(event), ...files };
       if (heard) unheard.add(item);
       // The new core records each original's own answered status: it alone
       // completes it (daimon-entry app_stream).
