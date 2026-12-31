@@ -874,6 +874,67 @@ fn an_echo_is_shown_only_by_its_own_words() {
     assert_eq!(shown(&[row("answer", "d-e0000000002", 9)]), [false; 0]);
 }
 
+/// An answer says which conversation asked for it, if only others did; and
+/// whether that is known or not, it is the same answer.
+#[test]
+fn an_answer_to_another_conversation_says_whose_request_it_was() {
+    let asks = |id: &str, owed: bool| {
+        let from = Author::Session {
+            id: "-1001:9".into(),
+            name: Some("Rewrite".into()),
+            request: "r".into(),
+            parent: None,
+            depth: 0,
+            arbiter: false,
+            words: None,
+        };
+        let mut o = written(id, from, Surface::Internal, "Is it ready?");
+        o.obligation = owed.then(|| daimon_core::model::Obligation {
+            owner: daimon_core::ids::ConversationId::new("-1001:8"),
+            state: daimon_core::model::ObligationState::Open,
+        });
+        o
+    };
+    let person = Author::Human {
+        id: daimon_core::ids::HumanId::new("100"),
+    };
+    let person = written("o-e0000000003", person, Surface::Telegram, "And mine?");
+    let reply = |originals: Vec<OriginalView>, known: bool| {
+        let mut obs = observed(vec![answer(&[], published())]);
+        let mut turn = turn(2, false, Some(completed()));
+        turn.originals = originals.iter().map(|o| o.id.clone()).collect();
+        obs.turns = vec![turn];
+        obs.originals = if known { originals } else { Vec::new() };
+        let rows = rows(&obs, "-1001:8", "e", "100", Timestamp(20));
+        ok(rows.into_iter().find(|r| r.kind == "reply").ok_or("none"))
+    };
+    let request = || asks("o-e0000000001", true);
+    let named = reply(vec![request()], true);
+    assert_eq!(
+        named.doc["asked_by"],
+        json!({"conversation": "-1001:9", "name": "Rewrite"})
+    );
+    let forgotten = reply(vec![request()], false);
+    for with_the_person in [
+        reply(vec![request(), person.clone()], true),
+        // what a consultation of its own brought back
+        reply(vec![asks("o-e0000000001", false)], true),
+        reply(Vec::new(), true),
+        forgotten.clone(),
+    ] {
+        assert_eq!(with_the_person.doc.get("asked_by"), None);
+    }
+    for (first, again) in [(&named, &forgotten), (&forgotten, &named)] {
+        let dir = ok(tempfile::tempdir());
+        let path = store(dir.path(), true);
+        for (row, new) in [(first, 1), (again, 0)] {
+            let mut writer = ok(Writer::new(&path, "100", "-1001:8"));
+            let done = ok(writer.write(std::slice::from_ref(row)));
+            assert_eq!(done.map(|d| (d.new, d.conflicting)), Some((new, 0)));
+        }
+    }
+}
+
 /// A message that an earlier release wrote with the model's note stays as it is
 /// and is no conflict, cut in the note too; other words under its key are one.
 #[test]

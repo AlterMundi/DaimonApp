@@ -377,6 +377,10 @@ readers are not switched yet.
   status, since nothing waits for it there). `doc.message_id` is the id under
   which the presentation has the same message (`matrix-inbox:MESSAGE` or
   `matrix:MESSAGE`): a client that reads both shows it once.
+  What it says in a turn that serves only requests of other conversations has
+  `asked_by: {conversation, name}`: it is an answer to them, not to the person.
+  A client can show it apart, and it is not read aloud by itself. One without it
+  is of the person, or whose it was is not known.
   What the being itself says over Matrix, to the tribe, to another being or to
   its other bodies, is a `reply` of `core_deliveries` with `kind: "notice"` and
   `sent: "matrix"`, under the send that it echoes: a client shows it as Matrix,

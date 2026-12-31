@@ -363,6 +363,24 @@ fn peers(o: &OriginalView, home: &str) -> Vec<Row> {
         .collect()
 }
 
+/// The conversation that a turn answers, when it serves only requests of
+/// others: what it says is not said to the person. One that serves the person
+/// too, what a consultation of its own brought, a step of the goal or the end
+/// of a work goes on with the person.
+fn asked_by(obs: &Observation, turn: &daimon_core::ids::TurnId) -> Option<Value> {
+    let turn = obs.turns.iter().find(|t| t.id == *turn)?;
+    let mut who = None;
+    for id in &turn.originals {
+        let o = obs.originals.iter().find(|o| o.id == *id)?;
+        let Author::Session { id, name, .. } = &o.author else {
+            return None;
+        };
+        o.obligation.as_ref()?;
+        who.get_or_insert_with(|| json!({"conversation": id, "name": name}));
+    }
+    who
+}
+
 /// The rows of the conversation `home` in an observation, as the paired
 /// `human` sees them: the people's messages posted in the topic (with
 /// their phase, per attempt), what peers wrote over Matrix, the replies
@@ -586,6 +604,9 @@ pub(crate) fn rows(
         // originals' own answered status, not part of the reply.
         let mut doc = json!({"delivery": d.id.0, "kind": kind, "local_turn": turn,
             "conversation": home, "engine": "new"});
+        if let Some(who) = d.turn.as_ref().and_then(|t| asked_by(obs, t)) {
+            doc["asked_by"] = who;
+        }
         if kind != "progress" {
             // Until then its place in the answer is not known.
             (doc["part"], doc["parts"]) = (d.part.into(), d.parts.into());
@@ -1032,7 +1053,11 @@ fn with_note(r: &Row, was: Option<&str>) -> bool {
 /// or this answer as it was written while its turn ran.
 fn said(was: &str, now: &Value) -> bool {
     serde_json::from_str::<Value>(was).is_ok_and(|was| {
-        let mut before = now.clone();
+        let (mut was, mut before) = (was, now.clone());
+        // Whether it is known whom it answered changes nothing of what was said.
+        for doc in [&mut was, &mut before] {
+            doc.as_object_mut().map(|doc| doc.remove("asked_by"));
+        }
         if let Some(doc) = before.as_object_mut() {
             doc.retain(|k, _| {
                 !matches!(k.as_str(), "files" | "cut" | "chars") || !was[k].is_null()
