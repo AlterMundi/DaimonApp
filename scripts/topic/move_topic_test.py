@@ -1352,6 +1352,25 @@ class Which(unittest.TestCase):
         seed, files = self.crossed(('completed', True), last_answer='Behind the barn.')
         self.assertEqual((list(files), 'Whether its person' in seed), (['previous.md'], False))
 
+    def test_a_move_that_is_tried_again_leaves_one_copy_of_the_last_answer_and_names_that_one(self):
+        self.crossed(('failed', True), last_answer=self.ONLY)
+        r = self.record(60, state='moving', scenario=None, cleared=False, added=[], steps=[], why=None, sueno=['/s', 'w'], **{'with': self.host.conf['moves']})
+        at, read = self.at / 'daimon-t60', self.moves.goals(KEY)[0]
+        self.moves.after = lambda *_: None
+        self.host.flagged = lambda what, *_: [{'id': 'hv', 'state': 'aborted', 'reason': 'cut'}] if what == 'moves' else []
+
+        def tried(id):
+            harness, _, crosses = self.moves.opens(KEY, read)
+            return Moves.seed({'goals': []}, read, {**self.moves.history(KEY, read, crosses, at / f'handover-{id}'), 'harness': harness})
+        there = lambda: {str(p.relative_to(at)): p.read_text().count(self.ONLY) for p in at.rglob('*.md') if self.ONLY in p.read_text()}  # noqa: E731
+        tried('hv')
+        self.assertEqual((tried('hv').count('.answer.md'), there()), (1, {'handover-hv.answer.md': 1}), 'the same one again writes over it')
+        self.moves.ends(r, 't60', at, None)
+        self.assertEqual(there(), {'aborted/handover-hv.answer.md': 1}, 'put away with the rest of what did not move')
+        seed = tried('hw')
+        self.assertEqual((seed.count('.answer.md'), seed.count(str(at / 'handover-hw.answer.md')), 'aborted' in seed), (1, 1, False))
+        self.assertEqual([name for name in there() if not name.startswith('aborted/')], ['handover-hw.answer.md'])
+
     def test_a_transcript_where_nothing_was_said_is_no_history_and_the_turns_are(self):
         meta = json.dumps({'type': 'session_meta', 'payload': {'id': NATIVE}}) + '\n'
         seed, files = self.crossed(('failed', True), transcript=meta)
