@@ -836,6 +836,44 @@ fn asked_of(busy: bool) -> (Sim, SessionId, SessionId, String, Option<TurnId>) {
     (s, asker, executor, id, working)
 }
 
+/// What a conversation asks on its own rounds says so, and so does what it asks
+/// once that comes back, also after a restart of the core. It gives no authority,
+/// and what is asked for the person, or beside a message of theirs, never says it.
+#[test]
+fn what_is_asked_on_a_round_says_so() {
+    let mut s = Sim::new();
+    let asker = s.conversation("c1", "alpha");
+    let executor = s.conversation("c2", "beta");
+    let t = s.t();
+    s.core.set_reachable(t, &c("c1"), vec![c("c2")]).unwrap();
+    let round = Some(Author::Module {
+        name: "heartbeat".into(),
+    });
+    s.module("c1", "look around");
+    let (turn, _) = s.start(&asker);
+    let id = consult(&mut s, &asker, &turn, "c2", "is it ready?");
+    let first = commission(&s, &id);
+    assert_eq!(first.set_off_by, round);
+    assert_eq!((first.original.clone(), first.another()), (None, None));
+    let kept = serde_json::to_value(&first).unwrap();
+    assert_eq!(serde_json::from_value::<Consultation>(kept).unwrap(), first);
+    s.complete(&asker, &turn, "asked");
+    // Whoever was asked, and asks another, does it for the same round.
+    let (theirs, _) = next(&mut s, &executor).unwrap();
+    let work = worker(&mut s, &executor, &theirs, "tests", "/w/t.done");
+    assert_eq!(commission(&s, &work).set_off_by, round);
+    s.complete(&executor, &theirs, "It is.");
+    let (back, _) = next(&mut s, &asker).expect("it comes back");
+    let again = consult(&mut s, &asker, &back, "c2", "and now?");
+    assert_eq!(commission(&s, &again).set_off_by, round);
+    s.complete(&asker, &back, "asked again");
+    // For the person, with a round in the same turn too.
+    s.say("c1", "get a verdict");
+    let (turn, _) = s.start(&asker);
+    let id = consult(&mut s, &asker, &turn, "c2", "is it?");
+    assert_eq!(commission(&s, &id).set_off_by, None);
+}
+
 /// "Not yet, tests running": the commission stays open, the executor's own
 /// worker wakes it, and the verdict arrives with no second question.
 #[test]

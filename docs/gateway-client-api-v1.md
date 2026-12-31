@@ -383,7 +383,9 @@ readers are not switched yet.
   whose it is in `kind`: `topic` (another conversation, with `conversation` and
   `name`), `being` (another being, or somebody of the tribe, with `author` and
   `name` when they are known) or `heartbeat` (its own rounds and alerts). The
-  result of a request that it made has whom that request was made for. A client
+  result of a request that it made has whom that request was made for, also its
+  own rounds. An answer that the app's general shows for a home with no Telegram
+  has it too, from the Gateway's sources. A client
   can show these apart, and they are not read aloud by themselves. One without
   it is of the person, of their goal, or whose it was is not known. A notice
   never has it: what waits for the person comes as one.
@@ -483,7 +485,8 @@ them, as `application/octet-stream`. Both read an event of the paired owner only
 `file.read` needs also the permission of the daimon's files (`artifact_access` of
 a device). The original of an app or the web names what was uploaded with it in the same
 way, in both its events (`conversation_inputs`, and `interaction_sources` in the
-topic it goes to); one from before this release does not. The bytes are kept beside the store of the engine flag for 30 days
+topic it goes to), and what was said by voice also in the status that brings its
+words, so that a client that shows them where they came opens the file there; one from before this release does not. The bytes are kept beside the store of the engine flag for 30 days
 and up to 5 GB for each host, the oldest going first, never one that a delivery
 still owes nor one staged in the last hour (the 5 GB are what each hourly sweep
 goes back to, not a ceiling at every moment); a file over 50 MB is only named. 410 says that they are not kept, and

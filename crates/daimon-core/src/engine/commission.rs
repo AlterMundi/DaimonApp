@@ -1247,6 +1247,7 @@ impl Core {
             from: conversation.clone(),
             to: conversation.clone(),
             also_for: another.filter(|_| original.is_some()),
+            set_off_by: self.set_off_by(&effective_author, live.as_ref()),
             original,
             effective_author,
             return_to: conversation.clone(),

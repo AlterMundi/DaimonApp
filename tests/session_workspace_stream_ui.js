@@ -106,6 +106,23 @@ if(require.main===module)(async()=>{
     assert.deepEqual(receipt(),['done'],name);
     if(name==='voice')assert.deepEqual(topicThread(k.events).filter(item=>item.role==='user').map(item=>[item.text,item.input_id]),[['Spoken','v-1']]);
   }
+  // 0b. Said by voice with a file: once its words are there they are the message's,
+  // and its file is read where those words came.
+  {
+    const k=journal(),files=[{name:'plan.png',media_type:'image/png',bytes:7,sha256:'a'.repeat(64)}];
+    k.add('b','original','conversation_inputs','v-2','',{channel:'conversation',role:'human',input_id:'v-2',phase:'preparing',voice:true,files});
+    k.add('b','status','conversation_inputs','v-2:retained','Look at it',{input_id:'v-2',phase:'retained',files});
+    k.add('b','status','core_originals','o-2:accepted',null,{input_id:'o-2',event_id:'v-2',local_turn:'t-1',phase:'accepted'});
+    const words=k.events.find(event=>event.text==='Look at it');
+    assert.deepEqual(topicThread(k.events).map(item=>[item.text,item.seq,item.files]),[['Look at it',words.seq,files]]);
+  }
+  // 0c. What it said on its own rounds, or for another, is not offered to be heard.
+  {
+    const k=journal(),say=(id,more)=>k.add('b','reply','core_deliveries',id,id,{delivery:id,kind:'answer',local_turn:'t-1',...more});
+    say('For you');say('Its round',{asked_by:{kind:'heartbeat'}});
+    k.add('b','reply','audit_log','9','A round in the general',{kind:'original_notice',notice:true,asked_by:{kind:'heartbeat'}});
+    assert.deepEqual(topicThread(k.events).map(item=>[item.text,item.spoken===true]),[['For you',true],['Its round',false],['A round in the general',false]]);
+  }
   // 1. Order: interleaved topics and integrator items, a steer recorded after
   // its turn's reply, console replies, an unconfirmed original answered in the
   // console, an authored goal round, an original carried as late context and

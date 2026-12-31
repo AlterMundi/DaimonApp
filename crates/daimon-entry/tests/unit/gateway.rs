@@ -35,7 +35,7 @@ fn the_gateway_gets_the_core_delivery_id_and_its_app_address() {
         progress: None,
         quiet: false,
     };
-    let g = handed(&config, &d);
+    let g = handed(&config, &d, None);
     assert_eq!(
         (
             g.id.as_str(),
@@ -300,7 +300,7 @@ fn a_file_is_handed_as_a_file() {
         progress: None,
         quiet: false,
     };
-    let g = handed(&config, &d);
+    let g = handed(&config, &d, None);
     assert_eq!(g.text, "", "no file name pretends to be the file");
     let f = g.file.unwrap();
     assert_eq!((f.name.as_str(), f.sha256.len(), f.bytes), ("r.pdf", 64, 3));

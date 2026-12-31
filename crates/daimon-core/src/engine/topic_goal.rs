@@ -572,6 +572,29 @@ impl Core {
         }
     }
 
+    /// What had the conversation at work in `turn`, when what it asks there is
+    /// asked in its own name (`by`) and nobody's words are behind it: the module
+    /// that all the turn serves comes of. `None` when anything there is not
+    /// known to be so.
+    pub(super) fn set_off_by(&self, by: &Author, turn: Option<&Turn>) -> Option<Author> {
+        if !matches!(by, Author::Conversation { .. }) {
+            return None;
+        }
+        let of = |id: &OriginalId| {
+            let o = self.state.originals.get(id)?;
+            match o.consultation.as_ref() {
+                Some(c) => self.state.consultations.get(c)?.set_off_by.clone(),
+                None if matches!(&o.author, Author::Module { name } if crate::model::is_routine(name)) => {
+                    Some(o.author.clone())
+                }
+                None => None,
+            }
+        };
+        let mut all = turn?.originals.iter().map(of);
+        let first = all.next()??;
+        all.all(|o| o.is_some()).then_some(first)
+    }
+
     /// A goal change another entry's conversation asked for (`incoming`, its
     /// request): kept as any request of a session, applied and answered with
     /// a report in the same commit, and never given to the harness. The same

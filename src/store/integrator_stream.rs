@@ -352,7 +352,8 @@ const EVENTS: &[Event] = &[
         )
     },
     // Each phase of a Conversation original; a voice transcript arrives with
-    // its phase change and is carried as the event text.
+    // its phase change and is carried as the event text. It names the files
+    // too: a client that shows the words where they came opens them there.
     Event {
         when: "NEW.phase IS NOT OLD.phase OR json_extract({doc},'$.text') IS NOT json_extract({olddoc},'$.text')",
         session: "NEW.session_id",
@@ -361,6 +362,7 @@ const EVENTS: &[Event] = &[
         doc: "json_object('input_id',NEW.id,'phase',NEW.phase,'previous',OLD.phase,'local_turn',NEW.local_turn,\
               'retired',NEW.retired,'routing',json(json_extract({doc},'$.routing')),\
               'focus_session',json_extract({doc},'$.focus.session'))",
+        original: "CASE WHEN json_extract({doc},'$.text') IS NOT json_extract({olddoc},'$.text') THEN {doc} END",
         ..event(
             "integrator_stream_conversation_inputs_update",
             "conversation_inputs",
@@ -435,11 +437,12 @@ const EVENTS: &[Event] = &[
         kind: "'reply'",
         key: NATIVE_KEY,
         text: "NEW.text",
-        doc: "json_object('local_turn',NEW.local_turn,'native_thread',NEW.native_thread,'native_turn',NEW.native_turn,\
+        doc: "json_patch(json_object('local_turn',NEW.local_turn,'native_thread',NEW.native_thread,'native_turn',NEW.native_turn,\
               'item',NEW.item_id,'harness',(SELECT execution_harness FROM turns WHERE id=NEW.local_turn),\
               'internal',json(CASE WHEN NEW.internal_handoff=1 THEN 'true' ELSE 'false' END),\
               'result',(SELECT r.id FROM interaction_results r WHERE r.native_thread=NEW.native_thread AND r.native_turn=NEW.native_turn AND r.item_id=NEW.item_id),\
-              'claim',json((SELECT CASE WHEN json_valid(r.claim) THEN r.claim END FROM interaction_results r WHERE r.native_thread=NEW.native_thread AND r.native_turn=NEW.native_turn AND r.item_id=NEW.item_id)))",
+              'claim',json((SELECT CASE WHEN json_valid(r.claim) THEN r.claim END FROM interaction_results r WHERE r.native_thread=NEW.native_thread AND r.native_turn=NEW.native_turn AND r.item_id=NEW.item_id))),\
+              json_object('asked_by',json((SELECT asked_by FROM turns WHERE id=NEW.local_turn))))",
         history: Some("NEW.observed_at"),
         backfill_where: "NEW.phase='final_answer'",
         unless: " AND NOT EXISTS(SELECT 1 FROM integrator_stream x WHERE x.kind='reply' AND x.source='interaction_results' AND x.source_key=e.source_key)\
@@ -509,7 +512,8 @@ const EVENTS: &[Event] = &[
         kind: "'reply'",
         key: "CAST(NEW.id AS TEXT)",
         text: "NEW.assistant_text",
-        doc: "json_object('local_turn',NEW.id,'harness',NEW.execution_harness,'native_thread',NEW.native_thread_id)",
+        doc: "json_patch(json_object('local_turn',NEW.id,'harness',NEW.execution_harness,'native_thread',NEW.native_thread_id),\
+              json_object('asked_by',json(NEW.asked_by)))",
         history: Some("COALESCE(NEW.completed_at,NEW.started_at)"),
         backfill_where: "NEW.status='completed' AND COALESCE(NEW.assistant_text,'')!=''\
                          AND NOT EXISTS(SELECT 1 FROM interaction_native_messages m WHERE m.local_turn=NEW.id AND m.phase='final_answer')\
@@ -845,7 +849,7 @@ const EVENTS: &[Event] = &[
         text: "json_extract({doc},'$.text')",
         doc: "json_patch(json_object('kind','original_notice','notice',json('true'),\
               'origin',json(json_extract({doc},'$.origin'))),\
-              json_object('files',json(json_extract({doc},'$.files'))))",
+              json_object('files',json(json_extract({doc},'$.files')),'asked_by',json(json_extract({doc},'$.asked_by'))))",
         ..event(
             "integrator_stream_original_notices_insert",
             "audit_log",
@@ -1198,18 +1202,32 @@ mod tests {
 
     #[test]
     fn both_events_of_an_app_original_name_its_files_and_its_client() {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let store = open(file.path());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        let store = open(&path);
         let general = topic(&store, 7, "general");
         let target = topic(&store, 9, "target");
-        let sha = "e".repeat(64);
-        let kept = json!([{"file_id":"f","sha256":sha,"name":"shot.jpg","mime":"image/jpeg","size":456847}]);
+        let shot = dir.path().join("shot.jpg");
+        std::fs::write(&shot, b"\xff\xd8\xff the garden").unwrap();
+        let download = crate::models::LocalAttachment {
+            path: shot,
+            file_name: "shot.jpg".into(),
+            mime_type: Some("image/jpeg".into()),
+            kind: crate::models::AttachmentKind::Image,
+            transcript: None,
+        };
+        let kept = crate::files::retain_downloads(&path, &[download]).unwrap();
+        let (sha, bytes) = (kept[0].sha256.clone(), kept[0].size);
+        let kept = json!(kept);
         for (id, files) in [
             ("with", Some(&kept)),
             ("empty", Some(&json!([]))),
             ("none", None),
         ] {
-            let mut doc = json!({"text":"look","reply":{"source":"session:9","revision":""}});
+            let mut doc = json!({"id":id,"human":100,"entry":general.key,"session":general.id,
+                "native":"general","epoch":"initial","text":"look","paired_actor":true,
+                "question_versions":{},"reply":{"source":"session:9","revision":""},
+                "phase":"retained","local_turn":null,"retired":false});
             if let Some(files) = files {
                 doc["files"] = files.clone();
                 doc["client"] = json!({"surface":"daimonapp","device":"phone"});
@@ -1224,12 +1242,10 @@ mod tests {
                     params![id, general.id, doc.to_string()],
                 )
                 .unwrap();
+            let mut said = source("conversation", id, target.id, "look");
+            said.origin.message_id = None;
             store
-                .interaction_admit(
-                    &source("conversation", id, target.id, "look"),
-                    target.key,
-                    RequestRelation::New,
-                )
+                .interaction_admit(&said, target.key, RequestRelation::New)
                 .unwrap();
         }
         // another channel may call its own events the same
@@ -1248,7 +1264,7 @@ mod tests {
             mine.map(|r| &r.doc).filter(|d| d[name] == id).collect()
         };
         let named =
-            json!([{"name":"shot.jpg","media_type":"image/jpeg","bytes":456847,"sha256":sha}]);
+            json!([{"name":"shot.jpg","media_type":"image/jpeg","bytes":bytes,"sha256":sha}]);
         for (source, name) in [
             ("conversation_inputs", "input_id"),
             ("interaction_sources", "conversation_input"),

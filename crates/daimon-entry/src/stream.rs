@@ -391,11 +391,21 @@ fn anothers(author: &Author) -> Option<Value> {
         }
         Author::Human { id } if id.0 == TRIBE_MEMBER => Some(json!({"kind": "being"})),
         Author::Module { name } if name == PEER_MESSAGES => Some(json!({"kind": "being"})),
-        Author::Module { name } if matches!(name.as_str(), "heartbeat" | "alerts") => {
+        Author::Module { name } if daimon_core::model::is_routine(name) => {
             Some(json!({"kind": "heartbeat"}))
         }
         _ => None,
     }
+}
+
+/// Whose it is that one delivery says, if it is not the person's.
+pub(crate) fn asked_by(obs: &Observation, home: &str, d: &Delivery) -> Option<Value> {
+    // A notice is for whoever reads the conversation: what waits for the
+    // person comes as one, whoever's turn it was.
+    if d.kind == DeliveryKind::Notice {
+        return None;
+    }
+    for_others(obs, home).remove(d.turn.as_ref()?)
 }
 
 /// The turns that serve only others, each with whose it is: another
@@ -419,7 +429,8 @@ fn for_others(obs: &Observation, home: &str) -> HashMap<TurnId, Value> {
     let whose = |id: &OriginalId| {
         if let Some(c) = brought.get(id) {
             let theirs = c.goal_revision.is_none();
-            return theirs.then(|| anothers(&c.effective_author)).flatten();
+            let of = || anothers(&c.effective_author).or_else(|| anothers(c.set_off_by.as_ref()?));
+            return theirs.then(of).flatten();
         }
         let o = originals.get(id)?;
         // On Matrix, a member of the tribe, whatever identifier it was kept under.

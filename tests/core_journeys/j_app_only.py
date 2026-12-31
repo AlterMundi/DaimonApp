@@ -25,6 +25,10 @@ A11. that topic, born on the new core and with no thread of the engine before, i
     it, and one with a file, reach it once each and are answered there.
 A7. what the person says by voice is written down once, answered once and shown
     once.
+A12. the same with a file: its words are there, and the file opens from where
+    they are.
+A13. what it says on its own rounds, in the general and once somebody whom a round
+    asked answers, says that it is not the person's; no page offers to hear it.
 A8. an answer with a file: the file is there once, under its name, and the page
     opens its bytes.
 A9. "/stop all" from the person's page pauses the general and the topic, which
@@ -184,6 +188,14 @@ class App:
     def write(self, text):
         return self.b.text(text)[0]
 
+    def keep(self, name, data):
+        """A file that the person chose, uploaded: its reference, and its bytes."""
+        file = {'file_id': str(uuid.uuid4()), 'name': name, 'mime': 'text/plain', 'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
+        kept = self.b.client.post('/api/gateway/v1/files', content=data, headers={
+            **self.b.headers, 'content-type': 'application/octet-stream', 'x-file-reference': urllib.parse.quote(json.dumps(file), safe='')})
+        assert kept.status_code == 200, kept.text
+        return file, data
+
     def seen(self, key=GENERAL):
         """What the page shows of the conversation, as it loads now."""
         events, before = [], 0
@@ -323,11 +335,7 @@ def written_to(x, key):
     to = row['destination']
     plain, _ = x.b.text('Water it [fixture:reply=A-watered]', to)
     wait('it answers', lambda: x.answers('A-watered', key), 60)
-    data = b'the plan of the garden'
-    file = {'file_id': str(uuid.uuid4()), 'name': 'plan.txt', 'mime': 'text/plain', 'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
-    kept = x.b.client.post('/api/gateway/v1/files', content=data, headers={
-        **x.b.headers, 'content-type': 'application/octet-stream', 'x-file-reference': urllib.parse.quote(json.dumps(file), safe='')})
-    assert kept.status_code == 200, kept.text
+    file, _ = x.keep('plan.txt', b'the plan of the garden')
     filed, _ = x.b.text('Read it [fixture:reply=A-read]', to, files=[file])
     x.b.text('Read it [fixture:reply=A-read]', to, original_id=filed, files=[file])  # sent again: the same one
     wait('it answers that too', lambda: x.answers('A-read', key), 60)
@@ -353,6 +361,55 @@ def spoken(x, general):
         'shown': sum(said in i['text'] for i in x.seen() if i['role'] == 'user'),
         'answers': len(x.answers(said)), 'as the paired person': record.get('paired')},
         {'originals': 1, 'shown': 1, 'answers': 1, 'as the paired person': True})
+
+
+def spoken_with_a_file(x, general):
+    file, data = x.keep('sketch.txt', b'the sketch of the garden')
+    ident, _ = x.b.voice(files=[file])
+    wait('it is answered', lambda: x.message(ident).get('receipt') == 'done', 60)
+    time.sleep(1)
+    shown = x.message(ident)
+    got = x.b.client.get(f"/api/gateway/v1/stream/{shown['seq']}/files/{file['sha256']}", headers=x.b.headers)
+    report('A12 a voice with a file from the app', {
+        'words': 'Continue requirement17' in shown['text'], 'files': [f['name'] for f in shown.get('files') or []],
+        'opens': got.status_code, 'whole': got.content == data}, {'words': True, 'files': ['sketch.txt'], 'opens': 200, 'whole': True})
+
+
+def on_its_own(x, general, topic):
+    def beat(key, n, text):
+        cli(x.store, 'admit', key, 'old', 'heartbeat', 'return', f'heartbeat:{n}', json.dumps(
+            {'kind': 'heartbeat', 'dedup': f'heartbeat:{n}', 'heartbeat': {'lane': 'reports'}, 'text': text}))
+    # What it says on a round, and what it says once somebody whom that round asked answers.
+    beat(GENERAL, 1, 'Your round [fixture:reply=A-own-round]')
+    beat(TOPIC, 2, 'Your round [fixture:consult=General]')
+    wait('the round asked', lambda: topic.observe()['consultations'])
+
+    def its():
+        """Its turns: of the round, and of the answer that came back to it."""
+        seen = topic.observe()
+        own = {o['id'] for o in seen['originals'] if o['author'].get('name') == 'heartbeat'}
+        own |= {r for c in seen['consultations'] for r in (c.get('commission') or {}).get('returns', [])}
+        return {t['id'] for t in seen['turns'] if t.get('finished_at') and own & set(t['originals'])}
+    wait('its answer came back', lambda: len(its()) == 2, 60)
+    x.write('And for me [fixture:reply=A-for-the-person]')
+    wait('the person is answered', lambda: x.answers('A-for-the-person'))
+    time.sleep(1.5)
+    events, before = [], 0
+    while True:
+        page = x.b.get(f'/api/gateway/v1/stream?before={before}')
+        events = page['items'] + events
+        if not page['earlier']:
+            break
+        before = page['before']
+    done = its()
+    said = [d for d in topic.observe()['deliveries'] if d['turn'] in done and d['kind'] == 'answer']
+    whose = lambda text: sorted({((e['doc'] or {}).get('asked_by') or {}).get('kind') or 'the person' for e in events  # noqa: E731
+                                 if e['kind'] == 'reply' and text in (e['text'] or '')})
+    report('A13 what it says on its own rounds is not said to the person', {
+        'its round': whose('A-own-round'), 'to the person': whose('A-for-the-person'),
+        'heard': [bool(i.get('spoken')) for i in x.answers('A-own-round')],
+        'after it asked': sorted({w for d in said for w in whose(d['text'])}), 'answers': len(said)},
+        {'its round': ['heartbeat'], 'to the person': ['the person'], 'heard': [False], 'after it asked': ['heartbeat'], 'answers': 2})
 
 
 def with_a_file(x, general):
@@ -427,7 +484,7 @@ def refused(x, general):
 def main():
     with App() as x:
         general = x.entry(GENERAL, 'General')
-        topic = x.entry(TOPIC, 'Beta')
+        topic = x.entry(TOPIC, 'Beta', ask_outside=True)
         try:
             first_message(x, general)
             stopped(x, general, topic)
@@ -435,6 +492,8 @@ def main():
             somebody_else(x, general)
             written_to(x, a_new_topic(x, general))
             spoken(x, general)
+            spoken_with_a_file(x, general)
+            on_its_own(x, general, topic)
             with_a_file(x, general)
             all_paused(x, general, topic)
             begins_a_move(x)

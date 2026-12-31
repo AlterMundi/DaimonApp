@@ -1527,6 +1527,11 @@ pub struct Consultation {
     /// too or since: who. What comes of it is no ground of the person's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub also_for: Option<Author>,
+    /// What had the conversation at work when it asked, and nobody's words: its
+    /// rounds or its alerts, or what an earlier request made for them brought.
+    /// It only says what comes of it; it gives and takes no authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_off_by: Option<Author>,
     /// The message of the person's that it hands over word for word, to go
     /// once to each conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1648,6 +1653,12 @@ impl PersonAsked {
         };
         format!("{who}, through {through}")
     }
+}
+
+/// Whether a module speaks for nobody: the rounds that a conversation makes by
+/// itself, or its alerts.
+pub fn is_routine(module: &str) -> bool {
+    matches!(module, "heartbeat" | "alerts")
 }
 
 impl Consultation {

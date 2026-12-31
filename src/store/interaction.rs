@@ -1064,6 +1064,8 @@ impl Store {
                 "private_handoff",
                 "INTEGER NOT NULL DEFAULT 0",
             )?;
+            // Whose an answer of the new core is, when it is not the person's.
+            add_column_if_missing(&conn, "turns", "asked_by", "TEXT")?;
             add_column_if_missing(
                 &conn,
                 "interaction_native_messages",

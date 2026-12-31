@@ -1027,6 +1027,15 @@ fn what_was_not_made_for_the_person_says_whose_it_is() {
         assert_eq!(of(vec![result()], Some((made_for, false)), said()), whose);
     }
     assert_eq!(of(vec![result()], Some((session(), true)), said()), None);
+    // What it asked in its own name says it when its round had it at work.
+    let itself = Author::Conversation {
+        id: daimon_core::ids::ConversationId::new("-1001:8"),
+    };
+    assert_eq!(
+        of(vec![result()], Some((itself, false)), said()),
+        None,
+        "not known"
+    );
     assert_eq!(of(vec![result()], None, said()), None);
     assert_eq!(of(vec![module("heartbeat"), person()], None, said()), None);
     assert_eq!(

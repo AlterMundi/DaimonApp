@@ -183,8 +183,8 @@
       const text = typeof event.text === "string" ? event.text : "";
       const files = filesOf(event);
       // Said by voice in the app: its words come with a later phase of it.
-      const heard = !text.trim() && !files.files;
-      if (heard && !(event.source === "conversation_inputs" && d.voice === true)) continue;
+      const heard = !text.trim() && event.source === "conversation_inputs" && d.voice === true;
+      if (!text.trim() && !files.files && !heard) continue;
       const item = { id: "stream:" + event.seq, seq: event.seq, stream: true, source: event.source, kind: "message",
         role: "user", text, timestamp: event.at, ...clientOf(event), ...rest(event), ...files };
       if (heard) unheard.add(item);
@@ -270,7 +270,8 @@
       const item = { id: "stream:" + event.seq, seq: event.seq, stream: true, source: event.source, kind: "message",
         role: "assistant", text, timestamp: event.at, ...rest(event), ...files };
       // What the daimon said in the new core is heard from its own event.
-      if (text.trim() && (event.source === "core_deliveries" ? d.kind === "answer" || d.kind === "progress" : noticed(event))) item.spoken = true;
+      // Not what it said for another conversation, for another being or on its own rounds.
+      if (text.trim() && !d.asked_by && (event.source === "core_deliveries" ? d.kind === "answer" || d.kind === "progress" : noticed(event))) item.spoken = true;
       const turn = key(d.local_turn);
       // A core notice (a quota refusal, a stop) answers nothing: only an
       // answer completes its turn's originals.
