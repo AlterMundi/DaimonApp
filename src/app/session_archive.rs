@@ -3,7 +3,7 @@
 //! session controller operations 'archive' and 'restore'. Both write Gateway
 //! state only and make no Telegram call.
 use super::*;
-use crate::store::{ArchiveAction, ArchiveScope, Unsettled};
+use crate::store::{ArchiveAction, ArchiveScope, Decision, Unsettled};
 use serde_json::{Value, json};
 
 pub(super) const OWNER_USAGE: &str = "Use: topics archive --chat CHAT --request-id ID [--dismiss-unknown-attempt INSTRUCTION_UUID | --close-unsettled] --reason TEXT [--] THREAD [THREAD...] | topics restore --chat CHAT --request-id ID [--reason TEXT] [--] THREAD [THREAD...] | topics archived [--chat CHAT]";
@@ -137,23 +137,6 @@ pub(super) async fn owner_command(app: &App, human: i64, args: &str) -> Result<V
     }
 }
 
-/// What never ended in a topic is closed so only where nothing can end it any more:
-/// this engine is switched off, the topic is still its own, it is not being
-/// moved, and nothing that was said or commissioned to it waits to open it.
-fn still_asleep(app: &App, human: i64, key: SessionKey) -> Result<()> {
-    let flag = &app.shared.engine_flag;
-    anyhow::ensure!(
-        flag.asleep(key)? && !flag.handover_in_progress(key)?,
-        "Unsettled work is closed only in a topic that sleeps with the old engine switched off"
-    );
-    let id = crate::engine_flag::key(key);
-    anyhow::ensure!(
-        !(flag.held(human)?.iter()).any(|held| held.conversation == id),
-        "Something was written or commissioned to this topic and waits to open it"
-    );
-    Ok(())
-}
-
 async fn apply(
     app: &App,
     scope: &ArchiveScope,
@@ -188,11 +171,6 @@ async fn apply_deciding(
     unsettled: Unsettled,
 ) -> Result<Value> {
     let _writer = ARCHIVE_WRITER.lock().await;
-    if unsettled == Unsettled::Close
-        && let [thread] = threads
-    {
-        still_asleep(app, scope.human, SessionKey::new(chat, Some(*thread)))?;
-    }
     let dismisses = matches!(unsettled, Unsettled::Dismiss(_));
     let _direct = if let Some(selected) = threads.first().filter(|_| dismisses) {
         let key = SessionKey {
@@ -218,8 +196,15 @@ async fn apply_deciding(
         None
     };
     let store = &app.shared.store;
+    // What never ended is closed only where nothing can end it any more, and that
+    // is so until the close is written. A request that was answered already gets
+    // its receipt, whatever happened since.
+    let decide = |key, work: Decision<'_>| match unsettled {
+        Unsettled::Close => (app.shared.engine_flag).while_asleep(key, scope.human, work),
+        _ => work(),
+    };
     let mut document = store.session_archive_apply_deciding(
-        scope, action, request_id, reason, chat, threads, unsettled,
+        scope, action, request_id, reason, chat, threads, unsettled, &decide,
     )?;
     if action != ArchiveAction::Archive {
         return Ok(document);
@@ -719,6 +704,28 @@ mod tests {
                 .is_err()
         );
 
+        // A Stop that nobody took waits too, although nothing else does.
+        let flag = off("stopped.sqlite");
+        let stop = || json!({"op": "stop", "author": 100});
+        flag.stop_or_keep(topic, EntryPoint::Telegram, "tg:stop", stop, || Ok(true))
+            .unwrap();
+        assert!(flag.held(100).unwrap().is_empty());
+        set(&mut app, flag);
+        assert!(
+            run(&app, &format!("--request-id stopped {close}"))
+                .await
+                .is_err()
+        );
+        let untouched: i64 = side
+            .query_row(
+                "SELECT (SELECT count(*) FROM session_archive_receipts)
+                 + (SELECT count(*) FROM interaction_instructions WHERE phase!='uncertain')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(untouched, 0);
+
         set(&mut app, off("sleeps.sqlite"));
         // After the reason they are words of it, and one decision is taken.
         let quoted = "--request-id quoted --reason do not --close-unsettled -- 7";
@@ -744,6 +751,42 @@ mod tests {
             })
             .unwrap();
         assert_eq!(phase, "cancelled");
+
+        // A request that was answered gets its receipt, whatever waits by then,
+        // also after a restore; it is not another decision.
+        let restore = "topics restore --chat 100 --request-id back -- 7";
+        stopping::command(&app, 100, restore, None).await.unwrap();
+        let flag = off("waits-again.sqlite");
+        flag.admit(topic, EntryPoint::Web, IngressKind::Human, "web:two", said)
+            .unwrap();
+        set(&mut app, flag);
+        let again = run(&app, &format!("--request-id close {close}"))
+            .await
+            .unwrap();
+        assert_eq!(again["replayed"], true);
+        assert_eq!(again["receipts"][0]["outcome"], "archived");
+        assert_eq!(
+            again["receipts"][0]["closed_unsettled"],
+            receipt["closed_unsettled"]
+        );
+        assert!(!app.shared.store.session_archived(topic).unwrap());
+        let refused = "--request-id busy --close-unsettled --reason not used -- 7";
+        set(&mut app, off("sleeps-again.sqlite"));
+        side.execute("UPDATE sessions SET busy=1", []).unwrap();
+        let first = run(&app, refused).await.unwrap();
+        side.execute("UPDATE sessions SET busy=0", []).unwrap();
+        set(&mut app, EngineFlag::disabled());
+        let again = run(&app, refused).await.unwrap();
+        assert_eq!(again["receipts"], first["receipts"]);
+        assert_eq!(again["receipts"][0]["detail"], "unsettled_work");
+        assert!(
+            run(
+                &app,
+                "--request-id busy --close-unsettled --reason not used -- 8"
+            )
+            .await
+            .is_err()
+        );
     }
 
     #[tokio::test]

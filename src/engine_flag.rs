@@ -643,6 +643,26 @@ impl EngineFlag {
         Ok(self.with(|s| s.held(human))?.unwrap_or_default())
     }
 
+    /// Does `work` on a conversation that sleeps with this engine switched off,
+    /// while nothing can come in for it ([`FlagStore::while_it_sleeps`]). It
+    /// refuses one that something may still wake. Whoever calls it may have the
+    /// Gateway's store, and `work` asks nothing of the flag.
+    pub(crate) fn while_asleep<R>(
+        &self,
+        k: SessionKey,
+        human: i64,
+        work: impl FnOnce() -> Result<R>,
+    ) -> Result<R> {
+        let done = if self.off {
+            self.with(|s| s.while_it_sleeps(&key(k), human, work))?
+        } else {
+            None
+        };
+        done.flatten().context(
+            "Unsettled work is closed only in a topic that sleeps with the old engine switched off, that is not being moved and where nothing waits: no message, no commission and no Stop",
+        )?
+    }
+
     /// Whether somebody opens on the new engine the topics of this one that is
     /// switched off, when a person writes in them.
     pub(crate) fn opens_asleep(&self) -> Result<bool> {

@@ -36,6 +36,9 @@ pub(crate) enum Unsettled {
     Close,
 }
 
+/// A decision about to be written, and what its receipt says.
+pub(crate) type Decision<'a> = Box<dyn FnOnce() -> Result<Value> + 'a>;
+
 impl ArchiveAction {
     pub(crate) fn parse(raw: &str) -> Option<Self> {
         match raw {
@@ -198,6 +201,7 @@ impl Store {
             chat,
             threads,
             Unsettled::Refuse,
+            &|_, work| work(),
         )
     }
 
@@ -205,7 +209,9 @@ impl Store {
     /// item: archived, already_archived, restored, not_archived or refused
     /// (with its detail). The batch commits as one transaction. The same
     /// request_id returns its retained receipts and writes nothing; reusing it
-    /// for a different selection is an error.
+    /// for a different selection is an error. A new decision, up to its commit, is
+    /// made by `decide`, given the first of them, with this store locked: it may
+    /// hold what the decision depends on, or refuse, and then nothing is written.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn session_archive_apply_deciding(
         &self,
@@ -216,6 +222,7 @@ impl Store {
         chat: i64,
         threads: &[i64],
         unsettled_work: Unsettled,
+        decide: &dyn Fn(SessionKey, Decision<'_>) -> Result<Value>,
     ) -> Result<Value> {
         anyhow::ensure!(
             unsettled_work == Unsettled::Refuse
@@ -293,43 +300,48 @@ impl Store {
                 .collect();
             return Ok(document(receipts, true));
         }
-        let at = now_string();
-        let mut receipts = Vec::with_capacity(threads.len());
-        for &thread in threads {
-            let mut decided = None;
-            let key = SessionKey {
-                chat_id: chat,
-                thread_id: thread,
-            };
-            let row: Option<(i64, i64, bool)> = tx
-                .query_row(
-                    "SELECT s.id,s.creator_user_id,COALESCE(u.allowed,0) FROM sessions s
+        let first = SessionKey {
+            chat_id: chat,
+            thread_id: threads[0],
+        };
+        let work: Decision<'_> = Box::new(move || {
+            let at = now_string();
+            let mut receipts = Vec::with_capacity(threads.len());
+            for &thread in threads {
+                let mut decided = None;
+                let key = SessionKey {
+                    chat_id: chat,
+                    thread_id: thread,
+                };
+                let row: Option<(i64, i64, bool)> = tx
+                    .query_row(
+                        "SELECT s.id,s.creator_user_id,COALESCE(u.allowed,0) FROM sessions s
                      LEFT JOIN users u ON u.tg_user_id=s.creator_user_id
                      WHERE s.chat_id=?1 AND s.thread_id=?2",
-                    params![chat, thread],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()?;
-            let (session, outcome, detail) = if !scope.chats.contains(&chat) {
-                (None, "refused", Some("foreign_chat"))
-            } else if thread < 0 {
-                (None, "refused", Some("invalid_thread"))
-            } else if scope.protected.contains(&key) {
-                (row.map(|r| r.0), "refused", Some("entry_conversation"))
-            } else if let Some((session, creator, allowed)) = row {
-                if creator != scope.human || !allowed {
-                    (Some(session), "refused", Some("not_owned"))
-                } else {
-                    let current: Option<bool> = tx
-                        .query_row(
-                            "SELECT archived FROM session_archive WHERE session_id=?1",
-                            [session],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
-                    let archived = current == Some(true);
-                    let dismissal_turn: Option<i64> = if let Some(id) = &dismiss {
-                        tx.query_row(
+                        params![chat, thread],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?;
+                let (session, outcome, detail) = if !scope.chats.contains(&chat) {
+                    (None, "refused", Some("foreign_chat"))
+                } else if thread < 0 {
+                    (None, "refused", Some("invalid_thread"))
+                } else if scope.protected.contains(&key) {
+                    (row.map(|r| r.0), "refused", Some("entry_conversation"))
+                } else if let Some((session, creator, allowed)) = row {
+                    if creator != scope.human || !allowed {
+                        (Some(session), "refused", Some("not_owned"))
+                    } else {
+                        let current: Option<bool> = tx
+                            .query_row(
+                                "SELECT archived FROM session_archive WHERE session_id=?1",
+                                [session],
+                                |r| r.get(0),
+                            )
+                            .optional()?;
+                        let archived = current == Some(true);
+                        let dismissal_turn: Option<i64> = if let Some(id) = &dismiss {
+                            tx.query_row(
                             "SELECT t.id FROM interaction_instructions i
                              JOIN interaction_sources x ON x.id=i.input_id
                              JOIN turns t ON t.id=json_extract(i.doc,'$.local_turn') AND t.session_id=i.session_id
@@ -353,13 +365,13 @@ impl Store {
                             params![id, session, scope.human, chat, thread],
                             |r| r.get(0),
                         ).optional()?
-                    } else {
-                        None
-                    };
-                    let dismissal_held = unsettled_work != Unsettled::Refuse
-                        && (super::stopping::fenced_on(&tx, key)?
-                            || super::maintenance_writer_held_on(&tx, key)?);
-                    let unsettled = dismissal_held || (action == ArchiveAction::Archive && !archived
+                        } else {
+                            None
+                        };
+                        let dismissal_held = unsettled_work != Unsettled::Refuse
+                            && (super::stopping::fenced_on(&tx, key)?
+                                || super::maintenance_writer_held_on(&tx, key)?);
+                        let unsettled = dismissal_held || (action == ArchiveAction::Archive && !archived
                         && tx.query_row(
                             "SELECT busy!=0
                                 OR EXISTS(SELECT 1 FROM turns t WHERE t.session_id=s.id AND t.status IN ('queued','running'))
@@ -382,41 +394,45 @@ impl Store {
                             params![session, dismiss.as_deref().filter(|_| dismissal_turn.is_some()), close],
                             |row| row.get::<_, bool>(0),
                         )?);
-                    match (action, archived) {
-                        (ArchiveAction::Archive, _)
-                            if dismiss.is_some() && (archived || dismissal_turn.is_none()) =>
-                        {
-                            (
-                                Some(session),
-                                "refused",
-                                Some("unknown_attempt_not_eligible"),
-                            )
-                        }
-                        (ArchiveAction::Archive, true) => (Some(session), "already_archived", None),
-                        (ArchiveAction::Archive, false) if unsettled => {
-                            (Some(session), "refused", Some("unsettled_work"))
-                        }
-                        (ArchiveAction::Restore, false) => (Some(session), "not_archived", None),
-                        (ArchiveAction::Archive, false) | (ArchiveAction::Restore, true) => {
-                            if let (Some(id), Some(turn)) = (&dismiss, dismissal_turn) {
-                                let decision = json!({"decision":"dismissed_by_owner",
+                        match (action, archived) {
+                            (ArchiveAction::Archive, _)
+                                if dismiss.is_some() && (archived || dismissal_turn.is_none()) =>
+                            {
+                                (
+                                    Some(session),
+                                    "refused",
+                                    Some("unknown_attempt_not_eligible"),
+                                )
+                            }
+                            (ArchiveAction::Archive, true) => {
+                                (Some(session), "already_archived", None)
+                            }
+                            (ArchiveAction::Archive, false) if unsettled => {
+                                (Some(session), "refused", Some("unsettled_work"))
+                            }
+                            (ArchiveAction::Restore, false) => {
+                                (Some(session), "not_archived", None)
+                            }
+                            (ArchiveAction::Archive, false) | (ArchiveAction::Restore, true) => {
+                                if let (Some(id), Some(turn)) = (&dismiss, dismissal_turn) {
+                                    let decision = json!({"decision":"dismissed_by_owner",
                                     "human_id":scope.human,"instruction":id,"local_turn":turn,
                                     "original_preservation":"unknown","replayed":false,
                                     "reason":reason,"at":at});
-                                anyhow::ensure!(tx.execute(
+                                    anyhow::ensure!(tx.execute(
                                     "UPDATE interaction_instructions SET phase='cancelled',
                                        doc=json_set(doc,'$.phase','cancelled','$.owner_archive_dismissal',json(?2))
                                      WHERE id=?1 AND session_id=?3 AND phase='uncertain'",
                                     params![id, decision.to_string(), session],
                                 )? == 1, "Selected attempt changed");
-                                decided = Some(format!("owner_dismissal:{decision}"));
-                            }
-                            if close {
-                                let closed =
-                                    close_unsettled_on(&tx, session, scope.human, reason, &at)?;
-                                decided = Some(format!("closed_unsettled:{closed}"));
-                            }
-                            tx.execute(
+                                    decided = Some(format!("owner_dismissal:{decision}"));
+                                }
+                                if close {
+                                    let closed =
+                                        close_unsettled_on(&tx, session, scope.human, reason, &at)?;
+                                    decided = Some(format!("closed_unsettled:{closed}"));
+                                }
+                                tx.execute(
                                 "INSERT INTO session_archive(session_id,chat_id,thread_id,human_id,archived,reason,request_id,changed_at)
                                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
                                  ON CONFLICT(session_id) DO UPDATE SET chat_id=excluded.chat_id,thread_id=excluded.thread_id,
@@ -433,20 +449,20 @@ impl Store {
                                     at
                                 ],
                             )?;
-                            let done = if action == ArchiveAction::Archive {
-                                "archived"
-                            } else {
-                                "restored"
-                            };
-                            (Some(session), done, None)
+                                let done = if action == ArchiveAction::Archive {
+                                    "archived"
+                                } else {
+                                    "restored"
+                                };
+                                (Some(session), done, None)
+                            }
                         }
                     }
-                }
-            } else {
-                (None, "refused", Some("unknown_session"))
-            };
-            let detail = decided.as_deref().or(detail);
-            tx.execute(
+                } else {
+                    (None, "refused", Some("unknown_session"))
+                };
+                let detail = decided.as_deref().or(detail);
+                tx.execute(
                 "INSERT INTO session_archive_receipts(request_id,human_id,action,chat_id,thread_id,session_id,outcome,detail,reason,at)
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
                 params![
@@ -462,10 +478,12 @@ impl Store {
                     at
                 ],
             )?;
-            receipts.push(receipt(chat, thread, session, outcome, detail, &at));
-        }
-        tx.commit()?;
-        Ok(document(receipts, false))
+                receipts.push(receipt(chat, thread, session, outcome, detail, &at));
+            }
+            tx.commit()?;
+            Ok(document(receipts, false))
+        });
+        decide(first, work)
     }
 
     /// The owner's archived sessions (all chats, or one), for restore.
@@ -616,6 +634,7 @@ mod tests {
                 FORUM,
                 &[7],
                 Unsettled::Dismiss(selection),
+                &|_, work| work(),
             )
         };
         let mut foreign = scope();
@@ -744,6 +763,7 @@ mod tests {
                 FORUM,
                 threads,
                 what,
+                &|_, work| work(),
             )
         };
         let refused = |request: &str, what| -> Result<()> {

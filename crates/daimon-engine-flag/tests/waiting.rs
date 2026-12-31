@@ -121,3 +121,52 @@ fn the_opener_works_only_while_it_says_so() {
     assert!(s.opener_works(6).unwrap());
     assert!(!s.opener_works(5 + 60 * 60 * 1_000).unwrap());
 }
+
+/// What is decided about a conversation that sleeps is decided while nobody can
+/// write to it, and only where nothing waits.
+#[test]
+fn something_is_done_while_a_conversation_sleeps_and_nothing_comes_in_meanwhile() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("flag.sqlite");
+    let mut s = FlagStore::open(&path).unwrap();
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other.busy_timeout(std::time::Duration::ZERO).unwrap();
+    let writes = || other.execute_batch("BEGIN IMMEDIATE; ROLLBACK").is_ok();
+    let [quiet, said, stopped, taken, moving] =
+        [7, 8, 9, 10, 11].map(|t| ConversationKey::topic(100, t));
+    assert!(writes());
+    assert_eq!(s.while_it_sleeps(&quiet, 100, writes).unwrap(), Some(false));
+    assert!(writes(), "and after it they come in again");
+
+    s.old_engine_off(true).unwrap();
+    let mut waits = |to: &ConversationKey, kind, dedup: &str, what| {
+        s.journal_for_owner(to, EntryPoint::Telegram, kind, dedup, &what, 1)
+            .unwrap();
+    };
+    waits(
+        &said,
+        IngressKind::Human,
+        "tg:1",
+        json!({"text": "hello", "author": 100}),
+    );
+    waits(
+        &stopped,
+        IngressKind::Control,
+        "tg:2",
+        json!({"op": "stop", "author": 100}),
+    );
+    let held = s.held(100).unwrap();
+    assert!(!held.iter().any(|h| h.conversation == stopped));
+    s.assign(&taken, Engine::New, 3).unwrap();
+    s.begin(&moving, Engine::New, 3, 60_000).unwrap();
+    for one in [&said, &stopped, &taken, &moving] {
+        let done = s.while_it_sleeps(one, 100, || panic!("{}", one.as_str()));
+        assert!(done.unwrap().is_none());
+    }
+    // Once the engine that keeps it took and applied the Stop, it waits no more.
+    s.old_engine_off(false).unwrap();
+    for e in s.claim_conversation(Engine::Old, &stopped, 4, 10).unwrap() {
+        s.ack(Engine::Old, e.seq).unwrap();
+    }
+    assert!(s.while_it_sleeps(&stopped, 100, || ()).unwrap().is_some());
+}

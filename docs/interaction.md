@@ -3808,9 +3808,12 @@ daimon-gateway --control PROFILE topics archive --chat CHAT --request-id ID \
 It closes only messages in phase `uncertain` or `retained_unsent`: they become
 `cancelled`, each with the decision and the phase it was in, and the receipt
 lists them (`closed_unsettled`). It claims neither delivery nor non-delivery.
-Nothing is sent, also when the topic is restored. A busy session, a queued or running turn, a message that is queued,
-submitting or steering, a Stop, a move in progress, or something written to the
-topic that waits to open it still refuses. This option also counts only before
+Nothing is sent, also when the topic is restored. It still refuses with a busy
+session, a queued or running turn, a message that is queued, submitting or
+steering, a move in progress, or anything that waits for the topic: a message, a
+commission, or a Stop that nobody took. Nothing can come in for the topic from
+that check until the decision is written. A request that was answered gets its
+receipt again, whatever waits by then. This option also counts only before
 `--reason`.
 
 Default lists omit archived sessions: controller `targets` and capabilities,

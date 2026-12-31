@@ -404,7 +404,7 @@ pub(crate) use identity_alerts::IdentityAlert;
 pub use interactions::{HumanInteraction, TaskWithdrawal};
 pub(crate) use new_topic_harness::{NewTopicPolicy, next_harness_on};
 pub(crate) use repetition_guard::{RepetitionObservation, RepetitionTrip, ReplyEvent};
-pub(crate) use session_archive::{ArchiveAction, ArchiveScope, Unsettled};
+pub(crate) use session_archive::{ArchiveAction, ArchiveScope, Decision, Unsettled};
 pub(crate) use topic_failure_alerts::{
     TopicAlertStage, TopicFailureAlert, console_blocked as topic_console_blocked,
 };

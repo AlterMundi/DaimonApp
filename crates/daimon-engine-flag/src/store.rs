@@ -75,6 +75,29 @@ pub(crate) fn unapplied_sql() -> String {
     format!("SELECT {ENTRY_COLUMNS} FROM journal WHERE taken_by = ?1 AND applied = 0 ORDER BY seq")
 }
 
+/// [`FlagStore::waiting_conversation`], also within a write.
+fn waiting_on(
+    conn: &Connection,
+    engine: Engine,
+    key: &ConversationKey,
+) -> Result<Vec<JournalEntry>, FlagError> {
+    let mut found = entries(
+        conn,
+        &format!(
+            "SELECT {ENTRY_COLUMNS} FROM journal j WHERE j.conversation = ?2 AND j.applied = 0
+               AND (j.taken_by = ?1 OR (j.taken_by IS NULL
+                    AND j.seq > COALESCE((SELECT position FROM cursors c WHERE c.conversation = j.conversation AND c.engine = ?1), 0)))
+             ORDER BY j.seq"
+        ),
+        &[&engine.as_str(), &key.as_str()],
+    )?;
+    for taken in [true, false] {
+        found.extend(waiting_in(conn, key, engine, taken)?);
+    }
+    found.sort_by_key(|e| e.seq);
+    Ok(found)
+}
+
 /// The flag store.
 pub struct FlagStore {
     pub(crate) conn: Connection,
@@ -1742,21 +1765,7 @@ impl FlagStore {
         engine: Engine,
         key: &ConversationKey,
     ) -> Result<Vec<JournalEntry>, FlagError> {
-        let mut found = entries(
-            &self.conn,
-            &format!(
-                "SELECT {ENTRY_COLUMNS} FROM journal j WHERE j.conversation = ?2 AND j.applied = 0
-                   AND (j.taken_by = ?1 OR (j.taken_by IS NULL
-                        AND j.seq > COALESCE((SELECT position FROM cursors c WHERE c.conversation = j.conversation AND c.engine = ?1), 0)))
-                 ORDER BY j.seq"
-            ),
-            &[&engine.as_str(), &key.as_str()],
-        )?;
-        for taken in [true, false] {
-            found.extend(waiting_in(&self.conn, key, engine, taken)?);
-        }
-        found.sort_by_key(|e| e.seq);
-        Ok(found)
+        waiting_on(&self.conn, engine, key)
     }
 
     /// What people wrote to a conversation, the latest first, whichever
@@ -1989,6 +1998,27 @@ impl FlagStore {
     /// result, or what another being asks, which are no commissions of theirs.
     pub fn held(&self, human: i64) -> Result<Vec<Held>, FlagError> {
         held_in(&self.conn, human)
+    }
+
+    /// Does `work` if nothing can wake the conversation, and says `None` if
+    /// something can: the old engine keeps it, nobody moves it or is writing
+    /// what came for it, and nothing waits for it, neither what was written or commissioned to it nor a Stop
+    /// that nobody took. Nobody writes here while it works, in any process:
+    /// what comes meanwhile finds it done. `work` reads nothing of this store.
+    pub fn while_it_sleeps<T>(
+        &mut self,
+        key: &ConversationKey,
+        human: i64,
+        work: impl FnOnce() -> T,
+    ) -> Result<Option<T>, FlagError> {
+        let tx = self.tx()?;
+        let sleeps = owner_in(&tx, key)?.kept_by() == Engine::Old
+            && handover_of(&tx, key)?.is_none()
+            && pending_direct(&tx, key)? == 0
+            && waiting_on(&tx, Engine::Old, key)?.is_empty()
+            && !held_in(&tx, human)?.iter().any(|h| h.conversation == *key);
+        // Nothing was written: the end of the transaction only lets the others in.
+        Ok(sleeps.then(work))
     }
 
     /// Whether the conversation may move at a message of now.
