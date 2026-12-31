@@ -230,13 +230,13 @@ class Harness:
         self.accepted(text)
         if self.started(d):
             return self.interrupted()
-        if d.get('compact') and d['compact'] != 'sub':
-            self.compacting()
+        if d.get('compact'):
+            self.compacting(str(uuid.uuid4()) if d['compact'] == 'sub' else None)
         if d.get('compact') in ('ask', 'step', 'cut', 'back'):
             self.restore(None, d['compact'])
         elif d.get('compact') == 'sub':
             self.restore(str(uuid.uuid4()))
-        if d.get('compact') and d['compact'] not in ('sub', 'cut'):
+        if d.get('compact') and d['compact'] not in ('sub', 'cut', 'unsaid'):
             self.compacted()
         self.told_usage(d)
         marks = set()
@@ -320,7 +320,7 @@ class Harness:
     def work(self):
         pass
 
-    def compacting(self):
+    def compacting(self, agent=None):
         pass
 
     def compacted(self):
@@ -740,9 +740,10 @@ class Sdk(Harness):
                     'owner': 'task-' + tool, 'description': SCRIPT}))
             self.tasks()
 
-    def compacting(self):
+    def compacting(self, agent=None):
         # An automatic compaction says that it begins, 30 to 100 s before its end.
-        self.emit({'type': 'system', 'subtype': 'status', 'status': 'compacting', 'session_id': self.session})
+        whose = {'agent_id': agent, 'parent_tool_use_id': 'toolu_' + agent} if agent else {}
+        self.emit({'type': 'system', 'subtype': 'status', 'status': 'compacting', 'session_id': self.session, **whose})
 
     def compacted(self):
         # As Claude Code 2.1 writes it after an automatic compaction.

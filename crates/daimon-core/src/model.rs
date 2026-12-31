@@ -1049,6 +1049,13 @@ impl Turn {
         self.for_pause && matches!(self.interrupt_requested, Some((_, InterruptReason::Hold)))
     }
 
+    /// Its harness left the compaction it was in, or nobody sees it any more.
+    pub fn compacts_no_more(&mut self, now: Timestamp) {
+        if let Some(c) = self.compacting.as_mut().filter(|c| c.until.is_none()) {
+            c.until = Some(now);
+        }
+    }
+
     /// True while the turn may still produce an outcome.
     pub fn is_live(&self) -> bool {
         matches!(

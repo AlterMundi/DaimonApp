@@ -4867,6 +4867,12 @@ def k96(route):
         if route != 'agy-sdk':  # it says only the end
             began = [e for e in a.seen if e['event'] in ('compacting', 'compacted')][0]
             assert began == {**began, 'event': 'compacting', 'turn': 't1', 'now': True}, f'its start was not told: {a.seen}'
+        if route == 'claude-sdk':  # one whose end nobody told hides no later one, in the same process
+            a.run('t2', 'Long work [fixture:compact=unsaid]')
+            for t in ('t3', 't4'):
+                a.run(t, 'Long work [fixture:compact]')
+            told = [(e['turn'], e['event']) for e in a.seen if e['event'] in ('compacting', 'compacted') and e['turn'] != 't1']
+            assert told == [('t2', 'compacting'), *((t, e) for t in ('t3', 't4') for e in ('compacting', 'compacted'))], told
         prepare, commit = turn('t2', 'And now?')
         prepare['continuity'] = 'Last exchanges with the human:\n- human:1 wrote: Carbon plans [fixture:reply_empty]'
         a.w.send(prepare)
@@ -4894,7 +4900,7 @@ def k103(route):
         a.open()
         assert answer(a.run('t1', 'Work [fixture:compact=sub]'))
         a.run('t2', 'Plain')
-        assert not [e for e in a.seen if e['event'] in ('restore_request', 'restored', 'compacted')], a.seen
+        assert not [e for e in a.seen if e['event'] in ('restore_request', 'restored', 'compacting', 'compacted')], a.seen
         record = json.loads(next(a.state.glob('native-*.json')).read_text())
         assert not any(r['parts'] for r in record.get('restored', [])), record['restored']
 

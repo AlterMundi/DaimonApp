@@ -1133,6 +1133,8 @@ impl Sdk {
 
     pub fn submit(&mut self, _kit: &mut Kit, text: &str) -> Result<(), String> {
         self.interrupting = false;
+        // A compaction whose end nobody told was the last turn's.
+        self.compacts = false;
         self.last.clear();
         self.past.extend(self.steers.drain(..).map(|(id, _)| id));
         self.past.extend(self.answered.drain(..));
@@ -1460,8 +1462,12 @@ impl Sdk {
             }
             // What Claude does while it says nothing: it compacts, asks its
             // model, or neither. Only the first is told, and its end where
-            // no compaction came of it.
-            "system" if v["subtype"] == "status" => {
+            // no compaction came of it. A subagent's own is not the session's.
+            "system"
+                if v["subtype"] == "status"
+                    && v["parent_tool_use_id"].is_null()
+                    && v["agent_id"].is_null() =>
+            {
                 let now = v["status"] == "compacting";
                 if now != std::mem::replace(&mut self.compacts, now) {
                     out.push(Native::Compacting(now));

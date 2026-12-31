@@ -267,6 +267,19 @@ fn that_it_compacts_is_told_as_it_begins_and_once() {
     let mut left = status(json!(null));
     left["compact_result"] = json!("failed");
     assert_eq!(told(&left), ["Compacting(false)"]);
+    // A subagent's own is not the session's, and hides none of it.
+    for of in ["parent_tool_use_id", "agent_id"] {
+        for s in [json!("compacting"), json!(null)] {
+            let mut its = status(s);
+            its[of] = json!("sub");
+            assert_eq!(told(&its), none);
+        }
+    }
+    assert_eq!(told(&status(json!("compacting"))), ["Compacting(true)"]);
+    let mut its = status(json!(null));
+    its["agent_id"] = json!("sub");
+    assert_eq!(told(&its), none);
+    assert_eq!(told(&status(json!(null))), ["Compacting(false)"]);
 }
 
 /// Claude says `system/init` with every prompt on the same process: it does

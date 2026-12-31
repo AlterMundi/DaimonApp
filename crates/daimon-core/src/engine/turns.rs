@@ -779,6 +779,7 @@ impl Core {
             turn.refused = self.take_files(&turn, files);
         }
         turn.for_another = self.acts_for(&turn.conversation, Some(&turn)).is_some();
+        turn.compacts_no_more(self.now);
         turn.state = TurnState::Finished {
             result,
             at: self.now,
@@ -1881,6 +1882,8 @@ impl Core {
         t.state = TurnState::Recovering;
         t.deadline = self.turn_deadline();
         t.clock.worked = self.listened;
+        // Nobody sees whether it still compacts; the next one says it again.
+        t.compacts_no_more(self.now);
         self.put_turn(t);
     }
 

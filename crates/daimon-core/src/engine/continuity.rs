@@ -335,8 +335,8 @@ impl Core {
             return;
         };
         match &mut t.compacting {
-            Some(c) if c.until.is_none() && !now => c.until = Some(self.now),
-            Some(c) if c.until.is_none() => return,
+            Some(c) if c.until.is_none() && now => return,
+            Some(c) if c.until.is_none() => t.compacts_no_more(self.now),
             _ if !now => return,
             other => {
                 *other = Some(Compacting {
