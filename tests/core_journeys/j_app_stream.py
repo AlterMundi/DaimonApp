@@ -92,6 +92,9 @@ S28. what the being sends over Matrix (its signed echo, #1829): one row, whole
      once its parts are, with its exact words, also after a repeat and a
      restart; the message that waits still waits. One that the store refused,
      and then could not be read, is kept however old it is and comes later.
+S29. one answer given at two places, to a message of the app that was read late
+     and to one of the topic, each in pieces of its own: its rows are those of
+     one place, whole, also after a restart.
 S26. (only with the earlier release's programs) a store where that column is:
      the earlier entry and the Gateway write and read on, the Gateway exports a
      topic, and this release goes on after them.
@@ -518,6 +521,42 @@ def cut_answer_in_the_app():
         event, text = asked_in_the_app(g, x, ECHO, 1)
         assert text.count('FINAL') == 1 and event['text'] == text and 'cut' not in event['doc'], event
         assert whole(g, event) == text, whole(g, event)[-40:]
+
+
+def at_two_places():
+    words = {'program': str(pathlib.Path(sys.argv[2]).resolve()), 'profile': 'words', 'args': []}
+    for texts in ('Final~4500', 'First~4500+End'):
+        with Gateway() as g, rig(g, adapter=words) as x:
+            objective = f'Build it [fixture:texts={texts},slow=1800,linger=1800,steer_ack_late]'
+            x.say(f'/goal {objective}', control={'command': '/goal', 'args': objective})
+            turn = wait('a step of the goal', lambda: [t for t in x.observe()['turns'] if t['state'] == 'running'])[0]['id']
+            x.flag('admit', x.key, 'old', 'web', 'human', 'web:in-1', json.dumps({
+                'client_id': 'in-1', 'text': 'From the app', 'author': 100,
+                'return': {'surface': 'web', 'conversation': f'{CHAT}:1', 'message': 'in-1'}}))
+            wait('it is given to the step', lambda: [
+                o for o in x.observe()['originals'] if o['text'] == 'From the app' and o['attempts']])
+            x.say('And from the topic')
+
+            def given():
+                mine = [d for d in x.observe()['deliveries'] if d['kind'] == 'answer' and d['turn'] == turn]
+                return mine if {d['destination']['surface'] for d in mine} == {'web', 'telegram'} and all(
+                    d['state']['state'] == 'published' for d in mine) else None
+            mine = wait('the answer at both', given, 60)
+            at = {s: ''.join(d['text'] for d in sorted(mine, key=lambda d: d['part']) if d['destination']['surface'] == s)
+                  for s in ('web', 'telegram')}
+            assert at['web'] == at['telegram'] and len(mine) > 2 * len(texts.split('+')), [(d['part'], len(d['text'])) for d in mine]
+            time.sleep(2)
+
+            def rows():
+                return [e['doc']['delivery'] for e in g.mine() if e['kind'] == 'reply'
+                        and e['doc']['kind'] == 'answer' and e['doc']['local_turn'] == turn]
+            first = rows()
+            whole_at = {tuple(d['id'] for d in sorted(mine, key=lambda d: d['part']) if d['destination']['surface'] == s)
+                        for s in ('web', 'telegram')}
+            assert tuple(first) in whole_at, (first, whole_at)
+            x.restart()
+            time.sleep(3)
+            assert rows() == first, (rows(), first)
 
 
 def beside_the_earlier_release():
@@ -1117,4 +1156,5 @@ if __name__ == '__main__':
          ('S24 a file of a message and of an answer, read by its event', files_both_ways),
          ('S25 an answer cut in its row is read whole', cut_answer),
          ('S27 one asked in the app too, exactly, before the Gateway shows it', cut_answer_in_the_app),
-         ('S28 what the being sends over Matrix is there once, whole', sent_to_others)])
+         ('S28 what the being sends over Matrix is there once, whole', sent_to_others),
+         ('S29 one answer given at two places is there once, whole', at_two_places)])

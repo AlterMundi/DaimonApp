@@ -72,7 +72,9 @@
 //!   only said on the way. An answer sent as a message of its own has its own
 //!   row, also where its words were there as said on the way: they are there
 //!   twice, and only one of them is the answer. The words are never compared
-//!   to know which it was. After the turn none is written any more. A step of
+//!   to know which it was. An answer given at two places of the conversation
+//!   has the rows of one of them, whole. Answers of before the first start of a release that
+//!   does so stay as they were told. After the turn none is written any more. A step of
 //!   the goal is told to run from its start, though it said nothing yet.
 //! - **Settled by hand is said so.** An answer whose acknowledgement was lost
 //!   and that a person settled as seen, or dismissed, ends the wait of its
@@ -113,7 +115,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::publication::{Echo, Echoes};
-use crate::stream_point::{Switch, Told};
+use crate::stream_point::{Point, Switch, Told};
 use crate::{Config, call, media};
 
 /// What the stream keeps of a text, as the old engine's triggers do; the
@@ -155,14 +157,15 @@ pub(crate) struct Row {
 pub(crate) enum Only {
     #[default]
     Always,
-    /// Not if one of these is there: the same text of the answer, at another
-    /// place.
+    /// Not if one of these is there: the same answer, at another place, or its
+    /// words as an earlier release left them.
     Without(Vec<String>),
     /// Not if the Gateway already shows this message of the app here, as it
     /// does with what was said by voice.
     Unless(String),
-    /// Only if this reply was written as said on the way.
-    Proves(String),
+    /// Only if this reply was written as said on the way, and none of these is
+    /// there: the same answer, at another place.
+    Proves(String, Vec<String>),
     /// Only if this one is there: the end of a turn that was told to run. The
     /// same row comes later as `Always` when the turn has something to show.
     With(String),
@@ -473,16 +476,115 @@ fn is_last(all: &[Delivery], d: &Delivery) -> bool {
         .is_some_and(|last| last.id == d.id || d.said.is_some() && last.said == d.said)
 }
 
-/// The same last text of the answer at another place, where a message that was
-/// read late gets it again: the conversation has it once.
-fn elsewhere(all: &[Delivery], d: &Delivery) -> Vec<String> {
-    (all.iter())
-        .filter(|x| x.kind == DeliveryKind::Answer && d.kind == x.kind)
-        .filter(|x| d.late.is_none() && x.late.is_none() && x.destination != d.destination)
-        .filter(|x| (&x.turn, x.part, x.parts) == (&d.turn, d.part, d.parts) && x.text == d.text)
-        .filter(|x| is_last(all, x))
-        .map(|x| x.id.0.clone())
-        .collect()
+/// When it was seen: Telegram acknowledged it, or the human settled it as seen.
+fn seen_at(d: &Delivery) -> Option<u64> {
+    match &d.state {
+        DeliveryState::Published { at, .. } => Some(at.0),
+        DeliveryState::Resolved {
+            action: ResolveAction::Settled,
+        } => Some(d.created_at.0),
+        _ => None,
+    }
+}
+
+/// How an answer that was given at more than one place is told: once, whole, as
+/// one place has it. Each place splits it in its own way, and a message read
+/// late gets it again where it was written. Of each of its deliveries, those
+/// that keep it out where one is there; none, if it is not told now. An answer
+/// at one place alone is not here.
+fn copies<'a>(all: impl Iterator<Item = &'a Delivery>) -> HashMap<&'a str, Option<Vec<String>>> {
+    let mut turns: HashMap<&TurnId, Vec<Vec<&Delivery>>> = HashMap::new();
+    for d in all.filter(|d| d.kind == DeliveryKind::Answer && d.late.is_none()) {
+        let Some(turn) = &d.turn else { continue };
+        let places = turns.entry(turn).or_default();
+        let place = |x: &Delivery| (x.destination.surface, x.destination.conversation.clone());
+        let same = |x: &Delivery| place(x) == place(d) && x.audience == d.audience;
+        match places.iter_mut().find(|at| same(at[0])) {
+            Some(at) => at.push(d),
+            None => places.push(vec![d]),
+        }
+    }
+    let words = |at: &[&Delivery]| -> String {
+        let texts = at.iter().flat_map(|d| d.text.chars());
+        texts.filter(|c| !c.is_whitespace()).collect()
+    };
+    let whole = |at: &[&Delivery]| {
+        at.iter().all(|d| seen_at(d).is_some()) && at.iter().map(|d| d.part).eq(0..at[0].parts)
+    };
+    // Nothing of it waits for a person, nor was given up.
+    let comes = |at: &[&Delivery]| {
+        let open = |d: &&Delivery| {
+            let waits = matches!(
+                d.state,
+                DeliveryState::Pending | DeliveryState::Sending { .. }
+            );
+            waits || seen_at(d).is_some()
+        };
+        at.iter().all(open)
+    };
+    let there = |at: &[&Delivery]| -> usize {
+        let seen = at.iter().filter(|d| seen_at(d).is_some());
+        seen.map(|d| d.text.chars().count()).sum()
+    };
+    let mut out = HashMap::new();
+    for mut places in turns.into_values().filter(|places| places.len() > 1) {
+        for at in &mut places {
+            at.sort_by_key(|d| d.part);
+        }
+        let said: Vec<_> = places.iter().map(|at| words(at)).collect();
+        for (n, at) in places.iter().enumerate() {
+            let same: Vec<usize> = (0..places.len()).filter(|m| said[*m] == said[n]).collect();
+            if same.len() == 1 {
+                continue;
+            }
+            let ends: Vec<usize> = (same.iter().copied())
+                .filter(|m| whole(&places[*m]))
+                .collect();
+            let told = if whole(at) {
+                let others = ends.iter().filter(|m| **m != n);
+                Some(
+                    others
+                        .flat_map(|m| places[*m].iter().map(|d| d.id.0.clone()))
+                        .collect(),
+                )
+            } else if !ends.is_empty() || same.iter().any(|m| comes(&places[*m])) {
+                None
+            } else {
+                // None is whole and none will be: the one that has most of it.
+                let most = same.iter().rev().max_by_key(|m| there(&places[**m]));
+                (most == Some(&n)).then(Vec::new)
+            };
+            out.extend(at.iter().map(|d| (d.id.0.as_str(), told.clone())));
+        }
+    }
+    out
+}
+
+/// Leaves the answers of before `since` as an earlier release told them: none
+/// is named, and one whose words were there while its turn ran has no row.
+fn as_before(rows: &mut Vec<Row>, obs: &Observation, since: &Point) {
+    let old: HashMap<&str, &Delivery> = (obs.deliveries.iter())
+        .filter(|d| d.kind == DeliveryKind::Answer && !since.told(&d.id.0))
+        .map(|d| (d.id.0.as_str(), d))
+        .collect();
+    let named = |r: &Row| {
+        r.doc["answer"]
+            .as_str()
+            .is_some_and(|id| old.contains_key(id))
+    };
+    rows.retain(|r| (r.kind, r.source) != ("status", "core_deliveries") || !named(r));
+    for r in (rows.iter_mut()).filter(|r| (r.kind, r.source) == ("reply", "core_deliveries")) {
+        let Some(d) = old.get(r.key.as_str()) else {
+            continue;
+        };
+        let words: Vec<_> = (obs.deliveries.iter())
+            .filter(|x| x.kind == DeliveryKind::Progress && x.turn == d.turn && x.text == d.text)
+            .map(|x| x.id.0.clone())
+            .collect();
+        if !words.is_empty() {
+            r.only = Only::Without(words);
+        }
+    }
 }
 
 /// The rows of the conversation `home` in an observation, as the paired
@@ -654,13 +756,14 @@ pub(crate) fn rows(
         });
     }
     let mut answered = std::collections::HashMap::new();
+    // Posted in the topic, or answered in the app's general to a person who had
+    // this topic selected: the Gateway records that one under the general, so
+    // the topic's own view would never show it.
+    let shown = |d: &Delivery| {
+        d.destination.shows(home) && visible_to(&d.audience, human) && made_here(&d.id.0, space)
+    };
+    let copies = copies(obs.deliveries.iter().filter(|d| shown(d)));
     for d in &obs.deliveries {
-        // Posted in the topic, or answered in the app's general to a person
-        // who had this topic selected: the Gateway records that one under the
-        // general, so the topic's own view would never show it.
-        let shown = d.destination.shows(home)
-            && visible_to(&d.audience, human)
-            && made_here(&d.id.0, space);
         let running = |t: &daimon_core::ids::TurnId| {
             obs.turns
                 .iter()
@@ -675,14 +778,7 @@ pub(crate) fn rows(
         };
         // Only what Telegram acknowledged, or the human settled as seen: a
         // pending, sending, uncertain or dismissed delivery was not seen.
-        let seen = match &d.state {
-            DeliveryState::Published { at, .. } => Some(at.0),
-            DeliveryState::Resolved {
-                action: ResolveAction::Settled,
-            } => Some(d.created_at.0),
-            _ => None,
-        };
-        let (true, Some(at)) = (shown, seen) else {
+        let (true, Some(at)) = (shown(d), seen_at(d)) else {
             continue;
         };
         if let Some(t) = &d.turn {
@@ -692,6 +788,13 @@ pub(crate) fn rows(
                 *last = at.max(*last);
             }
         }
+        let Some(others_have) = copies
+            .get(d.id.0.as_str())
+            .cloned()
+            .unwrap_or(Some(Vec::new()))
+        else {
+            continue;
+        };
         // Only an answer completes its turn in the app: a notice (a quota
         // refusal, a stop) says something about the turn and answers nothing.
         // What it says while it runs names its turn, and answers nothing yet.
@@ -725,9 +828,10 @@ pub(crate) fn rows(
             text,
             whole,
             doc,
-            only: match elsewhere(&obs.deliveries, d) {
-                other if other.is_empty() => Only::Always,
-                other => Only::Without(other),
+            only: if others_have.is_empty() {
+                Only::Always
+            } else {
+                Only::Without(others_have.clone())
             },
         });
         if kind == "answer" && is_last(&obs.deliveries, d) {
@@ -745,7 +849,7 @@ pub(crate) fn rows(
                 text: None,
                 whole: None,
                 doc,
-                only: Only::Proves(it),
+                only: Only::Proves(it, others_have),
             });
         }
     }
@@ -1075,7 +1179,11 @@ impl Writer {
                             |x| x.get::<_, bool>(0),
                         )
                         .map_err(failed)?,
-                    Only::Proves(local) => {
+                    Only::Proves(local, others) => {
+                        let mut none = true;
+                        for key in others {
+                            none &= !has(key)?;
+                        }
                         let was: Option<String> = there
                             .query_row(params![r.source, format!("{scope}{local}"), "reply"], |x| {
                                 x.get(3)
@@ -1083,7 +1191,7 @@ impl Writer {
                             .optional()
                             .map_err(failed)?;
                         was.and_then(|was| serde_json::from_str::<Value>(&was).ok())
-                            .is_some_and(|was| was["kind"] == "progress")
+                            .is_some_and(|was| none && was["kind"] == "progress")
                     }
                     Only::Without(keys) => {
                         let mut none = true;
@@ -1296,10 +1404,13 @@ pub(crate) fn run(
             continue;
         };
         let (h, s, p) = (home.to_owned(), space.to_owned(), human.clone());
+        let answers = switch.answers.clone();
         let told = call(handle, move |core, now| {
             news(core, after).map(|(at, mut obs)| {
                 start.keep(&mut obs);
-                (at, rows(&obs, &h, &s, &p, now, in_app))
+                let mut rows = rows(&obs, &h, &s, &p, now, in_app);
+                as_before(&mut rows, &obs, &answers);
+                (at, rows)
             })
         });
         let Some(news) = told else {

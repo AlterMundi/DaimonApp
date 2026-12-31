@@ -47,6 +47,8 @@ use crate::stream::number;
 use crate::{call, http};
 
 const MARK: &str = "app-stream";
+/// From where an answer always has its own row, or a name.
+const ANSWERS: &str = "app-stream-answers";
 const PATH: &str = "/v1/app-stream";
 
 /// The point, as kept.
@@ -123,15 +125,50 @@ impl Point {
         }
     }
 
+    fn since(&self, id: &str) -> bool {
+        number(id).is_some_and(|n| n >= self.first)
+    }
+
+    /// Whether it is of this point on, or was open then.
+    pub(crate) fn told(&self, id: &str) -> bool {
+        self.since(id) || self.open.contains(id)
+    }
+
     /// Leaves in the observation what the stream tells.
     pub(crate) fn keep(&self, obs: &mut Observation) {
-        let since = |id: &str| number(id).is_some_and(|n| n >= self.first);
-        let told = |id: &str| since(id) || self.open.contains(id);
+        let (since, told) = (|id: &str| self.since(id), |id: &str| self.told(id));
         obs.deliveries.retain(|d| told(&d.id.0));
         let covered: HashSet<_> = obs.deliveries.iter().flat_map(|d| &d.covers).collect();
         obs.originals.retain(|o| {
             told(&o.id.0) || covered.contains(&o.id) || o.attempts.iter().any(|a| since(&a.turn.0))
         });
+    }
+
+    /// From where the answers are told as this release tells them: its first
+    /// start with this conversation. One that an earlier release told, or left
+    /// out, stays so: it would be the app's newest, and nobody waits for it.
+    fn of_answers(core: &mut Core, now: Timestamp, of: &str) -> Self {
+        let found = core.mark(ANSWERS);
+        if let Ok(Some(raw)) = &found
+            && let Ok(point) = Self::read(raw, of, core.sequence())
+        {
+            return point;
+        }
+        let mut point = Self::after(of, core.sequence(), &core.observe());
+        point.confirmed = true;
+        let raw = serde_json::to_string(&point).unwrap_or_default();
+        match found {
+            // There may be one: this one never replaces it.
+            Err(e) => eprintln!(
+                "daimon-entry: app_stream: from where the answers are told is not read: {e}"
+            ),
+            Ok(_) => {
+                if core.set_mark(now, ANSWERS, raw.clone()).is_err() {
+                    core.owe_mark(ANSWERS, raw);
+                }
+            }
+        }
+        point
     }
 
     fn save(&self, core: &mut Core, now: Timestamp) -> Result<(), String> {
@@ -200,11 +237,14 @@ pub(crate) struct Switch {
     /// Whose stream ([`Point::of`]).
     of: String,
     standing: Mutex<Standing>,
+    /// From where the answers are told as this release tells them.
+    pub(crate) answers: Arc<Point>,
 }
 
 impl Switch {
     /// At the start, before anything is served: the point kept, or this one.
     pub(crate) fn open(core: &mut Core, now: Timestamp, of: &str) -> Self {
+        let answers = Arc::new(Point::of_answers(core, now, of));
         let found = core.mark(MARK);
         let standing = if let Ok(Some(raw)) = &found {
             Standing::kept(raw, of, core)
@@ -224,6 +264,7 @@ impl Switch {
         Self {
             of: of.to_string(),
             standing: Mutex::new(standing),
+            answers,
         }
     }
 
