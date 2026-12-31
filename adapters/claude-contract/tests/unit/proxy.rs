@@ -167,6 +167,51 @@ fn a_message_waits_for_what_the_proxy_says() {
     }
 }
 
+/// What stands at the socket may name what pays for the turn; a name that is
+/// none, and an answer that recorded nothing, say nothing.
+#[test]
+fn it_may_name_what_pays_for_the_turn() {
+    let dir = std::env::temp_dir().join(format!("seat-proxy-route-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("s.sock");
+    let _ = std::fs::remove_file(&socket);
+    let at = socket.display().to_string();
+    let env = [("ANTHROPIC_UNIX_SOCKET", &*at), URL, PLAN];
+    let proxy = Proxy::configured(&args(&[ON], &env)).unwrap().unwrap();
+    let listener = UnixListener::bind(&socket).unwrap();
+    let answers = [
+        ("204 No Content\r\nX-Daimon-Route: own", Some("own")),
+        ("204 No Content\r\nContent-Length: 0", None),
+        ("204 No Content\r\nX-Daimon-Route: Not a name", None),
+        ("403 No\r\nX-Daimon-Route: own", None),
+    ];
+    let serve = std::thread::spawn(move || {
+        for (answer, _) in answers {
+            let (mut line, _) = listener.accept().unwrap();
+            let mut said = String::new();
+            while !said.ends_with('}') {
+                let mut piece = [0; 1024];
+                let n = line.read(&mut piece).unwrap();
+                said.push_str(std::str::from_utf8(&piece[..n]).unwrap());
+            }
+            // Its status line alone, and the rest a moment later.
+            let (first, rest) = answer.split_once("\r\n").unwrap();
+            line.write_all(format!("HTTP/1.1 {first}\r\n").as_bytes())
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let _ = line.write_all(format!("{rest}\r\n\r\n").as_bytes());
+        }
+    });
+    let named: Vec<_> = answers
+        .iter()
+        .map(|_| proxy.announce("n", "hi", false).unwrap())
+        .collect();
+    serve.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let wanted: Vec<_> = answers.iter().map(|(_, n)| n.map(str::to_owned)).collect();
+    assert_eq!(named, wanted);
+}
+
 /// One that listens and hangs: with its queue full, where connecting itself
 /// waits; with room in it, where nobody answers; and one that says a byte now
 /// and then. Each takes one wait in all, and neither message goes.

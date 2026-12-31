@@ -24,6 +24,12 @@
 //!   counts the same. It waits only where no proxy can be reached, or one
 //!   that hangs says nothing in time, since no request of Claude's would be
 //!   served either.
+//!
+//! What stands at the socket may choose between more than one way to pay, as a
+//! body does that has a login of its own for when the pool's host cannot be
+//! reached. It then names the one that serves the turn in the header of
+//! [`ROUTE`], and the entry's health shows it (`seat`). One that names none, as
+//! the seat proxy itself, is not shown.
 
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::os::unix::net::UnixStream;
@@ -46,6 +52,10 @@ const SUBSCRIPTIONS: [&str; 4] = ["pro", "max", "team", "enterprise"];
 const WAIT: Duration = Duration::from_secs(3);
 /// How the proxy's answer begins once it has recorded what it was told.
 const RECORDED: &[u8] = b"HTTP/1.1 204";
+/// The header with which it may name what pays for this turn.
+const ROUTE: &str = "x-daimon-route";
+/// More than this of an answer is not read for that name.
+const HEAD: usize = 4096;
 /// What the proxy says of a session that its breaker holds (`BREAKER_HELD` in
 /// `adapters/claude/account-pool.py`): it asked no provider.
 const HELD: &str = "claude_pool_session_held";
@@ -133,10 +143,16 @@ impl Proxy {
     }
 
     /// Tells the proxy who began the turn that this text opens or joins. An
-    /// error means that the text must not go to Claude now.
-    pub fn announce(&self, native: &str, text: &str, human: bool) -> Result<(), String> {
+    /// error means that the text must not go to Claude now; else what pays for
+    /// the turn, where the proxy named it.
+    pub fn announce(
+        &self,
+        native: &str,
+        text: &str,
+        human: bool,
+    ) -> Result<Option<String>, String> {
         match self.tell(native, text, human) {
-            Ok(()) => Ok(()),
+            Ok(route) => Ok(route),
             Err(Untold::Unreachable(why)) => {
                 Err(format!("the seat proxy cannot be reached: {why}"))
             }
@@ -149,14 +165,14 @@ impl Proxy {
                 eprintln!(
                     "the seat proxy did not confirm an automatic turn; it counts as one anyway"
                 );
-                Ok(())
+                Ok(None)
             }
         }
     }
 
     /// Only the session, the text's hash and the origin cross. Telling it
     /// twice is harmless.
-    fn tell(&self, native: &str, text: &str, human: bool) -> Result<(), Untold> {
+    fn tell(&self, native: &str, text: &str, human: bool) -> Result<Option<String>, Untold> {
         let body = json!({ "session": native, "textSha256": digest(text),
                            "origin": if human { "human" } else { "automatic" } })
         .to_string();
@@ -177,7 +193,7 @@ impl Proxy {
                 })
             })?;
         match exchange(&mut line, request.as_bytes(), until) {
-            Ok(true) => Ok(()),
+            Ok(Some(head)) => Ok(route(&head)),
             Err(e) if over(&e) => Err(Untold::Unreachable(ErrorKind::TimedOut)),
             _ => Err(Untold::Unconfirmed),
         }
@@ -213,9 +229,24 @@ fn left(until: Instant) -> std::io::Result<Duration> {
     over.map_or(Ok(left), |over| Err(over.into()))
 }
 
-/// Writes the request and reads the start of its answer until then: whether
-/// the proxy recorded it. A write of so few bytes is one step.
-fn exchange(line: &mut UnixStream, request: &[u8], until: Instant) -> std::io::Result<bool> {
+/// What pays for the turn, by the name that a proxy with more than one way
+/// gives it in its answer.
+fn route(head: &[u8]) -> Option<String> {
+    let head = std::str::from_utf8(head).ok()?;
+    let mut lines = head.split("\r\n").skip(1).filter_map(|l| l.split_once(':'));
+    let (_, name) = lines.find(|(k, _)| k.eq_ignore_ascii_case(ROUTE))?;
+    let name = name.trim();
+    let plain = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
+    (matches!(name.len(), 1..=32) && name.chars().all(plain)).then(|| name.into())
+}
+
+/// Writes the request and reads the start of its answer until then: its head
+/// where the proxy recorded it, else none. A write of so few bytes is one step.
+fn exchange(
+    line: &mut UnixStream,
+    request: &[u8],
+    until: Instant,
+) -> std::io::Result<Option<Vec<u8>>> {
     line.set_write_timeout(Some(left(until)?))?;
     line.write_all(request)?;
     let (mut said, mut part) = (Vec::new(), [0; 64]);
@@ -226,7 +257,21 @@ fn exchange(line: &mut UnixStream, request: &[u8], until: Instant) -> std::io::R
             n => said.extend_from_slice(&part[..n]),
         }
     }
-    Ok(said.starts_with(RECORDED))
+    if !said.starts_with(RECORDED) {
+        return Ok(None);
+    }
+    // It is recorded, whatever comes of the rest of the head.
+    while said.len() < HEAD && !said.windows(4).any(|w| w == b"\r\n\r\n") {
+        let Ok(left) = left(until) else { break };
+        if line.set_read_timeout(Some(left)).is_err() {
+            break;
+        }
+        match line.read(&mut part) {
+            Ok(n @ 1..) => said.extend_from_slice(&part[..n]),
+            _ => break,
+        }
+    }
+    Ok(Some(said))
 }
 
 /// The proxy holds the session: the request was refused before any work, and a

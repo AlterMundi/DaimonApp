@@ -195,6 +195,8 @@ pub struct Sdk {
     /// began the turn: a message that joins it counts as the turn does,
     /// whoever wrote it, as in the old engine.
     proxy: Option<Proxy>,
+    /// What pays for the turn, where the proxy named it.
+    route: Option<String>,
     human: bool,
     /// The native session took a turn: its history must exist.
     started: bool,
@@ -1110,7 +1112,7 @@ impl Sdk {
     /// the seat proxy is told of the message.
     pub fn show(&mut self, text: &str, pictures: &[Picture], steer: bool) -> Result<(), String> {
         if let Some(proxy) = &self.proxy {
-            proxy.announce(&self.native, text, self.human)?;
+            self.route = proxy.announce(&self.native, text, self.human)?;
         }
         if !steer {
             self.pictures.clear();
@@ -1129,7 +1131,10 @@ impl Sdk {
         Ok(())
     }
 
-    pub fn submit(&mut self, _kit: &mut Kit, text: &str) -> Result<(), String> {
+    pub fn submit(&mut self, kit: &mut Kit, text: &str) -> Result<(), String> {
+        if let Some(route) = &self.route {
+            kit.report("seat.json", &json!({ "slot": route }));
+        }
         self.interrupting = false;
         self.last.clear();
         self.past.extend(self.steers.drain(..).map(|(id, _)| id));

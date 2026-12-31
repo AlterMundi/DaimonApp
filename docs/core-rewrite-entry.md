@@ -2213,6 +2213,13 @@ as the entry starts, and so is the socket without `seat-proxy=on`.
   the origin of that turn, whoever wrote it, as in the old engine: a person's
   message that joins an automatic turn does not count as theirs. The proxy's
   `"humanSignal": "heuristic"` is not needed, and is not to be used.
+- **What pays.** Something else may stand at that socket and choose between two
+  ways to pay: the pool, and a login of the body's own for when the pool's host
+  cannot be reached. It names the one that serves the turn in the header
+  `X-Daimon-Route` of its 204, and the entry shows that name as `seat` in
+  `/v1/health` and in `/status`. It is what was said as the last message was
+  given: a change in the middle of a turn shows at the next one. The seat proxy
+  names none, and then nothing is shown.
 - **When the proxy does not confirm it.** It would count the turn as
   automatic. A person's message is then not given to Claude: it is refused
   before any work, so the core keeps it, tells the person that it was not

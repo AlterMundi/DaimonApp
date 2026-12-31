@@ -834,6 +834,8 @@ impl Reports {
             ("skills", "skills.json", false),
             // Only one whose harness says it: its version and the qualified one.
             ("harness", "harness.json", false),
+            // Only where a pool, or a proxy that names it, says what pays.
+            ("seat", "seat.json", false),
         ] {
             if let Some(report) = self.latest(file) {
                 health[field] = report;
@@ -2021,6 +2023,10 @@ mod tests {
         write(&own, "mcp-servers.json", theirs.clone(), SystemTime::now());
         write(&own, "skills.json", skills.clone(), SystemTime::now());
         assert_eq!(health(), json!({"mcp_servers": theirs, "skills": skills}));
+        // What pays for its turns, where the adapter names it.
+        let seat = json!({"harness": "other", "slot": "own"});
+        write(&own, "seat.json", seat.clone(), SystemTime::now());
+        assert_eq!(health()["seat"], seat);
         // In one directory, what another harness wrote is not this one's.
         let mine = json!({"harness": "h", "servers": []});
         write(&shared, "mcp-servers.json", mine.clone(), SystemTime::now());
