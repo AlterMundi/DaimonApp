@@ -39,7 +39,7 @@ SECRET = re.compile(r'(?i)(api[_-]?key|secret|password|bearer)\s*[:=]\s*["\'][A-
 # depends on neither engine; both depend on it. So does the signed
 # conversation publication (#1829). The client of the Gateway's API (#1787)
 # knows neither engine: it speaks the published contract only.
-CRATES = {'daimon-core': [], 'daimon-engine-flag': [], 'daimon-publication': [], 'daimon-telegram-text': [], 'daimon-client': [], 'daimon-continuity-bridge': ['daimon-core'],
+CRATES = {'daimon-core': [], 'daimon-engine-flag': ['daimon-client'], 'daimon-publication': [], 'daimon-telegram-text': [], 'daimon-client': [], 'daimon-continuity-bridge': ['daimon-core'],
           'daimon-adapter-reference': ['daimon-core'],
           'daimon-test-entry': ['daimon-core', 'daimon-engine-flag', 'daimon-attention'],
           'daimon-entry': ['daimon-core', 'daimon-engine-flag', 'daimon-continuity-bridge', 'daimon-publication', 'daimon-telegram-text'], 'daimon-attention': ['daimon-core'],
@@ -50,8 +50,10 @@ CRATES = {'daimon-core': [], 'daimon-engine-flag': [], 'daimon-publication': [],
           'daimon-adapter-agy-sdk': ['daimon-core', 'daimon-adapter-kit']}
 # What the old engine may depend on among the new crates: the flag, so its
 # entry points resolve the owner (M4), and the signed publication both
-# engines commit (#1829), and the text of a Telegram message; never the new core itself.
-OLD_ENGINE_MAY_USE = {'daimon-engine-flag', 'daimon-publication', 'daimon-telegram-text'}
+# engines commit (#1829), the text of a Telegram message, and the documents of
+# the client contract (#2151); never the new core itself. daimon-client is a
+# leaf, and both engines take only its documents, without its HTTP client.
+OLD_ENGINE_MAY_USE = {'daimon-engine-flag', 'daimon-publication', 'daimon-telegram-text', 'daimon-client'}
 CODE = {'.rs', '.py', '.toml', '.json', '.mjs', '.js'}
 
 
@@ -76,6 +78,9 @@ def main():
             wired = sorted(set(local) & set(CRATES) - OLD_ENGINE_MAY_USE)
             if wired:
                 findings.append(f'boundary: the old engine depends on {wired} (only the engine flag may be shared)')
+        for d in p['dependencies']:
+            if d['name'] == 'daimon-client' and (d['uses_default_features'] or d['features']):
+                findings.append(f'boundary: {p["name"]} takes more of daimon-client than its documents (default-features = false, no features)')
     for f in files(HARNESS_FREE):
         for i, line in enumerate(f.read_text(errors='replace').splitlines(), 1):
             if HARNESSES.search(line):
