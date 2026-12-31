@@ -572,27 +572,33 @@ impl Core {
         }
     }
 
-    /// What had the conversation at work in `turn`, when what it asks there is
-    /// asked in its own name (`by`) and nobody's words are behind it: the module
-    /// that all the turn serves comes of. `None` when anything there is not
-    /// known to be so.
-    pub(super) fn set_off_by(&self, by: &Author, turn: Option<&Turn>) -> Option<Author> {
-        if !matches!(by, Author::Conversation { .. }) {
+    /// Whose what a conversation starts in `turn` is, if it is not the person's
+    /// ([`crate::model::whose_turn`]). What a commission brought back is whose
+    /// that commission is. What is asked on an `original` of the person's, or in
+    /// a step of their goal, is theirs. All that a conversation starts takes it
+    /// from here, and gives it to what comes of it.
+    pub(super) fn set_off_by(
+        &self,
+        original: Option<&OriginalId>,
+        in_goal: bool,
+        turn: Option<&Turn>,
+    ) -> Option<Author> {
+        let wrote = |id: &OriginalId| {
+            let o = self.state.originals.get(id)?;
+            crate::model::anothers(&o.author, o.surface, o.obligation.is_some())
+        };
+        if in_goal || original.is_some_and(|o| wrote(o).is_none()) {
             return None;
         }
-        let of = |id: &OriginalId| {
+        let whose = |id: &OriginalId| {
             let o = self.state.originals.get(id)?;
-            match o.consultation.as_ref() {
-                Some(c) => self.state.consultations.get(c)?.set_off_by.clone(),
-                None if matches!(&o.author, Author::Module { name } if crate::model::is_routine(name)) => {
-                    Some(o.author.clone())
-                }
-                None => None,
-            }
+            let by = match o.consultation.as_ref() {
+                Some(c) => self.state.consultations.get(c)?.whose(),
+                None => wrote(id),
+            };
+            Some((by?, ()))
         };
-        let mut all = turn?.originals.iter().map(of);
-        let first = all.next()??;
-        all.all(|o| o.is_some()).then_some(first)
+        crate::model::whose_turn(turn?.originals.iter().map(whose)).map(|(by, ())| by)
     }
 
     /// A goal change another entry's conversation asked for (`incoming`, its

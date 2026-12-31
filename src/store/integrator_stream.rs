@@ -16,7 +16,8 @@
 use super::*;
 use serde_json::{Value, json};
 
-/// Bound of the text retained per event; the source row keeps the whole text.
+/// Bound of the text that a page of events carries; the source row keeps the
+/// whole text, and so does the event, for whoever reads it there.
 pub(crate) const TEXT_BOUND: usize = 4000;
 /// Largest page one read returns.
 pub(crate) const PAGE_BOUND: i64 = 256;
@@ -890,6 +891,19 @@ fn said(event: &Event) -> String {
     )
 }
 
+/// The start of the text, what the event says and the whole text (`text,doc,whole`),
+/// as the core writes them of its own: a text that fills the bound is whole in
+/// its own event, which says how long it is and whether what a page carries is
+/// only the start. Every event is written with it, so none offers what it has not.
+fn bounded() -> String {
+    format!(
+        "substr(e.text,1,{TEXT_BOUND}),\
+         CASE WHEN length(e.text)>{TEXT_BOUND} THEN json_set(COALESCE(e.doc,'{{}}'),'$.cut',json('true'),'$.chars',length(e.text)) \
+         WHEN length(e.text)={TEXT_BOUND} THEN json_set(COALESCE(e.doc,'{{}}'),'$.chars',length(e.text)) ELSE e.doc END,\
+         CASE WHEN length(e.text)>={TEXT_BOUND} THEN e.text END"
+    )
+}
+
 fn projection(event: &Event, at: &str) -> String {
     expand(
         event,
@@ -917,9 +931,10 @@ fn trigger_sql(event: &Event) -> String {
         String::new()
     } else {
         format!(
-            "INSERT INTO integrator_stream(human_id,session_id,kind,source,source_key,at,text,doc)
-             SELECT e.human_id,e.session_id,e.kind,e.source,e.source_key,e.at,substr(e.text,1,{TEXT_BOUND}),e.doc
+            "INSERT INTO integrator_stream(human_id,session_id,kind,source,source_key,at,text,doc,whole)
+             SELECT e.human_id,e.session_id,e.kind,e.source,e.source_key,e.at,{}
              FROM ({}) AS e WHERE {GUARD}{};",
+            bounded(),
             projection(event, NOW),
             event.unless
         )
@@ -952,9 +967,10 @@ fn backfill_select(tables: &[&str]) -> Option<String> {
         .collect();
     (!parts.is_empty()).then(|| {
         format!(
-            "SELECT e.human_id,e.session_id,e.kind,e.source,e.source_key,e.at,substr(e.text,1,{TEXT_BOUND}),e.doc
+            "SELECT e.human_id,e.session_id,e.kind,e.source,e.source_key,e.at,{}
              FROM ({}) AS e WHERE {GUARD}
              ORDER BY e.at,CASE e.kind WHEN 'original' THEN 0 WHEN 'status' THEN 1 ELSE 2 END,e.source,e.source_key",
+            bounded(),
             parts.join(" UNION ALL ")
         )
     })
@@ -984,6 +1000,15 @@ pub(super) fn init_on(conn: &Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS integrator_stream_topic ON integrator_stream(human_id,session_id,seq);
          CREATE TABLE IF NOT EXISTS integrator_stream_backfills(source TEXT PRIMARY KEY,completed_at TEXT NOT NULL);",
     )?;
+    // The core adds it too, whoever comes first.
+    let whole: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('integrator_stream') WHERE name='whole')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !whole {
+        conn.execute_batch("ALTER TABLE integrator_stream ADD COLUMN whole TEXT")?;
+    }
     for event in EVENTS {
         let wanted = trigger_sql(event);
         // One that another release made may say less: this one's takes its place.
@@ -1036,7 +1061,7 @@ pub(super) fn init_on(conn: &Connection) -> Result<()> {
     if let Some(select) = backfill_select(&missing) {
         conn.execute(
             &format!(
-                "INSERT OR IGNORE INTO integrator_stream(human_id,session_id,kind,source,source_key,at,text,doc) {select}"
+                "INSERT OR IGNORE INTO integrator_stream(human_id,session_id,kind,source,source_key,at,text,doc,whole) {select}"
             ),
             [],
         )
@@ -1295,6 +1320,95 @@ mod tests {
             panic!("{rows:#?}")
         };
         assert!(other.get("files").is_none() && other.get("client").is_none());
+    }
+
+    /// An original that a page cuts is whole in its own events: what was
+    /// written, what a recording says once it is written down, and its copy in
+    /// the topic. The event says how long it is and whether it is cut.
+    #[test]
+    fn an_original_is_whole_in_the_events_that_show_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        let long = |n: usize| "ñ".repeat(n - 1) + ".";
+        let sizes = [TEXT_BOUND - 1, TEXT_BOUND, TEXT_BOUND + 274];
+        let kept = |store: &Store| -> Vec<(String, String, Value, Option<String>)> {
+            let conn = store.conn.lock().unwrap();
+            let mut all = conn
+                .prepare(
+                    "SELECT source||':'||kind,text,doc,whole FROM integrator_stream
+                     WHERE text IS NOT NULL AND text<>'' ORDER BY seq",
+                )
+                .unwrap();
+            let rows = all.query_map([], |r| {
+                let doc: String = r.get(2)?;
+                let doc = serde_json::from_str(&doc).unwrap();
+                Ok((r.get(0)?, r.get(1)?, doc, r.get(3)?))
+            });
+            rows.unwrap().map(|r| r.unwrap()).collect()
+        };
+        let check = |rows: &[(String, String, Value, Option<String>)], of: &str| {
+            let of: Vec<_> = rows.iter().filter(|r| r.0 == of).collect();
+            assert_eq!(of.len(), sizes.len(), "{rows:#?}");
+            for ((_, text, doc, whole), size) in of.into_iter().zip(sizes) {
+                let all = long(size);
+                assert_eq!(*text, all.chars().take(TEXT_BOUND).collect::<String>());
+                assert_eq!(doc.get("cut"), (size > TEXT_BOUND).then_some(&json!(true)));
+                let fills = size >= TEXT_BOUND;
+                assert_eq!(doc.get("chars"), fills.then(|| json!(size)).as_ref());
+                assert_eq!(*whole, fills.then_some(all));
+            }
+        };
+        let store = open(&path);
+        let general = topic(&store, 7, "general");
+        let target = topic(&store, 9, "target");
+        for (n, size) in sizes.into_iter().enumerate() {
+            let doc = |text: &str| {
+                json!({"id":format!("in-{n}"),"human":100,"entry":general.key,"session":general.id,
+                    "native":"general","epoch":"initial","text":text,"paired_actor":true,
+                    "question_versions":{},"phase":"retained","local_turn":null,"retired":false})
+            };
+            let said = doc(&long(size)).to_string();
+            let conn = store.conn.lock().unwrap();
+            for (id, first) in [
+                (format!("in-{n}"), said.clone()),
+                (format!("voice-{n}"), doc("").to_string()),
+            ] {
+                conn.execute(
+                    "INSERT INTO conversation_inputs(id,human_id,session_id,native_thread,phase,doc,instance_id,created_at)
+                     VALUES(?1,100,?2,'general','preparing',?3,'here','2026-12-31T06:31:26Z')",
+                    params![id, general.id, first],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "UPDATE conversation_inputs SET phase='retained',doc=?2 WHERE id=?1",
+                params![format!("voice-{n}"), said],
+            )
+            .unwrap();
+            drop(conn);
+            let mut there = source("conversation", &format!("in-{n}"), target.id, &long(size));
+            there.origin.message_id = None;
+            store
+                .interaction_admit(&there, target.key, RequestRelation::New)
+                .unwrap();
+        }
+        let rows = kept(&store);
+        for of in [
+            "conversation_inputs:original",
+            "conversation_inputs:status",
+            "interaction_sources:original",
+        ] {
+            check(&rows, of);
+        }
+        // The same from a history written before there was a stream.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TABLE integrator_stream; DROP TABLE integrator_stream_backfills;")
+            .unwrap();
+        init_on(&store.conn.lock().unwrap()).unwrap();
+        check(&kept(&store), "interaction_sources:original");
     }
 
     #[test]

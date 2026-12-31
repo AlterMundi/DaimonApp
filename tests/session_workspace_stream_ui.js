@@ -116,6 +116,12 @@ if(require.main===module)(async()=>{
     const words=k.events.find(event=>event.text==='Look at it');
     assert.deepEqual(topicThread(k.events).map(item=>[item.text,item.seq,item.files]),[['Look at it',words.seq,files]]);
   }
+  // An original that says how long it is has the rest in its own event; one that does not, in the history.
+  for(const [said,want] of [[{chars:4274,cut:true},[false,true]],[{chars:4000},[false,undefined]],[{},[true,undefined]]]){
+    const k=journal();
+    k.add('b','original','conversation_inputs','v-3','x'.repeat(4000),{channel:'conversation',role:'human',input_id:'v-3',phase:'retained',...said});
+    assert.deepEqual(topicThread(k.events).map(item=>[item.more,item.cut]),[want]);
+  }
   // 0c. What it said on its own rounds, or for another, is not offered to be heard.
   {
     const k=journal(),say=(id,more)=>k.add('b','reply','core_deliveries',id,id,{delivery:id,kind:'answer',local_turn:'t-1',...more});

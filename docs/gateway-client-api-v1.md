@@ -478,7 +478,9 @@ socket also serves `input stream SEQ` (forward only).
 characters. `doc.cut: true` says that it is only the beginning, and `doc.chars`
 how many characters the whole has; the page of events never carries the whole.
 `event.text` returns it (`eventText`: `{schema, seq, text}`), from the column
-`whole` of the event's row, also for what was asked in the app. `doc.files` names what came with a message or an answer,
+`whole` of the event's row, also for what was asked in the app: every
+event that the Gateway writes has it too, with `doc.chars` also when it fills the
+4000 exactly. `doc.files` names what came with a message or an answer,
 `[{name, media_type, bytes, sha256}]`, and `file.read` gives the bytes of one of
 them, as `application/octet-stream`. Both read an event of the paired owner only
 (404 otherwise); `event.text` has the permission of `stream.events`, and

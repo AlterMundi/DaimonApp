@@ -1036,6 +1036,13 @@ fn what_was_not_made_for_the_person_says_whose_it_is() {
         None,
         "not known"
     );
+    let matrix = Author::Human {
+        id: daimon_core::ids::HumanId::new(TRIBE_MEMBER),
+    };
+    assert_eq!(
+        of(vec![result()], Some((matrix, false)), said()),
+        kind("being")
+    );
     assert_eq!(of(vec![result()], None, said()), None);
     assert_eq!(of(vec![module("heartbeat"), person()], None, said()), None);
     assert_eq!(

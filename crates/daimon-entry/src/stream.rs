@@ -101,7 +101,7 @@ use daimon_core::host::HostHandle;
 use daimon_core::ids::{OriginalId, Timestamp, TurnId};
 use daimon_core::model::{
     Audience, Author, ConsultationState, Delivery, DeliveryKind, DeliveryState, PEER_MESSAGES,
-    ResolveAction, Surface, TRIBE_MEMBER, TurnResult,
+    ResolveAction, Surface, TRIBE_MEMBER, TurnResult, anothers, whose_turn,
 };
 use daimon_core::observe::{Observation, OriginalView, TurnView};
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, params};
@@ -383,18 +383,16 @@ fn name_peers(rows: &mut [Row], names: &std::collections::BTreeMap<String, Strin
     }
 }
 
-/// Whose a request is, when it is known and is not the person's.
-fn anothers(author: &Author) -> Option<Value> {
+/// How the app is told whose something is that is not the person's.
+fn presented(author: &Author) -> Value {
     match author {
         Author::Session { id, name, .. } => {
-            Some(json!({"kind": "topic", "conversation": id, "name": name}))
+            json!({"kind": "topic", "conversation": id, "name": name})
         }
-        Author::Human { id } if id.0 == TRIBE_MEMBER => Some(json!({"kind": "being"})),
-        Author::Module { name } if name == PEER_MESSAGES => Some(json!({"kind": "being"})),
         Author::Module { name } if daimon_core::model::is_routine(name) => {
-            Some(json!({"kind": "heartbeat"}))
+            json!({"kind": "heartbeat"})
         }
-        _ => None,
+        _ => json!({"kind": "being"}),
     }
 }
 
@@ -424,40 +422,28 @@ fn for_others(obs: &Observation, home: &str) -> HashMap<TurnId, Value> {
             }
             ConsultationState::Open => None,
         };
-        brought.extend(returns.chain(last).map(|id| (id, c)));
+        brought.extend(returns.chain(last).chain([&c.request]).map(|id| (id, c)));
     }
     let whose = |id: &OriginalId| {
         if let Some(c) = brought.get(id) {
-            let theirs = c.goal_revision.is_none();
-            let of = || anothers(&c.effective_author).or_else(|| anothers(c.set_off_by.as_ref()?));
-            return theirs.then(of).flatten();
+            return Some((c.whose()?, None));
         }
-        let o = originals.get(id)?;
-        // On Matrix, a member of the tribe, whatever identifier it was kept under.
-        let mut who = match &o.author {
-            Author::Human { .. } if o.surface == Surface::Matrix => json!({"kind": "being"}),
-            author => anothers(author)?,
-        };
-        match &o.author {
-            // One that nobody waits for is no request.
-            Author::Session { .. } if o.obligation.is_none() => return None,
-            Author::Module { name } if name == PEER_MESSAGES => {
-                let mut wrote = peers(o, home).into_iter().map(|r| r.doc["author"].clone());
-                let first = wrote.next();
-                if let Some(one) = first.filter(|one| wrote.all(|a| a == *one)) {
-                    who["author"] = one;
-                }
-            }
-            _ => {}
-        }
-        Some(who)
+        let o = *originals.get(id)?;
+        let by = anothers(&o.author, o.surface, o.obligation.is_some())?;
+        Some((by, Some(o)))
     };
     let of = |t: &TurnView| {
-        let all: Option<Vec<_>> = t.originals.iter().map(whose).collect();
-        let mut all = all?;
-        // Somebody's request says more than the heartbeat that came with it.
-        let at = all.iter().position(|w| w["kind"] != "heartbeat");
-        (!all.is_empty()).then(|| all.swap_remove(at.unwrap_or(0)))
+        let (by, o) = whose_turn(t.originals.iter().map(whose))?;
+        let mut who = presented(&by);
+        let wrote = o.filter(|_| matches!(&by, Author::Module { name } if name == PEER_MESSAGES));
+        if let Some(o) = wrote {
+            let mut wrote = peers(o, home).into_iter().map(|r| r.doc["author"].clone());
+            let first = wrote.next();
+            if let Some(one) = first.filter(|one| wrote.all(|a| a == *one)) {
+                who["author"] = one;
+            }
+        }
+        Some(who)
     };
     let turns = obs.turns.iter().filter(|t| !t.continuation);
     turns.filter_map(|t| Some((t.id.clone(), of(t)?))).collect()
