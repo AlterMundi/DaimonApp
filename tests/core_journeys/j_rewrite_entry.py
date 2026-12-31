@@ -1598,9 +1598,10 @@ def app_settings(x):
     app = App(x)
 
     def told(text, start):
-        ident, topic = str(uuid.uuid4()), app.topic(x.rewrite)
+        ident, topic, known = str(uuid.uuid4()), app.topic(x.rewrite), len(app.answers())
         assert app.send(text, topic, ident)['phase'] == 'journaled', text
-        return wait(f'{text} is answered in the app', lambda: [t for t in app.answers() if start in t], 60)[-1]
+        # Its own answer, never that of the same command sent before.
+        return wait(f'{text} is answered in the app', lambda: [t for t in app.answers()[known:] if start in t], 60)[-1]
 
     def run_with(text):
         x.say(text)
