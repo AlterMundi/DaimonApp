@@ -1052,6 +1052,48 @@ time.sleep(30)
         self.assertEqual(spoken_parts['19'], ' 19. Queda pendiente el pago de mañana.')
         self.assertNotEqual(identities['18'], identities['19'])
 
+    def _parts_as_spoken(self, full_text):
+        """Every part of a complete reply as the reader gets it: the bounds of speech_part, the context of the reply."""
+        from dashboard.speech import speech_request
+        from scripts import speech_render
+        offset, raw, spoken, cuts = 0, '', [], []
+        while offset < len(full_text):
+            cuts.append(offset)
+            part = speech_part({'entry_binding': ['demo', 'whole'], 'id': 'stream:1', 'kind': 'session_message',
+                                'offset': offset, 'text': full_text[offset:], 'next_offset': None,
+                                'line_start': speech_render.opens_block(full_text, offset)}, 240)
+            raw += part['text']
+            _, fields, _ = speech_render.render_plan(str(self.local_binding), speech_request(part, 'es-AR'))
+            spoken.append(fields['text'])
+            offset += len(part['text'])
+        self.assertEqual(raw, full_text)
+        return ' '.join(' '.join(spoken).split()), cuts
+
+    def test_a_split_says_what_the_complete_reply_says_at_every_kind_of_line_break(self):
+        from scripts import speech_render
+        prefix = (
+            'Ya revisamos las filas del resumen de las cuentas y comprobamos los pagos con los responsables '
+            'de cada lugar y su documentación con los resultados anotados en el registro central del proyecto '
+            'y el total de unidades aprobadas finalmente es'
+        )
+        rest = 'Queda pendiente el pago de mañana.'
+        self.assertEqual(len(prefix), 238)
+        for join in ('\n', '\r\n', '\n  '):
+            for mark in ('18.', '19.', '18)'):
+                with self.subTest(join=join, mark=mark):
+                    text = prefix + join + mark + ' ' + rest
+                    said, cuts = self._parts_as_spoken(text)
+                    self.assertEqual(cuts, [0, 239 if join.startswith('\r') else 238])
+                    self.assertTrue(said.endswith('es ' + mark + ' ' + rest), said)
+                    self.assertEqual(said, ' '.join(speech_render.spoken_markdown(text, 'es-AR').split()))
+        # Lists of the complete reply stay lists, wherever the split falls.
+        for tail in ('\n\n18. ' + rest, '\n\n1. Primero.\n2. Segundo.', '\n1. Primero.\n2. Segundo.', '\n- Primero.\n- Segundo.'):
+            with self.subTest(tail=tail):
+                text = prefix + tail
+                said, cuts = self._parts_as_spoken(text)
+                self.assertGreater(len(cuts), 1)
+                self.assertEqual(said, ' '.join(speech_render.spoken_markdown(text, 'es-AR').split()))
+
     def test_real_markdown_list_across_240_split_still_projects_list_markers(self):
         from dashboard.speech import speech_request
         from scripts import speech_render

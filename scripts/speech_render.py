@@ -76,6 +76,29 @@ class RenderError(Exception):
     """Controlled error codes only; provider payloads and URLs never escape."""
 
 
+def _markdown():
+    from markdown_it import MarkdownIt
+    return MarkdownIt('default', {'html': False, 'linkify': False, 'typographer': False, 'maxNesting': 20})
+
+
+def opens_block(text, offset):
+    """Whether what is left of `text` at `offset` may be read as Markdown of its own.
+
+    The complete text decides, never the part: a line break does not end a
+    paragraph, and there "18. ..." is the text of a sentence, not a list.
+    """
+    if offset == 0:
+        return True
+    start = offset + len(text[offset:]) - len(text[offset:].lstrip())
+    line_begin = text.rfind('\n', 0, start) + 1
+    if line_begin < offset and text[line_begin:offset].strip():
+        return False                                    # the middle of a line
+    # The parser counts lines after it makes every line ending one LF.
+    line = len(re.findall(r'\r\n|\r|\n', text[:line_begin]))
+    return not any(token.map and token.map[0] < line < token.map[1]
+                   for token in _markdown().parse(text) if token.type in ('inline', 'fence', 'code_block'))
+
+
 def spoken_markdown(text, language, *, line_start=True):
     """Project source Markdown to speech, retaining labels and literal code.
 
@@ -84,9 +107,7 @@ def spoken_markdown(text, language, *, line_start=True):
     When `line_start` is False, the first non-empty line continues an existing
     line and must not open a synthetic Markdown block (list, quote, heading).
     """
-    from markdown_it import MarkdownIt
-    parser = MarkdownIt('default', {'html': False, 'linkify': False,
-                                    'typographer': False, 'maxNesting': 20})
+    parser = _markdown()
     link_word = 'enlace' if language.split('-')[0] == 'es' else 'link'
     def visible(tokens):
         out = []

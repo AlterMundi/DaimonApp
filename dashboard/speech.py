@@ -79,6 +79,9 @@ def speech_request(source, language="en-US"):
     request = {'scope':scope,'text':text}
     if source.get('offset', 0) > 0 and source.get('line_start') is not True:
         request['line_start'] = False
+        # Known to continue a paragraph: its line break is a space inside the sentence.
+        if source.get('line_start') is False and re.match(r'[ \t]*\r?\n', text):
+            request['text'] = ' ' + text.lstrip()
     return request
 
 
