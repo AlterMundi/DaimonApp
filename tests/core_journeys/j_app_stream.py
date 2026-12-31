@@ -83,8 +83,8 @@ S24. files, both ways: named with type, size and digest, and read by the event
      that names them, once their message is long settled too; not with another
      digest, by another event, nor for another person; gone, only the name and
      the size are left. The note of it for the model is not in the message.
-S25. an answer over the 4000 characters: its row keeps its size and says how
-     long the whole is, and the whole is read by its event.
+S25. an answer over the 4000 characters: its event has all its words and says
+     how many, and so does whoever asks for them by the event.
 S27. the same asked in the app with this topic selected: exactly the answer,
      before the Gateway shows it, whatever words it repeats.
 S28. what the being sends over Matrix (its signed echo, #1829): one row, whole
@@ -482,11 +482,11 @@ def cut_answer():
     with Gateway() as g, rig(g) as x:
         reply = long_answer(g, x)
         text = whole(g, reply)
-        assert len(reply['text']) == 4000 and LONG.strip() in text and text.startswith(reply['text']), len(text)
-        assert (reply['doc']['cut'], reply['doc']['chars']) == (True, len(text)) and 'whole' not in reply, reply
-        # The original has the same words: the same bound, and the same read.
+        assert len(text) > 4000 and LONG.strip() in text and reply['text'] == text, len(text)
+        assert reply['doc']['chars'] == len(text) and 'cut' not in reply['doc'] and 'whole' not in reply, reply
+        # The original has the same words: the same page, and the same read.
         original = next(e for e in g.mine() if e['kind'] == 'original')
-        assert original['doc']['cut'] and LONG in whole(g, original)
+        assert 'cut' not in original['doc'] and LONG in original['text'] and whole(g, original) == original['text'], original
         x.restart()
         time.sleep(3)
         assert whole(g, reply) == text
@@ -512,7 +512,7 @@ ECHO = '#Topic: ' * 500 + 'FINAL'
 def cut_answer_in_the_app():
     with Gateway() as g, rig(g) as x:
         event, text = asked_in_the_app(g, x, ECHO, 1)
-        assert text.count('FINAL') == 1 and event['doc']['cut'], event
+        assert text.count('FINAL') == 1 and event['text'] == text and 'cut' not in event['doc'], event
         assert whole(g, event) == text, whole(g, event)[-40:]
 
 
@@ -548,7 +548,7 @@ def beside_the_earlier_release():
         x.restart()
         third = long_answer(g, x, 4)
         assert noted in g.mine()
-        assert third['doc']['cut'] and whole(g, reply) == text, third
+        assert third['text'] == whole(g, third) and 'cut' not in third['doc'] and whole(g, reply) == text, third
         # What the earlier one cut is whole now too.
         assert LONG.strip() in whole(g, again)
         assert whole(g, app) == app_text and 'cut' not in app['doc'], app
@@ -1055,7 +1055,7 @@ def sent_to_others():
         long, short, same = 'a' * 4000, 'The short 2', 'The same 3'
         for text in (long + '1', short, same):
             commit(text)
-        wait('their rows', lambda: echoes()[-3:] == [long, short, same])
+        wait('their rows', lambda: echoes()[-3:] == [long + '1', short, same])
         assert owed() == ['1', '2', '3'], owed()
         x.entry.kill()
         x.entry.wait(10)
