@@ -20,6 +20,9 @@ A4. somebody else who writes through the app's door is not the paired person:
     is in the person's stream. The Gateway takes nothing of theirs at all.
 A5. a topic that a conversation asks for gets a number of this host, over every
     one that there is, and belongs to the new core.
+A11. that topic, born on the new core and with no thread of the engine before, is
+    one that the app can write to: it has a destination, and a message sent to
+    it, and one with a file, reach it once each and are answered there.
 A7. what the person says by voice is written down once, answered once and shown
     once.
 A8. an answer with a file: the file is there once, under its name, and the page
@@ -46,6 +49,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -306,6 +310,35 @@ def a_new_topic(x, general):
     report('A5 a topic the conversation asked for', {'topics': len(made), 'above the others': thread > 8, 'owner': owner['engine'],
                                                      'opener at work': bool(opens), 'written down for it': bool(named)},
            {'topics': 1, 'above the others': True, 'owner': 'new', 'opener at work': False, 'written down for it': True})
+    return f'100:{thread}'
+
+
+def written_to(x, key):
+    garden = x.entry(key, 'Garden')
+    listed = lambda: next((r for r in x.b.get('/api/gateway/v1/topics')['sessions'] if r['audio_key'] == key and r['destination']), None)
+    wait('the app can write to it', listed, 30)
+    row = listed()
+    with contextlib.closing(sqlite3.connect(f'file:{x.db}?mode=ro', uri=True)) as db:
+        native = db.execute('SELECT codex_thread_id FROM sessions WHERE chat_id=100 AND thread_id=?', (int(key.split(':')[1]),)).fetchone()
+    to = row['destination']
+    plain, _ = x.b.text('Water it [fixture:reply=A-watered]', to)
+    wait('it answers', lambda: x.answers('A-watered', key), 60)
+    data = b'the plan of the garden'
+    file = {'file_id': str(uuid.uuid4()), 'name': 'plan.txt', 'mime': 'text/plain', 'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
+    kept = x.b.client.post('/api/gateway/v1/files', content=data, headers={
+        **x.b.headers, 'content-type': 'application/octet-stream', 'x-file-reference': urllib.parse.quote(json.dumps(file), safe='')})
+    assert kept.status_code == 200, kept.text
+    filed, _ = x.b.text('Read it [fixture:reply=A-read]', to, files=[file])
+    x.b.text('Read it [fixture:reply=A-read]', to, original_id=filed, files=[file])  # sent again: the same one
+    wait('it answers that too', lambda: x.answers('A-read', key), 60)
+    time.sleep(1)
+    came = garden.observe()['originals']
+    report('A11 the app writes to a topic born on the new core', {
+        'thread of the engine before': native[0], 'plain': sum('Water it' in o['text'] for o in came),
+        'with a file': sum('Read it' in o['text'] for o in came), 'the file': sum(len(o['attachments']) for o in came if 'Read it' in o['text']),
+        'answers': [len(x.answers(a, key)) for a in ('A-watered', 'A-read')],
+        'done': [x.message(i, key).get('receipt') for i in (plain, filed)]},
+        {'thread of the engine before': None, 'plain': 1, 'with a file': 1, 'the file': 1, 'answers': [1, 1], 'done': ['done', 'done']})
 
 
 def spoken(x, general):
@@ -360,7 +393,8 @@ def all_paused(x, general, topic):
     report('A9 everything is paused from the app', {
         'refused to another door': 'own person' in (refusal or ''), 'pauses before': before,
         'orders told': len(x.answers('I am stopping')), 'outcomes told': came()},
-        {'refused to another door': True, 'pauses before': 0, 'orders told': 1, 'outcomes told': ['2 stopped']})
+        {'refused to another door': True, 'pauses before': 0, 'orders told': 1,
+         'outcomes told': ['3 stopped']})  # the general, the topic and the one born in A5, that A11 wrote to
 
 
 def begins_a_move(x):
@@ -399,7 +433,7 @@ def main():
             stopped(x, general, topic)
             restarted(x, general)
             somebody_else(x, general)
-            a_new_topic(x, general)
+            written_to(x, a_new_topic(x, general))
             spoken(x, general)
             with_a_file(x, general)
             all_paused(x, general, topic)

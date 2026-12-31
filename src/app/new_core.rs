@@ -629,6 +629,81 @@ pub(super) fn say_asleep(app: &App, k: SessionKey, client: &str, at: Option<Sess
     }
 }
 
+/// Says in the app, once per message, that what they wrote for `k` waits, and how
+/// to withdraw it: something holds it for now, or (`known` false) something that
+/// its delivery needs could not be read yet.
+pub(super) fn say_waits(app: &App, k: SessionKey, client: &str, at: SessionKey, known: bool) {
+    let text = match (super::silence::spanish(&app.shared), known) {
+        (true, true) => {
+            "Tu mensaje está guardado y espera: esta conversación está frenada por ahora. Sale solo cuando se libere. No hace falta reenviarlo. Si ya no querés que salga, escribí /cancel acá."
+        }
+        (true, false) => {
+            "Tu mensaje está guardado y espera: todavía no pude leer todo lo que hace falta para entregarlo. Vuelvo a mirar y sale solo. No hace falta reenviarlo. Si ya no querés que salga, escribí /cancel acá."
+        }
+        (false, true) => {
+            "Your message is saved and waits: this conversation is held for now. It goes by itself when that ends. You need not send it again. If you no longer want it to go, write /cancel here."
+        }
+        (false, false) => {
+            "Your message is saved and waits: I could not read yet everything that its delivery needs. I look again, and it goes by itself. You need not send it again. If you no longer want it to go, write /cancel here."
+        }
+    };
+    let said = answer_at(
+        app,
+        &format!("waits-{client}"),
+        &crate::engine_flag::key(k),
+        Some(&format!("{}:{}", at.chat_id, at.thread_id)),
+        Some(client),
+        text.to_owned(),
+    );
+    if let Err(error) = said {
+        tracing::warn!("Could not say that a message waits: {error:#}");
+    }
+}
+
+/// `/cancel` in the app: what they wrote and still waits here goes nowhere (to
+/// `only`, if they selected a conversation). Answered once per `client`.
+pub(super) fn withdraw_waiting(
+    app: &App,
+    human: i64,
+    only: Option<SessionKey>,
+    entry: SessionKey,
+    client: &str,
+) -> Result<()> {
+    let id = format!("withdrawn-{client}");
+    if said_in_app(app, entry, &id)? {
+        return Ok(());
+    }
+    let withdrawn = app
+        .shared
+        .store
+        .conversation_choices_withdrawn(human, only)?;
+    let spanish = super::silence::spanish(&app.shared);
+    let mut text = match (spanish, withdrawn.is_empty(), only) {
+        (true, true, None) => "No hay ningún mensaje tuyo esperando para salir.",
+        (true, true, Some(_)) => {
+            "No hay ningún mensaje tuyo a esta conversación esperando para salir."
+        }
+        (true, false, _) => "Retirado, no va a salir:",
+        (false, true, None) => "No message of yours is waiting to go.",
+        (false, true, Some(_)) => "No message of yours to this conversation is waiting to go.",
+        (false, false, _) => "Withdrawn, it will not go:",
+    }
+    .to_owned();
+    for words in &withdrawn {
+        let short: String = words.chars().take(120).collect();
+        let more = if short.len() < words.len() { "…" } else { "" };
+        text.push_str(&format!("\n«{short}{more}»"));
+    }
+    answer_at(
+        app,
+        &id,
+        &crate::engine_flag::key(entry),
+        None,
+        Some(client),
+        text,
+    )
+}
+
 /// Says something of this Gateway's own, about `k`, where its person is: in the
 /// conversation's place in Telegram, or, without Telegram, in the app's general,
 /// once per `id`.

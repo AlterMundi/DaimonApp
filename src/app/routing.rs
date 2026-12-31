@@ -2248,23 +2248,37 @@ pub(super) fn dispatch_admission_allowed(
     i: &Instruction,
     local_started: bool,
 ) -> Result<bool> {
-    admission_checked(shared, i, local_started, false)
+    admission_checked(shared, i, local_started, false, false)
 }
 
 /// The worker's check of the root it is about to run. A refusal retires that
 /// root's attempt alone: the inputs that queued behind it stay in its run for
 /// the end-of-turn pass that follows, each checked against its own admission.
 pub(super) fn worker_dispatch_allowed(shared: &Arc<AppShared>, i: &Instruction) -> Result<bool> {
-    admission_checked(shared, i, false, true)
+    admission_checked(shared, i, false, true, false)
 }
 
+/// `decided`: whether the conversation that its person chose is still that one
+/// was decided in this same act, and is not asked twice; whether this engine can
+/// hand the message over still is.
 fn admission_checked(
     shared: &Arc<AppShared>,
     i: &Instruction,
     local_started: bool,
     own_attempt_only: bool,
+    decided: bool,
 ) -> Result<bool> {
     let current = shared.store.stop_admission_epoch(i.target)?;
+    let pinned = if decided {
+        let can = shared
+            .store
+            .conversation_choice_deliverable(i.human_id, &i.id);
+        can.is_ok()
+    } else {
+        shared
+            .store
+            .conversation_pin_dispatch_allowed(i.human_id, &i.id)?
+    };
     let cfg = profile(shared)?;
     let route = cfg
         .portable_route(i.target)
@@ -2280,9 +2294,7 @@ fn admission_checked(
         && shared.store.interaction_source(&i.id, i.human_id)?.channel == "local-session-result";
     if (route != selected && !general_return)
         || (!local_started && !shared.store.interaction_target_execution_allowed(i)?)
-        || !shared
-            .store
-            .conversation_pin_dispatch_allowed(i.human_id, &i.id)?
+        || !pinned
         || i.admission_epoch.as_deref() != Some(current.as_str())
         || !shared
             .store
@@ -2703,17 +2715,55 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
     // the journal (`interaction_back_from_journal`).
     let flag = &app.shared.engine_flag;
     let asleep = flag.asleep(i.target)?;
+    let mut decided = false;
     if request.is_none() && flag.enabled() {
         let source = app.shared.store.interaction_source(&i.id, human)?;
         let of_app = source.channel == "conversation" && source.origin.message_id.is_none();
+        // Whether the conversation they chose is still that one is decided here
+        // once, before any move and any admission. If it is proven that it is
+        // not, the message goes to none, and its card shows it. If a Stop or a
+        // maintenance holds it, or anything could not be read, it stays queued,
+        // they are told, and it comes here again when that ends
+        // (`release_waiting_choices`), unless they withdraw it. What the journal
+        // already has goes on, and begins no move for a changed one.
+        let dedup = format!("instruction:{}", i.id);
+        let mut same = true;
+        if of_app {
+            use crate::store::ChoiceDecision as Choice;
+            let given = || Ok(flag.admitted(&dedup)?.is_some());
+            let store = &app.shared.store;
+            match store.conversation_choice_decide(human, &i.id, i.target, &given)? {
+                Choice::Goes { same: is } => same = is,
+                Choice::Settled(proof) => {
+                    if let Some(proof) = proof {
+                        tracing::info!(instruction = %i.id, "Message for a chosen conversation cancelled: {proof}");
+                    }
+                    return Ok(());
+                }
+                Choice::Waits(unread) => {
+                    if let Some(error) = &unread {
+                        tracing::warn!(instruction = %i.id, "Where a message goes is not known yet: {error:#}");
+                    }
+                    let at = SessionKey::new(source.origin.chat_id, Some(source.origin.thread_id));
+                    super::new_core::say_waits(
+                        app,
+                        i.target,
+                        &source.event_id,
+                        at,
+                        unread.is_none(),
+                    );
+                    return Ok(());
+                }
+            }
+            decided = same;
+        }
         // It is the message that moves its topic, as one of Telegram is: from
         // here on it waits in the journal with the move.
-        if of_app && !source.text.trim_start().starts_with('/') {
+        if of_app && same && !source.text.trim_start().starts_with('/') {
             super::telegram_ingress::moves_from_app(app, i.target, human)?;
         }
         if of_app && (asleep || flag.foreign(i.target)? || flag.handover_in_progress(i.target)?) {
             let entry = SessionKey::new(source.origin.chat_id, Some(source.origin.thread_id));
-            let dedup = format!("instruction:{}", i.id);
             // Its files go with it, as with a message to the general.
             let (files, visual) = app
                 .shared
@@ -2749,6 +2799,11 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
     if app.shared.engine_flag.foreign(i.target)?
         && (request.is_none() || (door.is_none() && !app.shared.engine_flag.cross_engine()))
     {
+        // It went to the other engine just after it was decided that it is the one
+        // they chose: that proves no change, so it is decided again.
+        if decided {
+            return app.shared.store.conversation_choice_waits(&i.id, human);
+        }
         tracing::info!(instruction = %i.id, "Routed instruction to a topic on the new engine cancelled before admission");
         app.shared
             .store
@@ -2838,7 +2893,7 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
     };
     app.shared.store.interaction_bind_epoch(id, human, &epoch)?;
     i.admission_epoch = Some(epoch);
-    if !dispatch_allowed(&app.shared, &i)? {
+    if !admission_checked(&app.shared, &i, false, false, decided)? {
         return Ok(());
     }
     if rollout_paused(&app.shared, &i)? {
