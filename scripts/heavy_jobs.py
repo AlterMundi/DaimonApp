@@ -64,7 +64,8 @@ class Lane:
         job, _, part = name.partition('/')
         self.job = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())['jobs'][job]
         self.temp = Path(tempfile.mkdtemp(prefix='l-', dir='/tmp'))   # short: the tests make sockets below it
-        self.names = {'matrix.part': part, 'runner.temp': str(self.temp), 'github.sha': git('rev-parse', 'HEAD'),
+        # `battery`: ci.yml leaves the long steps out of a draft; a run here has them, or they would not run and nobody would say so.
+        self.names = {'needs.scope.outputs.battery': 'full', 'matrix.part': part, 'runner.temp': str(self.temp), 'github.sha': git('rev-parse', 'HEAD'),
                       'github.event.before': git('ls-remote', PUBLIC, 'refs/heads/master').split()[0]}
         self.names |= {f'env.{k}': str(v) for k, v in self.job.get('env', {}).items()}
         self.failed = 0
