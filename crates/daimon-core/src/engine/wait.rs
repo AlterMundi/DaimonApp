@@ -128,6 +128,9 @@ pub enum Watch {
         path: String,
         /// When the wait began.
         since: Timestamp,
+        /// It marks a worker's end: an empty one made just now is about to be
+        /// written its exit code, so it is not the end yet.
+        filling: bool,
     },
 }
 
@@ -669,6 +672,16 @@ impl Core {
         (wait.deadline).is_some_and(|at| self.due(conversation, wait.since, at))
     }
 
+    /// Whether a wait is the one of a held request, not of a worker.
+    fn holds_a_request(&self, waiter: &Waiter) -> bool {
+        let Waiter::Commission(cid) = waiter else {
+            return false;
+        };
+        (self.state.consultations.get(cid))
+            .and_then(|c| c.commission.as_ref())
+            .is_some_and(|m| m.held.is_some())
+    }
+
     /// What a wait needs now: the one reading of every wait. Whether it
     /// expired is decided once, by whoever looks at it.
     fn step(&self, conversation: &ConversationId, at: (&Waiter, bool), wait: &Wait) -> Step {
@@ -711,6 +724,8 @@ impl Core {
                     } else {
                         wait.since
                     },
+                    // A held request asks only that its file is there.
+                    filling: wait.existing && !self.holds_a_request(waiter),
                 },
                 _ => continue,
             };
@@ -1181,7 +1196,11 @@ pub fn look(watch: &Watch, cancel: &AtomicBool) -> Result<Option<String>, String
     }
     match watch {
         Watch::Unit { unit, user } => look_unit(unit, *user, cancel),
-        Watch::File { path, since } => look_file(path, *since),
+        Watch::File {
+            path,
+            since,
+            filling,
+        } => look_file(path, *since, *filling),
     }
 }
 
@@ -1279,7 +1298,7 @@ fn unit_held(unit: &str, text: &str) -> Option<String> {
 const CODE_BYTES: u64 = 64;
 const FILLING_MS: u64 = 5_000;
 
-fn look_file(path: &str, since: Timestamp) -> Result<Option<String>, String> {
+fn look_file(path: &str, since: Timestamp, filling: bool) -> Result<Option<String>, String> {
     let meta = match std::fs::metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1295,8 +1314,7 @@ fn look_file(path: &str, since: Timestamp) -> Result<Option<String>, String> {
         return Ok(None);
     }
     // `echo $? > file` makes it first and writes it after.
-    let worker = since == Timestamp(0);
-    if worker && meta.len() == 0 && modified.saturating_add(FILLING_MS) > Timestamp::now().0 {
+    if filling && meta.len() == 0 && modified.saturating_add(FILLING_MS) > Timestamp::now().0 {
         return Ok(None);
     }
     let code = exit_code(path, &meta).map_or_else(String::new, |c| format!(", exit code {c}"));
@@ -1376,6 +1394,7 @@ mod tests {
         let watch = Watch::File {
             path: path.clone(),
             since: Timestamp(0),
+            filling: true,
         };
         // Made and not written yet: not the end.
         std::fs::write(&path, "")?;
@@ -1401,6 +1420,7 @@ mod tests {
         let watch = Watch::File {
             path: path.clone(),
             since,
+            filling: false,
         };
         assert_eq!(look(&watch, &go), Ok(None));
         std::fs::write(&path, "x")?;
@@ -1409,6 +1429,7 @@ mod tests {
         let later = Watch::File {
             path,
             since: since.plus(60_000),
+            filling: false,
         };
         assert_eq!(look(&later, &go), Ok(None));
         // A cancelled check reports nothing held.
