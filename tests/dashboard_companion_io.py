@@ -1080,6 +1080,58 @@ class Companion(unittest.TestCase):
         self.assertEqual(self.client.get('/api/state',headers=self.headers).status_code,403)
         self.assertEqual(len(self.speech.calls),0)
 
+    def test_one_enrolled_until_removed_has_no_end_and_removal_cuts_it(self):
+        output=self.root/'lasting.json'
+        receipt=self.grants.enroll('Another host',output,None,artifact_access=True,workspace_access=True)
+        ident=receipt['grant_id'];record=self.root/'grants'/(ident+'.json')
+        self.assertIsNone(receipt['expires']);self.assertIsNone(read_json(record)['expires'])
+        self.assertEqual(read_json(output)['expires'],0,'A client reads a number')
+        self.headers={**self.headers,'authorization':read_json(output)['authorization'],
+                      'x-dashboard-csrf':read_json(output)['csrf']}
+        later=time.time()+365*86400
+        with patch('dashboard.companion.time.time',return_value=later):
+            self.assertEqual(self.client.get('/api/interaction',headers=self.headers).status_code,200)
+            old=self.receipt['grant_id']
+            self.assertFalse(self.grants.alive(read_json(self.root/'grants'/(old+'.json'))))
+        # What the owner changes in it leaves it without an end, and there is nothing to renew.
+        self.grants.artifacts(ident,False);self.grants.workspace(ident,False);self.grants.coordination(ident,True)
+        self.assertIsNone(read_json(record)['expires'])
+        with self.assertRaises(ValueError):self.grants.renew(ident,86400)
+        # Nor does a changed receiving profile take it away, as it does the other.
+        selected=self.provider.binding_bytes;self.provider.binding_bytes=b'a profile after an update'
+        self.assertEqual(self.client.get('/api/interaction',headers=self.headers).status_code,200)
+        self.assertFalse(self.grants.alive({**read_json(self.record),'expires':int(time.time())+60}))
+        self.provider.binding_bytes=selected
+        lasting=read_json(record)
+        # But it is of this person and address, and a grant with an end cannot pass for one.
+        self.assertFalse(self.grants.alive({**read_json(self.record),'expires':None}))
+        self.assertFalse(self.grants.alive({**lasting,'expires':int(time.time())+60}))
+        with patch.dict(self.config,{'origin':'https://elsewhere.example.test'}):
+            self.assertFalse(self.grants.alive(lasting))
+        # The same number given to another person is another person, with a Home or without it.
+        for selected in ({'human_ref':'human:somebody-else'},{'human_ref':'human:somebody-else','enabled':False}):
+            with patch.dict(self.config,{'shared_auth':selected}):
+                self.assertFalse(self.grants.alive(lasting))
+        with patch.dict(self.config,{'shared_auth':{'human_ref':'human:telegram:'+str(self.provider.human)}}):
+            self.assertTrue(self.grants.alive(lasting),'The same one, named')
+        self.provider.allowed=False;self.assertFalse(self.grants.alive(lasting));self.provider.allowed=True
+        self.assertTrue(self.grants.alive(lasting))
+        # Only that: no end said, another scope, or anything that is not a time gives nothing.
+        for change in ({'expires':False},{'expires':0},{'expires':'never'},{'scope':'monitor_readonly'},
+                       {'authority':'changed'},{'human':101},{'kind':'app'}):
+            self.assertFalse(self.grants.alive({**lasting,**change}),change)
+        self.assertFalse(self.grants.alive({k:v for k,v in lasting.items() if k!='expires'}))
+        with self.assertRaises(ValueError):
+            self.grants.enroll('Monitor',self.root/'monitor.json',None,scope='monitor_readonly')
+        # A request that is being served when it is removed gives nothing either.
+        self.speech.hold=True
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            pending=pool.submit(self.audio)
+            self.assertTrue(self.speech.entered.wait(timeout=4))
+            self.grants.revoke(ident)
+            self.speech.release.set();self.assertEqual(pending.result(timeout=8).status_code,401)
+        self.assertEqual(self.client.get('/api/interaction',headers=self.headers).status_code,401)
+
     def test_renewal_refuses_changed_authority_scope_owner_and_revoked_grants(self):
         original=read_json(self.record)
         for change in ({'authority':'changed'},{'scope':'monitor_readonly'},
