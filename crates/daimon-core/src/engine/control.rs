@@ -2911,8 +2911,15 @@ impl Core {
     }
 
     /// One move at a time: of two, the answer to one would leave it unknown
-    /// where the session is.
+    /// where the session is. None is asked of a worker that is to be replaced:
+    /// with no answer to it, that one would count as moving and never be ended.
     pub(crate) fn moved_before(&self, sid: &SessionId) -> Result<(), CoreError> {
+        if self.starts_again(sid) {
+            return Err(CoreError::Rejected(
+                "its harness must start again first, which it does by itself once it is at rest and the conversation is not stopped: nothing was moved; ask again then"
+                    .into(),
+            ));
+        }
         match self.moving(sid) {
             Some(to) => Err(CoreError::Rejected(format!(
                 "its harness was asked to move to {to} and has not answered yet: nothing was moved; ask again once it has"

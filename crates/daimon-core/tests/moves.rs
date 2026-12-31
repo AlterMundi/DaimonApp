@@ -598,6 +598,49 @@ fn a_project_is_given_no_turn_away_from_its_parent() {
     w.rest();
 }
 
+/// Found by the random orders below: a move whose answer never came, asked
+/// again after the turn of a person's message was withdrawn for it, and again
+/// with no answer. The message is served all the same.
+#[test]
+fn what_a_person_wrote_between_two_moves_with_no_answer_is_served() {
+    let (done, silent) = (Op::Does(0, Move::Done), Op::Does(0, Move::Silent(false)));
+    let input = [Op::Moves(0), silent, Op::Says, done, Op::Moves(0), done];
+    whatever_happens(&[&input[..], &[silent]].concat());
+    // The same with time to pass before the second one.
+    whatever_happens(
+        &[
+            &input[..4],
+            &[Op::Waits(20_000), Op::Moves(0), done, silent],
+        ]
+        .concat(),
+    );
+}
+
+/// The second move is refused in words, leaves nothing behind that waits, and
+/// is taken once the harness started again.
+#[test]
+fn a_move_asked_of_a_harness_that_starts_again_is_refused_and_taken_after() {
+    let mut w = World::new(false);
+    for op in [
+        Op::Moves(1),
+        Op::Does(0, Move::Silent(false)),
+        Op::Says,
+        Op::Does(0, Move::Done),
+    ] {
+        w.step(op);
+    }
+    let refused = w.s.core.check_relocate(&c("p")).unwrap_err().to_string();
+    assert!(refused.contains("start again first"), "{refused}");
+    let t = w.s.t();
+    assert!(w.s.core.relocate(t, &c("p"), PLACES[1].into()).is_err());
+    assert_eq!(w.s.obs().conversations[0].relocating_to, None);
+    w.rest();
+    w.s.core.check_relocate(&c("p")).unwrap();
+    w.step(Op::Moves(1));
+    w.rest();
+    assert_eq!(w.s.obs().conversations[0].workspace, PLACES[1]);
+}
+
 fn op() -> impl Strategy<Value = Op> {
     let how = prop_oneof![
         3 => Just(Move::Done),

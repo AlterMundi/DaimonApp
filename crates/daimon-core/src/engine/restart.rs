@@ -117,6 +117,13 @@ impl Core {
     /// A session that is shut, and whose worker once opened it, opens again
     /// with another, once this one may be ended.
     pub(crate) fn restart_shut(&mut self, id: &ConversationId, sid: &SessionId) {
+        if self.starts_again(sid) && self.link(sid).leaving().is_none() && !self.stopped(id) {
+            self.restart_first(id, sid);
+        }
+    }
+
+    /// Whether the session is shut and still has the worker that once opened it.
+    pub(crate) fn starts_again(&self, sid: &SessionId) -> bool {
         let shut = (self.state.sessions.get(sid)).is_some_and(|s| {
             matches!(
                 &s.state,
@@ -125,10 +132,7 @@ impl Core {
                 }
             )
         });
-        let link = self.link(sid);
-        if shut && link.opened && link.leaving().is_none() && !self.stopped(id) {
-            self.restart_first(id, sid);
-        }
+        shut && self.link(sid).opened
     }
 
     /// What the core itself knows to run, in words for a person: a turn, or a
