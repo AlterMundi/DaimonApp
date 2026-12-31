@@ -377,8 +377,10 @@ impl Client {
         }
         let next = response.headers().get("x-presentation-next-offset");
         let next = next.and_then(|n| n.to_str().ok()?.parse().ok());
+        let voice = response.headers().get("x-speech-provider");
+        let voice = voice.and_then(|v| Some(v.to_str().ok()?.to_owned()));
         let audio = response.bytes().await.map_err(lost)?.to_vec();
-        Ok(Spoken { audio, next })
+        Ok(Spoken { audio, next, voice })
     }
 
     /// `original.receipt`: where one original stands.
@@ -431,6 +433,8 @@ pub struct Spoken {
     pub audio: Vec<u8>,
     /// Where the next part starts. None: this was the last.
     pub next: Option<u64>,
+    /// Who read it, as the Gateway names them.
+    pub voice: Option<String>,
 }
 
 impl fmt::Debug for Spoken {
@@ -438,6 +442,7 @@ impl fmt::Debug for Spoken {
         f.debug_struct("Spoken")
             .field("bytes", &self.audio.len())
             .field("next", &self.next)
+            .field("voice", &self.voice)
             .finish()
     }
 }
