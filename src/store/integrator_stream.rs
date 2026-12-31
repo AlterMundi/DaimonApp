@@ -1209,7 +1209,7 @@ mod tests {
             ("empty", Some(&json!([]))),
             ("none", None),
         ] {
-            let mut doc = json!({"text":"look","reply":{"source":"session:9"}});
+            let mut doc = json!({"text":"look","reply":{"source":"session:9","revision":""}});
             if let Some(files) = files {
                 doc["files"] = files.clone();
                 doc["client"] = json!({"surface":"daimonapp","device":"phone"});
