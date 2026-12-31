@@ -5,7 +5,7 @@ per-body verification and an alert while a body is behind or failing.
 Host configuration ([fleet] in daimon-deploy.toml, never in the repository):
 
     [fleet]
-    auto = true                     # gateway deploy starts the fleet unit after "serving"
+    auto = true                     # gateway deploy starts the fleet unit after "serving"; what it does is its command
     unit = "daimon-deploy-fleet.service"
     state_dir = "~/.local/state/daimon-deploy/fleet"
     alerts = "~/.config/compaii-telegram/goal-recovery-alerts.json"   # existing producer binding
@@ -19,9 +19,10 @@ Host configuration ([fleet] in daimon-deploy.toml, never in the repository):
     gateway_unit = "daimon-onboarding-telegram"
     ...                                                           # see fleet_body.py load_spec
 
-'fleet check' (the timer and the post-deploy trigger) reads every body, updates
-each body behind the serving tag in configuration order, verifies it and
-publishes or resolves its alert. A body whose update failed for a tag (rolled
+'fleet check' reads every body (or those of --body) and publishes or resolves its
+alert; it never changes a body. 'fleet update' is the pass that changes them: it
+updates each body behind the serving tag in configuration order and verifies it,
+and with --dry-run it only says what it would do. A body whose update failed for a tag (rolled
 back, rollback failed, preparation failed) halts automatic updates of that tag
 for the rest of the fleet until an operator runs 'fleet update --body NAME';
 a busy body (non-terminal turns) is deferred to the next run.
@@ -248,11 +249,13 @@ class Fleet:
             return {"reachable": False, "error": (err or out).strip()[-300:] or f"exit {code}"}
         return {"reachable": code == 0 and bool(value.get("tag")), **value}
 
-    def status(self):
+    def status(self, only=None):
         target = self.target()
         state = self.state()
         out = {"target": target, "bodies": {}}
         for body in self.bodies:
+            if only and body["name"] not in only:
+                continue
             seen = self.observe(body)
             last = state["bodies"].get(body["name"], {})
             out["bodies"][body["name"]] = {"serving": seen.get("tag"), "app": seen.get("app_tag"),
@@ -285,8 +288,10 @@ class Fleet:
         _write_json(self.state_dir / "receipts" / tag / f"{body['name']}.json", receipt)
         return receipt
 
-    def run(self, only=None, force=False, update=True):
-        """One pass: update behind bodies in order, then alerts. Returns the per-body result."""
+    def run(self, only=None, force=False, update=True, dry_run=False):
+        """One pass: update behind bodies in order, then alerts. Returns the per-body result.
+        With update=False no body is changed; with dry_run nothing is, here or there, and
+        each body that would be updated says so."""
         target = self.target()
         state = self.state()
         result = {"target": target, "bodies": {}}
@@ -312,8 +317,6 @@ class Fleet:
                 entry["reason"] = seen.get("error")
             elif not behind:
                 entry["outcome"] = "current"
-            elif not update:
-                entry["outcome"] = "behind"
             elif body.get("hold") and not (force and only):
                 # Operator hold: never updated automatically; its lag stays alerted.
                 entry["outcome"] = "held"
@@ -323,6 +326,10 @@ class Fleet:
             elif halted and not (force and only):
                 entry["outcome"] = "halted"
                 entry["reason"] = f"automatic updates of {target['tag']} halted after {halted} failed"
+            elif dry_run and update:
+                entry["outcome"] = "would_update"
+            elif not update:
+                entry["outcome"] = "behind"
             else:
                 receipt = self.update_body(body, target)
                 entry.update(outcome=receipt.get("outcome"), reason=receipt.get("reason"),
@@ -339,6 +346,8 @@ class Fleet:
                 if any((after.get("drift") or {}).values()):
                     entry["drift"] = after["drift"]
             result["bodies"][name] = entry
+        if dry_run:
+            return {**result, "dry_run": True}
         self.save(state)
         result["alerts"] = self.alerts(target, result["bodies"])
         return result

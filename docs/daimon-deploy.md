@@ -292,23 +292,34 @@ Gateway on every smoke run (see [docs/parity-soak.md](parity-soak.md)).
 
 ## Fleet propagation
 
-Every release the pool host serves reaches every fleet body (Nicolás, 2026-12-13).
+Every release the pool host serves is meant for every fleet body (Nicolás, 2026-12-13).
+A body gets it when `fleet update` runs, by hand or from a unit; serving it here is not
+yet having it there.
 `daimon-deploy fleet` reads `[fleet]` and its `[[fleet.bodies]]` from the host
 configuration: one entry per body with its maintenance route (`command`, a prefix
 that runs a command as root inside the body, optionally through `ssh`), its units,
 journal, backups and per-body checks. Placement and routes come from the
 infrastructure capability map and resource records, never from a historical label.
 
-- `fleet status`: read-only; the tag each body serves (Gateway binary and App
-  working directory) against the pool host's serving tag.
-- `fleet check`: one pass. Each body behind the serving tag is updated in
-  configuration order, then verified. Runs from `daimon-deploy-fleet.service`
-  (a oneshot of the current release's `daimon_deploy.py fleet check`), which a
-  timer starts periodically and `gateway deploy` starts right after `serving`
-  when `[fleet] auto = true`. Updates wait for a verified pool-host canary of
-  that tag (`require_canary`, default true).
-- `fleet update [--body NAME] [--force]`: the same pass, limited to bodies;
-  `--force` retries a body whose update of this tag failed.
+- `fleet status [--body NAME]`: read-only; the tag each body serves (Gateway binary
+  and App working directory) against the pool host's serving tag.
+- `fleet check [--body NAME]`: reads each body, says which are behind, held or failed,
+  and opens or resolves their alerts. It never changes a body.
+- `fleet update [--body NAME] [--force] [--dry-run]`: the one that changes them. Each
+  body behind the serving tag, or only the named ones, is updated in configuration
+  order, then verified. Updates wait for a verified pool-host canary of that tag
+  (`require_canary`, default true). `--force`, with `--body`, retries a body whose
+  update of this tag failed. `--dry-run` only observes: `would_update` names what the
+  same command would change, and no alert or state is written. What it installs is
+  always the release that the pool host serves (`target` in `fleet status`): `--tag` is
+  refused.
+- `[fleet] auto = true` makes `gateway deploy` start `daimon-deploy-fleet.service` (or
+  the unit that `unit` names) right after `serving`, and a timer may start it
+  periodically. That does not by itself update a body: the unit does what its command
+  says. One that runs `fleet check` only looks and alerts, although it updated until
+  #2116; bodies are updated only where the operator chose `fleet update` for it.
+- An option that a command does not read is refused before anything is done, in every
+  component, and so is a body that the configuration does not name.
 - Drift: `fleet status` and `fleet check` also report what a fleet update does not
   carry: live configuration naming another release, hand-installed copies of files
   the serving release ships, and console adapter links off the serving release
