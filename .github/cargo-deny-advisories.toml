@@ -1,0 +1,53 @@
+# RustSec advisory gate for the whole workspace, including the production
+# engine (the `telecodex` root crate) that the core-dependencies job in
+# ci.yml excludes. Only `cargo deny check advisories` reads this file; the
+# licence, ban and source policy stays in /deny.toml.
+# Run: cargo deny --workspace --all-features --config .github/cargo-deny-advisories.toml check advisories
+#
+# Workflow: .github/workflows/dependency-advisories.yml (push, pull request,
+# daily schedule). A new advisory fails the job. Fix it by upgrading the
+# crate. Add an ignore only if no upgrade is possible yet, and give it a
+# dated comment and a reason.
+
+[graph]
+all-features = true
+
+[advisories]
+# Matches /deny.toml: an unmaintained direct dependency fails the check, but
+# one that comes in only transitively does not.
+unmaintained = "workspace"
+yanked = "warn"
+# Baseline added 2026-12-13 (Record: cg-bc92484a). The gate starts green and
+# only new advisories fail it. Each entry below was already in Cargo.lock on
+# master at 5a765687. Every one except chrono has a patched release, and
+# `cargo update -p <crate>` fixes it. The upgrade needs the full Rust
+# qualification, so it ships in its own pull request. Remove each entry when
+# Cargo.lock moves past it. Review these by 2027-01-13.
+ignore = [
+    { id = "RUSTSEC-2026-0049", reason = "vulnerability: rustls-webpki 0.103.9, CRLs not considered authoritative by Distribution Point due to faulty matching logic; fixed in >=0.103.10" },
+    { id = "RUSTSEC-2026-0067", reason = "vulnerability: tar 0.4.44, unpack_in can chmod arbitrary directories by following symlinks; fixed in >=0.4.45" },
+    { id = "RUSTSEC-2026-0068", reason = "vulnerability: tar 0.4.44, tar-rs incorrectly ignores PAX size headers if header size is nonzero; fixed in >=0.4.45" },
+    { id = "RUSTSEC-2026-0098", reason = "vulnerability: rustls-webpki 0.103.9, Name constraints for URI names were incorrectly accepted; fixed in >=0.103.12, <0.104.0-alpha.1 OR >=0.104.0-alpha.6" },
+    { id = "RUSTSEC-2026-0099", reason = "vulnerability: rustls-webpki 0.103.9, Name constraints were accepted for certificates asserting a wildcard name; fixed in >=0.103.12, <0.104.0-alpha.1 OR >=0.104.0-alpha.6" },
+    { id = "RUSTSEC-2026-0104", reason = "vulnerability: rustls-webpki 0.103.9, Reachable panic in certificate revocation list parsing; fixed in >=0.103.13, <0.104.0-alpha.1 OR >=0.104.0-alpha.7" },
+    { id = "RUSTSEC-2026-0190", reason = "unsound: anyhow 1.0.102, Unsoundness in Error::downcast_mut(); fixed in >=1.0.103" },
+    { id = "RUSTSEC-2026-0258", reason = "vulnerability: h2 0.4.13, h2 unbounded empty DATA frames; fixed in >=0.4.16" },
+    { id = "RUSTSEC-2026-0285", reason = "vulnerability: rustls 0.23.37, TLS 1.3 handshake messages incorrectly accepted across encryption level boundaries; fixed in >=0.23.45" },
+    { id = "RUSTSEC-2026-0346", reason = "vulnerability: rustls 0.23.37, Debug impls for client session values expose TLS secrets; fixed in >=0.23.46" },
+    { id = "RUSTSEC-2026-0348", reason = "vulnerability: rustls 0.23.37, Brotli certificate decompression can allocate up to 1 GiB before authentication; fixed in >=0.23.46" },
+    { id = "RUSTSEC-2026-0349", reason = "vulnerability: rustls 0.23.37, Unauthenticated ServerHello can downgrade later connections to classical key exchange; fixed in >=0.23.46" },
+    { id = "RUSTSEC-2026-0381", reason = "vulnerability: webpki-roots 1.0.6, Bundled root certificates allow trust in distrusted emSign intermediates; fixed in >=1.0.10" },
+    { id = "RUSTSEC-2026-0382", reason = "vulnerability: rustls-webpki 0.103.9, Certificate verification may accept distrusted intermediates; fixed in >=0.103.16, <0.104.0-alpha.1 OR >=0.104.0-alpha.8" },
+    { id = "RUSTSEC-2026-0383", reason = "vulnerability: webpki-root-certs 1.0.6, Bundled root certificates allow trust in distrusted emSign intermediates; fixed in >=1.0.10" },
+    { id = "RUSTSEC-2026-0386", reason = "unsound: tokio 1.50.0, AsyncFd::new and related constructors violate I/O safety; fixed in >=1.51.6, <1.52.0 OR >=1.53.3" },
+    { id = "RUSTSEC-2026-0463", reason = "vulnerability: openssl 0.10.76, Out-of-bounds write in aes::unwrap_key; fixed in >=0.10.78" },
+    { id = "RUSTSEC-2026-0473", reason = "vulnerability: openssl 0.10.76, Buffer overflow in Deriver::derive and PkeyCtxRef::derive with OpenSSL 1.1.x; fixed in >=0.10.78" },
+    { id = "RUSTSEC-2026-0474", reason = "vulnerability: openssl 0.10.76, X509Ref::ocsp_responders can produce a &str that is not valid UTF-8; fixed in >=0.10.79" },
+    { id = "RUSTSEC-2026-0475", reason = "vulnerability: openssl 0.10.76, Buffer overflow in MdCtxRef::digest_final; fixed in >=0.10.78" },
+    { id = "RUSTSEC-2026-0476", reason = "vulnerability: openssl 0.10.76, Buffer overflow with AES key wrap with padding in cipher_update; fixed in >=0.10.79" },
+    { id = "RUSTSEC-2026-0477", reason = "vulnerability: openssl 0.10.76, Buffer overflow with AES key wrap with padding in cipher_update_inplace; fixed in >=0.10.80" },
+    { id = "RUSTSEC-2026-0478", reason = "vulnerability: openssl 0.10.76, Unchecked callback lengths in PSK and cookie callbacks; fixed in >=0.10.78" },
+    { id = "RUSTSEC-2026-0479", reason = "vulnerability: openssl 0.10.76, Out-of-bounds read when a PEM password callback returns an oversized length; fixed in >=0.10.78" },
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained: chrono 0.4.44, chrono is unmaintained; no safe upgrade published" },
+    { id = "RUSTSEC-2026-0592", reason = "vulnerability: url 2.5.8, Stack overflow in Url::origin() on nested blob: URLs; fixed in >=2.5.9" },
+]
