@@ -835,8 +835,12 @@ impl Reports {
             ("skills", "skills.json", false),
             // Only one whose harness says it: its version and the qualified one.
             ("harness", "harness.json", false),
+            // Only of what chooses at the socket between ways to pay: the
+            // seat of an account pool is told by `/status` alone.
+            ("seat", "seat.json", false),
         ] {
-            if let Some(report) = self.latest(file) {
+            let shown = |r: &serde_json::Value| field != "seat" || r["names"] == "route";
+            if let Some(report) = self.latest(file).filter(shown) {
                 health[field] = report;
             } else if expected {
                 health[field] = json!("not reported by the adapter");
@@ -2033,6 +2037,13 @@ mod tests {
         write(&own, "mcp-servers.json", theirs.clone(), SystemTime::now());
         write(&own, "skills.json", skills.clone(), SystemTime::now());
         assert_eq!(health(), json!({"mcp_servers": theirs, "skills": skills}));
+        // The seat of a pool is not of the health; what a router chose is.
+        let seat = json!({"harness": "other", "slot": "s1"});
+        write(&own, "seat.json", seat, SystemTime::now());
+        assert_eq!(health(), json!({"mcp_servers": theirs, "skills": skills}));
+        let seat = json!({"harness": "other", "slot": "own", "names": "route"});
+        write(&own, "seat.json", seat.clone(), SystemTime::now());
+        assert_eq!(health()["seat"], seat);
         // In one directory, what another harness wrote is not this one's.
         let mine = json!({"harness": "h", "servers": []});
         write(&shared, "mcp-servers.json", mine.clone(), SystemTime::now());

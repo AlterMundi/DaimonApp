@@ -808,3 +808,23 @@ fn the_longest_block_fits_in_the_hooks() {
     let told = s.answer_restore("t", Some(&"y".repeat(80_000)));
     assert!(matches!(told, Handed::Nothing(why) if why.contains("too long")));
 }
+
+/// What was announced for a prompt that waits goes with that prompt: neither a
+/// hook of the native turn before it nor a message that is not given takes it.
+/// With nothing waiting, a text that is not given leaves nothing.
+#[test]
+fn what_was_announced_goes_with_its_text() {
+    let shown = || Some(("Do it".to_string(), "own"));
+    let mut sdk = Sdk {
+        route: shown(),
+        held: Some(("Do it".into(), json!({}))),
+        ..Sdk::default()
+    };
+    sdk.withhold();
+    assert!(sdk.held.is_some() && sdk.route == shown());
+    sdk.process_ended();
+    assert!(sdk.held.is_none() && sdk.route.is_none());
+    sdk.route = shown();
+    sdk.withhold();
+    assert_eq!(sdk.route, None);
+}

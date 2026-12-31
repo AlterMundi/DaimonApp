@@ -402,6 +402,9 @@ pub trait Backend {
     fn show(&mut self, _text: &str, _pictures: Vec<Picture>, _steer: bool) -> Result<(), String> {
         Ok(())
     }
+    /// The text shown last is not written after all: the journal could not
+    /// record it.
+    fn withhold(&mut self) {}
     /// Writes a committed prompt.
     fn submit(&mut self, kit: &mut Kit, text: &str) -> Result<(), String>;
     /// The harness says when the model reads a steer it joined
@@ -2524,6 +2527,7 @@ impl<B: Backend> Driver<B> {
         }
         if !self.save() {
             // The journal could not record the exposure: the prompt is not sent.
+            self.b.withhold();
             self.end_turn(TurnResult::RefusedBeforeWork {
                 reason: RefusalReason::Unavailable,
                 reset: None,
@@ -2694,6 +2698,7 @@ impl<B: Backend> Driver<B> {
         }
         if !self.save() {
             // Not written to the journal, not written to the harness.
+            self.b.withhold();
             decline(input.attempt);
             return;
         }
