@@ -572,6 +572,35 @@ impl Core {
         }
     }
 
+    /// Whose what a conversation starts in `turn` is, if it is not the person's
+    /// ([`crate::model::whose_turn`]). What a commission brought back is whose
+    /// that commission is. What is asked on an `original` of the person's, or in
+    /// a step of their goal, is theirs. All that a conversation starts takes it
+    /// from here, and gives it to what comes of it.
+    pub(super) fn set_off_by(
+        &self,
+        original: Option<&OriginalId>,
+        in_goal: bool,
+        turn: Option<&Turn>,
+    ) -> Option<Author> {
+        let wrote = |id: &OriginalId| {
+            let o = self.state.originals.get(id)?;
+            crate::model::anothers(&o.author, o.surface, o.obligation.is_some())
+        };
+        if in_goal || original.is_some_and(|o| wrote(o).is_none()) {
+            return None;
+        }
+        let whose = |id: &OriginalId| {
+            let o = self.state.originals.get(id)?;
+            let by = match o.consultation.as_ref() {
+                Some(c) => self.state.consultations.get(c)?.whose(),
+                None => wrote(id),
+            };
+            Some((by?, ()))
+        };
+        crate::model::whose_turn(turn?.originals.iter().map(whose)).map(|(by, ())| by)
+    }
+
     /// A goal change another entry's conversation asked for (`incoming`, its
     /// request): kept as any request of a session, applied and answered with
     /// a report in the same commit, and never given to the harness. The same

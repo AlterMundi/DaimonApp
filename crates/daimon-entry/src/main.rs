@@ -1510,14 +1510,28 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
             );
         });
     }
+    let publisher = publication::configured(
+        config.matrix_publication.as_ref(),
+        config.publication_socket.as_ref(),
+    )?
+    .map(|(cfg, path)| {
+        let (human, conversation) = (&config.human, &config.conversation.id);
+        publication::Publisher::open(cfg, &config.dir, human, conversation)
+            .map(|publisher| (Arc::new(publisher), path))
+    })
+    .transpose()?;
     if let Some(app) = app.clone() {
         let writer = app_writer(&config)?;
+        // Before the socket serves: nothing is published that it does not see.
+        let echoes = (publisher.as_ref())
+            .map(|(publisher, _)| publication::Echoes::of(publisher))
+            .transpose()?;
         let (handle, config, space) = (
             handle.clone(),
             config.clone(),
             core_config(&config).id_space,
         );
-        std::thread::spawn(move || stream::run(&handle, &config, &space, &app, writer));
+        std::thread::spawn(move || stream::run(&handle, &config, &space, &app, writer, echoes));
     }
     if let Some(identity) = standing.clone() {
         let (handle, config) = (handle.clone(), config.clone());
@@ -1534,16 +1548,7 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
         let (handle, config) = (handle.clone(), config.clone());
         std::thread::spawn(move || maintenance::watch(&handle, &config));
     }
-    if let Some((cfg, path)) = publication::configured(
-        config.matrix_publication.as_ref(),
-        config.publication_socket.as_ref(),
-    )? {
-        let publisher = Arc::new(publication::Publisher::open(
-            cfg,
-            &config.dir,
-            &config.human,
-            &config.conversation.id,
-        )?);
+    if let Some((publisher, path)) = publisher {
         let listener = door::open(&path)?;
         let socket = Arc::new(publication::Socket {
             handle: handle.clone(),

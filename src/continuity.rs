@@ -316,6 +316,11 @@ const RULES: &[(&str, Class, &str)] = &[
         "entry_session=:s",
     ),
     (
+        "conversation_matrix_publication_owed",
+        C("C7 publications"),
+        "sequence IN (SELECT sequence FROM conversation_matrix_publications WHERE entry_session=:s)",
+    ),
+    (
         "conversation_matrix_publication_retention",
         C("C7 publications"),
         "entry_session=:s",

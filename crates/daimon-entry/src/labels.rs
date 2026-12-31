@@ -74,6 +74,20 @@ pub(crate) fn derive(config: &Config) -> Derived {
     d
 }
 
+/// The owner's names of beings, by their refs, as they are shown. One that the
+/// registry does not name has none.
+pub(crate) fn names(config: &Config) -> BTreeMap<String, String> {
+    let beings = config.labels_registry.as_deref().map(registry);
+    let beings = beings.and_then(Result::ok).unwrap_or_default();
+    let shown = |name: &str| {
+        let mut rest = name.chars();
+        let first = rest.next().map(|c| c.to_uppercase().to_string());
+        first.unwrap_or_default() + rest.as_str()
+    };
+    let shown = beings.into_iter().map(|(r, name)| (r, shown(&name)));
+    shown.collect()
+}
+
 /// The registry's beings, after daimon-matrix's rules.
 fn registry(file: &Path) -> Result<BTreeMap<String, String>, String> {
     let text = crate::identity::owned_file(file)?;

@@ -1720,11 +1720,14 @@ function boot(readOnly=false,standalone=false,options={}) {
     const drawn=()=>lane.children.filter(box=>/^(stream:|input:telegram:)/.test(box.dataset.timelineKey)).map(box=>
       [box.dataset.event??box.dataset.timelineKey,box.children[1].className==='reply-text'?box.children[1].textContent:null,box.dataset.receipt,box.children.find(child=>child.className==='reply-status').textContent]);
     const older={id:'stream:1',role:'user',input_id:'telegram:49',text:'Without its card',timestamp:at(1),receipt:'done'},
-      asked={id:'stream:2',role:'user',input_id:'telegram:50',text:'With its card',timestamp:at(2),receipt:'working'},
+      asked={id:'stream:2',role:'user',input_id:'telegram:50',text:'With its card',timestamp:at(2),receipt:'working',client:'Telegram'},
       answer={id:'stream:3',role:'assistant',text:'Answered in Telegram',timestamp:at(3)},long={id:'stream:4',role:'assistant',text:'Long',timestamp:at(4),cut:true};
     options.workspace.hooks.onEntry([older,asked,answer,long]);
     assert.deepEqual(drawn().map(([key,,receipt,status])=>[key,receipt,status]),[['stream:1','done',''],['input:telegram:50','working',''],['stream:3',undefined,''],['stream:4',undefined,'']]);
     const shown=key=>lane.children.find(box=>(box.dataset.event??box.dataset.timelineKey)===key);
+    const hour=key=>shown(key).children.find(child=>child.className==='message-time').textContent;
+    assert(hour('input:telegram:50').startsWith('Telegram · ')&&!hour('stream:1').includes(' · '),'Where it was written is said beside its hour, if it is known');
+    await general.ui.refresh();assert(hour('input:telegram:50').startsWith('Telegram · '));
     assert.deepEqual(['stream:1','stream:3'].map(key=>[shown(key).children[0].textContent,shown(key).children[1].textContent]),[['You','Without its card'],['Conversation','Answered in Telegram']]);
     assert(shown('stream:4').children.some(child=>child.textContent==='This answer is cut here.'));
     // A peer's message, from Matrix, is not the person's.

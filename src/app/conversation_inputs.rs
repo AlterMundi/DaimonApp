@@ -1524,7 +1524,7 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
             let store = &app.shared.store;
             // Device-reported context (a reply reference, playback progress)
             // is retained and reaches Claude beside the text.
-            let (mut input, fresh) = store.capture_portable_turn_with_context(
+            let (input, fresh) = store.capture_portable_turn_with_context(
                 human,
                 cfg.entry(),
                 &request.binding,
@@ -1536,12 +1536,11 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
                 None,
                 request.reply,
                 request.playback,
+                request.client,
             )?;
-            if fresh {
-                store.conversation_input_record_client(&mut input, request.client)?;
-                if !boxed(|| stop_general(app, &input)).await? && !steer_general(app, &input)? {
-                    boxed(|| admit_portable(app, &input)).await?;
-                }
+            if fresh && !boxed(|| stop_general(app, &input)).await? && !steer_general(app, &input)?
+            {
+                boxed(|| admit_portable(app, &input)).await?;
             }
             return response(
                 app,
@@ -1567,7 +1566,7 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
         super::matrix::commission::runs_in(app, receiver)?;
         let (input, fresh) = {
             let _ingress = app.shared.conversation_ingress.lock().await;
-            let (mut input, fresh) = app.shared.store.conversation_private_matrix_capture(
+            app.shared.store.conversation_private_matrix_capture(
                 human,
                 cfg.entry(),
                 &request.binding,
@@ -1576,13 +1575,8 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
                 &origin.source,
                 &receiver.transport.source,
                 private_host_access,
-            )?;
-            if fresh {
-                app.shared
-                    .store
-                    .conversation_input_record_client(&mut input, request.client)?;
-            }
-            (input, fresh)
+                request.client,
+            )?
         };
         if fresh && input.phase == "retained" {
             let (app, cfg, origin) = (app.clone(), cfg.clone(), origin.clone());
@@ -1633,7 +1627,7 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
     }
     let interruption_targets = boxed(|| super::voice::snapshot(app)).await;
     let _ingress = app.shared.conversation_ingress.lock().await;
-    let (mut input, fresh) = app.shared.store.conversation_input_capture_files(
+    let (input, fresh) = app.shared.store.conversation_input_capture_from(
         human,
         cfg.entry(),
         &request.binding,
@@ -1644,12 +1638,8 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
         request.playback,
         request.files,
         private_host_access,
+        request.client,
     )?;
-    if fresh {
-        app.shared
-            .store
-            .conversation_input_record_client(&mut input, request.client)?;
-    }
     if fresh
         && input.phase == "answered"
         && input
@@ -2094,7 +2084,9 @@ pub(super) async fn submit_general_telegram_original(
         .general_claude(cfg.entry())
         .context("The general conversation is not served by Claude")?;
     let _ingress = app.shared.conversation_ingress.lock().await;
-    let (mut input, fresh) = app.shared.store.capture_portable_turn(
+    // Written in Telegram: its turn says so ("From: Telegram"), as a routed
+    // topic's does.
+    let (input, fresh) = app.shared.store.capture_portable_turn(
         human,
         cfg.entry(),
         &binding,
@@ -2104,11 +2096,6 @@ pub(super) async fn submit_general_telegram_original(
         None,
         files,
         voice,
-    )?;
-    // Written in Telegram: its turn says so ("From: Telegram"), as a routed
-    // topic's does. Recorded once, before the original is delivered.
-    app.shared.store.conversation_input_record_client(
-        &mut input,
         Some(crate::client_surface::ClientSurface::TELEGRAM),
     )?;
     // An attachment joins a running turn that offered steering, as text does.

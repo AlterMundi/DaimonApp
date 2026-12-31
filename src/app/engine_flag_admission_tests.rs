@@ -1033,6 +1033,7 @@ async fn a_new_core_answer_is_shown_in_the_app_once_with_a_receipt() {
         part: 0,
         parts: 1,
         receipt: None,
+        asked_by: None,
         file: None,
     };
     driver.hand_to_gateway(&answer, now()).unwrap();
@@ -1110,6 +1111,7 @@ async fn an_answer_that_arrives_while_its_command_is_told_unconfirmed_follows_it
         part: 0,
         parts: 1,
         receipt: None,
+        asked_by: None,
         file: None,
     };
     driver.hand_to_gateway(&answer, now()).unwrap();
@@ -1183,6 +1185,7 @@ async fn a_new_core_answer_file_is_retained_for_the_app() {
         part: 0,
         parts: 1,
         receipt: None,
+        asked_by: None,
         file: Some(daimon_engine_flag::GatewayFile {
             name: "report.txt".into(),
             media_type: "text/plain".into(),
@@ -1248,6 +1251,7 @@ async fn a_new_core_file_without_a_thread_ends_with_a_notice() {
         part: 0,
         parts: 1,
         receipt: None,
+        asked_by: None,
         file: Some(daimon_engine_flag::GatewayFile {
             name: "report.txt".into(),
             media_type: "text/plain".into(),
@@ -1325,6 +1329,7 @@ async fn failing_new_core_answers_never_block_later_ones() {
             part: 0,
             parts: 1,
             receipt: None,
+            asked_by: None,
             file: None,
         }
     };

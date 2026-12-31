@@ -823,6 +823,272 @@ fn a_cut_answer_is_whole_in_its_row() {
     assert_eq!(under[0].whole, None);
 }
 
+/// What the being sent to another one is one row, that answers nobody.
+#[test]
+fn what_the_being_sent_is_there_once_and_answers_nothing() {
+    let dir = ok(tempfile::tempdir());
+    let path = store(dir.path(), true);
+    let echo = |text: &str| Echo {
+        obligation: "a".repeat(64),
+        text: text.into(),
+        at: 5,
+        parts: Vec::new(),
+    };
+    let long = "Mensaje directo a Noodles\n\n".to_owned() + &"ñandú ".repeat(1000);
+    let row = sent(&echo(&long), "-1001:8");
+    for new in [1, 0] {
+        let done = ok(ok(Writer::new(&path, "100", "-1001:8")).write(std::slice::from_ref(&row)));
+        assert_eq!(done.map(|d| (d.new, d.conflicting)), Some((new, 0)));
+    }
+    let [(text, whole, doc)] = &wholes(&path)[..] else {
+        panic!("one row")
+    };
+    assert_eq!(
+        (text.chars().count(), whole.as_deref()),
+        (TEXT_BOUND, Some(&*long))
+    );
+    assert_eq!(
+        (&doc["kind"], &doc["sent"], &doc["local_turn"]),
+        (&json!("notice"), &json!("matrix"), &Value::Null)
+    );
+}
+
+/// An echo is there only by its own row, with every word: not by its key, by
+/// its start, or by another one that came with it.
+#[test]
+fn an_echo_is_shown_only_by_its_own_words() {
+    let dir = ok(tempfile::tempdir());
+    let path = store(dir.path(), true);
+    let echo = |obligation: &str, text: &str| {
+        let echo = Echo {
+            obligation: obligation.repeat(64),
+            text: text.into(),
+            at: 5,
+            parts: Vec::new(),
+        };
+        sent(&echo, "-1001:8")
+    };
+    let long = |end: &str| "a".repeat(TEXT_BOUND) + end;
+    let mine = [
+        echo("a", &long("X")),
+        echo("b", "short"),
+        echo("c", "the same"),
+    ];
+    let mut writer = ok(Writer::new(&path, "100", "-1001:8"));
+    let mut shown = |rows: &[Row]| {
+        ok(writer.write(rows));
+        let known = writer.shown.clone();
+        // A writer that knows nothing says the same.
+        let mut new = ok(Writer::new(&path, "100", "-1001:8"));
+        ok(new.write(rows));
+        assert_eq!(new.shown, known);
+        known
+    };
+    assert_eq!(shown(&mine), [true; 3]);
+    assert_eq!(shown(&mine), [true; 3]);
+    // The same start and length, other words, and one that is not cut.
+    let others = [echo("a", &long("Y")), echo("b", "other"), mine[2].clone()];
+    assert_eq!(shown(&others), [false, false, true]);
+    // Two under one key, that come together.
+    let two = [
+        echo("d", "one"),
+        echo("d", "two"),
+        echo("d", "one"),
+        row("answer", "d-e0000000001", 9),
+    ];
+    assert_eq!(shown(&two), [true, false, true]);
+    // What was changed in the store is seen, and seen again once it is right.
+    let set = |whole: &str| {
+        let conn = ok(Connection::open(&path));
+        ok(conn.execute(
+            "UPDATE integrator_stream SET whole=?1 WHERE whole IS NOT NULL",
+            [whole],
+        ));
+    };
+    set(&long("Y"));
+    assert_eq!(shown(&mine), [false, true, true]);
+    set(&long("X"));
+    assert_eq!(shown(&mine), [true; 3]);
+    assert_eq!(shown(&[row("answer", "d-e0000000002", 9)]), [false; 0]);
+}
+
+/// Who wrote over Matrix is called as the owner names them; the same message
+/// from before it had a name is the same.
+#[test]
+fn a_peer_that_the_owner_named_is_called_so() {
+    let names = std::collections::BTreeMap::from([("dm:being:v1:B".into(), "eko".into())]);
+    let of = |author: &str| {
+        ok(peer("m1", &json!({"being_ref": author}), &json!("Hi"), 3, "h").ok_or("none"))
+    };
+    let mut rows = [of("dm:being:v1:B"), of("dm:being:v1:C")];
+    let before = rows[0].clone();
+    name_peers(&mut rows, &names);
+    assert_eq!(rows[0].doc["name"], "Eko");
+    assert_eq!(rows[1].doc.get("name"), None);
+    let mut answers = [rows[0].clone()];
+    answers[0].doc = json!({"asked_by": {"kind": "being", "author": "dm:being:v1:B"}});
+    name_peers(&mut answers, &names);
+    assert_eq!(answers[0].doc["asked_by"]["name"], "Eko");
+    assert!(said(&before.doc.to_string(), &rows[0].doc));
+    assert!(said(&rows[0].doc.to_string(), &before.doc));
+}
+
+/// An answer says which conversation asked for it, if only others did; and
+/// whether that is known or not, it is the same answer.
+#[test]
+fn an_answer_to_another_conversation_says_whose_request_it_was() {
+    let asks = |id: &str, owed: bool| {
+        let from = Author::Session {
+            id: "-1001:9".into(),
+            name: Some("Rewrite".into()),
+            request: "r".into(),
+            parent: None,
+            depth: 0,
+            arbiter: false,
+            words: None,
+        };
+        let mut o = written(id, from, Surface::Internal, "Is it ready?");
+        o.obligation = owed.then(|| daimon_core::model::Obligation {
+            owner: daimon_core::ids::ConversationId::new("-1001:8"),
+            state: daimon_core::model::ObligationState::Open,
+        });
+        o
+    };
+    let person = Author::Human {
+        id: daimon_core::ids::HumanId::new("100"),
+    };
+    let person = written("o-e0000000003", person, Surface::Telegram, "And mine?");
+    let reply = |originals: Vec<OriginalView>, known: bool| {
+        let mut obs = observed(vec![answer(&[], published())]);
+        let mut turn = turn(2, false, Some(completed()));
+        turn.originals = originals.iter().map(|o| o.id.clone()).collect();
+        obs.turns = vec![turn];
+        obs.originals = if known { originals } else { Vec::new() };
+        let rows = rows(&obs, "-1001:8", "e", "100", Timestamp(20));
+        ok(rows.into_iter().find(|r| r.kind == "reply").ok_or("none"))
+    };
+    let request = || asks("o-e0000000001", true);
+    let named = reply(vec![request()], true);
+    assert_eq!(
+        named.doc["asked_by"],
+        json!({"kind": "topic", "conversation": "-1001:9", "name": "Rewrite"})
+    );
+    let forgotten = reply(vec![request()], false);
+    for with_the_person in [
+        reply(vec![request(), person.clone()], true),
+        // what a consultation of its own brought back
+        reply(vec![asks("o-e0000000001", false)], true),
+        reply(Vec::new(), true),
+        forgotten.clone(),
+    ] {
+        assert_eq!(with_the_person.doc.get("asked_by"), None);
+    }
+    for (first, again) in [(&named, &forgotten), (&forgotten, &named)] {
+        let dir = ok(tempfile::tempdir());
+        let path = store(dir.path(), true);
+        for (row, new) in [(first, 1), (again, 0)] {
+            let mut writer = ok(Writer::new(&path, "100", "-1001:8"));
+            let done = ok(writer.write(std::slice::from_ref(row)));
+            assert_eq!(done.map(|d| (d.new, d.conflicting)), Some((new, 0)));
+        }
+    }
+}
+
+/// What the heartbeat, another being or a request made for one of them brought
+/// is not said to the person; what they asked for, or their goal, is. A notice
+/// is always for them.
+#[test]
+fn what_was_not_made_for_the_person_says_whose_it_is() {
+    let module = |name: &str| Author::Module { name: name.into() };
+    let person = || Author::Human {
+        id: daimon_core::ids::HumanId::new("100"),
+    };
+    let session = || Author::Session {
+        id: "-1001:9".into(),
+        name: Some("Rewrite".into()),
+        request: "r".into(),
+        parent: None,
+        depth: 0,
+        arbiter: false,
+        words: None,
+    };
+    let of = |authors: Vec<Author>, made_for: Option<(Author, bool)>, kind: DeliveryKind| {
+        let mut said = answer(&[], published());
+        said.kind = kind;
+        let mut obs = observed(vec![said]);
+        let mut turn = turn(2, false, Some(completed()));
+        for (n, author) in authors.into_iter().enumerate() {
+            let id = format!("o-e000000000{n}");
+            obs.originals
+                .push(written(&id, author, Surface::Internal, "It is ready"));
+            turn.originals.push(OriginalId::new(id));
+        }
+        if let Some((author, goal)) = made_for {
+            obs.consultations = vec![ok(serde_json::from_value(json!({
+                "id": "c-e0000000001", "from": "-1001:8", "to": "-1001:7", "original": null,
+                "effective_author": author, "return_to": "-1001:8", "visibility": "shared",
+                "scope": "conversation", "question": "Is it?", "request": "o-e0000000099",
+                "state": {"state": "open"}, "deadline": 1, "opened_at": 1, "answer": null,
+                "goal_revision": goal.then_some(1), "chain_revoked": false, "depth": 0,
+                "commission": {"state": "progress", "returns": ["o-e0000000000"]}
+            })))];
+        }
+        obs.turns = vec![turn];
+        let rows = rows(&obs, "-1001:8", "e", "100", Timestamp(20));
+        let row = ok(rows.into_iter().find(|r| r.kind == "reply").ok_or("none"));
+        row.doc.get("asked_by").cloned()
+    };
+    let kind = |kind: &str| Some(json!({ "kind": kind }));
+    let topic = Some(json!({"kind": "topic", "conversation": "-1001:9", "name": "Rewrite"}));
+    let result = || module("session_result from -1001:7");
+    let said = || DeliveryKind::Answer;
+    assert_eq!(
+        of(vec![module("heartbeat")], None, said()),
+        kind("heartbeat")
+    );
+    assert_eq!(of(vec![module("alerts")], None, said()), kind("heartbeat"));
+    assert_eq!(of(vec![module(PEER_MESSAGES)], None, said()), kind("being"));
+    assert_eq!(
+        of(
+            vec![module("heartbeat"), module(PEER_MESSAGES)],
+            None,
+            said()
+        ),
+        kind("being")
+    );
+    for (made_for, whose) in [
+        (module("heartbeat"), kind("heartbeat")),
+        (session(), topic),
+        (person(), None),
+        (result(), None),
+    ] {
+        assert_eq!(of(vec![result()], Some((made_for, false)), said()), whose);
+    }
+    assert_eq!(of(vec![result()], Some((session(), true)), said()), None);
+    // What it asked in its own name says it when its round had it at work.
+    let itself = Author::Conversation {
+        id: daimon_core::ids::ConversationId::new("-1001:8"),
+    };
+    assert_eq!(
+        of(vec![result()], Some((itself, false)), said()),
+        None,
+        "not known"
+    );
+    let matrix = Author::Human {
+        id: daimon_core::ids::HumanId::new(TRIBE_MEMBER),
+    };
+    assert_eq!(
+        of(vec![result()], Some((matrix, false)), said()),
+        kind("being")
+    );
+    assert_eq!(of(vec![result()], None, said()), None);
+    assert_eq!(of(vec![module("heartbeat"), person()], None, said()), None);
+    assert_eq!(
+        of(vec![module("heartbeat")], None, DeliveryKind::Notice),
+        None
+    );
+}
+
 /// A message that an earlier release wrote with the model's note stays as it is
 /// and is no conflict, cut in the note too; other words under its key are one.
 #[test]

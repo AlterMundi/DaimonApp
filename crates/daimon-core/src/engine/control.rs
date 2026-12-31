@@ -2725,6 +2725,7 @@ impl Core {
             from: conv.id.clone(),
             to,
             also_for: another.filter(|_| original.is_some()),
+            set_off_by: self.set_off_by(original.as_ref(), goal.is_some(), live),
             original: original.clone(),
             effective_author,
             return_to: conv.id.clone(),

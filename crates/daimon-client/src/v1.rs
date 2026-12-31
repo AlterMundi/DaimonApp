@@ -293,13 +293,13 @@ pub struct StreamEvent {
     pub key: String,
     /// When it was recorded, or written if that is known.
     pub at: String,
-    /// Its text, cut at 4000 characters.
-    #[schemars(length(max = 4000))]
+    /// All its words. Whoever draws it shortens what it does not show at once.
     pub text: Option<String>,
     /// What the source says of the event: its links and facts. Additive: files
     /// names what came with it; `file.read` gives the bytes while they are kept.
-    /// cut says that text is only the beginning, and chars how many characters
-    /// the whole has; `event.text` gives it.
+    /// chars says how many characters a long text has. cut, of an earlier
+    /// release, says that text is only the beginning, and `event.text` gives the
+    /// whole; `only_start` says that the beginning is all that is kept.
     #[schemars(with = "Option<StreamDoc>")]
     pub doc: Option<Map<String, Value>>,
 }
@@ -340,6 +340,10 @@ struct StreamDoc {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "i64", range(min = 1))]
     chars: Option<i64>,
+    /// Only the beginning of the text is kept: there is no more to ask for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool", extend("const" = true))]
+    only_start: Option<bool>,
 }
 
 /// A file of an event of the stream.

@@ -870,6 +870,7 @@ pub(super) fn answer_at(
         parts: 1,
         receipt: None,
         file: None,
+        asked_by: None,
     };
     let to = destination_of(&answer)?;
     show_answer(app, cfg, to, &answer).map(drop)
@@ -990,6 +991,7 @@ fn show_answer(
         &d.id,
         from,
         &text,
+        d.asked_by.as_ref(),
         d.file.as_ref(),
         cfg.artifact_store.is_some(),
     )?;

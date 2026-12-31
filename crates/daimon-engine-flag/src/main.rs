@@ -355,6 +355,7 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
                 part: 0,
                 parts: 1,
                 receipt: None,
+                asked_by: None,
                 file: None,
             },
             t,

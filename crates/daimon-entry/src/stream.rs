@@ -30,6 +30,14 @@
 //!   stream says what reached the core (#1787). A Tribu request is a peer's original with
 //!   its phases, since it is answered in the topic. What another body asks
 //!   (`/we`) is a request: it is shown where the person wrote it.
+//! - **What the being sent over Matrix is there as such.** The echo of each
+//!   message to the tribe, to another being or to its other bodies
+//!   (`matrix_publication`, #1829) is one row, whole once its parts are committed, under the send it echoes: a
+//!   retry or a restart adds nothing. It is owed, and kept in its journal,
+//!   until that row has these words, all of them; while something else has its
+//!   place, `app_stream` says so. It is a `notice` with `sent: "matrix"`,
+//!   and names no turn: it answers nobody and completes nothing. Its words say
+//!   to whom it went.
 //! - **Only what this core made.** An original, turn or delivery a handover
 //!   translated from the old engine is already in the stream under the old
 //!   engine's sources; only ids of this core's own id space are written.
@@ -82,7 +90,7 @@
 //! conversation's key bound to the paired human, nothing is written and the conversation serves as
 //! before.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -90,16 +98,17 @@ use std::time::Duration;
 use daimon_core::Core;
 use daimon_core::files::MAX_FILE_BYTES;
 use daimon_core::host::HostHandle;
-use daimon_core::ids::{OriginalId, Timestamp};
+use daimon_core::ids::{OriginalId, Timestamp, TurnId};
 use daimon_core::model::{
-    Audience, Author, Delivery, DeliveryKind, DeliveryState, PEER_MESSAGES, ResolveAction, Surface,
-    TRIBE_MEMBER, TurnResult,
+    Audience, Author, ConsultationState, Delivery, DeliveryKind, DeliveryState, PEER_MESSAGES,
+    ResolveAction, Surface, TRIBE_MEMBER, TurnResult, anothers, whose_turn,
 };
-use daimon_core::observe::{Observation, OriginalView};
+use daimon_core::observe::{Observation, OriginalView, TurnView};
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::publication::{Echo, Echoes};
 use crate::stream_point::{Switch, Told};
 use crate::{Config, call, media};
 
@@ -155,6 +164,12 @@ pub(crate) enum Only {
 impl Row {
     fn id(&self) -> (&'static str, String, &'static str) {
         (self.source, self.key.clone(), self.kind)
+    }
+
+    /// Whether it is an echo ([`sent`]). It is owed until its own row is
+    /// there, so what is known of its key never stands for it.
+    fn echo(&self) -> bool {
+        self.doc["sent"] == "matrix"
     }
 }
 
@@ -348,6 +363,92 @@ fn peers(o: &OriginalView, home: &str) -> Vec<Row> {
         .collect()
 }
 
+/// Says who each peer is, for those that the owner named, and whom each
+/// answer to one of them is for.
+fn name_peers(rows: &mut [Row], names: &std::collections::BTreeMap<String, String>) {
+    for row in rows.iter_mut() {
+        let doc = if row.doc["role"] == "peer" {
+            &mut row.doc
+        } else if row.doc["asked_by"]["kind"] == "being" {
+            &mut row.doc["asked_by"]
+        } else {
+            continue;
+        };
+        if let Some(name) = doc["author"].as_str().and_then(|a| names.get(a)) {
+            // The registry has only small letters.
+            let mut rest = name.chars();
+            let first = rest.next().into_iter().flat_map(char::to_uppercase);
+            doc["name"] = first.chain(rest).collect::<String>().into();
+        }
+    }
+}
+
+/// How the app is told whose something is that is not the person's.
+fn presented(author: &Author) -> Value {
+    match author {
+        Author::Session { id, name, .. } => {
+            json!({"kind": "topic", "conversation": id, "name": name})
+        }
+        Author::Module { name } if daimon_core::model::is_routine(name) => {
+            json!({"kind": "heartbeat"})
+        }
+        _ => json!({"kind": "being"}),
+    }
+}
+
+/// Whose it is that one delivery says, if it is not the person's.
+pub(crate) fn asked_by(obs: &Observation, home: &str, d: &Delivery) -> Option<Value> {
+    // A notice is for whoever reads the conversation: what waits for the
+    // person comes as one, whoever's turn it was.
+    if d.kind == DeliveryKind::Notice {
+        return None;
+    }
+    for_others(obs, home).remove(d.turn.as_ref()?)
+}
+
+/// The turns that serve only others, each with whose it is: another
+/// conversation, another being, or the heartbeat. What such a turn says is not
+/// said to the person. What a request of its own brought back is of whom that
+/// request was made for. A turn that serves the person too, a step of the goal,
+/// or one that has anything of which that is not known goes on with the person.
+fn for_others(obs: &Observation, home: &str) -> HashMap<TurnId, Value> {
+    let originals: HashMap<_, _> = obs.originals.iter().map(|o| (&o.id, o)).collect();
+    let mut brought = HashMap::new();
+    for c in &obs.consultations {
+        let returns = c.commission.iter().flat_map(|m| &m.returns);
+        let last = match &c.state {
+            ConsultationState::Returned { original } | ConsultationState::Expired { original } => {
+                Some(original)
+            }
+            ConsultationState::Open => None,
+        };
+        brought.extend(returns.chain(last).chain([&c.request]).map(|id| (id, c)));
+    }
+    let whose = |id: &OriginalId| {
+        if let Some(c) = brought.get(id) {
+            return Some((c.whose()?, None));
+        }
+        let o = *originals.get(id)?;
+        let by = anothers(&o.author, o.surface, o.obligation.is_some())?;
+        Some((by, Some(o)))
+    };
+    let of = |t: &TurnView| {
+        let (by, o) = whose_turn(t.originals.iter().map(whose))?;
+        let mut who = presented(&by);
+        let wrote = o.filter(|_| matches!(&by, Author::Module { name } if name == PEER_MESSAGES));
+        if let Some(o) = wrote {
+            let mut wrote = peers(o, home).into_iter().map(|r| r.doc["author"].clone());
+            let first = wrote.next();
+            if let Some(one) = first.filter(|one| wrote.all(|a| a == *one)) {
+                who["author"] = one;
+            }
+        }
+        Some(who)
+    };
+    let turns = obs.turns.iter().filter(|t| !t.continuation);
+    turns.filter_map(|t| Some((t.id.clone(), of(t)?))).collect()
+}
+
 /// The rows of the conversation `home` in an observation, as the paired
 /// `human` sees them: the people's messages posted in the topic (with
 /// their phase, per attempt), what peers wrote over Matrix, the replies
@@ -372,6 +473,7 @@ pub(crate) fn rows(
     let mut received = std::collections::HashMap::new();
     let mut seen_turns = HashSet::new();
     let mut of_app = HashSet::new();
+    let others = for_others(obs, home);
     for o in &obs.originals {
         // A person's message in the topic itself: everyone there saw it.
         // On Matrix, a member of the tribe: never the paired human, whatever
@@ -571,6 +673,13 @@ pub(crate) fn rows(
         // originals' own answered status, not part of the reply.
         let mut doc = json!({"delivery": d.id.0, "kind": kind, "local_turn": turn,
             "conversation": home, "engine": "new"});
+        // A notice is for whoever reads the conversation: what waits for the
+        // person comes as one, whoever's turn it was.
+        if let Some(who) = d.turn.as_ref().and_then(|t| others.get(t))
+            && kind != "notice"
+        {
+            doc["asked_by"] = who.clone();
+        }
         if kind != "progress" {
             // Until then its place in the answer is not known.
             (doc["part"], doc["parts"]) = (d.part.into(), d.parts.into());
@@ -675,6 +784,23 @@ pub(crate) fn rows(
     out
 }
 
+/// What the being sent over Matrix, by its echo.
+pub(crate) fn sent(echo: &Echo, home: &str) -> Row {
+    let mut doc = json!({"kind": "notice", "sent": "matrix", "publication": echo.obligation,
+        "conversation": home, "engine": "new"});
+    let (text, whole) = message(&echo.text, std::iter::empty(), &mut doc);
+    Row {
+        kind: "reply",
+        source: "core_deliveries",
+        key: format!("matrix:{}", echo.obligation),
+        at: echo.at,
+        text,
+        whole,
+        doc,
+        only: Only::Always,
+    }
+}
+
 /// The writer's connection to the old store and what it knows is there.
 pub(crate) struct Writer {
     path: PathBuf,
@@ -693,6 +819,9 @@ pub(crate) struct Writer {
     /// Keys found holding something else, told once and never taken as
     /// written.
     conflicts: HashSet<(&'static str, String, &'static str)>,
+    /// Of each echo of the last write, in the order they were given, whether
+    /// its own row is there: these words, whole, and nothing else.
+    shown: Vec<bool>,
     /// The session the rows would go under, if it is not there: why.
     lacks: Option<String>,
 }
@@ -744,6 +873,7 @@ impl Writer {
             written: HashSet::new(),
             unmet: HashSet::new(),
             conflicts: HashSet::new(),
+            shown: Vec::new(),
             lacks: None,
         })
     }
@@ -799,7 +929,9 @@ impl Writer {
 
     fn unwritten<'a>(&self, rows: &'a [Row]) -> Vec<&'a Row> {
         rows.iter()
-            .filter(|r| !self.written.contains(&r.id()) && !self.conflicts.contains(&r.id()))
+            .filter(|r| {
+                r.echo() || !self.written.contains(&r.id()) && !self.conflicts.contains(&r.id())
+            })
             .filter(|r| !matches!(r.only, Only::With(_)) || !self.unmet.contains(&r.id()))
             .collect()
     }
@@ -809,6 +941,7 @@ impl Writer {
     /// human created and may still use, the binding the dashboard shows a
     /// topic by: the stream of a topic nobody may see is never written.
     pub(crate) fn write(&mut self, rows: &[Row]) -> Result<Option<Written>, String> {
+        self.shown.clear();
         let fresh = self.unwritten(rows);
         let fresh: Vec<_> = fresh.into_iter().map(|r| (r, self.key(r))).collect();
         if fresh.is_empty() {
@@ -854,7 +987,7 @@ impl Writer {
                 return Ok(None);
             }
         };
-        if fresh.iter().any(|(r, _)| r.whole.is_some()) {
+        if fresh.iter().any(|(r, _)| r.whole.is_some() || r.echo()) {
             let sql = "SELECT EXISTS(SELECT 1 FROM pragma_table_info('integrator_stream') WHERE name='whole')";
             if !tx.query_row(sql, [], |r| r.get(0)).map_err(failed)? {
                 tx.execute_batch("ALTER TABLE integrator_stream ADD COLUMN whole TEXT")
@@ -862,6 +995,7 @@ impl Writer {
             }
         }
         let mut done = Written::default();
+        let mut shown = Vec::new();
         let (mut known, mut unmet, mut conflicting) = (Vec::new(), Vec::new(), Vec::new());
         {
             let mut insert = tx
@@ -926,6 +1060,7 @@ impl Writer {
                 if n == 1 {
                     done.new += 1;
                     known.push(r.id());
+                    shown.extend(r.echo().then_some(true));
                     keep_whole(&tx, r, key).map_err(failed)?;
                     continue;
                 }
@@ -937,10 +1072,14 @@ impl Writer {
                     .optional()
                     .map_err(failed)?;
                 let same = held.is_some_and(|(whose, at, text, was)| {
+                    let same = |was: String| was == doc || !r.echo() && said(&was, &r.doc);
                     (whose, at) == (human, Some(session))
                         && (text == r.text || with_note(r, text.as_deref()))
-                        && was.is_some_and(|was| was == doc || said(&was, &r.doc))
+                        && was.is_some_and(same)
                 });
+                // Of an echo the app is owed every word, not only its start.
+                let same = same && (!r.echo() || holds_whole(&tx, r, key).map_err(failed)?);
+                shown.extend(r.echo().then_some(same));
                 if same {
                     // One an earlier release wrote gets it now.
                     keep_whole(&tx, r, key).map_err(failed)?;
@@ -954,14 +1093,16 @@ impl Writer {
         }
         tx.commit().map_err(failed)?;
         self.lacks = None;
+        self.shown = shown;
         self.written.extend(known);
         self.unmet.extend(unmet);
         for (id, key) in conflicting {
-            eprintln!(
-                "daimon-entry: app_stream: {} {key} already holds another row; this one is not written",
-                id.0
-            );
-            self.conflicts.insert(id);
+            let source = id.0;
+            if self.conflicts.insert(id) {
+                eprintln!(
+                    "daimon-entry: app_stream: {source} {key} already holds another row; this one is not written"
+                );
+            }
         }
         Ok(Some(done))
     }
@@ -976,6 +1117,17 @@ fn keep_whole(tx: &Connection, r: &Row, key: &str) -> rusqlite::Result<()> {
         params![whole, r.source, key, r.kind],
     )
     .map(|_| ())
+}
+
+/// Whether the row that is there has this one's whole text, or none of its own
+/// where this one is not cut.
+fn holds_whole(tx: &Connection, r: &Row, key: &str) -> rusqlite::Result<bool> {
+    tx.query_row(
+        "SELECT whole IS ?1 FROM integrator_stream
+         WHERE source=?2 AND source_key=?3 AND kind=?4",
+        params![r.whole, r.source, key, r.kind],
+        |x| x.get(0),
+    )
 }
 
 /// Whether the text that is there is this message's with the model's note of a
@@ -995,7 +1147,15 @@ fn with_note(r: &Row, was: Option<&str>) -> bool {
 /// or this answer as it was written while its turn ran.
 fn said(was: &str, now: &Value) -> bool {
     serde_json::from_str::<Value>(was).is_ok_and(|was| {
-        let mut before = now.clone();
+        let (mut was, mut before) = (was, now.clone());
+        // Whether it is known whom it answered, or how who wrote it is called,
+        // changes nothing of what was said.
+        for doc in [&mut was, &mut before]
+            .into_iter()
+            .filter_map(Value::as_object_mut)
+        {
+            doc.retain(|k, _| !matches!(k.as_str(), "asked_by" | "name"));
+        }
         if let Some(doc) = before.as_object_mut() {
             doc.retain(|k, _| {
                 !matches!(k.as_str(), "files" | "cut" | "chars") || !was[k].is_null()
@@ -1041,13 +1201,15 @@ fn news(core: &Core, after: Option<u64>) -> Option<(u64, Observation)> {
 
 /// Writes the stream while the host runs: a pass whenever the core's outbox
 /// moved, at most every second. `space` is this core's id space. Nothing is
-/// written while `switch` has no point to start from.
+/// written while `switch` has no point to start from. `echoes`: what the
+/// being sends over Matrix, if this entry signs it.
 pub(crate) fn run(
     handle: &HostHandle,
     config: &Config,
     space: &str,
     switch: &Arc<Switch>,
     mut writer: Writer,
+    mut echoes: Option<Echoes>,
 ) {
     let home = &config.conversation.id;
     let Some(wake) = call(handle, |core, _| core.wake()) else {
@@ -1057,7 +1219,12 @@ pub(crate) fn run(
     let mut after = None;
     let human = writer.human.to_string();
     let in_app = config.app_home.is_some();
+    let names = crate::labels::names(config);
     let mut from = None;
+    // Why what was sent over Matrix is not read, until it is.
+    let mut unread: Option<String> = None;
+    // Why some of it is still owed to the app after the last write.
+    let mut owed: Option<String> = None;
     loop {
         let Ok(point) = switch.ready(handle, || writer.told()) else {
             return;
@@ -1078,27 +1245,59 @@ pub(crate) fn run(
                 (at, rows(&obs, &h, &s, &p, now, in_app))
             })
         });
-        if let Some(Some((_, rows))) = &told {
-            stage_files(config, &writer.unwritten(rows));
+        let Some(news) = told else {
+            return;
+        };
+        let was_unread = unread.take();
+        let sent = echoes.as_mut().map_or(Ok(Vec::new()), Echoes::news);
+        let mut sent = sent.unwrap_or_else(|e| {
+            unread = Some(format!("what was sent over Matrix is not read: {e}"));
+            Vec::new()
+        });
+        if unread != was_unread {
+            if let Some(why) = &unread {
+                eprintln!("daimon-entry: app_stream: {why}; read again later");
+            }
+            switch.waits(unread.clone().or(owed.clone()));
         }
-        match told {
-            None => return,
-            Some(None) => {}
-            Some(Some((at, rows))) => match writer.write(&rows) {
+        // In the order of the rows, to know which of them are there.
+        sent.sort_by_key(|echo| echo.at);
+        let news = match news {
+            None if sent.is_empty() => None,
+            None => Some((after, Vec::new())),
+            Some((at, rows)) => Some((Some(at), rows)),
+        };
+        if let Some((at, mut rows)) = news {
+            rows.extend(sent.iter().map(|echo| self::sent(echo, home)));
+            name_peers(&mut rows, &names);
+            rows.sort_by_key(|r| r.at);
+            stage_files(config, &writer.unwritten(&rows));
+            match writer.write(&rows) {
                 Ok(Some(_)) => {
-                    after = Some(at);
-                    switch.waits(None);
+                    after = at;
+                    // Each one by its own row: what another holds the place
+                    // of is still owed.
+                    let there = sent.iter().zip(&writer.shown);
+                    let there: Vec<_> = there.filter(|(_, is)| **is).map(|(e, _)| e).collect();
+                    let left = sent.len() - there.len();
+                    if unread.is_none() {
+                        owed = (left > 0).then(|| {
+                            format!("the app does not show {left} sent over Matrix: something else is in their place")
+                        });
+                    }
+                    if let Some(Err(e)) = echoes.as_mut().map(|e| e.written(&there)) {
+                        owed = Some(format!("what was sent over Matrix is not noted: {e}"));
+                    }
+                    switch.waits(unread.clone().or(owed.clone()));
                 }
                 Ok(None) => switch.waits(writer.lacks.clone()),
-                Err(e) => {
-                    switch.waits(Some(format!("the last rows are not written yet: {e}")));
-                    eprintln!(
-                        "daimon-entry: app_stream {}: {e}; written again later",
-                        writer.path.display()
-                    );
+                Err(why) => {
+                    switch.waits(Some(why.clone()));
+                    // Read again on the next pass, with a new connection.
+                    eprintln!("daimon-entry: app_stream: {why}; the stream is written again later");
                     writer.conn = None;
                 }
-            },
+            }
         }
         seen = wake.wait(seen, Duration::from_secs(1));
     }
