@@ -1663,9 +1663,9 @@ def app_settings(x):
                 'from': {'id': who, 'is_bot': bot, 'first_name': 'Fixture'},
                 'forum_topic_edited': {'name': name, 'icon_custom_emoji_id': '1111'}}})
     wait('the app shows that name', lambda: names() == ['PlanU'], 60)
-    time.sleep(2)
-    shown = told('/status', 'Status of PlanU (new engine)')
-    counts = {'app': names(), 'icon': 'Icon: 🚀' in shown, 'posts': len(x.bot.sent) - said,
+    # The icon is looked up as a projection: once the bot's writes of the last minute leave it room.
+    icon = lambda: 'Icon: 🚀' in told('/status', 'Status of PlanU (new engine)') or time.sleep(2)  # noqa: E731
+    counts = {'app': names(), 'icon': wait('the icon was looked up', icon, 90), 'posts': len(x.bot.sent) - said,
               'read_by_the_model': x.harness_read('PlanU')}
     assert counts == {'app': ['PlanU'], 'icon': True, 'posts': 0, 'read_by_the_model': 0}, counts
     report('D4 a name and an icon changed in Telegram itself reach the entry and the app', counts)
