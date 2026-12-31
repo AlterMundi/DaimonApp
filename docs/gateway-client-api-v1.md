@@ -377,6 +377,8 @@ readers are not switched yet.
   status, since nothing waits for it there). `doc.message_id` is the id under
   which the presentation has the same message (`matrix-inbox:MESSAGE` or
   `matrix:MESSAGE`): a client that reads both shows it once.
+  Who wrote over Matrix has `name` too, when the owner's labels registry names
+  that being.
   What it says in a turn that serves only requests of other conversations has
   `asked_by: {conversation, name}`: it is an answer to them, not to the person.
   A client can show it apart, and it is not read aloud by itself. One without it

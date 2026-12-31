@@ -874,6 +874,23 @@ fn an_echo_is_shown_only_by_its_own_words() {
     assert_eq!(shown(&[row("answer", "d-e0000000002", 9)]), [false; 0]);
 }
 
+/// Who wrote over Matrix is called as the owner names them; the same message
+/// from before it had a name is the same.
+#[test]
+fn a_peer_that_the_owner_named_is_called_so() {
+    let names = std::collections::BTreeMap::from([("dm:being:v1:B".into(), "Eko".into())]);
+    let of = |author: &str| {
+        ok(peer("m1", &json!({"being_ref": author}), &json!("Hi"), 3, "h").ok_or("none"))
+    };
+    let mut rows = [of("dm:being:v1:B"), of("dm:being:v1:C")];
+    let before = rows[0].clone();
+    name_peers(&mut rows, &names);
+    assert_eq!(rows[0].doc["name"], "Eko");
+    assert_eq!(rows[1].doc.get("name"), None);
+    assert!(said(&before.doc.to_string(), &rows[0].doc));
+    assert!(said(&rows[0].doc.to_string(), &before.doc));
+}
+
 /// An answer says which conversation asked for it, if only others did; and
 /// whether that is known or not, it is the same answer.
 #[test]

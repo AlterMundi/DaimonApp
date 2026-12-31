@@ -363,6 +363,15 @@ fn peers(o: &OriginalView, home: &str) -> Vec<Row> {
         .collect()
 }
 
+/// Says who each peer is, for those that the owner named.
+fn name_peers(rows: &mut [Row], names: &std::collections::BTreeMap<String, String>) {
+    for row in rows.iter_mut().filter(|r| r.doc["role"] == "peer") {
+        if let Some(name) = row.doc["author"].as_str().and_then(|a| names.get(a)) {
+            row.doc["name"] = name.as_str().into();
+        }
+    }
+}
+
 /// The conversation that a turn answers, when it serves only requests of
 /// others: what it says is not said to the person. One that serves the person
 /// too, what a consultation of its own brought, a step of the goal or the end
@@ -1054,9 +1063,13 @@ fn with_note(r: &Row, was: Option<&str>) -> bool {
 fn said(was: &str, now: &Value) -> bool {
     serde_json::from_str::<Value>(was).is_ok_and(|was| {
         let (mut was, mut before) = (was, now.clone());
-        // Whether it is known whom it answered changes nothing of what was said.
-        for doc in [&mut was, &mut before] {
-            doc.as_object_mut().map(|doc| doc.remove("asked_by"));
+        // Whether it is known whom it answered, or how who wrote it is called,
+        // changes nothing of what was said.
+        for doc in [&mut was, &mut before]
+            .into_iter()
+            .filter_map(Value::as_object_mut)
+        {
+            doc.retain(|k, _| !matches!(k.as_str(), "asked_by" | "name"));
         }
         if let Some(doc) = before.as_object_mut() {
             doc.retain(|k, _| {
@@ -1121,6 +1134,7 @@ pub(crate) fn run(
     let mut after = None;
     let human = writer.human.to_string();
     let in_app = config.app_home.is_some();
+    let names = crate::labels::names(config);
     let mut from = None;
     // Why what was sent over Matrix is not read, until it is.
     let mut unread: Option<String> = None;
@@ -1170,6 +1184,7 @@ pub(crate) fn run(
         };
         if let Some((at, mut rows)) = news {
             rows.extend(sent.iter().map(|echo| self::sent(echo, home)));
+            name_peers(&mut rows, &names);
             rows.sort_by_key(|r| r.at);
             stage_files(config, &writer.unwritten(&rows));
             match writer.write(&rows) {
