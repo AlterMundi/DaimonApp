@@ -31,7 +31,7 @@ class AlertsUnavailable(Exception):
 
 
 class DeliveryDeferred(AlertsUnavailable):
-    """A pre-claim incident re-read for one delivery failed; nothing local or remote was claimed."""
+    """A read that one delivery needs before its claim failed; nothing local or remote was claimed."""
 
 
 def identifier(value):
@@ -357,6 +357,7 @@ class Receiver:
         self.cards = (Cards(self.database, load_responsibility(questbook['responsibility_file']),
                             self.scope, self.grace, self.notices)
                       if questbook is not None else None)
+        self.contract_error = None  # Of this tick: the holds after it wait too, and it is not asked again.
         self.closed = threading.Event()
         self.lock = threading.Lock()
         self.tick_lock = threading.Lock()
@@ -486,7 +487,7 @@ class Receiver:
                     self.sender.verify()
                 deliveries, _ = self.client.collection('/v1/deliveries', 'DeliveryPage',
                     adapter_id=self.adapter, state='pending')
-                handled, now, failed = 0, time.time(), None
+                handled, now, failed, self.contract_error = 0, time.time(), None, None
                 open_keys = {(r['projection']['producer_id'], r['projection']['incident_id']): r['projection']
                              for r in incidents}
                 for delivery in deliveries:
@@ -499,8 +500,9 @@ class Receiver:
                                 continue
                             self.dispatch(delivery, withhold=None if decision == 'send' else decision)
                         except DeliveryDeferred as error:
-                            # Only a failed re-read before any claim is isolated: the delivery
-                            # stays pending, retries next tick and takes no slot from the others.
+                            # Only a failed read before any claim is isolated (its incident, or for a
+                            # hold the contract): the delivery stays pending, retries next tick and
+                            # takes no slot from the others.
                             # Anything at or after the local claim, or any transport failure,
                             # stops the tick so no later delivery is claimed into a dead service.
                             failed = failed or error
@@ -531,6 +533,19 @@ class Receiver:
         with self.database() as db:
             db.execute('UPDATE attempts SET state=?,updated=? WHERE delivery_id=?',
                        ('receipted', int(time.time()), delivery_id))
+
+    def takes_withheld(self):
+        """Whether the service's contract offers `withheld`. One before revision 1.1 has no
+        such route; any other error defers the holds of this tick, and nothing else."""
+        if self.contract_error:
+            raise DeliveryDeferred(self.contract_error)
+        try:
+            return 'withheld' in self.client.call('GET', '/v1/contract', 'Contract')['receipt_outcomes']
+        except AlertsUnavailable as error:
+            if str(error) != 'not_found':
+                self.contract_error = str(error)
+                raise DeliveryDeferred(self.contract_error) from None
+            return False
 
     def reconcile(self):
         with self.database() as db:
@@ -659,6 +674,10 @@ class Receiver:
             elif current['processing_state'] == 'resolved':
                 # Resolved with work not confirmed safe: the open notice carries that loss.
                 value = {**value, 'work_preserved': False}
+        # Asked before any local or service claim, so a failure here strands nothing.
+        unsent = {'outcome': 'failed'}
+        if withhold and self.takes_withheld():
+            unsent = {'outcome': 'withheld', 'withheld_reason': withhold}
         with self.database() as db:
             db.execute("DELETE FROM attempts WHERE state='receipted' AND updated<?", (int(time.time()) - 30 * 86400,))
             db.execute('DELETE FROM withheld WHERE delivery_id NOT IN (SELECT delivery_id FROM attempts)')
@@ -684,11 +703,11 @@ class Receiver:
         self.authorized()
         if self.closed.is_set():
             return
-        # A withheld notice is never sent: v1 records it as a final non-delivery
-        # (failed, no message reference); the journal keeps the actual reason.
+        # A withheld notice is never sent: it is a final `withheld` with its reason, or where the
+        # service does not offer that, `failed`. The journal keeps the reason either way.
         card = self.cards.pointer(value) if self.cards is not None and not withhold else None
         result = {'request_id': request_id,
-                  **({'outcome': 'failed'} if withhold
+                  **(unsent if withhold
                      else self.sender.send(value, card=card) if card else self.sender.send(value))}
         validate(result, 'ReceiptInput')
         with self.database() as db:

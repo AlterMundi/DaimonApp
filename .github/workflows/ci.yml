@@ -1653,7 +1653,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: AlterMundi/daimon-alerts
-          ref: 8a7d66977d2efdfc954f8a7fad2d499e01da6973
+          ref: 281576877cc778bc3eb051a3c002f5072c59946c
           path: .alerts-core
       - run: cargo build --locked --manifest-path .alerts-core/Cargo.toml
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
