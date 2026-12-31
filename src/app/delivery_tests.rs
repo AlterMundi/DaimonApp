@@ -321,10 +321,76 @@ async fn no_refusal_ends_what_takes_deliveries() {
     };
     let (open, next) = (operation::OPEN, operation::NEXT);
     assert_eq!(all, [open, next, next, open, open, next, next]);
-    // The Gateway answers nobody now: a stop does not wait for it.
+}
+
+/// It is known, nothing was ever given, and the Gateway answers no more: the
+/// stop leaves its word and does not wait.
+#[tokio::test]
+async fn a_known_one_with_nothing_in_hand_stops_at_once() {
+    let dir = private();
+    let socket = dir.path().join("owner.sock");
+    let mut asked = played(&socket, vec![None]).await;
+    let client = TelegramClient::new("token".into(), "http://127.0.0.1:9".into());
+    let mut receiver = Receiver::new(&socket, &client);
+    let held = async {
+        assert_eq!(asked.recv().await.as_deref(), Some(operation::OPEN));
+        assert_eq!(asked.recv().await.as_deref(), Some(operation::NEXT));
+    };
+    tokio::select! {
+        never = receiver.run() => match never {},
+        held = tokio::time::timeout(Duration::from_secs(20), held) => held.unwrap(),
+    }
     let before = std::time::Instant::now();
     receiver.finish().await;
-    assert!(before.elapsed() < Duration::from_secs(10));
+    let took = before.elapsed();
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    drop(receiver);
+    let last = tokio::time::timeout(Duration::from_secs(5), asked.recv()).await;
+    assert_eq!(last.unwrap().as_deref(), Some(operation::CLOSE));
+}
+
+/// One given to a run that never got it is for the next run, though nobody
+/// waited for the answer to the word that says so.
+#[tokio::test]
+async fn one_on_its_way_at_a_stop_is_for_the_next_run() {
+    let (_dir, socket, mut store, _db) = served().await;
+    let client = TelegramClient::new("token".into(), "http://127.0.0.1:9".into());
+    let mut receiver = Receiver::new(&socket, &client);
+    let known = async {
+        while store.out_kinds("telegram").unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // The receiver sees the answer, and asks for the next one.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    };
+    tokio::select! {
+        never = receiver.run() => match never {},
+        () = known => {}
+    }
+    // Its question was cut: the Gateway gives this to a run that will not see it.
+    let here = ConversationKey::new(HERE);
+    let message = Said::Message(Message::default());
+    store.put_out(&says("m", &message), now()).unwrap();
+    for _ in 0..200 {
+        if store
+            .next_out("telegram", receiver.run_id(), &[], now())
+            .unwrap()
+            .is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(store.out_state(&here, "m").unwrap(), Some(OutState::Taken));
+    receiver.finish().await;
+    drop(receiver);
+    for _ in 0..500 {
+        if store.out_state(&here, "m").unwrap() == Some(OutState::Waiting) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{:?}", store.out_state(&here, "m").unwrap());
 }
 
 #[tokio::test]

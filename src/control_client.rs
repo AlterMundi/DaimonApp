@@ -260,6 +260,18 @@ async fn request_with_timeout(
     .await
     .context("Control acceptance unavailable; inspect the retained operation before retrying")?
 }
+
+/// Leaves a request and does not wait for what comes of it: the Gateway reads
+/// it whole, whether or not this end is still there.
+#[cfg(unix)]
+pub(crate) async fn leave(path: &std::path::Path, request: &serde_json::Value) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let mut bytes = serde_json::to_vec(request)?;
+    bytes.push(b'\n');
+    connect_owner(path).await?.write_all(&bytes).await?;
+    Ok(())
+}
+
 #[cfg(unix)]
 pub(crate) async fn connect_owner(path: &std::path::Path) -> Result<tokio::net::UnixStream> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};

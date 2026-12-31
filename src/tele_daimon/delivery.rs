@@ -27,8 +27,8 @@ const ASK: Duration = Duration::from_secs(15);
 const AGAIN: Duration = Duration::from_secs(1);
 /// The longest of those pauses: each one is twice the one before.
 const AGAIN_AT_MOST: Duration = Duration::from_secs(30);
-/// How long a stop waits for the Gateway to know of it.
-const GOODBYE: Duration = Duration::from_secs(3);
+/// The longest a stop takes to leave its word at the Gateway.
+const GOODBYE: Duration = Duration::from_millis(250);
 /// Items shown at a time, each of its own conversation.
 const AT_ONCE: usize = 16;
 /// How long the ones in hand are waited for at a stop.
@@ -90,6 +90,11 @@ impl Receiver {
             shown: JoinSet::new(),
             known: false,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_id(&self) -> &str {
+        &self.run
     }
 
     /// Takes and shows. It never ends by itself: it runs beside what brings
@@ -167,15 +172,20 @@ impl Receiver {
         if !self.known {
             return;
         }
-        // One that was on its way here goes to the next run.
+        // One that was on its way here goes to the next run. The word is left
+        // in the socket, where the Gateway reads it also with this process
+        // gone: nobody waits for its answer.
         let close = Close {
             client: CLIENT.into(),
             run: self.run.clone(),
             in_hand: self.hands(|hands| hands.iter().cloned().collect()),
         };
-        let said = ask(&self.socket, operation::CLOSE, &close);
-        if !matches!(tokio::time::timeout(GOODBYE, said).await, Ok(Ok(_))) {
-            tracing::warn!("The Gateway does not know that deliveries stop here");
+        let said = async {
+            let request = framed(operation::CLOSE, &close)?;
+            crate::control_client::leave(&self.socket, &request).await
+        };
+        if !matches!(tokio::time::timeout(GOODBYE, said).await, Ok(Ok(()))) {
+            tracing::warn!("The Gateway was not told that deliveries stop here");
         }
     }
 
@@ -207,11 +217,15 @@ impl Receiver {
     }
 }
 
-async fn ask(socket: &Path, operation: &str, body: &impl serde::Serialize) -> Result<Value> {
+fn framed(operation: &str, body: &impl serde::Serialize) -> Result<Value> {
     let mut frame = serde_json::to_value(body)?;
     frame["api"] = json!(GATEWAY_CLIENT_API);
     frame["operation"] = json!(operation);
-    let answer = crate::control_client::request(socket, json!({"gateway_client": frame})).await?;
+    Ok(json!({"gateway_client": frame}))
+}
+
+async fn ask(socket: &Path, operation: &str, body: &impl serde::Serialize) -> Result<Value> {
+    let answer = crate::control_client::request(socket, framed(operation, body)?).await?;
     if answer["schema"] != GATEWAY_CLIENT_API {
         bail!("The Gateway did not answer a delivery operation");
     }
