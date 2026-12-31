@@ -761,6 +761,97 @@ fn an_end_that_was_told_is_not_told_again_with_the_answer() {
     }
 }
 
+/// The end of a turn says which rows are its answer, whether they are there
+/// already or still to come; of one that only said how it goes, none. A row that
+/// an earlier release wrote says nothing of it, and stays as it is.
+#[test]
+fn the_end_of_a_turn_names_its_answer() {
+    let of = |id: &str, kind, text: &str, state| {
+        let mut one = answer(&[], state);
+        (one.id, one.kind) = (daimon_core::ids::DeliveryId::new(id), kind);
+        one.text = text.into();
+        one
+    };
+    let (first, last) = ("d-e0000000004", "d-e0000000005");
+    let (progress, said) = (DeliveryKind::Progress, DeliveryKind::Answer);
+    let on_its_way = || of(first, progress, "I look", published());
+    let words = |kind| of(last, kind, "World", published());
+    let apart = |state| of("d-e0000000006", said, "World", state);
+    for (case, ended, want, there) in [
+        (
+            "still to come",
+            vec![on_its_way(), apart(DeliveryState::Pending)],
+            json!(["d-e0000000006"]),
+            false,
+        ),
+        (
+            "there since before",
+            vec![on_its_way(), words(said)],
+            json!([last]),
+            true,
+        ),
+        (
+            "there, and sent apart",
+            vec![on_its_way(), words(progress), apart(published())],
+            json!(["d-e0000000006", last]),
+            true,
+        ),
+        (
+            "it waits for another one",
+            vec![on_its_way(), words(progress)],
+            json!([]),
+            false,
+        ),
+    ] {
+        let dir = ok(tempfile::tempdir());
+        let path = store(dir.path(), true);
+        let mut w = ok(Writer::new(&path, "100", "-1001:8"));
+        let look = |deliveries, result| {
+            let mut obs = observed(deliveries);
+            obs.turns = vec![turn(2, false, result)];
+            rows(&obs, "-1001:8", "e", "100", Timestamp(20))
+        };
+        let runs = ended.iter().filter(|d| d.id.0 != "d-e0000000006");
+        let runs = runs.cloned().map(|mut d| {
+            d.kind = progress;
+            d
+        });
+        ok(w.write(&look(runs.collect(), None)));
+        let ended = look(ended, Some(completed()));
+        ok(w.write(&ended));
+        let docs = || {
+            let conn = ok(Connection::open(&path));
+            let mut all = ok(conn.prepare("SELECT doc FROM integrator_stream ORDER BY seq"));
+            let all = ok(all.query_map([], |r| r.get::<_, String>(0)));
+            let all: Vec<Value> = all.map(|doc| ok(serde_json::from_str(&ok(doc)))).collect();
+            all.into_iter()
+        };
+        let end = docs().find(|doc| doc["status"] == "completed");
+        assert_eq!(
+            end.map(|doc| doc["answer"].clone()),
+            Some(want.clone()),
+            "{case}"
+        );
+        let its = |doc: &Value| {
+            want.as_array()
+                .is_some_and(|all| all.contains(&doc["delivery"]))
+        };
+        assert_eq!(docs().filter(its).count(), usize::from(there), "{case}");
+        assert!(docs().all(|doc| doc["status"] != "running" || doc.get("answer").is_none()));
+        // One that an earlier release wrote.
+        let conn = ok(Connection::open(&path));
+        ok(conn.execute(
+            "UPDATE integrator_stream SET doc=json_remove(doc,'$.answer')",
+            [],
+        ));
+        let before: Vec<Value> = docs().collect();
+        let mut again = ok(Writer::new(&path, "100", "-1001:8"));
+        let done = ok(ok(again.write(&ended)).ok_or("waits"));
+        assert_eq!((done.new, done.conflicting), (0, 0), "{case}");
+        assert!(docs().eq(before), "{case}");
+    }
+}
+
 /// Every row by its key: the text, the whole text and the doc.
 fn wholes(path: &Path) -> Vec<(String, Option<String>, Value)> {
     let conn = ok(Connection::open(path));

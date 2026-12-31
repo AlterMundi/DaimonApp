@@ -68,7 +68,9 @@
 //!   Telegram has it, as a `progress` reply that answers nothing: it keeps its
 //!   key and stays as it was written when it proves to be a part of the answer,
 //!   and an answer with the same words, sent as a message of its own, is not
-//!   written again. After the turn none is written any more. A step of the goal
+//!   written again. After the turn none is written any more. The end of the turn
+//!   says which were its answer (`answer`, their ids): none, if it only said how
+//!   it goes and waits for something. A step of the goal
 //!   is told to run from its start, though it said nothing yet.
 //! - **Settled by hand is said so.** An answer whose acknowledgement was lost
 //!   and that a person settled as seen, or dismissed, ends the wait of its
@@ -722,6 +724,24 @@ pub(crate) fn rows(
             .max()
             .copied()
             .unwrap_or(t.started_at.0.min(now.0));
+        // Which rows are its answer, known when it ends: one can be there since
+        // before, as what was said on the way, and another is still to come.
+        let of_it = |kind| {
+            (obs.deliveries.iter()).filter(move |d| {
+                d.turn.as_ref() == Some(&t.id)
+                    && d.kind == kind
+                    && d.destination.shows(home)
+                    && visible_to(&d.audience, human)
+            })
+        };
+        let answer: Vec<&str> = of_it(DeliveryKind::Answer)
+            .flat_map(|d| {
+                // The words that were there are its row (`Only::Without`).
+                let same = of_it(DeliveryKind::Progress).filter(|x| x.text == d.text);
+                std::iter::once(d).chain(same)
+            })
+            .map(|d| d.id.0.as_str())
+            .collect();
         let mut statuses = Vec::new();
         if shown || status == "running" {
             statuses.push(("running", started));
@@ -755,6 +775,11 @@ pub(crate) fn rows(
             }
         }
         for (status, at) in statuses {
+            let mut doc = json!({"local_turn": t.id.0, "status": status,
+                "continuation": t.continuation, "conversation": home, "engine": "new"});
+            if status != "running" {
+                doc["answer"] = json!(answer);
+            }
             out.push(Row {
                 kind: "status",
                 source: "core_turns",
@@ -762,8 +787,7 @@ pub(crate) fn rows(
                 at,
                 text: None,
                 whole: None,
-                doc: json!({"local_turn": t.id.0, "status": status,
-                    "continuation": t.continuation, "conversation": home, "engine": "new"}),
+                doc,
                 only: if shown || status == "running" {
                     Only::Always
                 } else {
@@ -1148,13 +1172,14 @@ fn with_note(r: &Row, was: Option<&str>) -> bool {
 fn said(was: &str, now: &Value) -> bool {
     serde_json::from_str::<Value>(was).is_ok_and(|was| {
         let (mut was, mut before) = (was, now.clone());
-        // Whether it is known whom it answered, or how who wrote it is called,
-        // changes nothing of what was said.
+        // Whether it is known whom it answered, how who wrote it is called, or
+        // which was the answer of a turn that ended, changes nothing of what
+        // was said.
         for doc in [&mut was, &mut before]
             .into_iter()
             .filter_map(Value::as_object_mut)
         {
-            doc.retain(|k, _| !matches!(k.as_str(), "asked_by" | "name"));
+            doc.retain(|k, _| !matches!(k.as_str(), "asked_by" | "name" | "answer"));
         }
         if let Some(doc) = before.as_object_mut() {
             doc.retain(|k, _| {
