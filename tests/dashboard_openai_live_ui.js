@@ -584,9 +584,101 @@ function fixture({nativeChoice=false,entryReview=false,modeMismatch=false,review
  assert.equal(returned.historyBatches.length,initialBatches+1);
  await returned.engine.restoreHistory(true,true);
  assert.equal(returned.historyStates.at(-1).more,false);
- const backupNotice=fixture({voiceBackup:{provider:'openai-live',voice:'cedar',configured_voice:'profunda_octava',reason:'local_command_read_aloud_only',message:'Live conversation uses the OpenAI backup voice.'}});
+ const vm=require('node:vm');
+ const backupMsg='Live conversation uses OpenAI; Ratios is for reading replies.';
+ const backupNotice=fixture({voiceBackup:{provider:'openai-live',voice:'cedar',configured_voice:'profunda_octava',reason:'local_command_read_aloud_only',message:backupMsg}});
  await backupNotice.start();
- assert(backupNotice.states.some(s=>s.message==='Listening · Live conversation uses the OpenAI backup voice.'),'Live state should surface explicit OpenAI backup voice notice');
- await backupNotice.engine.hold();
+ const activeState=backupNotice.states.find(s=>s.active===true&&s.voiceNotice===backupMsg);
+ assert(activeState,'Active Live state should surface voiceNotice for the modal');
+ // Exercise real voice-mode.js modal to confirm voiceNotice is visible while listening===true.
+ {
+  const mk=tag=>({tagName:tag.toUpperCase(),children:[],dataset:{},attributes:{},handlers:{},style:{},
+    classList:{add(){},remove(){},toggle(){}},
+    setAttribute(k,v){this.attributes[k]=String(v);},getAttribute(k){return this.attributes[k]??null;},removeAttribute(k){delete this.attributes[k];},
+    addEventListener(k,fn){this.handlers[k]=fn;},
+    append(...xs){for(const x of xs){x.parentNode=this;this.children.push(x);}},
+    before(n){this.beforeNode=n;},replaceWith(){},focus(){},showModal(){this.open=true;},close(){this.open=false;},
+  });
+  const body=mk('body'),portrait=mk('div');body.append(portrait);
+  const vmDoc={hidden:false,activeElement:null,body,createElement:mk,createComment:()=>mk('#comment'),addEventListener(){}};
+  const vmCtx=vm.createContext({window:{addEventListener(){},matchMedia:()=>({matches:false,addEventListener(){}})},document:vmDoc,setTimeout,clearTimeout});
+  vm.runInContext(fs.readFileSync('dashboard/web/voice-mode.js','utf8'),vmCtx);
+  const mode=vmCtx.window.ConversationVoiceMode.mount({portrait,canEnter:()=>true,canStart:()=>true,onEnter(){},onSpeak(){},onSuspend(){},onLeave(){},getAttention:()=>0});
+  mode.configure(true,true);
+  portrait.handlers.click({isTrusted:true});
+  mode.update({continuousState:activeState});
+  const dialog=body.children.find(c=>c.tagName==='DIALOG');
+  const noticeEl=dialog.children.find(c=>c.dataset?.voiceNotice==='true');
+  assert(noticeEl,'Expected dedicated voiceNotice element in voice-mode dialog');
+  assert.equal(noticeEl.hidden,false,'voiceNotice must be visible while Live conversation is active/listening');
+  assert.equal(noticeEl.textContent,backupMsg);
+  await backupNotice.engine.hold();
+  mode.update({continuousState:backupNotice.states.at(-1)});
+  assert.equal(noticeEl.hidden,true,'voiceNotice clears when Live session ends');
+  mode.close();
+ }
+ // Exercise real voice-studio.js for local-command model-swap compatibility and disabled audition.
+ {
+  const mk=tag=>({tagName:tag.toUpperCase(),children:[],dataset:{},attributes:{},handlers:{},style:{},value:'',textContent:'',disabled:false,hidden:false,
+    classList:{add(){},remove(){},toggle(){}},
+    setAttribute(k,v){this.attributes[k]=String(v);},getAttribute(k){return this.attributes[k]??null;},removeAttribute(k){delete this.attributes[k];},
+    addEventListener(k,fn){this.handlers[k]=fn;},
+    append(...xs){for(const x of xs){x.parentNode=this;this.children.push(x);}},
+    replaceChildren(...xs){this.children=[];this.append(...xs);},
+    querySelectorAll(sel){
+      const out=[];
+      const walk=el=>{for(const c of el.children||[]){
+        if(sel==='button'&&c.tagName==='BUTTON')out.push(c);
+        else if(sel==='[data-sample-play]'&&c.dataset?.samplePlay)out.push(c);
+        walk(c);
+      }};
+      walk(this);return out;
+    },
+  });
+  const container=mk('div');
+  const previewPosts=[];
+  const oldRevId='11111111-1111-4111-8111-111111111111';
+  const api=async(route,body)=>{
+    if(route==='interaction/avatars/voice'&&!body){
+      return {
+        generation:1,
+        active:oldRevId,
+        audition_available:true,
+        compatible_models:['gpt-live-1.1'],
+        profiles:[
+          {provider:'openai',api:'gpt-live',model:'gpt-live-1.1',voice:'cedar'},
+          {provider:'local-command',api:'read-aloud',model:'ratios-t2-es-ar',voice:'profunda_octava'},
+        ],
+        versions:[{
+          id:oldRevId,name:'Profunda octava',delivery:'',
+          profile:{provider:'local-command',api:'read-aloud',model:'ratios-v2-es-ar',voice:'profunda_octava'},
+        }],
+      };
+    }
+    if(route==='interaction/avatars/voice/previews'){
+      if(body)previewPosts.push(body);
+      return {generation:0,batches:[]};
+    }
+    throw Error('Unexpected route '+route);
+  };
+  const studioDoc={hidden:false,documentElement:{lang:'en'},addEventListener(){},createElement:mk,createElementNS:(_ns,tag)=>({...mk(tag),namespaceURI:_ns})};
+  const studioCtx=vm.createContext({window:{addEventListener(){}},navigator:{language:'en'},document:studioDoc,TextEncoder,URL,Blob,crypto:require('node:crypto').webcrypto});
+  vm.runInContext(fs.readFileSync('dashboard/web/voice-studio.js','utf8'),studioCtx);
+  const studio=studioCtx.window.VoiceStudioUI.mount({parent:container,api,credential:()=>'cred'});
+  studio.open();
+  await new Promise(r=>setTimeout(r,20));
+  const findAll=(el,pred)=>el.children.flatMap(c=>[...(pred(c)?[c]:[]),...findAll(c,pred)]);
+  const useBtn=findAll(container,c=>c.tagName==='BUTTON'&&c.textContent==='Use this voice')[0];
+  const listenBtn=findAll(container,c=>c.tagName==='BUTTON'&&(c.className||'').includes('voice-studio-play'))[0];
+  assert(useBtn&&listenBtn,'Expected Use and Listen controls in Voice Studio');
+  assert.equal(useBtn.disabled,false,'Saved local-command revision stays compatible across model swap (v2 -> t2)');
+  assert.equal(listenBtn.disabled,true,'Listen preview button must be disabled for local-command profile');
+  const localBtn=findAll(container,c=>c.tagName==='BUTTON'&&c.dataset?.voice==='profunda_octava')[0];
+  assert(localBtn,'Expected local-command voice button');
+  localBtn.handlers.click();
+  await new Promise(r=>setTimeout(r,20));
+  assert.equal(previewPosts.length,0,'Clicking a Ratios local-command voice must not call OpenAI preview audition');
+  studio.reset();
+ }
  console.log('Public Live: admission/ICE/started ordering, exact original recovery, source sealing with later frames/duplicate control/missing uploads/empty prefix/changed owner, engine isolation/retirement fences and paged history passed.');
 })().catch(error=>{console.error(error);process.exitCode=1;});

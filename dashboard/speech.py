@@ -51,6 +51,8 @@ def speech_part(source, bound=None):
         if match.start() < end < match.end():
             end = match.start() if match.start() >= 60 else match.end()
             break
+    if end >= len(text):
+        return source
     return {**source, 'text':text[:end], 'next_offset':source['offset']+end}
 
 
@@ -101,18 +103,23 @@ class Speech:
         self.timeout = config.get('timeout_seconds', 60)
         if not self.binding.is_absolute() or type(self.timeout) is not int or not 1 <= self.timeout <= 120:
             raise ValueError('Absolute owner speech binding and bounded deadline required')
-        self.incremental = config.get('incremental_segments',False)
+        has_incremental = 'incremental_segments' in config
+        self.incremental = config.get('incremental_segments', False)
         if type(self.incremental) is not bool:
             raise ValueError('incremental_segments must be a boolean')
         self.streaming = config.get('streaming_output',False)
         if type(self.streaming) is not bool:
             raise ValueError('streaming_output must be a boolean')
-        if self.streaming:
-            try:
-                if speech_render.route(self.binding)['provider'] == 'local-command':
-                    raise ValueError('Local command speech cannot declare streaming_output')
-            except (OSError, speech_render.RenderError):
-                pass
+        try:
+            is_local = speech_render.route(self.binding)['provider'] == 'local-command'
+        except (OSError, ValueError, speech_render.RenderError):
+            is_local = False
+        if is_local:
+            if self.streaming:
+                raise ValueError('Local command speech cannot declare streaming_output')
+            if has_incremental and not self.incremental:
+                raise ValueError('Local command speech requires incremental_segments=true')
+            self.incremental = True
         self.word_timestamps = config.get('word_timestamps',False)
         if type(self.word_timestamps) is not bool:
             raise ValueError('word_timestamps must be a boolean')

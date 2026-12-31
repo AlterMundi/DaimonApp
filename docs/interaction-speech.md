@@ -1,13 +1,14 @@
 # Speech rendering component
 
-`scripts/speech_render.py` implements the canonical OpenAI read-aloud route and
-its retained result reader. Ordinary current Conversation receiving is
-OpenAI-only: preserve the selected account, default voice and distinct saved
-OpenAI Live profiles. NVIDIA/Qwen formats below document historical artifacts;
-they are not current receiving defaults or permission to reactivate a provider.
-The helper does not authenticate a human or grant conversation access. The
-canonical presentation API validates source, actor and revision before synthesis;
-do not expose the CLI as a public endpoint or let a model choose its binding.
+`scripts/speech_render.py` implements the read-aloud route renderer and its
+retained result reader, supporting both Ratios (`local-command`, default when
+configured) and OpenAI (`openai-realtime` backup). Preserve each receiver's
+selected account, default voice and distinct saved OpenAI Live profiles.
+NVIDIA/Qwen formats below document historical artifacts; they are not current
+receiving defaults or permission to reactivate a provider. The helper does not
+authenticate a human or grant conversation access. The canonical presentation
+API validates source, actor and revision before synthesis; do not expose the CLI
+as a public endpoint or let a model choose its binding.
 
 The existing text result remains canonical. A future receiving caller must
 validate the human, source result, session, audience and current correction
@@ -21,11 +22,75 @@ canonical read/part API; a missing phase must not hide text that Telegram alread
 received. This compatibility does not enroll another work topic, invent request
 coverage, or regenerate a response. Explicit commentary keeps its progress kind.
 
+## Ratios local-command configuration
+
+Ratios reads replies aloud through the generic `local-command` provider, with no
+model paths or credentials in the repository. Create an owner-only (`0600`)
+private route JSON file using absolute local paths:
+
+```json
+{
+  "schema": "telecodex.speech-route/v1",
+  "provider": "local-command",
+  "model": "ratios-v2-es-ar",
+  "voice": "profunda_octava",
+  "language": "es-AR",
+  "command": ["/absolute/private/local-tts-wrapper"],
+  "digest_files": ["/absolute/private/model.weights"],
+  "cache_root": "/absolute/private/speech-cache",
+  "timeout_seconds": 30
+}
+```
+
+The wrapper runs inside `unshare -r -n -p -f --kill-child=SIGKILL` (isolated
+user, network and PID namespaces) with a minimal environment (`PATH`, `LANG`,
+`LC_ALL`, `PYTHONNOUSERSITE=1`), stays in the renderer's process group so
+supervisor timeouts or cancellations kill the entire descendant tree atomically,
+reads bounded JSON (`schema`, `text`, `language`, `voice`) on stdin, and writes
+complete mono 16-bit PCM WAV (up to 48 kHz, bounded to 8 MiB and 120 seconds) to
+stdout. Cache identity hashes `model`, `command[0]` bytes, and every regular
+file in `digest_files` (missing or non-regular assets fail closed). Streaming
+output is rejected (`streaming_output=true` refuses startup); `incremental_segments`
+defaults to `true` (explicit `false` refuses startup) so replies chunk into
+240-character parts with a certified lookahead boundary.
+
+### Reading default rule
+
+**One-sentence rule:** Reading uses `speech_default` when set (`local` requires a
+readable `local-command` route in `[speech]` and fails closed at startup;
+`openai` uses `[speech_openai]`; `current` uses `[speech]`); when omitted,
+`voice_services_only="openai"` retires legacy `[speech]` (refusing startup if
+`[speech]` holds a `local-command` route without `speech_default="local"`), and
+otherwise a readable `[speech]` binding is required (failing closed if
+unreadable or missing) where `local-command` always wins over
+`voice_services_default="openai"`.
+
+| Setting | Decides | Notes |
+| --- | --- | --- |
+| `speech_default` | Which engine reads replies by default (`local`, `openai`, `current`) | Independent of ASR/Live. `local` requires a readable `local-command` route in `[speech]` and refuses startup on failure. |
+| `[speech]` | Primary local/current read-aloud route binding | Active when `speech_default="local"`, `speech_default="current"`, or `voice_services_only` is unset. Never falls back to OpenAI on unreadable/missing file. |
+| `[speech_openai]` | OpenAI `openai-realtime` read-aloud route | Serves as explicit OpenAI backup when Ratios is default, or primary when OpenAI is default. |
+| `voice_services_default` | ASR / Live conversation default (`current` or `openai`) | Does not override a configured `local-command` reading route. |
+| `voice_services_only` | Retires legacy non-OpenAI ASR and legacy `[speech]` when `"openai"` | Kept for OpenAI-only retirement of legacy providers; combine with `speech_default="local"` for Ratios read-aloud + OpenAI ASR/Live. |
+
+When `local-command` is the default reader:
+- Failing local synthesis returns HTTP `503` with `X-Speech-Provider: local-command`,
+  `X-Speech-Backup-Available: openai` (when configured) and zero automatic OpenAI
+  fallback.
+- Web clients select **Ratios (default)** or **OpenAI (backup)** in Conversation
+  Settings. To stop mixed-version open browser tabs from triggering unintended
+  paid OpenAI synthesis, `POST /api/interaction/audio` requires
+  `speech_backup: true` alongside `speech_provider: "openai"` (old tabs without
+  it receive HTTP `409` before any provider call).
+- Native DaimonApp clients use `POST /api/gateway/v1/speech`: omitting
+  `speech_provider` uses Ratios; sending `speech_provider: "openai"` uses the
+  explicit OpenAI backup.
+
 ## Current OpenAI configuration
 
 Reuse the existing owner-only OpenAI credential file; do not copy a key into
 arguments, browser data, this document or a second credential store. A private
-route can select the already qualified default:
+route can select the already qualified OpenAI backup or default:
 
 ```json
 {
@@ -45,12 +110,16 @@ route can select the already qualified default:
 
 Keep each receiver's actual selected voice/account instead of copying this
 example over later human choices. Realtime2.1mini uses the Realtime transport,
-not a model-name substitution in `/v1/audio/speech`. The receiving dashboard
-selects `voice_services_default="openai"` and `voice_services_only="openai"`;
-its `speech_openai` engine selects this binding with `streaming_output=true`.
-A compatible `speech` engine aliases that same OpenAI binding. Disable the
-legacy streaming-transcription route and retain the separately qualified OpenAI
-transcription profile. This changes no native model or other conversation.
+not a model-name substitution in `/v1/audio/speech`. When running OpenAI-only
+without Ratios, the receiving dashboard selects `voice_services_default="openai"`
+and `voice_services_only="openai"`; its `speech_openai` engine selects this
+binding with `streaming_output=true`. When running Ratios by default alongside
+OpenAI ASR/Live, keep `voice_services_default="openai"` and
+`voice_services_only="openai"`, add `speech_default="local"`, and point `[speech]`
+to the `local-command` route while keeping `[speech_openai]` as the explicit
+Settings backup. Disable the legacy streaming-transcription route and retain the
+separately qualified OpenAI transcription profile. This changes no native model
+or other conversation.
 
 The canonical stream emits validated mono24kHz PCM16 before response completion.
 Realtime inherits the read-aloud instruction from the session. The response

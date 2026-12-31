@@ -33,10 +33,13 @@ It does not copy the current app. What it may not break:
    in which each person moves.
 6. It holds no release, repair or move.
 
-**Voice:** OpenAI reads the answers (Nicolás, 30 December 2026). Reading aloud and
-transcribing a clip change provider with their route file (#2118), and the native app uses
-the same two pieces. Trying Gemini as the voice is noted for later in #302, with no date.
-The live conversation stays with OpenAI until the continuous voice of the native app.
+**Voice:** Ratios reads replies aloud by default via the generic `local-command` route,
+with OpenAI kept as an explicit backup selectable in Settings and zero automatic fallback
+(Nicolás, 31 December 2026; supersedes the 30 December 2026 OpenAI read-aloud default).
+Reading aloud and transcribing a clip change provider with their route file (#2118), and
+the native app uses the same contract (`/api/gateway/v1/speech`). Trying Gemini as the
+voice is noted for later in #302, with no date. The live conversation stays with OpenAI
+until the continuous voice of the native app.
 
 ## One release for every Topic —25December2026
 

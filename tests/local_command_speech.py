@@ -293,15 +293,24 @@ sys.exit(7)
         with self.assertRaisesRegex(speech.RenderError, 'retained-render-outcome-no-automatic-retry'):
             speech.render(self.binding, req_fail)
 
-        # 2. Timeout kills entire process group (including background child!)
-        child_pid_file = self.root / 'child.pid'
+        # 2. Timeout kills entire process tree (including detached background child!)
+        child_started = self.root / 'child.started'
+        child_marker = self.root / 'child.survived'
+        grandchild = write_executable(
+            self.root / 'grandchild-tts',
+            f"""import time
+with open({str(child_started)!r}, 'w', encoding='utf-8') as out:
+    out.write('1')
+time.sleep(1.5)
+with open({str(child_marker)!r}, 'w', encoding='utf-8') as out:
+    out.write('ALIVE')
+""",
+        )
         hang_exe = write_executable(
             self.root / 'hang-tts',
             f"""import subprocess, sys, time
 _ = sys.stdin.buffer.read()
-child = subprocess.Popen(['/bin/sleep', '30'])
-with open({str(child_pid_file)!r}, 'w') as out:
-    out.write(str(child.pid))
+subprocess.Popen([sys.executable, {str(grandchild)!r}], start_new_session=True)
 time.sleep(30)
 """,
         )
@@ -311,18 +320,9 @@ time.sleep(30)
         with self.assertRaisesRegex(speech.RenderError, 'unconfirmed'):
             speech.render(self.binding, req_timeout)
         self.assertFalse((self.cache / tid / 'audio.wav').exists())
-        if child_pid_file.exists():
-            child_pid = int(child_pid_file.read_text().strip())
-            deadline = time.monotonic() + 2.0
-            alive = True
-            while time.monotonic() < deadline:
-                try:
-                    os.kill(child_pid, 0)
-                    time.sleep(0.05)
-                except ProcessLookupError:
-                    alive = False
-                    break
-            self.assertFalse(alive, f'Background child pid {child_pid} survived timeout killpg')
+        self.assertTrue(child_started.exists(), 'Expected detached grandchild to have started before timeout')
+        time.sleep(1.8)
+        self.assertFalse(child_marker.exists(), 'Detached grandchild survived timeout kill')
 
         # 3. Invalid / truncated WAV, stereo WAV, and stdout > MAX_AUDIO fail cleanly
         cases = [

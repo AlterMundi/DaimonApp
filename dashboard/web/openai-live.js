@@ -13,7 +13,7 @@ window.PublicLiveConversation=(()=>{
     let durable=Promise.resolve(),uploads=Promise.resolve(),persisting=0,sourceBoundary;
     let captureLocks,releaseMicrophone;
     let restored,restoring,historyBefore,historyGeneration=0,historyFailed,answeredVisit;
-    let replacementReview,voiceContinuation,outputLevel=0,inputLevel=0;
+    let replacementReview,voiceContinuation,voiceBackup,outputLevel=0,inputLevel=0;
     const inputMeter=window.ConversationVoiceMode?.meter?.(value=>{inputLevel=value;state();});
     const digest=async blob=>[...new Uint8Array(await crypto.subtle.digest('SHA-256',await blob.arrayBuffer()))].map(v=>v.toString(16).padStart(2,'0')).join('');
     // View updates have no transport/capture authority. In particular a failed
@@ -22,6 +22,7 @@ window.PublicLiveConversation=(()=>{
     const state=message=>present(onState,{active,starting,working:closing,untilStop:continuity,pending:originals.size>0,floor:false,
       reviewRequired:!!replacementReview&&replacementReview.binding===getBinding(),
       reconnecting:!closing&&(renewing||peer?.connectionState==='disconnected'),
+      voiceNotice:active&&!closing&&typeof voiceBackup?.message==='string'?voiceBackup.message:'',
       audioEnabled:audible,audioPaused:paused,playback:paused?'paused':audible&&outputLevel>0?'playing':'idle',outputLevel:paused||!audible?0:outputLevel,inputLevel:active&&!closing?inputLevel:0,...(message?{message}:{})});
     const notify=()=>present(onRecovery,[...originals.values()]);
     const usage=value=>{try{onUsage({visit,binding,...value});}catch{/* Diagnostics never fail voice cleanup. */}};
@@ -182,7 +183,7 @@ window.PublicLiveConversation=(()=>{
       // Keep every physical visit's recovery fence until its automatic upload
       // queue settles, without holding Stop/navigation on network completion.
       const retired=unlock;unlock=undefined;uploads.then(()=>retired?.(),()=>retired?.());
-      closing=false;state(completionMessage||message);notify();
+      closing=false;voiceBackup=undefined;state(completionMessage||message);notify();
     }
     let shortExpiries=0;
     async function renew({finalized=false}={}){
@@ -226,7 +227,7 @@ window.PublicLiveConversation=(()=>{
       if(renewal&&(logical!==logicalGeneration||!media||!unlock))return false;
       if(!renewal){logicalGeneration++;captureLocks=new Map();continuity=false;shortExpiries=0;}
       starting=true;const owned=++epoch;binding=getBinding();visit=crypto.randomUUID();answeredVisit=undefined;
-      completionMessage=undefined;
+      completionMessage=undefined;voiceBackup=undefined;
       const backend=getBackend(),voiceParent=renewal?.id||(continuation&&voiceContinuation?.binding===binding?voiceContinuation.id:undefined);
       usage({});
       const current=()=>owned===epoch&&(active||starting)&&!closing&&binding===getBinding();
@@ -300,7 +301,7 @@ window.PublicLiveConversation=(()=>{
         }).catch(()=>granted(false));
         if(!await wait(locked,3000))throw Error('Microphone capture is owned by another page');
         const url=new URL('api/interaction/voice/gpt-live',window.location.href);url.protocol=url.protocol==='https:'?'wss:':'ws:';
-        const transport=socket=new WebSocket(url);let preparedResolve,answerResolve,readyResolve,priorVoiceContinuation,voiceBackup;const sourceReasons=new Set();
+        const transport=socket=new WebSocket(url);let preparedResolve,answerResolve,readyResolve,priorVoiceContinuation;const sourceReasons=new Set();
         const prepared=new Promise(resolve=>{preparedResolve=resolve;}),answer=new Promise(resolve=>{answerResolve=resolve;}),ready=new Promise(resolve=>{readyResolve=resolve;});
         const sourceReady=Promise.race([ready,aborted]);sourceReady.catch(()=>{});
         transport.onopen=()=>{if(current())transport.send(JSON.stringify({id:visit,binding,csrf:headers()['X-Dashboard-CSRF']||headers()['x-dashboard-csrf'],
@@ -409,7 +410,7 @@ window.PublicLiveConversation=(()=>{
         if(!current())throw Error('Voice activation ended');
         peer=new RTCPeerConnection();channel=peer.createDataChannel('oai-events');
         let sessionId,started=false,connected=false,leaseReady=typeof window.__DaimonCaptureConnection!=='function';
-        const listening=()=>{if(current()&&!renewing&&started&&connected&&leaseReady){starting=false;active=true;state(voiceBackup?.message?'Listening · '+voiceBackup.message:'Listening');readyResolve();}};
+        const listening=()=>{if(current()&&!renewing&&started&&connected&&leaseReady){starting=false;active=true;state('Listening');readyResolve();}};
         channel.onmessage=event=>{
           if(!current()||typeof event.data!=='string'||event.data.length>1024*1024)return;
           try{

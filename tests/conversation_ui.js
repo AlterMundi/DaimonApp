@@ -204,7 +204,7 @@ function boot(readOnly=false,standalone=false,options={}) {
       audioCalls.push(JSON.parse(options.body));
       optionsForFixture.preparationSignals?.push(options.signal);
       if(optionsForFixture.localBackupFailure && !JSON.parse(options.body).speech_provider){
-        return Promise.resolve(new Response(JSON.stringify({detail:'Local voice is unavailable; no automatic fallback. You can listen with the OpenAI backup.',speech_provider:'local-command',backup_available:true,backup_provider:'openai'}),{status:503,headers:{'x-speech-provider':'local-command','x-speech-backup-available':'openai'}}));
+        return Promise.resolve(new Response(JSON.stringify({detail:'Ratios voice is unavailable; no automatic fallback. You can switch to OpenAI in Settings.',speech_provider:'local-command',backup_available:true,backup_provider:'openai'}),{status:503,headers:{'x-speech-provider':'local-command','x-speech-backup-available':'openai'}}));
       }
       if(audioFailures){audioFailures--;return Promise.resolve(new Response(JSON.stringify({detail:'Synthetic TTS outage'}),{status:503}));}
       if(renderAudio && JSON.parse(options.body).source.startsWith('live:')){
@@ -3185,13 +3185,18 @@ function boot(readOnly=false,standalone=false,options={}) {
   const held=o.holdInputs(),refreshing=o.ui.refresh(true);await held.entered;await settle();
   assert.deepEqual(o.clock.pending(),[],'Nothing is added to a read under way');
   held.release();await refreshing;await settle();assert.deepEqual(o.clock.pending(),[10000]);o.ui.stop();
-  // Local-command default read-aloud under voice_services_only=openai:
+  // Ratios (local-command) default read-aloud under voice_services_only=openai:
   // sends no speech_provider by default, never falls back automatically on 503,
-  // offers a one-tap OpenAI backup button for that response, and leaves the default unchanged.
+  // shows no per-reply fallback button, and lets the person switch explicitly to OpenAI
+  // backup (with speech_backup=true) and back to Ratios in Settings.
   {
     const localOpts={openaiOnly:true,openaiDefault:true,openaiConversation:true,openaiStreamSpeech:true,speechDefaultProvider:'local-command',openaiSpeechBackup:true,localBackupFailure:true};
     const l=boot(false,false,localOpts);l.audio();
     await l.ui.refresh(true);await settle();
+    const speechChoiceBox=l.nodes.get('#conversation-speech-choice');
+    const speechEngine=l.nodes.get('#conversation-speech-engine');
+    assert.equal(speechChoiceBox.hidden,false,'Read-aloud voice selector should be visible in Settings');
+    assert.equal(speechEngine.value,'local','Default read-aloud voice in Settings is Ratios (local)');
     const cards=l.nodes.get('#conversation-answers').children;
     const findButtons=el=>el.children.flatMap(c=>[...(c.handlers?.click?[c]:[]),...findButtons(c)]);
     const listenBtn=findButtons(cards[0]).find(b=>b.textContent==='Listen');
@@ -3199,20 +3204,29 @@ function boot(readOnly=false,standalone=false,options={}) {
     await listenBtn.handlers.click();await settle();
     assert.equal(l.audioCalls.length,1,'No automatic fallback on local-command 503');
     assert.equal(l.audioCalls[0].speech_provider,undefined,'Default local-command omits speech_provider');
+    assert.equal(l.audioCalls[0].speech_backup,undefined,'Default local-command omits speech_backup');
     assert.equal(l.audioCalls[0].stream,undefined,'Local-command never requests stream=true');
-    const backupBtn=findButtons(cards[0]).find(b=>b.className==='speech-backup-retry');
-    assert(backupBtn,'Expected one-tap OpenAI backup button after local-command 503');
-    assert.equal(backupBtn.textContent,'Listen with OpenAI backup');
-    await backupBtn.handlers.click();await settle();
-    assert.equal(l.audioCalls.length,2,'One-tap backup sends explicit OpenAI request');
+    assert.equal(findButtons(cards[0]).find(b=>b.className==='speech-backup-retry'),undefined,'No per-reply fallback button on reply card');
+    assert.match(l.nodes.get('#conversation-state').textContent,/Ratios.*Settings/i,'Status points to Settings without automatic fallback');
+    // Switch explicitly to OpenAI backup in Settings -> sends speech_provider='openai' and speech_backup=true.
+    speechEngine.value='openai';
+    speechEngine.handlers.change();
+    await listenBtn.handlers.click();await settle();
+    assert.equal(l.audioCalls.length,2,'Settings OpenAI backup sends explicit OpenAI request');
     assert.equal(l.audioCalls[1].speech_provider,'openai');
+    assert.equal(l.audioCalls[1].speech_backup,true);
     assert.equal(l.audioCalls[1].source,l.audioCalls[0].source);
-    // Subsequent listen on another reply returns to local default without mutating global services.
+    // Stop playback and switch back to Ratios (local) in Settings -> omits speech_provider and speech_backup.
+    l.ui.stop();
+    speechEngine.value='local';
+    speechEngine.handlers.change();
     localOpts.localBackupFailure=false;
     const nextListen=findButtons(cards[1]).find(b=>b.textContent==='Listen');
     await nextListen.handlers.click();await settle();
     assert.equal(l.audioCalls.length,3);
-    assert.equal(l.audioCalls[2].speech_provider,undefined,'Global default stays on local-command');
+    assert.equal(l.audioCalls[2].speech_provider,undefined,'Switching back to Ratios omits speech_provider');
+    assert.equal(l.audioCalls[2].speech_backup,undefined,'Switching back to Ratios omits speech_backup');
+    assert.equal(l.audioCalls[2].stream,undefined,'Switching back to Ratios never requests stream=true');
     l.ui.stop();
   }
   console.log('Reading again: lost read, silent channel, background and return, one at a time and always an end passed.');

@@ -38,6 +38,8 @@ def configured_local_profiles(config):
         return []
     if config.get('speech_default')=='openai':
         return []
+    if config.get('voice_services_only')=='openai' and config.get('speech_default')!='local':
+        return []
     binding=Path(speech_cfg['binding'])
     if not binding.is_absolute():
         return []

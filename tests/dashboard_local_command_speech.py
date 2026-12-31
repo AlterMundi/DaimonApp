@@ -1,4 +1,5 @@
 """Dashboard integration for local-command default read-aloud, OpenAI backup, and GPT-Live compatibility."""
+import asyncio
 import hashlib
 import io
 import json
@@ -6,6 +7,7 @@ from pathlib import Path
 import queue
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 import uuid
@@ -19,7 +21,7 @@ from dashboard.avatar_workshop import AvatarWorkshop
 from dashboard.openai_live import LiveCall, session_spec
 from dashboard.openai_live_api import install as install_live
 from dashboard.native_history import NativeHistory
-from dashboard.speech import Speech, SpeechUnavailable
+from dashboard.speech import Speech, SpeechUnavailable, speech_part
 from dashboard.voice_studio import apply_choice, choice, configured_profiles
 from scripts import speech_render as renderer
 
@@ -284,68 +286,125 @@ sys.stdout.buffer.write(buf.getvalue())
         headers = {**base_headers, 'X-Dashboard-CSRF': csrf}
         return app, client, headers
 
-    def test_streaming_output_rejected_for_local_command(self):
+    def test_streaming_output_and_false_incremental_rejected_for_local_command(self):
         with self.assertRaisesRegex(ValueError, 'streaming_output'):
             Speech({'binding': str(self.local_binding), 'streaming_output': True})
         cfg = self.base_config(speech={'binding': str(self.local_binding), 'streaming_output': True})
         with self.assertRaisesRegex(ValueError, 'streaming_output'):
             create_app(config=cfg, provider=self.provider, validator=lambda raw, bot_id: 100)
+        with self.assertRaisesRegex(ValueError, 'incremental_segments'):
+            Speech({'binding': str(self.local_binding), 'incremental_segments': False})
+        cfg_no_inc = self.base_config(speech={'binding': str(self.local_binding), 'incremental_segments': False})
+        with self.assertRaisesRegex(ValueError, 'incremental_segments'):
+            create_app(config=cfg_no_inc, provider=self.provider, validator=lambda raw, bot_id: 100)
+        # Omitting incremental_segments still enforces 240-char chunking for local-command
+        engine = Speech({'binding': str(self.local_binding)})
+        self.assertTrue(engine.incremental)
+
+    def test_speech_part_preserves_terminal_none_when_markdown_span_consumes_window(self):
+        bold = '**' + ('palabra ' * 40).strip() + '**'
+        self.assertGreater(len(bold), 240)
+        source = {
+            'id': 'native:1', 'kind': 'integrator_answer', 'offset': 0,
+            'text': bold, 'next_offset': None,
+        }
+        selected = speech_part(source, 240)
+        self.assertEqual(selected['text'], bold)
+        self.assertIsNone(selected['next_offset'])
+
+        # Non-terminal canonical window preserves its own next_offset when fully consumed
+        source_more = {**source, 'next_offset': 1600}
+        selected_more = speech_part(source_more, 240)
+        self.assertEqual(selected_more['text'], bold)
+        self.assertEqual(selected_more['next_offset'], 1600)
 
     def test_production_local_default_240_chunks_explicit_openai_backup_and_retired_blocked(self):
-        for speech_default in ('local', None):
-            with self.subTest(speech_default=speech_default):
-                cfg = self.base_config()
-                if speech_default is None:
-                    cfg.pop('speech_default')
-                _, client, headers = self.authenticated_client(cfg)
-                caps = client.get('/api/interaction', headers=headers).json()
-                self.assertEqual(caps['voice_services_only'], 'openai')
-                self.assertEqual(caps['voice_services_default'], 'openai')
-                self.assertEqual(caps['speech_default_provider'], 'local-command')
-                self.assertTrue(caps['can_openai_speech_backup'])
-                self.assertFalse(caps['can_stream_speech'])
+        # 1. Explicit speech_default='local' with voice_services_only='openai' (even omitting incremental_segments)
+        cfg = self.base_config(speech={'binding': str(self.local_binding)})
+        _, client, headers = self.authenticated_client(cfg)
+        caps = client.get('/api/interaction', headers=headers).json()
+        self.assertEqual(caps['voice_services_only'], 'openai')
+        self.assertEqual(caps['voice_services_default'], 'openai')
+        self.assertEqual(caps['speech_default_provider'], 'local-command')
+        self.assertTrue(caps['can_openai_speech_backup'])
+        self.assertFalse(caps['can_stream_speech'])
 
-                # Native-style request (no speech_provider) -> local-command with 240-char chunk & zero OpenAI calls
-                openai_calls = []
-                real_render = Speech._render
+        openai_calls = []
+        real_render = Speech._render
 
-                async def spy_render(engine, source):
-                    if engine.receiving_route()['provider'] != 'local-command':
-                        openai_calls.append((engine.receiving_route()['provider'], source))
-                        data = wav_bytes(rate=24000, frames=2400)
-                        return data, {
-                            'provider': engine.receiving_route()['provider'],
-                            'audio_sha256': hashlib.sha256(data).hexdigest(),
-                        }
-                    return await real_render(engine, source)
+        async def spy_render(engine, source):
+            if engine.receiving_route()['provider'] != 'local-command':
+                openai_calls.append((engine.receiving_route()['provider'], source))
+                data = wav_bytes(rate=24000, frames=2400)
+                return data, {
+                    'provider': engine.receiving_route()['provider'],
+                    'audio_sha256': hashlib.sha256(data).hexdigest(),
+                }
+            return await real_render(engine, source)
 
-                body = {'source': 'native:1', 'revision': self.provider.revision, 'offset': 0}
-                with patch.object(Speech, '_render', spy_render):
-                    first = client.post('/api/gateway/v1/speech', json=body, headers=headers)
-                    self.assertEqual(first.status_code, 200, first.text)
-                    self.assertEqual(first.headers['x-speech-provider'], 'local-command')
-                    end_offset = int(first.headers['x-presentation-end-offset'])
-                    self.assertGreater(end_offset, 0)
-                    self.assertLessEqual(end_offset, 240)
-                    next_offset = int(first.headers['x-presentation-next-offset'])
-                    self.assertEqual(next_offset, end_offset)
-                    lookahead = int(first.headers['x-presentation-lookahead-offset'])
-                    self.assertGreater(lookahead, next_offset)
-                    self.assertLessEqual(lookahead - next_offset, 240)
-                    self.assertEqual(renderer.audio_info(first.content, provider='local-command')['sample_rate_hz'], 48000)
-                    self.assertEqual(openai_calls, [], 'Default local-command must make zero OpenAI calls')
+        body = {'source': 'native:1', 'revision': self.provider.revision, 'offset': 0}
+        with patch.object(Speech, '_render', spy_render):
+            # Native-style request (no speech_provider) -> local-command with 240-char chunk & zero OpenAI calls
+            first = client.post('/api/gateway/v1/speech', json=body, headers=headers)
+            self.assertEqual(first.status_code, 200, first.text)
+            self.assertEqual(first.headers['x-speech-provider'], 'local-command')
+            end_offset = int(first.headers['x-presentation-end-offset'])
+            self.assertGreater(end_offset, 0)
+            self.assertLessEqual(end_offset, 240)
+            next_offset = int(first.headers['x-presentation-next-offset'])
+            self.assertEqual(next_offset, end_offset)
+            lookahead = int(first.headers['x-presentation-lookahead-offset'])
+            self.assertGreater(lookahead, next_offset)
+            self.assertLessEqual(lookahead - next_offset, 240)
+            self.assertEqual(renderer.audio_info(first.content, provider='local-command')['sample_rate_hz'], 48000)
+            self.assertEqual(openai_calls, [], 'Default local-command must make zero OpenAI calls')
 
-                    # Explicit OpenAI backup works cleanly and reports truthful provider
-                    backup = client.post('/api/interaction/audio', json={**body, 'speech_provider': 'openai'}, headers=headers)
-                    self.assertEqual(backup.status_code, 200, backup.text)
-                    self.assertEqual(backup.headers['x-speech-provider'], 'openai-realtime')
-                    self.assertEqual(len(openai_calls), 1)
+            # Mixed-version old web tab sending speech_provider='openai' WITHOUT speech_backup=true
+            # is refused with 409 BEFORE any provider call (at offset 0 AND continuation offsets).
+            for off in (0, next_offset):
+                old_tab = client.post(
+                    '/api/interaction/audio',
+                    json={**body, 'offset': off, 'speech_provider': 'openai'},
+                    headers=headers,
+                )
+                self.assertEqual(old_tab.status_code, 409, old_tab.text)
+                self.assertIn('Refresh', old_tab.json()['detail'])
+            self.assertEqual(openai_calls, [], 'Old web tab must never trigger paid OpenAI synthesis')
 
-                    # Retired legacy 'current' profile remains denied under voice_services_only=openai
-                    retired = client.post('/api/interaction/audio', json={**body, 'speech_provider': 'current'}, headers=headers)
-                    self.assertEqual(retired.status_code, 409)
+            # speech_backup=true with non-OpenAI provider is rejected
+            bad_flag = client.post(
+                '/api/interaction/audio',
+                json={**body, 'speech_provider': 'local', 'speech_backup': True},
+                headers=headers,
+            )
+            self.assertEqual(bad_flag.status_code, 409)
+            self.assertEqual(openai_calls, [])
 
-        # Retired legacy provider in [speech] (e.g. qwen-tts) must remain blocked under voice_services_only=openai
+            # Explicit OpenAI backup from new web Settings (speech_backup=true) succeeds
+            backup = client.post(
+                '/api/interaction/audio',
+                json={**body, 'speech_provider': 'openai', 'speech_backup': True},
+                headers=headers,
+            )
+            self.assertEqual(backup.status_code, 200, backup.text)
+            self.assertEqual(backup.headers['x-speech-provider'], 'openai-realtime')
+            self.assertEqual(len(openai_calls), 1)
+
+            # Frozen native contract /api/gateway/v1/speech accepts explicit speech_provider='openai' directly
+            native_backup = client.post(
+                '/api/gateway/v1/speech',
+                json={**body, 'speech_provider': 'openai'},
+                headers=headers,
+            )
+            self.assertEqual(native_backup.status_code, 200, native_backup.text)
+            self.assertEqual(native_backup.headers['x-speech-provider'], 'openai-realtime')
+            self.assertEqual(len(openai_calls), 2)
+
+            # Retired legacy 'current' profile remains denied under voice_services_only=openai
+            retired = client.post('/api/interaction/audio', json={**body, 'speech_provider': 'current'}, headers=headers)
+            self.assertEqual(retired.status_code, 409)
+
+        # Retired legacy provider in [speech] (e.g. qwen-tts) must remain blocked under speech_default='local'
         qwen_binding = self.root / 'qwen-route.json'
         qwen_binding.write_text(json.dumps({
             'schema': renderer.SCHEMA,
@@ -361,12 +420,112 @@ sys.stdout.buffer.write(buf.getvalue())
         with self.assertRaisesRegex(ValueError, 'local-command'):
             create_app(config=self.base_config(speech={'binding': str(qwen_binding)}),
                        provider=self.provider, validator=lambda raw, bot_id: 100)
-        # Without explicit speech_default, retired qwen-tts under voice_services_only=openai stays ignored
+        # Without explicit speech_default, retired qwen-tts under voice_services_only=openai stays retired
         cfg_retired = self.base_config(speech={'binding': str(qwen_binding)})
         cfg_retired.pop('speech_default')
         _, client_retired, headers_retired = self.authenticated_client(cfg_retired)
         caps_retired = client_retired.get('/api/interaction', headers=headers_retired).json()
         self.assertEqual(caps_retired['speech_default_provider'], 'openai-realtime')
+
+    def test_reading_default_independent_of_asr_and_fail_closed_on_restart(self):
+        # 1. Without voice_services_only and without speech_default, a valid local-command
+        #    route ALWAYS wins over voice_services_default='openai'.
+        cfg_no_only = self.base_config()
+        cfg_no_only.pop('voice_services_only')
+        cfg_no_only.pop('speech_default')
+        _, client, headers = self.authenticated_client(cfg_no_only)
+        caps = client.get('/api/interaction', headers=headers).json()
+        self.assertEqual(caps['voice_services_default'], 'openai')
+        self.assertIsNone(caps['voice_services_only'])
+        self.assertEqual(caps['speech_default_provider'], 'local-command')
+        self.assertTrue(caps['can_openai_speech_backup'])
+
+        # 2. Under voice_services_only='openai' WITHOUT speech_default, a mounted local-command
+        #    route refuses startup rather than creating an ambiguous implicit fallback on restart.
+        cfg_ambiguous = self.base_config()
+        cfg_ambiguous.pop('speech_default')
+        with self.assertRaisesRegex(ValueError, 'speech_default="local"'):
+            create_app(config=cfg_ambiguous, provider=self.provider, validator=lambda raw, bot_id: 100)
+
+        # 3. Missing binding or corrupt JSON at restart MUST refuse startup (NEVER fall back to OpenAI),
+        #    both with explicit speech_default='local' AND without voice_services_only.
+        corrupt = self.root / 'corrupt-route.json'
+        corrupt.write_text('{not valid json')
+        corrupt.chmod(0o600)
+        missing = self.root / 'missing-route.json'
+        for bad_path in (corrupt, missing):
+            for mode in ('explicit_local', 'no_only_flag'):
+                with self.subTest(bad=bad_path.name, mode=mode):
+                    cfg = self.base_config(speech={'binding': str(bad_path)})
+                    if mode == 'no_only_flag':
+                        cfg.pop('voice_services_only')
+                        cfg.pop('speech_default')
+                    with self.assertRaisesRegex(ValueError, 'unreadable or invalid'):
+                        create_app(config=cfg, provider=self.provider, validator=lambda raw, bot_id: 100)
+
+    def test_supervisor_timeout_and_cancellation_kill_detached_local_descendants(self):
+        for mode in ('timeout', 'cancel'):
+            with self.subTest(mode=mode):
+                started = self.root / f'sup-{mode}.started'
+                survived = self.root / f'sup-{mode}.survived'
+                grandchild = write_executable(
+                    self.root / f'sup-{mode}-grandchild',
+                    f"""import time
+with open({str(started)!r}, 'w', encoding='utf-8') as out:
+    out.write('1')
+time.sleep(1.5)
+with open({str(survived)!r}, 'w', encoding='utf-8') as out:
+    out.write('ALIVE')
+""",
+                )
+                slow_exe = write_executable(
+                    self.root / f'sup-{mode}-tts',
+                    f"""import subprocess, sys, time
+_ = sys.stdin.buffer.read()
+sys.stdout.close()
+subprocess.Popen([sys.executable, {str(grandchild)!r}], start_new_session=True)
+time.sleep(30)
+""",
+                )
+                route_path = self.root / f'sup-{mode}-route.json'
+                route_path.write_text(json.dumps({
+                    'schema': renderer.SCHEMA,
+                    'provider': 'local-command',
+                    'model': 'ratios-v2-es-ar',
+                    'voice': 'profunda_octava',
+                    'language': 'es-AR',
+                    'command': [str(slow_exe)],
+                    'digest_files': [],
+                    'cache_root': str(self.root / f'sup-{mode}-cache'),
+                    'timeout_seconds': 20,  # inner timeout much longer than outer supervisor timeout
+                }))
+                route_path.chmod(0o600)
+                engine = Speech({'binding': str(route_path), 'timeout_seconds': 1 if mode == 'timeout' else 15})
+                source = {
+                    'id': f'native:{mode}', 'kind': 'integrator_answer', 'offset': 0,
+                    'text': f'Prueba de cierre supervisor {mode}.',
+                    'entry_binding': [100, {'chat_id': 100, 'thread_id': 7}, 1, 'thread'],
+                }
+
+                async def run_case():
+                    if mode == 'timeout':
+                        with self.assertRaises(TimeoutError):
+                            await engine.render(source)
+                    else:
+                        task = asyncio.create_task(engine.render(source))
+                        deadline = time.monotonic() + 5.0
+                        while not started.exists() and time.monotonic() < deadline:
+                            await asyncio.sleep(0.05)
+                        self.assertTrue(started.exists(), 'Expected detached grandchild to start')
+                        task.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await task
+                    self.assertFalse(engine.capacity.locked(), 'Speech capacity slot must be released after kill')
+
+                asyncio.run(run_case())
+                self.assertTrue(started.exists(), 'Expected detached grandchild to start before supervisor kill')
+                time.sleep(1.8)
+                self.assertFalse(survived.exists(), f'Detached grandchild survived supervisor {mode}')
 
     def test_local_failure_returns_plain_503_zero_openai_fallback_and_explicit_retry_succeeds(self):
         self.write_local_route(self.synth_fail)
@@ -392,13 +551,19 @@ sys.stdout.buffer.write(buf.getvalue())
             self.assertEqual(payload['speech_provider'], 'local-command')
             self.assertTrue(payload['backup_available'])
             self.assertEqual(payload['backup_provider'], 'openai')
+            self.assertIn('ratios', payload['detail'].lower())
             self.assertIn('no automatic fallback', payload['detail'].lower())
+            self.assertIn('settings', payload['detail'].lower())
             self.assertEqual(failed.headers['x-speech-provider'], 'local-command')
             self.assertEqual(failed.headers['x-speech-backup-available'], 'openai')
             self.assertEqual(openai_calls, [], 'Failed local-command must NEVER silently fall back to OpenAI')
 
-            # Explicit one-tap OpenAI backup retry succeeds
-            retry = client.post('/api/interaction/audio', json={**body, 'speech_provider': 'openai'}, headers=headers)
+            # Explicit OpenAI backup via Settings (speech_backup=true) succeeds
+            retry = client.post(
+                '/api/interaction/audio',
+                json={**body, 'speech_provider': 'openai', 'speech_backup': True},
+                headers=headers,
+            )
             self.assertEqual(retry.status_code, 200, retry.text)
             self.assertEqual(retry.headers['x-speech-provider'], 'openai-realtime')
             self.assertEqual(openai_calls, ['openai-realtime'])
@@ -442,6 +607,7 @@ sys.stdout.buffer.write(buf.getvalue())
                         self.assertEqual(admission['voice_backup']['voice'], 'cedar')
                         self.assertEqual(admission['voice_backup']['configured_voice'], 'profunda_octava')
                         self.assertEqual(admission['voice_backup']['reason'], 'local_command_read_aloud_only')
+                        self.assertIn('Ratios', admission['voice_backup']['message'])
                         ws.send_json({'type': 'offer', 'sdp': 'v=0 offer'})
                         answer = ws.receive_json()
                         self.assertEqual(answer['type'], 'answer')
@@ -483,7 +649,7 @@ sys.stdout.buffer.write(buf.getvalue())
         self.assertEqual(from_openai.receiving_route()['provider'], 'openai-live')
         self.assertEqual(from_openai.receiving_route()['voice'], 'willow')
 
-        # Existing saved OpenAI voice choice opens cleanly via explicit speech_provider='openai',
+        # Existing saved OpenAI voice choice opens cleanly via explicit speech_provider='openai' + speech_backup=true,
         # while default local read-aloud stays on local-command (zero OpenAI spend!).
         app, client, headers = self.authenticated_client(cfg)
         app.state.avatar_workshop.voice_save(100, openai_id, openai_profile, 'Calm and clear.', None, 0, 'Willow backup')
@@ -504,7 +670,11 @@ sys.stdout.buffer.write(buf.getvalue())
             default_res = client.post('/api/interaction/audio', json=body, headers=headers)
             self.assertEqual(default_res.status_code, 200)
             self.assertEqual(default_res.headers['x-speech-provider'], 'local-command')
-            openai_res = client.post('/api/interaction/audio', json={**body, 'speech_provider': 'openai'}, headers=headers)
+            openai_res = client.post(
+                '/api/interaction/audio',
+                json={**body, 'speech_provider': 'openai', 'speech_backup': True},
+                headers=headers,
+            )
             self.assertEqual(openai_res.status_code, 200)
             self.assertEqual(openai_res.headers['x-speech-provider'], 'openai-live')
         self.assertEqual(seen_providers, [('local-command', 'profunda_octava'), ('openai-live', 'willow')])
@@ -520,13 +690,13 @@ sys.stdout.buffer.write(buf.getvalue())
         self.assertEqual(frozen_local_b.receiving_route()['voice'], 'profunda_octava')
         self.assertNotIn('instruction', frozen_local_a.receiving_route())
 
-        # Model swap (MarIA-V2 -> MarIA-T2) keeps saved profunda_octava compatible!
-        self.write_local_route(self.synth_ok, model='maria-t2-es-ar', voice='profunda_octava')
+        # Model swap (Ratios v2 -> t2) keeps saved profunda_octava compatible!
+        self.write_local_route(self.synth_ok, model='ratios-t2-es-ar', voice='profunda_octava')
         next_profiles = configured_profiles(cfg)
         compatible_local = store.voice_for_conversation(100, next_profiles)
         self.assertEqual(compatible_local['id'], local_id)
         frozen_t2 = local_engine.selected_voice(cfg, compatible_local)
-        self.assertEqual(frozen_t2.receiving_route()['model'], 'maria-t2-es-ar')
+        self.assertEqual(frozen_t2.receiving_route()['model'], 'ratios-t2-es-ar')
 
 
 if __name__ == '__main__':

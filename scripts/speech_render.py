@@ -505,13 +505,16 @@ def local_command_render(config, fields, *, cancel=None):
     if len(payload) > MAX_INPUT:
         raise RenderError('speech-request-bound')
     try:
+        # Keep unshare in the renderer's process group so an outer supervisor
+        # killpg kills it immediately, while a private PID namespace with
+        # --kill-child=SIGKILL tears down the command and every descendant on
+        # either inner timeout or outer SIGKILL.
         proc = subprocess.Popen(
-            ['unshare', '-rn', '--', *config['command']],
+            ['unshare', '-r', '-n', '-p', '-f', '--kill-child=SIGKILL', '--', *config['command']],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             env=dict(LOCAL_COMMAND_ENV),
-            start_new_session=True,
         )
     except OSError:
         raise RenderError('local-command-isolation-unavailable') from None
@@ -595,14 +598,9 @@ def local_command_render(config, fields, *, cancel=None):
                 except OSError:
                     pass
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
+            proc.kill()
         except ProcessLookupError:
             pass
-        except PermissionError:
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
         try:
             proc.wait(timeout=2)
         except subprocess.TimeoutExpired:

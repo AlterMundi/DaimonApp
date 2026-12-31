@@ -366,19 +366,19 @@ def install(app, config, provider, authorize, origins):
                         voice_backup={'provider':'openai-live','voice':live_profiles[0]['voice'],
                             'reason':'local_command_read_aloud_only',
                             'configured_voice':revision['profile']['voice'],
-                            'message':'Live conversation uses the OpenAI backup voice.'}
+                            'message':'Live conversation uses OpenAI; Ratios is for reading replies.'}
                     else:
                         voice_choice=choice(revision,revision['profile'] if revision is not None else live_profiles[0])
                         if local_profiles and revision is None:
                             voice_backup={'provider':'openai-live','voice':live_profiles[0]['voice'],
                                 'reason':'local_command_read_aloud_only',
                                 'configured_voice':local_profiles[0]['voice'],
-                                'message':'Live conversation uses the OpenAI backup voice.'}
+                                'message':'Live conversation uses OpenAI; Ratios is for reading replies.'}
                 elif local_profiles and live_profiles:
                     voice_backup={'provider':'openai-live','voice':live_profiles[0]['voice'],
                         'reason':'local_command_read_aloud_only',
                         'configured_voice':local_profiles[0]['voice'],
-                        'message':'Live conversation uses the OpenAI backup voice.'}
+                        'message':'Live conversation uses OpenAI; Ratios is for reading replies.'}
                 admission=await asyncio.to_thread(history.prepare,visit,human,owner,seconds,
                     resume_spec=spec if resume=='stored_fork' else None,
                     backend_mode='native' if native_backend else 'responses',replacement=meta.get('replacement'),

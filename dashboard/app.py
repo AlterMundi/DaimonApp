@@ -69,48 +69,63 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
     if config.get('voice_services_only') not in (None, 'openai') or only_openai and config.get('voice_services_default') != 'openai':
         raise ValueError('Select a coherent OpenAI-only voice configuration')
     from scripts.speech_render import PCM_PROVIDERS, route
+    # One-sentence reading default rule:
+    # Reading uses speech_default when set (local requires a readable local-command
+    # route in [speech] and fails closed at startup; openai uses [speech_openai];
+    # current uses [speech]); when omitted, voice_services_only="openai" retires
+    # legacy [speech] (refusing startup if [speech] holds a local-command route
+    # without speech_default="local"), and otherwise a readable [speech] binding is
+    # required (failing closed if unreadable/missing) where local-command always
+    # wins over voice_services_default="openai".
     speech_default = config.get('speech_default')
     if speech_default not in (None, 'local', 'current', 'openai'):
         raise ValueError('Select a supported default speech route')
+    if only_openai and speech_default == 'current':
+        raise ValueError('Legacy current speech is retired under voice_services_only="openai"; select local or openai')
     local_speech = None
+    has_local_command = False
     if config.get('speech'):
         if speech_default == 'local':
             local_speech = Speech(config['speech'])
-            if route(local_speech.binding)['provider'] != 'local-command':
+            try:
+                local_route = route(local_speech.binding)
+            except (OSError, ValueError, RenderError):
+                raise ValueError('Default local speech binding is unreadable or invalid; no fallback') from None
+            if local_route['provider'] != 'local-command':
                 raise ValueError('Default local speech requires a local-command route')
             if local_speech.streaming:
                 raise ValueError('Local command speech cannot declare streaming_output')
+            if not local_speech.incremental:
+                raise ValueError('Local command speech requires incremental_segments=true')
             local_speech.provider = 'local-command'
+            has_local_command = True
         elif not only_openai:
             local_speech = Speech(config['speech'])
             try:
                 candidate_route = route(local_speech.binding)
             except (OSError, ValueError, RenderError):
-                candidate_route = None
-            if candidate_route is not None and candidate_route['provider'] == 'local-command':
+                raise ValueError('Configured speech binding is unreadable or invalid; no fallback') from None
+            if candidate_route['provider'] == 'local-command':
                 if local_speech.streaming:
                     raise ValueError('Local command speech cannot declare streaming_output')
+                if not local_speech.incremental:
+                    raise ValueError('Local command speech requires incremental_segments=true')
                 local_speech.provider = 'local-command'
-        elif speech_default != 'openai':
-            # When voice_services_only == "openai", retired legacy providers remain
-            # hidden and unreadable bindings stay untouched; an explicit local-command
-            # binding in [speech] is admitted as the default read-aloud route.
+                has_local_command = True
+        elif speech_default is None:
+            # Under voice_services_only="openai" without speech_default, [speech] is retired.
+            # Refuse startup if [speech] actually points to a local-command route so an
+            # intended local route is never silently bypassed or flipped to OpenAI on restart.
             candidate = Speech(config['speech'])
             try:
                 candidate_route = route(candidate.binding)
             except (OSError, ValueError, RenderError):
                 candidate_route = None
             if candidate_route is not None and candidate_route['provider'] == 'local-command':
-                if candidate.streaming:
-                    raise ValueError('Local command speech cannot declare streaming_output')
-                candidate.provider = 'local-command'
-                local_speech = candidate
-            elif speech_default == 'current':
-                raise ValueError('Default local speech requires a local-command route')
+                raise ValueError('Set speech_default="local" to enable a local-command route under voice_services_only="openai"')
     elif speech_default == 'local':
         raise ValueError('Configured default local speech unavailable; no fallback')
-    has_local_command = bool(local_speech and local_speech.provider == 'local-command')
-    speech = local_speech if (local_speech is not None and (not only_openai or has_local_command)) else (Speech(config['speech_openai']) if only_openai and config.get('speech_openai') else None)
+    speech = local_speech if local_speech is not None else (Speech(config['speech_openai']) if only_openai and config.get('speech_openai') else None)
     if speech:
         speech.media_retention = MediaRetention(config['media_retention']) if config.get('media_retention') else None
     openai_speech = Speech(config['speech_openai']) if config.get('speech_openai') else None
@@ -138,12 +153,14 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
             raise ValueError('Configured default speech unavailable; no fallback')
         default_speech = speech
         default_speech_profile = 'local' if has_local_command else 'current'
-    elif only_openai and has_local_command:
+    elif has_local_command:
+        # A configured local-command route always wins over voice_services_default="openai"
+        # so ASR/Live defaults never redirect read-aloud to paid OpenAI.
         default_speech = speech
         default_speech_profile = 'local'
     else:
         default_speech = openai_speech if services_default == 'openai' else speech
-        default_speech_profile = 'openai' if services_default == 'openai' else ('local' if has_local_command else 'current')
+        default_speech_profile = 'openai' if services_default == 'openai' else 'current'
     default_speech_provider = None
     if default_speech is not None:
         if default_speech.provider:
@@ -1651,11 +1668,20 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
             raise HTTPException(503, 'Speech output is not configured')
         try:
             body = await request.json()
-            if (not isinstance(body, dict) or not {'source','revision','offset'}<=set(body) or set(body)-{'source','revision','offset','stream','speech_provider'}
-                    or type(body.get('stream',False)) is not bool):
+            if (not isinstance(body, dict) or not {'source','revision','offset'}<=set(body)
+                    or set(body)-{'source','revision','offset','stream','speech_provider','speech_backup'}
+                    or type(body.get('stream',False)) is not bool
+                    or type(body.get('speech_backup',False)) is not bool):
                 raise ValueError()
             require_session_reply_grant(session, body['source'])
             profile = body.get('speech_provider',default_speech_profile)
+            speech_backup = body.get('speech_backup', False)
+            if speech_backup and profile != 'openai':
+                raise ValueError('speech_backup applies only to explicit OpenAI speech')
+            if (default_speech_provider == 'local-command'
+                    and request.url.path.endswith('/api/interaction/audio')
+                    and profile == 'openai' and not speech_backup):
+                raise HTTPException(409, 'Refresh the page to use Ratios by default, or choose OpenAI in Settings.')
             if only_openai:
                 allowed_profiles = ('local', 'openai') if has_local_command else ('openai',)
                 if profile not in allowed_profiles:
@@ -1750,8 +1776,8 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         except (SpeechUnavailable, RenderError, ProviderUnavailable, OSError, ValueError, KeyError, TimeoutError):
             if actual_provider == 'local-command':
                 backup = openai_speech is not None
-                detail = ('Local voice is unavailable; no automatic fallback. You can listen with the OpenAI backup.'
-                          if backup else 'Local voice is unavailable. Your text remains available.')
+                detail = ('Ratios voice is unavailable; no automatic fallback. You can switch to OpenAI in Settings.'
+                          if backup else 'Ratios voice is unavailable. Your text remains available.')
                 return JSONResponse(
                     {'detail': detail, 'speech_provider': 'local-command',
                      'backup_available': backup, **({'backup_provider': 'openai'} if backup else {})},

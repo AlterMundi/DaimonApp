@@ -182,20 +182,32 @@ window.Conversation = (() => {
     let voiceEnabled=false,voiceSuspended=false,captureBusy=false,voiceBusy=false,voiceContext,voiceMode,conversationOnly=false,voiceModePrevious,voiceSession,continuousEnabled=false,nativeEnabled=false,nativeVoiceSession,legacyVoiceSession;
     let providerVoiceSession,codexVoiceSession,publicLiveSession,voiceChoice='provider',codexEnabled=false,publicLiveEnabled=false,publicLiveResponsesEnabled=false,publicLiveNativeEnabled=false,providerNativeEnabled=false,providerContinuousEnabled=false,providerVoiceAvailable=false;
     const voiceEngine=$('#conversation-voice-engine'),voiceChoiceBox=$('#conversation-voice-choice');
-    let conversationServices='current',openaiConversationAvailable=false,lastVoiceCapabilities,servicesDefaultApplied=false;
+    let conversationServices='current',openaiConversationAvailable=false,lastVoiceCapabilities,servicesDefaultApplied=false,speechChoice='local';
     const servicesEngine=$('#conversation-services-engine'),servicesChoice=$('#conversation-services-choice');
+    const speechEngine=$('#conversation-speech-engine'),speechChoiceBox=$('#conversation-speech-choice');
     function applyConversationServices(){
       const useOpenAI=conversationServices==='openai';
       const localDefault=lastVoiceCapabilities?.speech_default_provider==='local-command';
+      const backupAvailable=localDefault&&lastVoiceCapabilities?.can_openai_speech_backup===true&&!readOnly;
+      if(!backupAvailable)speechChoice='local';
+      const useOpenAISpeech=localDefault?(backupAvailable&&speechChoice==='openai'):useOpenAI;
       if(lastVoiceCapabilities){
-        canStreamSpeech=canListen&&!!(localDefault?lastVoiceCapabilities.can_stream_speech:(useOpenAI?lastVoiceCapabilities.openai_can_stream_speech:(lastVoiceCapabilities.previous_can_stream_speech??lastVoiceCapabilities.can_stream_speech)));
-        canSpeakLive=canListen&&(localDefault?lastVoiceCapabilities.can_speak_live_response:(useOpenAI?lastVoiceCapabilities.openai_speech_live_response:(lastVoiceCapabilities.previous_can_speak_live_response??lastVoiceCapabilities.can_speak_live_response)))===true;
+        canStreamSpeech=canListen&&!!(useOpenAISpeech?lastVoiceCapabilities.openai_can_stream_speech:(localDefault?lastVoiceCapabilities.can_stream_speech:(lastVoiceCapabilities.previous_can_stream_speech??lastVoiceCapabilities.can_stream_speech)));
+        canSpeakLive=canListen&&(useOpenAISpeech?lastVoiceCapabilities.openai_speech_live_response:(localDefault?lastVoiceCapabilities.can_speak_live_response:(lastVoiceCapabilities.previous_can_speak_live_response??lastVoiceCapabilities.can_speak_live_response)))===true;
         microphone?.configure(lastVoiceCapabilities.can_speak,!useOpenAI&&(lastVoiceCapabilities.previous_can_stream_transcribe??lastVoiceCapabilities.can_stream_transcribe),lastVoiceCapabilities.streaming_transcription_mode,useOpenAI&&lastVoiceCapabilities.openai_can_stream_transcribe);
       }
+      if(speechChoiceBox)speechChoiceBox.hidden=!backupAvailable;
+      if(speechEngine){speechEngine.value=speechChoice;speechEngine.disabled=captureBusy||voiceBusy||!!active||!!speechWait||!!voiceSession?.active||!!microphone?.ownsSend();}
       if(servicesChoice)servicesChoice.hidden=lastVoiceCapabilities?.voice_services_only==='openai'||!openaiConversationAvailable&&conversationServices==='current';
       const previousOption=servicesEngine?.querySelector?.('option[value="current"]');if(previousOption)previousOption.textContent=lastVoiceCapabilities?.voice_services_default==='openai'?'Previous voice':'Current voice';
       if(servicesEngine){servicesEngine.value=conversationServices;servicesEngine.disabled=captureBusy||voiceBusy||!!active||!!speechWait||!!voiceSession?.active||!!microphone?.ownsSend();}
     }
+    speechEngine?.addEventListener('change',()=>{
+      const backupAvailable=lastVoiceCapabilities?.speech_default_provider==='local-command'&&lastVoiceCapabilities?.can_openai_speech_backup===true&&!readOnly;
+      if(captureBusy||voiceBusy||active||speechWait||voiceSession?.active||microphone?.ownsSend()||!['local','openai'].includes(speechEngine.value)||speechEngine.value==='openai'&&!backupAvailable){speechEngine.value=speechChoice;return;}
+      stop();speechChoice=speechEngine.value;
+      applyConversationServices();
+    });
     servicesEngine?.addEventListener('change',()=>{
       if(captureBusy||voiceBusy||active||speechWait||voiceSession?.active||microphone?.ownsSend()||!['current','openai'].includes(servicesEngine.value)||servicesEngine.value==='openai'&&!openaiConversationAvailable){servicesEngine.value=conversationServices;return;}
       stop();conversationServices=servicesEngine.value;
@@ -2355,7 +2367,7 @@ window.Conversation = (() => {
         hostSurface?.disconnect();draftState?.bind();avatarWorkshop?.reset();
         onUnauthorized?.(error);
         workspace?.reset();
-        pause("access");stop();clearSpeechBackup(); cards.clear();clearProgress();clearText(); initialized = false; resetInputs(); requestControls.reset(); internalControls?.reset(); taskControls?.reset(); microphone?.reset(); visual?.reset();attachedFiles?.reset();
+        pause("access");stop();speechChoice='local'; cards.clear();clearProgress();clearText(); initialized = false; resetInputs(); requestControls.reset(); internalControls?.reset(); taskControls?.reset(); microphone?.reset(); visual?.reset();attachedFiles?.reset();
         $("#conversation-answers").replaceChildren();
         $("#conversation-results").replaceChildren();
       } else if(!keepNative&&!(standalone && voiceEnabled && !voiceSuspended && transientConnectionError(error)))pause("observation");
@@ -2874,36 +2886,14 @@ window.Conversation = (() => {
         }
       }
     }
-    let speechBackupControl;
-    function clearSpeechBackup(){
-      if(!speechBackupControl)return;
-      speechBackupControl.container.replaceChildren();
-      speechBackupControl.container.textContent="";
-      speechBackupControl=undefined;
-    }
-    function showSpeechBackup(source,offset,message){
-      clearSpeechBackup();
-      const card=cards.get(source.id);
-      const container=card?.error||$("#conversation-state");
-      if(!container)return;
-      const label=node("span",message||"Local voice is unavailable; no automatic fallback.");
-      const retry=node("button","Listen with OpenAI backup","speech-backup-retry");
-      retry.type="button";
-      retry.addEventListener("click",()=>{
-        clearSpeechBackup();
-        void listenTo(source,offset,undefined,"openai");
-      });
-      container.textContent="";
-      container.replaceChildren(label,retry);
-      speechBackupControl={container,source,offset,retry};
-    }
-    async function requestAudio(source,offset,controller,onBufferedPart,overrideProvider){
+    async function requestAudio(source,offset,controller,onBufferedPart){
       const localDefault=lastVoiceCapabilities?.speech_default_provider==='local-command';
-      const deadline=setTimeout(()=>controller.abort(),145000),speechProvider=overrideProvider||(localDefault?undefined:(conversationServices==='openai'?'openai':undefined));
+      const useOpenAIBackup=localDefault&&speechChoice==='openai'&&lastVoiceCapabilities?.can_openai_speech_backup===true&&!readOnly;
+      const deadline=setTimeout(()=>controller.abort(),145000),speechProvider=useOpenAIBackup?'openai':(localDefault?undefined:(conversationServices==='openai'?'openai':undefined));
       const requestBody={source:source.id,revision:source.revision,offset};
-      if(speechProvider)requestBody.speech_provider=speechProvider;
+      if(speechProvider){requestBody.speech_provider=speechProvider;if(useOpenAIBackup)requestBody.speech_backup=true;}
       else if(!localDefault && lastVoiceCapabilities?.voice_services_default==='openai')requestBody.speech_provider='current';
-      if(!overrideProvider && canStreamSpeech && window.NativeSpeechAudio?.progressive!==false && source.kind!=="native_question" && window.SpeechStream?.available())requestBody.stream=true;
+      if(canStreamSpeech && window.NativeSpeechAudio?.progressive!==false && source.kind!=="native_question" && window.SpeechStream?.available())requestBody.stream=true;
       try{
         const response = await fetch("api/interaction/audio", {method:"POST",credentials:"same-origin",
           headers:headers(),signal:controller.signal,body:JSON.stringify(requestBody)});
@@ -2911,7 +2901,6 @@ window.Conversation = (() => {
           const value = await response.json().catch(()=>({}));
           const error = new Error(value.detail || "Audio unavailable. Continue reading or refresh.");
           error.status = response.status;
-          if(value.backup_available && value.backup_provider==="openai")error.backupProvider="openai";
           throw error;
         }
         const receivedProvider=response.headers.get("x-speech-provider");
@@ -2966,8 +2955,8 @@ window.Conversation = (() => {
       if(selected.source.kind!=="integrator_live"){
         if(next===null)return;
         const prepare=offset=>{
-          const controller=new AbortController(),source=selected.source,waiting={controller,source,offset,speechProviderOverride:selected.speechProviderOverride};
-          waiting.result=requestAudio(source,offset,controller,undefined,selected.speechProviderOverride).then(value=>{
+          const controller=new AbortController(),source=selected.source,waiting={controller,source,offset};
+          waiting.result=requestAudio(source,offset,controller).then(value=>{
             waiting.buffered=!!value.blob&&(!value.streaming||value.usingBlob);
             if(waiting===prefetched)verifyBufferedContinuation(active);
             return {value};
@@ -3001,13 +2990,12 @@ window.Conversation = (() => {
         waiting.result=requestAudio(source,waiting.offset,waiting.controller).then(value=>({value}),error=>({error}));
       })().catch(()=>{waiting.controller.abort();if(prefetched===waiting)prefetched=undefined;});
     }
-    async function listenTo(source, offset = 0, chain, overrideProvider) {
+    async function listenTo(source, offset = 0, chain) {
       if(workspaceAudioScope!==undefined&&sessionMuted(source))return;
       window.PcmSpeech?.unlock();
       if(captureBusy)return;
-      clearSpeechBackup();
       const key=preparationKey(source,offset);
-      const prepared=(!overrideProvider && queuedPreparations.get(key)) || (prefetched?.source?.id===source.id && prefetched.source.revision===source.revision && prefetched.offset===offset && prefetched.speechProviderOverride===overrideProvider?prefetched:undefined);
+      const prepared=queuedPreparations.get(key) || (prefetched?.source?.id===source.id && prefetched.source.revision===source.revision && prefetched.offset===offset?prefetched:undefined);
       const proof=prepared?.continuationCheck;
       const continuationCheck=chain===active && chain?.segmentEnded && proof?.previous===chain
         && proof.generation===generation && proof.binding===binding && !document.hidden
@@ -3015,7 +3003,7 @@ window.Conversation = (() => {
       const following=prepared?.following;
       if(following)prepared.controller.signal.removeEventListener("abort",prepared.abortFollowing);
       if(prepared===prefetched)prefetched=undefined;
-      if(!overrideProvider)queuedPreparations.delete(key);
+      queuedPreparations.delete(key);
       if(!chain?.queued){
         cancelPreparedMessage(source);
         for(let n=voiceQueue.length-1;n>=0;n--){
@@ -3029,7 +3017,7 @@ window.Conversation = (() => {
       if(following)prefetched=following;
       if(voiceEnabled)voiceBusy=true;
       const owned = generation;
-      active = {source, offset, generation:owned, auto:false, focusVersion:chain?.focusVersion ?? focusVersion,queued:!!chain?.queued,speechProviderOverride:overrideProvider};
+      active = {source, offset, generation:owned, auto:false, focusVersion:chain?.focusVersion ?? focusVersion,queued:!!chain?.queued};
       const selected = active;playbackLabels();
       $("#conversation-player").hidden = false;
       $("#conversation-playing").textContent = source.kind.startsWith("integrator_") ? "Conversation reply" : source.label;
@@ -3045,7 +3033,7 @@ window.Conversation = (() => {
           prepared.onBufferedPart=onBufferedPart;
           if(prepared.bufferedNext!==undefined)onBufferedPart(prepared.bufferedNext);
         }
-        const result=prepared?await prepared.result:{value:await requestAudio(source,offset,controller,onBufferedPart,overrideProvider)};
+        const result=prepared?await prepared.result:{value:await requestAudio(source,offset,controller,onBufferedPart)};
         if(result.error)throw result.error;
         const {blob,...metadata}=result.value;
         if(active!==selected || generation!==owned)return;
@@ -3063,9 +3051,6 @@ window.Conversation = (() => {
         if (e.status === 401 || e.status === 403) failed(e);
         $("#conversation-state").textContent = e.name === "AbortError" ? "Audio preparation ended. Your text replies remain available."
           : e.message || "Audio unavailable. Text replies remain available.";
-        if(e.backupProvider==="openai" && !overrideProvider){
-          showSpeechBackup(source,offset,e.message);
-        }
         return {failed:true,generation};
       } finally { if (requestAbort === controller) requestAbort = undefined;playerStatus(); }
     }
@@ -3089,7 +3074,7 @@ window.Conversation = (() => {
         const bufferedBoundary = (!selected.streaming || selected.usingBlob)
           && selected.source.kind !== "integrator_live" && selected.end === selected.next;
         if(await waitForSpeech("chunk",selected.source,bufferedBoundary?60:speechGaps.chunk)){
-          const result=await listenTo(selected.source,selected.next,selected,selected.speechProviderOverride);
+          const result=await listenTo(selected.source,selected.next,selected);
           if(result?.failed && result.generation===generation && !active)nextSpokenReply("reply",selected.source);
         }
         return;
