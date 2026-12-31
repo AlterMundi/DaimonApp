@@ -4873,16 +4873,16 @@ def k96(route):
                 a.run(t, 'Long work [fixture:compact]')
             told = [(e['turn'], e['event']) for e in a.seen if e['event'] in ('compacting', 'compacted') and e['turn'] != 't1']
             assert told == [('t2', 'compacting'), *((t, e) for t in ('t3', 't4') for e in ('compacting', 'compacted'))], told
-        prepare, commit = turn('t2', 'And now?')
+        prepare, commit = turn('t5', 'And now?')
         prepare['continuity'] = 'Last exchanges with the human:\n- human:1 wrote: Carbon plans [fixture:reply_empty]'
         a.w.send(prepare)
         a.w.send(commit)
-        assert answer(a.outcome('t2')), 'a directive quoted by the record was acted on'
+        assert answer(a.outcome('t5')), 'a directive quoted by the record was acted on'
         given = next(t for t in history(a) if 'And now?' in t)
         head = '[Gateway record, given again]\nLast exchanges with the human:'
         assert given.startswith(head), given
         assert given.index('[end of the Gateway record]') < given.index('human:1: And now?'), given
-        a.run('t3', 'Plain')
+        a.run('t6', 'Plain')
         assert 'Gateway record' not in next(t for t in history(a) if 'Plain' in t)
 
 

@@ -274,11 +274,15 @@ fn that_it_compacts_is_told_as_it_begins_and_once() {
             its[of] = json!("sub");
             assert_eq!(told(&its), none);
         }
+        let mut its = over.clone();
+        its[of] = json!("sub");
+        assert_eq!(told(&its), none);
     }
     assert_eq!(told(&status(json!("compacting"))), ["Compacting(true)"]);
-    let mut its = status(json!(null));
-    its["agent_id"] = json!("sub");
-    assert_eq!(told(&its), none);
+    for mut its in [status(json!(null)), over] {
+        its["agent_id"] = json!("sub");
+        assert_eq!(told(&its), none);
+    }
     assert_eq!(told(&status(json!(null))), ["Compacting(false)"]);
 }
 
