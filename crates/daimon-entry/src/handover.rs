@@ -40,10 +40,10 @@ use daimon_continuity_bridge::{
 use daimon_core::Core;
 use daimon_core::engine::ConversationBundle;
 use daimon_core::ids::DeliveryId;
-use daimon_core::ids::{ConversationId, Timestamp};
+use daimon_core::ids::{ConversationId, OriginalId, Timestamp};
 use daimon_core::model::Embodiment;
 use daimon_core::model::{
-    Audience, Delivery, DeliveryKind, DeliveryState, ReturnAddress, StopRecord,
+    Audience, ConsultationState, Delivery, DeliveryKind, DeliveryState, ReturnAddress, StopRecord,
 };
 use daimon_engine_flag::{ConversationKey, Engine, FlagError, Handover, Step};
 use serde::Deserialize;
@@ -445,10 +445,12 @@ pub(crate) fn no_goal_imported(bundle: &ConversationBundle) -> Result<(), String
 /// intact; the translation names this entry's conversation, harness and
 /// identity, never a default. Its carried files go to this entry's file
 /// store. `stopped`: the Stop that waits in the journal of one that sleeps.
+/// `silent`: the conversations where nobody answers any more.
 pub(crate) fn translated(
     config: &Config,
     h: &Handover,
     stopped: &dyn Fn() -> Result<Option<Timestamp>, String>,
+    silent: &dyn Fn() -> Result<Vec<String>, String>,
 ) -> Result<ConversationBundle, String> {
     let kept = files(config).join(format!("{}.core.json", h.id));
     let conversation = ConversationId::new(&config.conversation.id);
@@ -496,7 +498,8 @@ pub(crate) fn translated(
             embodiment: config.embodiment.clone(),
         },
     };
-    let mut bundle = old_to_core(&m1, &target).map_err(|e| e.to_string())?;
+    let bundle = old_to_core(&m1, &target).map_err(|e| e.to_string())?;
+    let mut bundle = ended_where_nobody_answers(bundle, &silent()?)?;
     no_goal_imported(&bundle)?;
     if let Some(path) = &source.seed_file {
         let prepared = crate::operator::seed_file(&path.display().to_string())?;
@@ -544,6 +547,38 @@ pub(crate) fn translated(
         &serde_json::to_vec(&bundle).map_err(|e| e.to_string())?,
     )?;
     Ok(bundle)
+}
+
+/// The bundle with every consultation that is open to one of `silent` ended,
+/// with no answer, and its chain with it, so the ledger asks it of nobody
+/// (`ledger::publish`). No answer can come: open, it would be checked as
+/// overdue at the first start here, and asked again of a Gateway that refuses
+/// it, and each of those begins a turn. The old store keeps it as it was.
+fn ended_where_nobody_answers(
+    bundle: ConversationBundle,
+    silent: &[String],
+) -> Result<ConversationBundle, String> {
+    let ConversationBundle {
+        conversation,
+        mut docs,
+        ..
+    } = bundle;
+    let consultations = docs.get_mut("consultation").into_iter().flatten();
+    for (id, c) in consultations {
+        let nobody = c["to"]
+            .as_str()
+            .is_some_and(|to| silent.iter().any(|s| s == to));
+        if nobody && c["state"]["state"] == "open" {
+            // The return it would have had, by the name the bridge gives it.
+            let id = id.strip_prefix("c-").unwrap_or(id);
+            c["state"] = serde_json::to_value(ConsultationState::Expired {
+                original: OriginalId::new(format!("o-consult-return-{id}")),
+            })
+            .map_err(|e| e.to_string())?;
+            c["chain_revoked"] = true.into();
+        }
+    }
+    Ok(ConversationBundle::new(conversation, docs))
 }
 
 /// The bundle with the operator's prepared seed first in the seed of the
@@ -1054,6 +1089,37 @@ mod tests {
         for phase in ["uncertain", "cancelled", "accepted"] {
             assert!(no_pending(&m1(phase)).is_ok(), "{phase}");
         }
+    }
+
+    /// What was asked of a conversation where nobody answers comes in ended;
+    /// what another one may still answer, and what has its answer, as it was.
+    #[test]
+    fn what_was_asked_where_nobody_answers_comes_in_ended() {
+        use serde_json::json;
+        let of = |to: &str, state: serde_json::Value| json!({"to": to, "state": state});
+        let returned = json!({"state": "returned", "original": "o1"});
+        let docs = std::collections::BTreeMap::from([(
+            "consultation".to_string(),
+            std::collections::BTreeMap::from([
+                ("c-a".to_string(), of("100:9", json!({"state": "open"}))),
+                ("c-b".to_string(), of("100:8", json!({"state": "open"}))),
+                ("c-c".to_string(), of("100:9", returned.clone())),
+            ]),
+        )]);
+        let bundle = ConversationBundle::new(ConversationId::new(KEY), docs);
+        let bundle = ok(ended_where_nobody_answers(bundle, &["100:9".to_string()]));
+        assert!(bundle.intact());
+        let state = |id: &str| bundle.docs["consultation"][id]["state"].clone();
+        assert_eq!(
+            state("c-a"),
+            json!({"state": "expired", "original": "o-consult-return-a"})
+        );
+        assert_eq!(
+            bundle.docs["consultation"]["c-a"]["chain_revoked"],
+            json!(true)
+        );
+        assert_eq!(state("c-b"), json!({"state": "open"}));
+        assert_eq!(state("c-c"), returned);
     }
 
     /// The closing notice is imported with the conversation and published

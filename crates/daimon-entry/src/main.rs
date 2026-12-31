@@ -1395,12 +1395,22 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
             &flag,
             &key,
             &mut |h| {
-                handover::translated(&config, h, &|| {
-                    flag.with(|s| s.stopped_asleep(&key))
-                        .ok_or("engine flag store poisoned")?
-                        .map(|stop| stop.map(|e| Timestamp(e.at)))
-                        .map_err(|e| e.to_string())
-                })
+                handover::translated(
+                    &config,
+                    h,
+                    &|| {
+                        flag.with(|s| s.stopped_asleep(&key))
+                            .ok_or("engine flag store poisoned")?
+                            .map(|stop| stop.map(|e| Timestamp(e.at)))
+                            .map_err(|e| e.to_string())
+                    },
+                    // With the old engine on, the ones that stay answer.
+                    &|| {
+                        flag.with(|s| if s.is_off()? { s.stays() } else { Ok(vec![]) })
+                            .ok_or("engine flag store poisoned")?
+                            .map_err(|e| e.to_string())
+                    },
+                )
             },
             &mut || std::thread::sleep(Duration::from_millis(250)),
         )?;
