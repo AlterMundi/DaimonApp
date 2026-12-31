@@ -90,7 +90,7 @@
 //! conversation's key bound to the paired human, nothing is written and the conversation serves as
 //! before.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -98,12 +98,12 @@ use std::time::Duration;
 use daimon_core::Core;
 use daimon_core::files::MAX_FILE_BYTES;
 use daimon_core::host::HostHandle;
-use daimon_core::ids::{OriginalId, Timestamp};
+use daimon_core::ids::{OriginalId, Timestamp, TurnId};
 use daimon_core::model::{
-    Audience, Author, Delivery, DeliveryKind, DeliveryState, PEER_MESSAGES, ResolveAction, Surface,
-    TRIBE_MEMBER, TurnResult,
+    Audience, Author, ConsultationState, Delivery, DeliveryKind, DeliveryState, PEER_MESSAGES,
+    ResolveAction, Surface, TRIBE_MEMBER, TurnResult,
 };
-use daimon_core::observe::{Observation, OriginalView};
+use daimon_core::observe::{Observation, OriginalView, TurnView};
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -363,31 +363,93 @@ fn peers(o: &OriginalView, home: &str) -> Vec<Row> {
         .collect()
 }
 
-/// Says who each peer is, for those that the owner named.
+/// Says who each peer is, for those that the owner named, and whom each
+/// answer to one of them is for.
 fn name_peers(rows: &mut [Row], names: &std::collections::BTreeMap<String, String>) {
-    for row in rows.iter_mut().filter(|r| r.doc["role"] == "peer") {
-        if let Some(name) = row.doc["author"].as_str().and_then(|a| names.get(a)) {
-            row.doc["name"] = name.as_str().into();
+    for row in rows.iter_mut() {
+        let doc = if row.doc["role"] == "peer" {
+            &mut row.doc
+        } else if row.doc["asked_by"]["kind"] == "being" {
+            &mut row.doc["asked_by"]
+        } else {
+            continue;
+        };
+        if let Some(name) = doc["author"].as_str().and_then(|a| names.get(a)) {
+            // The registry has only small letters.
+            let mut rest = name.chars();
+            let first = rest.next().into_iter().flat_map(char::to_uppercase);
+            doc["name"] = first.chain(rest).collect::<String>().into();
         }
     }
 }
 
-/// The conversation that a turn answers, when it serves only requests of
-/// others: what it says is not said to the person. One that serves the person
-/// too, what a consultation of its own brought, a step of the goal or the end
-/// of a work goes on with the person.
-fn asked_by(obs: &Observation, turn: &daimon_core::ids::TurnId) -> Option<Value> {
-    let turn = obs.turns.iter().find(|t| t.id == *turn)?;
-    let mut who = None;
-    for id in &turn.originals {
-        let o = obs.originals.iter().find(|o| o.id == *id)?;
-        let Author::Session { id, name, .. } = &o.author else {
-            return None;
-        };
-        o.obligation.as_ref()?;
-        who.get_or_insert_with(|| json!({"conversation": id, "name": name}));
+/// Whose a request is, when it is known and is not the person's.
+fn anothers(author: &Author) -> Option<Value> {
+    match author {
+        Author::Session { id, name, .. } => {
+            Some(json!({"kind": "topic", "conversation": id, "name": name}))
+        }
+        Author::Human { id } if id.0 == TRIBE_MEMBER => Some(json!({"kind": "being"})),
+        Author::Module { name } if name == PEER_MESSAGES => Some(json!({"kind": "being"})),
+        Author::Module { name } if matches!(name.as_str(), "heartbeat" | "alerts") => {
+            Some(json!({"kind": "heartbeat"}))
+        }
+        _ => None,
     }
-    who
+}
+
+/// The turns that serve only others, each with whose it is: another
+/// conversation, another being, or the heartbeat. What such a turn says is not
+/// said to the person. What a request of its own brought back is of whom that
+/// request was made for. A turn that serves the person too, a step of the goal,
+/// or one that has anything of which that is not known goes on with the person.
+fn for_others(obs: &Observation, home: &str) -> HashMap<TurnId, Value> {
+    let originals: HashMap<_, _> = obs.originals.iter().map(|o| (&o.id, o)).collect();
+    let mut brought = HashMap::new();
+    for c in &obs.consultations {
+        let returns = c.commission.iter().flat_map(|m| &m.returns);
+        let last = match &c.state {
+            ConsultationState::Returned { original } | ConsultationState::Expired { original } => {
+                Some(original)
+            }
+            ConsultationState::Open => None,
+        };
+        brought.extend(returns.chain(last).map(|id| (id, c)));
+    }
+    let whose = |id: &OriginalId| {
+        if let Some(c) = brought.get(id) {
+            let theirs = c.goal_revision.is_none();
+            return theirs.then(|| anothers(&c.effective_author)).flatten();
+        }
+        let o = originals.get(id)?;
+        // On Matrix, a member of the tribe, whatever identifier it was kept under.
+        let mut who = match &o.author {
+            Author::Human { .. } if o.surface == Surface::Matrix => json!({"kind": "being"}),
+            author => anothers(author)?,
+        };
+        match &o.author {
+            // One that nobody waits for is no request.
+            Author::Session { .. } if o.obligation.is_none() => return None,
+            Author::Module { name } if name == PEER_MESSAGES => {
+                let mut wrote = peers(o, home).into_iter().map(|r| r.doc["author"].clone());
+                let first = wrote.next();
+                if let Some(one) = first.filter(|one| wrote.all(|a| a == *one)) {
+                    who["author"] = one;
+                }
+            }
+            _ => {}
+        }
+        Some(who)
+    };
+    let of = |t: &TurnView| {
+        let all: Option<Vec<_>> = t.originals.iter().map(whose).collect();
+        let mut all = all?;
+        // Somebody's request says more than the heartbeat that came with it.
+        let at = all.iter().position(|w| w["kind"] != "heartbeat");
+        (!all.is_empty()).then(|| all.swap_remove(at.unwrap_or(0)))
+    };
+    let turns = obs.turns.iter().filter(|t| !t.continuation);
+    turns.filter_map(|t| Some((t.id.clone(), of(t)?))).collect()
 }
 
 /// The rows of the conversation `home` in an observation, as the paired
@@ -414,6 +476,7 @@ pub(crate) fn rows(
     let mut received = std::collections::HashMap::new();
     let mut seen_turns = HashSet::new();
     let mut of_app = HashSet::new();
+    let others = for_others(obs, home);
     for o in &obs.originals {
         // A person's message in the topic itself: everyone there saw it.
         // On Matrix, a member of the tribe: never the paired human, whatever
@@ -613,8 +676,12 @@ pub(crate) fn rows(
         // originals' own answered status, not part of the reply.
         let mut doc = json!({"delivery": d.id.0, "kind": kind, "local_turn": turn,
             "conversation": home, "engine": "new"});
-        if let Some(who) = d.turn.as_ref().and_then(|t| asked_by(obs, t)) {
-            doc["asked_by"] = who;
+        // A notice is for whoever reads the conversation: what waits for the
+        // person comes as one, whoever's turn it was.
+        if let Some(who) = d.turn.as_ref().and_then(|t| others.get(t))
+            && kind != "notice"
+        {
+            doc["asked_by"] = who.clone();
         }
         if kind != "progress" {
             // Until then its place in the answer is not known.

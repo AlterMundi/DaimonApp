@@ -379,10 +379,14 @@ readers are not switched yet.
   `matrix:MESSAGE`): a client that reads both shows it once.
   Who wrote over Matrix has `name` too, when the owner's labels registry names
   that being.
-  What it says in a turn that serves only requests of other conversations has
-  `asked_by: {conversation, name}`: it is an answer to them, not to the person.
-  A client can show it apart, and it is not read aloud by itself. One without it
-  is of the person, or whose it was is not known.
+  What it says in a turn that serves nothing of the person has `asked_by`, with
+  whose it is in `kind`: `topic` (another conversation, with `conversation` and
+  `name`), `being` (another being, or somebody of the tribe, with `author` and
+  `name` when they are known) or `heartbeat` (its own rounds and alerts). The
+  result of a request that it made has whom that request was made for. A client
+  can show these apart, and they are not read aloud by themselves. One without
+  it is of the person, of their goal, or whose it was is not known. A notice
+  never has it: what waits for the person comes as one.
   What the being itself says over Matrix, to the tribe, to another being or to
   its other bodies, is a `reply` of `core_deliveries` with `kind: "notice"` and
   `sent: "matrix"`, under the send that it echoes: a client shows it as Matrix,

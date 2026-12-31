@@ -878,7 +878,7 @@ fn an_echo_is_shown_only_by_its_own_words() {
 /// from before it had a name is the same.
 #[test]
 fn a_peer_that_the_owner_named_is_called_so() {
-    let names = std::collections::BTreeMap::from([("dm:being:v1:B".into(), "Eko".into())]);
+    let names = std::collections::BTreeMap::from([("dm:being:v1:B".into(), "eko".into())]);
     let of = |author: &str| {
         ok(peer("m1", &json!({"being_ref": author}), &json!("Hi"), 3, "h").ok_or("none"))
     };
@@ -887,6 +887,10 @@ fn a_peer_that_the_owner_named_is_called_so() {
     name_peers(&mut rows, &names);
     assert_eq!(rows[0].doc["name"], "Eko");
     assert_eq!(rows[1].doc.get("name"), None);
+    let mut answers = [rows[0].clone()];
+    answers[0].doc = json!({"asked_by": {"kind": "being", "author": "dm:being:v1:B"}});
+    name_peers(&mut answers, &names);
+    assert_eq!(answers[0].doc["asked_by"]["name"], "Eko");
     assert!(said(&before.doc.to_string(), &rows[0].doc));
     assert!(said(&rows[0].doc.to_string(), &before.doc));
 }
@@ -929,7 +933,7 @@ fn an_answer_to_another_conversation_says_whose_request_it_was() {
     let named = reply(vec![request()], true);
     assert_eq!(
         named.doc["asked_by"],
-        json!({"conversation": "-1001:9", "name": "Rewrite"})
+        json!({"kind": "topic", "conversation": "-1001:9", "name": "Rewrite"})
     );
     let forgotten = reply(vec![request()], false);
     for with_the_person in [
@@ -950,6 +954,85 @@ fn an_answer_to_another_conversation_says_whose_request_it_was() {
             assert_eq!(done.map(|d| (d.new, d.conflicting)), Some((new, 0)));
         }
     }
+}
+
+/// What the heartbeat, another being or a request made for one of them brought
+/// is not said to the person; what they asked for, or their goal, is. A notice
+/// is always for them.
+#[test]
+fn what_was_not_made_for_the_person_says_whose_it_is() {
+    let module = |name: &str| Author::Module { name: name.into() };
+    let person = || Author::Human {
+        id: daimon_core::ids::HumanId::new("100"),
+    };
+    let session = || Author::Session {
+        id: "-1001:9".into(),
+        name: Some("Rewrite".into()),
+        request: "r".into(),
+        parent: None,
+        depth: 0,
+        arbiter: false,
+        words: None,
+    };
+    let of = |authors: Vec<Author>, made_for: Option<(Author, bool)>, kind: DeliveryKind| {
+        let mut said = answer(&[], published());
+        said.kind = kind;
+        let mut obs = observed(vec![said]);
+        let mut turn = turn(2, false, Some(completed()));
+        for (n, author) in authors.into_iter().enumerate() {
+            let id = format!("o-e000000000{n}");
+            obs.originals
+                .push(written(&id, author, Surface::Internal, "It is ready"));
+            turn.originals.push(OriginalId::new(id));
+        }
+        if let Some((author, goal)) = made_for {
+            obs.consultations = vec![ok(serde_json::from_value(json!({
+                "id": "c-e0000000001", "from": "-1001:8", "to": "-1001:7", "original": null,
+                "effective_author": author, "return_to": "-1001:8", "visibility": "shared",
+                "scope": "conversation", "question": "Is it?", "request": "o-e0000000099",
+                "state": {"state": "open"}, "deadline": 1, "opened_at": 1, "answer": null,
+                "goal_revision": goal.then_some(1), "chain_revoked": false, "depth": 0,
+                "commission": {"state": "progress", "returns": ["o-e0000000000"]}
+            })))];
+        }
+        obs.turns = vec![turn];
+        let rows = rows(&obs, "-1001:8", "e", "100", Timestamp(20));
+        let row = ok(rows.into_iter().find(|r| r.kind == "reply").ok_or("none"));
+        row.doc.get("asked_by").cloned()
+    };
+    let kind = |kind: &str| Some(json!({ "kind": kind }));
+    let topic = Some(json!({"kind": "topic", "conversation": "-1001:9", "name": "Rewrite"}));
+    let result = || module("session_result from -1001:7");
+    let said = || DeliveryKind::Answer;
+    assert_eq!(
+        of(vec![module("heartbeat")], None, said()),
+        kind("heartbeat")
+    );
+    assert_eq!(of(vec![module("alerts")], None, said()), kind("heartbeat"));
+    assert_eq!(of(vec![module(PEER_MESSAGES)], None, said()), kind("being"));
+    assert_eq!(
+        of(
+            vec![module("heartbeat"), module(PEER_MESSAGES)],
+            None,
+            said()
+        ),
+        kind("being")
+    );
+    for (made_for, whose) in [
+        (module("heartbeat"), kind("heartbeat")),
+        (session(), topic),
+        (person(), None),
+        (result(), None),
+    ] {
+        assert_eq!(of(vec![result()], Some((made_for, false)), said()), whose);
+    }
+    assert_eq!(of(vec![result()], Some((session(), true)), said()), None);
+    assert_eq!(of(vec![result()], None, said()), None);
+    assert_eq!(of(vec![module("heartbeat"), person()], None, said()), None);
+    assert_eq!(
+        of(vec![module("heartbeat")], None, DeliveryKind::Notice),
+        None
+    );
 }
 
 /// A message that an earlier release wrote with the model's note stays as it is
