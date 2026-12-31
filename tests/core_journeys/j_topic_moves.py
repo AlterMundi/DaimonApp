@@ -1833,13 +1833,14 @@ def v40():
         at = h.state / 'daimon-t62'
         entry, [seed] = json.loads((at / 'entry.json').read_text()), [s for p in (at / 'core/adapter').glob('native-*.json') if (s := json.loads(p.read_text()).get('seed'))]
         chosen = dict(a.split('=', 1) for a in entry['adapter']['args'] if '=' in a)
-        before = next(iter(at.glob('handover-*.previous.md')), None)
+        # No session, so no transcript: what the Gateway keeps of its turns is all there is.
+        before = next(iter(at.glob('handover-*.turns.md')), None)
         counts = {'refused': 'none left a native session' in refused, 'kept': kept, 'harness': entry['conversation']['harness'], 'model': [chosen.get('model'), chosen.get('effort')],
                   'roots': json.loads(h.profile.read_text())['inventory'][0].get('transcript_roots'), 'answers': len(posts(x, 62, 'the word is tamarind')),
                   'its_message': ['Remember the word tamarind' in seed, before is not None and str(before) in seed and 'Remember the word tamarind' in before.read_text()],
-                  'told_that_it_had_none': 'no turn yet' in seed}
+                  'told_that_it_had_none': 'no turn yet' in seed, 'told_what_lacks': ['What has no answer there got none from you' in seed, before is not None and 'It has no answer.' in before.read_text()]}
         assert counts == {'refused': True, 'kept': [None, None, False], 'harness': host_entry.OTHER, 'model': ['of-the-worker', 'medium'],
-                          'roots': {host_entry.OTHER: [str(h.native[host_entry.OTHER])]}, 'answers': 1, 'its_message': [True, True], 'told_that_it_had_none': False}, counts
+                          'roots': {host_entry.OTHER: [str(h.native[host_entry.OTHER])]}, 'answers': 1, 'its_message': [True, True], 'told_that_it_had_none': False, 'told_what_lacks': [True, True]}, counts
         report('V40 one whose only turn left no native session is not taken for one that never had a turn, and its message is not lost', counts)
 
 

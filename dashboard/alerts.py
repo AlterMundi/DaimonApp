@@ -501,10 +501,10 @@ class Receiver:
                             self.dispatch(delivery, withhold=None if decision == 'send' else decision)
                         except DeliveryDeferred as error:
                             # Only a failed read before any claim is isolated (its incident, or for a
-                            # hold the contract): the delivery stays pending, retries next tick and
-                            # takes no slot from the others.
-                            # Anything at or after the local claim, or any transport failure,
-                            # stops the tick so no later delivery is claimed into a dead service.
+                            # hold the contract), also when the service did not answer it: the
+                            # delivery stays pending, retries next tick and takes no slot from the
+                            # others. Any other failure, and any at or after the local claim, stops
+                            # the tick, so no later delivery is claimed into a dead service.
                             failed = failed or error
                             continue
                         handled += 1
