@@ -186,18 +186,25 @@ pub(super) fn continuation_on(
 ) -> Result<Option<ConversationReply>> {
     Ok(input_focus_on(conn, human, entry, input)?.map(|(reply, _)| reply))
 }
+/// The destination of an owned session. One with no profile and no native
+/// thread is a destination where the new core has it (`moved`, asked only
+/// then) and that its admission takes: it starts there or was born there. The
+/// new core keeps its own session of it. The reference is of the generation
+/// here, so a change of owner or of generation refuses an earlier one.
 fn destination_on(
     conn: &Connection,
     human: i64,
     entry: SessionKey,
     id: i64,
+    moved: &dyn Fn(SessionKey) -> Result<bool>,
 ) -> Result<(ConversationReply, ConversationFocus, String)> {
     let (session, _) = super::presentation::entry_on(conn, human, entry)?;
     let entry_binding = super::presentation::entry_binding(conn, human, entry, session)?;
-    let (chat, topic, native, label): (i64, i64, Option<String>, Option<String>) = conn.query_row(
-        "SELECT s.chat_id,s.thread_id,CASE WHEN s.force_fresh_thread=0 THEN NULLIF(s.codex_thread_id,'') END,s.session_title
+    let (chat, topic, native, label, starts): (i64, i64, Option<String>, Option<String>, bool) = conn.query_row(
+        "SELECT s.chat_id,s.thread_id,CASE WHEN s.force_fresh_thread=0 THEN NULLIF(s.codex_thread_id,'') END,s.session_title,
+         s.force_fresh_thread=1 OR EXISTS(SELECT 1 FROM bot_state b WHERE b.key='engine_flag_born:'||s.chat_id||':'||s.thread_id)
          FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id WHERE s.id=?1 AND s.creator_user_id=?2 AND u.allowed=1",
-        params![id,human], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+        params![id,human], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?.ok_or(ChoiceGone::Owner)?;
     let target = SessionKey::new(chat, Some(topic));
     if target == entry
         || super::stopping::fenced_on(conn, entry)?
@@ -242,8 +249,22 @@ fn destination_on(
             ])),
             Some(native),
         )
+    } else if starts && moved(target)? {
+        let generation = super::presentation::entry_binding(conn, human, target, id)?;
+        (
+            digest(json!([
+                "new-core-session-destination/v1",
+                human,
+                entry_binding,
+                id,
+                target,
+                generation,
+                epoch
+            ])),
+            None,
+        )
     } else {
-        bail!("Selected session is unavailable for direct input");
+        return Err(ChoiceGone::Destination.into());
     };
     Ok((
         ConversationReply {
@@ -287,17 +308,18 @@ fn selected_destination_on(
     human: i64,
     entry: SessionKey,
     source: &str,
+    moved: &dyn Fn(SessionKey) -> Result<bool>,
 ) -> Result<(ConversationReply, ConversationFocus, String)> {
     let (id, message) = session_parts(
         source
             .strip_prefix("session:")
             .context("Missing session source")?,
     )?;
-    let (mut reference, focus, label) = destination_on(conn, human, entry, id)?;
+    let (mut reference, focus, label) = destination_on(conn, human, entry, id, moved)?;
     if let Some(row) = message {
         let selected: (String,String,String,Option<String>,String)=conn.query_row(
             "SELECT m.native_thread,m.native_turn,m.item_id,m.phase,m.text FROM interaction_native_messages m JOIN turns t ON t.id=m.local_turn WHERE m.rowid=?1 AND t.session_id=?2 AND t.execution_harness='codex' AND m.native_thread=?3 AND COALESCE(m.phase,'final_answer') IN ('commentary','final_answer','final')",
-            params![row,id,focus.native],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
+            params![row,id,focus.native],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?.ok_or(ChoiceGone::Message)?;
         reference.source = format!("session:{id}/{row}");
         reference.revision = format!(
             "{:x}",
@@ -317,6 +339,7 @@ pub(super) fn reply_on(
     human: i64,
     entry: SessionKey,
     reply: &ConversationReply,
+    moved: &dyn Fn(SessionKey) -> Result<bool>,
 ) -> Result<ConversationFocus> {
     if reply.revision.len() != 64
         || !reply
@@ -344,7 +367,8 @@ pub(super) fn reply_on(
     }
     if reply.source.starts_with("session:") {
         reply.validate_context()?;
-        let (expected, focus, _) = selected_destination_on(conn, human, entry, &reply.source)?;
+        let (expected, focus, _) =
+            selected_destination_on(conn, human, entry, &reply.source, moved)?;
         if *reply != expected {
             bail!("Selected session destination changed");
         }
@@ -432,6 +456,152 @@ fn save_on(conn: &Connection, input: &ConversationInput) -> Result<()> {
     )?;
     Ok(())
 }
+/// Every proof that the conversation a person chose is not that one any more:
+/// the whole list. Only one of these cancels their message. Whatever else keeps
+/// it from being decided (a hold, a read that fails, an error nobody foresaw)
+/// only makes it wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChoiceGone {
+    /// It has another owner, or theirs may not use it any more.
+    Owner,
+    /// The conversation they wrote from was renewed since.
+    Entry,
+    /// A Stop retired what had been given before it.
+    Epoch,
+    /// The chosen one was renewed, or is no destination any more.
+    Destination,
+    /// The message that they chose in it is gone.
+    Message,
+}
+impl std::fmt::Display for ChoiceGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Owner => "Selected session has no such owner now",
+            Self::Entry => "The conversation it was written from was renewed",
+            Self::Epoch => "It was given before a Stop that retired it",
+            Self::Destination => "Selected session is unavailable for direct input",
+            Self::Message => "Selected message is gone",
+        })
+    }
+}
+impl std::error::Error for ChoiceGone {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConversationPin {
+    /// It is the one that was chosen.
+    Same,
+    /// Something holds one of its ends for now.
+    Held,
+    Changed(ChoiceGone),
+}
+
+/// What is done with a message for a conversation that a person chose.
+#[derive(Debug)]
+pub(crate) enum ChoiceDecision {
+    /// It goes on. `same` is false only for one that the journal already has,
+    /// which is settled and moves nothing.
+    Goes { same: bool },
+    /// It waits here, marked so; with what could not be read, if that is why.
+    Waits(Option<anyhow::Error>),
+    /// It goes nowhere: it was cancelled here, for this proof, or it was
+    /// settled or withdrawn before.
+    Settled(Option<ChoiceGone>),
+}
+
+const CHOICE_WAITS: &str = "choice_waits:";
+
+/// Whether the conversation that a person chose is still that one, with all of
+/// it read from one state of the store.
+fn choice_on(
+    conn: &Connection,
+    human: i64,
+    instruction: &str,
+    input: &ConversationInput,
+    target: SessionKey,
+    moved: &dyn Fn(SessionKey) -> Result<bool>,
+) -> Result<ConversationPin> {
+    for key in [input.entry, target] {
+        if super::stopping::fenced_on(conn, key)? || super::maintenance_writer_held_on(conn, key)? {
+            return Ok(ConversationPin::Held);
+        }
+    }
+    match still_chosen_on(conn, human, instruction, input, target, moved) {
+        Ok(()) => Ok(ConversationPin::Same),
+        Err(error) => match error.downcast_ref::<ChoiceGone>() {
+            Some(proof) => Ok(ConversationPin::Changed(*proof)),
+            None => Err(error),
+        },
+    }
+}
+
+/// An error that is not a [`ChoiceGone`] says nothing of the choice.
+fn still_chosen_on(
+    conn: &Connection,
+    human: i64,
+    instruction: &str,
+    input: &ConversationInput,
+    target: SessionKey,
+    moved: &dyn Fn(SessionKey) -> Result<bool>,
+) -> Result<()> {
+    let (session, native) =
+        super::presentation::entry_on(conn, human, input.entry).map_err(|error| {
+            match error.downcast_ref::<rusqlite::Error>() {
+                Some(rusqlite::Error::QueryReturnedNoRows) => ChoiceGone::Owner.into(),
+                _ => error,
+            }
+        })?;
+    if input.retired || session != input.session || native != input.native {
+        return Err(ChoiceGone::Entry.into());
+    }
+    if super::stopping::admission_epoch_on(conn, input.entry)? != input.epoch {
+        return Err(ChoiceGone::Epoch.into());
+    }
+    let reference = input.reply.as_ref().context("No conversation was chosen")?;
+    let (expected, focus, _) =
+        selected_destination_on(conn, human, input.entry, &reference.source, moved)?;
+    if *reference != expected {
+        return Err(ChoiceGone::Destination.into());
+    }
+    anyhow::ensure!(
+        focus.target == target
+            && input.routing.as_ref().is_some_and(|r| {
+                r.instruction.as_deref() == Some(instruction) && r.target == target
+            }),
+        "The message is not routed to the conversation that was chosen"
+    );
+    Ok(())
+}
+
+/// The messages that wait here, oldest first: whose each is, and its document.
+fn waiting_choices_on(
+    conn: &Connection,
+    human: Option<i64>,
+) -> Result<Vec<(String, i64, Option<String>)>> {
+    let mut q = conn.prepare(
+        "SELECT substr(b.key,14),CAST(b.value AS INTEGER),i.doc FROM bot_state b
+         LEFT JOIN interaction_instructions i ON i.id=substr(b.key,14)
+         WHERE b.key>='choice_waits:' AND b.key<'choice_waits;'
+           AND (?1 IS NULL OR CAST(b.value AS INTEGER)=?1) ORDER BY b.rowid",
+    )?;
+    let rows = q.query_map([human], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The input of an instruction, where its person chose the destination.
+fn pinned_input_on(
+    conn: &Connection,
+    human: i64,
+    instruction: &str,
+) -> Result<Option<ConversationInput>> {
+    let id: Option<String> = conn.query_row(
+        "SELECT source.event_id FROM interaction_instructions i JOIN interaction_sources source ON source.id=i.input_id WHERE i.id=?1 AND source.human_id=?2 AND source.channel='conversation'",
+        params![instruction, human], |r| r.get(0)).optional()?;
+    let Some(id) = id else { return Ok(None) };
+    let input = super::conversation_inputs::read_on(conn, &id, human)?;
+    let pinned = |r: &ConversationReply| r.source.starts_with("session:");
+    Ok(input.reply.as_ref().is_some_and(pinned).then_some(input))
+}
+
 impl Store {
     /// Exact retained pin provenance, including current owner and generation.
     pub fn conversation_pinned_instruction(&self, human: i64, instruction: &str) -> Result<bool> {
@@ -452,7 +622,9 @@ impl Store {
             return Ok(false);
         };
         let (expected, focus, _) =
-            selected_destination_on(&conn, human, input.entry, &reference.source)?;
+            selected_destination_on(&conn, human, input.entry, &reference.source, &|k| {
+                Ok(self.moved(k))
+            })?;
         let selected: crate::interaction::Instruction = serde_json::from_str(&raw)?;
         Ok(*reference == expected
             && selected.target == focus.target
@@ -466,23 +638,193 @@ impl Store {
     pub fn conversation_pin_dispatch_allowed(&self, human: i64, instruction: &str) -> Result<bool> {
         let pinned = {
             let conn = self.conn.lock().expect("store mutex poisoned");
-            let id: Option<String> = conn.query_row(
-                "SELECT source.event_id FROM interaction_instructions i JOIN interaction_sources source ON source.id=i.input_id WHERE i.id=?1 AND source.human_id=?2 AND source.channel='conversation'",
-                params![instruction, human], |r| r.get(0)).optional()?;
-            match id {
-                Some(id) => super::conversation_inputs::read_on(&conn, &id, human)?
-                    .reply
-                    .is_some_and(|r| r.source.starts_with("session:")),
-                None => false,
-            }
+            pinned_input_on(&conn, human, instruction)?
         };
-        if !pinned {
+        if pinned.is_none() {
             return Ok(true);
         }
         // Missing or retired pin authority is a refusal, never an ordinary route.
         Ok(self
             .conversation_pinned_instruction(human, instruction)
             .unwrap_or(false))
+    }
+
+    /// Whether this engine can hand over a message for a conversation that its
+    /// person chose: this path is the one that delivers it, and its files are
+    /// here. It says nothing of the choice, and the new core does not ask it: it
+    /// gets the message, which names the files that are missing.
+    pub(crate) fn conversation_choice_deliverable(
+        &self,
+        human: i64,
+        instruction: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let Some(input) = pinned_input_on(&conn, human, instruction)? else {
+            return Ok(());
+        };
+        super::conversation_inputs::deliverable_on(&conn, &input)?;
+        super::conversation_inputs::validate_source_attachments(&conn, &input)
+    }
+
+    fn may_be_moved(&self, key: SessionKey) -> Result<bool> {
+        self.engine_flag.get().map_or(Ok(false), |f| f.foreign(key))
+    }
+
+    /// Decides, once, what is done with a message for a conversation that its
+    /// person chose, before it moves anything or is handed to whoever has it.
+    /// The decision and what it does here are one act, so that nothing begins to
+    /// hold it in between, and the person who withdraws it finds it either
+    /// waiting or gone. `given`: whether the journal already has it.
+    pub(crate) fn conversation_choice_decide(
+        &self,
+        human: i64,
+        instruction: &str,
+        target: SessionKey,
+        given: &dyn Fn() -> Result<bool>,
+    ) -> Result<ChoiceDecision> {
+        let decided = self.choice_decided(human, instruction, target, given);
+        let Err(unread) = decided else { return decided };
+        if given()? {
+            return Ok(ChoiceDecision::Goes { same: false });
+        }
+        self.conversation_choice_waits(instruction, human)?;
+        Ok(ChoiceDecision::Waits(Some(unread)))
+    }
+
+    fn choice_decided(
+        &self,
+        human: i64,
+        instruction: &str,
+        target: SessionKey,
+        given: &dyn Fn() -> Result<bool>,
+    ) -> Result<ChoiceDecision> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(input) = pinned_input_on(&tx, human, instruction)? else {
+            return Ok(ChoiceDecision::Goes { same: true });
+        };
+        let queued: bool = tx.query_row(
+            "SELECT phase='queued' FROM interaction_instructions WHERE id=?1",
+            [instruction],
+            |r| r.get(0),
+        )?;
+        if !queued {
+            return Ok(ChoiceDecision::Settled(None));
+        }
+        let moved = |k| self.may_be_moved(k);
+        let pin = choice_on(&tx, human, instruction, &input, target, &moved)?;
+        let mark = format!("{CHOICE_WAITS}{instruction}");
+        let decision = match pin {
+            ConversationPin::Same => ChoiceDecision::Goes { same: true },
+            _ if given()? => ChoiceDecision::Goes { same: false },
+            ConversationPin::Held => ChoiceDecision::Waits(None),
+            ConversationPin::Changed(proof) => {
+                super::interaction::cancel_unsent_on(&tx, instruction, human)?;
+                ChoiceDecision::Settled(Some(proof))
+            }
+        };
+        if matches!(decision, ChoiceDecision::Waits(_)) {
+            tx.execute(
+                "INSERT OR REPLACE INTO bot_state(key,value) VALUES(?1,?2)",
+                params![mark, human.to_string()],
+            )?;
+        } else {
+            tx.execute("DELETE FROM bot_state WHERE key=?1", [mark])?;
+        }
+        tx.commit()?;
+        Ok(decision)
+    }
+
+    /// This message waits until it can be decided where it goes (see
+    /// [`Self::conversation_choice_decide`]), also after a restart.
+    pub(crate) fn conversation_choice_waits(&self, instruction: &str, human: i64) -> Result<()> {
+        self.save_bot_state(&format!("{CHOICE_WAITS}{instruction}"), &human.to_string())
+    }
+
+    /// Those that wait and need not any more. Each keeps its mark until it is
+    /// decided again.
+    pub(crate) fn conversation_choices_freed(&self) -> Result<Vec<(String, i64)>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut freed = vec![];
+        for (id, human, _) in waiting_choices_on(&conn, None)? {
+            let one: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT phase,doc FROM interaction_instructions WHERE id=?1",
+                    [&id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((_, doc)) = one.filter(|(phase, _)| phase == "queued") else {
+                conn.execute(
+                    "DELETE FROM bot_state WHERE key=?1",
+                    [format!("{CHOICE_WAITS}{id}")],
+                )?;
+                continue;
+            };
+            let free = || -> Result<bool> {
+                let target = serde_json::from_str::<crate::interaction::Instruction>(&doc)?.target;
+                let Some(input) = pinned_input_on(&conn, human, &id)? else {
+                    return Ok(true);
+                };
+                let moved = |k| self.may_be_moved(k);
+                let pin = choice_on(&conn, human, &id, &input, target, &moved)?;
+                Ok(pin != ConversationPin::Held)
+            };
+            if free().unwrap_or(false) {
+                freed.push((id, human));
+            }
+        }
+        Ok(freed)
+    }
+
+    /// The person withdraws what still waits here to go to `only`, or to
+    /// whichever they chose: their words, of each that goes nowhere now.
+    pub(crate) fn conversation_choices_withdrawn(
+        &self,
+        human: i64,
+        only: Option<SessionKey>,
+    ) -> Result<Vec<String>> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut withdrawn = vec![];
+        for (id, _, doc) in waiting_choices_on(&tx, Some(human))? {
+            let Some(doc) = doc else { continue };
+            let one: crate::interaction::Instruction = serde_json::from_str(&doc)?;
+            if only.is_some_and(|only| only != one.target) {
+                continue;
+            }
+            if super::interaction::cancel_unsent_on(&tx, &id, human)? {
+                withdrawn.push(one.text);
+            }
+            tx.execute(
+                "DELETE FROM bot_state WHERE key=?1",
+                [format!("{CHOICE_WAITS}{id}")],
+            )?;
+        }
+        tx.commit()?;
+        Ok(withdrawn)
+    }
+
+    /// The conversation of a session that the app's page has selected, only to
+    /// name it: whether it can take a message is not looked at. `None`: the
+    /// selection names none that is theirs, which is not the same as no selection.
+    pub(crate) fn conversation_selected_key(
+        &self,
+        human: i64,
+        reply: &ConversationReply,
+    ) -> Result<Option<SessionKey>> {
+        let Some(source) = reply.source.strip_prefix("session:") else {
+            return Ok(None);
+        };
+        let (session, _) = session_parts(source)?;
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn
+            .query_row(
+                "SELECT chat_id,thread_id FROM sessions WHERE id=?1 AND creator_user_id=?2",
+                params![session, human],
+                |r| Ok(SessionKey::new(r.get(0)?, Some(r.get(1)?))),
+            )
+            .optional()?)
     }
 
     /// Current owned targets for an explicit UI pin, not router enrollment.
@@ -497,7 +839,7 @@ impl Store {
         if reply.context_only || !reply.source.starts_with("session:") {
             bail!("Select an owned topic");
         }
-        Ok(reply_on(&conn, human, entry, reply)?.target)
+        Ok(reply_on(&conn, human, entry, reply, &|k| Ok(self.moved(k)))?.target)
     }
 
     pub fn conversation_workspace_destinations(
@@ -525,7 +867,9 @@ impl Store {
             if id == session {
                 entry_runtime = runtime.clone();
             }
-            let Ok((reference, focus, label)) = destination_on(&conn, human, entry, id) else {
+            let Ok((reference, focus, label)) =
+                destination_on(&conn, human, entry, id, &|k| Ok(self.moved(k)))
+            else {
                 continue;
             };
             let latest: Option<i64>=conn.query_row(
@@ -536,8 +880,14 @@ impl Store {
                 params![id,focus.native],|r|r.get(0))?;
             let latest_reply = latest
                 .map(|row| {
-                    selected_destination_on(&conn, human, entry, &format!("session:{id}/{row}"))
-                        .map(|v| v.0)
+                    selected_destination_on(
+                        &conn,
+                        human,
+                        entry,
+                        &format!("session:{id}/{row}"),
+                        &|k| Ok(self.moved(k)),
+                    )
+                    .map(|v| v.0)
                 })
                 .transpose()?;
             items.push(
@@ -693,7 +1043,9 @@ impl Store {
             return Ok(None);
         }
         let conn = self.conn.lock().expect("store mutex poisoned");
-        Ok(reply_on(&conn, human, entry, reply).ok().map(|f| f.target))
+        Ok(reply_on(&conn, human, entry, reply, &|k| Ok(self.moved(k)))
+            .ok()
+            .map(|f| f.target))
     }
     pub fn conversation_route(
         &self,
@@ -839,7 +1191,9 @@ impl Store {
         }
         let label = if let Some(reference) = pinned {
             let (expected, focus, label) =
-                selected_destination_on(&tx, human, input.entry, &reference.source)?;
+                selected_destination_on(&tx, human, input.entry, &reference.source, &|k| {
+                    Ok(self.moved(k))
+                })?;
             if *reference != expected {
                 bail!("Pinned session changed during input preparation");
             }
@@ -874,6 +1228,8 @@ impl Store {
             && route.is_none()
             && !super::creation::empty_topic_profile_on(&tx, target, human)?
                 .is_some_and(|selected| selected.harness == crate::execution::Harness::Codex)
+            // The new core's needs no route of this engine.
+            && !self.moved(target)
         {
             bail!("Selected portable route is no longer available");
         }
@@ -1158,6 +1514,115 @@ mod tests {
     }
 
     #[test]
+    fn a_session_born_on_the_new_core_is_a_destination_only_while_that_has_it() {
+        use daimon_engine_flag::{ConversationKey, Engine, FlagStore};
+        let (_file, store, profile, binding) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flag.sqlite");
+        let destination = |key: SessionKey| -> Option<ConversationReply> {
+            let all = store
+                .conversation_workspace_destinations(100, profile.entry())
+                .unwrap();
+            let key = format!("{}:{}", key.chat_id, key.thread_id);
+            let mut items = all["items"].as_array().unwrap().iter();
+            items
+                .find(|v| v["audio_key"] == key)
+                .map(|v| serde_json::from_value(v["destination"].clone()).unwrap())
+        };
+        let (alpha, garden) = (SessionKey::new(100, Some(7)), SessionKey::new(100, Some(9)));
+        let bare = SessionKey::new(100, Some(10));
+        let defaults = super::super::tests::defaults();
+        store.new_engine_anchor(garden, 100, &defaults).unwrap();
+        store.ensure_session(bare, 100, &defaults).unwrap();
+        let before = destination(alpha).unwrap();
+        // With no flag, and with one that says nothing of it, it is not one.
+        assert!(destination(garden).is_none());
+        let flag =
+            crate::engine_flag::EngineFlag::open(Some(&crate::engine_flag::EngineFlagConfig {
+                store: path.clone(),
+                topics: vec!["*".into()],
+                cross_engine: false,
+                doors: Default::default(),
+                old_engine_off: false,
+                global_stop: None,
+                new_topic_door: None,
+            }))
+            .unwrap();
+        store.set_engine_flag(flag.into()).unwrap();
+        assert!(destination(garden).is_none());
+
+        let mut driver = FlagStore::open(&path).unwrap();
+        for topic in [7, 9, 10] {
+            driver
+                .assign(
+                    &ConversationKey::new(format!("100:{topic}")),
+                    Engine::New,
+                    1,
+                )
+                .unwrap();
+        }
+        let reference = destination(garden).unwrap();
+        // One that never started here nor was born there takes no message.
+        assert!(destination(bare).is_none());
+        // One that had a destination keeps the same, whoever has it.
+        assert_eq!(destination(alpha).unwrap(), before);
+        let send = || {
+            store.conversation_input_capture_reply(
+                100,
+                profile.entry(),
+                &binding,
+                &Uuid::now_v7().to_string(),
+                "Water it",
+                Some(reference.clone()),
+            )
+        };
+        let (input, _) = send().unwrap();
+        let instruction = worker(
+            store
+                .conversation_route(100, &input.id, &profile, None)
+                .unwrap(),
+        );
+        assert_eq!(instruction.target, garden);
+        assert!(
+            store
+                .conversation_pin_dispatch_allowed(100, &instruction.id)
+                .unwrap()
+        );
+
+        // Another owner, or another generation: the reference is refused.
+        let owner = |engine: &str| {
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute(
+                    "UPDATE owners SET engine=?1 WHERE conversation='100:9'",
+                    [engine],
+                )
+                .unwrap();
+        };
+        owner("old");
+        assert!(destination(garden).is_none() && send().is_err());
+        assert!(
+            !store
+                .conversation_pin_dispatch_allowed(100, &instruction.id)
+                .unwrap()
+        );
+        owner("new");
+        assert!(send().is_ok());
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE conversation_entry_generations SET generation='another'
+                 WHERE session_id=(SELECT id FROM sessions WHERE chat_id=100 AND thread_id=9)",
+                [],
+            )
+            .unwrap();
+        assert!(send().is_err());
+        assert_ne!(destination(garden).unwrap(), reference);
+    }
+
+    #[test]
     fn workspace_latest_reply_is_exact_owner_bound_and_revalidated_at_dispatch() {
         let (_file, store, mut profile, binding) = setup();
         profile.targets.clear();
@@ -1235,7 +1700,10 @@ mod tests {
         );
         let conn = store.conn.lock().unwrap();
         let (_, focus, _) =
-            selected_destination_on(&conn, 100, profile.entry(), &reference.source).unwrap();
+            selected_destination_on(&conn, 100, profile.entry(), &reference.source, &|_| {
+                Ok(false)
+            })
+            .unwrap();
         assert_eq!(focus.session, session.id);
         // The row suffix cannot select a different owned session's message.
         drop(conn);

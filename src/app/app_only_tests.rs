@@ -59,6 +59,447 @@ fn selected(app: &App, k: SessionKey) -> Value {
     one.unwrap_or_else(|| panic!("{all}"))["destination"].clone()
 }
 
+/// A message for the conversation that they chose in the app, given to it and not
+/// handed over yet.
+fn given_to(app: &App, k: SessionKey, text: &str) -> String {
+    let store = &app.shared.store;
+    let profile = routing::profile(&app.shared).unwrap();
+    let to = serde_json::from_value(selected(app, k)).unwrap();
+    let id = uuid::Uuid::now_v7().to_string();
+    let binding = page_binding(app).as_str().unwrap().to_owned();
+    store
+        .conversation_input_capture_reply(100, A, &binding, &id, text, Some(to))
+        .unwrap();
+    match store.conversation_route(100, &id, &profile, None).unwrap() {
+        Some(crate::store::ConversationRouteAction::Worker(i, _)) => i.id,
+        _ => panic!("{text} was not given to it"),
+    }
+}
+
+/// A move is no change of what they chose: the message that begins it is handed
+/// over once, and so is one that waited while it was done.
+#[tokio::test]
+async fn a_message_that_moves_the_conversation_they_chose_is_handed_once() {
+    for done in [false, true] {
+        let (mut app, _db, dir, mut driver) = general_with_bee(Engine::Old);
+        with_door(&mut app, &dir, true);
+        let sent = given_to(&app, B, "go on with it");
+        if done {
+            handed(&mut driver, B, Engine::New);
+        } else {
+            driver.may_move(&[key(B)], now() + 60_000).unwrap();
+        }
+        for _ in 0..2 {
+            routing::dispatch(&app, &sent, 100).await.unwrap();
+            assert_eq!(given(&driver, B).len(), 1, "{done}");
+            assert_eq!(driver.handover(&key(B)).unwrap().is_some(), !done);
+            // As if this Gateway had stopped before it settled it.
+            let store = &app.shared.store;
+            assert!(store.interaction_back_from_journal(&sent).unwrap());
+        }
+    }
+}
+
+/// The conversation that the person chose may change between the moment when their
+/// message was given to it and the one when it is handed over: it is not handed
+/// then. What the journal already had is only settled here.
+#[tokio::test]
+async fn a_message_is_not_handed_to_a_conversation_that_changed_since() {
+    let (app, db, _dir, mut driver) = general_with_bee(Engine::Old);
+    let store = &app.shared.store;
+    let garden = SessionKey::new(100, Some(20));
+    store
+        .new_engine_anchor(garden, 100, &app.shared.session_defaults)
+        .unwrap();
+    driver.assign(&key(garden), Engine::New, now()).unwrap();
+    let routed = |text: &str| given_to(&app, garden, text);
+    let changes = |generation: &str| {
+        rusqlite::Connection::open(db.path()).unwrap().execute(
+            "UPDATE conversation_entry_generations SET generation=?1
+             WHERE session_id=(SELECT id FROM sessions WHERE chat_id=100 AND thread_id=20)",
+            [generation],
+        )
+    };
+    let phase = |id: &str| {
+        let one = store.interaction_instruction(id, 100).unwrap();
+        one.unwrap().phase
+    };
+    use crate::interaction::TransportPhase::Cancelled;
+
+    let first = routed("Water it");
+    routing::dispatch(&app, &first, 100).await.unwrap();
+    let [item] = &given(&driver, garden)[..] else {
+        panic!("not handed once");
+    };
+    assert_eq!(item.payload["text"], "Water it");
+
+    let stale = routed("Cut the grass");
+    assert_eq!(changes("another").unwrap(), 1);
+    routing::dispatch(&app, &stale, 100).await.unwrap();
+    assert_eq!(phase(&stale), Cancelled);
+    routing::dispatch(&app, &stale, 100).await.unwrap();
+    assert_eq!(given(&driver, garden).len(), 1);
+
+    // One that went back to the engine before is not handed there either.
+    let back = routed("Sow it");
+    handed(&mut driver, garden, Engine::Old);
+    driver.may_move(&[key(garden)], now() + 60_000).unwrap();
+    routing::dispatch(&app, &back, 100).await.unwrap();
+    assert_eq!(phase(&back), Cancelled);
+    assert_eq!(driver.handover(&key(garden)).unwrap(), None);
+    // the first one still waits there, and nothing entered behind it
+    assert_eq!(given(&driver, garden).len(), 1);
+    handed(&mut driver, garden, Engine::New);
+
+    // Handed, and this Gateway stopped before it settled it.
+    let handed = routed("Trim it");
+    app.shared
+        .engine_flag
+        .admit(
+            garden,
+            crate::engine_flag::EntryPoint::SessionRequest,
+            crate::engine_flag::IngressKind::Return,
+            &format!("instruction:{handed}"),
+            || json!({"instruction": handed}),
+        )
+        .unwrap();
+    assert_eq!(changes("yet another").unwrap(), 1);
+    routing::dispatch(&app, &handed, 100).await.unwrap();
+    assert_eq!(phase(&handed), Cancelled);
+    assert_eq!(given(&driver, garden).len(), 2);
+    assert!(store.interaction_back_from_journal(&handed).unwrap());
+    assert!(!store.interaction_back_from_journal(&stale).unwrap());
+}
+
+/// While a Stop holds either end, the message waits here: it is not handed, moves
+/// nothing and is not said to be unsent. Once that ends it is handed, unless the
+/// Stop retired what had been given before it.
+#[tokio::test]
+async fn a_message_for_a_held_conversation_waits_until_that_ends() {
+    use crate::interaction::TransportPhase::{Cancelled, Queued};
+    for held in [A, B] {
+        for retired in [false, true] {
+            let (mut app, db, dir, mut driver) = general_with_bee(Engine::Old);
+            with_door(&mut app, &dir, true);
+            driver.may_move(&[key(B)], now() + 60_000).unwrap();
+            let sent = given_to(&app, B, "go on with it");
+            let sql = rusqlite::Connection::open(db.path()).unwrap();
+            let target = json!({"scope": "topic", "targets": [{"key": held}]});
+            sql.execute(
+                "INSERT INTO stop_operations(id,human,nonce,phase,document)
+                 VALUES('stop',100,'one','stopped',?1)",
+                [target.to_string()],
+            )
+            .unwrap();
+            let phase = || {
+                let one = app.shared.store.interaction_instruction(&sent, 100);
+                one.unwrap().unwrap().phase
+            };
+            routing::dispatch(&app, &sent, 100).await.unwrap();
+            assert_eq!(phase(), Queued, "{held:?}");
+            assert_eq!(driver.handover(&key(B)).unwrap(), None);
+            assert!(given(&driver, B).is_empty());
+            // They are told, once, and it is not looked at as free while it is held.
+            telegram_ingress::release_waiting_choices(&app).await;
+            routing::dispatch(&app, &sent, 100).await.unwrap();
+            let told = shown(&app);
+            assert_eq!(told.len(), 1, "{told:?}");
+            assert!(told[0].contains("is held for now"), "{told:?}");
+            assert_eq!(phase(), Queued);
+
+            sql.execute("UPDATE stop_operations SET phase='released'", [])
+                .unwrap();
+            if retired {
+                sql.execute(
+                    "INSERT OR REPLACE INTO bot_state(key,value)
+                     VALUES('stop_admission_epoch:100','another')",
+                    [],
+                )
+                .unwrap();
+            }
+            for _ in 0..2 {
+                telegram_ingress::release_waiting_choices(&app).await;
+            }
+            assert_eq!(phase(), Cancelled);
+            assert_eq!(given(&driver, B).len(), usize::from(!retired));
+            assert_eq!(driver.handover(&key(B)).unwrap().is_some(), !retired);
+        }
+    }
+}
+
+/// What cannot be read is no change: the message waits, moves nothing, and is
+/// handed once it can be read.
+#[tokio::test]
+async fn a_message_waits_while_its_conversation_cannot_be_read() {
+    let (app, db, _dir, driver) = general_with_bee(Engine::New);
+    let sent = given_to(&app, B, "go on with it");
+    let sql = rusqlite::Connection::open(db.path()).unwrap();
+    let rename = |from: &str, to: &str| {
+        sql.execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+            .unwrap();
+    };
+    rename("stop_operations", "stop_operations_away");
+    routing::dispatch(&app, &sent, 100).await.unwrap();
+    let phase = || {
+        let one = app.shared.store.interaction_instruction(&sent, 100);
+        one.unwrap().unwrap().phase
+    };
+    assert_eq!(phase(), crate::interaction::TransportPhase::Queued);
+    assert!(given(&driver, B).is_empty());
+    let told = shown(&app);
+    assert!(told[0].contains("could not read yet"), "{told:?}");
+    rename("stop_operations_away", "stop_operations");
+    telegram_ingress::release_waiting_choices(&app).await;
+    assert_eq!(given(&driver, B).len(), 1);
+}
+
+/// Only a proof that the conversation is another one cancels a message for it. An
+/// error that nobody listed is none: it waits, marked, and is handed once when that
+/// ends. A file that cannot be read is none either: the new core gets the message,
+/// which says so, and this engine, which reads the file itself, keeps it unsent.
+#[tokio::test]
+async fn a_message_is_never_cancelled_for_what_proves_no_change() {
+    use sha2::Digest;
+    for (of_file, engine) in [
+        (true, Engine::New),
+        (true, Engine::Old),
+        (false, Engine::New),
+    ] {
+        let (app, db, _dir, driver) = general_with_bee(engine);
+        let sent = given_to(&app, B, "look at this");
+        let sql = rusqlite::Connection::open(db.path()).unwrap();
+        let bytes = b"what they sent with it";
+        let sha = format!("{:x}", sha2::Sha256::digest(bytes));
+        let files = std::path::PathBuf::from(format!("{}.files", db.path().display()));
+        let (kept, away) = (files.join(&sha), files.join("away"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+            if !files.exists() {
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&files)
+                    .unwrap();
+            }
+            std::fs::write(&kept, bytes).unwrap();
+            std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let file = json!([{"file_id": uuid::Uuid::now_v7(), "sha256": sha, "name": "a.txt",
+            "mime": "text/plain", "size": bytes.len()}]);
+        let changed = sql.execute(
+            "UPDATE conversation_inputs SET doc=json_set(doc,'$.files',json(?1))",
+            [file.to_string()],
+        );
+        assert_eq!(changed.unwrap(), 1);
+        // An error of a kind that nobody listed: it is not known whose it is.
+        let routed_to = |instruction: &str| {
+            let changed = sql.execute(
+                "UPDATE conversation_inputs SET doc=json_set(doc,'$.routing.instruction',?1)",
+                [instruction],
+            );
+            assert_eq!(changed.unwrap(), 1);
+        };
+        if of_file {
+            std::fs::rename(&kept, &away).unwrap();
+        } else {
+            routed_to("another");
+        }
+        let phase = || {
+            let one = app.shared.store.interaction_instruction(&sent, 100);
+            one.unwrap().unwrap().phase
+        };
+        if of_file {
+            for _ in 0..2 {
+                routing::dispatch(&app, &sent, 100).await.unwrap();
+                telegram_ingress::release_waiting_choices(&app).await;
+            }
+            assert!(shown(&app).is_empty());
+            if engine == Engine::Old {
+                let kept = crate::interaction::TransportPhase::RetainedUnsent;
+                assert_eq!(phase(), kept);
+                continue;
+            }
+            let [item] = &given(&driver, B)[..] else {
+                panic!("not handed once");
+            };
+            let file = &item.payload["files"][0];
+            assert!(
+                file["unread"].is_string() && file["name"] == "a.txt",
+                "{file}"
+            );
+            continue;
+        }
+        for _ in 0..2 {
+            routing::dispatch(&app, &sent, 100).await.unwrap();
+            telegram_ingress::release_waiting_choices(&app).await;
+            assert_eq!(phase(), crate::interaction::TransportPhase::Queued);
+            assert!(given(&driver, B).is_empty());
+        }
+        let told = shown(&app);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("could not read yet") && told[0].contains("/cancel"));
+        routed_to(&sent);
+        for _ in 0..2 {
+            telegram_ingress::release_waiting_choices(&app).await;
+        }
+        let [item] = &given(&driver, B)[..] else {
+            panic!("not handed once");
+        };
+        assert_eq!(item.payload["files"][0]["sha256"], sha);
+    }
+}
+
+/// The decision sees one state of the store: a maintenance neither begins nor
+/// ends while it looks. One that is there makes the message wait.
+#[tokio::test]
+async fn nothing_begins_to_hold_a_conversation_while_it_is_decided() {
+    let (app, db, _dir, driver) = general_with_bee(Engine::New);
+    let store = &app.shared.store;
+    let sent = given_to(&app, B, "go on with it");
+    let sql = rusqlite::Connection::open(db.path()).unwrap();
+    sql.busy_timeout(std::time::Duration::ZERO).unwrap();
+    let hold = "INSERT INTO bot_state(key,value) VALUES('native_writer_hold:100:7','{}')";
+    sql.execute(hold, []).unwrap();
+    let asked = std::cell::Cell::new(0);
+    let decided = store.conversation_choice_decide(100, &sent, B, &|| {
+        asked.set(asked.get() + 1);
+        let ends = sql.execute(
+            "DELETE FROM bot_state WHERE key LIKE 'native_writer_hold:%'",
+            [],
+        );
+        assert!(ends.is_err(), "the hold ended while it was decided");
+        Ok(false)
+    });
+    use crate::store::ChoiceDecision::Waits;
+    assert!(matches!(decided, Ok(Waits(None))), "{decided:?}");
+    assert_eq!(asked.get(), 1);
+    telegram_ingress::release_waiting_choices(&app).await;
+    assert!(given(&driver, B).is_empty());
+    sql.execute(
+        "DELETE FROM bot_state WHERE key LIKE 'native_writer_hold:%'",
+        [],
+    )
+    .unwrap();
+    telegram_ingress::release_waiting_choices(&app).await;
+    assert_eq!(given(&driver, B).len(), 1);
+}
+
+/// What waits can be withdrawn by its person, also while the conversation takes
+/// nothing: it never goes then. Asked again it is the same, and what went is not
+/// said to be withdrawn.
+#[tokio::test]
+async fn a_message_that_waits_is_withdrawn_by_its_person() {
+    let (app, db, _dir, driver) = general_with_bee(Engine::New);
+    let went = given_to(&app, B, "this one goes");
+    routing::dispatch(&app, &went, 100).await.unwrap();
+    let (first, second) = (given_to(&app, B, "not this"), given_to(&app, B, "nor this"));
+    let elsewhere = json!({"source": selected(&app, B)["source"], "revision": "0".repeat(64)});
+    let sql = rusqlite::Connection::open(db.path()).unwrap();
+    let hold = "INSERT INTO bot_state(key,value) VALUES('native_writer_hold:100:7','{}')";
+    sql.execute(hold, []).unwrap();
+    routing::dispatch(&app, &first, 100).await.unwrap();
+    routing::dispatch(&app, &second, 100).await.unwrap();
+
+    // from the page of that conversation, whatever its selection is worth now
+    let line = web_submit(&app, "/cancel", elsewhere);
+    for _ in 0..2 {
+        let taken = conversation_inputs::command_input(&app, 100, &line).await;
+        assert_eq!(taken.unwrap()["phase"], "journaled");
+    }
+    let told = shown(&app);
+    let withdrawn: Vec<_> = told.iter().filter(|t| t.contains("Withdrawn")).collect();
+    let [said] = withdrawn[..] else {
+        panic!("{told:?}");
+    };
+    assert!(
+        said.contains("«not this»") && said.contains("«nor this»"),
+        "{said}"
+    );
+    assert!(!said.contains("this one goes"), "{said}");
+
+    sql.execute(
+        "DELETE FROM bot_state WHERE key LIKE 'native_writer_hold:%'",
+        [],
+    )
+    .unwrap();
+    for id in [&first, &second] {
+        telegram_ingress::release_waiting_choices(&app).await;
+        routing::dispatch(&app, id, 100).await.unwrap();
+    }
+    assert_eq!(given(&driver, B).len(), 1);
+    let line = web_submit(&app, "/cancel", Value::Null);
+    conversation_inputs::command_input(&app, 100, &line)
+        .await
+        .unwrap();
+    assert!(
+        shown(&app)
+            .iter()
+            .any(|t| t.contains("No message of yours"))
+    );
+}
+
+/// `/cancel` withdraws of the selected conversation only. A selection that names
+/// none is not every conversation: nothing is withdrawn, and they are told.
+#[tokio::test]
+async fn a_cancel_withdraws_only_of_the_conversation_it_selects() {
+    let (app, db, _dir, driver) = general_with_bee(Engine::New);
+    let store = &app.shared.store;
+    let defaults = &app.shared.session_defaults;
+    let other = store.ensure_session(C, 100, defaults).unwrap().id;
+    let source = |source: String| json!({"source": source, "revision": "0".repeat(64)});
+    let other = source(format!("session:{other}"));
+    let card = source(format!("input:{}", uuid::Uuid::now_v7()));
+    let question = source(format!("request:{}", "a".repeat(32)));
+    let waiting = [given_to(&app, B, "one"), given_to(&app, B, "two")];
+    let sql = rusqlite::Connection::open(db.path()).unwrap();
+    let hold = "INSERT INTO bot_state(key,value) VALUES('native_writer_hold:100:7','{}')";
+    sql.execute(hold, []).unwrap();
+    for id in &waiting {
+        routing::dispatch(&app, id, 100).await.unwrap();
+    }
+    let still = || -> i64 {
+        let marked = "SELECT COUNT(*) FROM bot_state b JOIN interaction_instructions i
+            ON b.key='choice_waits:'||i.id WHERE i.phase='queued'";
+        sql.query_row(marked, [], |r| r.get(0)).unwrap()
+    };
+    assert_eq!(still(), 2);
+
+    let line = web_submit(&app, "/cancel", other.clone());
+    conversation_inputs::command_input(&app, 100, &line)
+        .await
+        .unwrap();
+    assert_eq!(still(), 2);
+    let told = shown(&app);
+    assert!(
+        told.iter().any(|t| t.contains("to this conversation")),
+        "{told:?}"
+    );
+
+    let gone = sql.execute("DELETE FROM sessions WHERE thread_id=?1", [C.thread_id]);
+    assert_eq!(gone.unwrap(), 1);
+    for selection in [other, card] {
+        let line = web_submit(&app, "/cancel", selection);
+        let refused = conversation_inputs::command_input(&app, 100, &line).await;
+        let refused = format!("{:#}", refused.unwrap_err());
+        assert!(refused.contains("nothing was withdrawn"), "{refused}");
+        assert_eq!(still(), 2);
+    }
+    // To a question it is an answer, whatever becomes of it, and no command.
+    let line = web_submit(&app, "/cancel", question);
+    let _ = conversation_inputs::command_input(&app, 100, &line).await;
+    assert_eq!(still(), 2);
+
+    sql.execute(
+        "DELETE FROM bot_state WHERE key LIKE 'native_writer_hold:%'",
+        [],
+    )
+    .unwrap();
+    for _ in 0..2 {
+        telegram_ingress::release_waiting_choices(&app).await;
+    }
+    assert_eq!(given(&driver, B).len(), 2);
+}
+
 /// A goal for the selected topic is a command as any other: it moves nothing.
 #[tokio::test]
 async fn a_goal_of_the_selected_topic_does_not_begin_its_move() {
@@ -87,6 +528,19 @@ async fn a_goal_of_the_selected_topic_does_not_begin_its_move() {
     assert!(sent["routing"]["instruction"].is_string(), "{sent}");
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     assert_eq!(driver.handover(&key(B)).unwrap(), None);
+    // A topic moves only at rest, and the goal may still be ending in a slow run.
+    let flag = rusqlite::Connection::open(dir.path().join("flag.sqlite")).unwrap();
+    let ending = || -> i64 {
+        flag.query_row("SELECT COUNT(*) FROM admissions", [], |r| r.get(0))
+            .unwrap()
+    };
+    for _ in 0..200 {
+        if app.shared.store.topic_at_rest(B, 100).unwrap() && ending() == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(app.shared.store.topic_at_rest(B, 100).unwrap() && ending() == 0);
     // What they write to it there does.
     send("ship it").await.unwrap();
     assert!(driver.handover(&key(B)).unwrap().is_some());
