@@ -4,9 +4,16 @@
 //!
 //! An item says what is shown, never how. It names nothing by the client's own
 //! names except what the client itself gave: a `receipt`, an original, a place.
+//!
+//! Not in use yet (#1787): no conversation puts items, so nobody is given any.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+/// Why a run is given nothing more: a later run of its client has its place.
+pub const REPLACED: &str = "replaced";
+/// Why a run is given nothing: the Gateway does not know it. It opens again.
+pub const NOT_OPEN: &str = "not_open";
 
 /// Names of the operations.
 pub mod operation {
@@ -191,7 +198,8 @@ pub enum Failed {
     Refused,
 }
 
-/// Body of `delivery.open`.
+/// Body of `delivery.open`. No `delivery.*` operation is in use yet: no
+/// conversation puts items for a client (#1787).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[schemars(rename = "deliveryOpen")]
 pub struct Open {

@@ -768,7 +768,7 @@ pub(crate) async fn run_external(config: crate::config::TelegramPollConfig) -> R
     let mut deliveries = delivery::Receiver::new(socket, &client);
     let result = tokio::select! {
         result = projection::serve(listener, client.clone(), bot_id) => result,
-        result = deliveries.run() => result,
+        never = deliveries.run() => match never {},
         result = poll(
             &client,
             &menu,

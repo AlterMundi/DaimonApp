@@ -226,7 +226,7 @@ async fn a_run_that_was_replaced_takes_nothing_and_says_why() {
     };
     let run =
         |run: &str| json!({"client": "telegram", "run": run, "kinds": ["message"], "in_hand": []});
-    assert_eq!(ask(operation::NEXT, run("a")).await["reason"], REPLACED);
+    assert_eq!(ask(operation::NEXT, run("a")).await["reason"], NOT_OPEN);
     assert_eq!(ask(operation::OPEN, run("a")).await["ok"], true);
     assert_eq!(ask(operation::NEXT, run("a")).await["item"], Value::Null);
     assert_eq!(ask(operation::OPEN, run("b")).await["ok"], true);
@@ -252,4 +252,124 @@ async fn a_run_that_was_replaced_takes_nothing_and_says_why() {
         ask("delivery.other", run("b")).await["reason"],
         "unsupported_operation"
     );
+}
+
+/// A Gateway that answers each request with the next of these: a refusal, or a
+/// yes with nothing to show. After the last one it answers nobody. It gives
+/// what it was asked.
+async fn played(
+    socket: &std::path::Path,
+    answers: Vec<Option<&'static str>>,
+) -> tokio::sync::mpsc::UnboundedReceiver<String> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = crate::control_client::bind_owner(socket).await.unwrap();
+    let (tell, asked) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let (mut answers, mut open) = (answers.into_iter(), Vec::new());
+        while let Ok((stream, _)) = listener.accept().await {
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            let operation = request["gateway_client"]["operation"].as_str().unwrap();
+            tell.send(operation.to_owned()).unwrap();
+            let Some(answer) = answers.next() else {
+                open.push(stream);
+                continue;
+            };
+            let answer = json!({"schema": GATEWAY_CLIENT_API, "ok": answer.is_none(),
+                "reason": answer, "item": null});
+            let line = format!("{answer}\n");
+            stream.write_all(line.as_bytes()).await.unwrap();
+        }
+    });
+    asked
+}
+
+fn private() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
+/// The poll of Telegram runs beside this: whatever the Gateway answers, it goes on.
+#[tokio::test]
+async fn no_refusal_ends_what_takes_deliveries() {
+    let dir = private();
+    let socket = dir.path().join("owner.sock");
+    let earlier = Some("unsupported_operation");
+    // A Gateway goes back to a release without deliveries while they are
+    // taken, the next one has them, and then another run takes the place.
+    let answers = vec![None, None, earlier, earlier, None, None, Some(REPLACED)];
+    let mut asked = played(&socket, answers).await;
+    let client = TelegramClient::new("token".into(), "http://127.0.0.1:9".into());
+    let mut receiver = Receiver::new(&socket, &client);
+    let seen = async {
+        let mut all = Vec::new();
+        while all.len() < 7 {
+            all.push(asked.recv().await.unwrap());
+        }
+        // This run rests now: it asks nothing more, and does not end.
+        let more = tokio::time::timeout(Duration::from_secs(2), asked.recv()).await;
+        assert!(more.is_err(), "{more:?}");
+        all
+    };
+    let all = tokio::select! {
+        never = receiver.run() => match never {},
+        all = tokio::time::timeout(Duration::from_secs(60), seen) => all.unwrap(),
+    };
+    let (open, next) = (operation::OPEN, operation::NEXT);
+    assert_eq!(all, [open, next, next, open, open, next, next]);
+    // The Gateway answers nobody now: a stop does not wait for it.
+    let before = std::time::Instant::now();
+    receiver.finish().await;
+    assert!(before.elapsed() < Duration::from_secs(10));
+}
+
+#[tokio::test]
+async fn one_that_the_gateway_never_knew_stops_at_once() {
+    let dir = private();
+    let socket = dir.path().join("owner.sock");
+    let mut asked = played(&socket, vec![Some("unsupported_operation")]).await;
+    let client = TelegramClient::new("token".into(), "http://127.0.0.1:9".into());
+    let mut receiver = Receiver::new(&socket, &client);
+    tokio::select! {
+        never = receiver.run() => match never {},
+        first = asked.recv() => assert_eq!(first.as_deref(), Some(operation::OPEN)),
+    }
+    receiver.finish().await;
+    assert!(asked.try_recv().is_err(), "it says goodbye to nobody");
+}
+
+/// Requests that wait for a delivery take no place from the others.
+#[tokio::test]
+async fn an_order_is_answered_while_deliveries_are_waited_for() {
+    let (_dir, socket, _store, _db) = served().await;
+    let ask = async |operation: &str, body: Value| {
+        let mut frame = body;
+        frame["api"] = json!(GATEWAY_CLIENT_API);
+        frame["operation"] = json!(operation);
+        crate::control_client::request(&socket, json!({"gateway_client": frame}))
+            .await
+            .unwrap()
+    };
+    let run = json!({"client": "telegram", "run": "a", "kinds": ["message"],
+        "in_hand": [], "wait_ms": 6_000});
+    assert_eq!(ask(operation::OPEN, run.clone()).await["ok"], true);
+    let waiting =
+        futures_util::future::join_all((0..20).map(|_| ask(operation::NEXT, run.clone())));
+    let order = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let before = std::time::Instant::now();
+        let command = json!({"command": "topics list 1", "nonce": null});
+        crate::control_client::request(&socket, command)
+            .await
+            .unwrap();
+        before.elapsed()
+    };
+    tokio::select! {
+        took = order => assert!(took < Duration::from_secs(4), "{took:?}"),
+        _ = waiting => panic!("the order waited for the deliveries"),
+    }
 }

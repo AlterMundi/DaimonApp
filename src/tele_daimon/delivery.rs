@@ -7,11 +7,13 @@ use super::{GATEWAY_CLIENT_API, projection::UploadKind};
 use crate::telegram::{NotSubmitted, TelegramClient, TelegramError, answering};
 use anyhow::{Context, Result, bail};
 use daimon_client::delivery::{
-    Close, Failed, File, Item, Message, Next, Open, Outcome, Receipt, Said, Stage, operation,
+    Close, Failed, File, Item, Message, Next, Open, Outcome, REPLACED, Receipt, Said, Stage,
+    operation,
 };
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
+    convert::Infallible,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -23,8 +25,10 @@ const CLIENT: &str = "telegram";
 const ASK: Duration = Duration::from_secs(15);
 /// The pause before asking again a Gateway that did not answer.
 const AGAIN: Duration = Duration::from_secs(1);
-/// The pause before asking again one of a release that has no deliveries.
-const EARLIER: Duration = Duration::from_secs(30);
+/// The longest of those pauses: each one is twice the one before.
+const AGAIN_AT_MOST: Duration = Duration::from_secs(30);
+/// How long a stop waits for the Gateway to know of it.
+const GOODBYE: Duration = Duration::from_secs(3);
 /// Items shown at a time, each of its own conversation.
 const AT_ONCE: usize = 16;
 /// How long the ones in hand are waited for at a stop.
@@ -35,6 +39,22 @@ const MAX_PHOTO: u64 = 10_000_000;
 /// What the Gateway did not take, with nothing done.
 #[derive(Debug)]
 struct Refused(String);
+
+/// The pauses while the Gateway gives none, and whether that was said.
+#[derive(Default)]
+struct Silence(u32);
+
+impl Silence {
+    /// Waits after a failure, longer each time. It is said once for each silence.
+    async fn wait(&mut self, error: &anyhow::Error) {
+        if self.0 == 0 {
+            tracing::warn!("The Gateway gives no deliveries now: {error:#}");
+        }
+        let pause = AGAIN * 2_u32.saturating_pow(self.0.min(5));
+        self.0 += 1;
+        sleep(pause.min(AGAIN_AT_MOST)).await;
+    }
+}
 
 impl std::fmt::Display for Refused {
     fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -56,6 +76,8 @@ pub(crate) struct Receiver {
     run: String,
     in_hand: InHand,
     shown: JoinSet<()>,
+    /// The Gateway knows of this run.
+    known: bool,
 }
 
 impl Receiver {
@@ -66,34 +88,55 @@ impl Receiver {
             run: uuid::Uuid::now_v7().to_string(),
             in_hand: InHand::default(),
             shown: JoinSet::new(),
+            known: false,
         }
     }
 
-    /// Takes and shows, until another run of this client takes its place.
-    pub(crate) async fn run(&mut self) -> Result<()> {
-        while let Err(error) = self.open().await {
-            let earlier = error.is::<Refused>();
-            if !earlier {
-                tracing::warn!("The Gateway does not take deliveries yet: {error:#}");
+    /// Takes and shows. It never ends by itself: it runs beside what brings
+    /// the messages of the people, and no failure here may end that.
+    ///
+    /// A Gateway of a release that has no deliveries refuses, and so does one
+    /// that does not know this run: it is told again who this is. A run whose
+    /// place another one took rests.
+    pub(crate) async fn run(&mut self) -> Infallible {
+        let mut silence = Silence::default();
+        loop {
+            match self.open().await {
+                Ok(()) => self.known = true,
+                Err(error) => {
+                    silence.wait(&error).await;
+                    continue;
+                }
             }
-            sleep(if earlier { EARLIER } else { AGAIN }).await;
+            let refused = self.take(&mut silence).await;
+            if refused.0 == REPLACED {
+                tracing::error!("Another run takes the deliveries of Telegram: this one rests");
+                return std::future::pending().await;
+            }
+            silence.wait(&refused.into()).await;
         }
+    }
+
+    /// Takes and shows until the Gateway refuses this run.
+    async fn take(&mut self, silence: &mut Silence) -> Refused {
         loop {
             while self.shown.len() >= AT_ONCE {
                 self.shown.join_next().await;
             }
             while self.shown.try_join_next().is_some() {}
             let item = match self.next().await {
-                Ok(Some(item)) => item,
-                Ok(None) => continue,
-                Err(error) => {
-                    if error.is::<Refused>() {
-                        return Err(error);
-                    }
-                    tracing::warn!("The Gateway gives no deliveries now: {error:#}");
-                    sleep(AGAIN).await;
-                    continue;
+                Ok(item) => {
+                    *silence = Silence::default();
+                    let Some(item) = item else { continue };
+                    item
                 }
+                Err(error) => match error.downcast::<Refused>() {
+                    Ok(refused) => return refused,
+                    Err(error) => {
+                        silence.wait(&error).await;
+                        continue;
+                    }
+                },
             };
             let which = (item.conversation.clone(), item.id.clone());
             // Before it is asked for the next one, which says what is in hand.
@@ -121,14 +164,18 @@ impl Receiver {
         if tokio::time::timeout(FINISH, all).await.is_err() {
             tracing::warn!("Deliveries in hand at the stop have no answer");
         }
+        if !self.known {
+            return;
+        }
         // One that was on its way here goes to the next run.
         let close = Close {
             client: CLIENT.into(),
             run: self.run.clone(),
             in_hand: self.hands(|hands| hands.iter().cloned().collect()),
         };
-        if let Err(error) = ask(&self.socket, operation::CLOSE, &close).await {
-            tracing::warn!("The Gateway does not know that deliveries stop here: {error:#}");
+        let said = ask(&self.socket, operation::CLOSE, &close);
+        if !matches!(tokio::time::timeout(GOODBYE, said).await, Ok(Ok(_))) {
+            tracing::warn!("The Gateway does not know that deliveries stop here");
         }
     }
 

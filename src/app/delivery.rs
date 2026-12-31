@@ -6,7 +6,9 @@
 //! own conversation, and of what was shown there only what this same way did.
 use super::*;
 use crate::tele_daimon::GATEWAY_CLIENT_API;
-use daimon_client::delivery::{Close, Failed, Item, Next, Open, Outcome, Receipt, Said, operation};
+use daimon_client::delivery::{
+    Close, Failed, Item, NOT_OPEN, Next, Open, Outcome, REPLACED, Receipt, Said, operation,
+};
 use daimon_engine_flag::{ConversationKey, OutItem};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -15,9 +17,6 @@ use std::time::Duration;
 const LONGEST: Duration = Duration::from_secs(20);
 /// How often the store is looked at meanwhile: one read by an index.
 const EVERY: Duration = Duration::from_millis(50);
-
-/// This run is not the latest of its client, or never said who it is.
-const REPLACED: &str = "replaced";
 
 /// The clients that take deliveries on this socket.
 const CLIENTS: [&str; 1] = ["telegram"];
@@ -127,7 +126,8 @@ async fn next(app: &App, frame: &Value) -> Done {
     let until = tokio::time::Instant::now() + LONGEST.min(Duration::from_millis(next.wait_ms));
     loop {
         if !flag.outbox(|s, _| s.out_holds(&next.client, &next.run))? {
-            return Ok(Err(REPLACED));
+            let known = flag.outbox(|s, _| s.out_kinds(&next.client))?.is_some();
+            return Ok(Err(if known { REPLACED } else { NOT_OPEN }));
         }
         let given = flag.outbox(|s, now| s.next_out(&next.client, &next.run, &in_hand, now))?;
         if let Some(given) = given {
