@@ -692,18 +692,16 @@ class Which(unittest.TestCase):
             self.moves.tick()
         self.assertEqual(published, [tuple(all_)], 'once, and never the general')
         for asleep in (False, True):
-            self.assertIn('100:9', self.moves.excluded('100:61', asleep))
-        # A commission there: whoever asked is told at once where to send it. Nobody is woken, and the person reads it from the Gateway.
+            self.assertIn('goes_on', self.moves.excluded('100:61', asleep))
+        # A commission there: whoever asked is told at once that nobody answers. Nobody is woken, and the person reads it from the Gateway.
         self.asked(t61=6, t62=7)
         self.moves.held['100:60'] = {'since': 1, 'seq': 1, 'at': 1, 'dedup': 'tg:1'}
         for _ in range(2):
             self.moves.leave()
         self.assertEqual((self.host.posted, self.host.woken), ([], []))
         self.assertEqual([(key, how) for key, _, how, _ in sorted(self.host.told)], [('100:61', 'blocked'), ('100:62', 'blocked')])
-        goes, not_ = (text for *_, text in sorted(self.host.told))
-        self.assertIn('It goes on in #T9 (100:9): send it there.', goes)
-        self.assertIn('Nobody answers for it in another one now.', not_)
-        for text in (goes, not_):
+        for *_, text in self.host.told:
+            self.assertIn('nobody answers there any more', text)
             self.assertIn('is not delivered', text)
             self.assertNotIn('opens later', text)
         # Also when nothing of this host can open.
@@ -716,30 +714,30 @@ class Which(unittest.TestCase):
         Moves(self.host, open_topic).tick()
         self.assertEqual(published[1:], [()])
 
-    def test_nobody_is_sent_where_nobody_answers_either(self):
-        (self.at / 'gateway.toml').write_text((self.at / 'gateway.toml').read_text().replace('[interaction]', '[engine_flag.goes_on]\n"100:61" = "100:60"\n[interaction]'))
-        base, flagged = self.moves.conf, self.host.flagged
-        text, stay, only, allow = {'text': {'100:60': 'a decision'}}, {'stay': ['100:60']}, {'only': ['100:61']}, {'allow': []}
-        # Only one that the new engine serves is named, whatever else is said of it. Its owner is told of one that cannot open; not of one that sleeps.
-        for off, more, served, trouble in ((True, text, False, True), (True, stay, False, True), (True, only, False, False), (True, allow, False, True), (True, {}, False, False), (False, text, False, False),
-                                           (True, {}, True, False), (True, stay, True, False), (True, {**only, **allow}, True, False)):
-            owners = [['100:60', {'engine': 'new'}]] if served else []
-            self.host.flagged = lambda what, *a, owners=owners: [] if what == 'moves' else owners if what == 'owners' else flagged(what, *a)
-            with self.subTest(off=off, served=served, **more):
-                self.host.conf['moves'], self.host.off, self.host.troubles, self.host.told = {**base, **more}, off, [], []
-                self.moves = Moves(self.host, open_topic)
-                self.moves.named = {*self.moves.named, *(['100:60'] if 'allow' in more else [])}
-                self.moves.measure = lambda *_: None
-                self.moves.tick()
-                self.assertEqual(['100:61 goes on in 100:60' in t for t in self.host.troubles], [True] if trouble else [])
-                self.assertEqual(self.moves.onward('100:61'), '100:60' if served else None)
-        self.host.conf['moves'], self.host.off, self.host.flagged = {**base, **text}, True, lambda what, *a: [] if what in ('moves', 'owners') else flagged(what, *a)
-        self.moves = Moves(self.host, open_topic)
+    def test_a_commission_names_no_other_conversation(self):
+        # Also while the new engine has it and it moves back: nothing is asked of it.
+        (self.at / 'gateway.toml').write_text((self.at / 'gateway.toml').read_text().replace('[interaction]', '[engine_flag.goes_on]\n"100:61" = "100:9"\n[interaction]'))
+        self.moves, self.host.off, flagged = Moves(self.host, open_topic), True, self.host.flagged
         self.moves.measure = lambda *_: None
-        self.moves.tick()
         self.asked(t61=6)
-        self.moves.leave()
-        self.assertIn('Nobody answers for it in another one now.', self.host.told[-1][-1])
+        for moves in ([], [{'conversation': '100:9', 'id': 'back', 'to': 'old'}]):
+            self.host.flagged = lambda what, *a, moves=moves: moves if what == 'moves' else flagged(what, *a)
+            self.host.told = []
+            self.moves.shut({'100:61': ('by_hand', 'x')})
+            (self.moves.work / '61/shut.json').unlink()
+            [(key, _, how, text)] = self.host.told
+            self.assertEqual((key, how, '100:9' in text, 'T9' in text), ('100:61', 'blocked', False, False), text)
+
+    def test_whoever_operates_is_told_of_a_person_who_could_not_be_told(self):
+        said, flagged = {'off': True, 'held': [], 'stays': ['100:60']}, self.host.flagged
+        self.host.flagged = lambda what, *a: said if what == 'held' else [] if what == 'moves' else flagged(what, *a)
+        self.host.conf['moves'] = {**self.moves.conf, 'text': {'100:60': 'a decision'}}
+        for ago, person, told in ((10, True, 0), (1900, True, 1), (1900, False, 0)):
+            said['held'] = [{'conversation': '100:60', 'person': person, 'since': (time.time() - ago) * 1000, 'seq': 1, 'at': 1, 'dedup': 'tg:1'}]
+            self.moves, self.host.troubles = Moves(self.host, open_topic), []
+            self.moves.measure = lambda *_: None
+            self.moves.tick()
+            self.assertEqual(sum('they were not told yet' in t for t in self.host.troubles), told, (ago, person))
 
     def test_two_causes_that_take_turns_are_each_said_once(self):
         self.sleeps(t60=5)

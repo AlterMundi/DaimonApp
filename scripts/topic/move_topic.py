@@ -14,8 +14,8 @@ of its configuration; without them it does nothing.
                      itself, however it was opened, and one that cannot be is told. What the person says in one that is not asked still counts as awake.
                      It is kept in the sueno.json too: the kit does not read by itself what one of these lived before
   moves.text         optional: {CHAT:THREAD: why}, the ones that stay in the old engine as text, by a decision
-  engine_flag.goes_on  of gateway.toml, not of here: {CHAT:OLD: CHAT:NEW}, the ones that nobody can move and where each goes on. It is written there alone, and
-                     read by the Gateway and by this: the old one stays as text
+  engine_flag.goes_on  of gateway.toml, not of here: {CHAT:OLD: CHAT:NEW}, the ones that nobody can move. It is written there alone, and
+                     read by the Gateway and by this: OLD stays as text. NEW is a note for whoever reads that file: nothing else reads it
   moves.retries      optional: the seconds until one that sleeps is tried again by itself, for each time; [300, 1800] without it
   gateway_program    beside `moves`, optional: the program of the Gateway that runs. Without it, it is the process that runs with this gateway.toml. What
                      belongs to the release of the Gateway (adapters/claude/goal-read.py) is looked for beside that program, wherever gateway.toml is
@@ -57,8 +57,9 @@ Nobody else would answer the others meanwhile, so there the next one may open on
 waits for its quota; what limits how many is the memory and the disk (open_topic.py full);
 STATE/daimon-open-topic/moves/leave.json has the last times that there was no room (`no_room`). Whoever waits longer than RESTS reads that others go first.
 One that stays for good (`moves.text`, `goes_on`) is told to the store on each tick (`daimon-engine-flag stays`). With the old engine switched off the
-Gateway says there, by itself, that nobody answers any more, that what was written is kept and not delivered, and where to go on; it closes what was written,
-so no engine runs it later. Nothing is said from here, and nobody is woken. A commission to one of them is `blocked` at once, with where to send it.
+Gateway says there, by itself, that nobody answers any more, that what was written is kept and will not be answered, and to go on in another conversation, with none named; it closes what was written,
+so no engine runs it later. Nothing is said from here, and nobody is woken. A commission to one of them is `blocked` at once, with that nobody answers there. If the person
+cannot be told in half an hour (Telegram does not take the notice), this says it as a trouble, which is the alert of whoever operates.
 If this program stops looking, the Gateway says so in the Topics that wait and raises one alert (src/app/unopened.rs).
 
 It opens on the harness that the Gateway would use for its next turn (`continuity next`, which decides it with the functions of its own turns), whatever its
@@ -152,7 +153,7 @@ PLAIN = {'by_hand': ('este Topic se pasa a mano, y todavía no se hizo', 'this T
          'host': ('falta preparar algo en esta máquina', 'something is not prepared on this machine'),
          'failed': ('algo falló al prepararlo', 'something failed while it was prepared')}
 # What whoever commissioned something reads of one that stays. Its person reads it from the Gateway (src/app/new_core.rs, `stays_text`).
-NOBODY = ('[Gateway] #{name} does not open: nobody answers there any more, and it stays with the engine that is switched off. {on} Yours is not delivered and will not be '
+NOBODY = ('[Gateway] #{name} does not open: nobody answers there any more, and it stays with the engine that is switched off. Yours is not delivered and will not be '
           'done there: withdraw it.')
 # One that sleeps and what others commissioned to it. The line in the Topic, and what whoever asked reads.
 WOKEN = {'es': 'Este Topic estaba dormido; lo abrió un encargo de {who}.', 'en': 'This Topic was asleep; a commission of {who} opened it.'}
@@ -547,20 +548,14 @@ class Moves:
 
     def as_text(self, key):
         """Why it never moves, by a decision: (a reason of `sweep.TEXT`, the whole of it). None: it is not one of those."""
-        if new := self.goes_on_in.get(key):
-            return 'goes_on', f'it goes on in another conversation, {new} (goes_on, in the gateway.toml)'
+        if key in self.goes_on_in:
+            return 'goes_on', 'it goes on in another conversation (goes_on, in the gateway.toml)'
         return ('by_word', str(self.conf['text'][key])) if key in self.conf.get('text', {}) else None
 
     def staying(self):
         """The ones where nobody answers with the old engine switched off, for the store. Not those of `moves.stay`: somebody moves them by hand, or the
         sweep does, closed, with what waits there. And never the general."""
         return sorted({*self.goes_on_in, *self.conf.get('text', {})} - {self.general})
-
-    def onward(self, key):
-        """Where one that stays goes on, for whoever wants something of it: only one that the new engine serves now. The Gateway says the same to its
-        person (`EngineFlag::stays`)."""
-        new = self.goes_on_in.get(key)
-        return new if any(o[1]['engine'] == 'new' and (o[0]['id'] if isinstance(o[0], dict) else o[0]) == new for o in self.host.flagged('owners')) else None
 
     def excluded(self, key, asleep=False):
         if as_text := self.as_text(key):
@@ -800,9 +795,7 @@ class Moves:
         if mark in r.setdefault('told', []):
             return
         if name == 'stays':
-            title, new = self.title(r['conversation']), self.onward(r['conversation'])
-            text = NOBODY.format(name=title, on=f'It goes on in #{self.title(new)} ({new}): send it there.' if new else 'Nobody answers for it in another one now.')
-            self.host.flagged('tell-asked', r['conversation'], what, 'blocked', text)
+            self.host.flagged('tell-asked', r['conversation'], what, 'blocked', NOBODY.format(name=self.title(r['conversation'])))
             r['told'].append(mark)
             return self.keep(r)
         why = {'queue': 'others open, or are measured, before it', 'stopped': STOPPED}.get(name) or PLAIN[name][1]
@@ -1274,9 +1267,9 @@ class Moves:
             self.off, self.held = said['off'], {w['conversation']: w for w in said['held']}
             if (stay := self.staying()) != said.get('stays', stay):
                 self.host.flagged('stays', *stay)
-            for old, new in self.goes_on_in.items():
-                if self.off and self.excluded(new) and not self.onward(old):
-                    self.host.troubles.append(f'{old} goes on in {new} (goes_on, in the gateway.toml), where nobody answers: name one that the new engine has, or that opens')
+            for key in stay:  # the Gateway tells its person in moments; Telegram may not take it
+                if self.off and (w := self.held.get(key)) and w.get('person', True) and time.time() - w['since'] / 1000 > LOOKS:
+                    self.host.troubles.append(f'{key} stays, and what its person wrote waits: they were not told yet that nobody answers there. The log of the Gateway says why')
         for m in self.host.flagged('moves'):
             key, name = m['conversation'], f't{m["conversation"].split(":")[1]}'
             r = self.last(key)

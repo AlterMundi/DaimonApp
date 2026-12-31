@@ -1340,7 +1340,7 @@ fn notice(
     seen: std::time::Duration,
     patience: Patience,
 ) -> Option<(bool, &'static str, String)> {
-    use crate::engine_flag::{Handed, Stays};
+    use crate::engine_flag::Handed;
     use crate::store::NewEngineState as State;
     if kept {
         return (seen >= patience.ended).then(|| {
@@ -1362,23 +1362,16 @@ fn notice(
     let queued =
         std::time::Duration::from_millis(crate::engine_flag::now().saturating_sub(taken.taken_at));
     let target = standing.target.target;
-    let stays = (flag.asleep(target).unwrap_or(false))
-        .then(|| flag.stays(target).ok().flatten())
-        .flatten();
-    if let (State::Queued, None, Some(stays)) = (&standing.state, &door, stays) {
+    let nobody = flag.nobody_answers(target).unwrap_or(false);
+    if let (State::Queued, None, true) = (&standing.state, &door, nobody) {
         let said = |e: &String| e.contains(daimon_engine_flag::OPENER);
-        let on = match stays {
-            Stays::In(new) => format!("It goes on in topic {}: send it there.", new.thread_id),
-            Stays::Nowhere => "Nobody answers for it in another one now.".to_string(),
-        };
         return (seen >= patience.ended && !taken.events.iter().any(said)).then(|| {
             (
                 false,
                 "stays",
-                format!(
-                    "Nobody answers in that topic any more: it stays with the engine that is \
-                     switched off. {on} Yours is not delivered: withdraw it."
-                ),
+                "Nobody answers in that topic any more: it stays with the engine that is \
+                 switched off. Yours is not delivered: withdraw it."
+                    .to_string(),
             )
         });
     }

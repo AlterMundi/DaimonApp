@@ -437,6 +437,14 @@ fn flag_db(dir: &TempDir) -> rusqlite::Connection {
 /// A Telegram API that accepts every call (a sent message is message 1), and
 /// the calls it received, in order (method and body).
 pub(super) async fn telegram_stub() -> (String, Arc<StdMutex<Vec<String>>>) {
+    telegram_that_refuses(Default::default()).await
+}
+
+/// The same, which first answers so many messages with that it takes none for a
+/// second.
+async fn telegram_that_refuses(
+    messages: Arc<std::sync::atomic::AtomicUsize>,
+) -> (String, Arc<StdMutex<Vec<String>>>) {
     let calls = Arc::new(StdMutex::new(Vec::new()));
     let log = calls.clone();
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -444,7 +452,7 @@ pub(super) async fn telegram_stub() -> (String, Arc<StdMutex<Vec<String>>>) {
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move {
         while let Ok((mut socket, _)) = listener.accept().await {
-            let log = log.clone();
+            let (log, messages) = (log.clone(), messages.clone());
             tokio::spawn(async move {
                 let mut request = Vec::new();
                 let mut buffer = [0u8; 4096];
@@ -475,10 +483,25 @@ pub(super) async fn telegram_stub() -> (String, Arc<StdMutex<Vec<String>>>) {
                 let method = text.split_whitespace().nth(1).unwrap_or_default();
                 let method = method.rsplit('/').next().unwrap_or_default().to_string();
                 let sent = text.split("\r\n\r\n").nth(1).unwrap_or_default();
-                log.lock().unwrap().push(format!("{method} {sent}"));
-                let body = r#"{"ok":true,"result":{"message_id":1,"date":0,"chat":{"id":100,"type":"supergroup"}}}"#;
+                use std::sync::atomic::Ordering::SeqCst;
+                let less = |left: usize| left.checked_sub(1);
+                let (status, body) = if method == "sendMessage"
+                    && messages.fetch_update(SeqCst, SeqCst, less).is_ok()
+                {
+                    log.lock().unwrap().push(format!("refused {sent}"));
+                    (
+                        "429 Too Many Requests",
+                        r#"{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 1","parameters":{"retry_after":1}}"#,
+                    )
+                } else {
+                    log.lock().unwrap().push(format!("{method} {sent}"));
+                    (
+                        "200 OK",
+                        r#"{"ok":true,"result":{"message_id":1,"date":0,"chat":{"id":100,"type":"supergroup"}}}"#,
+                    )
+                };
                 let reply = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = socket.write_all(reply.as_bytes()).await;

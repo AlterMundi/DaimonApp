@@ -894,71 +894,31 @@ async fn who_waits_is_told_in_the_app_that_nobody_opens_the_topic() {
     assert_eq!(shown(&app), told);
 }
 
-/// Where nobody answers any more the person is told that, where it goes on and
-/// what becomes of what they wrote, in their language and with no promise, once
-/// for each message. What they wrote is kept and never runs.
+/// Where nobody answers any more the person is told that and what becomes of
+/// what they wrote, in their language and with no promise, once for each
+/// message, and no other conversation is named, also where the new engine serves
+/// the one it goes on in. What they wrote is kept and never runs.
 #[tokio::test]
 async fn a_conversation_that_stays_tells_the_truth_and_nothing_of_it_runs_later() {
     use crate::config::HumanRequestLanguage::{En, Es};
     use crate::engine_flag::Route;
-    // Where it goes on: one that is served, with its name or with none here,
-    // one that sleeps where topics open, and none.
+    let english = [
+        "Nobody answers in this conversation any more. ",
+        "it will not be answered",
+        "can still be read",
+        "write in another of your conversations",
+    ];
+    let spanish = [
+        "ya no contesta nadie. ",
+        "no se va a contestar",
+        "se puede seguir leyendo",
+        "escribí en otra de tus conversaciones",
+    ];
     for (language, goes_on, says) in [
-        (
-            En,
-            "named",
-            &[
-                "Nobody answers",
-                "goes on in “Orchard”",
-                "write it in “Orchard”",
-            ][..],
-        ),
-        (
-            En,
-            "unnamed",
-            &[
-                "Nobody answers in this conversation any more. ",
-                "write it in another of your conversations",
-            ],
-        ),
-        (
-            En,
-            "asleep",
-            &[
-                "any more. Your message",
-                "write it in another of your conversations",
-            ],
-        ),
-        (
-            En,
-            "",
-            &[
-                "Nobody answers",
-                "write it in another of your conversations",
-            ],
-        ),
-        (
-            Es,
-            "unnamed",
-            &[
-                "ya no contesta nadie. ",
-                "escribilo en otra de tus conversaciones",
-            ],
-        ),
-        (
-            Es,
-            "named",
-            &[
-                "ya no contesta nadie",
-                "sigue en «Orchard»",
-                "escribilo en «Orchard»",
-            ],
-        ),
-        (
-            Es,
-            "",
-            &["ya no contesta nadie. ", "otra de tus conversaciones"],
-        ),
+        (En, true, english),
+        (En, false, english),
+        (Es, true, spanish),
+        (Es, false, spanish),
     ] {
         let (mut app, db, dir, mut driver) = general_on(Engine::New);
         let store = &app.shared.store;
@@ -966,18 +926,11 @@ async fn a_conversation_that_stays_tells_the_truth_and_nothing_of_it_runs_later(
         let orchard = SessionKey::new(100, Some(9));
         for (k, title) in [(B, "Garden"), (orchard, "Orchard")] {
             store.ensure_session(k, 100, defaults).unwrap();
-            if k == B || goes_on != "unnamed" {
-                store.set_explicit_session_title(k, title).unwrap();
-            }
+            store.set_explicit_session_title(k, title).unwrap();
         }
         let old = key(B).as_str().to_owned();
         driver.say_stays(std::slice::from_ref(&old)).unwrap();
-        if goes_on == "asleep" {
-            driver.opener_worked(now()).unwrap();
-            driver.mover_looked(now()).unwrap();
-        } else {
-            driver.assign(&key(orchard), Engine::New, now()).unwrap();
-        }
+        driver.assign(&key(orchard), Engine::New, now()).unwrap();
         let open = |off: bool| {
             let config = EngineFlagConfig {
                 store: dir.path().join("flag.sqlite"),
@@ -987,7 +940,7 @@ async fn a_conversation_that_stays_tells_the_truth_and_nothing_of_it_runs_later(
                 new_topic_door: Some("/run/t{thread}/door.sock".into()),
                 old_engine_off: off,
                 global_stop: None,
-                goes_on: ((!goes_on.is_empty()).then(|| (old.clone(), "100:9".to_owned())))
+                goes_on: (goes_on.then(|| (old.clone(), "100:9".to_owned())))
                     .into_iter()
                     .collect(),
             };
@@ -1027,6 +980,7 @@ async fn a_conversation_that_stays_tells_the_truth_and_nothing_of_it_runs_later(
             "cuando abra",
             "new conversation",
             "conversación nueva",
+            "Orchard",
         ] {
             assert!(!whole.contains(promise), "{whole}");
         }
@@ -1293,10 +1247,90 @@ impl Staying {
     /// The pass that tells who was not told, once whoever took it is not about to.
     async fn pass(&self) {
         self.flag_sql("UPDATE journal SET at = at - 61000");
+        self.tells().await;
+    }
+
+    async fn tells(&self) {
         telegram_ingress::tell_those_that_stay(&self.app)
             .await
             .unwrap();
     }
+}
+
+/// How long the limiter holds after a refusal that says one second.
+const REFUSED: std::time::Duration = std::time::Duration::from_millis(2_100);
+
+/// SabioAstra on #2147, 1: a notice that Telegram did not take was not told. It
+/// waits, is offered again once the time that Telegram gave is over, so many
+/// times, and then it stays where whoever operates sees it. Once Telegram took
+/// it, it is not said again while its record cannot be written.
+#[tokio::test]
+async fn a_notice_that_telegram_refuses_waits_and_is_offered_again_so_many_times() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let refuses = Arc::new(AtomicUsize::new(1));
+    let mut x = Staying::new().await;
+    x.api = telegram_that_refuses(refuses.clone()).await;
+    x.starts(true);
+    let refused = |x: &Staying| {
+        let calls = x.api.1.lock().unwrap();
+        calls.iter().filter(|c| c.starts_with("refused ")).count()
+    };
+    x.telegram(B, 5, "Hello").await;
+    x.tells().await;
+    assert_eq!((refused(&x), x.waits(B), x.counts()), (1, 1, (0, 0)));
+    // Not before its time.
+    x.tells().await;
+    assert_eq!((refused(&x), x.waits(B), x.counts()), (1, 1, (0, 0)));
+    tokio::time::sleep(REFUSED).await;
+    x.tells().await;
+    assert_eq!((refused(&x), x.waits(B), x.counts()), (1, 0, (1, 0)));
+
+    refuses.store(99, SeqCst);
+    x.telegram(B, 6, "And now?").await;
+    for _ in 0..5 {
+        x.tells().await;
+        tokio::time::sleep(REFUSED).await;
+    }
+    assert_eq!((refused(&x), x.waits(B), x.counts()), (4, 1, (1, 0)));
+    assert_eq!(x.driver.held(100).unwrap().len(), 1, "it is seen");
+    // Another one is offered, and a restart offers this one too.
+    refuses.store(0, SeqCst);
+    x.telegram(COW, 7, "Hi").await;
+    x.tells().await;
+    assert_eq!((x.waits(COW), x.waits(B), x.counts()), (0, 1, (2, 0)));
+    x.starts(true);
+    x.flag_sql("CREATE TRIGGER cut BEFORE INSERT ON told BEGIN SELECT RAISE(FAIL, 'cut'); END");
+    let id = format!("stays-{}", x.driver.journal(&key(B)).unwrap()[0].seq);
+    let flag = &x.app.shared.engine_flag;
+    for _ in 0..2 {
+        x.tells().await;
+        assert_eq!((x.waits(B), x.counts()), (1, (3, 0)), "said once");
+        flag.tried_to_tell(&id, Some(Default::default()));
+    }
+    x.flag_sql("DROP TRIGGER cut");
+    x.tells().await;
+    assert_eq!((x.waits(B), x.counts()), (0, (3, 0)));
+}
+
+/// SabioAstra on #2147, 2: while Telegram takes nothing for some time, whoever
+/// receives a message and the pass do not both wait to say the same.
+#[tokio::test]
+async fn a_notice_that_waits_for_telegram_is_said_once() {
+    let mut x = Staying::new().await;
+    x.api = telegram_that_refuses(Arc::new(1.into())).await;
+    x.starts(true);
+    // Something else of this Gateway is refused: nothing goes for a while.
+    x.app.send_plain_status(100, None, "Other").await.unwrap();
+    let recovers = async {
+        while x.waits(B) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        x.pass().await;
+    };
+    tokio::join!(x.telegram(B, 5, "Hello"), recovers);
+    tokio::time::sleep(REFUSED).await;
+    x.pass().await;
+    assert_eq!((x.waits(B), x.counts()), (0, (1, 0)));
 }
 
 /// Each thing they sent, words and controls, is told where they sent it. If it
@@ -1332,11 +1366,10 @@ async fn whatever_they_sent_is_told_after_a_failure_and_a_restart() {
         assert_eq!((x.waits(B), x.counts()), (1, (0, 0)), "{case}");
         x.pass().await;
         assert_eq!((x.waits(B), x.counts()), (1, (0, 0)), "{case}");
-        let place = if telegram { "telegram" } else { "web:100:7" };
-        let at = format!("{} {place}", key(B));
+        let id = format!("stays-{}", x.driver.journal(&key(B)).unwrap()[0].seq);
         let flag = &x.app.shared.engine_flag;
-        assert!(!flag.may_tell_again(&at), "{case}: not at each pass");
-        flag.tried_to_tell(at, true);
+        assert!(!flag.may_tell_again(&id), "{case}: not at each pass");
+        flag.tried_to_tell(&id, None);
         // Another conversation, on the surface that works, is told meanwhile.
         let other = json!({"text": "Hi", "author": 100, "client_id": "cow"});
         let (flag, tg) = (&x.app.shared.engine_flag, tg_update(COW, 6, "Hi"));
@@ -1382,6 +1415,9 @@ async fn each_message_has_its_own_notice_where_it_was_written() {
     let x = Staying::new().await;
     for n in 1..=2 {
         x.telegram(B, 10 + n as i64, "Hello").await;
+        assert_eq!(x.waits(B), 1, "whoever receives it says nothing");
+        // At once: it did not wait for a while.
+        x.tells().await;
         x.in_app("Hello").await;
         assert_eq!((x.waits(B), x.counts()), (0, (n, n)));
     }
@@ -1409,6 +1445,7 @@ async fn a_cut_leaves_each_message_with_its_own_notice() {
                 let says = async |x: &Staying, id: i64| {
                     if telegram {
                         x.telegram(B, id, "Hello").await;
+                        x.pass().await;
                     } else {
                         x.in_app("Hello").await;
                     }
@@ -1520,6 +1557,7 @@ async fn a_cut_after_the_notice_closes_nothing_in_silence() {
     let mut x = Staying::new().await;
     x.flag_sql("CREATE TRIGGER cut BEFORE INSERT ON told BEGIN SELECT RAISE(FAIL, 'cut'); END");
     x.telegram(B, 5, "Hello").await;
+    x.tells().await;
     x.in_app("Hello").await;
     assert_eq!((x.waits(B), x.counts()), (2, (1, 1)));
     x.flag_sql("DROP TRIGGER cut");

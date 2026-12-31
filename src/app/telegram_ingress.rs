@@ -771,19 +771,12 @@ async fn say_asleep(app: &App, update: &Update) {
     }
     let stop =
         stops(app, update) || typed_text(update).is_some_and(crate::stop_phrase::is_stop_order);
-    let dedup = format!("tg:{}", update.update_id);
-    match super::new_core::untold(shared, key, from.id, |e| e.dedup == dedup) {
-        Ok(None) => {}
-        Ok(Some(all)) => {
-            for of in &all {
-                tells(app, key, from.id, of).await;
-            }
-            return;
-        }
-        Err(error) => {
-            tracing::warn!("Not told yet that nobody answers where they wrote: {error:#}");
-            return;
-        }
+    // In one that stays, `tell_those_that_stay` tells them, and nobody else.
+    if !matches!(
+        super::new_core::untold(shared, key, from.id, |_| false),
+        Ok(None)
+    ) {
+        return;
     }
     if let Some(text) = super::new_core::asleep_text(app, key, from.id, stop)
         && let Err(error) = app
@@ -795,45 +788,68 @@ async fn say_asleep(app: &App, update: &Update) {
 }
 
 /// Tells a person, where they wrote it, what becomes of what they sent to a
-/// conversation that stays, and closes it. With no Telegram, or where a cut left
-/// it told, it is the app's. Returns whether they were told.
-async fn tells(app: &App, key: SessionKey, human: i64, of: &super::new_core::Untold) -> bool {
-    use super::new_core::{close_told, said_in_app, say_where_they_are, tell_in_app};
-    let told = match said_in_app(app, key, &of.id) {
-        Ok(false) if of.address == "telegram" && app.shared.config.telegram.enabled => {
-            let said = say_where_they_are(app, key, &of.id, &of.text).await;
-            said.map(|()| close_told(&app.shared, key, human, of, "telegram"))
-        }
-        Ok(_) => tell_in_app(app, key, human, of),
-        Err(error) => Err(error),
-    };
-    if let Err(error) = &told {
-        tracing::warn!("Not told yet that nobody answers where they wrote: {error:#}");
+/// conversation that stays, and closes it: what Telegram did not take is not
+/// closed. With no Telegram, or where the app has it already, it is the app's.
+async fn tells(app: &App, key: SessionKey, human: i64, of: &super::new_core::Untold) -> Result<()> {
+    use super::new_core::{said_in_app, tell_in_app};
+    let (flag, telegram) = (&app.shared.engine_flag, &app.shared.telegram);
+    if of.address != "telegram"
+        || !app.shared.config.telegram.enabled
+        || said_in_app(app, key, &of.id)?
+    {
+        return tell_in_app(app, key, human, of);
     }
-    told.is_ok()
+    if !flag.telegram_took(&of.id) {
+        let html = html_escape::encode_safe(of.text).to_string();
+        let sent = SendMessage::html(key.chat_id, Some(key.thread_id), html);
+        let sent = telegram.send_message(sent).await;
+        // One that never left here is no refusal.
+        if !matches!(&sent, Err(e) if e.is::<crate::telegram::NotSubmitted>()) {
+            flag.offered(&of.id, sent.is_ok());
+        }
+        sent?;
+    }
+    flag.close_told(key, human, of.seq, "telegram")
 }
 
-/// What the paired human sent to one that stays and that nobody told them of
-/// yet, words and controls: the word on it failed, or it stays since after they
-/// wrote. They are told where they wrote it, and it is closed. One that fails
-/// holds no other, and waits before it is tried again.
+/// Tells the paired human of what they sent to one that stays, words and
+/// controls, one at a time and where they wrote it, and closes it. Nobody else
+/// says it in Telegram. One that fails holds no other, and waits before it is
+/// tried again: as long as Telegram said, where it did.
 pub(super) async fn tell_those_that_stay(app: &App) -> Result<()> {
     let shared = &app.shared;
+    let flag = &shared.engine_flag;
     let Some(cfg) = shared.config.interaction.as_ref() else {
         return Ok(());
     };
-    // Whoever took a later message is about to say it.
+    // Whoever took it in the app says it there.
     let before = crate::engine_flag::now().saturating_sub(30_000);
-    for id in shared.engine_flag.all_that_stay()? {
+    for id in flag.all_that_stay()? {
         let Some(key) = conversation_key(&id).filter(|k| k.chat_id == cfg.chat_id) else {
             continue;
         };
-        let old = super::new_core::untold(shared, key, cfg.human_id, |e| e.at <= before)?;
-        for of in old.iter().flatten() {
-            let at = format!("{id} {}", of.address);
-            if shared.engine_flag.may_tell_again(&at) {
-                let told = tells(app, key, cfg.human_id, of).await;
-                shared.engine_flag.tried_to_tell(at, told);
+        let due = super::new_core::untold(shared, key, cfg.human_id, |e| {
+            e.entry == EntryPoint::Telegram || e.at <= before
+        })?;
+        for of in due.iter().flatten() {
+            if !flag.may_tell_again(&of.id)
+                || of.address == "telegram" && shared.telegram.rests(key.chat_id).await
+            {
+                continue;
+            }
+            let Err(error) = tells(app, key, cfg.human_id, of).await else {
+                flag.tried_to_tell(&of.id, None);
+                continue;
+            };
+            let after = telegram_retry_after(&error).unwrap_or(30);
+            if flag.tried_to_tell(&of.id, Some(Duration::from_secs(after))) {
+                tracing::error!(
+                    conversation = %id,
+                    seq = of.seq,
+                    "Telegram does not take the notice that nobody answers here: it waits until this starts again (daimon-engine-flag STORE held HUMAN): {error:#}"
+                );
+            } else {
+                tracing::warn!("Not told yet that nobody answers where they wrote: {error:#}");
             }
         }
     }
@@ -904,7 +920,7 @@ fn open_asleep(app: &App) -> Result<()> {
         let Some(key) = key.filter(|k| k.chat_id == cfg.chat_id && k.thread_id > 0) else {
             continue;
         };
-        if shared.engine_flag.stays(key)?.is_some() {
+        if shared.engine_flag.stays(key)? {
             continue;
         }
         if !held.person {

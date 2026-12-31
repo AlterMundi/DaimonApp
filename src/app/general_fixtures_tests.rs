@@ -3383,21 +3383,14 @@ impl Asked {
 use crate::store::NewEngineStanding;
 
 /// Whoever commissions something to a conversation that stays with the old
-/// engine, which is off, reads once that nobody answers there and where to
-/// send it. It never runs, and it is theirs to withdraw.
+/// engine, which is off, reads once that nobody answers there. It names no
+/// other one. It never runs, and it is theirs to withdraw.
 #[cfg(unix)]
 #[tokio::test]
-async fn who_asks_a_conversation_that_stays_reads_where_to_send_it() {
+async fn who_asks_a_conversation_that_stays_reads_that_nobody_answers() {
     let mut x = Asked::new().await;
     let database = x.fixture._root.path().join("general.sqlite");
-    for (consultation, goes_on, says) in [
-        ("c-in", true, "It goes on in topic 6: send it there."),
-        (
-            "c-nowhere",
-            false,
-            "Nobody answers for it in another one now.",
-        ),
-    ] {
+    for (consultation, goes_on) in [("c-in", true), ("c-nowhere", false)] {
         x.app.shared.shutdown.cancel();
         rusqlite::Connection::open(&database)
             .unwrap()
@@ -3422,9 +3415,10 @@ async fn who_asks_a_conversation_that_stays_reads_where_to_send_it() {
         let told = x.events(consultation);
         assert_eq!(told.len(), 1, "{told:?}");
         assert_eq!(told[0].0, daimon_engine_flag::EventKind::Progress);
-        for part in ["is blocked", "Nobody answers in that topic", says] {
+        for part in ["is blocked", "Nobody answers in that topic"] {
             assert!(told[0].1.contains(part), "{part}: {told:?}");
         }
+        assert!(!told[0].1.contains("topic 6"), "{told:?}");
         assert_eq!(x.runs(consultation), 0);
     }
 }

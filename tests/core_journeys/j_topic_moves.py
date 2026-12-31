@@ -184,9 +184,9 @@ V55. what moves it is cut once its goal is off, before the flip and after it, al
     openers are then of an earlier release: the goal is back as it was, or is told once.
 V56. with the old engine off, one that goes on in another (`goes_on`) and one that stays as text
     and goes on nowhere: its person reads that nobody answers there, what becomes of what they wrote
-    and where to write, once for each message, and a Stop has its answer. The other one is named once
-    it is open, and not before. Whoever commissions something to them reads the same, and it is
-    blocked. Nobody is woken, and nothing waits. The old engine on again runs nothing of what was written, and answers what comes then.
+    and to go on in another conversation, once for each message, and a Stop has its answer. None is
+    named, also once the other one is open. Whoever commissions something to them reads that nobody
+    answers there, and it is blocked. Nobody is woken, and nothing waits. The old engine on again runs nothing of what was written, and answers what comes then.
 V57. an earlier session left a goal that did not end: at the message that moves it, its person is told
     of that goal once, as one that is not set, and the Topic is told too. Nothing is taken off or set.
 
@@ -2596,11 +2596,11 @@ def v56():
         kept_ = lambda t: [d for d, in sql_read(x.store, f"SELECT count(*) FROM told WHERE conversation = '{key(x.chat, t)}'")]  # noqa: E731
         why = [' '.join(b['text'] for _, b in events_of(x, c)) for c in (roses, grass)]
         everything = lambda t: ' '.join(gateway(x, t, ''))  # noqa: E731
-        asleep = {'told': [len(nobody(t)) for t in (60, 62)], 'where': [['write it in “Orchard”' in told for told in nobody(t)] + ['another of your conversations' in told for told in nobody(t)] for t in (60, 62)],
+        asleep = {'told': [len(nobody(t)) for t in (60, 62)], 'where': ['another of your conversations' in told for t in (60, 62) for told in nobody(t)], 'named': [w for t in (60, 62) for w in ('Orchard', key(x.chat, 61), 'topic 61') if w in everything(t) or w in why[t == 62]],
                   'promises': [w for t in (60, 62) for w in ('I am opening', 'when it opens', 'moved by hand') if w in everything(t)], 'opener': [posts(x, t) for t in (60, 62)],
-                  'asked': [f'{key(x.chat, 61)}' in why[0] or 'topic 61' in why[0], 'Nobody answers for it in another one now' in why[1]], 'kept': [kept_(t) for t in (60, 62)], 'waits': [untaken(x, t) for t in (60, 62)],
+                  'asked': ['obody answers' in w for w in why], 'kept': [kept_(t) for t in (60, 62)], 'waits': [untaken(x, t) for t in (60, 62)],
                   'moves': [events(x, t) for t in (60, 62)], 'woken': woken(x), 'alerts': h.told(), 'old_turns': turns(x, since)}
-        assert asleep == {'told': [2, 2], 'where': [[False, True, True, False], [False, False, True, True]], 'promises': [], 'opener': [[], []], 'asked': [True, True], 'kept': [[3], [3]], 'waits': [[], []], 'moves': [[], []], 'woken': [], 'alerts': [], 'old_turns': 0}, (asleep, why, everything(60), everything(62))
+        assert asleep == {'told': [2, 2], 'where': [True] * 4, 'named': [], 'promises': [], 'opener': [[], []], 'asked': [True, True], 'kept': [[3], [3]], 'waits': [[], []], 'moves': [[], []], 'woken': [], 'alerts': [], 'old_turns': 0}, (asleep, why, everything(60), everything(62))
         for word, commission in (('roses', roses), ('grass', grass)):
             x.say(f'No need of commission {commission}, which is still open [fixture:report=declined:not needed]')
             wait(f'the {word} is withdrawn', lambda c=commission: obligation(x, c)[0][1] == 'withdrawn', 60)
@@ -2612,7 +2612,7 @@ def v56():
         time.sleep(5)
         counts = {**asleep, 'again': again, 'answered': [old(x, 60), old(x, 62)]}
         assert counts == {**asleep, 'again': [0, 1, 1], 'answered': [2, 1]}, counts
-        report('V56 with the old engine off, one that stays says that nobody answers and where to go on, and nothing written there runs later', counts)
+        report('V56 with the old engine off, one that stays says that nobody answers and names no other, and nothing written there runs later', counts)
 
 
 def v57():

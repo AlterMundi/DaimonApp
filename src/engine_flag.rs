@@ -17,7 +17,7 @@
 //! and retry them as before; the retry is accepted here only once this
 //! engine owns the conversation again and took the journal item itself.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -112,29 +112,19 @@ pub struct EngineFlagConfig {
     /// there that could serve does not read a pause (`installed::GlobalStop`).
     #[serde(default)]
     pub global_stop: Option<PathBuf>,
-    /// The conversations that nobody can move, and the one in which each goes
-    /// on (`CHAT:OLD` = `CHAT:NEW`): what a person writes in the old one is
-    /// answered with where to write it, by this Gateway, and whoever moves the
-    /// others (`scripts/topic/move_topic.py`) reads it here and leaves it. With
-    /// the old engine on, only where the session of the old one is not there.
-    /// A Gateway from before this refuses to start with it.
+    /// The conversations that nobody can move (`CHAT:OLD` = `CHAT:NEW`): what a
+    /// person writes in one is answered, by this Gateway, with that nobody
+    /// answers there. NEW is a note for whoever reads this file: nothing reads
+    /// it. Whoever moves the others (`scripts/topic/move_topic.py`) reads this
+    /// too and leaves them. With the old engine on, only where the session of
+    /// one is not there. A Gateway from before this refuses to start with it.
     #[serde(default)]
     pub goes_on: BTreeMap<String, String>,
 }
 
-/// A conversation that stays with the old engine: where it goes on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Stays {
-    /// In another one (`EngineFlagConfig::goes_on`).
-    In(SessionKey),
-    /// In none: whoever moves the others says that this one stays.
-    Nowhere,
-}
-
-/// Reads `goes_on`: conversations as they are written everywhere else, and the
-/// place to write is one where somebody answers.
-fn goes_on(config: &EngineFlagConfig) -> Result<BTreeMap<String, SessionKey>> {
-    let read = |name: &str| {
+/// The conversations of `goes_on`, as they are written everywhere else.
+fn goes_on(config: &EngineFlagConfig) -> Result<BTreeSet<String>> {
+    let topic = |name: &String| {
         name.split_once(':')
             .and_then(|(chat, thread)| {
                 Some(SessionKey {
@@ -142,20 +132,31 @@ fn goes_on(config: &EngineFlagConfig) -> Result<BTreeMap<String, SessionKey>> {
                     thread_id: thread.parse().ok()?,
                 })
             })
-            .filter(|k| k.thread_id > 0 && key(*k).as_str() == name)
-            .with_context(|| format!("[engine_flag] goes_on: {name} is not CHAT:THREAD of a Topic"))
+            .is_some_and(|k| k.thread_id > 0 && key(k).as_str() == name)
     };
-    let mut out = BTreeMap::new();
-    for (old, new) in &config.goes_on {
-        read(old)?;
+    for name in config.goes_on.keys() {
         anyhow::ensure!(
-            !config.goes_on.contains_key(new),
-            "[engine_flag] goes_on: {old} goes on in {new}, which goes on in another one or in itself"
+            topic(name),
+            "[engine_flag] goes_on: {name} is not CHAT:THREAD of a Topic"
         );
-        out.insert(old.clone(), read(new)?);
     }
-    Ok(out)
+    Ok(config.goes_on.keys().cloned().collect())
 }
+
+/// What became of a notice that is not recorded yet, in this process.
+#[derive(Default)]
+struct Offered {
+    /// Telegram has it: only its record is missing.
+    taken: bool,
+    /// How many times Telegram did not take it.
+    refused: u32,
+    /// Not before this.
+    again: Option<Instant>,
+}
+
+/// A notice that Telegram did not take so many times is offered no more until
+/// this starts again.
+const OFFERS: u32 = 3;
 
 /// What the new engine's door did with a request of this engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,7 +188,7 @@ pub(crate) enum Route {
 pub(crate) struct EngineFlag {
     store: Option<Mutex<FlagStore>>,
     /// Opted-in conversations (`EngineFlagConfig::topics`).
-    topics: std::collections::BTreeSet<String>,
+    topics: BTreeSet<String>,
     /// `EngineFlagConfig::cross_engine`.
     cross_engine: bool,
     /// `EngineFlagConfig::doors`.
@@ -202,14 +203,14 @@ pub(crate) struct EngineFlag {
     /// `EngineFlagConfig::global_stop`.
     global_stop: GlobalStop,
     /// `EngineFlagConfig::goes_on`.
-    goes_on: BTreeMap<String, SessionKey>,
-    /// When it failed to tell a person, at an address, that nobody answers.
-    not_told: Mutex<BTreeMap<String, Instant>>,
+    goes_on: BTreeSet<String>,
+    /// The notices that nobody answers which are not recorded yet, by their id.
+    not_told: Mutex<BTreeMap<String, Offered>>,
     /// The instructions this process sent through a door. A restart sends
     /// the open ones once more, and the door finds the same originals.
     handed: Mutex<BTreeMap<String, (Handed, Instant)>>,
     /// Those that crossed with their Topic and whose wait ended with no word.
-    overdue: Mutex<std::collections::BTreeSet<String>>,
+    overdue: Mutex<BTreeSet<String>>,
     /// Since when this process sees each request of the new engine wait as
     /// it does ([`EngineFlag::waits_since`]).
     waits: Mutex<BTreeMap<String, (String, Instant)>>,
@@ -265,14 +266,14 @@ impl EngineFlag {
     pub(crate) fn disabled() -> Self {
         Self {
             store: None,
-            topics: std::collections::BTreeSet::new(),
+            topics: BTreeSet::new(),
             cross_engine: false,
             doors: BTreeMap::new(),
             new_topic_door: None,
             path: None,
             off: false,
             global_stop: GlobalStop::Off,
-            goes_on: BTreeMap::new(),
+            goes_on: BTreeSet::new(),
             not_told: Mutex::default(),
             handed: Mutex::default(),
             overdue: Mutex::default(),
@@ -353,42 +354,33 @@ impl EngineFlag {
         Ok(self.off && !self.foreign(k)?)
     }
 
-    /// Whether a conversation of this engine stays with it, and where it goes
-    /// on: by `goes_on`, or because whoever moves the others says so. Never one
-    /// that the new engine has, or that moves now. Where it goes on is named only
-    /// while the new engine serves it, as its owner record says.
-    pub(crate) fn stays(&self, k: SessionKey) -> Result<Option<Stays>> {
+    /// Whether a conversation of this engine stays with it: by `goes_on`, or
+    /// because whoever moves the others says so. Never one that the new engine
+    /// has, or that moves now.
+    pub(crate) fn stays(&self, k: SessionKey) -> Result<bool> {
         let id = key(k);
-        let named = self.goes_on.get(id.as_str());
         let said = (self.with(|s| s.stays())?).unwrap_or_default();
-        if named.is_none() && !said.iter().any(|one| one == id.as_str())
-            || self.foreign(k)?
-            || self.handover_in_progress(k)?
-        {
-            return Ok(None);
-        }
-        Ok(Some(match named {
-            Some(new) if self.foreign(*new)? && !self.handover_in_progress(*new)? => {
-                Stays::In(*new)
-            }
-            _ => Stays::Nowhere,
-        }))
+        Ok(
+            (self.goes_on.contains(id.as_str()) || said.iter().any(|one| one == id.as_str()))
+                && !self.foreign(k)?
+                && !self.handover_in_progress(k)?,
+        )
     }
 
     /// The conversations that stay with this engine while it is switched off,
     /// or could: [`EngineFlag::stays`] says of each.
-    pub(crate) fn all_that_stay(&self) -> Result<std::collections::BTreeSet<String>> {
+    pub(crate) fn all_that_stay(&self) -> Result<BTreeSet<String>> {
         if !self.off {
             return Ok(Default::default());
         }
         let said = (self.with(|s| s.stays())?).unwrap_or_default();
-        Ok(self.goes_on.keys().cloned().chain(said).collect())
+        Ok(self.goes_on.iter().cloned().chain(said).collect())
     }
 
     /// Whether nobody answers there now, nor will: it stays, and this engine is
     /// switched off.
     pub(crate) fn nobody_answers(&self, k: SessionKey) -> Result<bool> {
-        Ok(self.asleep(k)? && self.stays(k)?.is_some())
+        Ok(self.asleep(k)? && self.stays(k)?)
     }
 
     /// What this person sent there and nobody took
@@ -409,22 +401,40 @@ impl EngineFlag {
             .map(drop)
     }
 
-    /// Whether to try again to tell them at that address: not right after it
-    /// failed.
-    pub(crate) fn may_tell_again(&self, at: &str) -> bool {
-        const AGAIN: std::time::Duration = std::time::Duration::from_secs(30);
-        let failed = self.not_told.lock().expect("told mutex poisoned");
-        failed.get(at).is_none_or(|since| since.elapsed() >= AGAIN)
+    /// Whether to offer this notice now: not before its time, nor once Telegram
+    /// did not take it [`OFFERS`] times.
+    pub(crate) fn may_tell_again(&self, id: &str) -> bool {
+        let offered = self.not_told.lock().expect("told mutex poisoned");
+        offered.get(id).is_none_or(|one| {
+            one.refused < OFFERS && one.again.is_none_or(|at| Instant::now() >= at)
+        })
     }
 
-    /// Whether they could be told at that address.
-    pub(crate) fn tried_to_tell(&self, at: String, told: bool) {
-        let mut failed = self.not_told.lock().expect("told mutex poisoned");
-        if told {
-            failed.remove(&at);
-        } else {
-            failed.insert(at, Instant::now());
-        }
+    /// Whether Telegram has it already.
+    pub(crate) fn telegram_took(&self, id: &str) -> bool {
+        let offered = self.not_told.lock().expect("told mutex poisoned");
+        offered.get(id).is_some_and(|one| one.taken)
+    }
+
+    /// Whether Telegram took this notice, which was offered to it now.
+    pub(crate) fn offered(&self, id: &str, taken: bool) {
+        let mut offered = self.not_told.lock().expect("told mutex poisoned");
+        let one = offered.entry(id.to_owned()).or_default();
+        one.taken = taken;
+        one.refused += u32::from(!taken);
+    }
+
+    /// This notice is recorded, or it is looked at again after so long.
+    /// Returns whether it is offered no more.
+    pub(crate) fn tried_to_tell(&self, id: &str, again: Option<Duration>) -> bool {
+        let mut offered = self.not_told.lock().expect("told mutex poisoned");
+        let Some(after) = again else {
+            offered.remove(id);
+            return false;
+        };
+        let one = offered.entry(id.to_owned()).or_default();
+        one.again = Some(Instant::now() + after);
+        one.refused >= OFFERS
     }
 
     /// The new core serves here: a conversation of it at least, or this
@@ -1744,82 +1754,49 @@ mod tests {
         assert!(f.results(topic(9), "kept").unwrap().is_empty());
     }
 
-    /// `goes_on` says where a conversation that nobody moves goes on, and is
-    /// refused where it says it badly. The ones that whoever moves the others
-    /// says too go on nowhere. None of them once the new engine has it, or
-    /// while it moves. The other one is named only while the new engine serves it:
-    /// not because its topics open, which does not say that this one would.
+    /// A conversation stays because `goes_on` has it, which is refused where it
+    /// is written badly, or because whoever moves the others says so. None of
+    /// them once the new engine has it, or while it moves.
     #[test]
-    fn a_conversation_that_stays_goes_on_where_its_owner_says() {
+    fn a_conversation_stays_where_its_owner_says_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("flag.sqlite");
-        let with = |goes_on: &[(&str, &str)]| {
+        let with = |goes_on: &[&str]| {
             EngineFlag::open(Some(&EngineFlagConfig {
                 store: path.clone(),
                 topics: vec!["*".into()],
                 cross_engine: false,
                 doors: Default::default(),
                 old_engine_off: true,
-                new_topic_door: Some("/run/t{thread}/door.sock".into()),
+                new_topic_door: None,
                 global_stop: None,
                 goes_on: (goes_on.iter())
-                    .map(|(old, new)| (old.to_string(), new.to_string()))
+                    .map(|old| (old.to_string(), "100:9".to_owned()))
                     .collect(),
             }))
         };
-        for bad in [
-            &[("garden", "100:8")][..],
-            &[("100:7", "orchard")],
-            &[("100:7", "100")],
-            &[("100:07", "100:8")],
-            &[("+100:7", "100:8")],
-            &[("100:0", "100:8")],
-            &[("100:7", "100:7")],
-            &[("100:7", "100:8"), ("100:8", "100:9")],
-        ] {
-            assert!(with(bad).is_err(), "{bad:?}");
+        for bad in ["garden", "100", "100:07", "+100:7", "100:0"] {
+            assert!(with(&[bad]).is_err(), "{bad:?}");
         }
         let topic = |thread| SessionKey::new(100, Some(thread));
-        let f = with(&[("100:7", "100:9"), ("100:6", "100:9")]).unwrap();
+        let f = with(&["100:7", "100:6"]).unwrap();
         let mut driver = FlagStore::open(&path).unwrap();
         driver
             .say_stays(&["100:7", "100:8"].map(String::from))
             .unwrap();
-        // Nobody answers in the one they go on in, until the new engine has it.
-        // The mover may refuse it (`moves.stay`, `only`, `allow`), and the store
-        // does not know.
-        driver.opener_worked(now()).unwrap();
-        driver.mover_looked(now()).unwrap();
-        assert!(f.opens_asleep().unwrap());
-        assert_eq!(f.stays(topic(7)).unwrap(), Some(Stays::Nowhere));
-        driver.assign(&key(topic(9)), Engine::New, now()).unwrap();
         let stays = |thread| f.stays(topic(thread)).unwrap();
-        assert_eq!(
-            [7, 8, 9, 6].map(stays),
-            [
-                Some(Stays::In(topic(9))),
-                Some(Stays::Nowhere),
-                None,
-                Some(Stays::In(topic(9)))
-            ]
-        );
+        assert_eq!([6, 7, 8, 9].map(stays), [true, true, true, false]);
         let h = driver
             .begin(&key(topic(8)), Engine::New, now(), 60_000)
             .unwrap();
-        assert_eq!(stays(8), None, "it moves");
+        assert!(!stays(8), "it moves");
         driver.abort(&h.id, "x", now()).unwrap();
-        assert_eq!(stays(8), Some(Stays::Nowhere));
-        let h = driver
-            .begin(&key(topic(9)), Engine::Old, now(), 60_000)
-            .unwrap();
-        assert_eq!(stays(7), Some(Stays::Nowhere), "that one moves");
-        driver.abort(&h.id, "x", now()).unwrap();
-        assert_eq!(stays(7), Some(Stays::In(topic(9))));
+        assert!(stays(8));
         for thread in [6, 8] {
             driver
                 .assign(&key(topic(thread)), Engine::New, now())
                 .unwrap();
-            assert_eq!(stays(thread), None, "it is of the new one");
+            assert!(!stays(thread), "it is of the new one");
         }
     }
 
