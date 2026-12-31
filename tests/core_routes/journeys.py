@@ -596,13 +596,13 @@ def j24_seed(route):
         assert len(prompts) == 3, prompts
 
 
-def j25_background(route):
-    """A goal waits for the work its turn left in the background; a message
-    meanwhile is answered and does not end that work, whose end wakes the
-    conversation."""
+def j25_background(route, kind=''):
+    """A goal waits for the work its turn left in the background (a command,
+    or a subagent); a message meanwhile is answered and does not end that work,
+    whose end wakes the conversation once, with nobody writing."""
     with production(route) as e:
         work = int(8000 * WAIT_SCALE)
-        e.say(f'Go [fixture:goal=Wait for it,tool_steps,background={work}]')
+        e.say(f'Go [fixture:goal=Wait for it,tool_steps,background={work}{kind}]')
 
         def topic():
             [c] = e.observe()['conversations']
@@ -612,6 +612,8 @@ def j25_background(route):
         assert not any('Background report' in m.get('text', '') for m in list(e.bot.sent)), 'it had ended'
         e.wait('its report', lambda: any('Background report' in m.get('text', '') for m in list(e.bot.sent)))
         e.wait('the goal going on', lambda: any(t['continuation'] for t in e.observe()['turns']))
+        late = [d for d in e.observe()['deliveries'] if d.get('late') and 'Background report' in str(d.get('text'))]
+        assert len(late) == 1, f'it woke {len(late)} times'
 
 
 def j26_other_seat(route):
@@ -1215,9 +1217,15 @@ def main():
     for r in ('claude-sdk', 'claude-agent-sdk'):
         if r in SELECTED:
             cases.append((f'J16 {r}: a background report goes to a certain request or is kept', lambda r=r: j16_wakes(r)))
+            cases.append((f'J26 {r}: a message its account refuses is answered from another', lambda r=r: j26_other_seat(r)))
+    for r in ('claude-sdk', 'claude-agent-sdk', 'agy-sdk'):
+        # The last is a route only when named, but this is in every full run.
+        if r in SELECTED or SELECTED == list(ROUTES):
             cases.append((f'J16 {r}: a goal waits for its background work, which wakes it', lambda r=r: j16_goes_on(r)))
             cases.append((f'J25 {r}: background work outlives a message and wakes the goal', lambda r=r: j25_background(r)))
-            cases.append((f'J26 {r}: a message its account refuses is answered from another', lambda r=r: j26_other_seat(r)))
+    if 'agy-sdk' in SELECTED or SELECTED == list(ROUTES):
+        cases.append(('J25 agy-sdk: a subagent outlives a message and wakes the goal',
+                      lambda: j25_background('agy-sdk', ',task_type=local_agent')))
     for r in ('claude-sdk', 'claude-agent-sdk', 'codex'):
         if r in SELECTED:
             cases.append((f'J27 {r}: a goal the person types goes on by itself until they clear it', lambda r=r: j27_typed_goal(r)))

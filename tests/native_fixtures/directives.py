@@ -55,6 +55,8 @@ KEYS = {'wakeup', 'step_words', 'steer_late', 'steer_order', 'start_reply_late',
         # processes); list_anon: its list names no tool, only its
         # notification does.
         'task_type', 'task_id', 'list_anon',
+        # cancelled: localharness's model cancels that work in the same turn.
+        'cancelled',
         # leaves=SECONDS: a command of the model's leaves a process behind, of
         # which the harness says nothing.
         'leaves',
