@@ -686,6 +686,7 @@ mod tests {
                 new_topic_door: None,
                 old_engine_off: true,
                 global_stop: None,
+                goes_on: Default::default(),
             };
             EngineFlag::open(Some(&config)).unwrap()
         };
