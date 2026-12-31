@@ -1021,6 +1021,31 @@ Proved on two disposable VMs with no network, on the same seat:
   - no seat credential and no transcript crosses the VPN, only model requests
     and responses.
 
+### A body with a login of its own for when the pool host is away
+
+`adapters/claude/seat-route.py CONFIG` stands at the socket that the body's
+Claude speaks to, between two seat proxies: the forwarded socket of this pool,
+and one in the body's own machine whose only account is that body's login.
+CONFIG is `{"socket", "pool", "own", "state"}`, whole paths. No credential
+passes through it.
+
+- **The pool pays whenever it answers**, a refusal (429, 529, 5xx) included.
+  The own login pays only while there is no connection to the pool: nothing
+  listens, or the line closes before a byte of answer. Every turn asks the pool
+  first, and a long one again 15 minutes after the last try that found nobody.
+- **Silence is not absence.** The forward must close its line when its host
+  goes away (`ServerAliveInterval=5`, `ServerAliveCountMax=3` with ssh).
+- **One request is sent twice in one case**: the pool closed the line before a
+  byte of answer. It goes once more, to the own login, with the first line
+  closed. The pool's host may have passed it on already, so both may spend.
+  `sent_again` counts these.
+- **Limit.** What it was told of a turn is in memory. If it restarts in the
+  middle of a turn, and the pool goes away before the next request, that request
+  counts as automatic for the own login's breaker though a person wrote it. The
+  message and its author are not touched. It writes one line as it starts.
+- `seat-route.py CONFIG ask` says which one took the last request, and since
+  when; it fails if that is not known. It is no proof of payment.
+
 ## Pool-host consoles through the seat proxy
 
 A console that runs in a slot directory holds that slot's credential, so it

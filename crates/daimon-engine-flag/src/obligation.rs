@@ -24,6 +24,10 @@ use crate::{ConversationKey, Engine, EventKind, FlagError, FlagStore};
 /// conversation; the Gateway, which wrote the request, takes its events.
 pub const OVER_MATRIX: &str = "matrix:";
 
+/// What ends the id of the last word on a commission that is closed without
+/// being done ([`FlagStore::close_old`]).
+pub const SWEPT: &str = ":swept";
+
 /// What names, in the id of an event, the word of whoever opens the
 /// conversations that sleep ([`FlagStore::tell_asked`]).
 pub const OPENER: &str = ":opener:";
@@ -159,7 +163,8 @@ fn content_in(conn: &rusqlite::Connection, obligation: &str) -> Result<Option<Va
         .transpose()?)
 }
 
-type Undelivered = Result<(String, String, String, bool), String>;
+type Event = (String, String, String, bool);
+type Undelivered = Result<Event, String>;
 
 #[cfg(test)]
 #[path = "../tests/unit/obligation.rs"]
@@ -221,14 +226,12 @@ fn events_sql(condition: &str) -> String {
     )
 }
 
-/// An event not yet delivered, `(obligation, kind, state, admitted)`, read for the
-/// engine that owns its requester with no handover in progress; or its
-/// first receipt (`Err`) once delivered, whoever asks.
-fn undelivered(
+/// An event's requester, with `(obligation, kind, state, admitted)` while it is
+/// not delivered, or its first receipt (`Err`) once it is.
+fn event_in(
     tx: &rusqlite::Transaction<'_>,
     event_id: &str,
-    by: Engine,
-) -> Result<Undelivered, FlagError> {
+) -> Result<(ConversationKey, Undelivered), FlagError> {
     let row: Option<(String, Option<String>, String, String, String, bool)> = tx
         .query_row(UNDELIVERED, params![event_id], |r| {
             Ok((
@@ -243,14 +246,74 @@ fn undelivered(
         .optional()?;
     let (obligation, receipt, kind, requester, state, admitted) =
         row.ok_or_else(|| FlagError::ObligationConflict(event_id.into()))?;
-    if let Some(receipt) = receipt {
-        return Ok(Err(receipt));
-    }
-    let requester = ConversationKey::new(requester);
-    if owner_in(tx, &requester)?.kept_by() != by || handover_of(tx, &requester)?.is_some() {
+    let event = receipt.map_or(Ok((obligation, kind, state, admitted)), Err);
+    Ok((ConversationKey::new(requester), event))
+}
+
+/// The same, read for the engine that owns its requester with no handover in
+/// progress; once delivered, whoever asks.
+fn undelivered(
+    tx: &rusqlite::Transaction<'_>,
+    event_id: &str,
+    by: Engine,
+) -> Result<Undelivered, FlagError> {
+    let (requester, event) = event_in(tx, event_id)?;
+    if event.is_ok()
+        && (owner_in(tx, &requester)?.kept_by() != by || handover_of(tx, &requester)?.is_some())
+    {
         return Err(FlagError::Conflict(requester));
     }
-    Ok(Ok((obligation, kind, state, admitted)))
+    Ok(event)
+}
+
+/// [`FlagStore::admit_effect`] of an event not yet delivered.
+fn admission_in(
+    tx: &rusqlite::Transaction<'_>,
+    event_id: &str,
+    (obligation, _, state, admitted): &Event,
+    now: u64,
+) -> Result<EffectAdmission, FlagError> {
+    // A stop still settling decides nothing, also for an event admitted
+    // earlier (review round 3): then the durable order of admission and
+    // withdrawal.
+    Ok(if crate::intent::closes(tx, obligation)? {
+        EffectAdmission::Settling
+    } else if *admitted {
+        EffectAdmission::Admitted
+    } else if state == "withdrawn" {
+        EffectAdmission::Withdrawn
+    } else {
+        log_step(tx, obligation, Some(event_id), "admitted", now)?;
+        EffectAdmission::Admitted
+    })
+}
+
+/// [`FlagStore::deliver`] of an event not yet delivered.
+fn receive_in(
+    tx: &rusqlite::Transaction<'_>,
+    event_id: &str,
+    (obligation, kind, _, admitted): &Event,
+    by: Engine,
+    receipt: &str,
+    now: u64,
+) -> Result<(), FlagError> {
+    tx.execute(
+        "UPDATE obligation_events SET receipt = ?2, delivered_by = ?3, delivered_at = ?4 WHERE event_id = ?1",
+        params![event_id, receipt, by.as_str(), i(now)],
+    )?;
+    let suppressed = receipt.starts_with("suppressed:");
+    if suppressed {
+        log_step(tx, obligation, Some(event_id), "suppressed", now)?;
+    } else if !admitted {
+        log_step(tx, obligation, Some(event_id), "admitted", now)?;
+    }
+    if kind == EventKind::Completed.as_str() && !suppressed {
+        tx.execute(
+            "UPDATE obligations SET state = 'returned' WHERE id = ?1 AND state = 'open'",
+            params![obligation],
+        )?;
+    }
+    Ok(())
 }
 
 /// What a request asks, beyond the ids its obligation names: the text, the
@@ -582,6 +645,86 @@ impl FlagStore {
         Ok(told)
     }
 
+    /// Ends one that was asked of `executor`, which sleeps, before `before`,
+    /// with no turn and no notice. `text` is why it is
+    /// closed without being done: written as the executor's last word, a
+    /// `declined` report, with its receipt in the same write, so nobody is ever
+    /// given it. Without one it was done, and its answer received: only its
+    /// state was left open. `Some`, why it is not closed: another being asked
+    /// it, whoever asked is still to be told something of it, or it does not
+    /// sleep here any more, also of one that this ledger does not have. Again
+    /// it changes nothing.
+    pub fn close_old(
+        &mut self,
+        id: &str,
+        executor: &ConversationKey,
+        text: Option<&str>,
+        before: u64,
+        now: u64,
+    ) -> Result<Option<&'static str>, FlagError> {
+        let tx = self.tx()?;
+        if !crate::store::off_in(&tx)? {
+            return Ok(Some("the old engine is not switched off"));
+        }
+        if owner_in(&tx, executor)?.kept_by() != Engine::Old
+            || handover_of(&tx, executor)?.is_some()
+        {
+            return Ok(Some("it does not sleep any more"));
+        }
+        let row: Option<(String, String, u64, bool, bool)> = tx
+            .query_row(
+                "SELECT requester, state, created_at,
+                        EXISTS(SELECT 1 FROM obligation_events e WHERE e.obligation = o.id AND e.receipt IS NULL),
+                        COALESCE(json_extract(author, '$.kind'), '') = 'session_request'
+                 FROM obligations o WHERE id = ?1 AND executor = ?2",
+                params![id, executor.as_str()],
+                |r| {
+                    let at = crate::store::u(r.get(2)?);
+                    Ok((r.get(0)?, r.get(1)?, at, r.get(3)?, r.get(4)?))
+                },
+            )
+            .optional()?;
+        let Some((requester, state, at, untold, ours)) = row else {
+            return Ok(None); // Only the old engine's store has it.
+        };
+        if state != "open" {
+            return Ok(None);
+        }
+        let why = if requester.starts_with(OVER_MATRIX) || !ours {
+            "another being asked it"
+        } else if at >= before {
+            "it was asked since"
+        } else if untold || crate::intent::closes(&tx, id)? {
+            "whoever asked is still to be told something of it"
+        } else {
+            if let Some(text) = text {
+                let event = format!("{id}{SWEPT}");
+                let body = serde_json::json!({"text": text, "parts": [], "notice": true, "report": {"state": "declined"}});
+                insert_event(
+                    &tx,
+                    id,
+                    &event,
+                    EventKind::Completed,
+                    &body,
+                    Engine::Old,
+                    now,
+                )?;
+                tx.execute(
+                    "UPDATE obligation_events SET receipt = 'swept', delivered_by = 'old', delivered_at = ?2 WHERE event_id = ?1",
+                    params![event, i(now)],
+                )?;
+            }
+            tx.execute(
+                "UPDATE obligations SET state = 'returned' WHERE id = ?1",
+                params![id],
+            )?;
+            log_step(&tx, id, None, "closed", now)?;
+            tx.commit()?;
+            return Ok(None);
+        };
+        Ok(Some(why))
+    }
+
     /// Events not yet delivered whose requester `engine` owns now, with no
     /// handover in progress (oldest first): the ones it must apply. The old
     /// engine's Gateway also tells those of one that sleeps
@@ -615,22 +758,9 @@ impl FlagStore {
         now: u64,
     ) -> Result<EffectAdmission, FlagError> {
         let tx = self.tx()?;
-        let (obligation, _, state, admitted) = match undelivered(&tx, event_id, by)? {
-            Ok(event) => event,
+        let admission = match undelivered(&tx, event_id, by)? {
+            Ok(event) => admission_in(&tx, event_id, &event, now)?,
             Err(receipt) => return Ok(EffectAdmission::Delivered(receipt)),
-        };
-        // A stop still settling decides nothing, also for an event admitted
-        // earlier (review round 3): then the durable order of admission and
-        // withdrawal.
-        let admission = if crate::intent::closes(&tx, &obligation)? {
-            EffectAdmission::Settling
-        } else if admitted {
-            EffectAdmission::Admitted
-        } else if state == "withdrawn" {
-            EffectAdmission::Withdrawn
-        } else {
-            log_step(&tx, &obligation, Some(event_id), "admitted", now)?;
-            EffectAdmission::Admitted
         };
         tx.commit()?;
         Ok(admission)
@@ -668,25 +798,9 @@ impl FlagStore {
         now: u64,
     ) -> Result<String, FlagError> {
         let tx = self.tx()?;
-        let (obligation, kind, _, admitted) = match undelivered(&tx, event_id, by)? {
-            Ok(event) => event,
+        match undelivered(&tx, event_id, by)? {
+            Ok(event) => receive_in(&tx, event_id, &event, by, receipt, now)?,
             Err(first) => return Ok(first),
-        };
-        tx.execute(
-            "UPDATE obligation_events SET receipt = ?2, delivered_by = ?3, delivered_at = ?4 WHERE event_id = ?1",
-            params![event_id, receipt, by.as_str(), i(now)],
-        )?;
-        let suppressed = receipt.starts_with("suppressed:");
-        if suppressed {
-            log_step(&tx, &obligation, Some(event_id), "suppressed", now)?;
-        } else if !admitted {
-            log_step(&tx, &obligation, Some(event_id), "admitted", now)?;
-        }
-        if kind == EventKind::Completed.as_str() && !suppressed {
-            tx.execute(
-                "UPDATE obligations SET state = 'returned' WHERE id = ?1 AND state = 'open'",
-                params![obligation],
-            )?;
         }
         tx.commit()?;
         Ok(receipt.into())
@@ -1004,6 +1118,84 @@ impl FlagStore {
             .map(|s| serde_json::from_str(s).map_err(FlagError::from))
             .collect()
     }
+}
+
+/// Whether something that was asked of a conversation is open: once it is
+/// served, that begins a turn.
+pub(crate) fn commissioned(
+    conn: &rusqlite::Connection,
+    key: &ConversationKey,
+) -> Result<bool, FlagError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM obligations WHERE executor = ?1 AND state = 'open')",
+        params![key.as_str()],
+        |r| r.get(0),
+    )?)
+}
+
+/// The answers that nobody gave `key`, for the seed of its move: each admitted
+/// now, unless what it asked was `withdrawn` before (each of those, or
+/// `all` by a Stop), which is suppressed. None while one of them settles.
+pub(crate) fn carries(
+    tx: &rusqlite::Transaction<'_>,
+    key: &ConversationKey,
+    withdrawn: &[String],
+    all: bool,
+    now: u64,
+) -> Result<Option<Vec<String>>, FlagError> {
+    for id in withdrawn {
+        withdraw_in(tx, key.as_str(), Some(id), now)?;
+    }
+    if all {
+        withdraw_in(tx, key.as_str(), None, now)?;
+    }
+    let events: Vec<String> = tx
+        .prepare(
+            "SELECT e.event_id FROM obligation_events e JOIN obligations o ON o.id = e.obligation
+             WHERE o.requester = ?1 AND e.receipt IS NULL ORDER BY e.emitted_at, e.rowid",
+        )?
+        .query_map(params![key.as_str()], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let mut out = Vec::new();
+    for id in events {
+        let Ok(event) = undelivered(tx, &id, Engine::Old)? else {
+            continue;
+        };
+        match admission_in(tx, &id, &event, now)? {
+            EffectAdmission::Settling => return Ok(None),
+            EffectAdmission::Withdrawn => {
+                let why = "suppressed:request withdrawn";
+                receive_in(tx, &id, &event, Engine::Old, why, now)?;
+            }
+            EffectAdmission::Admitted => out.push(id),
+            EffectAdmission::Delivered(_) => {}
+        }
+    }
+    Ok(Some(out))
+}
+
+/// The conversation has them, in the seed of its move: the receipt of what
+/// that move [`carries`], in the write that makes the move. What came for it
+/// since it began is not there, and is delivered like any other.
+pub(crate) fn seeded(
+    tx: &rusqlite::Transaction<'_>,
+    h: &crate::Handover,
+    now: u64,
+) -> Result<(), FlagError> {
+    let events: Vec<String> = tx
+        .prepare(
+            "SELECT c.value FROM history b, json_each(b.event, '$.carries') c
+             WHERE b.conversation = ?1 AND json_extract(b.event, '$.event') = 'begun'
+               AND json_extract(b.event, '$.handover') = ?2",
+        )?
+        .query_map(params![h.conversation.as_str(), h.id], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for id in events {
+        if let (_, Ok(event)) = event_in(tx, &id)? {
+            receive_in(tx, &id, &event, h.from, "in the seed of its move", now)?;
+        }
+    }
+    Ok(())
 }
 
 /// [`FlagStore::asked`], also within a write.

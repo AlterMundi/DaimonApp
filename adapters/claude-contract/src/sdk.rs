@@ -195,6 +195,10 @@ pub struct Sdk {
     /// began the turn: a message that joins it counts as the turn does,
     /// whoever wrote it, as in the old engine.
     proxy: Option<Proxy>,
+    /// The text shown and not given to Claude yet, and what pays for it, where
+    /// the proxy is one that names it. [`Sdk::give`] takes it and tells of it;
+    /// a text that is not given after all loses it at once ([`Sdk::withhold`]).
+    route: Option<(String, &'static str)>,
     human: bool,
     /// The native session took a turn: its history must exist.
     started: bool,
@@ -229,7 +233,7 @@ pub struct Sdk {
     ended_wakes: Vec<Value>,
     /// A prompt written while Claude reads what a move cut: it goes once that
     /// native turn ends, so that neither turn takes the other's words.
-    held: Option<Value>,
+    held: Option<(String, Value)>,
     /// Claude is in a turn, ours or one its background work woke.
     working: bool,
     /// The latest compaction whose hooks wait for what it lost, or were
@@ -237,6 +241,8 @@ pub struct Sdk {
     restore: Option<Restore>,
     /// Those hooks said it: the boundary that follows tells nothing new.
     hooked: bool,
+    /// It said that it compacts now.
+    compacts: bool,
     /// What Claude last said of its session (`session_state_changed`): idle,
     /// once a turn and all that follows it is over, or running, from the
     /// moment work in the background wakes it, seconds before its first word.
@@ -387,13 +393,13 @@ impl Sdk {
         self.cancels = false;
         self.background.clear();
         self.over.clear();
-        (self.restore, self.hooked) = (None, false);
+        (self.restore, self.hooked, self.compacts) = (None, false, false);
         self.agents.clear();
         self.inside.clear();
         self.ends.clear();
         self.working = false;
         (self.idles, self.woken, self.given) = (None, false, false);
-        self.held = None;
+        self.withhold_all();
         let mut extra = vec![
             "-p".into(),
             "--input-format".into(),
@@ -591,8 +597,8 @@ impl Sdk {
             pool.record();
         }
         self.last.clear();
-        let held = self.held.take();
-        if held.is_some() && self.interrupting {
+        if self.held.is_some() && self.interrupting {
+            self.withhold_all();
             self.interrupting = false;
             out.push(Native::Ended(End::Interrupted));
             return out;
@@ -600,14 +606,18 @@ impl Sdk {
         // Work outside any turn is over; a turn whose prompt has not reached
         // Claude yet does not end by it.
         out.push(Native::Ended(End::Completed));
-        if let Some(m) = held {
-            if self.proc.as_mut().is_some_and(|p| p.send(&m)) {
-                (self.unserved, self.reached) = (true, false);
-            } else {
-                out.push(Native::Gone); // the prompt went nowhere
-            }
-        }
         out
+    }
+
+    /// Gives the prompt that waited for Claude to hear what a move cut, once
+    /// it did (`woke`).
+    fn give_held(&mut self, kit: &Kit) -> Option<Native> {
+        let (text, m) = self.held.take_if(|_| self.waking.is_none())?;
+        if self.give(kit, &text, &m) {
+            (self.unserved, self.reached) = (true, false);
+            return None;
+        }
+        Some(Native::Gone) // the prompt went nowhere
     }
 
     /// The timers Claude lists as a turn ends (seen in 2.1.354). A resumed
@@ -657,7 +667,7 @@ impl Sdk {
     /// no prompt of anyone else carries it. It is written only as a
     /// committed prompt is given, which authorizes work again, just before
     /// that prompt, which waits for it.
-    fn wake_cut(&mut self) {
+    fn wake_cut(&mut self, kit: &Kit) {
         self.waking = None;
         let Some(file) = &self.cut_file else { return };
         let Ok(text) = std::fs::read_to_string(file) else {
@@ -667,7 +677,7 @@ impl Sdk {
             eprintln!("what the move cut cannot be read: {}", file.display());
             return;
         };
-        match self.write(&notification(&kept)) {
+        match self.send_user(kit, &notification(&kept), false) {
             Ok(id) => self.waking = Some(id),
             Err(e) => eprintln!("what the move cut was not told: {e}"),
         }
@@ -1109,9 +1119,10 @@ impl Sdk {
     /// sent to Claude before this, and an error means that nothing is: here
     /// the seat proxy is told of the message.
     pub fn show(&mut self, text: &str, pictures: &[Picture], steer: bool) -> Result<(), String> {
-        if let Some(proxy) = &self.proxy {
-            proxy.announce(&self.native, text, self.human)?;
-        }
+        let route = match &mut self.proxy {
+            Some(proxy) => proxy.announce(&self.native, text, self.human)?,
+            None => None,
+        };
         if !steer {
             self.pictures.clear();
         }
@@ -1126,11 +1137,47 @@ impl Sdk {
         if !blocks.is_empty() {
             self.pictures.insert(text.into(), blocks);
         }
+        self.route = route.map(|route| (text.into(), route));
         Ok(())
     }
 
-    pub fn submit(&mut self, _kit: &mut Kit, text: &str) -> Result<(), String> {
+    /// The one way a text of ours reaches Claude, whichever message carries it:
+    /// a prompt, one that joins a turn or the answer to a Stop hook. Where the
+    /// text was given, what was named to pay for it is what the health and
+    /// `/status` show from now on; where Claude does not read, it is dropped.
+    /// A text that nobody showed (what a move cut, the request to say first
+    /// what it does) was announced to no proxy, and tells nothing; nor does what
+    /// other hooks add to a turn that Claude has already. `names`
+    /// tells it from the seat of the account pool, which the health does not
+    /// show. False: Claude no longer reads.
+    fn give(&mut self, kit: &Kit, text: &str, message: &Value) -> bool {
+        let route = self.route.take_if(|(shown, _)| shown == text);
+        let given = self.proc.as_mut().is_some_and(|p| p.send(message));
+        if let Some((_, route)) = route.filter(|_| given) {
+            kit.report("seat.json", &json!({ "slot": route, "names": "route" }));
+        }
+        given
+    }
+
+    /// The text shown is not given to Claude: nothing is left of it. A prompt
+    /// that waits (`held`) is still to be given, whatever a hook or a message
+    /// of the native turn before it comes to.
+    pub fn withhold(&mut self) {
+        if self.held.is_none() {
+            self.route = None;
+        }
+    }
+
+    /// Nor is the prompt that waits.
+    fn withhold_all(&mut self) {
+        self.held = None;
+        self.withhold();
+    }
+
+    pub fn submit(&mut self, kit: &mut Kit, text: &str) -> Result<(), String> {
         self.interrupting = false;
+        // A compaction whose end nobody told was the last turn's.
+        self.compacts = false;
         self.last.clear();
         self.past.extend(self.steers.drain(..).map(|(id, _)| id));
         self.past.extend(self.answered.drain(..));
@@ -1141,24 +1188,26 @@ impl Sdk {
         // Work a move cut and Claude has not heard of is told first, now that
         // a prompt authorizes work; the prompt waits for it.
         if self.waking.is_none() && self.cut_file.as_deref().is_some_and(Path::exists) {
-            self.wake_cut();
+            self.wake_cut(kit);
         }
-        self.prompt = self.send_user(text, self.waking.is_some())?;
+        self.prompt = self.send_user(kit, text, self.waking.is_some())?;
         self.unserved = true;
         self.reached = false;
         Ok(())
     }
 
-    pub fn steer(&mut self, attempt: &AttemptId, text: &str) -> Result<(), String> {
+    pub fn steer(&mut self, kit: &Kit, attempt: &AttemptId, text: &str) -> Result<(), String> {
         if self.interrupting {
             // It would run after the Stop, as a turn of its own.
+            self.withhold();
             return Err("the turn is being stopped".into());
         }
         if !self.cancels {
             // In Claude's queue no Stop could take it back.
+            self.withhold();
             return Err("Claude does not cancel queued messages".into());
         }
-        let id = self.write(text)?;
+        let id = self.send_user(kit, text, false)?;
         self.steers.push((id, attempt.clone()));
         self.unserved = false; // the prompt alone is no longer the turn
         Ok(())
@@ -1187,14 +1236,9 @@ impl Sdk {
         Some(Native::SteerAck { attempt, answer })
     }
 
-    /// Writes a user message; its identity.
-    fn write(&mut self, text: &str) -> Result<String, String> {
-        self.send_user(text, false)
-    }
-
     /// Writes a user message, or holds it (`hold`) until the native turn
     /// that reads what a move cut ends; its identity.
-    fn send_user(&mut self, text: &str, hold: bool) -> Result<String, String> {
+    fn send_user(&mut self, kit: &Kit, text: &str, hold: bool) -> Result<String, String> {
         let id = crate::new_id();
         // It is about to run: what it said of its session before is over.
         self.idles = self.idles.map(|_| false);
@@ -1204,9 +1248,9 @@ impl Sdk {
         let m = json!({ "type": "user", "uuid": id, "message": { "role": "user", "content": content },
                         "parent_tool_use_id": null, "session_id": self.native });
         if hold && self.proc.as_mut().is_some_and(Proc::alive) {
-            self.held = Some(m);
+            self.held = Some((text.into(), m));
             Ok(id)
-        } else if self.proc.as_mut().is_some_and(|p| p.send(&m)) {
+        } else if self.give(kit, text, &m) {
             Ok(id)
         } else {
             Err("the harness does not read".into())
@@ -1227,10 +1271,8 @@ impl Sdk {
 
     /// False: Claude no longer reads.
     fn respond(&mut self, id: &Value, response: &Value) -> bool {
-        self.proc.as_mut().is_some_and(|p| {
-            p.send(&json!({ "type": "control_response",
-                "response": { "subtype": "success", "request_id": id, "response": response } }))
-        })
+        let answer = answer(id, response);
+        self.proc.as_mut().is_some_and(|p| p.send(&answer))
     }
 
     /// Its seat may be out since the turn began, or the pool cannot say. A
@@ -1262,20 +1304,23 @@ impl Sdk {
         match kit.wait_for_or_end(generation, NATIVE_END, |v| v["type"] == "result") {
             Ok(result) => {
                 // Its answer was given at the hook.
-                let _ = self.frame(&result, None);
+                let _ = self.read_frame(kit, &result, None);
                 true
             }
             Err(ended) => !ended,
         }
     }
 
-    pub fn answer_stop(&mut self, token: &str, prompt: Option<&str>) {
-        if prompt.is_some() {
-            self.last.clear(); // the continuation answers for itself
-            (self.unserved, self.reached) = (true, true);
-        }
-        let r = prompt.map_or(json!({}), |p| json!({ "decision": "block", "reason": p }));
-        self.respond(&json!(token), &r);
+    pub fn answer_stop(&mut self, kit: &Kit, token: &str, prompt: Option<&str>) {
+        let Some(prompt) = prompt else {
+            self.withhold();
+            self.respond(&json!(token), &json!({}));
+            return;
+        };
+        self.last.clear(); // the continuation answers for itself
+        (self.unserved, self.reached) = (true, true);
+        let block = json!({ "decision": "block", "reason": prompt });
+        self.give(kit, prompt, &answer(&json!(token), &block));
     }
 
     pub fn answer_tool(&mut self, token: &str, refuse: Option<&str>) {
@@ -1316,7 +1361,7 @@ impl Sdk {
         if let Some(r) = self.restore.as_mut() {
             r.came[part] = Some(id.clone());
         }
-        self.hooked = true;
+        (self.hooked, self.compacts) = (true, false);
         vec![Native::Compacted, Native::RestoreAsk(token)]
     }
 
@@ -1362,7 +1407,7 @@ impl Sdk {
         }
     }
 
-    pub fn translate(&mut self, generation: u64, v: &Value, project: Option<&str>) -> Vec<Native> {
+    pub fn translate(&mut self, kit: &Kit, generation: u64, v: &Value) -> Vec<Native> {
         if self
             .proc
             .as_ref()
@@ -1370,7 +1415,14 @@ impl Sdk {
         {
             return Vec::new();
         }
-        self.frame(v, project)
+        self.read_frame(kit, v, kit.project.as_deref())
+    }
+
+    /// A frame of Claude's current process, and what waited for it.
+    fn read_frame(&mut self, kit: &Kit, v: &Value, project: Option<&str>) -> Vec<Native> {
+        let mut out = self.frame(v, project);
+        out.extend(self.give_held(kit));
+        out
     }
 
     /// A frame of Claude's current process. `project`: what a subagent that
@@ -1456,10 +1508,24 @@ impl Sdk {
                 self.idles = Some(v["state"] == "idle");
                 self.woken &= v["state"] != "idle";
             }
+            // What Claude does while it says nothing: it compacts, asks its
+            // model, or neither. Only the first is told, and its end where
+            // no compaction came of it. A subagent's own is not the session's.
+            "system"
+                if v["subtype"] == "status"
+                    && v["parent_tool_use_id"].is_null()
+                    && v["agent_id"].is_null() =>
+            {
+                let now = v["status"] == "compacting";
+                if now != std::mem::replace(&mut self.compacts, now) {
+                    out.push(Native::Compacting(now));
+                }
+            }
             // Claude compacted its context (auto or /compact): what the
             // summary lost goes with the next prompt (#1802), unless its
             // hooks asked for it already.
             "system" if v["subtype"] == "compact_boundary" => {
+                self.compacts = false;
                 self.restore_over();
                 if !std::mem::take(&mut self.hooked) {
                     out.push(Native::Compacted);
@@ -1676,7 +1742,7 @@ impl Sdk {
         let ours = self.proc.as_ref().map(|p| p.generation == generation);
         if ours == Some(true) {
             self.proc = None;
-            (self.held, self.waking) = (None, None);
+            self.waking = None;
             return self.process_ended();
         }
         // The Claude a move cut: its background work ended with it. A newer
@@ -1694,6 +1760,7 @@ impl Sdk {
     /// ended with it, and the core is told, so no goal waits for a
     /// notification that cannot come.
     fn process_ended(&mut self) -> Vec<Native> {
+        self.withhold_all();
         self.working = false;
         let mut out = Vec::new();
         if !self.background.is_empty() {
@@ -1752,6 +1819,7 @@ impl Sdk {
     }
 
     pub fn kill(&mut self, _kit: &mut Kit) {
+        self.withhold_all();
         if let Some(mut p) = self.proc.take() {
             p.kill();
         }
@@ -1795,6 +1863,12 @@ fn context(message: &Value) -> Option<(String, u64)> {
         message["model"].as_str()?.into(),
         read + of("output_tokens"),
     ))
+}
+
+/// The answer to a request of Claude's.
+fn answer(id: &Value, response: &Value) -> Value {
+    json!({ "type": "control_response",
+            "response": { "subtype": "success", "request_id": id, "response": response } })
 }
 
 /// The context window of this model, as a result names it (`NAME[1m]` too).

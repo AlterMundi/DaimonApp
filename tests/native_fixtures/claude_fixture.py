@@ -230,11 +230,13 @@ class Harness:
         self.accepted(text)
         if self.started(d):
             return self.interrupted()
+        if d.get('compact'):
+            self.compacting(str(uuid.uuid4()) if d['compact'] == 'sub' else None)
         if d.get('compact') in ('ask', 'step', 'cut', 'back'):
             self.restore(None, d['compact'])
         elif d.get('compact') == 'sub':
             self.restore(str(uuid.uuid4()))
-        if d.get('compact') and d['compact'] not in ('sub', 'cut'):
+        if d.get('compact') and d['compact'] not in ('sub', 'cut', 'unsaid'):
             self.compacted()
         self.told_usage(d)
         marks = set()
@@ -316,6 +318,9 @@ class Harness:
         return done
 
     def work(self):
+        pass
+
+    def compacting(self, agent=None):
         pass
 
     def compacted(self):
@@ -735,6 +740,11 @@ class Sdk(Harness):
                     'owner': 'task-' + tool, 'description': SCRIPT}))
             self.tasks()
 
+    def compacting(self, agent=None):
+        # An automatic compaction says that it begins, 30 to 100 s before its end.
+        whose = {'agent_id': agent, 'parent_tool_use_id': 'toolu_' + agent} if agent else {}
+        self.emit({'type': 'system', 'subtype': 'status', 'status': 'compacting', 'session_id': self.session, **whose})
+
     def compacted(self):
         # As Claude Code 2.1 writes it after an automatic compaction.
         self.emit({'type': 'system', 'subtype': 'compact_boundary', 'session_id': self.session,
@@ -864,6 +874,16 @@ class Sdk(Harness):
                 return self.interrupted()
             mark(self.state, 'said')
             self.answer_part(self.said)
+            meant = [ev for ev in self.deferred if d.get('wake_folds') and isinstance(ev, dict) and ev.get('type') == 'user']
+            for ev in meant:  # one native turn and one result for both (seen with 2.1.354)
+                self.deferred.remove(ev)
+                text = self.is_steer(ev)
+                self.native.received('steer', text)
+                self.record('attachment', attachment={'type': 'queued_command', 'commandMode': 'prompt',
+                                                      'prompt': [{'type': 'text', 'text': text}], 'source_uuid': self.sent})
+                self.accepted(text, steer=True)
+                self.said = f'Read meanwhile: {text}'
+                self.answer_part(self.said)
         self.stop_hook(False)
         self.finished()
 

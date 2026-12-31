@@ -111,6 +111,68 @@ impl JournalEntry {
     pub fn dedup_key(&self) -> String {
         format!("journal:{}", self.seq)
     }
+
+    /// Where who sent it reads the answer: `telegram`, in the conversation
+    /// itself, or `web:` and the conversation of the app they wrote in (empty:
+    /// its general).
+    #[must_use]
+    pub fn address(&self) -> String {
+        if self.entry == EntryPoint::Telegram {
+            return "telegram".into();
+        }
+        let place = &self.payload["return"]["conversation"];
+        format!("web:{}", place.as_str().unwrap_or_default())
+    }
+
+    /// Whether it is a Stop of a person, as the engine that owns the
+    /// conversation applies it: the one rule for whoever reads the journal. A
+    /// `/stop` or `/interrupt` with arguments is a command, which is answered
+    /// and stops nothing.
+    #[must_use]
+    pub fn is_stop(&self) -> bool {
+        let p = &self.payload;
+        let bare = |name: &str, args: &str| {
+            matches!(name.to_lowercase().as_str(), "/stop" | "/interrupt") && args.trim().is_empty()
+        };
+        match (self.entry, self.kind) {
+            // Only what the Gateway recognized, and never in what a person
+            // forwards, which is quoted.
+            (EntryPoint::Telegram, _) => {
+                let c = &p["x_control"];
+                let other = p["callback_query"].is_object()
+                    || p["forwarded_origin"].is_object()
+                    || p["message"]["forum_topic_edited"].is_object();
+                !other
+                    && match c["command"].as_str() {
+                        Some(name) => bare(name, c["args"].as_str().unwrap_or_default()),
+                        None => c["stop_phrase"] == true,
+                    }
+            }
+            (_, IngressKind::Control) => p["op"] == "stop",
+            // Typed in the app, and journaled as a message by an older Gateway.
+            (EntryPoint::Web, IngressKind::Human) => {
+                p["files"].as_array().is_none_or(Vec::is_empty)
+                    && p["voice"] != true
+                    && p["text"]
+                        .as_str()
+                        .and_then(typed_command)
+                        .is_some_and(|(name, args)| bare(&name, args))
+            }
+            _ => false,
+        }
+    }
+}
+
+/// A text typed in the app read as the Gateway reads every command
+/// (`normalize_command`): its name in any case, without the bot it may name,
+/// its arguments trimmed.
+#[must_use]
+pub fn typed_command(text: &str) -> Option<(String, &str)> {
+    let text = text.trim();
+    let (name, args) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    let name = name.strip_prefix('/')?.trim_start_matches('/');
+    let name = name.split_once('@').map_or(name, |(name, _)| name);
+    Some((format!("/{}", name.to_lowercase()), args.trim()))
 }
 
 /// Where an entry point hands an ingress item.

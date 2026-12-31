@@ -56,9 +56,9 @@ pub use gateway::{
 };
 pub use handover::{Handover, Step, StopOutcome, WriterEvidence};
 pub use intent::WithdrawalIntent;
-pub use journal::{Admission, EntryPoint, IngressKind, JournalEntry};
+pub use journal::{Admission, EntryPoint, IngressKind, JournalEntry, typed_command};
 pub use obligation::{
-    Asked, EffectAdmission, OPENER, OVER_MATRIX, Obligation, ObligationEvent, Request,
+    Asked, EffectAdmission, OPENER, OVER_MATRIX, Obligation, ObligationEvent, Request, SWEPT,
     TakenConsultation, request_content,
 };
 pub use pauses::{Pause, PauseAnswer, PauseAsk, PauseCame, PauseState, writer_lock};

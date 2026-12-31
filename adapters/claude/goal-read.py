@@ -2,7 +2,8 @@
 """Read a Claude session's native goal from its local records, read-only.
 
   goal-read.py --projects CLAUDE_CONFIG_DIR/projects [--consoles CONSOLE_STATE_ROOT]
-               [--state SESSION=STATE_DIR ...] [--transcript SESSION=FILE ...] SESSION...
+               [--state SESSION=STATE_DIR ...] [--transcript SESSION=FILE ...]
+               [--earlier] SESSION...
 
 Claude Code keeps a native /goal in the session transcript: every change is
 a goal_status attachment on the main thread. A sentinel row with met=false
@@ -23,6 +24,8 @@ The output is the continuity read for 'continuity export --native-goals' and
 A session can have several transcripts there, one in each directory it went
 through: --transcript names the one to read, which whoever asks has compared
 with the others. It has to be one of them, and is checked like any.
+--earlier: the sessions are not the last one of their conversation, so no
+console has them any more: a goal with no end is `active`, paused or not.
 A session whose transcript is missing, ambiguous, not fully readable or not
 attributed to it is left out and named on stderr (exit 1): unknown, never
 "no goal". Nothing is written, no turn is started, no hook is run.
@@ -163,10 +166,10 @@ def hold_of(state_dir):
         raise Unreadable(f"own goal hold unreadable: {error}") from None
 
 
-def read(projects, session, state_dir=None, consoles=CONSOLES, chosen=None):
+def read(projects, session, state_dir=None, consoles=CONSOLES, chosen=None, earlier=False):
     path = transcript_of(projects, session, chosen)
     goal = goal_of(rows_of(path, session), session)
-    if goal is not None and goal["status"] == "active":
+    if goal is not None and goal["status"] == "active" and not earlier:
         if state_dir is not None:
             state_dir = checked_state(state_dir, session)
         else:
@@ -180,13 +183,15 @@ def read(projects, session, state_dir=None, consoles=CONSOLES, chosen=None):
 
 
 def main(argv):
-    projects, states, chosen, sessions, consoles = None, {}, {}, [], CONSOLES
+    projects, states, chosen, sessions, consoles, earlier = None, {}, {}, [], CONSOLES, False
     args = iter(argv)
     for arg in args:
         if arg == "--projects":
             projects = next(args)
         elif arg == "--consoles":
             consoles = next(args)
+        elif arg == "--earlier":
+            earlier = True
         elif arg == "--state":
             session, _, directory = next(args).partition("=")
             states[session] = directory
@@ -201,7 +206,7 @@ def main(argv):
     reads, failed = {}, {}
     for session in sessions:
         try:
-            reads[session] = read(projects, session, states.get(session), consoles, chosen.get(session))
+            reads[session] = read(projects, session, states.get(session), consoles, chosen.get(session), earlier)
         except (Unreadable, OSError) as error:
             failed[session] = str(error)
     json.dump(reads, sys.stdout, sort_keys=True)

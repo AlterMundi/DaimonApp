@@ -46,6 +46,7 @@ fn turn(n: u64, session: &str, at: u64, result: TurnResult) -> TurnView {
         finished_at: Some(Timestamp(at)),
         goal_revision: None,
         for_another: false,
+        compacting: None,
     }
 }
 

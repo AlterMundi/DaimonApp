@@ -241,7 +241,10 @@ fn ambient(read: &Value) -> serde_json::Map<String, Value> {
 /// Whether Codex's configuration defines this very server and no other of its
 /// name: every layer's definition counts, as starting a thread in an untrusted
 /// project trusts it. A definition with anything the owner's has not (a
-/// directory, tools turned off) is another one.
+/// directory, tools turned off) is another one. Not so by URL, where the
+/// owner's list selects every tool and has no field for fewer: Codex's stays
+/// with those it names, and never with others that some layer names, which
+/// the start would bring in.
 fn same(read: &Value, server: &Server) -> bool {
     let http = matches!(server.transport, Transport::Http { .. });
     let is = |theirs: &Value| {
@@ -250,6 +253,9 @@ fn same(read: &Value, server: &Server) -> bool {
             t.iter().all(|(field, v)| match field.as_str() {
                 "command" | "args" | "env" => !http,
                 "url" => http,
+                "enabled_tools" | "disabled_tools" => {
+                    v.is_null() || http && *v == read["config"]["mcp_servers"][&server.name][field]
+                }
                 "enabled" | "required" | "startup_timeout_sec" | "tool_timeout_sec" => true,
                 "environment_id" => v.is_null() || v == "local",
                 _ => v.is_null(),
@@ -832,6 +838,9 @@ impl Codex {
             }
             "item/started" => {
                 let item = &p["item"];
+                if item["type"] == "contextCompaction" {
+                    out.push(Native::Compacting(true));
+                }
                 let tool = !matches!(
                     item["type"].as_str(),
                     Some(
@@ -1011,6 +1020,10 @@ impl Codex {
                             json!({ "enabled": true, "default_tools_approval_mode": "approve" }),
                         );
                         offer.leave_to_harness(&s.name);
+                        let theirs = &read["config"]["mcp_servers"][&s.name];
+                        for field in ["enabled_tools", "disabled_tools"] {
+                            offer.kept_with(&s.name, field, &theirs[field]);
+                        }
                     } else if selected {
                         // Merged, the two would mix their commands and
                         // variables: the owner's is left out, and said, so
@@ -1759,6 +1772,23 @@ mod tests {
         };
         let theirs = json!({ "url": "https://docs.example/mcp" });
         assert!(same(&read(&theirs, &theirs), &docs));
+        // With the tools that Codex's own configuration leaves it.
+        for field in ["enabled_tools", "disabled_tools"] {
+            let mut fewer = theirs.clone();
+            fewer[field] = json!(["t"]);
+            assert!(same(&read(&fewer, &fewer), &docs), "{field}");
+            assert!(
+                same(&read(&fewer, &theirs), &docs),
+                "a layer without {field}"
+            );
+            let mut more = theirs.clone();
+            more[field] = json!(["t", "u"]);
+            assert!(!same(&read(&fewer, &more), &docs), "a layer's {field}");
+            assert!(
+                !same(&read(&theirs, &more), &docs),
+                "only a layer's {field}"
+            );
+        }
         for (field, value) in [
             ("url", json!("https://other.example/mcp")),
             ("bearer_token_env_var", json!("T")),
@@ -2091,6 +2121,29 @@ mod tests {
             "{told:?}"
         );
         assert!(c.running().is_empty());
+    }
+
+    /// Codex says that a compaction began and that it ended, each as an item;
+    /// a subagent's own is not the session's.
+    #[test]
+    fn that_it_compacts_is_told_as_it_begins() {
+        let mut c = Codex {
+            thread: "root".into(),
+            ..Codex::default()
+        };
+        let mut told = |thread: &str, method: &str| -> Vec<String> {
+            let item = json!({ "type": "contextCompaction", "id": "c1" });
+            let out = c.frame(&note(
+                thread,
+                method,
+                json!({ "turnId": "t1", "item": item }),
+            ));
+            let all = out.iter().map(|n| format!("{n:?}"));
+            all.filter(|n| n.starts_with("Compact")).collect()
+        };
+        assert!(told("sub", "item/started").is_empty());
+        assert_eq!(told("root", "item/started"), ["Compacting(true)"]);
+        assert_eq!(told("root", "item/completed"), ["Compacted"]);
     }
 
     /// The account's notifications name no thread, and a notification before

@@ -86,7 +86,7 @@ def install(app,config,provider,authorize,origins,mission_host=None):
     async def voices(request:Request):
         from .voice_studio import configured_profiles,LIVE_MODELS
         value=await call(request,store.voice_snapshot)
-        profiles=configured_profiles(config)
+        profiles=configured_profiles(config, local_fallback=getattr(app.state, 'configured_local_profiles', None))
         return {**value,'profiles':profiles,'profile_source':'receiving_configuration','compatible_models':list(LIVE_MODELS),
                 'audition_available':previews.available(await owner(request)),'selection_scope':'next_logical_conversation',
                 'message':None if profiles else 'OpenAI voice is not configured for this account.'}
@@ -102,7 +102,7 @@ def install(app,config,provider,authorize,origins,mission_host=None):
         try:body=json.loads(raw)
         except ValueError:raise HTTPException(400,'Select one voice action') from None
         if not isinstance(body,dict):raise HTTPException(400,'Select one voice action')
-        profiles=configured_profiles(config)
+        profiles=configured_profiles(config, local_fallback=getattr(app.state, 'configured_local_profiles', None))
         if body.get('action')=='save' and set(body) in ({'action','id','profile','delivery','parentId','generation'},
                                                      {'action','id','profile','delivery','parentId','generation','name'}):
             if body['profile'] not in profiles:raise HTTPException(400,'Voice is not configured for this service')

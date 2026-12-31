@@ -14,15 +14,19 @@
 })(typeof window !== "undefined" ? window : globalThis, ({ status: standing, UNDER_WAY }) => {
   const SCHEMA = "daimon.gateway-stream/v1";
   const PAGE = 256;
-  // The stream keeps at most 4000 characters of an event's text. The history
-  // the page can read has the rest; of what the new core wrote, event.text has it.
+  // An event brings all its words and says how many they are (doc.chars). One
+  // of a store that an earlier release wrote may have only the first 4000: the
+  // history the page can read has the rest; of an original, and of what the
+  // new core wrote, event.text has it.
   const TEXT_BOUND = 4000;
   // Characters, not the UTF-16 units of length: an emoji is one.
   const full = (text) => typeof text === "string" && text.length >= TEXT_BOUND && Array.from(text).length >= TEXT_BOUND;
   // What Gateway shows in a conversation on its own: a status of an original, or
   // what the new core says to one with no native thread to carry it.
   const noticed = (event) => event.source === "audit_log" && event.kind === "reply" && event.doc?.kind === "original_notice";
-  const rest = ({ source, text, doc }) => (source.startsWith("core_") || source === "audit_log"
+  const rest = ({ source, text, doc }) => (Number.isSafeInteger(doc?.chars)
+    ? (doc.cut === true ? { more: false, cut: true } : { more: false })
+    : source.startsWith("core_") || source === "audit_log"
     ? (doc?.cut === true || full(text) ? { more: false, cut: true } : { more: false }) : { more: full(text) });
   // The files that an event names (doc.files); file.read has their bytes.
   const FILES = 32;
@@ -30,6 +34,14 @@
     const files = (Array.isArray(doc?.files) ? doc.files : []).filter((file) => file && typeof file.name === "string" && file.name &&
       /^[a-f0-9]{64}$/.test(file.sha256) && Number.isSafeInteger(file.bytes) && file.bytes >= 0).slice(0, FILES);
     return files.length ? { files: files.map(({ name, media_type, bytes, sha256 }) => ({ name, media_type, bytes, sha256 })) } : {};
+  }
+  // Where the person wrote an original, as the Gateway names it (doc.client);
+  // what came from Telegram is known by its channel.
+  const CLIENTS = { telegram: "Telegram", daimonapp: "DaimonApp", "daimonapp-web": "DaimonApp web", holodeck: "Holodeck" };
+  function clientOf({ doc }) {
+    if (doc?.role !== "human") return {};
+    const surface = doc.client?.surface ?? (String(doc.channel).startsWith("telegram:") ? "telegram" : undefined);
+    return Object.hasOwn(CLIENTS, surface) ? { client: CLIENTS[surface] } : {};
   }
   // How often instructions that can still change are read again, and how many.
   const CHECK_MS = 30000, CHECKED = 128;
@@ -98,7 +110,7 @@
   async function whole(api, item) {
     const page = await api(adapter()?.text ? adapter().text(item.seq) : `gateway/v1/stream/${item.seq}/text`);
     if (page?.schema !== SCHEMA || page.seq !== item.seq || typeof page.text !== "string") throw unavailable("Message unavailable");
-    return item.role === "assistant" ? visibleAnswer(page.text) : page.text;
+    return item.role === "assistant" && !item.sent ? visibleAnswer(page.text) : page.text;
   }
   // What a cut message shows below its text: that it is cut, and the button that
   // reads the rest. read() is that whole text, for whoever else needs it.
@@ -175,10 +187,10 @@
       const text = typeof event.text === "string" ? event.text : "";
       const files = filesOf(event);
       // Said by voice in the app: its words come with a later phase of it.
-      const heard = !text.trim() && !files.files;
-      if (heard && !(event.source === "conversation_inputs" && d.voice === true)) continue;
+      const heard = !text.trim() && event.source === "conversation_inputs" && d.voice === true;
+      if (!text.trim() && !files.files && !heard) continue;
       const item = { id: "stream:" + event.seq, seq: event.seq, stream: true, source: event.source, kind: "message",
-        role: "user", text, timestamp: event.at, ...rest(event), ...files };
+        role: "user", text, timestamp: event.at, ...clientOf(event), ...rest(event), ...files };
       if (heard) unheard.add(item);
       // The new core records each original's own answered status: it alone
       // completes it (daimon-entry app_stream).
@@ -254,14 +266,16 @@
       if (event.kind !== "reply" || d.internal === true) continue;
       // A selected portable report repeats the result reply it publishes.
       if (event.source === "topic_publications" && d.kind === "portable_report" && results.has(key(d.source))) continue;
-      const files = filesOf(event), said = visibleAnswer(event.text);
+      // What it sent over Matrix is no answer of a model: its words are all of its message.
+      const files = filesOf(event), said = d.sent === "matrix" ? String(event.text ?? "") : visibleAnswer(event.text);
       // A file that the daimon sends has its name as its text: the file says it.
       const text = (d.kind === "file" || d.kind === "original_notice") && files.files?.some((file) => file.name === said.trim()) ? "" : said;
       if (!text.trim() && !files.files) continue;
       const item = { id: "stream:" + event.seq, seq: event.seq, stream: true, source: event.source, kind: "message",
         role: "assistant", text, timestamp: event.at, ...rest(event), ...files };
       // What the daimon said in the new core is heard from its own event.
-      if (text.trim() && (event.source === "core_deliveries" ? d.kind === "answer" || d.kind === "progress" : noticed(event))) item.spoken = true;
+      // Not what it said for another conversation, for another being or on its own rounds.
+      if (text.trim() && !d.asked_by && (event.source === "core_deliveries" ? d.kind === "answer" || d.kind === "progress" : noticed(event))) item.spoken = true;
       const turn = key(d.local_turn);
       // A core notice (a quota refusal, a stop) answers nothing: only an
       // answer completes its turn's originals.
@@ -272,6 +286,8 @@
       // The item under which Gateway presents this same delivery, if it does.
       if (event.source === "core_deliveries" && d.conversation && d.delivery) item.native_item = `newcore:${d.conversation}:${d.delivery}`;
       if (d.console === true) item.console = true;
+      // What the daimon sent over Matrix, as its echo says: no answer here. To whom, its words say.
+      if (d.sent === "matrix") item.sent = true;
       if (TURN_REPLIES.has(event.source)) {
         item.turn_reply = true;
         if (typeof d.item === "string" && d.item) item.result_item = d.item;

@@ -5,7 +5,9 @@ mod common;
 
 use common::{Sim, c, caps, config, human};
 use daimon_core::contract::{AdapterEvent, Capabilities, ContinuationDecision, Request};
-use daimon_core::ids::{RequestId, SessionId};
+use daimon_core::engine::ConversationBundle;
+use daimon_core::ids::{RequestId, SessionId, Timestamp};
+use daimon_core::model::StopRecord;
 use daimon_core::{CoreError, Store};
 
 fn halts() -> Capabilities {
@@ -445,4 +447,80 @@ fn the_goal_of_a_stop_during_such_a_turn_is_resumed_once() {
     let turn = s.take_core_continuation(&sid).expect("it goes on");
     assert!(s.take_core_continuation(&sid).is_none(), "once");
     s.complete(&sid, &turn, "two");
+}
+
+/// The Stop that a conversation moved here with waits in its journal too. It
+/// is given while the worker that just started was not asked yet, and nobody
+/// is told anything of it; one given here is answered as ever.
+#[test]
+fn a_stop_that_it_moved_here_with_is_not_said_while_its_worker_starts() {
+    let (mut s, _) = idle(halts());
+    let t = s.t();
+    let ConversationBundle {
+        conversation,
+        mut docs,
+        ..
+    } = s.core.export_conversation(&c("c1")).unwrap();
+    docs.get_mut("conversation").unwrap().get_mut("c1").unwrap()["stop"] =
+        serde_json::to_value(StopRecord::settled(human(), t)).unwrap();
+    let mut s = Sim::with(config(), Store::memory().unwrap(), halts());
+    let bundle = ConversationBundle::new(conversation, docs);
+    s.core.import_conversation(t, &bundle).unwrap();
+    s.core.activate_conversation(t, &c("c1"), "test").unwrap();
+    s.advance(t.0);
+    s.say_taken("c1", "before the Stop", Timestamp(t.0 - 1));
+    let sid = s.core.observe().conversations[0].session.clone().unwrap();
+    s.boot(&sid);
+    assert!(!s.core.stop_confirmed(&c("c1")), "it was not asked yet");
+    assert!(s.core.stopped_with(&c("c1"), t));
+    let now = s.t();
+    s.core.stop_moved(now, &c("c1"), &human()).unwrap();
+    s.drain();
+    halted(&mut s, &sid, None, &[]);
+    assert!(s.core.stop_confirmed(&c("c1")) && s.core.stopped_with(&c("c1"), t));
+    assert!(told(&s).is_empty(), "{:?}", told(&s));
+    // Resumed, and stopped here.
+    resume(&mut s).unwrap();
+    let now = s.t();
+    let carried = Some(daimon_core::model::AuthorEvidence::Carried);
+    (s.core.stop_from(now, &c("c1"), &human(), carried)).unwrap();
+    assert!(!s.core.stopped_with(&c("c1"), t));
+}
+
+/// One that whoever moved it left closed was stopped by nobody: its person
+/// reads how it opens at what they write, once for all that waits, and nothing
+/// runs until they open it.
+#[test]
+fn a_conversation_kept_closed_says_how_it_opens() {
+    let (mut s, _) = idle(halts());
+    let t = s.t();
+    let ConversationBundle {
+        conversation,
+        mut docs,
+        ..
+    } = s.core.export_conversation(&c("c1")).unwrap();
+    let stop = StopRecord::keeps_closed("sweep", t);
+    docs.get_mut("conversation").unwrap().get_mut("c1").unwrap()["stop"] =
+        serde_json::to_value(stop).unwrap();
+    let mut s = Sim::with(config(), Store::memory().unwrap(), halts());
+    let bundle = ConversationBundle::new(conversation, docs);
+    s.core.import_conversation(t, &bundle).unwrap();
+    s.core.activate_conversation(t, &c("c1"), "test").unwrap();
+    s.advance(t.0); // this host's clock is past that one's
+    let shut = |s: &Sim| {
+        let all = s.obs().deliveries.into_iter();
+        all.filter(|d| d.text.contains("kept closed")).count()
+    };
+    assert_eq!((shut(&s), told(&s).len()), (0, 0));
+    // What waited when it moved says nothing now, and hides nothing later.
+    s.say_taken("c1", "before", Timestamp(t.0 - 1));
+    assert_eq!((shut(&s), told(&s).len()), (0, 0));
+    s.say("c1", "one");
+    s.say("c1", "two");
+    s.drain();
+    assert_eq!((shut(&s), told(&s).len()), (1, 0));
+    assert!(s.obs().turns.iter().all(|t| t.result.is_some()));
+    resume(&mut s).unwrap();
+    s.say("c1", "three");
+    assert_eq!(shut(&s), 1);
 }

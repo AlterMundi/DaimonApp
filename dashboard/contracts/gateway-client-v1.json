@@ -158,6 +158,14 @@
     "failure": {
       "description": "The body of an answer that is not a success.",
       "properties": {
+        "backup_available": {
+          "description": "Of `speech.read`: another voice can read it, if the person asks for it.",
+          "type": "boolean"
+        },
+        "backup_provider": {
+          "description": "Which one: the `speech_provider` to ask for.",
+          "type": "string"
+        },
         "code": {
           "description": "A word for the client. `not_submitted`: the Gateway refused the original.",
           "type": "string"
@@ -844,7 +852,7 @@
                 "type": "string"
               },
               "doc": {
-                "description": "What the source says of the event: its links and facts. Additive: files\nnames what came with it; `file.read` gives the bytes while they are kept.\ncut says that text is only the beginning, and chars how many characters\nthe whole has; `event.text` gives it.",
+                "description": "What the source says of the event: its links and facts. Additive: files\nnames what came with it; `file.read` gives the bytes while they are kept.\nchars says how many characters a long text has. cut, of an earlier\nrelease, says that text is only the beginning, and `event.text` gives the\nwhole; `only_start` says that the beginning is all that is kept.",
                 "properties": {
                   "chars": {
                     "description": "How many characters the whole text has.",
@@ -891,6 +899,11 @@
                       "type": "object"
                     },
                     "type": "array"
+                  },
+                  "only_start": {
+                    "const": true,
+                    "description": "Only the beginning of the text is kept: there is no more to ask for.",
+                    "type": "boolean"
                   }
                 },
                 "type": [
@@ -930,8 +943,7 @@
                 "type": "string"
               },
               "text": {
-                "description": "Its text, cut at 4000 characters.",
-                "maxLength": 4000,
+                "description": "All its words. Whoever draws it shortens what it does not show at once.",
                 "type": [
                   "string",
                   "null"

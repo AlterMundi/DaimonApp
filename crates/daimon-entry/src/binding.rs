@@ -256,7 +256,7 @@ pub(crate) fn watch(
         let (home, reports) = (home.clone(), reports.clone());
         let done = call(handle, move |core, now| {
             if stale {
-                core.restart_at_rest(now, &conv)?;
+                core.restart_unasked(now, &conv)?;
             }
             let told = core.told_state(TOLD)?;
             let wrote = |since: u64| {

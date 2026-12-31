@@ -14,7 +14,10 @@ This script only gathers what the binary cannot know, read only:
   and the topic's own console profile), against the list of the entry: with one
   that the entry's list lacks, `mcp_servers` is not set, and the server is named.
   A topic that only the echo of the deploy canary ever answered had none, and
-  needs no list: the command of its harness's slot says so, not a name;
+  needs no list: the command of its harness's slot says so, not a name. They
+  are those that the harness of the entry has for the topic today: it opens
+  there. What it had in another harness it does not have today either, so the
+  move does not take it: it is named (`elsewhere`), and not asked for;
 - whether the old engine ever gave it a Home publisher (`home_publisher`), from
   that same configuration and its grants, also expired ones: one it never had is
   not lost, so `mcp:home` is then set without one in the entry. What cannot be
@@ -361,14 +364,16 @@ def only_echo(db, config, chat, topic):
         and all(echo(h, scope) or status == 'failed' and not said for h, scope, status, said in ran)
 
 
-def old_servers(db, gateway, consoles, chat, topic):
+def old_servers(db, gateway, consoles, chat, topic, harness=None):
     """The names of the MCP servers the old engine gives a topic, from the
-    configuration its workers read. No command, path or credential is kept."""
-    names = recorded(db, chat, topic)
+    configuration its workers read. No command, path or credential is kept.
+    `harness`: in that one, whether or not it ever ran there."""
+    names = {harness} if harness else recorded(db, chat, topic)
     if not names:
         return set()  # It ran nothing there.
     config, out = tomllib.loads(pathlib.Path(gateway).read_text()), set()
-    if only_echo(db, config, chat, topic):
+    # The entry of one that only the echo answered is of no harness that starts servers.
+    if harness not in FAMILIES and only_echo(db, config, chat, topic):
         return out
     scopes = db.execute(f'SELECT DISTINCT execution_harness, execution_native_scope FROM turns WHERE session_id IN {S}', {'chat': chat, 'topic': topic}).fetchall()
     # A turn that does not say its harness is of before there was another one.
@@ -396,7 +401,7 @@ def old_servers(db, gateway, consoles, chat, topic):
             continue
         command = worker['worker_command']
         owner = json.loads(pathlib.Path(command[command.index('--profile') + 1]).read_text())
-        for (session,) in db.execute(f'SELECT id FROM sessions WHERE id IN {S}', {'chat': chat, 'topic': topic}).fetchall():
+        for (session,) in db.execute(f'SELECT id FROM sessions WHERE id IN {S}', {'chat': chat, 'topic': topic}).fetchall() or [(None,)]:
             selected = json.loads(pathlib.Path(consoles).read_text()).get(str(session)) \
                 if family == 'claude' and pathlib.Path(consoles).is_file() else None
             profile = json.loads(pathlib.Path(selected).read_text()) if isinstance(selected, str) else owner
@@ -409,6 +414,21 @@ def old_servers(db, gateway, consoles, chat, topic):
                 out.add('hmk (writing)')
             if granted(owner.get('homePublisher') if profile is owner else None, session):
                 out.add('home_publisher')
+    return out
+
+
+def elsewhere(db, gateway, consoles, chat, topic, used):
+    """{harness: the servers that a topic had in it}, for each one of its turns or its choices.
+    `used`: those its Claude sessions called. They are only named, so one that cannot be read holds nothing."""
+    ran = {h for (h,) in db.execute(f'SELECT DISTINCT execution_harness FROM turns WHERE session_id IN {S}', {'chat': chat, 'topic': topic})}
+    out = {}
+    for family in sorted({FAMILIES.get(h or 'codex', h or 'codex') for h in ran | recorded(db, chat, topic)}):
+        try:
+            out[family] = old_servers(db, gateway, consoles, chat, topic, family)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError):
+            out[family] = {f'{UNKNOWN}the configuration of {family}'}
+        if family == 'claude':
+            out[family] |= used
     return out
 
 
@@ -860,28 +880,37 @@ def make(key, entry, store, gateway, wanted, record, given=(), now=None, replace
     human = int(entry['human'])
     terms = {part for r in wanted['rows'] for u in r['used'] for part in u.split('+')} - {'always', 'none'}
     terms |= {f'surface:{s}' for r in wanted['rows'] for s in r['surfaces'] if s not in ('telegram', 'daimon', 'owner')}
+    born = given_to in ('birth', 'common')
+    # It has today what the harness of its entry gives it, and one that is born had nothing. Of one that it takes over nobody
+    # says here where it goes on: everything that it had counts, and a transcript does not say of which of the two it is.
+    harness = entry['conversation']['harness']
+    family = FAMILIES.get(harness, harness)
+    of_claude = family == 'claude' or len(measured) > 1
     # A topic uses a server that the old engine gives it, not one it never had.
     servers = {t for t in terms if t.startswith('mcp:')}
     with contextlib.closing(open_store(store)) as db:
         found = [evidence(db, terms - servers, entry if place == measured[0] else None, human, *place) for place in measured]
         # Declared for a topic, or used by its session: it must have it. The rest
         # a session was offered (its account's connectors, a plugin's) is only named.
-        had, seen_there, refused, from_logs, unread, gave, unknown = set(), {}, {}, {}, set(), set(), set()
+        had, used, seen_there, refused, from_logs, unread, gave, unknown = set(), set(), {}, {}, {}, set(), set(), set()
         for place in measured:
             for kept, new in zip((gave, unknown), old_publisher(db, gateway, consoles, *place), strict=True):
                 kept |= set(new)
-            had |= old_servers(db, gateway, consoles, *place)
-            for harness, what in not_read(db, sessions, *place):
+            if place != measured[0]:
+                had |= old_servers(db, gateway, consoles, *place)
+            elif not born:
+                had |= old_servers(db, gateway, consoles, *place, harness)
+            for whose, what in not_read(db, sessions, *place):
                 session = what.removeprefix('the claude session ')
                 logged = logged_servers(db, session, *place, {*listed(entry), *RENAMED, *FIELDS.values()}, mcp_logs) if session != what else None
                 if logged is None:
-                    unread.add((harness, what))
+                    unread.add((whose, what))
                 else:
                     from_logs[session] = sorted(logged)
-                    had |= logged
+                    used |= logged
         # Only its own transcript tells what a Claude session used beyond its
         # configuration: one not read may have used any server.
-        had |= {f'{UNKNOWN}{what}, not given with --session' for harness, what in unread if harness == 'claude'}
+        used |= {f'{UNKNOWN}{what}, not given with --session' for whose, what in unread if whose == 'claude'}
         signs, own_tools = {}, {}
         for path in sessions:
             for total, new in zip((seen_there, refused, signs, own_tools), session_servers(path), strict=True):
@@ -890,20 +919,24 @@ def make(key, entry, store, gateway, wanted, record, given=(), now=None, replace
         for n, calls in signs.items():  # with a tool of its own in any of its sessions, such a call is one more of them
             to = seen_there if own_tools.get(n) else refused
             to[n] = to.get(n, 0) + calls
-        had |= {n for n, calls in seen_there.items() if calls and n != 'daimon'}
+        used |= {n for n, calls in seen_there.items() if calls and n != 'daimon'}
+        had |= used if of_claude else set()
         missing = lost(had, listed(entry))
+        before = {} if born else elsewhere(db, gateway, consoles, chat, topic, used)
+        before = {h: left for h, names in before.items() if (left := lost(names - had, listed(entry)))}
         # The echo of the deploys had no server, and needs no list.
         config = tomllib.loads(pathlib.Path(gateway).read_text())
         echo = all(only_echo(db, config, *place) for place in measured)
-        gave |= {f'its server {n}' for n in had if publishes(n) and not n.startswith(UNKNOWN)}
-        unknown |= {n.removeprefix(UNKNOWN) for n in had if n.startswith(UNKNOWN)}
+        # Whether it ever had one, in any harness.
+        gave |= {f'its server {n}' for n in had | used if publishes(n) and not n.startswith(UNKNOWN)}
+        unknown |= {n.removeprefix(UNKNOWN) for n in had | used if n.startswith(UNKNOWN)}
         publisher = 'had' if gave else 'unknown' if unknown else 'never'
         # In the words of the row (tg-topic-conversation): asked of a topic that is born, and of one
         # that has created topics; a count that cannot be read is not 0. One that only moves has its
         # entry before it is given to the new core, by whoever moves it.
         if not isinstance((new_topics or {}).get('on'), bool):
             raise ValueError('the flag store of the entry does not say whether new topics open by themselves')
-        born, created = given_to in ('birth', 'common'), topics_created(db, human, measured)
+        created = topics_created(db, human, measured)
         door = {**new_topics, 'asked': born or created['count'] != 0, 'born': born, 'topics_created': created}
         let_go, told = words(given, db, human, chat, answers)
         found.append({t: sum(t[4:] in n or n.startswith(UNKNOWN) for n in had) for t in servers})
@@ -923,6 +956,8 @@ def make(key, entry, store, gateway, wanted, record, given=(), now=None, replace
             # The switch of a topic that opens by itself, as this host has it now, and whether this one uses it.
             'new_topic_door': door,
             'mcp_servers': {'echo': echo, 'old': sorted(had), 'new': sorted(listed(entry)), 'lost': missing,
+                            # What it had in another harness than its entry's, which has it not: named, and not asked for.
+                            'elsewhere': before,
                             'sessions_not_read': sorted(what for _, what in unread),
                             # Its transcript is not here: what Claude's own logs of its servers name for it, called or not.
                             'from_mcp_logs': from_logs,
@@ -995,6 +1030,8 @@ def main():
         if lacks := [n for n in servers['lost'] if n not in unknown]:
             print(f'{a.key} loses MCP servers that the old engine gives it: {", ".join(lacks)}. Add them to'
                   " the entry's adapter.mcp_servers, or the person lets go of mcp-per-topic", file=sys.stderr)
+        for harness, names in servers['elsewhere'].items():
+            print(f"{a.key} had these in {harness}, and the harness of its entry does not have them today, so this move does not take them: {', '.join(names)}", file=sys.stderr)
         if unknown:
             print(f'{a.key} may lose MCP servers this cannot read, so mcp_servers is not set: {"; ".join(unknown)}', file=sys.stderr)
         door = report['new_topic_door']

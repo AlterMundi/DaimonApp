@@ -67,6 +67,9 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS owners(conversation TEXT PRIMAR
      CREATE TABLE IF NOT EXISTS requests(requester TEXT NOT NULL, consultation TEXT NOT NULL, body TEXT NOT NULL,
         state TEXT NOT NULL, obligation TEXT, reason TEXT, receipt TEXT, at INTEGER NOT NULL,
         PRIMARY KEY(requester, consultation));
+     CREATE TABLE IF NOT EXISTS told(seq INTEGER PRIMARY KEY, conversation TEXT NOT NULL, entry TEXT NOT NULL,
+        kind TEXT NOT NULL, dedup TEXT NOT NULL, payload TEXT NOT NULL, at INTEGER NOT NULL,
+        address TEXT NOT NULL, closed_at INTEGER NOT NULL, UNIQUE(conversation, dedup));
      CREATE INDEX IF NOT EXISTS requests_by_state ON requests(state, at);
      CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY, name TEXT NOT NULL, at INTEGER NOT NULL);";
 
@@ -251,7 +254,7 @@ fn kept_in(conn: &Connection, key: &str) -> Result<Option<Value>, FlagError> {
 }
 
 /// Whether the old engine is switched off here ([`FlagStore::old_engine_off`]).
-fn off_in(conn: &Connection) -> Result<bool, FlagError> {
+pub(crate) fn off_in(conn: &Connection) -> Result<bool, FlagError> {
     Ok(kept_in(conn, "old_engine_off")? == Some(Value::Bool(true)))
 }
 
@@ -456,7 +459,7 @@ fn held_in(conn: &Connection, human: i64) -> Result<Vec<Held>, FlagError> {
     let mut stopped = std::collections::BTreeSet::new();
     for e in waiting {
         let key = e.conversation.as_str();
-        if stops(&e) {
+        if e.is_stop() {
             out.remove(key);
             stopped.insert(key.to_owned());
         } else if says(&e, human) {
@@ -537,14 +540,45 @@ fn withdrawn_in(conn: &Connection, h: &Handover) -> Result<bool, FlagError> {
     Ok(!waits.iter().any(|a| ids.iter().any(|i| i["id"] == *a.id)))
 }
 
-/// Whether an item is a Stop of a person.
-fn stops(e: &JournalEntry) -> bool {
+/// Whether an item is only a name or an icon that the topic got: no engine
+/// answers it.
+fn renames(e: &JournalEntry) -> bool {
+    e.entry == EntryPoint::Telegram
+        && ["forum_topic_created", "forum_topic_edited"]
+            .iter()
+            .any(|k| e.payload["message"][k].is_object())
+}
+
+/// Whether nobody is answered anything when a conversation that is stopped
+/// takes this item: words and returns wait there, and a command does not.
+fn quiet(e: &JournalEntry) -> bool {
     let p = &e.payload;
-    let c = &p["x_control"];
-    p["op"] == "stop"
-        || c["stop_phrase"] == true
-        || matches!(c["command"].as_str(), Some("/stop" | "/interrupt"))
-            && c["args"].as_str().is_none_or(|a| a.trim() != "status")
+    let typed = p["text"]
+        .as_str()
+        .is_some_and(|t| t.trim().starts_with('/'));
+    let command = typed || p["x_control"]["command"].is_string();
+    e.is_stop() || renames(e) || e.kind != IngressKind::Control && !command
+}
+
+/// The Stop that keeps a conversation that sleeps closed, among what `waits`
+/// in its journal: the last one, with nothing there that is answered also
+/// while it is stopped, a `/resume` the first.
+fn stands(waits: &[JournalEntry]) -> Option<&JournalEntry> {
+    let last = waits.iter().rfind(|e| e.is_stop())?;
+    waits.iter().all(quiet).then_some(last)
+}
+
+/// What waits in the journal of one that sleeps, the oldest first.
+fn waits_asleep(conn: &Connection, key: &ConversationKey) -> Result<Vec<JournalEntry>, FlagError> {
+    entries(
+        conn,
+        &format!(
+            "SELECT {ENTRY_COLUMNS} FROM journal j WHERE conversation = ?1 AND applied = 0
+               AND (taken_by IS NOT NULL OR seq > COALESCE((SELECT position FROM cursors c
+                    WHERE c.conversation = j.conversation AND c.engine = 'old'), 0)) ORDER BY seq"
+        ),
+        &[&key.as_str()],
+    )
 }
 
 /// Whether an item takes a Stop back.
@@ -587,6 +621,57 @@ fn says(e: &JournalEntry, human: i64) -> bool {
     }
 }
 
+/// What this person sent to one that sleeps, by whatever way, and nobody took:
+/// words, files, commands, a Stop, a pressed button. Not a name or an icon that
+/// they gave the topic, nor what a conversation asks.
+fn untold_in(
+    conn: &Connection,
+    key: &ConversationKey,
+    human: i64,
+) -> Result<Vec<JournalEntry>, FlagError> {
+    let mut waits = entries(
+        conn,
+        &format!(
+            "SELECT {ENTRY_COLUMNS} FROM journal j WHERE conversation = ?1 AND applied = 0 AND taken_by IS NULL
+               AND seq > COALESCE((SELECT position FROM cursors c
+                    WHERE c.conversation = j.conversation AND c.engine = 'old'), 0) ORDER BY seq"
+        ),
+        &[&key.as_str()],
+    )?;
+    waits.retain(|e| sent(e, human));
+    Ok(waits)
+}
+
+/// Whether this person sent it and waits for an answer.
+fn sent(e: &JournalEntry, human: i64) -> bool {
+    let p = &e.payload;
+    match e.entry {
+        EntryPoint::Telegram if p["callback_query"].is_object() => {
+            p["callback_query"]["from"]["id"].as_i64() == Some(human)
+        }
+        EntryPoint::Telegram => {
+            says(e, human)
+                || p["message"]["sticker"].is_object()
+                    && p["message"]["from"]["id"].as_i64() == Some(human)
+        }
+        EntryPoint::Web | EntryPoint::SessionRequest => {
+            p["author"].as_i64() == Some(human) && p["obligation"].is_null()
+        }
+        _ => false,
+    }
+}
+
+/// How long what was closed is kept: longer than Telegram or the app sends the
+/// same thing again.
+const TOLD_KEPT_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
+
+fn forget_told(tx: &Transaction<'_>, now: u64, keep_ms: u64) -> Result<usize, FlagError> {
+    Ok(tx.execute(
+        "DELETE FROM told WHERE closed_at < ?1",
+        params![i(now.saturating_sub(keep_ms))],
+    )?)
+}
+
 fn forget_moves(tx: &Transaction<'_>) -> Result<(), FlagError> {
     tx.execute(
         "DELETE FROM meta WHERE substr(key, 1, ?1) = ?2",
@@ -605,7 +690,7 @@ fn begin_in(
     now: u64,
     lease_ms: u64,
     accepted: Option<&Accepted>,
-    (by, cause): (&str, Option<&Held>),
+    (by, cause, carries): (&str, Option<&Held>, &[String]),
 ) -> Result<Handover, FlagError> {
     let n: i64 = tx.query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))?;
     let h = Handover {
@@ -622,13 +707,12 @@ fn begin_in(
         started_at: now,
     };
     put_handover(tx, &h)?;
-    record(
-        tx,
-        key,
-        now,
-        &json!({"handover": h.id, "event": "begun", "from": h.from.as_str(), "to": to.as_str(),
-                "revision": owner.revision, "acceptance": accepted, "by": by, "cause": cause}),
-    )?;
+    let mut begun = json!({"handover": h.id, "event": "begun", "from": h.from.as_str(), "to": to.as_str(),
+        "revision": owner.revision, "acceptance": accepted, "by": by, "cause": cause});
+    if !carries.is_empty() {
+        begun["carries"] = json!(carries);
+    }
+    record(tx, key, now, &begun)?;
     Ok(h)
 }
 
@@ -1294,6 +1378,7 @@ impl FlagStore {
         let recorded: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM owners WHERE conversation = ?1)
                      OR EXISTS(SELECT 1 FROM journal WHERE conversation = ?1)
+                     OR EXISTS(SELECT 1 FROM told WHERE conversation = ?1)
                      OR EXISTS(SELECT 1 FROM handovers WHERE conversation = ?1)",
             params![key.as_str()],
             |r| r.get(0),
@@ -1346,6 +1431,7 @@ impl FlagStore {
         let touched: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM owners WHERE conversation = ?1)
                      OR EXISTS(SELECT 1 FROM history WHERE conversation = ?1)
+                     OR EXISTS(SELECT 1 FROM told WHERE conversation = ?1)
                      OR EXISTS(SELECT 1 FROM journal WHERE conversation = ?1
                                AND (taken_by IS NOT NULL OR applied <> 0))",
             params![key.as_str()],
@@ -1620,6 +1706,22 @@ fn admit_in(
             handover,
         });
     }
+    // Its person was told already that nobody answers it: no engine takes it.
+    let told: Option<i64> = tx
+        .query_row(
+            "SELECT seq FROM told WHERE conversation = ?1 AND dedup = ?2",
+            params![key.as_str(), dedup],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(seq) = told {
+        return Ok(Admission::Journaled {
+            seq: u(seq),
+            duplicate: true,
+            owner: owner.engine,
+            handover,
+        });
+    }
     // Nothing of this conversation may be waiting in the journal, neither
     // unclaimed nor taken and not yet applied: a direct item never
     // overtakes an earlier one (two human decisions keep their order).
@@ -1778,7 +1880,10 @@ impl FlagStore {
         entries(
             &self.conn,
             &format!(
-                "SELECT {ENTRY_COLUMNS} FROM journal WHERE conversation = ?1 AND kind = ?2 ORDER BY seq DESC LIMIT ?3"
+                "SELECT {ENTRY_COLUMNS} FROM (
+                    SELECT seq, conversation, entry, kind, dedup, payload, at FROM journal
+                    UNION ALL SELECT seq, conversation, entry, kind, dedup, payload, at FROM told)
+                 WHERE conversation = ?1 AND kind = ?2 ORDER BY seq DESC LIMIT ?3"
             ),
             &[&key.as_str(), &IngressKind::Human.as_str(), &limit],
         )
@@ -1861,7 +1966,8 @@ impl FlagStore {
     /// claimed item not yet applied stays: its engine applies it again
     /// after a crash or a failed pass (cross-check item 3). A finished
     /// command loses only its payload: its id and how it ended stay, so the
-    /// same id sent again is never a new command.
+    /// same id sent again is never a new command. What was closed because its
+    /// person was told ([`FlagStore::close_told`]) goes after as long.
     pub fn compact(&mut self, now: u64, keep_ms: u64) -> Result<u64, FlagError> {
         let tx = self.tx()?;
         let n = tx.execute(
@@ -1873,7 +1979,7 @@ impl FlagStore {
         )? + tx.execute(
             "UPDATE commands SET payload = 'null' WHERE at < ?1 AND applied = 1 AND payload <> 'null'",
             params![i(now.saturating_sub(keep_ms))],
-        )?;
+        )? + forget_told(&tx, now, keep_ms)?;
         tx.commit()?;
         Ok(n as u64)
     }
@@ -1934,7 +2040,7 @@ impl FlagStore {
             now,
             lease_ms,
             accepted,
-            ("hand", None),
+            ("hand", None, &[]),
         )?;
         tx.commit()?;
         Ok(h)
@@ -2021,6 +2127,71 @@ impl FlagStore {
         Ok(sleeps.then(work))
     }
 
+    /// The conversations that stay with the engine that is switched off, as
+    /// whoever moves the others decided it (`moves.text` and
+    /// `goes_on` of `scripts/topic/move_topic.py`).
+    pub fn stays(&self) -> Result<Vec<String>, FlagError> {
+        let kept = self.kept("stays")?;
+        Ok(kept
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or_default())
+    }
+
+    /// Says which ones stay: these and no other.
+    pub fn say_stays(&self, keys: &[String]) -> Result<(), FlagError> {
+        if self.stays()? != keys {
+            self.keep("stays", &json!(keys))?;
+        }
+        Ok(())
+    }
+
+    /// What this person sent to a conversation that sleeps and no engine took:
+    /// what they are to be told of, where it stays.
+    pub fn untold(
+        &self,
+        key: &ConversationKey,
+        human: i64,
+    ) -> Result<Vec<JournalEntry>, FlagError> {
+        untold_in(&self.conn, key, human)
+    }
+
+    /// Closes one thing that this person sent to a conversation that stays, once
+    /// they were told, at `address` ([`JournalEntry::address`]), that nobody
+    /// answers there: it leaves the journal in one step. No engine takes it, of
+    /// this release or of an earlier one, which reads the journal alone: not this
+    /// one switched on again, nor a new one that the conversation moves to later.
+    /// Nothing, unless it still sleeps and no move goes on. Returns whether it
+    /// closed it. What was closed long ago is forgotten.
+    pub fn close_told(
+        &mut self,
+        key: &ConversationKey,
+        human: i64,
+        seq: u64,
+        address: &str,
+        now: u64,
+    ) -> Result<bool, FlagError> {
+        let tx = self.tx()?;
+        if !off_in(&tx)?
+            || owner_in(&tx, key)?.kept_by() != Engine::Old
+            || handover_of(&tx, key)?.is_some()
+        {
+            return Ok(false);
+        }
+        let waits = untold_in(&tx, key, human)?.iter().any(|e| e.seq == seq);
+        if waits {
+            tx.execute(
+                "INSERT INTO told SELECT seq, conversation, entry, kind, dedup, payload, at, ?2, ?3
+                 FROM journal WHERE seq = ?1",
+                params![i(seq), address, i(now)],
+            )?;
+            tx.execute("DELETE FROM journal WHERE seq = ?1", params![i(seq)])?;
+        }
+        forget_told(&tx, now, TOLD_KEPT_MS)?;
+        tx.commit()?;
+        Ok(waits)
+    }
+
     /// Whether the conversation may move at a message of now.
     pub fn moves_now(&self, key: &ConversationKey, now: u64) -> Result<bool, FlagError> {
         Ok(self
@@ -2102,20 +2273,96 @@ impl FlagStore {
             now,
             lease_ms,
             None,
-            ("message", cause.as_ref()),
+            ("message", cause.as_ref(), &[]),
         )?;
         tx.commit()?;
         Ok(Some(h))
     }
 
-    /// The last move of each conversation that a message began: its handover
+    /// Begins the move of one that sleeps with nobody writing
+    /// (`scripts/topic/sweep.py`), and takes the leave of every other as
+    /// [`Self::begin_by_message`] does. Refused, with why, wherever the move
+    /// could run a turn or somebody waits: with the old engine on, while
+    /// anything that is no rename waits in its journal, a commission of it is
+    /// open, or a Stop settles. After a Stop that settled nothing runs, nor in
+    /// one that moves `closed`, so what waits there goes along
+    /// ([`Self::stopped_asleep`]).
+    ///
+    /// What it asked and was never told is decided in the same write, in the
+    /// order of [`Self::admit_effect`]: what it took back first (the ids of
+    /// `withdrawn`, that its own store says; all of it, by that Stop) is
+    /// suppressed, and the move `carries` the rest, for its seed. Those have
+    /// their receipt at the flip: a move that does not happen leaves them as
+    /// they were.
+    pub fn begin_asleep(
+        &mut self,
+        key: &ConversationKey,
+        now: u64,
+        lease_ms: u64,
+        closed: bool,
+        withdrawn: &[String],
+    ) -> Result<Result<Handover, &'static str>, FlagError> {
+        let tx = self.tx()?;
+        expire_in(&tx, now)?;
+        let owner = owner_in(&tx, key)?;
+        let waits = waits_asleep(&tx, key)?;
+        let stopped = stands(&waits).is_some();
+        let why = if !off_in(&tx)? {
+            "the old engine is not switched off"
+        } else if owner.engine == Some(Engine::New) {
+            "it is on the new engine already"
+        } else if tx.query_row("SELECT EXISTS(SELECT 1 FROM handovers)", [], |r| r.get(0))? {
+            "a move goes on"
+        } else if unapplied_in(&tx, key, Engine::Old)? > 0
+            || pending_direct(&tx, key)? > 0
+            || crate::intent::stop_open(&tx, key)?
+        {
+            "a Stop of it, or something else that it took, settles"
+        } else if !(stopped || closed && waits.iter().all(quiet))
+            && waits.iter().any(|e| !renames(e))
+        {
+            "something waits in its journal"
+        } else if crate::obligation::commissioned(&tx, key)? {
+            "a commission of it is open"
+        } else {
+            let Some(carries) = crate::obligation::carries(&tx, key, withdrawn, stopped, now)?
+            else {
+                return Ok(Err("a withdrawal of something it asked settles"));
+            };
+            forget_moves(&tx)?;
+            let h = begin_in(
+                &tx,
+                key,
+                &owner,
+                Engine::New,
+                now,
+                lease_ms,
+                None,
+                ("sweep", None, &carries),
+            )?;
+            tx.commit()?;
+            return Ok(Ok(h));
+        };
+        Ok(Err(why))
+    }
+
+    /// The Stop that waits in the journal of one that sleeps and stands: what
+    /// moves it holds it from its first moment, so that what waits with that
+    /// Stop does not run, and nobody is told again that it stopped.
+    pub fn stopped_asleep(&self, key: &ConversationKey) -> Result<Option<JournalEntry>, FlagError> {
+        Ok(stands(&waits_asleep(&self.conn, key)?).cloned())
+    }
+
+    /// The last move of each conversation that began by itself, `by` a message
+    /// (or what waited) or the `sweep` of the ones that sleep: its handover
     /// and how it is, a step in progress, `released` (it moved) or `aborted`,
     /// with the reason; and of one that slept its `cause`, what waited as it
-    /// began ([`Self::begin_by_held`]). Never the message.
+    /// began ([`Self::begin_by_held`]). Never the message. Of one that the sweep
+    /// began, the answers that it `carries` ([`Self::begin_asleep`]).
     pub fn moves_by_message(&self) -> Result<Vec<Value>, FlagError> {
         let mut stmt = self.conn.prepare(
             "SELECT conversation, at, event FROM history b
-             WHERE json_extract(event, '$.event') = 'begun' AND json_extract(event, '$.by') = 'message'
+             WHERE json_extract(event, '$.event') = 'begun' AND json_extract(event, '$.by') IN ('message', 'sweep')
                AND seq = (SELECT MAX(seq) FROM history l WHERE l.conversation = b.conversation
                           AND json_extract(l.event, '$.event') = 'begun')
              ORDER BY seq",
@@ -2130,9 +2377,13 @@ impl FlagStore {
             let mut begun = serde_json::from_str::<Value>(&event)?;
             let id = begun["handover"].take();
             let key = ConversationKey::new(conversation);
-            let mut doc = json!({"conversation": key, "id": id, "at": at});
+            let mut doc =
+                json!({"conversation": key, "id": id, "at": at, "by": begun["by"].take()});
             if !begun["cause"].is_null() {
                 doc["cause"] = begun["cause"].take();
+            }
+            if !begun["carries"].is_null() {
+                doc["carries"] = begun["carries"].take();
             }
             if let Some(h) = handover_of(&self.conn, &key)? {
                 doc["state"] = json!(h.step.as_str());
@@ -2314,6 +2565,7 @@ impl FlagStore {
             return Err(FlagError::Conflict(key));
         }
         set_cursor(&tx, &key, h.to, position)?;
+        crate::obligation::seeded(&tx, &h, now)?;
         h.step = Step::Flipped;
         put_handover(&tx, &h)?;
         let owner = owner_in(&tx, &key)?;

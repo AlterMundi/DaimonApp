@@ -80,11 +80,16 @@ class Notices:
             # The card holds the consequence and the action; the notice only points to it.
             return '\n'.join((words['open'].format(**names),
                               words['card_pointer' if card == 'own' else 'card_pointer_other']))
-        code = projection['problem_code']
         consequence = (words['channel_consequence'] if self.channel(projection)
-                       else words['consequences'].get(code, words['consequences']['default']))
+                       else self.consequence(projection))
         following = self.following(projection)
         return '\n'.join((words['open'].format(**names), f'{consequence} {preserved}', following))
+
+    def consequence(self, projection):
+        """By phase before code: Alerts takes a closed list of codes, and a phase can say more than one of them."""
+        words = self.languages[self.language]['consequences']
+        return next((words[key] for key in (projection.get('phase'), projection['problem_code']) if key in words),
+                    words['default'])
 
     def following(self, projection):
         """Who does what next."""
@@ -99,7 +104,7 @@ class Notices:
         code = projection['problem_code']
         preserved = words['work_preserved'] if projection['work_preserved'] else words['work_unconfirmed']
         description = '\n\n'.join((
-            f"{words['consequences'].get(code, words['consequences']['default'])} {preserved}",
+            f"{self.consequence(projection)} {preserved}",
             words['human_next'].get(code, words['human_next']['default'])))
         return words['card_title'].format(**self.names(projection)), description
 

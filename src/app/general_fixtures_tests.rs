@@ -2935,6 +2935,7 @@ async fn flagged_claude_topic(fixture: &mut Fixture, text: &str) -> (App, Sessio
         old_engine_off: false,
         new_topic_door: None,
         global_stop: None,
+        goes_on: Default::default(),
     });
     let app = App::bootstrap(fixture.config.clone()).await.unwrap();
     let work = SessionKey::new(HUMAN, Some(5));
@@ -3380,6 +3381,47 @@ impl Asked {
 
 #[cfg(unix)]
 use crate::store::NewEngineStanding;
+
+/// Whoever commissions something to a conversation that stays with the old
+/// engine, which is off, reads once that nobody answers there. It names no
+/// other one. It never runs, and it is theirs to withdraw.
+#[cfg(unix)]
+#[tokio::test]
+async fn who_asks_a_conversation_that_stays_reads_that_nobody_answers() {
+    let mut x = Asked::new().await;
+    let database = x.fixture._root.path().join("general.sqlite");
+    for (consultation, goes_on) in [("c-in", true), ("c-nowhere", false)] {
+        x.app.shared.shutdown.cancel();
+        rusqlite::Connection::open(&database)
+            .unwrap()
+            .execute("DELETE FROM app_instance_lock", [])
+            .unwrap();
+        let flag = x.fixture.config.engine_flag.as_mut().unwrap();
+        flag.old_engine_off = true;
+        flag.goes_on = (goes_on.then(|| (format!("{HUMAN}:5"), format!("{HUMAN}:6"))))
+            .into_iter()
+            .collect();
+        x.ledger.say_stays(&[format!("{HUMAN}:5")]).unwrap();
+        // The new engine has the one it goes on in.
+        let on = daimon_engine_flag::ConversationKey::topic(HUMAN, 6);
+        x.ledger
+            .assign(&on, daimon_engine_flag::Engine::New, 1)
+            .unwrap();
+        x.app = App::bootstrap(x.fixture.config.clone()).await.unwrap();
+        x.asks(consultation).await;
+        x.looks(std::time::Duration::from_secs(3600));
+        assert!(x.events(consultation).is_empty());
+        x.looks(std::time::Duration::ZERO);
+        let told = x.events(consultation);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0].0, daimon_engine_flag::EventKind::Progress);
+        for part in ["is blocked", "Nobody answers in that topic"] {
+            assert!(told[0].1.contains(part), "{part}: {told:?}");
+        }
+        assert!(!told[0].1.contains("topic 6"), "{told:?}");
+        assert_eq!(x.runs(consultation), 0);
+    }
+}
 
 /// Review of #1882, blocker 3: a request admitted here that the ledger did
 /// not take is bound to its target, whatever its selector names later; and

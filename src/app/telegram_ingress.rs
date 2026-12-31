@@ -310,6 +310,11 @@ pub(super) async fn engine_flag_pass(app: &App) {
             tracing::warn!("Topics of the new engine not known yet: {error:#}");
         }
         if app.shared.engine_flag.old_engine_off()
+            && let Err(error) = tell_those_that_stay(app).await
+        {
+            tracing::warn!("Not told yet that nobody answers where they wrote: {error:#}");
+        }
+        if app.shared.engine_flag.old_engine_off()
             && let Err(error) = open_asleep(app)
         {
             tracing::warn!("The topics that sleep wait: {error:#}");
@@ -766,15 +771,89 @@ async fn say_asleep(app: &App, update: &Update) {
     }
     let stop =
         stops(app, update) || typed_text(update).is_some_and(crate::stop_phrase::is_stop_order);
-    let Some(text) = super::new_core::asleep_text(app, key, from.id, stop) else {
+    // In one that stays, `tell_those_that_stay` tells them, and nobody else.
+    if !matches!(
+        super::new_core::untold(shared, key, from.id, |_| false),
+        Ok(None)
+    ) {
         return;
-    };
-    if let Err(error) = app
-        .send_plain_status(message.chat.id, message.message_thread_id, text)
-        .await
+    }
+    if let Some(text) = super::new_core::asleep_text(app, key, from.id, stop)
+        && let Err(error) = app
+            .send_plain_status(message.chat.id, message.message_thread_id, text)
+            .await
     {
         tracing::warn!("Could not say that the old engine is off: {error:#}");
     }
+}
+
+/// Tells a person, where they wrote it, what becomes of what they sent to a
+/// conversation that stays, and closes it: what Telegram did not take is not
+/// closed. With no Telegram, or where the app has it already, it is the app's.
+async fn tells(app: &App, key: SessionKey, human: i64, of: &super::new_core::Untold) -> Result<()> {
+    use super::new_core::{said_in_app, tell_in_app};
+    let (flag, telegram) = (&app.shared.engine_flag, &app.shared.telegram);
+    if of.address != "telegram"
+        || !app.shared.config.telegram.enabled
+        || said_in_app(app, key, &of.id)?
+    {
+        return tell_in_app(app, key, human, of);
+    }
+    if !flag.telegram_took(&of.id) {
+        let html = html_escape::encode_safe(of.text).to_string();
+        let sent = SendMessage::html(key.chat_id, Some(key.thread_id), html);
+        let sent = telegram.send_message(sent).await;
+        // One that never left here is no refusal.
+        if !matches!(&sent, Err(e) if e.is::<crate::telegram::NotSubmitted>()) {
+            flag.offered(&of.id, sent.is_ok());
+        }
+        sent?;
+    }
+    flag.close_told(key, human, of.seq, "telegram")
+}
+
+/// Tells the paired human of what they sent to one that stays, words and
+/// controls, one at a time and where they wrote it, and closes it. Nobody else
+/// says it in Telegram. One that fails holds no other, and waits before it is
+/// tried again: as long as Telegram said, where it did.
+pub(super) async fn tell_those_that_stay(app: &App) -> Result<()> {
+    let shared = &app.shared;
+    let flag = &shared.engine_flag;
+    let Some(cfg) = shared.config.interaction.as_ref() else {
+        return Ok(());
+    };
+    // Whoever took it in the app says it there.
+    let before = crate::engine_flag::now().saturating_sub(30_000);
+    for id in flag.all_that_stay()? {
+        let Some(key) = conversation_key(&id).filter(|k| k.chat_id == cfg.chat_id) else {
+            continue;
+        };
+        let due = super::new_core::untold(shared, key, cfg.human_id, |e| {
+            e.entry == EntryPoint::Telegram || e.at <= before
+        })?;
+        for of in due.iter().flatten() {
+            if !flag.may_tell_again(&of.id)
+                || of.address == "telegram" && shared.telegram.rests(key.chat_id).await
+            {
+                continue;
+            }
+            let Err(error) = tells(app, key, cfg.human_id, of).await else {
+                flag.tried_to_tell(&of.id, None);
+                continue;
+            };
+            let after = telegram_retry_after(&error).unwrap_or(30);
+            if flag.tried_to_tell(&of.id, Some(Duration::from_secs(after))) {
+                tracing::error!(
+                    conversation = %id,
+                    seq = of.seq,
+                    "Telegram does not take the notice that nobody answers here: it waits until this starts again (daimon-engine-flag STORE held HUMAN): {error:#}"
+                );
+            } else {
+                tracing::warn!("Not told yet that nobody answers where they wrote: {error:#}");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Begins the move of a topic whose paired human just wrote in it, when it
@@ -841,6 +920,9 @@ fn open_asleep(app: &App) -> Result<()> {
         let Some(key) = key.filter(|k| k.chat_id == cfg.chat_id && k.thread_id > 0) else {
             continue;
         };
+        if shared.engine_flag.stays(key)? {
+            continue;
+        }
         if !held.person {
             held.asked = commissioned(shared, held.asked)?;
             if held.stopped || held.asked.is_empty() {
@@ -1060,7 +1142,8 @@ async fn release_stop_held_carries(app: &App) {
 /// What was written for a conversation that a Stop or a maintenance held goes
 /// where every message goes once that ends, and is decided there again.
 pub(super) async fn release_waiting_choices(app: &App) {
-    let freed = match app.shared.store.conversation_choices_freed() {
+    let nobody = |k| app.shared.engine_flag.nobody_answers(k);
+    let freed = match app.shared.store.conversation_choices_freed(&nobody) {
         Ok(freed) => freed,
         Err(error) => {
             tracing::warn!("Messages that wait for their conversation not read yet: {error:#}");

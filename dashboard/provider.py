@@ -18,7 +18,7 @@ import time
 import tomllib
 
 from scripts.activity_indicator import Native, Rollout, linked_child, readonly, timestamp, read_topic_inventory, topic_activity_inventory, pending_requests, goal_recovery_state, read_owner_json, inventory_source, read_core_states
-from scripts.speech_render import RenderError, lock, sync_directory
+from scripts.speech_render import RenderError, lock, opens_block, sync_directory
 from .media_retention import RetentionUnavailable
 from .private_state import read_json
 
@@ -739,8 +739,16 @@ class Provider:
         end = offset + len(text)
         if not text or end > characters:
             raise ProviderUnavailable('Selected session reply changed')
+        before = ''
+        while len(before) < offset:                     # what this part continues
+            earlier = self.session_view(ident, revision=revision, event=position, text_offset=len(before))
+            said = (earlier.get('items') or [{}])[0].get('text')
+            if earlier.get('revision') != revision or not isinstance(said, str) or not said:
+                raise ProviderUnavailable('Selected session reply changed')
+            before += said
         return {'schema':'telecodex.presentation-part/v1', 'id':source, 'revision':revision,
             'kind':'session_message', 'label':str(view.get('title') or 'Session')[:200],
+            'line_start': opens_block(before[:offset] + value['text'], offset),
             'entry_binding':[self.human, {'chat_id':row['chat_id'], 'thread_id':row['thread_id']}, row['id'], revision],
             'text':text, 'offset':offset, 'next_offset':end if end < characters else None,
             'current':True, 'playback':'not_observed'}
@@ -819,7 +827,8 @@ class Provider:
             text = view['text'][offset:offset+1600]
             end = offset+len(text)
             return {**view,'schema':'telecodex.presentation-part/v1','text':text,
-                'offset':offset,'next_offset':end if end<len(view['text']) else None}
+                'offset':offset,'next_offset':end if end<len(view['text']) else None,
+                'line_start': opens_block(view['text'], offset)}
         if source.startswith('request:'):
             view = self.conversation_request_detail(source[8:], offset, revision)
             if (view.get('revision') != revision or view.get('offset') != offset
@@ -1171,11 +1180,11 @@ class Provider:
         with closing(readonly(self.receiver['db_path'])) as db:
             try:
                 if before is None:
-                    rows = db.execute('''SELECT seq,session_id,kind,source,source_key,at,text,doc
+                    rows = db.execute('''SELECT *
                         FROM integrator_stream WHERE human_id=? AND seq>? ORDER BY seq LIMIT ?''',
                         (self.human, after, limit + 1)).fetchall()
                 else:
-                    rows = db.execute(f'''SELECT seq,session_id,kind,source,source_key,at,text,doc
+                    rows = db.execute(f'''SELECT *
                         FROM integrator_stream WHERE human_id=? AND seq<?{'' if topic is None else ' AND session_id=?'}
                         ORDER BY seq DESC LIMIT ?''',
                         (self.human, before or 2**63 - 1, *(() if topic is None else (only,)), limit + 1)).fetchall()
@@ -1196,16 +1205,29 @@ class Provider:
                 raise ProviderUnavailable('Integrator stream unavailable') from None
         items = []
         for row in rows[:limit]:
+            text, doc = self.stream_told(row, docs[row['seq']])
             items.append({'seq': row['seq'], 'topic': topics.get(row['session_id']),
                           'session_id': row['session_id'], 'kind': row['kind'], 'source': row['source'],
-                          'key': row['source_key'], 'at': row['at'], 'text': row['text'],
-                          'doc': docs[row['seq']]})
+                          'key': row['source_key'], 'at': row['at'], 'text': text, 'doc': doc})
         if before is not None:
             return {'schema': self.STREAM, 'items': items, 'instructions': now, 'after': newest, 'more': later,
                     'before': items[0]['seq'] if items else before, 'earlier': earlier,
                     **({} if topic is None else {'topic': topic})}
         return {'schema': self.STREAM, 'items': items, 'instructions': now,
                 'after': items[-1]['seq'] if items else after, 'more': len(rows) > limit}
+
+    @staticmethod
+    def stream_told(row, doc):
+        """What an event says to whoever reads it, as Gateway's own page: all its words.
+
+        Of one that has only their start, that start, which says so and offers no more.
+        """
+        text, whole = row['text'], row['whole'] if 'whole' in row.keys() else None
+        if whole is not None:
+            return whole, None if doc is None else {**{k: v for k, v in doc.items() if k != 'cut'}, 'chars': len(whole)}
+        if doc and doc.get('only_start') is True and text:
+            return text[:3998] + '…', doc
+        return text, doc
 
     def stream_event(self, seq, db):
         """One event of the paired owner's stream; the permission is that of stream.events."""
@@ -1223,7 +1245,7 @@ class Provider:
         return dict(row), doc if isinstance(doc, dict) else {}
 
     def stream_text(self, seq):
-        """event.text: the whole text of one event, which its page may cut."""
+        """event.text: the whole text of one event. A page has it too; one of an earlier release may have cut it."""
         with closing(readonly(self.receiver['db_path'])) as db:
             row, doc = self.stream_event(seq, db)
             text, whole = row['text'] or '', row.get('whole')
@@ -1270,6 +1292,7 @@ class Provider:
             'kind': 'session_message', 'label': str(title or 'Conversation')[:200],
             'entry_binding': [self.human, {'chat_id': chat, 'thread_id': thread}, row['session_id'], revision],
             'text': said, 'offset': offset, 'next_offset': end if end < len(text) else None,
+            'line_start': opens_block(text, offset),
             'current': True, 'playback': 'not_observed'}
 
     def stream_file(self, seq, sha256):
@@ -1280,11 +1303,15 @@ class Provider:
         ref = next((f for f in doc.get('files') or [] if f['sha256'] == sha256), None)
         if ref is None:
             raise ValueError('The event has no such file')
-        try:
-            store = self.receiver['engine_flag']['store']
-            return ref, read_kept(store, ref['sha256'], ref['bytes'], self.MAX_STREAM_FILE)
-        except (KeyError, OSError, ValueError):
-            raise LookupError('The file is no longer kept') from None
+        # What was uploaded with an original is beside the Gateway's store too, and there before the
+        # core of its topic asked for it.
+        for store in ((self.receiver.get('engine_flag') or {}).get('store'), self.receiver['db_path']):
+            try:
+                if store:
+                    return ref, read_kept(store, ref['sha256'], ref['bytes'], self.MAX_STREAM_FILE)
+            except (OSError, ValueError):
+                continue
+        raise LookupError('The file is no longer kept')
 
     def stream_look(self):
         """What one notice channel sees of the store, over a connection of its own."""

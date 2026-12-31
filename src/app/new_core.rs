@@ -532,6 +532,89 @@ pub(super) fn answer_in_app(
 /// topic is being opened.
 const OPENING_SAID_MS: u64 = 10 * 60 * 1_000;
 
+/// What a person reads in a conversation that stays with the old engine: that
+/// nobody answers there, what becomes of what they sent, and to go on in another
+/// of their conversations. It names none. `engine`: the old engine serves, and
+/// could not go on here.
+pub(super) fn stays_text(shared: &AppShared, stop: bool, engine: bool) -> &'static str {
+    match (super::silence::spanish(shared), stop, engine) {
+        (true, _, true) => {
+            "Tu mensaje quedó guardado, pero esta conversación no pudo seguir: su sesión anterior no está disponible. No es seguro que se pueda recuperar. Lo que se habló acá se puede seguir leyendo. Para seguir ahora, escribí en otra de tus conversaciones."
+        }
+        (false, _, true) => {
+            "Your message is kept, but this conversation could not go on: its earlier session is not available. It is not certain that it can be recovered. What was said here can still be read. To go on now, write in another of your conversations."
+        }
+        (true, true, _) => {
+            "Acá no hay nada en marcha, y en esta conversación ya no contesta nadie. Lo que se habló acá se puede seguir leyendo."
+        }
+        (false, true, _) => {
+            "Nothing is running here, and nobody answers in this conversation any more. What was said here can still be read."
+        }
+        (true, false, _) => {
+            "En esta conversación ya no contesta nadie. Tu mensaje queda guardado, pero no se va a contestar. Lo que se habló acá se puede seguir leyendo. Para seguir, escribí en otra de tus conversaciones."
+        }
+        (false, false, _) => {
+            "Nobody answers in this conversation any more. Your message is kept, but it will not be answered. What was said here can still be read. To go on, write in another of your conversations."
+        }
+    }
+}
+
+/// One thing that a person sent to a conversation that stays with this engine
+/// switched off, and what they are to be told of it.
+pub(super) struct Untold {
+    pub(super) text: &'static str,
+    /// The answer's id: of this message, whoever tells it and whenever.
+    pub(super) id: String,
+    /// Where they sent it.
+    pub(super) address: String,
+    client: Option<String>,
+    pub(super) seq: u64,
+}
+
+/// What they are to be told of each of these: of a Stop, its own answer. Closed
+/// with [`crate::engine_flag::EngineFlag::close_told`] once they were, and never
+/// before. `None`: it is not one that stays.
+pub(super) fn untold(
+    shared: &AppShared,
+    k: SessionKey,
+    human: i64,
+    which: impl Fn(&daimon_engine_flag::JournalEntry) -> bool,
+) -> Result<Option<Vec<Untold>>> {
+    let flag = &shared.engine_flag;
+    // The general is where the being is: it does not stay.
+    let general = shared.config.interaction.as_ref().map(|cfg| cfg.entry());
+    if general == Some(k) || !flag.nobody_answers(k)? {
+        return Ok(None);
+    }
+    let mut waits = flag.untold(k, human)?;
+    waits.retain(which);
+    let one = |e: daimon_engine_flag::JournalEntry| {
+        let field = |v: &Value| v.as_str().map(str::to_owned);
+        Untold {
+            text: stays_text(shared, e.is_stop(), false),
+            id: format!("stays-{}", e.seq),
+            address: e.address(),
+            client: field(&e.payload["return"]["message"])
+                .or_else(|| field(&e.payload["client_id"])),
+            seq: e.seq,
+        }
+    };
+    Ok(Some(waits.into_iter().map(one).collect()))
+}
+
+/// Tells them in the app, at the conversation of it they wrote in, else at its
+/// general: once, also when a cut came before it was closed.
+pub(super) fn tell_in_app(app: &App, k: SessionKey, human: i64, of: &Untold) -> Result<()> {
+    let place = of.address.strip_prefix("web:").unwrap_or_default();
+    if !said_in_app(app, k, &of.id)? {
+        let at = (!place.is_empty()).then_some(place);
+        let (key, client) = (crate::engine_flag::key(k), of.client.as_deref());
+        answer_at(app, &of.id, &key, at, client, of.text.to_owned())?;
+    }
+    let shown = format!("web:{place}");
+    app.shared.engine_flag.close_told(k, human, of.seq, &shown)
+}
+
 /// What a person is told of a message to a conversation of the switched-off
 /// old engine (`old_engine_off`): kept, not running, and when it will. Where
 /// its topics open by themselves on the new one, that this one is being opened,
@@ -612,21 +695,45 @@ pub(super) fn say_asleep(app: &App, k: SessionKey, client: &str, at: Option<Sess
     if !app.shared.engine_flag.asleep(k).unwrap_or(false) {
         return;
     }
-    let Some(text) = asleep_text(app, k, human, false) else {
+    let at = at.map(|at| format!("{}:{}", at.chat_id, at.thread_id));
+    match tells_in_app(app, k, human, client) {
+        Ok(false) => {}
+        Ok(true) => return,
+        Err(error) => {
+            tracing::warn!("Not told yet that nobody answers where they wrote: {error:#}");
+            return;
+        }
+    }
+    let Some(text) = asleep_text(app, k, human, false).map(str::to_owned) else {
         return;
     };
-    let at = at.map(|at| format!("{}:{}", at.chat_id, at.thread_id));
     let said = answer_at(
         app,
         &format!("asleep-{client}"),
         &crate::engine_flag::key(k),
         at.as_deref(),
         Some(client),
-        text.to_owned(),
+        text,
     );
     if let Err(error) = said {
         tracing::warn!("Could not say that the old engine is off: {error:#}");
     }
+}
+
+/// Tells who wrote `client` in the app to a conversation that stays, at the
+/// place they wrote it in. False: it does not stay.
+fn tells_in_app(app: &App, k: SessionKey, human: i64, client: &str) -> Result<bool> {
+    let Some(all) = untold(&app.shared, k, human, |e| {
+        let p = &e.payload;
+        p["return"]["message"] == client || p["client_id"] == client
+    })?
+    else {
+        return Ok(false);
+    };
+    for of in &all {
+        tell_in_app(app, k, human, of)?;
+    }
+    Ok(true)
 }
 
 /// Says in the app, once per message, that what they wrote for `k` waits, and how
@@ -763,6 +870,7 @@ pub(super) fn answer_at(
         parts: 1,
         receipt: None,
         file: None,
+        asked_by: None,
     };
     let to = destination_of(&answer)?;
     show_answer(app, cfg, to, &answer).map(drop)
@@ -883,6 +991,7 @@ fn show_answer(
         &d.id,
         from,
         &text,
+        d.asked_by.as_ref(),
         d.file.as_ref(),
         cfg.artifact_store.is_some(),
     )?;

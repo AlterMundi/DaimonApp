@@ -419,6 +419,7 @@ mod tests {
             doors: Default::default(),
             old_engine_off: false,
             global_stop: None,
+            goes_on: Default::default(),
             new_topic_door: None,
         }))
         .unwrap()

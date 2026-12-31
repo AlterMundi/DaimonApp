@@ -490,6 +490,95 @@ fn works(s: &mut Sim, sid: &SessionId, turn: &TurnId, tools: Option<u32>) {
     );
 }
 
+/// The model says nothing while its harness compacts (1.33): the line says
+/// so, and the turn keeps when it began and ended.
+#[test]
+fn a_turn_whose_harness_compacts_says_so_until_it_goes_on() {
+    let (mut s, mut chat) = (sim(), Chat::default());
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "build it");
+    let (turn, _) = s.start(&sid);
+    told(&mut s, &mut chat, &sid, &turn, &["One."]);
+    let compacting = |s: &mut Sim, now| {
+        let turn = turn.clone();
+        s.event(&sid, AdapterEvent::Compacting { turn, now });
+        s.obs().turns[0].compacting
+    };
+    assert_eq!(compacting(&mut s, false), None, "it never began");
+    let first = compacting(&mut s, true).unwrap();
+    assert_eq!(first.until, None);
+    s.advance(10_000);
+    assert_eq!(compacting(&mut s, true), Some(first), "told once");
+    assert_eq!(chat.lines(&mut s), 1);
+    assert!(chat.all(&mut s)[0].contains("\n\nCompacting · "));
+    // It compacted, and the turn goes on.
+    let ours = Some(turn.clone());
+    s.event(&sid, AdapterEvent::Compacted { turn: ours });
+    let ended = s.obs().turns[0].compacting.unwrap();
+    assert!(ended.since == first.since && ended.until > Some(first.since));
+    assert_eq!(compacting(&mut s, false), Some(ended));
+    s.advance(30_000);
+    assert_eq!(chat.lines(&mut s), 1);
+    assert!(chat.all(&mut s)[0].contains("\n\nWorking · "));
+    // Another one, that it leaves; and none once the turn ended.
+    let second = compacting(&mut s, true).unwrap();
+    assert!(second.since > first.since && second.until.is_none());
+    let left = compacting(&mut s, false);
+    assert!(left.unwrap().until.is_some());
+    s.complete(&sid, &turn, "Built.");
+    assert_eq!(compacting(&mut s, true), left);
+}
+
+/// Its harness compacts now, and that began here.
+fn begins_to_compact(s: &mut Sim, sid: &SessionId, turn: &TurnId) {
+    let turn = turn.clone();
+    s.event(sid, AdapterEvent::Compacting { turn, now: true });
+    assert_eq!(s.obs().turns[0].compacting.unwrap().until, None);
+}
+
+/// It recovers, and is not told to compact any more.
+fn recovers_without_it(s: &Sim) {
+    let t = &s.obs().turns[0];
+    assert_eq!(t.state, "recovering");
+    assert!(t.compacting.unwrap().until.is_some());
+}
+
+/// Nobody sees whether a harness still compacts once its worker is gone
+/// (#2160): the line stops saying so while the turn recovers.
+#[test]
+fn a_turn_that_lost_its_worker_compacts_no_more() {
+    let (mut s, mut chat) = (sim(), Chat::default());
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "build it");
+    let (turn, _) = s.start(&sid);
+    told(&mut s, &mut chat, &sid, &turn, &["One."]);
+    begins_to_compact(&mut s, &sid, &turn);
+    s.advance(12_000);
+    assert_eq!(chat.lines(&mut s), 1);
+    assert!(chat.all(&mut s)[0].contains("\n\nCompacting · "));
+    s.exit(&sid);
+    recovers_without_it(&s);
+    s.advance(90_000);
+    chat.lines(&mut s);
+    assert!(!chat.all(&mut s)[0].contains("Compacting"));
+}
+
+/// Nor once the core itself was gone.
+#[test]
+fn a_turn_that_lost_its_core_compacts_no_more() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let mut s = Sim::with(config(), Store::open(&path).unwrap(), plain());
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "build it");
+    let (turn, _) = s.start(&sid);
+    begins_to_compact(&mut s, &sid, &turn);
+    let now = s.t().0;
+    drop(s);
+    let s = Sim::reopen(&path, config(), plain(), now + 1_000);
+    recovers_without_it(&s);
+}
+
 #[test]
 fn a_quiet_turn_has_a_last_line_that_goes_with_the_next_text_and_with_the_turn() {
     let (mut s, mut chat) = (sim(), Chat::default());

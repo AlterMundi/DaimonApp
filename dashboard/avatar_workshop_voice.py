@@ -28,10 +28,17 @@ def voice_state(document):
 
 def voice_profile(profile,delivery):
     if (not isinstance(profile,dict) or set(profile)!={'provider','api','model','voice'}
-            or profile['provider']!='openai' or profile['api'] not in ('gpt-live','realtime')
-            or any(not isinstance(profile[key],str) or not re.fullmatch(r'[a-zA-Z0-9_.-]{1,128}',profile[key])
-                   for key in ('model','voice'))
             or not isinstance(delivery,str) or '\0' in delivery or len(delivery.encode())>1024):
+        raise ValueError('Select a bounded compatible voice and delivery instruction')
+    if profile['provider']=='openai' and profile['api'] in ('gpt-live','realtime'):
+        if any(not isinstance(profile[key],str) or not re.fullmatch(r'[a-zA-Z0-9_.-]{1,128}',profile[key])
+               for key in ('model','voice')):
+            raise ValueError('Select a bounded compatible voice and delivery instruction')
+    elif profile['provider']=='local-command' and profile['api']=='read-aloud':
+        if (not isinstance(profile['model'],str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}',profile['model'])
+                or not isinstance(profile['voice'],str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,160}',profile['voice'])):
+            raise ValueError('Select a bounded compatible voice and delivery instruction')
+    else:
         raise ValueError('Select a bounded compatible voice and delivery instruction')
     canonical=json.dumps({'profile':profile,'delivery':delivery},sort_keys=True,separators=(',',':'),ensure_ascii=False)
     return canonical,hashlib.sha256(canonical.encode()).hexdigest()
@@ -42,13 +49,19 @@ def compatible_profile(profile,profiles):
 
     GPT-Live models share one voice catalogue: a revision saved for gpt-live-1
     keeps its exact recorded profile and digest while a configured gpt-live-1.1
-    session uses the same voice (and vice versa until shutdown).
+    session uses the same voice (and vice versa until shutdown). Configured
+    local-command read-aloud profiles likewise match by voice across model swaps.
     """
     if not isinstance(profile,dict):return None
     if profile in profiles:return profile
-    if profile.get('api')!='gpt-live' or profile.get('model') not in LIVE_MODELS:return None
-    return next((p for p in profiles if isinstance(p,dict) and p.get('model') in LIVE_MODELS
-                 and {**profile,'model':p['model']}==p),None)
+    if profile.get('provider')=='local-command' and profile.get('api')=='read-aloud':
+        return next((p for p in profiles if isinstance(p,dict)
+                     and p.get('provider')=='local-command' and p.get('api')=='read-aloud'
+                     and p.get('voice')==profile.get('voice')),None)
+    if profile.get('provider')!='openai' or profile.get('api')!='gpt-live' or profile.get('model') not in LIVE_MODELS:
+        return None
+    return next((p for p in profiles if isinstance(p,dict) and p.get('provider')=='openai'
+                 and p.get('model') in LIVE_MODELS and {**profile,'model':p['model']}==p),None)
 
 
 class WorkshopVoiceRevisions:

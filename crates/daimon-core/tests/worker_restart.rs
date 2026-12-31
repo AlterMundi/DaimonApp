@@ -35,6 +35,13 @@ fn restart(s: &mut Sim) -> Option<String> {
     waits
 }
 
+/// What the entry does for as long as it sees a body no longer in use.
+fn unasked(s: &mut Sim) {
+    let t = s.t();
+    s.core.restart_unasked(t, &c("c1")).unwrap();
+    s.drain();
+}
+
 /// The adapter is asked whether its harness rests, and says what it runs.
 fn rests(s: &mut Sim, sid: &SessionId, runs: Option<&str>) {
     let asked = s.take_request(sid, |r| matches!(r, Request::Rest));
@@ -136,6 +143,48 @@ fn what_only_the_adapter_knows_is_not_cut() {
     rests(&mut s, &sid, None);
     assert_eq!(ends(&s, &sid), 1);
     assert_eq!(told(&s).len(), 1);
+}
+
+/// The entry asks every two seconds while the harness has a body that is no
+/// longer in use. The person read 26 times in one night that what they chose
+/// waited, and had chosen nothing.
+#[test]
+fn a_restart_nobody_chose_is_asked_once_and_told_to_nobody() {
+    let own = "a turn that the harness opened by itself";
+    let (mut s, sid) = idle();
+    unasked(&mut s);
+    rests(&mut s, &sid, Some(own));
+    for _ in 0..20 {
+        s.advance(2_000);
+        unasked(&mut s);
+        if s.take_request(&sid, |r| matches!(r, Request::Rest))
+            .is_some()
+        {
+            let runs = Some(own.to_string());
+            s.event(&sid, AdapterEvent::Rests { runs });
+        }
+    }
+    assert_eq!(told(&s), Vec::<String>::new());
+    assert_eq!(ends(&s, &sid), 0, "it was cut");
+    s.advance(61_000);
+    rests(&mut s, &sid, None);
+    assert_eq!(ends(&s, &sid), 1);
+}
+
+/// What a person chose is still told once, and the entry's own asking neither
+/// repeats that nor silences it.
+#[test]
+fn what_a_person_chose_is_told_once_though_the_entry_asks_too() {
+    let (mut s, sid) = idle();
+    assert_eq!(restart(&mut s), None);
+    unasked(&mut s);
+    rests(&mut s, &sid, Some("background work: sleep 600"));
+    for _ in 0..5 {
+        s.advance(61_000);
+        unasked(&mut s);
+        rests(&mut s, &sid, Some("background work: sleep 600"));
+    }
+    assert_eq!(told(&s).len(), 1, "{:?}", told(&s));
 }
 
 /// What it says holds for that moment: one that moves after it is asked again.

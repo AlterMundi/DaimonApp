@@ -384,6 +384,9 @@ pub struct TurnView {
     /// person.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub for_another: bool,
+    /// The latest time its harness compacted while it ran.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compacting: Option<crate::model::Compacting>,
 }
 
 /// A running turn's latest draft, for a surface's projection.
@@ -836,6 +839,7 @@ impl Core {
                 provenance: crate::provenance::Provenance::of(crate::provenance::Born::Turn(t)),
                 started_at: t.started_at,
                 for_another: t.for_another,
+                compacting: t.compacting,
                 finished_at: match &t.state {
                     TurnState::Finished { at, .. } => Some(*at),
                     _ => None,

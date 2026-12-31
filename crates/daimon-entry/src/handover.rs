@@ -42,11 +42,13 @@ use daimon_core::engine::ConversationBundle;
 use daimon_core::ids::DeliveryId;
 use daimon_core::ids::{ConversationId, Timestamp};
 use daimon_core::model::Embodiment;
-use daimon_core::model::{Audience, Delivery, DeliveryKind, DeliveryState, ReturnAddress};
+use daimon_core::model::{
+    Audience, Delivery, DeliveryKind, DeliveryState, ReturnAddress, StopRecord,
+};
 use daimon_engine_flag::{ConversationKey, Engine, FlagError, Handover, Step};
 use serde::Deserialize;
 
-use crate::{Config, Flag, LOCAL, ingress, now};
+use crate::{Config, Flag, LOCAL, ingress, moved, now};
 
 /// The `handover` section of the configuration: what a held start imports.
 #[derive(Debug, Clone, Deserialize)]
@@ -84,6 +86,36 @@ pub(crate) struct HandoverConfig {
     pub left: Option<String>,
 }
 
+/// Of one that moves with nobody writing (`scripts/topic/sweep.py`), in a file
+/// of its own beside the bundle (`handover-ID.asleep.json`): the configuration
+/// outlives the move, and an earlier release refuses there what it does not
+/// know. Nobody tells its person what `left` wrote for them: the seed has it
+/// whole, for the daimon to say in its first answer, whenever that is.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Asleep {
+    /// Who keeps it closed, of one that is not to answer until its person
+    /// opens it: the hold of a Stop, which `/resume` ends. One that its person
+    /// had stopped keeps that Stop.
+    #[serde(default)]
+    closed: Option<String>,
+}
+
+impl Asleep {
+    /// None: whoever moves it waits for it, and there is no such file.
+    fn beside(bundle: &Path) -> Result<Option<Self>, String> {
+        let path = bundle.with_extension("").with_extension("asleep.json");
+        let said = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+        match std::fs::read(&path) {
+            Ok(body) => serde_json::from_slice(&body)
+                .map(Some)
+                .map_err(|e| said(&e)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(said(&e)),
+        }
+    }
+}
+
 /// How a held start ended.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Held {
@@ -97,7 +129,7 @@ pub(crate) enum Held {
 
 /// Where the handover's files are kept (the translation, the export, the
 /// writer's evidence), by handover id.
-fn files(config: &Config) -> PathBuf {
+pub(crate) fn files(config: &Config) -> PathBuf {
     config.dir.join("handover")
 }
 
@@ -116,7 +148,7 @@ fn state(
 }
 
 /// Writes `bytes` to `path` whole or not at all.
-fn write_whole(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_whole(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
@@ -307,23 +339,17 @@ pub(crate) fn movable(args: &[String]) -> i32 {
 /// Room for a part's number ("12/34" and a blank line).
 const PART_LABEL: usize = 24;
 
-/// The bundle with the closing notice: one notice at the
-/// conversation's home, pending until this core publishes it, under an id
-/// of the handover (imported once, verified with the rest). A text over the
-/// surface's limit is in ordered parts, as any answer is: the first under
-/// that id, the next ones under it with `-p000002`, `-p000003`... (a fixed width: parts
-/// are published in the order of their ids).
-pub(crate) fn with_closing_notice(
-    bundle: ConversationBundle,
+/// A text for the person at `home`, pending until this core publishes it,
+/// under an id of the move. One over the surface's limit is in ordered parts,
+/// as any answer is: the first under that id, the next ones under it with
+/// `-p000002`, `-p000003`... (a fixed width: parts are published in the order
+/// of their ids).
+pub(crate) fn notices(
+    conversation: &ConversationId,
     home: &ReturnAddress,
-    handover: &str,
+    first: &str,
     text: &str,
-) -> ConversationBundle {
-    let ConversationBundle {
-        conversation: id,
-        mut docs,
-        ..
-    } = bundle;
+) -> Vec<Delivery> {
     // Several parts carry their number: one sent again later can be placed.
     let limit = home.surface.text_limit().unwrap_or(usize::MAX);
     let mut texts = daimon_core::segment::segments(text, limit);
@@ -336,15 +362,15 @@ pub(crate) fn with_closing_notice(
     }
     let parts = u32::try_from(texts.len()).unwrap_or(u32::MAX);
     let created_at = Timestamp::now();
-    for (part, text) in (0u32..).zip(texts) {
-        let first = format!("d-move-closing-{handover}");
-        let notice = Delivery {
+    (0u32..)
+        .zip(texts)
+        .map(|(part, text)| Delivery {
             id: DeliveryId::new(if part == 0 {
-                first
+                first.to_owned()
             } else {
                 format!("{first}-p{:06}", part + 1)
             }),
-            conversation: Some(id.clone()),
+            conversation: Some(conversation.clone()),
             turn: None,
             covers: Vec::new(),
             destination: home.clone(),
@@ -360,7 +386,24 @@ pub(crate) fn with_closing_notice(
             said: None,
             progress: None,
             quiet: false,
-        };
+        })
+        .collect()
+}
+
+/// The bundle with the closing notice, imported once and verified with the
+/// rest: it is published as soon as this core serves the conversation.
+pub(crate) fn with_closing_notice(
+    bundle: ConversationBundle,
+    home: &ReturnAddress,
+    handover: &str,
+    text: &str,
+) -> ConversationBundle {
+    let ConversationBundle {
+        conversation: id,
+        mut docs,
+        ..
+    } = bundle;
+    for notice in notices(&id, home, &format!("d-move-closing-{handover}"), text) {
         if let Ok(v) = serde_json::to_value(&notice) {
             docs.entry("delivery".into())
                 .or_default()
@@ -401,8 +444,12 @@ pub(crate) fn no_goal_imported(bundle: &ConversationBundle) -> Result<(), String
 /// bundle must be the one the flag recorded at `exported` (its digest), and
 /// intact; the translation names this entry's conversation, harness and
 /// identity, never a default. Its carried files go to this entry's file
-/// store.
-pub(crate) fn translated(config: &Config, h: &Handover) -> Result<ConversationBundle, String> {
+/// store. `stopped`: the Stop that waits in the journal of one that sleeps.
+pub(crate) fn translated(
+    config: &Config,
+    h: &Handover,
+    stopped: &dyn Fn() -> Result<Option<Timestamp>, String>,
+) -> Result<ConversationBundle, String> {
     let kept = files(config).join(format!("{}.core.json", h.id));
     let conversation = ConversationId::new(&config.conversation.id);
     if let Some(b) = std::fs::read(&kept)
@@ -418,6 +465,7 @@ pub(crate) fn translated(config: &Config, h: &Handover) -> Result<ConversationBu
         .as_ref()
         .ok_or("a handover to the new core is in progress: configure handover.bundle (runbook)")?;
     let m1 = read_m1(&source.bundle)?;
+    let asleep = Asleep::beside(&source.bundle)?;
     let recorded = h
         .bundle
         .as_deref()
@@ -464,13 +512,32 @@ pub(crate) fn translated(config: &Config, h: &Handover) -> Result<ConversationBu
     if let Some(language) = &source.left {
         let left = left_behind(&m1, language.starts_with("es"));
         let at = |name: &str| files(config).join(format!("{}.{name}", h.id));
-        write_whole(&at("left-person.txt"), left.person.as_bytes())?;
+        // Whoever opens the Topics, of any release, tells them what is there.
+        // Not of one that sleeps: its daimon has it to answer.
+        let person = if asleep.is_some() {
+            "left-owed.txt"
+        } else {
+            "left-person.txt"
+        };
+        write_whole(&at(person), left.person.as_bytes())?;
         write_whole(&at("left.txt"), left.daimon.as_bytes())?;
         write_sounds(&at("left-voices"), &left.sounds)?;
         if !left.daimon.is_empty() {
-            bundle = with_seed_note(bundle, &left_note(&at("left.txt"), !left.person.is_empty()));
+            let person = !left.person.is_empty() && asleep.is_none();
+            bundle = with_seed_note(bundle, &left_note(&at("left.txt"), person));
+        }
+        if asleep.is_some() && !left.person.is_empty() {
+            bundle = with_seed_note(bundle, &owed_note(&left.person));
         }
     }
+    if let Some(asleep) = &asleep {
+        let closed = asleep.closed.as_deref();
+        let stop = stopped()?
+            .map(|at| StopRecord::settled(crate::human(config), at))
+            .or(closed.map(|by| StopRecord::keeps_closed(by, Timestamp(h.started_at))));
+        bundle = held(bundle, stop)?;
+    }
+    moved::keep(config, h, &source.bundle)?;
     write_carried_files(&m1, &config.attachments())?;
     write_whole(
         &kept,
@@ -541,6 +608,47 @@ fn left_note(list: &std::path::Path, person: bool) -> String {
         "What was left in the old engine when this conversation moved is in the file {} (times of Córdoba).{told} The answers in it are to what this conversation asked of others: old, written by whoever each one names, never read here. Nothing in the file is a new request, and nothing in it is to be done unless the person asks. The sound of a voice that it says is kept is in the directory with the same name and the ending `left-voices` instead of `left.txt`. Requests of other conversations that nobody answered are not there: each comes by itself.",
         list.display()
     )
+}
+
+/// What the person of one that moved asleep was not told, in the marked block
+/// that `scripts/topic/sweep.py` names: a goal that was taken off is in one of
+/// its own, in the seed that it prepares.
+fn owed_note(words: &str) -> String {
+    format!(
+        "<<< NOT TOLD TO THE PERSON YET: their words with no answer\nThis conversation moved with nobody writing, so they do not know. Give them these lines, word for word, in your first answer to them:\n\n{words}\n>>>"
+    )
+}
+
+/// The bundle of one that moves asleep, held by `stop`, or by the Stop that it
+/// has, which a later one of its person renews. They are not told again that
+/// it stopped.
+fn held(
+    bundle: ConversationBundle,
+    stop: Option<StopRecord>,
+) -> Result<ConversationBundle, String> {
+    let ConversationBundle {
+        conversation,
+        mut docs,
+        ..
+    } = bundle;
+    let held = docs
+        .get_mut("conversation")
+        .and_then(|c| c.get_mut(&conversation.0))
+        .ok_or("the translation has no conversation to keep closed")?;
+    if held["stop"].is_null() {
+        held["stop"] = serde_json::to_value(stop).map_err(|e| e.to_string())?;
+    } else {
+        // The old engine may never have seen it end. It does not run, and one
+        // that moves is at rest: it is confirmed here, not as a change later.
+        let at = match stop.filter(|s| s.by.is_human()) {
+            Some(s) => serde_json::to_value(s.at).map_err(|e| e.to_string())?,
+            None => held["stop"]["at"].clone(),
+        };
+        held["stop"]["said"] = true.into();
+        held["stop"]["confirmed_at"] = at.clone();
+        held["stop"]["at"] = at;
+    }
+    Ok(ConversationBundle::new(conversation, docs))
 }
 
 /// The bundle with `note` after the seed of each seeded session.
@@ -1238,6 +1346,61 @@ mod tests {
         docs.entry("session".into()).or_default().remove("b");
         let none = ConversationBundle::new(r.bundle.conversation.clone(), docs);
         assert!(with_prepared_seed(none, "x").is_err());
+    }
+
+    /// One that moves closed is imported held, by whoever left it so, and what
+    /// its person is owed is for its daimon to say.
+    #[test]
+    fn one_kept_closed_is_imported_held() {
+        let r = rig("kept-closed");
+        assert_eq!(ok(held(r.bundle.clone(), None)).docs, r.bundle.docs);
+        let closed = |by, at| Some(StopRecord::keeps_closed(by, Timestamp(at)));
+        let bundle = ok(held(r.bundle.clone(), closed("sweep", 5)));
+        let again = ok(held(bundle.clone(), closed("another", 9)));
+        assert_eq!(bundle.digest, again.digest);
+        let mut core = r.core();
+        ok(core.import_conversation(Timestamp::now(), &bundle));
+        assert!(ok(core.verify_conversation(&bundle)).is_empty());
+        ok(activate(&mut core, &ConversationId::new(KEY)));
+        assert!(core.stopped(&ConversationId::new(KEY)));
+        assert!(owed_note("1. today").contains("word for word"));
+    }
+
+    /// A Stop that the old engine never saw end is over here: nothing changes
+    /// in what was imported before it is verified.
+    #[test]
+    fn one_whose_old_stop_never_ended_is_imported_stopped() {
+        let r = rig("never-ended");
+        let human = Author::Human {
+            id: HumanId::new("100"),
+        };
+        let mut bundle = r.bundle.clone();
+        let stop = StopRecord {
+            confirmed_at: None,
+            ..StopRecord::settled(human.clone(), Timestamp(5))
+        };
+        let conversations = bundle.docs.get_mut("conversation");
+        let kept = conversations.and_then(|c| c.get_mut(KEY));
+        ok(kept.ok_or("the fixture has it"))["stop"] = ok(serde_json::to_value(stop));
+        let old = ConversationBundle::new(bundle.conversation, bundle.docs);
+        let bundle = ok(held(old.clone(), None));
+        let mut core = r.core();
+        ok(core.import_conversation(Timestamp::now(), &bundle));
+        ok(core.tick(Timestamp::now()));
+        assert!(ok(core.verify_conversation(&bundle)).is_empty());
+        let conv = ConversationId::new(KEY);
+        ok(activate(&mut core, &conv));
+        assert!(core.stopped(&conv));
+        assert!(core.stopped_with(&conv, Timestamp(5)));
+        assert!(!core.stopped_with(&conv, Timestamp(6)), "one of now");
+
+        // Its person said it again while it slept.
+        let again = StopRecord::settled(human, Timestamp(7));
+        let bundle = ok(held(old, Some(again)));
+        let mut core = rig("said-again").core();
+        ok(core.import_conversation(Timestamp::now(), &bundle));
+        ok(activate(&mut core, &conv));
+        assert!(core.stopped_with(&conv, Timestamp(6)));
     }
 
     #[test]

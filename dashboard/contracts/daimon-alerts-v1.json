@@ -2,6 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/AlterMundi/daimon-alerts/schemas/daimon-alerts-v1.json",
   "title": "Daimon Alerts v1",
+  "description": "Wire schema daimon-alerts/v1, contract revision 1.1. Revision 1.1 is additive: withheld receipt outcome and delivery state, GET /v1/contract.",
   "$defs": {
     "IncidentInput": {
       "type": "object",
@@ -141,6 +142,16 @@
       "required": []
     },
     "ReceiptInput": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SentReceipt"
+        },
+        {
+          "$ref": "#/$defs/WithheldReceipt"
+        }
+      ]
+    },
+    "SentReceipt": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -168,6 +179,28 @@
       "required": [
         "request_id",
         "outcome"
+      ]
+    },
+    "WithheldReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "request_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$"
+        },
+        "outcome": {
+          "const": "withheld"
+        },
+        "withheld_reason": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]{0,63}$"
+        }
+      },
+      "required": [
+        "request_id",
+        "outcome",
+        "withheld_reason"
       ]
     },
     "Acceptance": {
@@ -263,7 +296,8 @@
             "pending",
             "uncertain",
             "delivered",
-            "failed"
+            "failed",
+            "withheld"
           ]
         },
         "projection": {
@@ -348,7 +382,8 @@
           "enum": [
             "uncertain",
             "delivered",
-            "failed"
+            "failed",
+            "withheld"
           ]
         }
       },
@@ -545,6 +580,39 @@
         "service_time",
         "state",
         "observers"
+      ]
+    },
+    "Contract": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema": {
+          "const": "daimon-alerts/v1"
+        },
+        "contract_revision": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,3}\\.[0-9]{1,4}$"
+        },
+        "receipt_outcomes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]{0,63}$"
+          }
+        },
+        "delivery_states": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]{0,63}$"
+          }
+        }
+      },
+      "required": [
+        "schema",
+        "contract_revision",
+        "receipt_outcomes",
+        "delivery_states"
       ]
     },
     "Error": {

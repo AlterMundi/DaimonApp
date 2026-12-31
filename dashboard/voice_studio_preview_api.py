@@ -13,7 +13,7 @@ from scripts import speech_render as speech
 from .codex_voice import AvatarVoiceLease,CodexVoiceUnavailable
 from .voice_admission import admit_voice,hold_voice_task,VoiceAdmissionError
 from .provider import ProviderUnavailable
-from .voice_studio import configured_profiles
+from .voice_studio import configured_live_profiles
 from .voice_studio_render import PreviewRunner,PreviewUnavailable
 
 PATH='/api/interaction/avatars/voice/previews'
@@ -25,7 +25,7 @@ class PreviewService:
         self.running={}
 
     def receiving(self):
-        profiles=configured_profiles(self.config)
+        profiles=configured_live_profiles(self.config)
         capacity=getattr(self.app.state,'voice_preview_capacity',None)
         if not profiles or capacity is None:raise ValueError('Voice previews are not configured')
         binding=self.config['speech_openai']['binding'];raw=speech.private_bytes(binding,16384)
