@@ -416,6 +416,63 @@ async fn a_message_that_waits_is_withdrawn_by_its_person() {
     );
 }
 
+/// `/cancel` withdraws of the selected conversation only. A selection that names
+/// none is not every conversation: nothing is withdrawn, and they are told.
+#[tokio::test]
+async fn a_cancel_withdraws_only_of_the_conversation_it_selects() {
+    let (app, db, _dir, driver) = general_with_bee(Engine::New);
+    let store = &app.shared.store;
+    let defaults = &app.shared.session_defaults;
+    let other = store.ensure_session(C, 100, defaults).unwrap().id;
+    let other = json!({"source": format!("session:{other}"), "revision": "0".repeat(64)});
+    let question =
+        json!({"source": format!("request:{}", "a".repeat(32)), "revision": "0".repeat(64)});
+    let waiting = [given_to(&app, B, "one"), given_to(&app, B, "two")];
+    let sql = rusqlite::Connection::open(db.path()).unwrap();
+    let hold = "INSERT INTO bot_state(key,value) VALUES('native_writer_hold:100:7','{}')";
+    sql.execute(hold, []).unwrap();
+    for id in &waiting {
+        routing::dispatch(&app, id, 100).await.unwrap();
+    }
+    let still = || -> i64 {
+        let marked = "SELECT COUNT(*) FROM bot_state b JOIN interaction_instructions i
+            ON b.key='choice_waits:'||i.id WHERE i.phase='queued'";
+        sql.query_row(marked, [], |r| r.get(0)).unwrap()
+    };
+    assert_eq!(still(), 2);
+
+    let line = web_submit(&app, "/cancel", other.clone());
+    conversation_inputs::command_input(&app, 100, &line)
+        .await
+        .unwrap();
+    assert_eq!(still(), 2);
+    let told = shown(&app);
+    assert!(
+        told.iter().any(|t| t.contains("to this conversation")),
+        "{told:?}"
+    );
+
+    let gone = sql.execute("DELETE FROM sessions WHERE thread_id=?1", [C.thread_id]);
+    assert_eq!(gone.unwrap(), 1);
+    for selection in [other, question] {
+        let line = web_submit(&app, "/cancel", selection);
+        let refused = conversation_inputs::command_input(&app, 100, &line).await;
+        let refused = format!("{:#}", refused.unwrap_err());
+        assert!(refused.contains("nothing was withdrawn"), "{refused}");
+        assert_eq!(still(), 2);
+    }
+
+    sql.execute(
+        "DELETE FROM bot_state WHERE key LIKE 'native_writer_hold:%'",
+        [],
+    )
+    .unwrap();
+    for _ in 0..2 {
+        telegram_ingress::release_waiting_choices(&app).await;
+    }
+    assert_eq!(given(&driver, B).len(), 2);
+}
+
 /// A goal for the selected topic is a command as any other: it moves nothing.
 #[tokio::test]
 async fn a_goal_of_the_selected_topic_does_not_begin_its_move() {

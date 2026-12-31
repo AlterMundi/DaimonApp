@@ -1309,7 +1309,14 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
                 reply,
                 "nothing was withdrawn",
             )?,
-            (None, Some(reply)) => app.shared.store.conversation_selected_key(human, reply)?,
+            // One that is not found is not every conversation: only without a
+            // selection does it withdraw all that waits.
+            (None, Some(reply)) => Some(
+                app.shared
+                    .store
+                    .conversation_selected_key(human, reply)?
+                    .context("The selected conversation is no longer available: nothing was withdrawn. Select the conversation again")?,
+            ),
             (None, None) => None,
         };
         super::new_core::withdraw_waiting(app, human, only, cfg.entry(), &request.id)?;

@@ -678,11 +678,15 @@ pub(super) fn withdraw_waiting(
         .store
         .conversation_choices_withdrawn(human, only)?;
     let spanish = super::silence::spanish(&app.shared);
-    let mut text = match (spanish, withdrawn.is_empty()) {
-        (true, true) => "No hay ningún mensaje tuyo esperando para salir.",
-        (true, false) => "Retirado, no va a salir:",
-        (false, true) => "No message of yours is waiting to go.",
-        (false, false) => "Withdrawn, it will not go:",
+    let mut text = match (spanish, withdrawn.is_empty(), only) {
+        (true, true, None) => "No hay ningún mensaje tuyo esperando para salir.",
+        (true, true, Some(_)) => {
+            "No hay ningún mensaje tuyo a esta conversación esperando para salir."
+        }
+        (true, false, _) => "Retirado, no va a salir:",
+        (false, true, None) => "No message of yours is waiting to go.",
+        (false, true, Some(_)) => "No message of yours to this conversation is waiting to go.",
+        (false, false, _) => "Withdrawn, it will not go:",
     }
     .to_owned();
     for words in &withdrawn {

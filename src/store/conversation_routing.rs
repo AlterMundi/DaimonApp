@@ -790,7 +790,8 @@ impl Store {
     }
 
     /// The conversation of a session that the app's page has selected, only to
-    /// name it: whether it can take a message is not looked at.
+    /// name it: whether it can take a message is not looked at. `None`: the
+    /// selection names none that is theirs, which is not the same as no selection.
     pub(crate) fn conversation_selected_key(
         &self,
         human: i64,
