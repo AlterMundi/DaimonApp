@@ -398,7 +398,6 @@ def spoken_with_a_file(x, general):
     with contextlib.closing(sqlite3.connect(x.db, timeout=20)) as db, db:
         cut = db.execute("""UPDATE integrator_stream SET whole=NULL,doc=json_remove(doc,'$.cut','$.chars')
             WHERE length(text)=4000 AND source IN ('conversation_inputs','interaction_sources')""").rowcount
-        db.execute("DELETE FROM integrator_stream_backfills WHERE source='whole texts'")
     x.j.start()
     x.j.wait_control_socket(x.j.socket)
     shown = x.message(ident)

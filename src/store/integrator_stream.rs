@@ -1077,25 +1077,22 @@ pub(super) fn init_on(conn: &Connection) -> Result<()> {
     complete(conn)
 }
 
-/// The words of the events that fill the bound and were written before the
-/// stream kept them whole: they are taken from the row that each one is of, only
+/// The words of the events that fill the bound and were written by a release that
+/// did not keep them whole: they are taken from the row that each one is of, only
 /// if it still begins with what the event says. One whose row says something else
 /// now, or is gone, says that it is only the start (`doc.only_start`). What the
 /// new core wrote is completed by its entry, when it starts.
+///
+/// Each event says by itself if it is still to be done, and no mark says that all
+/// were: a release put back for a while writes more of them.
+/// This is only for as long as an older release can still write here: it is
+/// retired with the old engine.
 fn complete(conn: &Connection) -> Result<()> {
-    const DONE: &str = "whole texts";
-    let done: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM integrator_stream_backfills WHERE source=?1)",
-        [DONE],
-        |row| row.get(0),
-    )?;
-    if done {
-        return Ok(());
-    }
     let mut short: BTreeMap<String, Vec<(i64, String, String)>> = BTreeMap::new();
     let mut rows = conn.prepare(
         "SELECT source,seq,source_key,text FROM integrator_stream
-         WHERE whole IS NULL AND length(text)>=?1",
+         WHERE whole IS NULL AND length(text)>=?1
+           AND json_extract(CASE WHEN json_valid(doc) THEN doc END,'$.only_start') IS NULL",
     )?;
     for row in rows.query_map([TEXT_BOUND], |r| {
         Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)))
@@ -1143,10 +1140,6 @@ fn complete(conn: &Connection) -> Result<()> {
             };
         }
     }
-    conn.execute(
-        "INSERT INTO integrator_stream_backfills(source,completed_at) VALUES(?1,?2)",
-        params![DONE, now_string()],
-    )?;
     Ok(())
 }
 
@@ -1534,7 +1527,6 @@ mod tests {
             // as that release left it
             conn.execute_batch(
                 "UPDATE integrator_stream SET whole=NULL,doc=json_remove(doc,'$.cut','$.chars');
-                 DELETE FROM integrator_stream_backfills WHERE source='whole texts';
                  UPDATE conversation_inputs SET doc=json_set(doc,'$.text','other words') WHERE id='changed';
                  DELETE FROM integrator_stream WHERE text='other words';",
             )
@@ -1564,6 +1556,38 @@ mod tests {
         assert_eq!(changed["text"], format!("{start}…"));
         assert_eq!(changed["doc"]["only_start"], true);
         assert_eq!(changed["doc"].get("chars"), None);
+        // That release is put back, and writes one more: once this one returns, it
+        // is whole too, and what was already settled stays as it was.
+        let before = told();
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO conversation_inputs(id,human_id,session_id,native_thread,phase,doc,instance_id,created_at)
+                 VALUES('between',100,?1,'general','accepted',?2,'here','2026-12-31T07:31:26Z')",
+                params![general.id, json!({"id": "between", "text": long("between")}).to_string()],
+            )
+            .unwrap();
+            let made = conn
+                .execute(
+                    "UPDATE integrator_stream SET whole=NULL,doc=json_remove(doc,'$.cut','$.chars')
+                     WHERE source_key LIKE 'between%' AND length(text)=4000",
+                    [],
+                )
+                .unwrap();
+            assert!(made > 0);
+        }
+        drop(store);
+        let store = open(&path);
+        let page = store.integrator_stream_page(100, 0, 100).unwrap();
+        let after: Vec<&Value> = (page["items"].as_array().unwrap().iter())
+            .filter(|e| e["text"].as_str().is_some_and(|text| text.len() > 20))
+            .collect();
+        assert_eq!(after[..2], [&before[0], &before[1]]);
+        assert!(after.len() > 2);
+        for one in &after[2..] {
+            assert_eq!(one["text"], long("between"));
+            assert_eq!(one["doc"].get("cut"), None);
+        }
     }
 
     #[test]
