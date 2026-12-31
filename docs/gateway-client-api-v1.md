@@ -391,13 +391,16 @@ readers are not switched yet.
   the answer from there on, as one with `kind: "answer"` that came at that moment.
   Where the answer has a message of its own, it is a `reply` with
   `kind: "answer"`, also if the same words are there as said on the way: then
-  they are shown twice, and only that one is the answer. An answer comes
-  when all its pieces were acknowledged, and once: where it was given at two
-  places of the conversation, as one of them has it. Only after a delivery that
-  failed can a part of it come first, and then the whole. A `progress` reply that
-  no `status` names is, so far, only what was said on the way; nothing follows
-  from it about the turn. An earlier release wrote neither for an answer whose
-  words were there, and those of before the first start of this one stay so.
+  they are shown twice, and only that one is the answer. A `progress` reply
+  that no `status` names is, so far, only what was said on the way; nothing
+  follows from it about the turn. One limit: where an answer is given at two
+  places of the conversation (to a message of the app that was read late, and
+  to one of Telegram), which of its deliveries is the answer is not said. It is
+  not named, unless it was told before the second place had it, and the `reply`
+  of each place comes or not as in an earlier release: a client can have it
+  twice, or only as said on the way. An earlier release wrote neither for an
+  answer whose words were there, and those of before the first start of this
+  one stay so.
   What it says in a turn that serves nothing of the person has `asked_by`, with
   whose it is in `kind`: `topic` (another conversation, with `conversation` and
   `name`), `being` (another being, or somebody of the tribe, with `author` and

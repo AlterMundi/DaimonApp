@@ -72,8 +72,9 @@
 //!   only said on the way. An answer sent as a message of its own has its own
 //!   row, also where its words were there as said on the way: they are there
 //!   twice, and only one of them is the answer. The words are never compared
-//!   to know which it was. An answer given at two places of the conversation
-//!   has the rows of one of them, whole. Answers of before the first start of a release that
+//!   to know which it was. An answer given at two places of the
+//!   conversation is told as an earlier release does, and not named: which of its
+//!   deliveries is the answer is for who makes them to say (#1787). Answers of before the first start of a release that
 //!   does so stay as they were told. After the turn none is written any more. A step of
 //!   the goal is told to run from its start, though it said nothing yet.
 //! - **Settled by hand is said so.** An answer whose acknowledgement was lost
@@ -160,15 +161,11 @@ pub(crate) enum Only {
     /// Not if one of these is there: the words of an answer, as an earlier
     /// release left them.
     Without(Vec<String>),
-    /// Not if one of these was told as the answer: it is the same one, at
-    /// another place.
-    First(Vec<String>),
     /// Not if the Gateway already shows this message of the app here, as it
     /// does with what was said by voice.
     Unless(String),
-    /// Only if this reply was written as said on the way, and none of these is
-    /// there: the same answer, at another place.
-    Proves(String, Vec<String>),
+    /// Only if this reply was written as said on the way.
+    Proves(String),
     /// Only if this one is there: the end of a turn that was told to run. The
     /// same row comes later as `Always` when the turn has something to show.
     With(String),
@@ -490,79 +487,39 @@ fn seen_at(d: &Delivery) -> Option<u64> {
     }
 }
 
-/// How the answer of a turn is told: once, whole, as one place has it. Each
-/// place splits it in its own way, and a message that was read late gets it
-/// again where it was written, also after the other one was told. Of each of its
-/// deliveries, those of the other places: where one of them was told as the
-/// answer, this one is not. None, if it is not told now.
-fn told_as<'a>(all: impl Iterator<Item = &'a Delivery>) -> HashMap<&'a str, Option<Vec<String>>> {
-    let mut turns: HashMap<&TurnId, Vec<Vec<&Delivery>>> = HashMap::new();
+/// The turns whose answer is given at two places of the conversation: a message
+/// that was read late gets it again where it was written, split in its own way.
+/// The stream has each delivery, and does not say which of them is the answer:
+/// they are told as an earlier release tells them, and none is named.
+fn at_two_places<'a>(all: impl Iterator<Item = &'a Delivery>) -> HashSet<&'a TurnId> {
+    let mut first = HashMap::new();
+    let mut two = HashSet::new();
     for d in all.filter(|d| d.kind == DeliveryKind::Answer && d.late.is_none()) {
         let Some(turn) = &d.turn else { continue };
-        let places = turns.entry(turn).or_default();
-        let place = |x: &Delivery| (x.destination.surface, x.destination.conversation.clone());
-        let same = |x: &Delivery| place(x) == place(d) && x.audience == d.audience;
-        match places.iter_mut().find(|at| same(at[0])) {
-            Some(at) => at.push(d),
-            None => places.push(vec![d]),
+        let place = (
+            d.destination.surface,
+            &d.destination.conversation,
+            &d.audience,
+        );
+        if *first.entry(turn).or_insert(place) != place {
+            two.insert(turn);
         }
     }
-    let words = |at: &[&Delivery]| -> String {
-        let texts = at.iter().flat_map(|d| d.text.chars());
-        texts.filter(|c| !c.is_whitespace()).collect()
-    };
-    let whole = |at: &[&Delivery]| {
-        at.iter().all(|d| seen_at(d).is_some()) && at.iter().map(|d| d.part).eq(0..at[0].parts)
-    };
-    // Some of it waits for a person, or was given up.
-    let fails = |at: &[&Delivery]| {
-        let waits = |d: &Delivery| {
-            matches!(
-                d.state,
-                DeliveryState::Pending | DeliveryState::Sending { .. }
-            )
-        };
-        at.iter().any(|d| !waits(d) && seen_at(d).is_none())
-    };
-    let there = |at: &[&Delivery]| -> usize {
-        let seen = at.iter().filter(|d| seen_at(d).is_some());
-        seen.map(|d| d.text.chars().count()).sum()
-    };
-    let mut out = HashMap::new();
-    for mut places in turns.into_values() {
-        for at in &mut places {
-            at.sort_by_key(|d| d.part);
-        }
-        let said: Vec<_> = match places.len() {
-            1 => vec![String::new()],
-            _ => places.iter().map(|at| words(at)).collect(),
-        };
-        for (n, at) in places.iter().enumerate() {
-            let same: Vec<usize> = (0..places.len()).filter(|m| said[*m] == said[n]).collect();
-            let told = if whole(at) {
-                // One that fails keeps this one out no more: it lacks words.
-                Some(
-                    same.iter()
-                        .filter(|m| !fails(&places[**m]))
-                        .copied()
-                        .collect(),
-                )
-            } else if same.iter().all(|m| fails(&places[*m])) {
-                // None is whole, nor will be by itself: the one with most of it.
-                let most = same.iter().rev().max_by_key(|m| there(&places[**m]));
-                (most == Some(&n)).then(|| same.clone())
-            } else {
-                None
-            };
-            let others = told.map(|told: Vec<usize>| {
-                let others = told.into_iter().filter(|m| *m != n);
-                let ids = others.flat_map(|m| places[m].iter().map(|d| d.id.0.clone()));
-                ids.collect::<Vec<_>>()
-            });
-            out.extend(at.iter().map(|d| (d.id.0.as_str(), others.clone())));
-        }
+    two
+}
+
+/// How an earlier release tells an answer: not where its words were there while
+/// its turn ran.
+fn unless_said(obs: &Observation, d: &Delivery) -> Only {
+    let words: Vec<_> = (obs.deliveries.iter())
+        .filter(|x| x.kind == DeliveryKind::Progress && x.turn == d.turn && x.text == d.text)
+        .map(|x| x.id.0.clone())
+        .collect();
+    if words.is_empty() {
+        Only::Always
+    } else {
+        Only::Without(words)
     }
-    out
 }
 
 /// Leaves the answers of before `since` as an earlier release told them: none
@@ -579,15 +536,8 @@ fn as_before(rows: &mut Vec<Row>, obs: &Observation, since: &Point) {
     };
     rows.retain(|r| (r.kind, r.source) != ("status", "core_deliveries") || !named(r));
     for r in (rows.iter_mut()).filter(|r| (r.kind, r.source) == ("reply", "core_deliveries")) {
-        let Some(d) = old.get(r.key.as_str()) else {
-            continue;
-        };
-        let words: Vec<_> = (obs.deliveries.iter())
-            .filter(|x| x.kind == DeliveryKind::Progress && x.turn == d.turn && x.text == d.text)
-            .map(|x| x.id.0.clone())
-            .collect();
-        if !words.is_empty() {
-            r.only = Only::Without(words);
+        if let Some(d) = old.get(r.key.as_str()) {
+            r.only = unless_said(obs, d);
         }
     }
 }
@@ -767,7 +717,7 @@ pub(crate) fn rows(
     let shown = |d: &Delivery| {
         d.destination.shows(home) && visible_to(&d.audience, human) && made_here(&d.id.0, space)
     };
-    let told_as = told_as(obs.deliveries.iter().filter(|d| shown(d)));
+    let twice = at_two_places(obs.deliveries.iter().filter(|d| shown(d)));
     for d in &obs.deliveries {
         let running = |t: &daimon_core::ids::TurnId| {
             obs.turns
@@ -793,13 +743,7 @@ pub(crate) fn rows(
                 *last = at.max(*last);
             }
         }
-        let Some(others_have) = told_as
-            .get(d.id.0.as_str())
-            .cloned()
-            .unwrap_or(Some(Vec::new()))
-        else {
-            continue;
-        };
+        let twice = kind == "answer" && d.turn.as_ref().is_some_and(|t| twice.contains(t));
         // Only an answer completes its turn in the app: a notice (a quota
         // refusal, a stop) says something about the turn and answers nothing.
         // What it says while it runs names its turn, and answers nothing yet.
@@ -833,13 +777,13 @@ pub(crate) fn rows(
             text,
             whole,
             doc,
-            only: if others_have.is_empty() {
-                Only::Always
+            only: if twice {
+                unless_said(obs, d)
             } else {
-                Only::First(others_have.clone())
+                Only::Always
             },
         });
-        if kind == "answer" && is_last(&obs.deliveries, d) {
+        if kind == "answer" && !twice && is_last(&obs.deliveries, d) {
             let it = d.id.0.clone();
             let mut doc = json!({"local_turn": turn, "conversation": home, "engine": "new",
                 "answer": it});
@@ -854,7 +798,7 @@ pub(crate) fn rows(
                 text: None,
                 whole: None,
                 doc,
-                only: Only::Proves(it, others_have),
+                only: Only::Proves(it),
             });
         }
     }
@@ -1184,18 +1128,7 @@ impl Writer {
                             |x| x.get::<_, bool>(0),
                         )
                         .map_err(failed)?,
-                    Only::First(others) => {
-                        let mut none = true;
-                        for id in others {
-                            none &= !is_answer(&tx, &scope, id).map_err(failed)?;
-                        }
-                        none
-                    }
-                    Only::Proves(local, others) => {
-                        let mut none = true;
-                        for id in others {
-                            none &= !is_answer(&tx, &scope, id).map_err(failed)?;
-                        }
+                    Only::Proves(local) => {
                         let was: Option<String> = there
                             .query_row(params![r.source, format!("{scope}{local}"), "reply"], |x| {
                                 x.get(3)
@@ -1203,7 +1136,7 @@ impl Writer {
                             .optional()
                             .map_err(failed)?;
                         was.and_then(|was| serde_json::from_str::<Value>(&was).ok())
-                            .is_some_and(|was| none && was["kind"] == "progress")
+                            .is_some_and(|was| was["kind"] == "progress")
                     }
                     Only::Without(keys) => {
                         let mut none = true;
@@ -1283,20 +1216,6 @@ impl Writer {
         }
         Ok(Some(done))
     }
-}
-
-/// Whether the app has this delivery as the answer: by its own row, or by the
-/// status that names the one that was said on the way.
-fn is_answer(tx: &Connection, scope: &str, id: &str) -> rusqlite::Result<bool> {
-    tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM integrator_stream
-         WHERE source='core_deliveries' AND source_key=?1 AND kind='reply'
-         AND json_extract(doc,'$.kind')='answer')
-         OR EXISTS(SELECT 1 FROM integrator_stream
-         WHERE source='core_deliveries' AND source_key=?2 AND kind='status')",
-        params![format!("{scope}{id}"), format!("{scope}{id}:answer")],
-        |x| x.get(0),
-    )
 }
 
 /// Writes the whole text of a row that cuts it, in the row itself.

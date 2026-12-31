@@ -854,39 +854,6 @@ fn the_row_that_proves_to_be_the_answer_is_named() {
             vec![6],
         ),
         (
-            "it is given at a second place too",
-            vec![seen(5, progress, "World")],
-            vec![
-                gone(5, "World"),
-                seen(6, said, "World"),
-                elsewhere(7, "World"),
-            ],
-            vec![],
-            vec![6],
-        ),
-        (
-            "only the second place has it",
-            vec![seen(5, progress, "World")],
-            vec![
-                moves(5, 6),
-                of(6, said, "World", dismissed.clone()),
-                elsewhere(7, "World"),
-            ],
-            vec![],
-            vec![7],
-        ),
-        (
-            "the second place has it, and its words were never there",
-            vec![],
-            vec![
-                gone(5, "World"),
-                of(6, said, "World", dismissed.clone()),
-                elsewhere(7, "World"),
-            ],
-            vec![],
-            vec![7],
-        ),
-        (
             "only the second place has it, and the words stay there",
             vec![seen(5, progress, "World")],
             vec![seen(5, progress, "World"), elsewhere(7, "World")],
@@ -916,13 +883,6 @@ fn the_row_that_proves_to_be_the_answer_is_named() {
             ],
             vec![],
             vec![6, 7, 8],
-        ),
-        (
-            "in its place, and given at a second one",
-            vec![seen(5, progress, "World")],
-            vec![seen(5, said, "World"), elsewhere(7, "World")],
-            vec![5],
-            vec![],
         ),
         (
             "sent apart, and its words were never there",
@@ -1034,110 +994,88 @@ fn the_row_that_proves_to_be_the_answer_is_named() {
     }
 }
 
-/// An answer given at two places, that split it each in its own way, is told
-/// once, whole, as one of them has it, in whatever order they are acknowledged
-/// and also where the second one comes after the first was told.
+/// Which delivery is the answer is not known where it is given at two places:
+/// the stream says what an earlier release says of it, and names none.
 #[test]
-fn an_answer_given_at_two_places_is_told_once_and_whole() {
+fn an_answer_given_at_two_places_is_told_as_before() {
     use daimon_core::ids::DeliveryId;
-    // What there is of each delivery: `.` not yet, `p` said on the way, `w`
-    // waits, `y` seen, `u` nobody knows, `x` given up. `[First, End]` in three
-    // pieces in the topic, and in two in the app.
-    let texts = [
-        ("Fir", 0, 3),
-        ("st", 1, 3),
-        ("End", 2, 3),
-        ("First", 0, 2),
-        ("End", 1, 2),
-    ];
-    let look = |states: &str| {
-        let mut all = Vec::new();
-        for ((n, (text, part, parts)), is) in (4u32..).zip(texts).zip(states.chars()) {
-            let state = match is {
-                '.' => continue,
-                'w' => DeliveryState::Pending,
-                'u' => DeliveryState::Uncertain {
-                    since: Timestamp(11),
-                    revision: 1,
-                },
-                'x' => DeliveryState::Resolved {
-                    action: ResolveAction::Dismissed,
-                },
-                _ => published(),
-            };
-            let mut one = answer(&[], state);
-            one.id = DeliveryId::new(format!("d-e{n:010}"));
-            (one.text, one.part, one.parts) = (text.into(), part, parts);
-            if is == 'p' {
-                one.kind = DeliveryKind::Progress;
-            }
-            if n > 6 {
-                (one.destination.surface, one.destination.conversation) =
-                    (Surface::Web, "100:0".into());
-            }
-            all.push(one);
-        }
-        let ended = !states.contains('p') || states.contains('y');
-        let mut obs = observed(all);
-        obs.turns = vec![turn(2, false, ended.then(completed))];
-        rows(&obs, "-1001:8", "e", "100", Timestamp(20))
+    let of = |n: u32, kind, text: &str, state| {
+        let mut one = answer(&[], state);
+        (one.id, one.kind) = (DeliveryId::new(format!("d-e{n:010}")), kind);
+        one.text = text.into();
+        one
     };
+    let (progress, said) = (DeliveryKind::Progress, DeliveryKind::Answer);
+    let app = |n, text, state| {
+        let mut one = of(n, said, text, state);
+        (one.destination.surface, one.destination.conversation) = (Surface::Web, "100:0".into());
+        one
+    };
+    let here = |n, kind, text| of(n, kind, text, published());
+    let words = || here(4, progress, "World");
+    let waits = DeliveryState::Pending;
     for (case, passes, want) in [
-        ("both at once", &["yyyyy"][..], &[4, 5, 6][..]),
-        ("the app first", &["wwwyy", "yyyyy"], &[7, 8]),
         (
-            "the topic begins, the app ends",
-            &["ywwww", "ywwyy", "yyyyy"],
-            &[7, 8],
+            "one took the words that were there: the other has a row",
+            vec![
+                vec![words()],
+                vec![here(4, said, "World"), app(5, "World", waits.clone())],
+                vec![here(4, said, "World"), app(5, "World", published())],
+            ],
+            vec!["d-e0000000005"],
         ),
         (
-            "the app comes when the topic began",
-            &["yww..", "ywwyy", "yyyyy"],
-            &[7, 8],
+            "sent apart, and its words were there",
+            vec![
+                vec![words()],
+                vec![
+                    words(),
+                    here(5, said, "World"),
+                    app(6, "World", published()),
+                ],
+            ],
+            vec![],
         ),
         (
-            "the app comes when the topic was told",
-            &["yyy..", "yyyyy"],
-            &[4, 5, 6],
+            "its words were not there: each place has it",
+            vec![vec![here(5, said, "World"), app(6, "World", published())]],
+            vec!["d-e0000000005", "d-e0000000006"],
         ),
         (
-            "in its place, and told elsewhere before",
-            &["...pp", "yyypp", "yyyyy"],
-            &[4, 5, 6],
-        ),
-        (
-            "in its place, and given elsewhere after",
-            &["...pp", "...yy", "yyyyy"],
-            &[8],
-        ),
-        ("the topic never whole", &["yxyyy"], &[7, 8]),
-        ("the app given up", &["yyyxx"], &[4, 5, 6]),
-        ("none is whole: what most is there", &["uyyuy"], &[5, 6]),
-        ("one fails, and there is no other", &["yuy.."], &[4, 6]),
-        (
-            "it failed, and the other one comes whole",
-            &["yuy..", "yuyyy", "yyyyy"],
-            &[4, 6, 7, 8],
+            "the limit: told before the second place had it",
+            vec![
+                vec![words()],
+                vec![here(4, said, "World")],
+                vec![here(4, said, "World"), app(5, "World", published())],
+            ],
+            vec!["d-e0000000004:answer", "d-e0000000005"],
         ),
     ] {
         let dir = ok(tempfile::tempdir());
         let path = store(dir.path(), true);
-        let mut w = ok(Writer::new(&path, "100", "-1001:8"));
-        for states in passes {
-            ok(w.write(&look(states)));
-        }
-        let answers = || -> Vec<u32> {
-            let all = told(&path).into_iter();
-            let mut all: Vec<_> = (all)
-                .filter(|t| t.ends_with(" answer") || t.ends_with(":answer"))
-                .map(|t| ok(t[3..13].parse()))
-                .collect();
-            all.sort_unstable();
-            all
+        let look = |deliveries: &Vec<daimon_core::model::Delivery>| {
+            let ended = deliveries.iter().any(|d| d.kind == said);
+            let mut obs = observed(deliveries.clone());
+            obs.turns = vec![turn(2, false, ended.then(completed))];
+            rows(&obs, "-1001:8", "e", "100", Timestamp(20))
         };
+        let answers = || -> Vec<String> {
+            let all = told(&path).into_iter();
+            all.filter(|t| t.ends_with(" answer") || t.ends_with(":answer"))
+                .map(|t| {
+                    t.trim_start_matches("e:")
+                        .trim_end_matches(" answer")
+                        .to_owned()
+                })
+                .collect()
+        };
+        let mut w = ok(Writer::new(&path, "100", "-1001:8"));
+        for one in &passes {
+            ok(w.write(&look(one)));
+        }
         assert_eq!(answers(), want, "{case}");
         let mut again = ok(Writer::new(&path, "100", "-1001:8"));
-        ok(again.write(&look(passes[passes.len() - 1])));
+        ok(again.write(&look(&passes[passes.len() - 1])));
         assert_eq!(answers(), want, "{case}, after a restart");
     }
 }
