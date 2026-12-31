@@ -114,7 +114,9 @@ impl Core {
             None => String::new(),
         };
         let reason = format!("to send a request to {}{about}", ask.to);
-        let wait = self.new_wait(&reason, on, Some(until), polled);
+        let mut wait = self.new_wait(&reason, on, Some(until), polled);
+        // A file that is there already holds: it was made before the call.
+        wait.existing = true;
         let cid = self.open_work(&conv.id, None, None, link, wait, Some(until_ms));
         if let Some(mut c) = self.state.consultations.get(&cid).cloned() {
             c.question = ask.question;

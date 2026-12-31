@@ -2191,7 +2191,8 @@ pub struct Wait {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub met: Vec<(usize, String)>,
     /// A file that was there before the wait began counts too: it marks the
-    /// end of a worker, which may come before its registration.
+    /// end of a worker, which may come before its registration, or a
+    /// condition of a held request, which may hold before the call.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub existing: bool,
     /// It wakes then anyway, whatever the condition.
