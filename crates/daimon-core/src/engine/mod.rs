@@ -60,7 +60,7 @@ use crate::ids::{
 use crate::model::{
     Attempt, Audience, BindingState, Consultation, ConsultationState, Conversation,
     ConversationProject, Delivery, DeliveryKind, DeliveryState, Goal, Hold, ModuleRecord, Original,
-    Phase, ProgressText, ProjectMark, ResolveAction, Session, TopicCreation, Turn,
+    Phase, ProgressText, ProjectMark, ResolveAction, Session, SpeaksTo, TopicCreation, Turn,
 };
 use crate::store::{DocWrite, Store};
 use crate::wake::Wake;
@@ -1421,7 +1421,11 @@ impl Core {
         self.state.turns.insert(v.id.clone(), v);
         self.volatile = true;
     }
-    pub(crate) fn put_delivery(&mut self, v: Delivery) {
+    pub(crate) fn put_delivery(&mut self, mut v: Delivery) {
+        let turn = v.turn.as_ref().and_then(|t| self.state.turns.get(t));
+        if turn.is_some_and(|t| t.took_unsaid) {
+            v.speaks_to = Some(SpeaksTo::Unknown);
+        }
         self.dirty.insert(("delivery", v.id.0.clone()));
         if let Some(old) = self.state.deliveries.remove(&v.id) {
             self.state.idx.delivery(&old, false);

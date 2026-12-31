@@ -1551,6 +1551,7 @@ impl Core {
                     for_pause: false,
                     closed: false,
                     speaks_to: Some(speaks_to),
+                    took_unsaid: false,
                 });
                 self.count_continuation(&session.conversation, &turn);
                 self.emit(EventKind::TurnStarted {
@@ -2029,6 +2030,7 @@ impl Core {
             for_pause: false,
             closed: false,
             speaks_to: Some(speaks_to),
+            took_unsaid: false,
         });
         if self.wake_binds(conversation) {
             self.wake_carried(conversation, &turn);

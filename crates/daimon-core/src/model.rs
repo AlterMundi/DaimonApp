@@ -989,6 +989,11 @@ pub struct Turn {
     /// messages, their writers say it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speaks_to: Option<SpeaksTo>,
+    /// As it ended, its harness had not said whether it took a message that was
+    /// sent into it: whom what it gives speaks to is not known, and stays so
+    /// (`put_delivery`), whatever is confirmed afterwards.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub took_unsaid: bool,
 }
 
 /// The last line of a turn's progress message: state, time and tools (#1931).

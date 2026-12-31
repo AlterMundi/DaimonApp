@@ -20,7 +20,7 @@ use crate::model::{
     AttemptState, AttemptVia, Audience, CommissionState, ConsultationState, Delivery, DeliveryKind,
     DeliveryState, EarlyStop, Evidence, EvidenceKind, Failures, FenceReason, InterruptCause,
     InterruptReason, ObligationState, Original, Phase, RefusalReason, RestoreCause, ResultPart,
-    ReturnAddress, SessionState, SpeaksTo, Spend, Surface, Turn, TurnFile, TurnResult, TurnState,
+    ReturnAddress, SessionState, Spend, Surface, Turn, TurnFile, TurnResult, TurnState,
 };
 use crate::provenance::{Born, Provenance, Statement};
 use crate::segment::{Cut, Piece};
@@ -774,6 +774,8 @@ impl Core {
             turn.refused = self.take_files(&turn, files);
         }
         turn.for_another = self.acts_for(&turn.conversation, Some(&turn)).is_some();
+        turn.took_unsaid = (self.attempts_of(tid).iter())
+            .any(|a| a.via == AttemptVia::Steer && a.state == AttemptState::ExposedUnconfirmed);
         turn.state = TurnState::Finished {
             result,
             at: self.now,
@@ -1025,42 +1027,8 @@ impl Core {
             .collect()
     }
 
-    /// Whether the harness still owes an answer about a message that was sent
-    /// into this turn, which is over: if it took it, what the turn said comes to
-    /// answer that one too (`answer_late`). It ends as the attempt does, at the
-    /// latest in [`Core::close_attempts`], or with a session that does not open:
-    /// nobody knows when there is one to ask.
-    #[must_use]
-    pub fn may_answer_more(&self, turn: &TurnId) -> bool {
-        let Some(sid) = self.state.turns.get(turn).map(|t| &t.session) else {
-            return false;
-        };
-        let shut = self.failures.contains_key(sid)
-            || (self.state.sessions.get(sid))
-                .is_none_or(|s| matches!(s.state, SessionState::Fenced { .. }));
-        !shut && self.open_attempts(sid).iter().any(|a| &a.turn == turn)
-    }
-
-    /// Whom the answer of this turn speaks to stays unknown: nobody says
-    /// whether it took one message more. It is kept with each part.
-    fn whom_unknown(&mut self, turn: &TurnId) {
-        let said: Vec<Delivery> = self.of_turn(turn).cloned().collect();
-        for mut d in said {
-            d.speaks_to = Some(SpeaksTo::Unknown);
-            self.put_delivery(d);
-        }
-    }
-
-    /// A session does not open: what was sent into its turns and has no answer
-    /// is as if it had none.
-    pub(crate) fn unsettled_by(&mut self, sid: &SessionId) {
-        for a in self.open_attempts(sid) {
-            self.whom_unknown(&a.turn);
-        }
-    }
-
     /// Nobody is left to ask: what is still unanswered may have run, and is
-    /// told. Whom the turn's answer speaks to is not known then.
+    /// told.
     pub(crate) fn close_attempts(&mut self, sid: &SessionId) {
         for mut a in self.open_attempts(sid) {
             a.state = AttemptState::Unknown;
@@ -1070,7 +1038,6 @@ impl Core {
             });
             let (oid, turn) = (a.original.clone(), a.turn.clone());
             self.put_attempt(a);
-            self.whom_unknown(&turn);
             if let Some(turn) = self.state.turns.get(&turn).cloned() {
                 self.mark_uncertain(&oid, &turn);
             }
@@ -1734,7 +1701,6 @@ impl Core {
             self.put_conversation(c);
         }
         self.failures.insert(sid.clone(), f);
-        self.unsettled_by(sid);
     }
 
     /// A session opened: whoever was told that it does not is told so, once.

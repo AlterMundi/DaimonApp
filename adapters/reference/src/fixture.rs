@@ -822,9 +822,9 @@ impl Fixture {
                     let Directives {
                         slow_ms,
                         hold,
-                        late,
                         steer_ack_late,
                         file,
+                        late,
                         ..
                     } = parse(&self.goal.objective);
                     self.current = Some(Current {
@@ -834,9 +834,9 @@ impl Fixture {
                         directives: Directives {
                             slow_ms,
                             hold,
-                            late,
                             steer_ack_late,
                             file,
+                            late,
                             ..Directives::default()
                         },
                         committed: true,

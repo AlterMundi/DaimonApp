@@ -607,7 +607,6 @@ impl Core {
             }
             s.state = SessionState::Fenced { reason };
             self.put_session(s);
-            self.unsettled_by(sid);
             self.emit(EventKind::SessionState {
                 session: sid.clone(),
                 state: "fenced".into(),
@@ -932,6 +931,7 @@ impl Core {
             for_pause: false,
             closed,
             speaks_to: None,
+            took_unsaid: false,
         });
         self.emit(EventKind::TurnStarted {
             turn: turn_id.clone(),

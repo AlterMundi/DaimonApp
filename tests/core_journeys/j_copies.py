@@ -41,17 +41,15 @@ E17. a step of a goal speaks to whom it began for, whoever wrote meanwhile.
 E18. a long block of code cut between messages loses no sign, whichever part is
     the longer, in Telegram's own answer and in a copy; nor a text with other
     formats around it.
-E19. a step of a goal takes in a message of the other while it runs, and its
-    harness says so only after the answer: the app has the answer and its file
-    at once, and the topic nothing until that is known; then both, once, if the
-    message was the paired person's, and never if it was somebody else's.
-E20. so does the turn of a message, whose harness says it to the next worker:
-    whoever of the two began it, both asked, and the topic has the answer and
-    its file once, after what they wrote and before what comes next.
-E21. where nobody can say it any more, the answer and its file are in no topic,
-    it is known why, and what comes next is copied.
-E22. and where the entry is killed while that is not known, or once it is and
-    before Telegram has the answer, it is there once.
+E19. a step of a goal takes in one message more, from another window than the
+    person's last one. Its harness says so in time: the topic has the answer and
+    its file once if that message was the paired person's, and never if it was
+    somebody else's. It says so after the answer: the app has both, and the
+    topic neither, whoever wrote it and whatever the app gets afterwards. What
+    the person writes meanwhile, and its answer, are copied in each.
+E20. the same for the turn of a message, whichever of the two began it.
+E21. and where nobody ever says it: it holds nothing that comes after.
+E22. and where the entry is killed between the answer and that word.
 
 usage: j_copies.py <daimon-entry> <daimon-reference-adapter>
 (daimon-engine-flag is taken from beside daimon-entry)
@@ -565,108 +563,90 @@ def takes_in(x, text, author, step=False):
     assert [a['via'] for a in o['attempts']] == ['steer'], o
 
 
-def then(x, author, mine, others):
-    """What comes next is copied, after all of `mine` and nothing that begins
-    as one of `others`."""
-    x.app('After [fixture:reply=Final]', author=MAIL)
-    wait('what comes next', lambda: 'Final' in x.chat(), 40)
-    time.sleep(1.5)
-    kept(x)
-    got = x.chat()
-    after = got.index(HEAD + 'After [fixture:reply=Final]')
-    assert got.count('Final') == 1 and got.index('Final') > after, (author, got)
-    for part in mine:
-        assert got.count(part) == 1 and got.index(part) < after, (author, part, got)
-    assert not [t for t in got if t.removeprefix(HEAD).startswith(tuple(others))], (author, got)
-
-
 HEAD = 'Person · DaimonApp (teléfono)\n'
 
 
+def shows(x, case, answer, file, times):
+    """How often the topic has an answer that begins so, and its file; and what
+    the core wrote of whom each delivery of that turn speaks to."""
+    time.sleep(1.5)
+    kept(x)
+    got = x.chat()
+    assert (len([t for t in got if t.startswith(answer)]), got.count(file)) == (times, times), (case, got)
+    assert any(t.startswith(answer) for _, t in x.in_app()) and file in [t for _, t in x.in_app()], (case, x.in_app())
+    said = [d for d in x.observe()['deliveries'] if d['kind'] in ('answer', 'file')]
+    turns = {d['turn'] for d in said if d['text'].startswith(answer)}
+    return {d['speaks_to'] for d in said if d['turn'] in turns}
+
+
+def settled(x, text):
+    wait(f'{text} is settled', lambda: [o for o in x.humans() if o['text'].startswith(text) and o['outcome'] == 'settled'], 40)
+
+
 def a_step_that_took_one_more():
-    for first, second in ((MAIL, '200'), ('200', MAIL)):
-        with Rig(who=with_mail) as x:
-            begin_a_step(x, first, '[fixture:slow=2500,steer_ack_late=2500,file=step.txt]')
-            takes_in(x, 'One more', second, step=True)
-            app = lambda: [t for _, t in x.in_app()]
-            wait('the app has it all', lambda: steps(app()) and 'step.txt' in app(), 20)
-            # Its harness has not said it yet, and the app did not wait.
-            time.sleep(1)
-            assert not steps(x.chat()) and 'step.txt' not in x.chat(), (first, x.chat())
-            [o] = [o for o in x.humans() if o['text'] == 'One more']
-            assert o['attempts'][0]['state'] == 'exposed_unconfirmed', o
-            wait('it is said', lambda: [o for o in x.humans() if o['text'] == 'One more' and o['outcome'] == 'settled'], 20)
-            [answer] = steps(app())
-            mine = [HEAD + 'One more', answer, 'step.txt'] if second == MAIL else []
-            then(x, first, mine, [] if mine else ['One more', 'Continuing goal', 'step.txt'])
+    for first, second in ((MAIL, MAIL), (MAIL, '200'), ('200', MAIL)):
+        for late in (True, False):
+            with Rig(who=with_mail) as x:
+                case = (first, second, late)
+                begin_a_step(x, first, f'[fixture:slow=3000,{"steer_ack_late=2000," if late else ""}file=step.txt]')
+                takes_in(x, 'One more', second, step=True)
+                x.app('Meanwhile [fixture:reply=Next]', author=MAIL, chosen=False)
+                wait('it is there while the step runs', lambda: len(x.humans()) == 3, 5)
+                assert running(x, step=True), case
+                settled(x, 'One more')
+                wait('what comes next', lambda: 'Next' in x.chat(), 40)
+                whom = shows(x, case, 'Continuing goal', 'step.txt', int(second == MAIL and not late))
+                assert (whom == {'unknown'}) == late, (case, whom)
+                assert (HEAD + 'One more' in x.chat()) == (second == MAIL), (case, x.chat())
+                assert x.chat().count('Next') == 1, (case, x.chat())
 
 
-ASKED = '[fixture:slow=1750,{how},reply=Joint,file=joint.txt]'
+def one_more(x, first, second, how):
+    """A turn of one takes in a message of the other, and has answered."""
+    x.app(f'First [fixture:slow=1750,{how}reply=Joint,file=joint.txt]', author=first)
+    takes_in(x, 'One more', second)
+    wait('the app has it', lambda: 'joint.txt' in [t for _, t in x.in_app()], 20)
+
+
+def next_one(x):
+    """What the person writes next is there at once, and its answer."""
+    x.app('Meanwhile [fixture:reply=Next]', author=MAIL)
+    wait('it is there', lambda: HEAD + 'Meanwhile [fixture:reply=Next]' in x.chat(), 3)
+    wait('its answer', lambda: 'Next' in x.chat(), 40)
 
 
 def a_turn_that_took_one_more():
     for first, second in (('100', MAIL), (MAIL, '100')):
-        with Rig(who=with_mail) as x:
-            x.app('First ' + ASKED.format(how='steer_silent'), author=first)
-            takes_in(x, 'One more', second)
-            app = lambda: [t for _, t in x.in_app()]
-            wait('the app has it', lambda: any(t.startswith('Joint') for t in app()) and 'joint.txt' in app(), 20)
-            [answer] = [t for t in app() if t.startswith('Joint')]
-            time.sleep(1)
-            assert answer not in x.chat() and 'joint.txt' not in x.chat(), (first, x.chat())
-            # What the person writes meanwhile comes after it.
-            x.app('Meanwhile', author=MAIL)
-            time.sleep(1)
-            assert not any('Meanwhile' in t for t in x.chat()), (first, x.chat())
-            wait('both are answered', lambda: all(o['outcome'] == 'settled' for o in x.humans()), 40)
-            asked = HEAD + ('First ' + ASKED.format(how='steer_silent') if first == MAIL else 'One more')
-            then(x, first, [asked, answer, 'joint.txt'], ['One more' if first == MAIL else 'First'])
-            got = x.chat()
-            assert got[0] == asked and sorted(got[1:3]) == sorted((answer, 'joint.txt')), got
-            assert got.index(HEAD + 'Meanwhile') > 2, got
+        for how in ('steer_silent,', ''):
+            with Rig(who=with_mail) as x:
+                one_more(x, first, second, how)
+                next_one(x)
+                settled(x, 'One more')
+                whom = shows(x, (first, how), 'Joint', 'joint.txt', int(not how))
+                assert whom == {'unknown' if how else 'paired'}, (first, how, whom)
+                mine = [t for t in x.chat() if t.startswith((HEAD + 'First', HEAD + 'One more'))]
+                assert len(mine) == 1 and mine[0].startswith(HEAD + ('First' if first == MAIL else 'One more')), (first, mine)
 
 
 def nobody_can_say():
     for first, second in (('100', MAIL), (MAIL, '100')):
         with Rig(who=with_mail) as x:
-            x.app('First ' + ASKED.format(how='steer_drop'), author=first)
-            takes_in(x, 'One more', second)
-            app = lambda: [t for _, t in x.in_app()]
-            wait('the app has it', lambda: any(t.startswith('Joint') for t in app()) and 'joint.txt' in app(), 20)
-            wait('its attempt is over', lambda: any(o['attempts'] and o['attempts'][-1]['state'] == 'unknown' for o in x.humans()), 40)
-            of = [d for d in x.observe()['deliveries'] if d['text'].startswith('Joint') or (d.get('file') or {}).get('name') == 'joint.txt']
-            assert [d['speaks_to'] for d in of] == ['unknown'] * 2, of
-            then(x, first, [HEAD + 'One more'] if second == MAIL else [], ['Joint', 'joint.txt'])
+            one_more(x, first, second, 'steer_drop,')
+            next_one(x)
+            assert any(o['attempts'][-1]['state'] == 'unknown' for o in x.humans()), x.humans()
+            assert shows(x, first, 'Joint', 'joint.txt', 0) == {'unknown'}, first
 
 
-def killed_while_it_waits():
+def killed_before_it_is_said():
     for first, second in (('100', MAIL), (MAIL, '100')):
-        for at in ('waiting', 'sending'):
-            with Rig(who=with_mail) as x:
-                killed = []
-
-                def reached(body):
-                    if at == 'sending' and body.get('text', '').startswith('Joint') and not killed:
-                        killed.append(1)
-                        x.entry.kill()
-                        return True
-                x.bot.drop_when = reached
-                x.app('First ' + ASKED.format(how='steer_silent'), author=first)
-                takes_in(x, 'One more', second)
-                app = lambda: [t for _, t in x.in_app()]
-                wait('the app has it', lambda: 'joint.txt' in app(), 20)
-                [answer] = [t for t in app() if t.startswith('Joint')]
-                if at == 'waiting':
-                    time.sleep(1)
-                    assert answer not in x.chat(), x.chat()
-                    x.entry.kill()
-                x.entry.wait(40)
-                x.start()
-                wait('both are answered', lambda: all(o['outcome'] == 'settled' for o in x.humans()), 40)
-                then(x, (first, at), [answer, 'joint.txt'], [])
-                tries = [w for w in x.bot.writes if w.get('text', '').startswith('Joint')]
-                assert len(tries) == 1, (first, at, tries)
-                assert [t for t in app() if t.startswith('Joint')] == [answer], app()
+        with Rig(who=with_mail) as x:
+            one_more(x, first, second, 'steer_silent,')
+            [o] = [o for o in x.humans() if o['text'] == 'One more']
+            assert o['attempts'][0]['state'] == 'exposed_unconfirmed', o
+            x.restart()
+            settled(x, 'One more')
+            next_one(x)
+            assert shows(x, first, 'Joint', 'joint.txt', 0) == {'unknown'}, first
 
 
 if __name__ == '__main__':
@@ -688,7 +668,7 @@ if __name__ == '__main__':
          ('E16 whose a message is goes by the identifier of each client', by_the_identifier_of_each_client),
          ('E17 a step of a goal speaks to whom it began for', a_step_of_a_goal),
          ('E18 a long answer cut between messages loses no sign', no_sign_lost),
-         ('E19 a step that took one more message is copied once it is known whose it is', a_step_that_took_one_more),
-         ('E20 a turn that took one more message is copied once, in its place', a_turn_that_took_one_more),
-         ('E21 what nobody can say any more is not copied, and holds nothing', nobody_can_say),
-         ('E22 an entry killed while it waits copies it once', killed_while_it_waits)])
+         ('E19 a step that took one more message is copied only if that was said in time', a_step_that_took_one_more),
+         ('E20 so is the turn of a message, whoever began it', a_turn_that_took_one_more),
+         ('E21 what nobody ever says holds nothing', nobody_can_say),
+         ('E22 nor does a restart before it is said copy it', killed_before_it_is_said)])
