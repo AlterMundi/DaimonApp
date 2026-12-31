@@ -4,6 +4,7 @@ on:
     branches: [master]
   pull_request:
     branches: [master]
+    types: [opened, synchronize, reopened, ready_for_review]
 permissions:
   contents: read
 concurrency:
@@ -15,17 +16,28 @@ concurrency:
 # v1-acceptance, dashboard, and ledger of core-forward-port.yml. `text` and
 # `v1-acceptance` answer for the jobs they need. Renaming or removing one here
 # holds every merge until the ruleset names it too. Nobody bypasses it.
+#
+# The full battery runs once for what ships together (scripts/ci_battery.py): a
+# draft has only the quick jobs, "Ready for review" asks for all of them, and
+# the push of that same merge points to that run. A skipped job counts as passed
+# for the ruleset, so on a draft `text` and `v1-acceptance` end red.
 jobs:
   scope:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     outputs:
-      # A release is built from a commit of master: there every production
-      # scenario of the capability catalog runs, whatever the change touched
-      # (docs/ecosystem-capability-catalog.md, "Release gate").
-      text: ${{ github.event_name == 'push' && 'true' || steps.scope.outputs.text }}
-      audio: ${{ steps.scope.outputs.audio }}
-      activity: ${{ steps.scope.outputs.activity }}
-      matrix_host: ${{ steps.scope.outputs.matrix_host }}
+      battery: ${{ steps.battery.outputs.battery }}
+      run: ${{ steps.battery.outputs.run }}
+      # The jobs that need the release executable, and what only the whole has.
+      text: ${{ steps.battery.outputs.text }}
+      build: ${{ steps.battery.outputs.build }}
+      units: ${{ steps.battery.outputs.units }}
+      core: ${{ steps.battery.outputs.core }}
+      audio: ${{ steps.battery.outputs.audio }}
+      activity: ${{ steps.battery.outputs.activity }}
+      matrix_host: ${{ steps.battery.outputs.matrix_host }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -80,15 +92,26 @@ jobs:
           # The optional implementation lives in transcribe.rs and consumes
           # AttachmentTranscript from models.rs. Generic voice.rs envelopes
           # are covered by text; they do not change the optional recognizer.
-          audio = common or header_changed or workflow_job(current,'audio') != workflow_job(previous,'audio') or any(p in {'src/transcribe.rs','src/models.rs'} or p.startswith('tests/') and p.endswith('.rs') and 'transcrib' in p for p in files)
+          audio_own = any(p in {'src/transcribe.rs','src/models.rs'} or p.startswith('tests/') and p.endswith('.rs') and 'transcrib' in p for p in files)
+          audio = common or header_changed or workflow_job(current,'audio') != workflow_job(previous,'audio') or audio_own
+          # Only a draft asks: a whole run has the core always.
+          core = common or header_changed or workflow_job(current,'core') != workflow_job(previous,'core') or any(p.startswith(('tests/core_','tests/adapter_conformance/','tests/native_fixtures/')) or p in workflow_job(current,'core') for p in files) or 'docs/ecosystem-capability-catalog.md' in files
+          dependencies = bool({'Cargo.toml','Cargo.lock','rust-toolchain.toml'}.intersection(files))
           activity = common or header_changed or workflow_job(current,'activity') != workflow_job(previous,'activity') or bool(model_migration.intersection(files)) or any(p.startswith(('activity/','tests/activity','scripts/activity_indicator.py')) for p in files)
           # The activity job carries journeys J8 and J13 (core-spec §2.1), so it
           # runs whenever the text journeys run (rule 6).
           activity = activity or text
           with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
-              for key, value in [('text',text),('audio',audio),('activity',activity),('matrix_host',matrix_host)]:
+              for key, value in [('text',text),('audio',audio),('audio_own',audio_own),('activity',activity),('matrix_host',matrix_host),('core',core),('dependencies',dependencies)]:
                   out.write(f'{key}={str(value).lower()}\n')
           PY
+      - id: battery
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          DRAFT: ${{ github.event.pull_request.draft }}
+          SCOPE: ${{ toJSON(steps.scope.outputs) }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/ci_battery.py decide
   matrix-execution:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -188,6 +211,7 @@ jobs:
       - run: python3 -B scripts/model_registry_test.py -v
       - run: python3 -B tests/core_journeys/own_processes_test.py -v
       - run: python3 -B scripts/old_engine_close_test.py -v
+      - run: python3 -B scripts/ci_battery_test.py -v
   speech-rendering:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -228,7 +252,7 @@ jobs:
   # single aggregate result of all of them.
   text-check:
     needs: scope
-    if: needs.scope.outputs.text == 'true'
+    if: needs.scope.outputs.units == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -271,7 +295,7 @@ jobs:
           key: ${{ steps.rust-cache.outputs.cache-primary-key }}
   text-workers:
     needs: scope
-    if: needs.scope.outputs.text == 'true'
+    if: needs.scope.outputs.units == 'true' && needs.scope.outputs.battery != 'reused'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -295,7 +319,7 @@ jobs:
           python3 -B tests/resident_worker_io.py
   text-build:
     needs: scope
-    if: needs.scope.outputs.text == 'true'
+    if: needs.scope.outputs.build == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -1149,10 +1173,15 @@ jobs:
           PYTHON
   text:
     needs: [scope, text-check, text-workers, text-build, text-io-native-returns, text-io-questions, text-io-conversation, text-io-old-engine, text-io-topic-moves, text-io-reverse-door, text-io-production-entry, text-io-matrix, text-io-artifacts, text-io-soak-lifecycle, text-io-interaction]
-    if: always() && needs.scope.outputs.text == 'true'
+    if: always() && needs.scope.outputs.battery != 'reused'
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
+      - name: The full battery has not run
+        if: needs.scope.outputs.battery != 'full'
+        run: |
+          echo "::error::The full battery has not run on this head: a draft runs only the quick jobs. Mark the pull request ready for review and it runs whole."
+          exit 1
       - name: Require every text qualification job
         env:
           NEEDS: ${{ toJSON(needs) }}
@@ -1167,9 +1196,12 @@ jobs:
   # The new core (docs/core-spec.md M2, M3): core, reference adapter,
   # production adapters with their native fixture harnesses, conformance
   # suite, test entry, parity journeys and the M3 parity soak smoke.
-  # Unconditional (rule 6 of §2.1): it runs on every pull request, whatever
-  # the path filter selects.
+  # Unconditional (rule 6 of §2.1): a full battery has it whatever the path
+  # filter selects. A draft has it without its three longest steps, and only when
+  # it touches what they build or run.
   core:
+    needs: scope
+    if: needs.scope.outputs.core == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     env:
@@ -1241,6 +1273,7 @@ jobs:
       # none this step fails: the row it shows is never skipped. These tests run
       # under managers of their own, in scopes of that one.
       - name: The production entry as a systemd unit, its worker inside it
+        if: needs.scope.outputs.battery == 'full'
         timeout-minutes: 30
         run: |
           set -o pipefail
@@ -1253,6 +1286,7 @@ jobs:
           python3 -B scripts/topic/quiet_stop_test.py
           python3 -B scripts/topic/stop_matrix_test.py
       - name: The units a Topic's harness starts have an owner, a purpose and an expiry, on each harness's adapter
+        if: needs.scope.outputs.battery == 'full'
         timeout-minutes: 20
         run: |
           set -o pipefail
@@ -1284,6 +1318,7 @@ jobs:
           set -o pipefail
           python3 -B tests/core_routes/project_checks.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" project_checks
       - name: A conversation has one project, through the production entry, Claude and Codex (#1784)
+        if: needs.scope.outputs.battery == 'full'
         run: |
           set -o pipefail
           python3 -B tests/core_routes/project_conversations.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" project_conversations
@@ -1301,6 +1336,8 @@ jobs:
   # The long checks of the production adapter routes, side by side: in one job
   # they outgrew its time limit. They build from the cache that `core` saves.
   core-routes:
+    needs: scope
+    if: needs.scope.outputs.battery == 'full'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -1501,35 +1538,51 @@ jobs:
     if: always() && !cancelled()
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     steps:
+      - name: The full battery has not run
+        if: needs.scope.outputs.battery != 'full' && needs.scope.outputs.battery != 'reused'
+        run: |
+          echo "::error::The full battery has not run on this head: a draft runs only the quick jobs. Mark the pull request ready for review and it runs whole."
+          exit 1
       - name: Every job that records cases finished (a cancelled or timed-out one has no record to check)
         env:
           NEEDS: ${{ toJSON(needs) }}
+          FULL: ${{ needs.scope.outputs.battery == 'full' }}
         run: |
           python3 - <<'PY'
           import json, os, sys
-          bad = {n: j['result'] for n, j in json.loads(os.environ['NEEDS']).items() if j['result'] not in ('success', 'skipped')}
+          fine = ('success',) if os.environ['FULL'] == 'true' else ('success', 'skipped')
+          bad = {n: j['result'] for n, j in json.loads(os.environ['NEEDS']).items() if j['result'] not in fine}
           for n, r in sorted(bad.items()):
               print(f'::error::{n} {r}: the v1 list is not checked against a run that did not finish')
           sys.exit(1 if bad else 0)
           PY
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: The cases that passed in each job
+        if: needs.scope.outputs.battery == 'full'
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
         with:
           pattern: v1-ran-*
           path: v1-ran
-      - name: Every case the v1 list names passed (journeys of the old engine only when its jobs ran)
-        env:
-          TEXT: ${{ needs.scope.outputs.text }}
-        run: |
-          without_text=
-          if [ "$TEXT" != true ]; then without_text=--without-text; fi
-          python3 -B scripts/v1_acceptance.py --summary $without_text --record "$RUNNER_TEMP/v1-acceptance-record.json" --ran v1-ran/*/*.txt
+      - name: Every case the v1 list names passed
+        if: needs.scope.outputs.battery == 'full'
+        run: python3 -B scripts/v1_acceptance.py --summary --record "$RUNNER_TEMP/v1-acceptance-record.json" --ran v1-ran/*/*.txt
       # What a release and a topic's move ask for (scripts/v1_acceptance.py
       # --release, scripts/topic_acceptance.py): only a complete run writes it.
+      # The one of a pull request spares its merge the same battery on master,
+      # whose record then says the run that tested it.
+      - name: This same merge passed whole in the run of its pull request
+        if: needs.scope.outputs.battery == 'reused'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ needs.scope.outputs.run }}
+        run: |
+          python3 -B scripts/ci_battery.py reuse "$RUN" "$RUNNER_TEMP/v1-acceptance-record.json"
+          echo "Tested in $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$RUN" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: The acceptance record of this commit
-        if: github.event_name == 'push'
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
           name: v1-acceptance-record
