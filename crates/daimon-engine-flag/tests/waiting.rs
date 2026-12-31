@@ -2,7 +2,7 @@
 //! whoever opens their entries. Counts and moments, never what was said.
 
 use daimon_engine_flag::{
-    ConversationKey, Engine, EntryPoint, FlagStore, IngressKind, WriterEvidence,
+    ConversationKey, Engine, EntryPoint, FlagStore, IngressKind, Obligation, WriterEvidence,
 };
 use serde_json::json;
 
@@ -132,8 +132,8 @@ fn something_is_done_while_a_conversation_sleeps_and_nothing_comes_in_meanwhile(
     let other = rusqlite::Connection::open(&path).unwrap();
     other.busy_timeout(std::time::Duration::ZERO).unwrap();
     let writes = || other.execute_batch("BEGIN IMMEDIATE; ROLLBACK").is_ok();
-    let [quiet, said, stopped, taken, moving] =
-        [7, 8, 9, 10, 11].map(|t| ConversationKey::topic(100, t));
+    let [quiet, said, stopped, taken, moving, asked, asked_before] =
+        [7, 8, 9, 10, 11, 12, 13].map(|t| ConversationKey::topic(100, t));
     assert!(writes());
     assert_eq!(s.while_it_sleeps(&quiet, 100, writes).unwrap(), Some(false));
     assert!(writes(), "and after it they come in again");
@@ -159,7 +159,29 @@ fn something_is_done_while_a_conversation_sleeps_and_nothing_comes_in_meanwhile(
     assert!(!held.iter().any(|h| h.conversation == stopped));
     s.assign(&taken, Engine::New, 3).unwrap();
     s.begin(&moving, Engine::New, 3, 60_000).unwrap();
-    for one in [&said, &stopped, &taken, &moving] {
+    // One that was asked before its asker moved has no number: it opens nothing,
+    // and is still waited for.
+    let from = ConversationKey::topic(100, 1);
+    s.assign(&from, Engine::New, 3).unwrap();
+    let numbered = json!({"kind": "session_request", "consultation": "c-1"});
+    for (to, author) in [
+        (&asked, numbered),
+        (&asked_before, json!({"kind": "session_request"})),
+    ] {
+        let one = Obligation {
+            id: format!("o{}", to.as_str()),
+            requester: from.clone(),
+            executor: to.clone(),
+            instruction: format!("i{}", to.as_str()),
+            author,
+            state: "open".into(),
+            epoch: String::new(),
+        };
+        s.register_obligation(&one, 3).unwrap();
+    }
+    let held = s.held(100).unwrap();
+    assert!(!held.iter().any(|h| h.conversation == asked_before));
+    for one in [&said, &stopped, &taken, &moving, &asked, &asked_before] {
         let done = s.while_it_sleeps(one, 100, || panic!("{}", one.as_str()));
         assert!(done.unwrap().is_none());
     }

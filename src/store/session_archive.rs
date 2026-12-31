@@ -108,6 +108,17 @@ fn receipt(
     value
 }
 
+/// Whether another conversation still waits for what it asked of this session.
+fn requested_on(tx: &Connection, session: i64) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM interaction_session_requests r
+             JOIN interaction_instructions i ON i.id=r.target_instruction
+             WHERE i.session_id=?1 AND r.phase='requested')",
+        [session],
+        |r| r.get(0),
+    )?)
+}
+
 /// Ends the messages of the session that never ended, by its owner's decision:
 /// each keeps the phase it was in and the decision. What the receipt says of it.
 fn close_unsettled_on(
@@ -406,6 +417,12 @@ impl Store {
                             }
                             (ArchiveAction::Archive, true) => {
                                 (Some(session), "already_archived", None)
+                            }
+                            // Closing the message would leave its asker waiting.
+                            (ArchiveAction::Archive, false)
+                                if close && requested_on(&tx, session)? =>
+                            {
+                                (Some(session), "refused", Some("open_request"))
                             }
                             (ArchiveAction::Archive, false) if unsettled => {
                                 (Some(session), "refused", Some("unsettled_work"))

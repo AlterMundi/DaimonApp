@@ -717,6 +717,29 @@ mod tests {
                 .await
                 .is_err()
         );
+
+        // So does one that asked something here before it moved: it has no
+        // number, opens nothing, and still waits.
+        let flag = off("asked.sqlite");
+        let mut kept =
+            daimon_engine_flag::FlagStore::open(&dir.path().join("asked.sqlite")).unwrap();
+        let one = daimon_engine_flag::Obligation {
+            id: "asked".into(),
+            requester: daimon_engine_flag::ConversationKey::topic(100, 1),
+            executor: daimon_engine_flag::ConversationKey::topic(100, 7),
+            instruction: "left".into(),
+            author: json!({"kind": "session_request"}),
+            state: "open".into(),
+            epoch: String::new(),
+        };
+        kept.register_obligation(&one, 1).unwrap();
+        assert!(flag.held(100).unwrap().is_empty());
+        set(&mut app, flag);
+        assert!(
+            run(&app, &format!("--request-id asked-there {close}"))
+                .await
+                .is_err()
+        );
         let untouched: i64 = side
             .query_row(
                 "SELECT (SELECT count(*) FROM session_archive_receipts)
@@ -728,6 +751,36 @@ mod tests {
         assert_eq!(untouched, 0);
 
         set(&mut app, off("sleeps.sqlite"));
+        // Another conversation still waits for what it asked here, as only this
+        // store has it: closing the message would leave it waiting for ever.
+        side.execute(
+            "INSERT INTO interaction_session_requests(id,human_id,caller_chat,caller_topic,parent_instruction,target_instruction,phase,doc)
+             VALUES('asked',100,100,1,'asker','left','requested','{}')",
+            [],
+        )
+        .unwrap();
+        let asked = run(&app, &format!("--request-id asked {close}"))
+            .await
+            .unwrap();
+        assert_eq!(asked["receipts"][0]["outcome"], "refused");
+        assert_eq!(asked["receipts"][0]["detail"], "open_request");
+        assert!(!app.shared.store.session_archived(topic).unwrap());
+        let phase: String = side
+            .query_row("SELECT phase FROM interaction_instructions", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(phase, "uncertain");
+        side.execute(
+            "UPDATE interaction_session_requests SET phase='returned'",
+            [],
+        )
+        .unwrap();
+        // The same request has its answer; the next one below is decided anew.
+        let again = run(&app, &format!("--request-id asked {close}"))
+            .await
+            .unwrap();
+        assert_eq!(again["receipts"], asked["receipts"]);
         // After the reason they are words of it, and one decision is taken.
         let quoted = "--request-id quoted --reason do not --close-unsettled -- 7";
         let refused = run(&app, quoted).await.unwrap();

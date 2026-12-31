@@ -3767,7 +3767,7 @@ is no wildcard and no "all deleted topics". Each item gets its own receipt:
 `archived`, `already_archived`, `restored`, `not_archived` or `refused`. A
 refused receipt carries a `detail`: `unknown_session`, `foreign_chat`,
 `not_owned`, `entry_conversation` (the Interaction general),
-`invalid_thread` or `unsettled_work`. Running, queued or uncertain work
+`invalid_thread`, `open_request` or `unsettled_work`. Running, queued or uncertain work
 must be reconciled before archiving. A batch commits in one transaction. The caller's
 `request_id` makes it idempotent: running the same request again returns the
 same receipts (`"replayed": true`) and writes nothing. Reusing a request_id
@@ -3810,8 +3810,10 @@ It closes only messages in phase `uncertain` or `retained_unsent`: they become
 lists them (`closed_unsettled`). It claims neither delivery nor non-delivery.
 Nothing is sent, also when the topic is restored. It still refuses with a busy
 session, a queued or running turn, a message that is queued, submitting or
-steering, a move in progress, or anything that waits for the topic: a message, a
-commission, or a Stop that nobody took. Nothing can come in for the topic from
+steering, a move in progress, or anything that waits for the topic: a message, or
+a Stop that nobody took. It refuses too while another conversation waits for what
+it asked of the topic, in either store (`open_request` in the receipt when this
+one has it): archiving settles no request. Nothing can come in for the topic from
 that check until the decision is written. A request that was answered gets its
 receipt again, whatever waits by then. This option also counts only before
 `--reason`.
