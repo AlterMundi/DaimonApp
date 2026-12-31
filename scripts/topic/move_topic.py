@@ -866,8 +866,11 @@ class Moves:
         harness = n['harness']
         prepared = {'last': None, 'session': None, 'source': None, 'seed': n['seed']} if last.session is None and (n['seed'] or not last.never) else None
         if last.never and not self.conf['models'].keys() & {key, harness}:
-            # Nothing to go on with, and no model is named for what the owner has there: it opens like a new one, with all that those have.
-            return self.host.entry['conversation']['harness'], self.t.Model(self.host.conf['model']), prepared
+            # Nothing to go on with, and no model is named for what the owner has there: it opens like a new one, with all that those have, if they open there.
+            model = self.t.Model(self.host.conf['model'])
+            if (has := model.entry['conversation']['harness']) != harness:
+                raise Stays(f'the Gateway has it go on in {harness}: no Topic is named as the model of one of {harness} (moves.models), and a new one opens on {has}')
+            return harness, model, prepared
         turned = (f'the Gateway has it go on in {harness}' if last.never or last.harness == harness else f'its last turn was on {last.harness}, and the Gateway has it go on in {harness}' if last.session
                   else f'it has turns in the old engine and none left a native session, and the Gateway has it go on in {harness}')
         try:
@@ -1240,6 +1243,9 @@ class Moves:
                 raise Stays(f'a goal is left: {said["goal"][:200]}')
             if self.lives(last.session):
                 raise Stays('a process of this host still has its native session')
+            # Its entry opens on `harness`. If that is not what the Gateway says now, or it does not say, it does not go on.
+            if (now := self.next(key)['harness']) != harness:
+                raise Passes(f'its entry was prepared for {harness}, and the Gateway has it go on in {now}')
             h.flagged('writer', id, 'not-declared')
             h.flagged('exported', id, said['sha256'])
             if ends - time.time() < 60:

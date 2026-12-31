@@ -189,12 +189,18 @@ old`, `abort`, `stop` and `recover` never ask for a report.
 
 The report compares the MCP servers that the old engine gives the topic (its
 Gateway's configuration, the topic's console profile, its Home grant) with the
-entry's list, and prints the ones that are lost. With one lost, or an old list
+entry's list, and prints the ones that are lost. They are those of the harness of
+the entry, where the topic goes on, also if it never ran there; with
+`--replaces`, also all that the one it takes over had. What it had in another
+harness it has not today either: the report names it (`mcp_servers.elsewhere`)
+and asks nothing for it. The mover asks the Gateway which harness that is when it
+prepares the entry and once more at the end, and does not go on if the answer is
+another one or there is none. With one lost, or an old list
 it cannot read (a harness whose servers are in its own files), `mcp_servers` is
 not set, so `mcp-per-topic` holds the move. A `used` cell `mcp:NAME` counts the
 servers of that name that the topic had. A Claude session also gets servers from
 its account or a plugin, which no configuration of the Gateway names: only its
-transcript tells which it used. So a topic that Claude ever served needs
+transcript tells which it used. So a topic that goes on in Claude needs
 `--session TRANSCRIPT...` with every one of its Claude sessions. The report counts
 the servers they called, names those they were only offered, and, for each one not
 given, says so and does not set `mcp_servers`. Sessions of another harness are
