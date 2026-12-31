@@ -1485,9 +1485,10 @@ def what_pays_at_the_hook(route):
             time.sleep(0.5)
             assert paying(x) == (named, named), (n, paying(x))
             assert (at_the_hook(x), told) == (n, ['automatic'] * (n + 1)), 'something else was given meanwhile'
-        # The brake lets the last hook go with no text: that changes nothing.
+        # The brake lets the last hook go with no text: that changes nothing. Its
+        # notice waits for a first message of a person: here there is none.
         says(NAMED + 'own')
-        wait('the loop brake', lambda: x.texts('Paused: '), 60)
+        wait('the loop brake', lambda: any(g['braked'] for g in x.observe()['goals']))
         assert (paying(x), at_the_hook(x), len(told)) == (('unknown', 'unknown'), 2, 3), (paying(x), at_the_hook(x), told)
 
 
