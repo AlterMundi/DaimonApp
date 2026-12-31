@@ -3362,7 +3362,12 @@ impl<B: Backend> Driver<B> {
             return self.ended(&End::Completed);
         }
         self.tools.clear();
-        if !self.in_turn() {
+        if self.in_turn() {
+            // Our message entered a turn that the harness had opened by
+            // itself, and one end is of both.
+            self.outside = false;
+            self.outside_draft.clear();
+        } else {
             self.outside_over();
         }
         let Some(a) = self.turn.as_mut() else { return };

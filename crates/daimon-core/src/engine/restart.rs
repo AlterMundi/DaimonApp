@@ -43,6 +43,28 @@ impl Core {
         })
     }
 
+    /// The same where nobody chose anything: the entry sees that the worker
+    /// has what is no longer in use (its Matrix body), and says so for as long
+    /// as it sees it. It is asked once, and no person is told that a choice of
+    /// theirs waits. One that was asked already keeps what is known of it.
+    pub fn restart_unasked(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+    ) -> Result<(), CoreError> {
+        self.run(now, |core| {
+            let sid = core.conversation(conversation)?.session;
+            if sid.as_ref().is_some_and(|s| core.restarts.contains_key(s)) {
+                return Ok(());
+            }
+            core.restart_at_rest(now, conversation)?;
+            if let Some(told) = sid.and_then(|s| core.restarts.get_mut(&s)) {
+                *told = true; // There is nothing to tell.
+            }
+            Ok(())
+        })
+    }
+
     /// Ends the worker that is to be replaced, before a turn starts on it.
     /// True where it takes nothing now: it ends, or may still say that it
     /// rests.
