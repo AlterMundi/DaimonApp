@@ -1110,15 +1110,28 @@ class Moves:
         if crosses.get('same') or last.never or crosses['session'] and crosses['answers']:
             return crosses
         kept = self.kept(key, name.with_name(f'{name.name}.turns.md'))
-        return {**crosses, 'kept': kept['to'], 'turns': kept['turns']}
+        return {**crosses, 'kept': kept['to'], 'turns': kept['turns'], 'apart': kept['apart']}
+
+    # Of an answer that no turn has: what is said beside it, and what the Topic is told to do.
+    APART = {'undelivered': ('Its delivery failed, so its person may never have received it:', 'Its person may never have received it: give it to them when you next talk.'),
+             'unknown': ('Whether its person received it is not known:', 'Whether its person received it is not known: do not say that they did not.')}
 
     def kept(self, key, out):
-        """What the Gateway keeps of all its turns, word for word: of one that left no native session nothing else has it."""
+        """What the Gateway keeps of all its turns, word for word: of one that left no native session nothing else has it. `apart`: its last answer is with none of
+        them, and what is known of that. The Gateway keeps it before it delivers it, and a turn whose delivery failed is left without it (src/app/turns.rs,
+        finalize_foreground_turn). It is that turn's only if no completed one is after it, nor any without its answer, whose it could be."""
         rows = self.host.read(self.host.conf['old_store'], 'SELECT t.id, t.started_at, t.status, t.prompt, t.assistant_text FROM turns t JOIN sessions s ON s.id = t.session_id'
                               ' WHERE s.chat_id = ? AND s.thread_id = ? ORDER BY t.id', *key.split(':'))
+        [(last,)] = self.host.read(self.host.conf['old_store'], 'SELECT max(last_assistant_text) FROM sessions WHERE chat_id = ? AND thread_id = ?', *key.split(':'))
+        apart = None
+        if (last or '').strip() and last.strip() not in {(said or '').strip() for *_, said in rows}:
+            ended = [(status, bool(said)) for _, _, status, _, said in rows]
+            since = ended[max((n + 1 for n, (status, _) in enumerate(ended) if status == 'completed'), default=0):]
+            apart = 'undelivered' if ('failed', False) in since and ('completed', False) not in ended else 'unknown'
         self.t.private(out, '\n'.join(f'### Turn {id}, {at}, {status}\n\nIt was given:\n\n{asked}\n\n' + (f'The Gateway has as its answer:\n\n{said}\n' if said else 'It has no answer.\n')
-                                      for id, at, status, asked, said in rows))
-        return {'to': str(out), 'turns': len(rows)}
+                                      for id, at, status, asked, said in rows)
+                       + (f'\n### The last answer that the Gateway has for this conversation\n\nNo turn has it. {Moves.APART[apart][0]}\n\n{last}\n' if apart else ''))
+        return {'to': str(out), 'turns': len(rows), 'apart': apart}
 
     def one_door(self, key, entry):
         """That the Gateway will look for its requests at the door that its entry opens: one named by hand in `doors` wins over `new_topic_door`."""
@@ -1481,11 +1494,12 @@ class Moves:
                 + (Moves.of_the_same(crosses) if crosses and crosses.get('same')
                    else f'\nThe Gateway had it set to go on in {crosses["harness"]}, so from here on it runs there, and that session is not yours: you have of it the last things that were said, and no more. '
                    f'All of what that session was given and what it answered, word for word ({crosses["inputs"]} and {crosses["answers"]}), is in {crosses["to"]}. Read there what you need before you say that something is not known or was not said.\n' if crosses and crosses['session'] and crosses['answers']
-                   else f'\nThe Gateway had it set to go on in {crosses["harness"]}, so from here on it runs there. That session was given what is in {crosses["to"]}, word for word ({crosses["inputs"]}), and answered nothing. '
+                   else f'\nThe Gateway had it set to go on in {crosses["harness"]}, so from here on it runs there. That session was given what is in {crosses["to"]}, word for word ({crosses["inputs"]}), and its transcript has no answer. '
                    f'What the Gateway keeps of all the turns of this conversation ({crosses["turns"]}), also from before that session, is in {crosses["kept"]}. What has no answer there got none from you: read both before you answer, and do not say that nothing was asked.\n' if crosses and crosses['session']
                    else (f'\nThe transcript of the {last.harness} session {last.session}, which the Gateway has for it, is not handed over: {crosses["lacks"]}.\n' if lacks else '')
                    + f'\nWhat was written in it is not lost: what the Gateway keeps of those turns ({crosses["turns"]}), word for word, is in {crosses["kept"]}. What has no answer there got none from you: '
                    'read it before you answer, and do not say that nothing was asked.\n' if crosses and not last.never else '')
+                + (f'\nThe last answer that the Gateway has is with none of those turns: it is at the end of {crosses["kept"]}. {Moves.APART[crosses["apart"]][1]}\n' if (crosses or {}).get('apart') else '')
                 + Moves.quoted((crosses or {}).get('quoted'))
                 + (f'\nWhat the Gateway had prepared for its next turn:\n\n{crosses["seed"].strip()}\n' if crosses and crosses['seed'] else '')
                 + (f'\nIt had a goal, which was taken off for the move. It is NOT set, and only the person sets it again, with /goal. {"They are told so with its text, once, by the system and not by you: you need not repeat it. " if Moves.taken_off(r) else ""}Do not go on with it by yourself.\n\n{goals}\n' if goals else '')

@@ -332,8 +332,8 @@ class Which(unittest.TestCase):
         self.addCleanup(setattr, open_topic, 'STATE', state)
         (at / 'gateway.toml').write_text('[interaction]\nhuman_id = 7\nchat_id = 100\ntopic_id = 1\n[[interaction.arbiter_topics]]\ntopic_id = 2\n')
         with contextlib.closing(sqlite3.connect(at / 'old')) as db, db:
-            db.executescript('CREATE TABLE sessions(id INTEGER, chat_id INTEGER, thread_id INTEGER, session_title TEXT, creator_user_id INTEGER, updated_at TEXT, codex_thread_id TEXT); CREATE TABLE turns(id, session_id, status, prompt, assistant_text, started_at, completed_at, native_thread_id, execution_harness)')
-            db.executemany("INSERT INTO sessions VALUES(?, 100, ?, 'T' || ?, 7, printf('%03d', ?), NULL)", [(t, t, t, t) for t in (1, 2, 9, 60, 61, 62)])
+            db.executescript('CREATE TABLE sessions(id INTEGER, chat_id INTEGER, thread_id INTEGER, session_title TEXT, creator_user_id INTEGER, updated_at TEXT, codex_thread_id TEXT, last_assistant_text TEXT); CREATE TABLE turns(id, session_id, status, prompt, assistant_text, started_at, completed_at, native_thread_id, execution_harness)')
+            db.executemany("INSERT INTO sessions VALUES(?, 100, ?, 'T' || ?, 7, printf('%03d', ?), NULL, NULL)", [(t, t, t, t) for t in (1, 2, 9, 60, 61, 62)])
         self.at, moves = at, {'allow': [], 'stay': ['100:62'], 'models': {}, 'transcripts': {'claude': [str(at / 'claude')]}, 'sueno': '/s', 'writes': 'w', 'repairs': '100:9'}
         self.host = Host(at, {'moves': moves, 'gateway': str(at / 'gateway.toml'), 'old_store': str(at / 'old'), 'disk_gb': 0})
         self.moves = Moves(self.host, open_topic)
@@ -1237,11 +1237,14 @@ class Which(unittest.TestCase):
         with self.assertRaisesRegex(Stays, 'does not say its harness'):
             self.moves.goals(KEY)
 
-    def crossed(self, turn, last='codex', to='claude', named_by=None, transcript=True):
+    def crossed(self, turn, last='codex', to='claude', named_by=None, transcript=True, last_answer=None, before=(), after=()):
         """(its seed, the files that it names) of KEY after `cell`. `named_by`: what names its session, if not its turn."""
         self.named(*((f'of-{h}', h, '--option', 'model=theirs') for h in ('claude', 'codex')))
         self.cell(turn, last, to, True, True)
         with contextlib.closing(sqlite3.connect(self.at / 'old')) as db, db:
+            db.execute('UPDATE sessions SET last_assistant_text = ? WHERE id = 60', (last_answer,))
+            for n, (status, said) in [*enumerate(before, -9), *enumerate(after, 900)]:
+                db.execute("INSERT INTO turns(id, session_id, status, prompt, assistant_text, started_at) VALUES(?, 60, ?, 'And?', ?, '')", (n, status, said))
             if named_by:
                 db.execute('UPDATE turns SET native_thread_id = NULL')
                 db.executemany('UPDATE sessions SET codex_thread_id = ? WHERE id = ?', [(NATIVE, s) for s in named_by])
@@ -1263,7 +1266,7 @@ class Which(unittest.TestCase):
         """One that failed in its last session has what it was given there, and what the Gateway kept, also from before."""
         for status in ('failed', 'cancelled'):
             seed, files = self.crossed((status, True))
-            self.assertIn('answered nothing', seed)
+            self.assertIn('its transcript has no answer', seed)
             self.assertIn('What has no answer there got none from you', seed)
             self.assertNotIn('the last things that were said', seed)
             self.assertEqual([name for name in sorted(files) if 'Where is the well?' in files[name]], ['previous.md', 'turns.md'])
@@ -1276,6 +1279,25 @@ class Which(unittest.TestCase):
         seed, files = self.crossed(('completed', True))
         self.assertIn('word for word (1 and 1)', seed)
         self.assertEqual(list(files), ['previous.md'])
+
+    def test_an_answer_that_no_turn_has_crosses_once_and_only_a_failed_delivery_is_told_as_one(self):
+        """The Gateway keeps an answer before it delivers it, and a turn whose delivery failed is left without it."""
+        only, never, unknown = 'In the barn.', 'may never have received it: give it to them', 'received it is not known: do not say'
+        done, bare, failed = ('completed', only), ('completed', None), ('failed', None)
+        for before, last, there, told in (([], only, 1, never), ([], '  ', 0, None), ([('completed', 'Yes.')], only, 1, never),
+                                          # A turn has it: it was delivered, and one that failed later has none of its own.
+                                          ([done], only, 1, None), ([('completed', only + ' \n')], only, 1, None), ([done], only + '\n', 1, None),
+                                          # Whose it is cannot be told: a completed one is without its answer, or came after.
+                                          ([bare], only, 1, unknown)):
+            with self.subTest(before=before, last=last):
+                seed, files = self.crossed(('failed', True), last_answer=last, before=before)
+                self.assertEqual((files['turns.md'].count(only), never in seed, unknown in seed), (there, told == never, told == unknown))
+        # The completed one after it did not write this answer, or it would have it.
+        seed, _ = self.crossed(('failed', True), last_answer=only, after=[('completed', 'Yes.')])
+        self.assertEqual((never in seed, unknown in seed), (False, True))
+        # Its transcript has it: that is what crosses, and nothing is said twice.
+        seed, files = self.crossed(('completed', True), last_answer='Behind the barn.')
+        self.assertEqual((list(files), files['previous.md'].count('Behind the barn.'), never in seed, unknown in seed), (['previous.md'], 1, False, False))
 
     def test_a_transcript_where_nothing_was_said_is_no_history_and_the_turns_are(self):
         meta = json.dumps({'type': 'session_meta', 'payload': {'id': NATIVE}}) + '\n'

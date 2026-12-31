@@ -141,8 +141,9 @@ V40. with the old engine off, one whose only turn failed before it had a native 
 V41. two copies of its last session are under one directory, the same or one the beginning
     of the other: it opens, and the whole one is what is handed over.
 V42. its only turn failed at its delivery, so the Gateway has the answer and no completed turn,
-    and the transcript ends before that answer: it does not go on in the other harness, and
-    says why.
+    and the transcript ends before that answer: it goes on in the other harness, and is
+    told where its message and that answer are, that its person may never have received
+    it, and to give it to them.
 V43. its last session is of one harness and a newer turn failed on the other before it had
     one: it opens on that other, and the new core has the session with the harness it ran on,
     which is not one to go on with there.
@@ -1876,13 +1877,18 @@ def v42():
         sql(x, "UPDATE sessions SET last_assistant_text='Only the Gateway has this.' WHERE thread_id=60")
         sleeps(x)
         h.configure(moves=h.moves)
-        x.j.admit('Which word?', topic=60)
-        refused = why(x, h, 60, '1 messages and 0 answers')
-        time.sleep(5)
-        counts = {'refused': 'handed over whole' in refused, 'owner': cli(x.store, 'owner', f'{x.chat}:60')['engine'], 'opened': (h.state / 'daimon-t60/core').exists(),
-                  'kept': x.j.row('SELECT last_assistant_text FROM sessions WHERE thread_id=60')[0][0]}
-        assert counts == {'refused': True, 'owner': None, 'opened': False, 'kept': 'Only the Gateway has this.'}, counts
-        report('V42 an answer that only the Gateway has holds the Topic: it does not go on elsewhere without it', counts)
+        x.j.admit('Which word? [fixture:reply=the word is tamarind]', topic=60)
+        wait('it answers', lambda: posts(x, 60, 'the word is tamarind'), 300)
+        ended(h, 60, 'moved')
+        at = h.state / 'daimon-t60'
+        [seed] = [s for p in (at / 'core/adapter').glob('native-*.json') if (s := json.loads(p.read_text()).get('seed'))]
+        [given], [turns] = at.glob('handover-*.previous.md'), at.glob('handover-*.turns.md')
+        only = 'Only the Gateway has this.'
+        counts = {'harness': json.loads((at / 'entry.json').read_text())['conversation']['harness'], 'answers': len(posts(x, 60, 'the word is tamarind')),
+                  'told_where': [str(given) in seed, str(turns) in seed], 'its_message': 'Remember the word tamarind' in given.read_text(),
+                  'its_answer': [only in given.read_text(), turns.read_text().count(only)], 'told_of_it': 'Its person may never have received it: give it to them when you next talk.' in seed, 'said_it_had_none': 'answered nothing' in seed}
+        assert counts == {'harness': host_entry.OTHER, 'answers': 1, 'told_where': [True, True], 'its_message': True, 'its_answer': [False, 1], 'told_of_it': True, 'said_it_had_none': False}, counts
+        report('V42 an answer that only the Gateway has crosses with the Topic, which is told of it', counts)
 
 
 def v43():
