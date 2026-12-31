@@ -26,7 +26,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PUBLIC = 'https://github.com/AlterMundi/DaimonApp'
-# Lines of ci.yml that cannot run on such a machine: they are left out and named in the summary, never as passed.
+# Lines of ci.yml that cannot run on such a machine: they are left out and named in the summary, and their step is IN PART, not passed.
 MANAGER = 'needs the systemd manager of a user and a cgroup to write in; the machine has no systemd and its cgroups are read-only'
 NOT_THERE = {
     'loginctl enable-linger': '', 'systemctl --user show': '',   # what prepares the ones below
@@ -84,6 +84,7 @@ class Lane:
         (self.temp / 'codex-home').mkdir()
 
     def step(self, s, log):
+        left = 0
         name = s.get('name') or s.get('run', '').strip().split('\n')[0] or s['uses']
         if 'run' not in s:
             at = s.get('with', {})
@@ -95,6 +96,7 @@ class Lane:
             for line in lines:
                 for key, why in NOT_THERE.items():
                     if why and key in line:
+                        left += 1
                         tell(f'NOT RUN  {self.name}: {line.strip()[:110]}: {why}')
             lines = [x for x in lines if not any(key in x for key in NOT_THERE)]
             if not any(x.strip() and not re.match(r'\s*(set|export|#)', x) for x in lines):
@@ -107,7 +109,7 @@ class Lane:
                               env=self.env | {k: fill(v, self.names) for k, v in s.get('env', {}).items()}).returncode
         if code and not s.get('continue-on-error'):
             self.failed += 1
-        tell(f"{'passed ' if not code else f'FAILED {code}'}  {self.name}: {name}  {(time.time() - began) / 60:.1f} min")
+        tell(f"{f'FAILED {code}' if code else 'IN PART' if left else 'passed '}  {self.name}: {name}  {(time.time() - began) / 60:.1f} min")
 
     def run(self, only=''):
         self.prepare()
