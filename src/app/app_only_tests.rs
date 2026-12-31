@@ -424,9 +424,10 @@ async fn a_cancel_withdraws_only_of_the_conversation_it_selects() {
     let store = &app.shared.store;
     let defaults = &app.shared.session_defaults;
     let other = store.ensure_session(C, 100, defaults).unwrap().id;
-    let other = json!({"source": format!("session:{other}"), "revision": "0".repeat(64)});
-    let question =
-        json!({"source": format!("request:{}", "a".repeat(32)), "revision": "0".repeat(64)});
+    let source = |source: String| json!({"source": source, "revision": "0".repeat(64)});
+    let other = source(format!("session:{other}"));
+    let card = source(format!("input:{}", uuid::Uuid::now_v7()));
+    let question = source(format!("request:{}", "a".repeat(32)));
     let waiting = [given_to(&app, B, "one"), given_to(&app, B, "two")];
     let sql = rusqlite::Connection::open(db.path()).unwrap();
     let hold = "INSERT INTO bot_state(key,value) VALUES('native_writer_hold:100:7','{}')";
@@ -454,13 +455,17 @@ async fn a_cancel_withdraws_only_of_the_conversation_it_selects() {
 
     let gone = sql.execute("DELETE FROM sessions WHERE thread_id=?1", [C.thread_id]);
     assert_eq!(gone.unwrap(), 1);
-    for selection in [other, question] {
+    for selection in [other, card] {
         let line = web_submit(&app, "/cancel", selection);
         let refused = conversation_inputs::command_input(&app, 100, &line).await;
         let refused = format!("{:#}", refused.unwrap_err());
         assert!(refused.contains("nothing was withdrawn"), "{refused}");
         assert_eq!(still(), 2);
     }
+    // To a question it is an answer, whatever becomes of it, and no command.
+    let line = web_submit(&app, "/cancel", question);
+    let _ = conversation_inputs::command_input(&app, 100, &line).await;
+    assert_eq!(still(), 2);
 
     sql.execute(
         "DELETE FROM bot_state WHERE key LIKE 'native_writer_hold:%'",
