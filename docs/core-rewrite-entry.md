@@ -2032,8 +2032,14 @@ Its class is the state the old engine kept, never a guess:
 | A turn at work, or a step of a workflow that still runs | the topic waits: it does not move |
 
 What crosses is of its session, never the person's word: it does not lift the brake of the
-accounts. The message that moved the topic is answered first; its goal and what it left are
-told after that answer. The Gateway has to be one that hands these over (`prepare-r2` says
+accounts. The message that moved the topic is answered first; what it left is told after that
+answer. The goal that a move takes off is told by the core itself, in the topic, at the first turn
+that it has there, whoever opens it: a fixed text with the goal word for word, once, under the id of
+the move (`crates/daimon-entry/src/moved.rs`; the text comes in `handover-ID.taken-off.txt`). If
+an opener of an earlier release ended the move, that one tells it and the core does not: `cleared`
+in `move.json`, in the write that ends the move, says which, and until then the core waits. That
+it was told is what its delivery says, and in the app that it was shown; no answer of the model is
+read to know it. The Gateway has to be one that hands these over (`prepare-r2` says
 `crosses`): with an older one no topic moves.
 
 **Claude sessions whose transcript is lost.** Their servers are read from the logs that Claude
@@ -2054,6 +2060,34 @@ down (`Core::attached`).
 **The first ones.** With `moves.only`, no topic outside that list moves, whatever the others say. With `old_engine_off`, one that never
 had a turn in the old engine is no move and is not held by that list: a person who opens a topic
 while the class of new topics is not accepted would have nobody to answer there.
+
+**The sweep of the ones that sleep.** With `old_engine_off`, `open_topic.py sweep start` moves every topic that sleeps with nobody
+writing, by the same steps, so that nothing is left in the old engine (`scripts/topic/sweep.py`). Off until an operator starts it. It starts no turn and says
+nothing to a person: each one ends moved, with its entry closed until something comes to it, or stays as text with a reason of a short list (`TEXT`); until then
+it is not done, with why (`WAITS`), and the sweep is not over. Whoever waits for an opening goes first, and a message that comes during a move opens that topic like
+any other. A move that fails leaves it as it was, stops its class for the sweep (not for messages) and is in the report: nobody is woken, and `sweep start` again goes on. The general and
+the arbiters never move here: each needs its name in `moves.allow` or in `moves.text`. `start` refuses with no room in the machine, and with less pairs of ports that an entry could take now than
+one for each and twenty more; before it closes anything of a topic, the sweep looks again.
+
+What others asked of one before the sweep began never runs. If one of our topics asked it and it was not carried out, it is closed in both stores as
+`declined`, with one reason and nobody told; if it was done and whoever asked has the answer, it is only closed. One that another being asked, or of which it is not known how it ended
+or whether its asker still waits, is not touched and holds its topic; a reminder (`c1~2`) is of its commission, and holds, closes and counts with it. The words of each are written down before it
+is closed, as `intended`. It is `closed` once both stores say so, and only then it is in the seed, the counts and the report; what a cut left closed on one side is ended by the next look.
+What the topic had asked and nobody told it goes in its seed, except what it took back before: that is decided in the write that begins the move (`begin_asleep`), and its receipt is written with the
+flip, so a move that does not happen leaves it as it was. Their words with no answer are in a marked block of its seed, and in the report: answering them is for the daimon, and
+nobody looks at what it said.
+`sweep status` gives counts and no names. `sweep report` writes all of it in a file of the owner: the topics by reason, what each person is owed, the closed commissions, and the ones
+that somebody has to answer.
+
+One that its person stopped keeps that Stop, given in the old engine or waiting in its journal, and what waits there moves with it: with that its entry stays up. That it is silent until `/resume` is no failure of its class. What
+only the entry of a move that begins like this reads is in `handover-ID.asleep.json`, beside the bundle, and not in `entry.json`, which outlives the move and which an earlier release has to read.
+
+One of `moves.stay` moves closed, held as by a Stop (`StopRecord`): what its person writes is kept, and they read that it is closed until they send `/resume`. `asleep` of `sueno.json`
+has every one that the sweep moved, with the moment (epoch seconds) just before its first turn there could begin, written before its entry starts, in one write
+with that entry in `watch.entries`. One that is there sleeps until it had a turn since then: `started_at` not before the moment, neither `preparing` nor `withdrawn`, whatever opened it. The kit reads that in its
+core each time, and nothing else says it: an opener of an earlier release may enrol one that sleeps, with no effect. The mover enrols it by the same fact, at every tick, so a cut leaves nothing undone; its key and its
+moment stay. A move that is undone leaves no key. `sweep start` refuses unless the kit that is installed answers `"asleep": "woke-by-turn/v1"` to `sueno_watch.py rules`. Limit: one that wakes while
+an opener that does not know who sleeps serves is asked once a release that does is back, or by the recovery.
 
 **One opened while the new core takes none.** With `old_engine_off` and `new_topic_door`, a topic that a person opens while the
 report of its class is not valid, or while nobody opens entries, is held as one that sleeps: what they write waits in the journal,

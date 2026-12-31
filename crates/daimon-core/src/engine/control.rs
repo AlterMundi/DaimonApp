@@ -744,6 +744,29 @@ impl Core {
         by: &Author,
         evidence: Option<AuthorEvidence>,
     ) -> Result<(), CoreError> {
+        self.stop_said(now, conversation, by, evidence, true)
+    }
+
+    /// The Stop that a conversation moved here with ([`Core::stopped_with`]),
+    /// given by its journal too: whoever gave it knows, and nothing is said,
+    /// also while the worker that just started was not asked yet.
+    pub fn stop_moved(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+        by: &Author,
+    ) -> Result<(), CoreError> {
+        self.stop_said(now, conversation, by, None, false)
+    }
+
+    fn stop_said(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+        by: &Author,
+        evidence: Option<AuthorEvidence>,
+        say: bool,
+    ) -> Result<(), CoreError> {
         self.run(now, |core| {
             let mut conv = core.conversation(conversation)?;
             conv.fence = Some(core.state.counter);
@@ -806,7 +829,7 @@ impl Core {
                 core.stop_work(id);
             }
             // "Stopped" is said only once the stop is confirmed (pump).
-            if core.family_runs(conversation) {
+            if say && core.family_runs(conversation) {
                 core.say_stopped_again(conversation);
                 core.notice_home(
                     conversation,

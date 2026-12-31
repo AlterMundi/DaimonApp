@@ -16,6 +16,11 @@ T3. its release cannot serve a being with no Telegram: a Topic that the person
     wrote to it waits; repaired, it opens and answers.
 T4. they ask for a Topic before the opener ran for the first time: the app lists
     it from its birth, and once the opener runs it opens and answers.
+T5. the sweep moves one of its Topics asleep, with a goal that it takes off. The
+    message that the person sends to it from the app opens it, and is answered
+    there, once; the core tells them of the goal, once, whatever the answer says;
+    and the memory asks it from then on.
+T6. the same, where it was kept closed: what they wrote waits, and /resume opens it.
 
 usage: j_app_topics.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> [T1 ...]
 """
@@ -25,11 +30,12 @@ import pathlib
 import sqlite3
 import sys
 import tempfile
+import time
 import types
 
 from j_app_only import GENERAL, OLD, TOPIC, App, cli, report, wait
 from j_topic_open import Host, host_entry, run_cases
-from j_topic_moves import KIT, move_of
+from j_topic_moves import its_turns, kit, move_of, starts, swept
 
 
 class Being(Host):
@@ -100,23 +106,21 @@ def t1():
         assert ident
 
 
+def moves(h, **more):
+    """That its Topics move, or its general too, and the rest of what the host says of it."""
+    there = kit(h)
+    [(kind,)] = h.x.j.row('SELECT DISTINCT execution_harness FROM turns WHERE execution_harness IS NOT NULL')
+    return {'gateway_program': OLD, 'moves': {'allow': [], 'stay': [], 'models': {kind: 'model'}, 'transcripts': {kind: [str(there)]}, 'sueno': str(there / 'sueno.json'),
+                                              'writes': 'the person of this test', 'repairs': TOPIC, **more}}
+
+
 def t2():
-    def moves(h):
-        kit = h.home / 'kit'
-        kit.mkdir()
-        (kit / 'session_harvest.py').write_text(KIT)
-        (kit / 'profile.json').write_text(json.dumps({'inventory': [{'kind': 'core-entries', 'owner': 'test-being', 'entries': [{'entry': '/x/entry.json', 'name': 'x', 'conversation': '100:1000'}]}],
-                                                      'budget': {'initial_lookback_days': 30}}))
-        (kit / 'sueno.json').write_text(json.dumps({'runtime': str(kit), 'profile': str(kit / 'profile.json'), 'watch': {'entries': ['/x/entry.json']}}))
-        [(kind,)] = h.x.j.row('SELECT DISTINCT execution_harness FROM turns WHERE execution_harness IS NOT NULL')
-        h.configure(gateway_program=OLD, moves={'allow': [GENERAL], 'only': [GENERAL, '100:7'], 'stay': [], 'models': {kind: 'model'}, 'transcripts': {kind: [str(kit)]}, 'sueno': str(kit / 'sueno.json'),
-                                                'writes': 'the person of this test', 'repairs': TOPIC})
     with being((TOPIC,), accepted=False) as (x, h):
         x.write('Remember the word tamarind')
         wait('the engine before has it', lambda: x.j.web_turn)
         x.j.finish(x.j.web_thread, x.j.web_turn)
         wait('the engine before answers', lambda: x.j.row("SELECT 1 FROM turns t JOIN sessions s ON s.id = t.session_id WHERE s.thread_id = 1 AND t.status = 'completed'"), 60)
-        moves(h)
+        h.configure(**moves(h, allow=[GENERAL], only=[GENERAL, '100:7']))
 
         def leave(key=GENERAL):
             with contextlib.closing(sqlite3.connect(x.store)) as db:
@@ -183,5 +187,49 @@ def t4():
             {'before': (0, False), 'listed': True, 'answers': 1, 'alerts': []})
 
 
+def swept_asleep(stay=()):
+    """(what was counted, what it has to be)"""
+    with being((GENERAL, TOPIC), accepted=False) as (x, h):
+        x.entry(GENERAL, 'General')
+        [(native,)] = x.j.row('SELECT codex_thread_id FROM sessions WHERE thread_id = 7')
+        x.j.goals[native] = {'threadId': native, 'objective': 'Plant every tree', 'status': 'paused', 'tokenBudget': None, 'tokensUsed': 0, 'timeUsedSeconds': 0, 'createdAt': 1, 'updatedAt': 1}
+        x.j.stop()
+        text = x.j.config.read_text()
+        assert text.count('cross_engine = false\n') == 1
+        x.j.config.write_text(text.replace('cross_engine = false\n', 'cross_engine = true\nold_engine_off = true\n'))
+        x.j.start()
+        x.j.wait_control_socket(x.j.socket)
+        others = {f'100:{t}': 'not of this test' for t, in x.j.row('SELECT DISTINCT thread_id FROM sessions') if t != 7}
+        h.configure(ports=[h.conf['ports'][0], h.conf['ports'][0] + 79], **moves(h, stay=list(stay), text=others))
+        starts(h)
+        swept(h)
+        told = lambda: [k for k in (GENERAL, '100:7') for _ in x.answers('Plant every tree', k)]  # noqa: E731
+        enrolled = lambda: 'daimon-t7/' in (h.home / 'kit/profile.json').read_text()  # noqa: E731
+        asleep = [told(), its_turns(h, 7), enrolled()]
+        x.write('#Alpha Which word? [fixture:reply=A-tamarind]')
+        if stay:
+            wait('they read that it is kept closed', lambda: x.answers('kept closed') or x.answers('kept closed', '100:7'), 150)
+            time.sleep(10)
+            asleep += [told(), its_turns(h, 7), enrolled(), move_of(h, 7)['scenario']]
+            x.write('#Alpha /resume')
+        wait('it answers there', lambda: x.answers('A-tamarind', '100:7'), 150)
+        wait('its scenario', lambda: move_of(h, 7)['scenario'] == 'passed', 90)
+        wait('the goal is told', told, 60)
+        wait('it is enrolled', enrolled, 60)
+        time.sleep(5)
+        words = pathlib.Path(h.do('sweep', 'report').stdout.strip()).read_text()
+        return ({
+            'asleep': asleep, 'answers': len(x.answers('A-tamarind', '100:7')), 'told': len(told()), 'known': 'and its person was told:\n\nPlant every tree' in words, 'turns': its_turns(h, 7), 'alerts': h.told()},
+            {'asleep': [[], [0], False] + [[], [0], False, 'asleep'] * bool(stay), 'answers': 1, 'told': 1, 'known': True, 'turns': [1], 'alerts': []})
+
+
+def t5():
+    report('T5 one that the sweep moved asleep opens at a message from the app, and its person is told there of its goal', *swept_asleep())
+
+
+def t6():
+    report('T6 one that the sweep moved closed keeps what its person sends from the app until /resume, and then answers and tells them of its goal', *swept_asleep(['100:7']))
+
+
 if __name__ == '__main__':
-    run_cases({'T1': t1, 'T2': t2, 'T3': t3, 'T4': t4}, 4)
+    run_cases({'T1': t1, 'T2': t2, 'T3': t3, 'T4': t4, 'T5': t5, 'T6': t6}, 4)

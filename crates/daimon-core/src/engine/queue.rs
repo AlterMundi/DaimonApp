@@ -12,9 +12,9 @@ use crate::error::CoreError;
 use crate::events::EventKind;
 use crate::ids::{AttemptId, ConversationId, Order, OriginalId, SessionId, Timestamp, TurnId};
 use crate::model::{
-    Attachment, Attempt, AttemptState, AttemptVia, Audience, Author, BindingState, Evidence,
-    EvidenceKind, FenceReason, InputKind, InterruptCause, Obligation, ObligationState, Original,
-    Phase, ProjectMark, Receipts, ReturnAddress, Session, SessionState, Shown, Surface,
+    Attachment, Attempt, AttemptState, AttemptVia, Audience, Author, BindingState, Delivery,
+    Evidence, EvidenceKind, FenceReason, InputKind, InterruptCause, Obligation, ObligationState,
+    Original, Phase, ProjectMark, Receipts, ReturnAddress, Session, SessionState, Shown, Surface,
     SurfaceEnvelope, Turn, TurnClock, TurnKind, TurnResult, TurnState, WakeClass,
 };
 
@@ -283,11 +283,36 @@ impl Core {
             conversation: incoming.conversation.clone(),
         });
         self.tell_missed_pause(&incoming.conversation);
+        self.tell_kept_closed(&incoming.conversation, &id);
         self.human_waits(&id);
         Ok(Received {
             original: id,
             duplicate: false,
         })
+    }
+
+    /// A person writes to a conversation that nobody stopped and that moved
+    /// here closed ([`crate::model::StopRecord::keeps_closed`]): they read how
+    /// it opens, once for all that then waits. Not at what waited when it
+    /// moved: nobody wrote now.
+    fn tell_kept_closed(&mut self, conversation: &ConversationId, wrote: &OriginalId) {
+        let conv = self.state.conversations.get(conversation);
+        let Some(stop) = conv
+            .and_then(|c| c.stop.as_ref())
+            .filter(|s| matches!(s.by, Author::Module { .. }))
+        else {
+            return;
+        };
+        let since = stop.at;
+        let person = |o: &Original| o.author.is_human() && o.written_at() >= since;
+        if self.state.originals.get(wrote).is_some_and(person)
+            && !self
+                .queued_of(conversation)
+                .any(|o| person(o) && o.id != *wrote)
+        {
+            let text = "This conversation is kept closed: whoever moved it here left it so, and nothing runs in it. What you wrote is kept. Send /resume and I open it and answer.";
+            self.notice_home(conversation, Vec::new(), text.into());
+        }
     }
 
     /// Sets an original's phase. A proven fact is never relabeled
@@ -1347,6 +1372,40 @@ impl Core {
                 let own = self.config.app_home.is_some() && !self.state.is_child(conv);
                 own.then(|| self.home_place(conv)).flatten()
             })
+    }
+
+    /// Whether a turn of the conversation was admitted since then, by whatever
+    /// opened it. The memory kit and the mover ask it by the same rule.
+    #[must_use]
+    pub fn worked_since(&self, conv: &ConversationId, since: Timestamp) -> bool {
+        self.state.turns.values().any(|t| {
+            t.conversation == *conv
+                && t.started_at >= since
+                && !matches!(t.state, TurnState::Preparing | TurnState::Withdrawn)
+        })
+    }
+
+    /// Queues these notices once, whatever is asked again: the commit that has
+    /// them keeps that it was done, under `key`.
+    pub fn notice_once(
+        &mut self,
+        now: Timestamp,
+        key: &str,
+        notices: Vec<Delivery>,
+    ) -> Result<(), CoreError> {
+        self.apply_once(now, key, |core, _| {
+            for d in notices {
+                core.emit(EventKind::Delivery {
+                    delivery: d.id.clone(),
+                    state: "pending".into(),
+                    by: None,
+                    reason: None,
+                });
+                core.put_delivery(d);
+            }
+            Ok(())
+        })?;
+        Ok(())
     }
 
     /// Queues a core notice at the conversation's home, or about a private

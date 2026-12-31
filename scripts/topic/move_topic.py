@@ -12,6 +12,7 @@ of its configuration; without them it does nothing.
   moves.not_harvested  optional: {CHAT:THREAD: why}, the Topics that the memory's harvest does not ask. Every other one of the new core is enrolled by
                      itself, however it was opened, and one that cannot be is told. What the person says in one that is not asked still counts as awake.
                      It is kept in the sueno.json too: the kit does not read by itself what one of these lived before
+  moves.text         optional: {CHAT:THREAD: why}, the ones that stay in the old engine as text, by a decision
   moves.retries      optional: the seconds until one that sleeps is tried again by itself, for each time; [300, 1800] without it
   gateway_program    beside `moves`, optional: the program of the Gateway that runs. Without it, it is the process that runs with this gateway.toml. What
                      belongs to the release of the Gateway (adapters/claude/goal-read.py) is looked for beside that program, wherever gateway.toml is
@@ -66,6 +67,10 @@ One whose turns left no native session is none that never had a turn: it opens t
 what the Gateway keeps of those turns is. A single transcript that ends between two records cannot be told from a whole one: `last_exchange` of its
 verdict has the last thing in it and the last completed turn of the Gateway side by side, for whoever tries it first; it decides nothing (completed).
 
+They also move with nobody writing, when an operator starts the sweep (sweep.py). It is the same move, from the same gates, and its end differs in this: nothing
+is said in the Topic or to anybody, no turn begins, its entry is closed again, and the memory has it in `asleep` of the sueno.json, so no sleep asks it until it
+has a turn: then this enrols it. Its scenario is the first thing that comes to it, whenever that is.
+
 The move has five minutes, whoever stops: after them the store ends it by itself, and the old engine answers. Each step is written in
 STATE/daimon-tTHREAD/move.json before it is taken; a tick that finds one half way ends it, and never goes on with it.
 """
@@ -87,6 +92,8 @@ import uuid
 
 import releases
 
+from owed import owed
+
 CLOSE = pathlib.Path(__file__).resolve().parent.parent / 'continuity_close.py'
 TRANSCRIPT = CLOSE.with_name('core_native_transcript.py')
 READER = 'adapters/claude/goal-read.py'  # in the release of the Gateway, not in this one
@@ -103,6 +110,12 @@ LOOKS = 1800  # seconds that a refusal holds for one that sleeps while its perso
 READS = 30  # seconds for all that is read of a transcript and that a move does without
 SOON = 15  # seconds that a refusal holds which may pass by itself; twice as long each time, up to LOOKS
 KEPT = 50  # times without room that leave.json keeps, the last ones
+# In the journal: what the person said from the app with this Topic selected (src/app/routing.rs). It comes as a return, and is their original: who says it, and
+# that nobody asks it, tell it from a result, an alert or a request (`says` of daimon-engine-flag, store.rs). And whether that is a command.
+FILES = "COALESCE(json_array_length(payload, '$.files'), 0) > 0"
+ROUTED = ("kind = 'return' AND entry = 'session_request' AND json_extract(payload, '$.author') = ? AND json_extract(payload, '$.obligation') IS NULL"
+          f" AND json_extract(payload, '$.op') IS NULL AND (trim(COALESCE(json_extract(payload, '$.text'), '')) <> '' OR {FILES})")
+TYPED = f"ltrim(COALESCE(json_extract(payload, '$.text'), '')) LIKE '/%' AND NOT {FILES}"
 RESTS = 90  # seconds that one with leave may take to be at rest before its person is told
 STAYS = ('Quise pasar este Topic al motor nuevo y no se pudo; sigue como estaba y respondo acá, no hace falta repetir nada.',
          'I tried to move this Topic to the new engine and could not; it goes on as it was and I answer here, there is no need to repeat anything.')
@@ -137,8 +150,9 @@ PASSES = ('runs', 'room')  # what may end by itself: whoever asked waits LOOKS f
 # What a refusal says, for the person: the first that it has.
 SAYS = (('GOAL', 'goal'), ('acceptance report', 'lacks'), ('PENDING', 'runs'), ('still has its native session', 'runs'), ('not confirmed yet', 'runs'), ('not applied', 'runs'), ('and a move has', 'long'),
         ('took too long', 'long'), ('the machine has no', 'room'), ('how much disk', 'room'), ('Gateway that runs', 'host'), ('is the model', 'host'), ('named as the model', 'host'), ('by hand', 'by_hand'))
-GOAL = ('Para pasar este Topic de motor le quité su objetivo. Si querés que siga, ponelo de nuevo con /goal. Era este:',
-        'To move this Topic to another engine I took its goal off. To go on with it, set it again with /goal. It was this one:')
+GOAL = ('Para mudar este Topic le quité su objetivo. Si querés que siga, ponelo de nuevo con /goal. Era este:',
+        'To move this Topic I took its goal off. To go on with it, set it again with /goal. It was this one:')
+WOKE = 'woke-by-turn/v1'  # what the memory kit answers when it reads `asleep` by the rule of `Memory.woke`
 
 
 class Last(typing.NamedTuple):
@@ -316,32 +330,77 @@ class Memory:
         facts = self.facts(key, entry)
         if facts['in_profile']:
             self.leave(key, entry, ['profile'])
-        if not facts['watched']:
-            sueno, _, _ = self.read()
-            before = self.sueno.read_text()
-            sueno['watch']['entries'].append(str(entry))
-            self.put(self.sueno, sueno, before)
+        self.watches(entry)
 
-    def not_harvested(self, out):
-        """The kit knows them from its own file, so that a sleep does not read what they lived before either."""
+    def watches(self, entry, **more):
+        """The kit knows where its core is: with that alone it asks it nothing. `more` goes in the same write."""
+        before = self.sueno.read_text()
+        sueno = json.loads(before) | more
+        if str(entry) not in sueno['watch']['entries']:
+            sueno['watch']['entries'].append(str(entry))
+        self.put(self.sueno, sueno, before)
+
+    def lists(self, name, value):
+        """The kit knows them from its own file: `not_harvested`, so that a sleep does not read what they lived before either, and `asleep`, the
+        ones that moved with nobody writing, and when. One that is there sleeps until it has a turn since then (`woke`), which is all that the kit looks at:
+        no sleep asks it, and another body reads what it lived. Its key stays when it wakes."""
         before = self.sueno.read_text()
         sueno = json.loads(before)
-        if sueno.get('not_harvested', {}) != out:
-            sueno['not_harvested'] = out
+        if sueno.get(name, {}) != value:
+            sueno[name] = value
             self.put(self.sueno, sueno, before)
+
+    def slept(self, key, moment, entry=None):
+        """When one of the sweep moved, in `asleep`, and where its core is, in one write before its entry starts: whoever looks meanwhile knows it, and can read
+        whether it woke. Read again. With no moment it is out: the move was undone. `asleep` is an object, always: with anything else the kit asks nobody."""
+        there = json.loads(self.sueno.read_text()).get('asleep')
+        want = {k: at for k, at in there.items() if k != key} if isinstance(there, dict) else {}
+        if moment is None:
+            self.lists('asleep', want)
+        else:
+            self.watches(entry, asleep=(want := {**want, key: moment}))
+        sueno = json.loads(self.sueno.read_text())
+        if sueno.get('asleep', {}) != want or moment is not None and str(entry) not in sueno['watch']['entries']:
+            raise Stays('the memory does not keep when it moved')
+
+    def reads_asleep(self, run):
+        """Whether the kit that is installed says that it reads `asleep` by the rule of `woke`. Any other answer, or none, is no."""
+        try:
+            runtime = pathlib.Path(json.loads(self.sueno.read_text())['runtime'])  # the programs, or what they are in
+            there = runtime / 'scripts/sueno_watch.py'
+            done = run(sys.executable, '-I', there if there.exists() else runtime / 'sueno_watch.py', 'rules')
+            return done.returncode == 0 and json.loads(done.stdout)['asleep'] == WOKE
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            return False
+
+    @staticmethod
+    @contextlib.contextmanager
+    def reads(database):
+        """This core to read, or None: one that a sleep cannot read holds every sleep, so it is not looked at until its entry is up or closed whole."""
+        beside = [database.with_name(database.name + end).exists() for end in ('-wal', '-shm')]
+        if not database.exists() or any(beside) != all(beside):
+            yield None
+            return
+        with contextlib.closing(sqlite3.connect(f'{database.as_uri()}?mode=ro{"" if all(beside) else "&immutable=1"}', uri=True, timeout=5)) as db:
+            yield db
 
     @staticmethod
     def readable(database):
-        """Whether a sleep can read this core. One that it cannot read holds every sleep, and one with no records yet, of an opening
-        that was cut, has nothing to ask. A store that is there and is broken raises: that is told."""
-        beside = [database.with_name(database.name + end).exists() for end in ('-wal', '-shm')]
-        if not database.exists() or any(beside) != all(beside):
-            return False
-        with contextlib.closing(sqlite3.connect(f'{database.as_uri()}?mode=ro{"" if all(beside) else "&immutable=1"}', uri=True, timeout=5)) as db:
-            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='docs'").fetchone():
+        """Whether a sleep can read this core. One with no records yet, of an opening that was cut, has nothing to ask. A store that is there and is
+        broken raises: that is told."""
+        with Memory.reads(database) as db:
+            if db is None or not db.execute("SELECT 1 FROM sqlite_master WHERE name='docs'").fetchone():
                 return False
             db.execute("SELECT id, json_extract(body, '$.author.kind') FROM docs WHERE kind IN ('original', 'turn') LIMIT 1").fetchall()
         return True
+
+    @staticmethod
+    def woke(database, moment):
+        """Whether one of `asleep` had a turn since that moment, whatever opened it and however it ended. The kit reads the same, each time: being in the
+        profile says nothing of it, so whoever enrols one that sleeps changes nothing."""
+        with Memory.reads(database) as db:
+            return db is not None and db.execute("SELECT 1 FROM docs WHERE kind = 'turn' AND json_extract(body, '$.started_at') >= ? AND json_extract(body, '$.state.state')"
+                                                 " NOT IN ('preparing', 'withdrawn') LIMIT 1", (moment * 1000,)).fetchone() is not None
 
 
 class Moves:
@@ -414,8 +473,14 @@ class Moves:
         if self.conf is None:
             return
         out, new = self.conf.get('not_harvested', {}), None
+        # Every one that the sweep moved, also once it woke: with its key gone, one that slept and woke between two looks of the kit would lose its moment unseen.
+        # One half way is in it from before its start, and its end takes it out if it did not move.
+        swept = [r for r in self.records() if r.get('by') == 'sweep' and (r['state'] == 'moved' or r['state'] == 'moving' and self.starts(r))]
+        # Until it has a turn it is not enrolled: a question of the memory would be its first.
+        asleep = {r['conversation']: self.moment(r) for r in swept}
         try:
-            self.memory.not_harvested({key: str(why) for key, why in out.items() if str(why).strip()})
+            self.memory.lists('not_harvested', {key: str(why) for key, why in out.items() if str(why).strip()})
+            self.memory.lists('asleep', asleep)
         except (OSError, ValueError) as e:
             self.host.troubles.append(f'the memory\'s harvest does not know which Topics it leaves out: {e}'[:300])
         for key, at in sorted(self.host.entries().items()):
@@ -424,6 +489,9 @@ class Moves:
                     continue  # its person deleted it: nobody would answer there
                 if not self.memory.readable(at / 'core/core.sqlite'):
                     continue  # it did not open yet: a later tick sees it when it has something
+                if key in asleep and not self.memory.woke(at / 'core/core.sqlite', asleep[key]):
+                    self.memory.watches(at / 'entry.json')  # also where somebody took it out: else the kit has nowhere to look
+                    continue
                 if new is None:
                     new = {o[0]['id'] if isinstance(o[0], dict) else o[0] for o in self.host.flagged('owners') if o[1]['engine'] == 'new'}
                 entry, path = json.loads((at / 'entry.json').read_text()), at / 'entry.json'
@@ -443,13 +511,25 @@ class Moves:
             except (Stays, OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError) as e:
                 self.host.troubles.append(f'{at.name.removeprefix("daimon-")} is not in the memory\'s harvest: {e}'[:300])
 
+    @staticmethod
+    def moment(r):
+        """When it moved, in seconds: just before its entry started, so before any turn of it here, also one of a message that came meanwhile. It is written once:
+        nothing that comes to it later changes it, unlike `ended`."""
+        return Moves.starts(r) or r['began'] // 1000
+
+    @staticmethod
+    def starts(r):
+        return next((t for what, t in r['steps'] if what == 'entry'), None)
+
     # ---- which ones ----------------------------------------------------
 
-    def excluded(self, key):
+    def excluded(self, key, asleep=False):
+        if key in self.conf.get('text', {}):
+            return 'it stays as text (moves.text)'
         # Switched off, one with no turn there is no move: its person opened it now, and nobody else would answer.
         if key not in self.conf.get('only', [key]) and not (self.off and self.turn(key) is None):
             return 'it is not in moves.only'
-        if key in self.conf['stay']:
+        if key in self.conf['stay'] and not asleep:  # asleep, it moves closed
             return 'it is in moves.stay'
         if key in self.named and key not in self.conf['allow']:
             return 'the general and the arbiters move only with their name in moves.allow'
@@ -1037,14 +1117,16 @@ class Moves:
                     # What began it, as the store kept it then: what waits now may be something else. A Gateway from before that kept nothing, and
                     # moved one that slept only by its person's words, which still wait.
                     held = m.get('cause') or ((was := self.held.get(key)) and was.get('person', True) and was) or None
-                    known = held or not self.off
+                    asleep = m.get('by') == 'sweep'
+                    known = held or not self.off or asleep
                     r = {'id': m['id'], 'conversation': key, 'name': self.verdict(key).get('name') or name, 'state': 'moving', 'began': m['at'], 'release': self.host.release, 'steps': [], 'goals': [],
                          'with': self.conf, 'cleared': False, 'added': [], 'memory': None, 'class': None, 'why': None, 'scenario': None, 'said': {},
                          # One that slept: what came last is what has to be answered, and how many times it was tried for that.
-                         'slept': self.off, **({k: held[k] for k in ('seq', 'dedup', 'person', 'asked') if k in held} if held else {} if known else {'person': False, 'asked': []})}
+                         'slept': self.off, **({k: held[k] for k in ('seq', 'dedup', 'person', 'asked') if k in held} if held else {} if known else {'person': False, 'asked': []}),  # nothing of one of the sweep: an opener of before says who commissioned it
+                         **({'by': 'sweep', 'closed': key in (self.conf or self.known)['stay'], 'carries': m.get('carries', [])} if asleep else {})}
                     r['tries'] = (before.get('tries') or 0) + 1 if before.get('state') == 'aborted' and not (self.newer(held, before) if held else before.get('seq')) else 1
                     # One that ended by itself long ago, with nobody here: its message has its answer, and a word about it now would only confuse.
-                    r['silent'] = m['state'] == 'aborted' and time.time() - m['at'] / 1000 > 2 * LEASE or not known
+                    r['silent'] = m['state'] == 'aborted' and time.time() - m['at'] / 1000 > 2 * LEASE or not known or asleep
                     r['why'] = None if known else 'nothing says what began it'
                     self.keep(r)
                     if m['state'] == 'begun' and self.conf is not None and known:
@@ -1053,6 +1135,8 @@ class Moves:
                             self.move(r, name, at, lock)
                 # Whatever happened, the store says how it is: one half way is ended here.
                 self.ends(r, name, at, lock)
+            if r.get('scenario') == 'asleep':  # its lock is free now
+                self.after(r, m)
             return True
         if self.conf is not None:
             self.leave()
@@ -1093,12 +1177,14 @@ class Moves:
         self.keep(r)
 
     def move(self, r, name, at, lock):
-        h, key, id = self.host, r['conversation'], r['id']
+        h, key, id, asleep = self.host, r['conversation'], r['id'], r.get('by') == 'sweep'
         ends = time.time() + LEASE
         try:
             h.flagged('renew', id, LEASE * 1000)
-            if why := self.excluded(key) or (h.full() or {}).get('en'):
+            if why := self.excluded(key, asleep):
                 raise Stays(why)
+            if why := (h.full() or {}).get('en'):
+                raise Passes(why)
             if (at / 'entry.json').exists():
                 raise Stays('somebody prepared an entry for it by hand')
             last, reads, goals, sessions = self.goals(key)
@@ -1111,6 +1197,8 @@ class Moves:
             made = [f for f in ('control.secret',) if releases.in_app(model.entry) and not (at / f).exists()]
             self.step(r, 'report', made=made)
             h.stage(name, at, {'conversation': key, 'name': r['name'], 'opened': []}, model, {'bundle': str(bundle), 'seed_file': str(seed), 'left': self.language})
+            if asleep:  # beside the bundle: `entry.json` outlives the move, and an earlier release refuses there what it does not know
+                self.t.private(at / f'handover-{id}.asleep.json', json.dumps({'closed': 'moves.stay'} if r.get('closed') else {}))
             r['class'] = self.report(key, at / 'entry.json.next', at / 'acceptance.json', id, sessions).get('class')
             self.step(r, 'rest')
             h.flagged('at-rest', id)
@@ -1125,8 +1213,9 @@ class Moves:
             (at / 'pending.json').unlink(missing_ok=True)
             # Before the flip, so that no Topic can be moved and not enrolled. `ends` takes it out again if there is no flip.
             roots = self.conf['transcripts'].get(harness)
-            self.step(r, 'memory', added=self.memory.adds(key, at / 'entry.json', model.entry['being'], harness, roots), sueno=[str(self.memory.sueno), self.memory.writes])
-            r['memory'], r['added'] = self.memory.enrol(key, name, at / 'entry.json', model.entry['being'], harness, roots, self.t.run)
+            self.step(r, 'memory', added=['watch'] * (str(at / 'entry.json') not in json.loads(self.memory.sueno.read_text())['watch']['entries']) if asleep else self.memory.adds(key, at / 'entry.json', model.entry['being'], harness, roots), sueno=[str(self.memory.sueno), self.memory.writes])
+            if not asleep:  # `learns` does once it had a turn
+                r['memory'], r['added'] = self.memory.enrol(key, name, at / 'entry.json', model.entry['being'], harness, roots, self.t.run)
             self.step(r, 'goal', goals=goals)
             if goals:
                 self.t.private(at / f'handover-{id}.goals', json.dumps(self.found))
@@ -1134,8 +1223,10 @@ class Moves:
                 crosses = self.hands_over(crosses, at / f'handover-{id}.previous.md')
             if last.session is None and not last.never:
                 crosses = {**crosses, **self.kept(key, at / f'handover-{id}.previous.md')}
-            self.t.private(seed, self.seed(r, last, crosses and {**crosses, 'harness': harness}))
+            self.t.private(seed, self.seed(r, last, crosses and {**crosses, 'harness': harness}) + self.of_before(r, at))
             if goals:
+                if told := self.taken_off(r):  # the core that takes it tells them, at its first turn (crates/daimon-entry/src/moved.rs)
+                    self.t.private(self.takes_off(r), '\n\n'.join([GOAL[self.language != 'es'], *told]))
                 r['cleared'] = True  # from here it may be: what is told is its text
                 self.keep(r)
                 reads = self.clear(key)
@@ -1154,19 +1245,56 @@ class Moves:
             if ends - time.time() < 60:
                 raise Stays('its export took too long')
             self.step(r, 'entry')
+            if asleep:
+                self.memory.slept(key, self.moment(r), at / 'entry.json')
             h.flagged('positioned', id)
             # The held entry imports, verifies, flips and releases by itself (crates/daimon-entry/src/handover.rs); this one only starts it.
             done = h.deploy('--open', name, lock=lock)
             r['why'] = f'deploy-topic.sh: {(done.stdout + done.stderr).strip()[-600:]}' if done.returncode else None
             self.step(r, 'deployed', up=done.returncode == 0)
         except (Stays, self.t.Refused, self.t.Broken, OSError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError) as e:
-            r['why'] = f'{"" if isinstance(e, Stays) else type(e).__name__ + ": "}{e}'[-1800:]
+            r.update(why=f'{"" if isinstance(e, Stays) else type(e).__name__ + ": "}{e}'[-1800:], passes=isinstance(e, Passes))
             self.keep(r)
+
+    def of_before(self, r, at):
+        """What the sweep closed of it, whoever moves it in the end, and the answers that nobody gave it."""
+        key, carries = r['conversation'], r.get('carries') or []
+        if not (carries or (self.state / f'daimon-open-topic/sweep/{key.split(":")[1]}.json').exists()):
+            return ''
+        import sweep
+        return sweep.Sweep(self.host, self.t, self).seeds(key, at, carries)
+
+    def takes_off(self, r):
+        """Beside the bundle: what its new core tells the person of what the move took off."""
+        return self.state / f'daimon-t{r["conversation"].split(":")[1]}/handover-{r["id"]}.taken-off.txt'
+
+    def goal_told(self, r):
+        """Whether its person was shown what the move took off: by what became of the notice of its core, where the app shows it by the word of the Gateway.
+        With `cleared` it is an opener who tells it, and what it said is in the record."""
+        if r['cleared']:
+            return bool(texts := self.of_goal(r)) and r['said'].get('goal', {}).get('n', 0) >= len(texts)
+        name = f'd-moved-{r["id"]}'
+        parts = self.host.read(self.state / f'daimon-t{r["conversation"].split(":")[1]}/core/core.sqlite', "SELECT id, json_extract(body, '$.destination.surface'), json_extract(body, '$.state.state'),"
+                               " json_extract(body, '$.state.action') FROM docs WHERE kind = 'delivery' AND (id = ? OR id LIKE ?)", name, f'{name}-p%')
+        receipts = releases.receipts(self.host.flag[1], r['conversation']) if any(surface == 'web' for _, surface, *_ in parts) else {}
+        return bool(parts) and all((surface != 'web' or bool(releases.shown(receipts.get(id)))) if state == 'published' else state == 'resolved' and action == 'settled' for id, surface, state, action in parts)
+
+    @classmethod
+    def of_goal(cls, r):
+        """What an opener says of it, one message each."""
+        parts = [t[i:i + PART] for t in cls.taken_off(r) for i in range(0, len(t), PART)]
+        return ['\n\n'.join(GOAL), *parts] if parts else []
+
+    @staticmethod
+    def taken_off(r):
+        """The goals that its person is told of. `native`: the Gateway's note of one of its harness's own."""
+        return [g['objective'] for g in r['goals'] if g['status'] not in ('complete', 'native')]
 
     @staticmethod
     def seed(r, last, crosses=None):
         goals = '\n\n'.join(f'Its goal ({g["whose"]}, {g["status"]}), word for word:\n\n{g["objective"]}' for g in r['goals'])
-        by = 'the message that you answer now' if r.get('person', True) else f'a commission of {Moves.askers(r["asked"])}, which you get now: its person did not write'
+        asleep = r.get('by') == 'sweep'
+        by = 'a sweep of the ones that slept: nobody wrote, and what comes to you next may come much later' if asleep else 'the message that you answer now' if r.get('person', True) else f'a commission of {Moves.askers(r["asked"])}, which you get now: its person did not write'
         ran = (f'on the native {last.harness} session {last.session}, which is kept and nobody writes any more. ' if last.session else 'with no turn yet. ' if last.never
                else 'where none of its turns left a native session: they failed before they had one, or never began. ')
         return (f'This conversation moved to the new core by itself, at {by}. Until here it ran in the old engine, '
@@ -1178,7 +1306,7 @@ class Moves:
                    'read it before you answer, and do not say that nothing was asked.\n' if crosses and not last.never else '')
                 + Moves.quoted((crosses or {}).get('quoted'))
                 + (f'\nWhat the Gateway had prepared for its next turn:\n\n{crosses["seed"].strip()}\n' if crosses and crosses['seed'] else '')
-                + (f'\nIt had a goal, which was taken off for the move. It is NOT set, and only the person sets it again; they are told so with its text. Do not go on with it by yourself.\n\n{goals}\n' if goals else ''))
+                + (f'\nIt had a goal, which was taken off for the move. It is NOT set, and only the person sets it again, with /goal. {"They are told so with its text, once, by the system and not by you: you need not repeat it. " if Moves.taken_off(r) else ""}Do not go on with it by yourself.\n\n{goals}\n' if goals else ''))
 
     @staticmethod
     def of_the_same(crosses):
@@ -1221,6 +1349,7 @@ class Moves:
             # Each by itself: one that cannot be undone holds back none of the others.
             for what, needed, undo in (('its goal', r['cleared'], lambda: self.restore(r, at, now['reason'] == 'human stop')),
                                        ('its enrolment in the memory', r['added'], lambda: self.forget(r, at)),
+                                       ('when it moved, in the memory', r.get('by') == 'sweep' and self.starts(r), lambda: Memory(*r['sueno']).slept(key, None)),
                                        ('what was closed for it', True, lambda: self.reopen(r, at))):
                 try:
                     if needed:
@@ -1236,16 +1365,18 @@ class Moves:
             print(f'{name}: not moved: {r["why"]}')
         else:
             # From here it is a Topic of the new core like any other: open_topic.py starts it again if it is down, and says so if it cannot.
+            asleep = r.get('by') == 'sweep'
             if not (at / 'opening.json').exists():
                 # In seconds, unlike `began`. Its harness may take what waits while the start still waits for it to stay open: it opens from before its start on.
                 starts = next((t for what, t in reversed(r['steps']) if what == 'entry'), int(time.time()))
-                h.keep(at, {**self.t.new_record(key, r['name']), 'moved': r['id'], 'release': h.release, 'state': 'open' if r.get('up') else 'opening',
+                h.keep(at, {**self.t.new_record(key, r['name']), 'moved': r['id'], 'release': h.release, 'state': 'open' if r.get('up') else 'closed' if asleep else 'opening',
                             'opened': [starts] if r.get('up') else [], 'since': starts})
-            facts = Memory(*r['sueno']).facts(key, at / 'entry.json')
-            if not Memory.good(facts):
+            facts = {'asleep': True} if asleep else Memory(*r['sueno']).facts(key, at / 'entry.json')
+            if not asleep and not Memory.good(facts):
                 h.troubles.append(f'{name} moved and its enrolment in the memory is not whole any more')
-            r.update(state='moved', ended=int(time.time()), memory=facts, scenario='runs')
-            print(f'{name}: moved')
+            r.update(state='moved', ended=int(time.time()), memory=facts, scenario='asleep' if asleep else 'runs',
+                     cleared=r['cleared'] and not self.takes_off(r).exists())  # with `cleared` an opener tells it and the core does not (moved.rs); one of an earlier release that ends this leaves it
+            print(f'{name}: moved{", asleep" if asleep else ""}')
         self.keep(r)
         self.after(r, now)
 
@@ -1303,16 +1434,16 @@ class Moves:
         if r['state'] == 'aborted' and r.get('added'):  # it could not be undone then
             self.forget(r, at)
             self.keep(r)
-        if r['state'] == 'moved' and not r.get('person', True):
+        if r['state'] == 'moved' and not r.get('person', True) and r.get('by') != 'sweep':
             self.say(r, 'woken', [WOKEN.get(self.language, WOKEN['en']).format(who=self.askers(r['asked']))])
+        if r.get('scenario') == 'asleep' and not self.roused(r, m):
+            return
         # The message that moved it is answered first.
         first = r['state'] == 'aborted' or r['scenario'] in ('passed', 'untested', 'unconfirmed') or r.get('let_go') or r['scenario'] == 'failed' and self.answered(r, m)
-        if r['cleared'] and first:
-            goals = [g['objective'] for g in r['goals'] if g['status'] not in ('complete', 'native')]  # `native`: the Gateway's note of one of its harness's own
-            parts = [t[i:i + PART] for t in goals for i in range(0, len(t), PART)]
-            self.say(r, 'goal', ['\n\n'.join(GOAL), *parts] if parts else [])
+        if r['cleared'] and first:  # one that did not move and could not have it back; or that moved before its core told it
+            self.say(r, 'goal', self.of_goal(r))
         left = at / f'core/handover/{r["id"]}.left-person.txt'
-        if r['state'] == 'moved' and first and left.exists() and (text := left.read_text()):
+        if r['state'] == 'moved' and first and left.exists() and (text := left.read_text()):  # not there for one of the sweep: it is in its seed and in the report
             self.say(r, 'left', self.parts(text))
         if r['state'] == 'moved' and r['scenario'] == 'runs':
             self.prove(r, m)
@@ -1328,6 +1459,33 @@ class Moves:
             else:
                 r['let_go'] = True  # somebody looked, and let the class go on
                 self.keep(r)
+
+    def roused(self, r, m):
+        """One that moved asleep: whether something came since. That opens it like any other (open_topic.py), and is the scenario of its class. Until then its
+        entry is closed, and one that moved closed goes on so until its person opens it. The words that waited there and went along with it came since too. A commission may be done before this looks."""
+        key, at = r['conversation'], self.state / f'daimon-t{r["conversation"].split(":")[1]}'
+        wrote = self.host.read(self.host.flag[1], f"SELECT seq, dedup, json_extract(payload, '$.x_control') IS NOT NULL OR kind = 'return' AND {TYPED} FROM journal"
+                               f" WHERE conversation = ? AND (kind = 'human' OR {ROUTED}) AND (at >= ? OR taken_by = 'new')"
+                               " AND COALESCE(json_extract(payload, '$.message.forum_topic_created'), json_extract(payload, '$.message.forum_topic_edited')) IS NULL ORDER BY 3, seq", key, self.human, m['at'])
+        asked = [] if wrote else self.host.read(self.host.flag[1], "SELECT o.id, o.requester, c.name, o.created_at FROM obligations o LEFT JOIN conversations c ON c.id = o.requester"
+                                                " WHERE o.executor = ? AND o.requester <> o.executor AND o.state <> 'withdrawn' AND o.created_at >= ? ORDER BY o.created_at", key, m['at'])
+        came = bool(wrote or asked)
+        # Stopped, or moved closed: that it says nothing is right, until the /resume of its person. With anything that waits there it is up, like any other.
+        if self.host.rests(at, {'conversation': key}) and (came or owed(at / 'core/core.sqlite')['not_taken']):
+            if not r.get('waits'):
+                r['waits'] = True
+                self.keep(r)
+            return False
+        if came:
+            r.update(scenario='runs', ended=int(time.time()), roused=int(time.time()), person=bool(wrote), **({'seq': wrote[0][0], 'dedup': wrote[0][1]} if wrote else {}),
+                     asked=[dict(zip(('id', 'requester', 'name', 'at'), a, strict=True)) for a in asked])
+            self.keep(r)
+            return True
+        if self.opening(r) != 'closed':
+            done = self.host.stop(at.name.removeprefix('daimon-'), at)
+            if done.returncode not in (0, 3, 4):  # it is not idle yet, or another act on it goes on: the next tick
+                self.host.troubles.append(f'{r["name"]} moved asleep and its entry is not closed: {(done.stdout + done.stderr).strip()[-200:]}')
+        return False
 
     @staticmethod
     def parts(text):
@@ -1449,11 +1607,13 @@ class Moves:
             runs += self.host.read(core, waits.format('retained_unsent', "json_extract(body, '$.phase.reason') = 'quota'"))[0][0]
             spent = self.host.read(core, waits.format('reconciliation', "json_extract(body, '$.phase.cause.cause') = 'quota_after_work'"))[0][0]
             asked = [(e['payload'] or {}).get('x_control') or {} for e in came if e['kind'] == 'control']
-            order = next((c for e in self.host.flagged('journal', r['conversation']) if e['dedup'] == r.get('dedup') and (c := (e['payload'] or {}).get('x_control'))), None)
+            order = next((c for e in self.host.flagged('journal', r['conversation']) if e['dedup'] == r.get('dedup') and (c := (p := e['payload'] or {}).get('x_control') or
+                          e['kind'] == 'return' and not p.get('files') and (p.get('text') or '').strip().startswith('/'))), None)
             stopped = any(c.get('command') in ('/stop', '/interrupt') or c.get('stop_phrase') for c in asked) or bool(self.host.read(
                 core, "SELECT 1 FROM docs WHERE kind = 'conversation' AND json_extract(body, '$.stop.by.kind') = 'human' AND json_extract(body, '$.stop.at') >= ?", m['at']))
+            rests = self.host.rests(at, {'conversation': r['conversation']})
         except (StopIteration, sqlite3.Error):
-            answers = left = runs = stopped = spent = 0
+            answers = left = runs = stopped = spent = rests = 0
             order = None
         late = time.time() - max(r['ended'], r.get('ran', 0)) > PROVES
         if answers == 1 and (left != 'comes' or late and not runs):
@@ -1463,6 +1623,8 @@ class Moves:
                 r['ran'] = int(time.time())
         elif not (answers or runs) and (self.withdrawn(r) or (stopped or order or spent) and not down):
             r['scenario'] = 'untested'  # what opened it was withdrawn (one that is down is repaired all the same: open_topic.py wakes who does), the person stopped it, its quota ran out in the middle (the core tells them), or what opened it was a command, which has no turn: no failure, and nothing seen. The next one of its class is the test again
+        elif rests and not (answers or down):
+            r['ran'] = int(time.time())  # a Stop from before holds it: that it says nothing is right, until its person sends /resume
         elif answers > 1 or down or not runs and late:
             r.update(scenario='failed', woke=r.get('woke') or down)  # for one that is down, open_topic.py wakes who repairs
             if r['class']:
