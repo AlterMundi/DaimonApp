@@ -255,6 +255,26 @@ def has_bot(provider):
     return isinstance(telegram, dict) and 'bot_token_file' in telegram
 
 
+SEVERITIES = ('critical', 'error', 'warning', 'info')
+
+
+def with_room_for_each(rows, room):
+    """The incidents that the daimon report takes when they are more than its room.
+
+    The gravest of every producer comes first, then the second of each, and so on: a
+    producer with many open ones never hides another's. Among equals, the latest to
+    begin: when it began never changes, so an update of its text puts no other one in or out.
+    They are given in a fixed order: the heartbeat wakes the daimon when the report changes."""
+    rows = sorted(rows, key=lambda p: (SEVERITIES.index(p['severity']), -p['source_at'], p['incident_id']))
+    seen, turns = {}, []
+    for place, row in enumerate(rows):
+        producer = row['receiving_scope'], row['producer_id']
+        turns.append((seen.setdefault(producer, 0), place))
+        seen[producer] += 1
+    return sorted((rows[place] for _, place in sorted(turns)[:room]),
+                  key=lambda p: (p['receiving_scope'], p['producer_id'], p['incident_id']))
+
+
 def delivery_binding(client, settings, config, provider, token):
     return hashlib.sha256(json.dumps([client.base, client.fingerprint,
         identifier(settings['receiving_scope']), identifier(settings['adapter_id']),
@@ -590,7 +610,7 @@ class Receiver:
                 if r['projection']['processing_state'] == 'open'
                 and self.notices.owner(r['projection']) == 'daimon']
         rows += [r['projection'] for r in daimon_only if r['projection']['processing_state'] == 'open']
-        rows.sort(key=lambda p: (p['receiving_scope'], p['producer_id'], p['incident_id']))
+        taken = with_room_for_each(rows, 40)
         fields = ('producer_id', 'incident_id', 'operation_id', 'phase', 'resource_ref', 'severity',
                   'problem_code', 'summary', 'action', 'source_at', 'work_preserved')
         report = {'schema': 'telecodex.daimon-alert-report/v1', 'receiving_scope': self.scope,
@@ -601,7 +621,7 @@ class Receiver:
                                     if p['receiving_scope'] != self.scope else {}),
                                  'human_notified': p['receiving_scope'] == self.scope
                                                    and self.notices.notify_human(p),
-                                 **self.brief_of(p)} for p in rows[:40]]}
+                                 **self.brief_of(p)} for p in taken]}
         if report != self.daimon_report:
             write_json(self.daimon_report_path, report)
             self.daimon_report = report
