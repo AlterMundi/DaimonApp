@@ -23,6 +23,8 @@ const PLACES: usize = 4;
 const CONNECTIONS: usize = 128;
 /// Requests waiting for a place at a time.
 const WAITING: usize = 64;
+/// Requests about deliveries at a time.
+const DELIVERIES: usize = 16;
 /// How long one waits: with its own work after it, inside the 8 s the
 /// shortest client (`select.py`) gives a call.
 const WAIT: Duration = Duration::from_secs(4);
@@ -37,6 +39,9 @@ pub(super) struct Places {
     /// The Telegram transport's own: it sends one request at a time, and its
     /// earlier releases end on a refusal they do not know.
     transport: Arc<Semaphore>,
+    /// The deliveries of the clients: one asks and waits for the next, while
+    /// it answers for the ones it has.
+    deliveries: Arc<Semaphore>,
     wait: Duration,
 }
 
@@ -52,6 +57,7 @@ impl Places {
             waiting: places(waiting),
             working: places(PLACES),
             transport: places(1),
+            deliveries: places(DELIVERIES),
             wait,
         }
     }
@@ -76,6 +82,11 @@ impl Places {
     /// The place of the Telegram transport, which waits as long as it asks.
     pub(super) async fn transport(&self) -> Option<OwnedSemaphorePermit> {
         self.transport.clone().acquire_owned().await.ok()
+    }
+
+    /// The place of a request about deliveries, likewise.
+    pub(super) async fn delivery(&self) -> Option<OwnedSemaphorePermit> {
+        self.deliveries.clone().acquire_owned().await.ok()
     }
 }
 
@@ -137,6 +148,13 @@ pub(super) fn reads_busy(request: &Value) -> bool {
 /// The answer past the bounds, for a client that reads it.
 pub(super) fn busy() -> Value {
     json!({"ok": false, "busy": true, "error": "Gateway control busy: nothing was done, ask again"})
+}
+
+/// Whether a request is about deliveries.
+pub(super) fn of_delivery(request: &Value) -> bool {
+    request["gateway_client"]["operation"]
+        .as_str()
+        .is_some_and(|operation| operation.starts_with("delivery."))
 }
 
 /// Whether a request is the Telegram transport's.

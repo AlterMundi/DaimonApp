@@ -449,7 +449,7 @@ class OwnerSocketObserver:
     def __init__(self, gateway_socket, adapter_socket, *, previous_gateway=False):
         self.gateway_socket, self.adapter_socket = str(gateway_socket), str(adapter_socket)
         self.previous_gateway = previous_gateway
-        self.seen, self.offers = [], []
+        self.seen, self.offers, self.deliveries, self.failures = [], [], [], []
         self.listeners = []
         # Gateway opens projections at its own socket path; TeleDaimon binds
         # beside the socket it was configured with.
@@ -474,12 +474,33 @@ class OwnerSocketObserver:
         threading.Thread(target=accept, daemon=True).start()
 
     def control(self, client):
+        # A thread's own failure reaches nobody: the test asks for it.
+        try:
+            self.relay(client)
+        except OSError:
+            client.close()
+        except Exception as error:
+            self.failures.append(repr(error))
+            client.close()
+
+    def relay(self, client):
         with client.makefile("rb") as stream:
             line = stream.readline()
+        if not line:
+            client.close()
+            return
         request = json.loads(line)
-        if "gateway_client" in request:
-            frame = request["gateway_client"]
+        frame = request.get("gateway_client")
+        if frame and frame["operation"].startswith("delivery."):
             assert frame["api"] == GATEWAY_CLIENT
+            self.deliveries.append(frame["operation"])
+            if self.previous_gateway:
+                client.sendall(b'{"ok":false,"error":"Invalid control request"}\n')
+                client.close()
+                return
+        elif frame:
+            assert frame["api"] == GATEWAY_CLIENT
+            assert frame["operation"] == "original.submit", frame["operation"]
             assert frame["original"]["id"] == f"telegram:{frame['original']['update']['update_id']}"
             self.seen.append(frame["operation"])
             if self.previous_gateway:
@@ -564,6 +585,8 @@ def gateway_client_negotiation(binary, *, previous_gateway):
         assert len(j.row("SELECT id FROM turns")) == 1
         assert j.row("SELECT COUNT(*) FROM incoming_updates WHERE update_id=?", (first,)) == [(1,)]
         seen = j.observer.seen
+        assert not j.observer.failures, j.observer.failures
+        assert "delivery.open" in j.observer.deliveries, j.observer.deliveries
         if previous_gateway:
             assert "original.submit" not in seen and "unexpected" not in seen, seen
             assert seen.count("admit") >= 3 and not j.observer.offers, seen

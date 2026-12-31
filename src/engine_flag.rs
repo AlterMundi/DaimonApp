@@ -1385,6 +1385,21 @@ impl EngineFlag {
         Ok(())
     }
 
+    /// What the clients of the Gateway owe (#1787), in the store of the flag.
+    pub(crate) fn outbox<R>(
+        &self,
+        f: impl FnOnce(&mut FlagStore, u64) -> Result<R, daimon_engine_flag::FlagError>,
+    ) -> Result<R> {
+        self.with(|s| f(s, now()))?
+            .context("Engine flag not configured")
+    }
+
+    /// Where a file that an item carries is.
+    pub(crate) fn staged_path(&self, sha256: &str) -> Option<PathBuf> {
+        let store = self.path.as_ref()?;
+        Some(daimon_engine_flag::gateway_files(store).join(sha256))
+    }
+
     /// Whether the conversation's journal item under `dedup` was applied by
     /// its owner (`None`: no such item, or compacted once applied).
     pub(crate) fn journal_applied(&self, k: SessionKey, dedup: &str) -> Result<Option<bool>> {

@@ -51,6 +51,7 @@ description = "Telegram bridge for a local Codex CLI instance"
 
 [dependencies]
 # The engine flag (core M4, ADR 0008): the only new crate the old engine uses.
+daimon-client = { path = "crates/daimon-client", default-features = false }
 daimon-engine-flag = { path = "crates/daimon-engine-flag" }
 # Signed conversation publications to the tribe (#1829): shared with the new
 # core's entry, depending on neither engine.

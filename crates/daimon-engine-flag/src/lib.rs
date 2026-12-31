@@ -37,6 +37,7 @@ mod intent;
 mod journal;
 mod local_topics;
 mod obligation;
+mod outbox;
 mod pauses;
 // The `<daimon-result>` contract the core reads too (cross-check item 8):
 // one source, compiled into both crates, so neither depends on the other.
@@ -61,6 +62,7 @@ pub use obligation::{
     Asked, EffectAdmission, OPENER, OVER_MATRIX, Obligation, ObligationEvent, Request, SWEPT,
     TakenConsultation, request_content,
 };
+pub use outbox::{OutItem, OutState};
 pub use pauses::{Pause, PauseAnswer, PauseAsk, PauseCame, PauseState, writer_lock};
 // The shared contract: `EventKind` is its `Disposition`, `declaration` its
 // reader, `disposition` its rule (the old engine computes the rule's four

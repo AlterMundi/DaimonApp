@@ -430,6 +430,7 @@ def qualify(binary, checkout, rust):
         except nb.BridgeError as error:
             assert error.code == 'identity', error.code
         assert len(j.packets) == 4 and originals() == 4
+        assert not j.observer.failures, j.observer.failures
         print('PASS Gateway client v1 conformance: web, Rust, Holodeck and TeleDaimon on one Gateway; zero models.')
     finally:
         for driver in (web, client):

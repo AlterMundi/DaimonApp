@@ -1346,8 +1346,33 @@ impl TelegramClient {
             file_field,
             part,
             caption,
+            None,
         )
         .await
+    }
+
+    /// One upload of a file of this host, as an answer to a message of the
+    /// place if it is one. Whoever asks has the pacing.
+    #[cfg(unix)]
+    pub(crate) async fn upload_file(
+        &self,
+        (chat, topic): (i64, Option<i64>),
+        kind: crate::tele_daimon::projection::UploadKind,
+        path: &std::path::Path,
+        file: &daimon_client::delivery::File,
+        answers: Option<i64>,
+    ) -> Result<Message> {
+        let source = tokio::fs::File::open(path)
+            .await
+            .context(NotSubmitted)
+            .context("The file to send cannot be read")?;
+        let mut part = Part::stream_with_length(source, file.bytes).file_name(file.name.clone());
+        if Part::bytes(Vec::new()).mime_str(&file.media_type).is_ok() {
+            part = part.mime_str(&file.media_type)?;
+        }
+        let (method, field) = (kind.method(), kind.field());
+        self.post_multipart_part(method, chat, topic, field, part, None, answers)
+            .await
     }
 
     #[cfg(unix)]
@@ -1391,10 +1416,12 @@ impl TelegramClient {
             upload.field.field(),
             part,
             None,
+            None,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn post_multipart_part(
         &self,
         method: &str,
@@ -1403,6 +1430,7 @@ impl TelegramClient {
         file_field: &str,
         part: Part,
         caption: Option<&str>,
+        answers: Option<i64>,
     ) -> Result<Message> {
         self.check_provider()?;
         let url = format!("{}/bot{}/{}", self.api_base, self.token, method);
@@ -1416,6 +1444,9 @@ impl TelegramClient {
         if let Some(caption) = caption {
             form = form.text("caption", caption.to_owned());
         }
+        if let Some(message) = answers {
+            form = form.text("reply_parameters", answering(message).to_string());
+        }
         self.check_publication()?;
         let response = self
             .http
@@ -1424,8 +1455,16 @@ impl TelegramClient {
             .timeout(TELEGRAM_UPLOAD_TIMEOUT)
             .send()
             .await
-            .map_err(reqwest::Error::without_url)
-            .with_context(|| format!("telegram {method} multipart request failed"))?;
+            .map_err(|error| {
+                let not_submitted = error.is_connect();
+                let error = anyhow::Error::new(error.without_url())
+                    .context(format!("telegram {method} multipart request failed"));
+                if not_submitted {
+                    error.context(NotSubmitted)
+                } else {
+                    error
+                }
+            })?;
         let status = response.status();
         let body = response
             .text()
@@ -1523,6 +1562,11 @@ fn draft_topic(thread: Option<i64>) -> Option<i64> {
 }
 
 /// Methods that put a new message in a chat (and so end its draft preview).
+/// That a message answers this one, which may be gone by then.
+pub(crate) fn answering(message: i64) -> serde_json::Value {
+    serde_json::json!({"message_id": message, "allow_sending_without_reply": true})
+}
+
 fn creates_message(method: &str) -> bool {
     (method.starts_with("send")
         && !matches!(
