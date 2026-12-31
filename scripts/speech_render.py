@@ -76,11 +76,13 @@ class RenderError(Exception):
     """Controlled error codes only; provider payloads and URLs never escape."""
 
 
-def spoken_markdown(text, language):
+def spoken_markdown(text, language, *, line_start=True):
     """Project source Markdown to speech, retaining labels and literal code.
 
     This never changes the canonical text/hash returned to the owning client.
     URL destinations and formatting delimiters are not spoken instructions.
+    When `line_start` is False, the first non-empty line continues an existing
+    line and must not open a synthetic Markdown block (list, quote, heading).
     """
     from markdown_it import MarkdownIt
     parser = MarkdownIt('default', {'html': False, 'linkify': False,
@@ -102,7 +104,15 @@ def spoken_markdown(text, language):
             elif token.type in ('softbreak', 'hardbreak', 'hr') or (token.block and token.nesting == -1):
                 out.append('\n')
         return ''.join(out)
-    result = visible(parser.parse(text)).strip()
+    sentinel = None
+    source_text = text
+    if not line_start and not text.lstrip(' \t').startswith(('\n', '\r')):
+        sentinel = next(chr(cp) for cp in range(0xE000, 0xF900) if chr(cp) not in text)
+        source_text = sentinel + ' ' + text
+    rendered = visible(parser.parse(source_text))
+    if sentinel is not None and rendered.startswith(sentinel):
+        rendered = rendered[len(sentinel):]
+    result = rendered.strip()
     if not result:
         raise RenderError('empty-spoken-text')
     return re.match(r'^\s*', text).group() + result + re.search(r'\s*$', text).group()
@@ -659,13 +669,14 @@ def qwen_wav(data):
 
 
 def render_plan(binding, request):
-    if (not isinstance(request, dict) or set(request) != {'scope', 'text'}
+    if (not isinstance(request, dict) or not {'scope', 'text'} <= set(request) <= {'scope', 'text', 'line_start'}
             or not isinstance(request['scope'], str) or not 1 <= len(request['scope']) <= 128
             or not isinstance(request['text'], str) or not request['text'].strip()
+            or type(request.get('line_start', True)) is not bool
             or len(request['text']) > 1800 or '\0' in request['text']):
         raise RenderError('invalid-speech-request')
     config = route(binding)
-    spoken = spoken_markdown(request['text'], config['language'])
+    spoken = spoken_markdown(request['text'], config['language'], line_start=request.get('line_start', True))
     if config['provider'] == 'local-command':
         fields = {'schema': SCHEMA, 'text': spoken, 'language': config['language'], 'voice': config['voice']}
         if len(canonical(fields)) > MAX_INPUT:
@@ -1051,7 +1062,7 @@ def realtime_stream(binding, request, emit):
                   'sha256':sha(part)})
             sequence += 1
     # The same durable intent guards streaming, buffered and cache requests.
-    rendered = render(binding, {k:request[k] for k in ('scope','text')}, on_pcm=send)
+    rendered = render(binding, {k:request[k] for k in ('scope','text','line_start') if k in request}, on_pcm=send)
     if not count:raise RenderError('empty-streamed-speech')
     emit({'type':'end', 'audio_bytes':count, 'audio_sha256':digest.hexdigest(),
           'format':{'encoding':'pcm_s16le','sample_rate_hz':24000,'channels':1},
@@ -1060,10 +1071,11 @@ def realtime_stream(binding, request, emit):
 
 def stream_render(binding, request, emit):
     """One durable SSE attempt, cache reuse and bounded encoded output; no playback."""
-    if (not isinstance(request, dict) or set(request) not in ({'scope','text'}, {'scope','text','timing'})
+    if (not isinstance(request, dict) or not {'scope','text'} <= set(request) <= {'scope','text','timing','line_start'}
             or not isinstance(request['scope'], str) or not 1 <= len(request['scope']) <= 128
             or not isinstance(request['text'], str) or not request['text'].strip()
             or type(request.get('timing',False)) is not bool
+            or type(request.get('line_start',True)) is not bool
             or len(request['text']) > 1800 or '\0' in request['text']):
         raise RenderError('invalid-speech-request')
     config = route(binding)
@@ -1071,7 +1083,7 @@ def stream_render(binding, request, emit):
         return realtime_stream(binding, request, emit)
     if config['provider'] != 'qwen-tts':
         raise RenderError('streaming-provider-unavailable')
-    spoken = spoken_markdown(request['text'], config['language'])
+    spoken = spoken_markdown(request['text'], config['language'], line_start=request.get('line_start', True))
     fields = {'model': config['model'], 'input': {
         'text': qwen_text(spoken, config), 'voice': config['voice'], 'format': 'mp3', 'sample_rate': 24000,
         'language_hints': [config['language'].split('-')[0]], 'rate': config.get('rate', 1.0),

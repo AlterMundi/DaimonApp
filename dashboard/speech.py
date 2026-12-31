@@ -38,8 +38,16 @@ def speech_part(source, bound=None):
     if len(text) <= bound:
         return source
     window = text[:bound]
-    boundaries = [m.end() for m in re.finditer(r'[.!?](?:\s|$)|\n', window)
-                  if m.end() >= 60]
+    boundaries = []
+    for m in re.finditer(r'[.!?](?:\s|$)|\n', window):
+        if m.group().startswith('.'):
+            line_begin = window.rfind('\n', 0, m.start()) + 1
+            at_line_start = line_begin > 0 or source.get('offset', 0) == 0 or source.get('line_start') is True
+            if at_line_start and re.fullmatch(r'[ \t]{0,3}\d{1,9}', window[line_begin:m.start()]):
+                continue
+        cut = m.end() - 1 if m.group().endswith('\n') else m.end()
+        if cut >= 60:
+            boundaries.append(cut)
     end = boundaries[-1] if boundaries else window.rfind(' ')
     if end < 60:
         end = bound
@@ -68,7 +76,10 @@ def speech_request(source, language="en-US"):
         introduction = 'Novedades desde' if language.split('-')[0] == 'es' else 'Update from'
         text = introduction + ' ' + label[:198] + '\n\n' + text
     scope = speech_render.sha(speech_render.canonical([source['entry_binding'],source['id'],source['offset']]))
-    return {'scope':scope,'text':text}
+    request = {'scope':scope,'text':text}
+    if source.get('offset', 0) > 0 and source.get('line_start') is not True:
+        request['line_start'] = False
+    return request
 
 
 def canonical_word_alignment(source, payload, language, alignment):
@@ -78,7 +89,7 @@ def canonical_word_alignment(source, payload, language, alignment):
     guess a canonical position from provider ordinals or a text similarity match.
     """
     text = payload['text']
-    spoken = speech_render.spoken_markdown(text, language)
+    spoken = speech_render.spoken_markdown(text, language, line_start=payload.get('line_start', True))
     if (not isinstance(alignment, dict)
             or alignment.get('text_sha256') != hashlib.sha256(spoken.encode()).hexdigest()
             or not text.endswith(source['text']) or not spoken.endswith(source['text']) or not isinstance(alignment.get('words'), list)

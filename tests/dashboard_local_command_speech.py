@@ -551,7 +551,7 @@ time.sleep(30)
             self.assertEqual(payload['speech_provider'], 'local-command')
             self.assertTrue(payload['backup_available'])
             self.assertEqual(payload['backup_provider'], 'openai')
-            self.assertEqual(payload['detail'], 'Ratios is not responding. You can choose OpenAI in Settings.')
+            self.assertEqual(payload['detail'], 'Ratios could not read this message. You can choose OpenAI in Settings.')
             self.assertNotIn('no automatic fallback', payload['detail'].lower())
             self.assertEqual(failed.headers['x-speech-provider'], 'local-command')
             self.assertEqual(failed.headers['x-speech-backup-available'], 'openai')
@@ -582,7 +582,7 @@ time.sleep(30)
                 res = client.post(endpoint, json=body, headers=headers)
                 self.assertEqual(res.status_code, 503, res.text)
                 payload = res.json()
-                self.assertEqual(payload['detail'], 'Ratios is not responding. You can choose OpenAI in Settings.')
+                self.assertEqual(payload['detail'], 'Ratios could not read this message. You can choose OpenAI in Settings.')
                 self.assertEqual(payload['speech_provider'], 'local-command')
                 self.assertTrue(payload['backup_available'])
                 self.assertEqual(payload['backup_provider'], 'openai')
@@ -994,6 +994,98 @@ time.sleep(30)
             modern = client.post('/api/interaction/audio', json=body, headers=headers)
             self.assertEqual(modern.status_code, 200, modern.text)
             self.assertEqual(modern.headers['x-speech-provider'], 'openai-realtime')
+
+    def test_midline_240_split_preserves_signed_operators_instead_of_fabricating_bullet_list(self):
+        from dashboard.speech import speech_request
+        from scripts import speech_render
+        prefix = (
+            'Para hacer la cuenta de lo que queda en la caja después de pagar los gastos de la semana '
+            'vamos a partir del total que había el viernes y restar lo que salió el sábado y el domingo '
+            'sin contar los reintegros que todavía no llegaron: 1200000'
+        )
+        minus_text = prefix + ' - 5000 pesos'
+        plus_text = prefix + ' + 5000 pesos'
+        spoken_parts = {}
+        identities = {}
+        for label, full_text in (('minus', minus_text), ('plus', plus_text)):
+            src0 = {'entry_binding': ['demo', label], 'id': f'stream:{label}', 'kind': 'session_message',
+                    'offset': 0, 'text': full_text, 'next_offset': None}
+            part1 = speech_part(src0, 240)
+            self.assertEqual(part1['next_offset'], 238)
+            cont = {**src0, 'offset': part1['next_offset'], 'text': full_text[part1['next_offset']:], 'next_offset': None}
+            part2 = speech_part(cont, 240)
+            self.assertEqual(part1['text'] + part2['text'], full_text)
+            req2 = speech_request(part2, 'es-AR')
+            self.assertIs(req2.get('line_start'), False)
+            _, fields, ident = speech_render.render_plan(str(self.local_binding), req2)
+            spoken_parts[label] = fields['text']
+            identities[label] = ident
+        self.assertEqual(spoken_parts['minus'], ' - 5000 pesos')
+        self.assertEqual(spoken_parts['plus'], ' + 5000 pesos')
+        self.assertNotEqual(identities['minus'], identities['plus'])
+
+    def test_midline_240_split_preserves_quantity_before_period_instead_of_fabricating_ordered_list(self):
+        from dashboard.speech import speech_request
+        from scripts import speech_render
+        prefix = (
+            'Ya revisamos las filas del resumen de las cuentas y comprobamos los pagos con los responsables '
+            'de cada lugar y su documentación con los resultados anotados en el registro central del proyecto '
+            'y el total de unidades aprobadas finalmente es'
+        )
+        t18 = prefix + ' 18. Queda pendiente el pago de mañana.'
+        t19 = prefix + ' 19. Queda pendiente el pago de mañana.'
+        spoken_parts = {}
+        identities = {}
+        for label, full_text in (('18', t18), ('19', t19)):
+            src0 = {'entry_binding': ['demo', label], 'id': f'stream:{label}', 'kind': 'session_message',
+                    'offset': 0, 'text': full_text, 'next_offset': None}
+            part1 = speech_part(src0, 240)
+            self.assertEqual(part1['next_offset'], 238)
+            cont = {**src0, 'offset': part1['next_offset'], 'text': full_text[part1['next_offset']:], 'next_offset': None}
+            part2 = speech_part(cont, 240)
+            self.assertEqual(part1['text'] + part2['text'], full_text)
+            req2 = speech_request(part2, 'es-AR')
+            _, fields, ident = speech_render.render_plan(str(self.local_binding), req2)
+            spoken_parts[label] = fields['text']
+            identities[label] = ident
+        self.assertEqual(spoken_parts['18'], ' 18. Queda pendiente el pago de mañana.')
+        self.assertEqual(spoken_parts['19'], ' 19. Queda pendiente el pago de mañana.')
+        self.assertNotEqual(identities['18'], identities['19'])
+
+    def test_real_markdown_list_across_240_split_still_projects_list_markers(self):
+        from dashboard.speech import speech_request
+        from scripts import speech_render
+        full_text = (
+            'Resumen de la revisión de hoy con las tareas confirmadas para el equipo de trabajo en el taller '
+            'y la lista de pasos siguientes ya acordados por todos.\n'
+            '- Primer punto confirmado para hoy\n'
+            '- Segundo punto confirmado para mañana\n'
+            '1. Primera verificación en tablero\n'
+            '2. Segunda verificación en equipo'
+        )
+        offset = 0
+        raw_chunks = []
+        spoken_chunks = []
+        while offset < len(full_text):
+            src = {'entry_binding': ['demo', 'list'], 'id': 'stream:list', 'kind': 'session_message',
+                   'offset': offset, 'text': full_text[offset:], 'next_offset': None}
+            part = speech_part(src, 240)
+            raw_chunks.append(part['text'])
+            req = speech_request(part, 'es-AR')
+            _, fields, _ = speech_render.render_plan(str(self.local_binding), req)
+            spoken_chunks.append(fields['text'])
+            offset = part['next_offset'] if part['next_offset'] is not None else len(full_text)
+        self.assertEqual(''.join(raw_chunks), full_text)
+        self.assertGreaterEqual(len(raw_chunks), 2)
+        joined_spoken = ''.join(spoken_chunks)
+        self.assertNotIn('- Primer punto', joined_spoken)
+        self.assertNotIn('- Segundo punto', joined_spoken)
+        self.assertNotIn('1. Primera', joined_spoken)
+        self.assertNotIn('2. Segunda', joined_spoken)
+        self.assertIn('Primer punto confirmado para hoy', joined_spoken)
+        self.assertIn('Segundo punto confirmado para mañana', joined_spoken)
+        self.assertIn('Primera verificación en tablero', joined_spoken)
+        self.assertIn('Segunda verificación en equipo', joined_spoken)
 
 
 if __name__ == '__main__':

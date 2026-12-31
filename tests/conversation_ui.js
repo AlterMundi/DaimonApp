@@ -205,7 +205,7 @@ function boot(readOnly=false,standalone=false,options={}) {
       optionsForFixture.preparationSignals?.push(options.signal);
       const parsedAudio=JSON.parse(options.body);
       if((optionsForFixture.localBackupFailure || optionsForFixture.localBackupFailOffset===parsedAudio.offset) && !parsedAudio.speech_provider){
-        return Promise.resolve(new Response(JSON.stringify({detail:'Ratios is not responding. You can choose OpenAI in Settings.',speech_provider:'local-command',backup_available:true,backup_provider:'openai'}),{status:503,headers:{'x-speech-provider':'local-command','x-speech-backup-available':'openai'}}));
+        return Promise.resolve(new Response(JSON.stringify({detail:'Ratios could not read this message. You can choose OpenAI in Settings.',speech_provider:'local-command',backup_available:true,backup_provider:'openai'}),{status:503,headers:{'x-speech-provider':'local-command','x-speech-backup-available':'openai'}}));
       }
       if(audioFailures){audioFailures--;return Promise.resolve(new Response(JSON.stringify({detail:'Synthetic TTS outage'}),{status:503}));}
       if(renderAudio && parsedAudio.source.startsWith('live:')){
@@ -3255,7 +3255,7 @@ function boot(readOnly=false,standalone=false,options={}) {
     // Refresh poll clears #conversation-state in standalone mode; visible timeline card error MUST stay visible!
     await p.ui.refresh(true);await settle();
     assert.equal(visibleError.hidden,false,'503 notice must remain visible on the standalone timeline worker_progress card');
-    assert.equal(visibleError.textContent,'Ratios is not responding. You can choose OpenAI in Settings.');
+    assert.equal(visibleError.textContent,'Ratios could not read this message. You can choose OpenAI in Settings.');
     assert.equal(p.audioCalls.filter(c=>c.speech_provider==='openai').length,0,'No automatic OpenAI call on worker_progress 503');
     // Switch to OpenAI in Settings -> clears notice, and clicking Listen resumes at exact revision & offset 120!
     const speechEngine=p.nodes.get('#conversation-speech-engine');
@@ -3334,7 +3334,7 @@ function boot(readOnly=false,standalone=false,options={}) {
     const findButtons=el=>el.children?el.children.flatMap(c=>[...(c.handlers?.click?[c]:[]),...findButtons(c)]):[];
     const card=es.nodes.get('#conversation-answers').children[0];
     await findButtons(card).find(btn=>btn.textContent==='Listen').handlers.click();await settle();
-    assert.equal(es.nodes.get('#conversation-state').textContent,'Ratios no responde. Podés elegir OpenAI en Ajustes.');
+    assert.equal(es.nodes.get('#conversation-state').textContent,'Ratios no pudo leer este mensaje. Podés elegir OpenAI en Ajustes.');
     es.ui.stop();
   }
   console.log('Reading again: lost read, silent channel, background and return, one at a time and always an end passed.');

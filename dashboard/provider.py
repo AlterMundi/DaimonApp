@@ -819,7 +819,8 @@ class Provider:
             text = view['text'][offset:offset+1600]
             end = offset+len(text)
             return {**view,'schema':'telecodex.presentation-part/v1','text':text,
-                'offset':offset,'next_offset':end if end<len(view['text']) else None}
+                'offset':offset,'next_offset':end if end<len(view['text']) else None,
+                'line_start': offset == 0 or view['text'][offset - 1] == '\n'}
         if source.startswith('request:'):
             view = self.conversation_request_detail(source[8:], offset, revision)
             if (view.get('revision') != revision or view.get('offset') != offset
@@ -1270,6 +1271,7 @@ class Provider:
             'kind': 'session_message', 'label': str(title or 'Conversation')[:200],
             'entry_binding': [self.human, {'chat_id': chat, 'thread_id': thread}, row['session_id'], revision],
             'text': said, 'offset': offset, 'next_offset': end if end < len(text) else None,
+            'line_start': offset == 0 or text[offset - 1] == '\n',
             'current': True, 'playback': 'not_observed'}
 
     def stream_file(self, seq, sha256):

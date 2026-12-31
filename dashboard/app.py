@@ -1711,8 +1711,8 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
 
         def local_speech_unavailable():
             backup = openai_speech is not None
-            detail = ('Ratios is not responding. You can choose OpenAI in Settings.'
-                      if backup else 'Ratios is not responding. Your text remains available.')
+            detail = ('Ratios could not read this message. You can choose OpenAI in Settings.'
+                      if backup else 'Ratios could not read this message. Your text remains available.')
             return JSONResponse(
                 {'detail': detail, 'speech_provider': 'local-command',
                  'backup_available': backup, **({'backup_provider': 'openai'} if backup else {})},
@@ -1754,7 +1754,8 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
             lookahead = None
             consumed = len(selected['text'])
             if short_parts and selected['next_offset'] is not None and consumed < len(canonical['text']):
-                following = {**canonical, 'offset':selected['next_offset'], 'text':canonical['text'][consumed:]}
+                following = {**canonical, 'offset':selected['next_offset'], 'text':canonical['text'][consumed:],
+                             'line_start': consumed > 0 and canonical['text'][consumed - 1] == '\n'}
                 lookahead = speech_part(following, part_bound)['next_offset']
         except (ProviderUnavailable, OSError, ValueError, KeyError, SpeechUnavailable, RenderError):
             if expect_local:

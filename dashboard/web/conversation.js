@@ -2932,8 +2932,8 @@ window.Conversation = (() => {
           const value = await response.json().catch(()=>({}));
           const detail = response.status === 503 && value.speech_provider === "local-command"
             ? (value.backup_available
-                ? say("Ratios is not responding. You can choose OpenAI in Settings.", "Ratios no responde. Podés elegir OpenAI en Ajustes.")
-                : say("Ratios is not responding. Your text remains available.", "Ratios no responde. Tu texto sigue disponible."))
+                ? say("Ratios could not read this message. You can choose OpenAI in Settings.", "Ratios no pudo leer este mensaje. Podés elegir OpenAI en Ajustes.")
+                : say("Ratios could not read this message. Your text remains available.", "Ratios no pudo leer este mensaje. Tu texto sigue disponible."))
             : (value.detail || say("Audio unavailable. Continue reading or refresh.", "El audio no está disponible. Seguí leyendo o actualizá."));
           const error = new Error(detail);
           error.status = response.status;
