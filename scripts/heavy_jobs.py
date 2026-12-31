@@ -7,7 +7,8 @@
                                   target/release/telecodex, as CI builds them
   heavy_jobs.py submit COMMIT FILE [OWNER]
                                   on the host of the queue: FILE as the heavy-script.sh of a commit made on top of COMMIT,
-                                  that touches no branch, and its submission
+                                  that touches no branch, and its submission. COMMIT can be older than these files:
+                                  they go with it
 
 In $HEAVY_QUEUE_OUT: summary.txt, the log of each lane, and the cases that passed as CI keeps them (v1-ran-*.txt).
 After a failure the later steps still run, so that one run tells everything.
@@ -26,9 +27,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PUBLIC = 'https://github.com/AlterMundi/DaimonApp'
 # Lines of ci.yml that cannot run on such a machine: they are left out and named in the summary, never as passed.
-MANAGER = 'needs the systemd manager of a user, and the machine has none'
+MANAGER = 'needs the systemd manager of a user and a cgroup to write in; the machine has no systemd and its cgroups are read-only'
 NOT_THERE = {
-    'loginctl enable-linger': MANAGER, 'systemctl --user show': MANAGER,
+    'loginctl enable-linger': '', 'systemctl --user show': '',   # what prepares the ones below
     'tests/core_journeys/j_unit.py': MANAGER, 'scripts/topic/quiet_stop_test.py': MANAGER, 'scripts/topic/stop_matrix_test.py': MANAGER,
     'tests/core_routes/unit_leases.py': MANAGER, 'tests/core_routes/project_crossing.py': MANAGER,
 }
@@ -93,7 +94,7 @@ class Lane:
             lines = fill(s['run'], self.names).split('\n')
             for line in lines:
                 for key, why in NOT_THERE.items():
-                    if key in line:
+                    if why and key in line:
                         tell(f'NOT RUN  {self.name}: {line.strip()[:110]}: {why}')
             lines = [x for x in lines if not any(key in x for key in NOT_THERE)]
             if not any(x.strip() and not re.match(r'\s*(set|export|#)', x) for x in lines):
@@ -156,7 +157,9 @@ def submit(commit, path, owner='DaimonApp'):
     index = {**os.environ, 'GIT_INDEX_FILE': f'/tmp/heavy-script-{os.getpid()}'}
     try:
         git('read-tree', commit, env=index)
-        git('update-index', '--add', '--cacheinfo', f"100644,{git('hash-object', '-w', str(Path(path).resolve()))},heavy-script.sh", env=index)
+        files = {name: ROOT / name for name in ('heavy-jobs.json', 'scripts/heavy_jobs.py', 'scripts/heavy_setup.sh')} | {'heavy-script.sh': Path(path).resolve()}
+        for name, at in files.items():
+            git('update-index', '--add', '--cacheinfo', f"100644,{git('hash-object', '-w', str(at))},{name}", env=index)
         made = git('commit-tree', git('write-tree', env=index), '-p', git('rev-parse', f'{commit}^{{commit}}'), '-m', 'A script for heavy-queue, on no branch')
     finally:
         Path(index['GIT_INDEX_FILE']).unlink(missing_ok=True)
