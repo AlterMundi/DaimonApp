@@ -169,7 +169,7 @@
       "type": "object"
     },
     "deliveryOpen": {
-      "description": "Body of `delivery.open`.",
+      "description": "Body of `delivery.open`. No `delivery.*` operation is in use yet: no\nconversation puts items for a client (#1787).",
       "properties": {
         "client": {
           "description": "The client (`telegram`).",
