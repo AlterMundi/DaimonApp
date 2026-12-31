@@ -8,7 +8,7 @@ For credentials, ingress durability, session binding, migrations and authority c
 
 Reuse a coherent passing CI baseline for unchanged behavior, naming its exact source and the subsequent delta in the PR. Recheck corrections against affected invariants instead of restarting unrelated audits or compatibility suites. Read and report infrastructure/provisioning failures separately; never describe them as passed tests. An unrelated runner prerequisite does not invalidate retained evidence or become a deployment gate for unchanged features.
 
-Run cargo fmt --all --check, locked text-only tests and clippy; optional audio changes must also pass locked all-features tests/clippy. Relevant CI qualifies Linux/macOS text builds with the committed toolchain. Test actual SQLite transactions/restarts, loopback HTTP and native App Server attachment where relevant. Unit tests alone do not prove live Telegram or native model delivery.
+Run cargo fmt --all --check, locked text-only tests and clippy; optional audio changes must also pass locked all-features tests/clippy. On a draft, CI runs only the quick jobs and ends red in `text` and `v1-acceptance`: nothing merges on it. Mark the pull request ready for review to run the full battery, once, when what ships together is in it; go back to draft before pushing more fixes. Relevant CI qualifies Linux/macOS text builds with the committed toolchain. Test actual SQLite transactions/restarts, loopback HTTP and native App Server attachment where relevant. Unit tests alone do not prove live Telegram or native model delivery.
 
 Lifecycle fixtures wait for the exact persisted outcome or transport receipt they
 assert. An idle session or terminal local audio state does not prove a later

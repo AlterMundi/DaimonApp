@@ -153,7 +153,8 @@ text formats.
    without exercising its class proves nothing about it.
 6. **Unconditional.** The gate runs every journey on every pull request to
    the core, an adapter or a module, not only when CI's path filter selects
-   its job.
+   its job: once, when the pull request is ready for review. A draft has not
+   passed the gate, and cannot merge.
 
 | Id | Journey | Protects | Classes | Implemented today by (all in CI) |
 |---|---|---|---|---|

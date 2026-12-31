@@ -83,9 +83,14 @@ only go down. Whether a scenario shows what its row says is a judgement
 no script makes: every change of a row's statement, owner, class, scenarios, open
 parts, use or settings is printed as a `review:` line, also from shown to shown.
 
-**Every release.** A push to master runs every production scenario, whatever it
-touched. Only a complete run that passed writes the commit's record (the
-`v1-acceptance-record` artifact), and `scripts/v1_acceptance.py --release COMMIT`
+**Every release.** Every production scenario runs on what reaches master, whatever
+it touched, once. A pull request that is ready for review runs them all, on its merge
+with master. The push of that same merge (the same tree, from the same two commits)
+does not repeat them: its record has `tested_in`, the run that did. Any other push
+runs them all. A draft never does, and its `text` and `v1-acceptance` end red
+(`scripts/ci_battery.py`). Only a complete run that passed writes a record (the
+`v1-acceptance-record` artifact); a release takes the one of its commit's run on
+master, and `scripts/v1_acceptance.py --release COMMIT`
 fails without it; with `--bin DIR` it also refuses binaries that were not built
 from that commit, unchanged. `daimon-deploy build` asks for the record, and the
 core's package for both
