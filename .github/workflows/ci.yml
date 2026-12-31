@@ -290,6 +290,7 @@ jobs:
           python3 -B adapters/claude/console-background-test.py
           python3 -B adapters/claude/pool-call-test.py
           python3 -B adapters/claude/seat-proxy-test.py
+          python3 -B adapters/claude/seat-route-test.py
           python3 -B tests/session_brief_io.py
           python3 -B adapters/claude/steer_intent_test.py
           python3 -B tests/resident_worker_io.py
