@@ -569,8 +569,7 @@ fn still_chosen_on(
             }),
         "The message is not routed to the conversation that was chosen"
     );
-    super::conversation_inputs::deliverable_on(conn, input)?;
-    super::conversation_inputs::validate_source_attachments(conn, input)
+    Ok(())
 }
 
 /// The messages that wait here, oldest first: whose each is, and its document.
@@ -648,6 +647,23 @@ impl Store {
         Ok(self
             .conversation_pinned_instruction(human, instruction)
             .unwrap_or(false))
+    }
+
+    /// Whether this engine can hand over a message for a conversation that its
+    /// person chose: this path is the one that delivers it, and its files are
+    /// here. It says nothing of the choice, and the new core does not ask it: it
+    /// gets the message, which names the files that are missing.
+    pub(crate) fn conversation_choice_deliverable(
+        &self,
+        human: i64,
+        instruction: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let Some(input) = pinned_input_on(&conn, human, instruction)? else {
+            return Ok(());
+        };
+        super::conversation_inputs::deliverable_on(&conn, &input)?;
+        super::conversation_inputs::validate_source_attachments(&conn, &input)
     }
 
     fn may_be_moved(&self, key: SessionKey) -> Result<bool> {

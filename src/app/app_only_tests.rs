@@ -253,14 +253,19 @@ async fn a_message_waits_while_its_conversation_cannot_be_read() {
     assert_eq!(given(&driver, B).len(), 1);
 }
 
-/// Only a proof that the conversation is another one cancels a message for it. A
-/// file that cannot be read, and an error that nobody listed, are none: it waits,
-/// marked, and is handed once when that ends.
+/// Only a proof that the conversation is another one cancels a message for it. An
+/// error that nobody listed is none: it waits, marked, and is handed once when that
+/// ends. A file that cannot be read is none either: the new core gets the message,
+/// which says so, and this engine, which reads the file itself, keeps it unsent.
 #[tokio::test]
 async fn a_message_is_never_cancelled_for_what_proves_no_change() {
     use sha2::Digest;
-    for of_file in [true, false] {
-        let (app, db, _dir, driver) = general_with_bee(Engine::New);
+    for (of_file, engine) in [
+        (true, Engine::New),
+        (true, Engine::Old),
+        (false, Engine::New),
+    ] {
+        let (app, db, _dir, driver) = general_with_bee(engine);
         let sent = given_to(&app, B, "look at this");
         let sql = rusqlite::Connection::open(db.path()).unwrap();
         let bytes = b"what they sent with it";
@@ -303,6 +308,27 @@ async fn a_message_is_never_cancelled_for_what_proves_no_change() {
             let one = app.shared.store.interaction_instruction(&sent, 100);
             one.unwrap().unwrap().phase
         };
+        if of_file {
+            for _ in 0..2 {
+                routing::dispatch(&app, &sent, 100).await.unwrap();
+                telegram_ingress::release_waiting_choices(&app).await;
+            }
+            assert!(shown(&app).is_empty());
+            if engine == Engine::Old {
+                let kept = crate::interaction::TransportPhase::RetainedUnsent;
+                assert_eq!(phase(), kept);
+                continue;
+            }
+            let [item] = &given(&driver, B)[..] else {
+                panic!("not handed once");
+            };
+            let file = &item.payload["files"][0];
+            assert!(
+                file["unread"].is_string() && file["name"] == "a.txt",
+                "{file}"
+            );
+            continue;
+        }
         for _ in 0..2 {
             routing::dispatch(&app, &sent, 100).await.unwrap();
             telegram_ingress::release_waiting_choices(&app).await;
@@ -312,11 +338,7 @@ async fn a_message_is_never_cancelled_for_what_proves_no_change() {
         let told = shown(&app);
         assert_eq!(told.len(), 1, "{told:?}");
         assert!(told[0].contains("could not read yet") && told[0].contains("/cancel"));
-        if of_file {
-            std::fs::rename(&away, &kept).unwrap();
-        } else {
-            routed_to(&sent);
-        }
+        routed_to(&sent);
         for _ in 0..2 {
             telegram_ingress::release_waiting_choices(&app).await;
         }

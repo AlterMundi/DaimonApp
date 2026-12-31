@@ -2259,7 +2259,8 @@ pub(super) fn worker_dispatch_allowed(shared: &Arc<AppShared>, i: &Instruction) 
 }
 
 /// `decided`: whether the conversation that its person chose is still that one
-/// was decided in this same act, and is not asked twice.
+/// was decided in this same act, and is not asked twice; whether this engine can
+/// hand the message over still is.
 fn admission_checked(
     shared: &Arc<AppShared>,
     i: &Instruction,
@@ -2268,6 +2269,16 @@ fn admission_checked(
     decided: bool,
 ) -> Result<bool> {
     let current = shared.store.stop_admission_epoch(i.target)?;
+    let pinned = if decided {
+        let can = shared
+            .store
+            .conversation_choice_deliverable(i.human_id, &i.id);
+        can.is_ok()
+    } else {
+        shared
+            .store
+            .conversation_pin_dispatch_allowed(i.human_id, &i.id)?
+    };
     let cfg = profile(shared)?;
     let route = cfg
         .portable_route(i.target)
@@ -2283,10 +2294,7 @@ fn admission_checked(
         && shared.store.interaction_source(&i.id, i.human_id)?.channel == "local-session-result";
     if (route != selected && !general_return)
         || (!local_started && !shared.store.interaction_target_execution_allowed(i)?)
-        || (!decided
-            && !shared
-                .store
-                .conversation_pin_dispatch_allowed(i.human_id, &i.id)?)
+        || !pinned
         || i.admission_epoch.as_deref() != Some(current.as_str())
         || !shared
             .store
