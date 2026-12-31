@@ -780,6 +780,69 @@ class Receiving(unittest.TestCase):
         self.receiver.tick()
         self.assertEqual(self.deliveries_of('attention-11')[0]['state'], self.held)
 
+    def contract_fails(self, *order):
+        """The contract cannot be read, and the pending deliveries come in this order. How often it was asked."""
+        call, collection, asked = self.client.call, self.client.collection, []
+        def down(method, path, shape, value=None):
+            if path == '/v1/contract':
+                asked.append(path)
+                raise AlertsUnavailable('capacity_exceeded')
+            return call(method, path, shape, value)
+        def ordered(route, shape, **filters):
+            items, truncated = collection(route, shape, **filters)
+            if route == '/v1/deliveries':
+                items = sorted(items, key=lambda d: order.index(d['incident_id']))
+            return items, truncated
+        self.client.call, self.client.collection = down, ordered
+        return asked, lambda: setattr(self.client, 'call', call)
+
+    def holds_wait_and_the_payment_is_told_once(self, receiver, asked, recovers, *holds):
+        def seen(receiver, state):
+            self.assertEqual([p['incident_id'] for p in self.sender.calls].count('payment'), 1)
+            local = [d['delivery_id'] for d in receiver.snapshot()['local_deliveries']]
+            for hold in holds:
+                for delivery in self.deliveries_of(hold):
+                    self.assertEqual(delivery['state'], state, hold)
+                    self.assertEqual(delivery['delivery_id'] in local, state != 'pending', hold)
+                self.assertNotIn(hold, [p['incident_id'] for p in self.sender.calls])
+        receiver.tick()
+        seen(receiver, 'pending')
+        self.assertEqual((receiver.snapshot()['state'], receiver.snapshot()['error']), ('unavailable', 'capacity_exceeded'))
+        self.assertEqual(len(asked), 1)
+        # A restart with the same fault asks again, once, and tells nothing twice.
+        again = self.make_receiver()
+        again.tick()
+        seen(again, 'pending')
+        self.assertEqual(len(asked), 2)
+        recovers()
+        for _ in range(2):
+            again = self.make_receiver()
+            again.tick()
+            self.assertEqual(again.snapshot()['state'], 'available')
+            seen(again, self.held)
+
+    def test_a_contract_that_cannot_be_read_holds_back_no_send(self):
+        self.receiver.tick()
+        for hold in ('before', 'after'):
+            self.publish(self.attention_incident(hold, severity='warning'))
+        self.publish({**self.projection, 'incident_id': 'payment'})
+        asked, recovers = self.contract_fails('before', 'payment', 'after')
+        self.holds_wait_and_the_payment_is_told_once(self.receiver, asked, recovers, 'before', 'after')
+
+    def test_a_hold_decided_at_the_reread_holds_back_no_send_either(self):
+        self.receiver.tick()
+        self.publish(self.attention_incident('resolves'))
+        self.publish({**self.projection, 'incident_id': 'payment'})
+        asked, recovers = self.contract_fails('resolves', 'payment')
+        original = self.receiver.dispatch
+        def resolved_meanwhile(delivery, withhold=None):
+            if delivery['incident_id'] == 'resolves':
+                self.assertIsNone(withhold)
+                self.publish(self.attention_incident('resolves', revision=2, processing_state='resolved'))
+            return original(delivery, withhold=withhold)
+        self.receiver.dispatch = resolved_meanwhile
+        self.holds_wait_and_the_payment_is_told_once(self.receiver, asked, recovers, 'resolves')
+
     def test_daimon_handled_incident_goes_to_the_daimon_report_not_the_human(self):
         self.publish(self.attention_incident('attention-3', severity='warning'))
         self.receiver.tick()

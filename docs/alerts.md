@@ -94,8 +94,9 @@ and then a final non-delivery, so it can never
 be sent late or twice. Where the service's `GET /v1/contract` offers `withheld`
 (revision 1.1), that is the outcome, with the reason as its `withheld_reason`, so what
 was held on purpose is not counted as a failed send. An earlier service answers 404
-there and gets `failed` without a message reference, as before. Any other error stops
-the tick with nothing claimed. Either way
+there and gets `failed` without a message reference, as before. Any other error leaves
+the notices that would be withheld in that tick unclaimed until the next one, and shows
+as the receiver's error; what the human has to be told is sent all the same. Either way
 the local journal keeps the actual reason
 (`resolved_within_grace`, `already_resolved`, `daimon_handles`, `resolution_silent`), and
 Sessions shows it as `withheld`, not as a failed send. Earlier `failed` receipts are
