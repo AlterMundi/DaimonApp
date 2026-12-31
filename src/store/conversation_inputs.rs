@@ -662,6 +662,12 @@ pub(super) fn eligible_carried_on(
     input: &ConversationInput,
     carried: &[String],
 ) -> Result<()> {
+    deliverable_on(conn, input)?;
+    eligible_binding_carried_on(conn, input, carried)
+}
+
+/// Whether it is this path that delivers it, and now.
+pub(super) fn deliverable_on(conn: &Connection, input: &ConversationInput) -> Result<()> {
     let own_portable = input.private_matrix.is_none()
         && input.portable.is_some()
         && input.local_turn.is_some()
@@ -677,7 +683,7 @@ pub(super) fn eligible_carried_on(
     if input.tribu_source.is_some() && super::tribu::paused_on(conn, input.entry)? {
         bail!("Tribu ingress is paused");
     }
-    eligible_binding_carried_on(conn, input, carried)
+    Ok(())
 }
 
 /// A clip of a live session: only its own completed receipt has its words.
@@ -784,7 +790,10 @@ pub(super) fn eligible_dispatched_source_on(
     validate_source_attachments(conn, input)
 }
 
-fn validate_source_attachments(conn: &Connection, input: &ConversationInput) -> Result<()> {
+pub(super) fn validate_source_attachments(
+    conn: &Connection,
+    input: &ConversationInput,
+) -> Result<()> {
     crate::files::attachments(
         std::path::Path::new(conn.path().context("File storage unavailable")?),
         &input.files,
@@ -1835,22 +1844,27 @@ impl Store {
             && reply
                 .as_ref()
                 .is_some_and(|r| r.source.starts_with("request:"));
-        let focus = if let Some(context) = reply.as_ref().filter(|r| r.context_only) {
-            context.validate_context()?;
-            // Device metadata is not authority. Preserve a well-formed stale
-            // hint without blocking a new human message or selecting a target.
-            super::conversation_routing::reply_on(&tx, human, entry, context, &|k| self.moved(k))
-                .ok()
-        } else if question_override {
-            None
-        } else {
-            reply
-                .as_ref()
-                .map(|r| {
-                    super::conversation_routing::reply_on(&tx, human, entry, r, &|k| self.moved(k))
+        let focus =
+            if let Some(context) = reply.as_ref().filter(|r| r.context_only) {
+                context.validate_context()?;
+                // Device metadata is not authority. Preserve a well-formed stale
+                // hint without blocking a new human message or selecting a target.
+                super::conversation_routing::reply_on(&tx, human, entry, context, &|k| {
+                    Ok(self.moved(k))
                 })
-                .transpose()?
-        };
+                .ok()
+            } else if question_override {
+                None
+            } else {
+                reply
+                    .as_ref()
+                    .map(|r| {
+                        super::conversation_routing::reply_on(&tx, human, entry, r, &|k| {
+                            Ok(self.moved(k))
+                        })
+                    })
+                    .transpose()?
+            };
         let reply_text_sha256 = if paired_actor {
             reply
                 .as_ref()

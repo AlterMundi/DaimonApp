@@ -988,6 +988,25 @@ pub(super) fn recover_on(
     Ok(true)
 }
 
+/// Cancels what was never sent. Whether it was so.
+pub(super) fn cancel_unsent_on(conn: &Connection, id: &str, human: i64) -> Result<bool> {
+    use crate::interaction::{Instruction, TransportPhase};
+    let doc: Option<String> = conn.query_row(
+        "SELECT i.doc FROM interaction_instructions i JOIN interaction_sources s ON s.id=i.input_id JOIN users u ON u.tg_user_id=s.human_id WHERE i.id=?1 AND s.human_id=?2 AND u.allowed=1 AND i.phase IN ('queued','retained_unsent')",
+        params![id,human], |r| r.get(0),
+    ).optional()?;
+    let Some(doc) = doc else {
+        return Ok(false);
+    };
+    let mut instruction: Instruction = serde_json::from_str(&doc)?;
+    instruction.phase = TransportPhase::Cancelled;
+    conn.execute(
+        "UPDATE interaction_instructions SET phase='cancelled',doc=?2 WHERE id=?1",
+        params![id, serde_json::to_string(&instruction)?],
+    )?;
+    Ok(true)
+}
+
 impl Store {
     pub(super) fn init_interaction(&self, recover_resident: bool) -> Result<()> {
         self.conn
@@ -1458,24 +1477,11 @@ impl Store {
 
     /// Withdraw only input that cannot have crossed the native submission fence.
     pub fn interaction_cancel_unsent(&self, id: &str, human: i64) -> Result<bool> {
-        use crate::interaction::{Instruction, TransportPhase};
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
-        let doc: Option<String> = tx.query_row(
-            "SELECT i.doc FROM interaction_instructions i JOIN interaction_sources s ON s.id=i.input_id JOIN users u ON u.tg_user_id=s.human_id WHERE i.id=?1 AND s.human_id=?2 AND u.allowed=1 AND i.phase IN ('queued','retained_unsent')",
-            params![id,human], |r| r.get(0),
-        ).optional()?;
-        let Some(doc) = doc else {
-            return Ok(false);
-        };
-        let mut instruction: Instruction = serde_json::from_str(&doc)?;
-        instruction.phase = TransportPhase::Cancelled;
-        tx.execute(
-            "UPDATE interaction_instructions SET phase='cancelled',doc=?2 WHERE id=?1",
-            params![id, serde_json::to_string(&instruction)?],
-        )?;
+        let cancelled = cancel_unsent_on(&tx, id, human)?;
         tx.commit()?;
-        Ok(true)
+        Ok(cancelled)
     }
 
     /// This engine took back from the flag journal what

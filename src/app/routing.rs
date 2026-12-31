@@ -2712,30 +2712,40 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
         let source = app.shared.store.interaction_source(&i.id, human)?;
         let of_app = source.channel == "conversation" && source.origin.message_id.is_none();
         // Whether the conversation they chose is still that one is decided here
-        // once, before any move and any admission. If it changed, the message
-        // goes to none, and its card shows it. If a Stop or a maintenance holds
-        // it, or that cannot be read, it stays queued, they are told, and it
-        // comes here again when that ends (`release_waiting_choices`). What the
-        // journal already has goes on, and begins no move for a changed one.
+        // once, before any move and any admission. If it is proven that it is
+        // not, the message goes to none, and its card shows it. If a Stop or a
+        // maintenance holds it, or anything could not be read, it stays queued,
+        // they are told, and it comes here again when that ends
+        // (`release_waiting_choices`), unless they withdraw it. What the journal
+        // already has goes on, and begins no move for a changed one.
         let dedup = format!("instruction:{}", i.id);
         let mut same = true;
         if of_app {
-            use crate::store::ConversationPin as Pin;
+            use crate::store::ChoiceDecision as Choice;
+            let given = || Ok(flag.admitted(&dedup)?.is_some());
             let store = &app.shared.store;
-            let pin = store.conversation_pin(human, &i.id, i.target);
-            same = matches!(pin, Ok(Pin::Same));
-            if !same && flag.admitted(&dedup)?.is_none() {
-                if matches!(pin, Ok(Pin::Changed)) {
-                    store.interaction_cancel_unsent(&i.id, human)?;
+            match store.conversation_choice_decide(human, &i.id, i.target, &given)? {
+                Choice::Goes { same: is } => same = is,
+                Choice::Settled(proof) => {
+                    if let Some(proof) = proof {
+                        tracing::info!(instruction = %i.id, "Message for a chosen conversation cancelled: {proof}");
+                    }
                     return Ok(());
                 }
-                if let Err(error) = &pin {
-                    tracing::warn!(instruction = %i.id, "Whether the chosen conversation changed is not known yet: {error:#}");
+                Choice::Waits(unread) => {
+                    if let Some(error) = &unread {
+                        tracing::warn!(instruction = %i.id, "Where a message goes is not known yet: {error:#}");
+                    }
+                    let at = SessionKey::new(source.origin.chat_id, Some(source.origin.thread_id));
+                    super::new_core::say_waits(
+                        app,
+                        i.target,
+                        &source.event_id,
+                        at,
+                        unread.is_none(),
+                    );
+                    return Ok(());
                 }
-                store.conversation_choice_waits(&i.id, human)?;
-                let at = SessionKey::new(source.origin.chat_id, Some(source.origin.thread_id));
-                super::new_core::say_waits(app, i.target, &source.event_id, at, pin.is_ok());
-                return Ok(());
             }
             decided = same;
         }
@@ -2781,6 +2791,11 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
     if app.shared.engine_flag.foreign(i.target)?
         && (request.is_none() || (door.is_none() && !app.shared.engine_flag.cross_engine()))
     {
+        // It went to the other engine just after it was decided that it is the one
+        // they chose: that proves no change, so it is decided again.
+        if decided {
+            return app.shared.store.conversation_choice_waits(&i.id, human);
+        }
         tracing::info!(instruction = %i.id, "Routed instruction to a topic on the new engine cancelled before admission");
         app.shared
             .store

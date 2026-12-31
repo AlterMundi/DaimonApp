@@ -247,10 +247,173 @@ async fn a_message_waits_while_its_conversation_cannot_be_read() {
     assert_eq!(phase(), crate::interaction::TransportPhase::Queued);
     assert!(given(&driver, B).is_empty());
     let told = shown(&app);
-    assert!(told[0].contains("could not check yet"), "{told:?}");
+    assert!(told[0].contains("could not read yet"), "{told:?}");
     rename("stop_operations_away", "stop_operations");
     telegram_ingress::release_waiting_choices(&app).await;
     assert_eq!(given(&driver, B).len(), 1);
+}
+
+/// Only a proof that the conversation is another one cancels a message for it. A
+/// file that cannot be read, and an error that nobody listed, are none: it waits,
+/// marked, and is handed once when that ends.
+#[tokio::test]
+async fn a_message_is_never_cancelled_for_what_proves_no_change() {
+    use sha2::Digest;
+    for of_file in [true, false] {
+        let (app, db, _dir, driver) = general_with_bee(Engine::New);
+        let sent = given_to(&app, B, "look at this");
+        let sql = rusqlite::Connection::open(db.path()).unwrap();
+        let bytes = b"what they sent with it";
+        let sha = format!("{:x}", sha2::Sha256::digest(bytes));
+        let files = std::path::PathBuf::from(format!("{}.files", db.path().display()));
+        let (kept, away) = (files.join(&sha), files.join("away"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+            if !files.exists() {
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&files)
+                    .unwrap();
+            }
+            std::fs::write(&kept, bytes).unwrap();
+            std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let file = json!([{"file_id": uuid::Uuid::now_v7(), "sha256": sha, "name": "a.txt",
+            "mime": "text/plain", "size": bytes.len()}]);
+        let changed = sql.execute(
+            "UPDATE conversation_inputs SET doc=json_set(doc,'$.files',json(?1))",
+            [file.to_string()],
+        );
+        assert_eq!(changed.unwrap(), 1);
+        // An error of a kind that nobody listed: it is not known whose it is.
+        let routed_to = |instruction: &str| {
+            let changed = sql.execute(
+                "UPDATE conversation_inputs SET doc=json_set(doc,'$.routing.instruction',?1)",
+                [instruction],
+            );
+            assert_eq!(changed.unwrap(), 1);
+        };
+        if of_file {
+            std::fs::rename(&kept, &away).unwrap();
+        } else {
+            routed_to("another");
+        }
+        let phase = || {
+            let one = app.shared.store.interaction_instruction(&sent, 100);
+            one.unwrap().unwrap().phase
+        };
+        for _ in 0..2 {
+            routing::dispatch(&app, &sent, 100).await.unwrap();
+            telegram_ingress::release_waiting_choices(&app).await;
+            assert_eq!(phase(), crate::interaction::TransportPhase::Queued);
+            assert!(given(&driver, B).is_empty());
+        }
+        let told = shown(&app);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("could not read yet") && told[0].contains("/cancel"));
+        if of_file {
+            std::fs::rename(&away, &kept).unwrap();
+        } else {
+            routed_to(&sent);
+        }
+        for _ in 0..2 {
+            telegram_ingress::release_waiting_choices(&app).await;
+        }
+        let [item] = &given(&driver, B)[..] else {
+            panic!("not handed once");
+        };
+        assert_eq!(item.payload["files"][0]["sha256"], sha);
+    }
+}
+
+/// The decision sees one state of the store: a maintenance neither begins nor
+/// ends while it looks. One that is there makes the message wait.
+#[tokio::test]
+async fn nothing_begins_to_hold_a_conversation_while_it_is_decided() {
+    let (app, db, _dir, driver) = general_with_bee(Engine::New);
+    let store = &app.shared.store;
+    let sent = given_to(&app, B, "go on with it");
+    let sql = rusqlite::Connection::open(db.path()).unwrap();
+    sql.busy_timeout(std::time::Duration::ZERO).unwrap();
+    let hold = "INSERT INTO bot_state(key,value) VALUES('native_writer_hold:100:7','{}')";
+    sql.execute(hold, []).unwrap();
+    let asked = std::cell::Cell::new(0);
+    let decided = store.conversation_choice_decide(100, &sent, B, &|| {
+        asked.set(asked.get() + 1);
+        let ends = sql.execute(
+            "DELETE FROM bot_state WHERE key LIKE 'native_writer_hold:%'",
+            [],
+        );
+        assert!(ends.is_err(), "the hold ended while it was decided");
+        Ok(false)
+    });
+    use crate::store::ChoiceDecision::Waits;
+    assert!(matches!(decided, Ok(Waits(None))), "{decided:?}");
+    assert_eq!(asked.get(), 1);
+    telegram_ingress::release_waiting_choices(&app).await;
+    assert!(given(&driver, B).is_empty());
+    sql.execute(
+        "DELETE FROM bot_state WHERE key LIKE 'native_writer_hold:%'",
+        [],
+    )
+    .unwrap();
+    telegram_ingress::release_waiting_choices(&app).await;
+    assert_eq!(given(&driver, B).len(), 1);
+}
+
+/// What waits can be withdrawn by its person, also while the conversation takes
+/// nothing: it never goes then. Asked again it is the same, and what went is not
+/// said to be withdrawn.
+#[tokio::test]
+async fn a_message_that_waits_is_withdrawn_by_its_person() {
+    let (app, db, _dir, driver) = general_with_bee(Engine::New);
+    let went = given_to(&app, B, "this one goes");
+    routing::dispatch(&app, &went, 100).await.unwrap();
+    let (first, second) = (given_to(&app, B, "not this"), given_to(&app, B, "nor this"));
+    let elsewhere = json!({"source": selected(&app, B)["source"], "revision": "0".repeat(64)});
+    let sql = rusqlite::Connection::open(db.path()).unwrap();
+    let hold = "INSERT INTO bot_state(key,value) VALUES('native_writer_hold:100:7','{}')";
+    sql.execute(hold, []).unwrap();
+    routing::dispatch(&app, &first, 100).await.unwrap();
+    routing::dispatch(&app, &second, 100).await.unwrap();
+
+    // from the page of that conversation, whatever its selection is worth now
+    let line = web_submit(&app, "/cancel", elsewhere);
+    for _ in 0..2 {
+        let taken = conversation_inputs::command_input(&app, 100, &line).await;
+        assert_eq!(taken.unwrap()["phase"], "journaled");
+    }
+    let told = shown(&app);
+    let withdrawn: Vec<_> = told.iter().filter(|t| t.contains("Withdrawn")).collect();
+    let [said] = withdrawn[..] else {
+        panic!("{told:?}");
+    };
+    assert!(
+        said.contains("«not this»") && said.contains("«nor this»"),
+        "{said}"
+    );
+    assert!(!said.contains("this one goes"), "{said}");
+
+    sql.execute(
+        "DELETE FROM bot_state WHERE key LIKE 'native_writer_hold:%'",
+        [],
+    )
+    .unwrap();
+    for id in [&first, &second] {
+        telegram_ingress::release_waiting_choices(&app).await;
+        routing::dispatch(&app, id, 100).await.unwrap();
+    }
+    assert_eq!(given(&driver, B).len(), 1);
+    let line = web_submit(&app, "/cancel", Value::Null);
+    conversation_inputs::command_input(&app, 100, &line)
+        .await
+        .unwrap();
+    assert!(
+        shown(&app)
+            .iter()
+            .any(|t| t.contains("No message of yours"))
+    );
 }
 
 /// A goal for the selected topic is a command as any other: it moves nothing.
@@ -281,6 +444,19 @@ async fn a_goal_of_the_selected_topic_does_not_begin_its_move() {
     assert!(sent["routing"]["instruction"].is_string(), "{sent}");
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     assert_eq!(driver.handover(&key(B)).unwrap(), None);
+    // A topic moves only at rest, and the goal may still be ending in a slow run.
+    let flag = rusqlite::Connection::open(dir.path().join("flag.sqlite")).unwrap();
+    let ending = || -> i64 {
+        flag.query_row("SELECT COUNT(*) FROM admissions", [], |r| r.get(0))
+            .unwrap()
+    };
+    for _ in 0..200 {
+        if app.shared.store.topic_at_rest(B, 100).unwrap() && ending() == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(app.shared.store.topic_at_rest(B, 100).unwrap() && ending() == 0);
     // What they write to it there does.
     send("ship it").await.unwrap();
     assert!(driver.handover(&key(B)).unwrap().is_some());

@@ -1297,6 +1297,24 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
             "The conversation changed since this page showed it: nothing was changed. Reload it and send again"
         );
     }
+    // `/cancel` withdraws what waits in this store to go to a conversation they
+    // chose, also while that one is held, when it takes no command.
+    if !retained && matches!(&command, Some((name, args)) if name == "/cancel" && args.is_empty()) {
+        let only = match (selector, request.reply.as_ref().filter(|_| selects)) {
+            (Some(_), reply) => selected_target(
+                app,
+                human,
+                cfg,
+                selector.map(|(name, _)| name),
+                reply,
+                "nothing was withdrawn",
+            )?,
+            (None, Some(reply)) => app.shared.store.conversation_selected_key(human, reply)?,
+            (None, None) => None,
+        };
+        super::new_core::withdraw_waiting(app, human, only, cfg.entry(), &request.id)?;
+        return Ok(journaled_receipt(app, human, cfg, &request, None));
+    }
     // Every target indication is resolved, together and by the names the
     // topics have now, before anything is emitted (SabioAstra r6 and r7
     // #1797-1, and on #1922, 1): the person is told of one that is invalid or

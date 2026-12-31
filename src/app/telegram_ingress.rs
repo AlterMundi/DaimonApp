@@ -1073,6 +1073,10 @@ pub(super) async fn release_waiting_choices(app: &App) {
                 instruction = id,
                 "Message that waited not handed yet: {error:#}"
             );
+            // It was not lost with that: it waits again, while it is queued.
+            if let Err(error) = app.shared.store.conversation_choice_waits(&id, human) {
+                tracing::error!(instruction = id, "It is not marked as waiting: {error:#}");
+            }
         }
     }
 }
