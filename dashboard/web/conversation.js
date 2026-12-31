@@ -598,7 +598,7 @@ window.Conversation = (() => {
             setReplyText(body,item.text);body.hidden=!item.text&&!!item.files;messageTime(time,item.timestamp);
             if(item.text)actions.append(copyButton(copied));
             if(item.spoken&&window.ReplyListen)actions.append(writtenListen(box,item,whole,current));
-            box.append(node("h3",item.role==="user"?item.from||"You":"Conversation"),body,node("p","","reply-status"),actions);
+            box.append(node("h3",item.role==="user"?item.from||"You":item.sent?"Sent to other beings":"Conversation"),body,node("p","","reply-status"),actions);
             if(cut)box.append(cut.note,cut.more);
             if(item.files)showStreamFiles(box,item);
             box.append(time);

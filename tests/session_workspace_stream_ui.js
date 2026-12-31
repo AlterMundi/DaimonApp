@@ -381,8 +381,12 @@ if(require.main===module)(async()=>{
     assert.deepEqual(boxes()[0].slice(2,4),[undefined,undefined],'Nothing is told to wait for a mail');
     assert.deepEqual(IntegratorStream.thread(c.events.filter(event=>event.kind==='original')).map(item=>item.matrix_event).sort(),['m-1',undefined,undefined],'The id by which Gateway presents it goes with it');
     assert(boxes()[2][2]||boxes()[2][3],'A request waits for its answer');
+    c.add(topicId,'reply','core_deliveries','matrix:'+'a'.repeat(64),'Mensaje directo a Noodles\n\nThe tide',{kind:'notice',sent:'matrix',engine:'new'});await born.control.refresh('binding');await settle();
+    const sent=log(born).children.find(box=>/The tide$/.test(box.children[1].textContent)),tribe=()=>boxes().find(box=>box[0]==='A member of the tribe');
+    assert.deepEqual([sent.children[0].textContent,sent.dataset.sessionAnswer],['Sent to other beings',undefined],'What it sent to others is no answer');
+    assert(tribe()&&tribe()[2]!=='done','and answers nobody');
     core('status','o-1:answered',null,{input_id:'o-1',phase:'answered',published:true});await born.control.refresh('binding');await settle();
-    assert.deepEqual(boxes()[2].slice(2,4),['done',undefined]);
+    assert.deepEqual(tribe().slice(2,4),['done',undefined]);
   }
 
   // The integrating conversation keeps its own timeline: it is told the latest

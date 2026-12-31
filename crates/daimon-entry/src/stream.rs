@@ -30,6 +30,12 @@
 //!   stream says what reached the core (#1787). A Tribu request is a peer's original with
 //!   its phases, since it is answered in the topic. What another body asks
 //!   (`/we`) is a request: it is shown where the person wrote it.
+//! - **What the being sent over Matrix is there as sent.** The echo of each
+//!   message to the tribe or to another being (`matrix_publication`, #1829) is
+//!   one row, whole once its parts are committed, under the send it echoes: a
+//!   retry or a restart adds nothing. It is a `notice` with `sent: "matrix"`,
+//!   and names no turn: it answers nobody and completes nothing. Its words say
+//!   to whom it went.
 //! - **Only what this core made.** An original, turn or delivery a handover
 //!   translated from the old engine is already in the stream under the old
 //!   engine's sources; only ids of this core's own id space are written.
@@ -100,6 +106,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension as _, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::publication::{Echo, Echoes};
 use crate::stream_point::{Switch, Told};
 use crate::{Config, call, media};
 
@@ -654,6 +661,23 @@ pub(crate) fn rows(
     out
 }
 
+/// What the being sent over Matrix, by its echo.
+pub(crate) fn sent(echo: &Echo, home: &str) -> Row {
+    let mut doc = json!({"kind": "notice", "sent": "matrix", "publication": echo.obligation,
+        "conversation": home, "engine": "new"});
+    let (text, whole) = message(&echo.text, std::iter::empty(), &mut doc);
+    Row {
+        kind: "reply",
+        source: "core_deliveries",
+        key: format!("matrix:{}", echo.obligation),
+        at: echo.at,
+        text,
+        whole,
+        doc,
+        only: Only::Always,
+    }
+}
+
 /// The writer's connection to the old store and what it knows is there.
 pub(crate) struct Writer {
     path: PathBuf,
@@ -1020,13 +1044,15 @@ fn news(core: &Core, after: Option<u64>) -> Option<(u64, Observation)> {
 
 /// Writes the stream while the host runs: a pass whenever the core's outbox
 /// moved, at most every second. `space` is this core's id space. Nothing is
-/// written while `switch` has no point to start from.
+/// written while `switch` has no point to start from. `echoes`: what the
+/// being sends over Matrix, if this entry signs it.
 pub(crate) fn run(
     handle: &HostHandle,
     config: &Config,
     space: &str,
     switch: &Arc<Switch>,
     mut writer: Writer,
+    mut echoes: Option<Echoes>,
 ) {
     let home = &config.conversation.id;
     let Some(wake) = call(handle, |core, _| core.wake()) else {
@@ -1057,15 +1083,29 @@ pub(crate) fn run(
                 (at, rows(&obs, &h, &s, &p, now, in_app))
             })
         });
-        if let Some(Some((_, rows))) = &told {
-            stage_files(config, &writer.unwritten(rows));
-        }
-        match told {
-            None => return,
-            Some(None) => {}
-            Some(Some((at, rows))) => match writer.write(&rows) {
+        let Some(news) = told else {
+            return;
+        };
+        let sent = echoes.as_mut().map_or(Ok(Vec::new()), Echoes::news);
+        let sent = sent.unwrap_or_else(|e| {
+            eprintln!("daimon-entry: app_stream: what was sent over Matrix: {e}; read again later");
+            Vec::new()
+        });
+        let news = match news {
+            None if sent.is_empty() => None,
+            None => Some((after, Vec::new())),
+            Some((at, rows)) => Some((Some(at), rows)),
+        };
+        if let Some((at, mut rows)) = news {
+            rows.extend(sent.iter().map(|echo| self::sent(echo, home)));
+            rows.sort_by_key(|r| r.at);
+            stage_files(config, &writer.unwritten(&rows));
+            match writer.write(&rows) {
                 Ok(Some(_)) => {
-                    after = Some(at);
+                    after = at;
+                    if let Some(echoes) = &mut echoes {
+                        echoes.written();
+                    }
                     switch.waits(None);
                 }
                 Ok(None) => switch.waits(writer.lacks.clone()),
@@ -1077,7 +1117,7 @@ pub(crate) fn run(
                     );
                     writer.conn = None;
                 }
-            },
+            }
         }
         seen = wake.wait(seen, Duration::from_secs(1));
     }

@@ -372,6 +372,9 @@ readers are not switched yet.
   status, since nothing waits for it there). `doc.message_id` is the id under
   which the presentation has the same message (`matrix-inbox:MESSAGE` or
   `matrix:MESSAGE`): a client that reads both shows it once.
+  What the being itself sent to the tribe or to another being is a `reply` of
+  `core_deliveries` with `kind: "notice"` and `sent: "matrix"`, under the
+  send that it echoes: a client shows it as sent to others, never as an answer.
   Limit (owner: #1787): an answer that the conversation reads with its own
   tools (`matrix_status`, `matrix_reported`) never reaches the new core as an
   original, so it has no row; the presentation has it, with its author. While

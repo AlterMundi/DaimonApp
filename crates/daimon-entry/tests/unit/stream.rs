@@ -785,6 +785,35 @@ fn a_cut_answer_is_whole_in_its_row() {
     assert_eq!(under[0].whole, None);
 }
 
+/// What the being sent to another one is one row, that answers nobody.
+#[test]
+fn what_the_being_sent_is_there_once_and_answers_nothing() {
+    let dir = ok(tempfile::tempdir());
+    let path = store(dir.path(), true);
+    let echo = |text: &str| Echo {
+        obligation: "a".repeat(64),
+        text: text.into(),
+        at: 5,
+    };
+    let long = "Mensaje directo a Noodles\n\n".to_owned() + &"ñandú ".repeat(1000);
+    let row = sent(&echo(&long), "-1001:8");
+    for new in [1, 0] {
+        let done = ok(ok(Writer::new(&path, "100", "-1001:8")).write(std::slice::from_ref(&row)));
+        assert_eq!(done.map(|d| (d.new, d.conflicting)), Some((new, 0)));
+    }
+    let [(text, whole, doc)] = &wholes(&path)[..] else {
+        panic!("one row")
+    };
+    assert_eq!(
+        (text.chars().count(), whole.as_deref()),
+        (TEXT_BOUND, Some(&*long))
+    );
+    assert_eq!(
+        (&doc["kind"], &doc["sent"], &doc["local_turn"]),
+        (&json!("notice"), &json!("matrix"), &Value::Null)
+    );
+}
+
 /// A message that an earlier release wrote with the model's note stays as it is
 /// and is no conflict, cut in the note too; other words under its key are one.
 #[test]

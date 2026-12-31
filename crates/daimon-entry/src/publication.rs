@@ -50,10 +50,16 @@
 //!   completion of a pinned group's missing part, and repeats, receipts,
 //!   confirmations and the list are served throughout. Only the cutover id
 //!   that placed it changes or lifts it (#1829 rollback).
+//! - **Seen in the app.** With `app_stream` set too, the stream's writer is
+//!   given each publication whose parts are all committed ([`Echoes`]), from
+//!   the first start that has both settings on: where that was is kept in the
+//!   journal, so what was published before never comes as something new.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -77,6 +83,67 @@ pub(crate) struct Publisher {
     conversation: String,
     session: i64,
     conn: Mutex<Connection>,
+    /// How many commits were answered: the app's writer looks again when it moves.
+    commits: AtomicU64,
+}
+
+/// One publication, whole: what the being sent, as it was echoed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Echo {
+    /// The native obligation it answers to: one for each thing sent.
+    pub obligation: String,
+    /// Its parts, in order.
+    pub text: String,
+    /// When its last part was committed (ms).
+    pub at: u64,
+}
+
+/// The publications that the app was not told of yet.
+pub(crate) struct Echoes {
+    publisher: Arc<Publisher>,
+    /// The last sequence told.
+    after: i64,
+    /// The commits looked at.
+    seen: Option<u64>,
+    /// What both are once the ones given are written.
+    given: Option<(i64, u64)>,
+}
+
+impl Echoes {
+    /// From where the journal says; the first time, from here.
+    pub(crate) fn of(publisher: &Arc<Publisher>) -> Result<Self, String> {
+        let after = publisher
+            .told_from()
+            .map_err(|e| format!("matrix_publication: where the app is told from: {e}"))?;
+        Ok(Self {
+            publisher: publisher.clone(),
+            after,
+            seen: None,
+            given: None,
+        })
+    }
+
+    /// Those that are whole and new, in the order they were completed.
+    /// Given again until [`Self::written`].
+    pub(crate) fn news(&mut self) -> anyhow::Result<Vec<Echo>> {
+        let commits = self.publisher.commits.load(Ordering::Acquire);
+        if self.seen == Some(commits) {
+            return Ok(Vec::new());
+        }
+        let (echoes, last) = self.publisher.since(self.after)?;
+        self.given = Some((last, commits));
+        if echoes.is_empty() {
+            self.written();
+        }
+        Ok(echoes)
+    }
+
+    /// The app has what was given.
+    pub(crate) fn written(&mut self) {
+        if let Some((after, seen)) = self.given.take() {
+            (self.after, self.seen) = (after, Some(seen));
+        }
+    }
 }
 
 impl Publisher {
@@ -105,7 +172,80 @@ impl Publisher {
             conversation: conversation.to_owned(),
             session,
             conn: Mutex::new(conn),
+            commits: AtomicU64::new(0),
         })
+    }
+
+    /// The last sequence before the app was first told of publications.
+    fn told_from(&self) -> anyhow::Result<i64> {
+        let conn = self.journal()?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS app_stream_from(
+             entry_session INTEGER PRIMARY KEY REFERENCES sessions(id),sequence INTEGER NOT NULL);",
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO app_stream_from
+             SELECT ?1,COALESCE(max(sequence),0) FROM conversation_matrix_publications",
+            [self.session],
+        )?;
+        Ok(conn.query_row(
+            "SELECT sequence FROM app_stream_from WHERE entry_session=?1",
+            [self.session],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// The publications with a part committed after `after`, if all of theirs
+    /// are; and the last sequence there is.
+    fn since(&self, after: i64) -> anyhow::Result<(Vec<Echo>, i64)> {
+        type Parts = BTreeMap<u32, String>;
+        let conn = self.journal()?;
+        let mut parts = conn.prepare(
+            "SELECT sequence,committed_at_ms,request FROM conversation_matrix_publications
+             WHERE human_id=?1 AND entry_session=?2
+             AND (not_after_ms,json_extract(request,'$.binding_sha256')) IN (
+             SELECT not_after_ms,json_extract(request,'$.binding_sha256')
+             FROM conversation_matrix_publications
+             WHERE human_id=?1 AND entry_session=?2 AND sequence>?3) ORDER BY sequence",
+        )?;
+        let mut parts = parts.query(rusqlite::params![self.human, self.session, after])?;
+        let mut last = after;
+        let mut groups: BTreeMap<(i64, String), (i64, u64, u32, Parts)> = BTreeMap::new();
+        while let Some(row) = parts.next()? {
+            let (sequence, at): (i64, i64) = (row.get(0)?, row.get(1)?);
+            let raw: String = row.get(2)?;
+            let part: daimon_publication::PublicationRequest = serde_json::from_str(&raw)?;
+            last = last.max(sequence);
+            let group = groups
+                .entry((part.not_after_ms, part.binding_sha256))
+                .or_default();
+            (group.0, group.1) = (sequence, u64::try_from(at)?);
+            group.2 = part.part_count;
+            group.3.insert(part.part_index, part.text);
+        }
+        let mut whole: Vec<_> = groups
+            .into_iter()
+            .filter(|(_, (_, _, count, parts))| parts.len() == *count as usize)
+            .map(|((_, obligation), (sequence, at, _, parts))| {
+                let text = parts.into_values().collect();
+                (
+                    sequence,
+                    Echo {
+                        obligation,
+                        text,
+                        at,
+                    },
+                )
+            })
+            .collect();
+        whole.sort_by_key(|(sequence, _)| *sequence);
+        Ok((whole.into_iter().map(|(_, echo)| echo).collect(), last))
+    }
+
+    fn journal(&self) -> anyhow::Result<std::sync::MutexGuard<'_, Connection>> {
+        self.conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("publication journal poisoned"))
     }
 
     /// The binding of the conversation now: its paired human, its key and
@@ -124,10 +264,7 @@ impl Publisher {
     pub(crate) fn answer(&self, selected: &str, state: &State) -> anyhow::Result<Value> {
         let (human, session) = (self.human, self.session);
         let binding = self.binding(state.0.as_deref());
-        let mut conn = self
-            .conn
-            .lock()
-            .map_err(|_| anyhow::anyhow!("publication journal poisoned"))?;
+        let mut conn = self.journal()?;
         match Command::parse(selected)? {
             Command::Status => self.cfg.descriptor(),
             Command::CompletionStatus => Ok(daimon_publication::completion_capability()),
@@ -179,7 +316,7 @@ impl Publisher {
             session: self.session,
             binding,
         };
-        daimon_publication::commit(
+        let receipt = daimon_publication::commit(
             conn,
             &self.cfg,
             request,
@@ -197,7 +334,9 @@ impl Publisher {
                     None => Ok(()),
                 }
             },
-        )
+        )?;
+        self.commits.fetch_add(1, Ordering::Release);
+        Ok(receipt)
     }
 }
 

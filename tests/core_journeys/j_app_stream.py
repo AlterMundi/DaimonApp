@@ -87,6 +87,9 @@ S25. an answer over the 4000 characters: its row keeps its size and says how
      long the whole is, and the whole is read by its event.
 S27. the same asked in the app with this topic selected: exactly the answer,
      before the Gateway shows it, whatever words it repeats.
+S28. what the being sends to other beings (its signed echo, #1829): one row,
+     whole once its parts are, also after a repeat and a restart; it is shown
+     as sent, and the message that waits still waits.
 S26. (only with the earlier release's programs) a store where that column is:
      the earlier entry and the Gateway write and read on, the Gateway exports a
      topic, and this release goes on after them.
@@ -113,6 +116,7 @@ sys.path.insert(0, str(ROOT / 'tests'))
 
 import own_processes
 from harness import run
+import j_publication as publication
 from j_files import BIN, CHAT, THREAD, Rig, kept, wait
 
 HUMAN = 100
@@ -972,6 +976,40 @@ def never_input():
             assert Gateway.counts(db) == g.sources, (Gateway.counts(db), g.sources)
 
 
+def sent_to_others():
+    with Gateway() as g, rig(g, matrix_publication=publication.setup,
+                             publication_socket=lambda root: str(root / 'owner' / 'publication.sock')) as x:
+        publication.serving(x)
+
+        def commit(*parts):
+            for index, text in enumerate(parts):
+                echo = publication.request(index, text, len(parts), parts[0].encode())
+                publication.ok(x, 'matrix publication commit ' + publication.canonical(echo))
+
+        def echoes():
+            return [e['text'] for e in g.mine() if (e['doc'] or {}).get('sent') == 'matrix']
+        direct, tribe = ('Mensaje directo a Noodles\n\nHello',), ('Mensaje a la tribu\n\nThe tide ', 'is at nine.')
+        x.say('Tell them [fixture:hold]')
+        wait('the turn', lambda: any(t['state'] != 'finished' and not t.get('result') for t in x.observe()['turns']))
+        commit(*direct)
+        commit(*tribe)
+        all_of_them = [''.join(direct), ''.join(tribe)]
+        wait('both echoes', lambda: echoes() == all_of_them)
+        items = g.thread()
+        assert [i['text'] for i in items if i.get('sent')] == all_of_them, items
+        assert not any(i.get('spoken') or i.get('turn') for i in items if i.get('sent')), items
+        [asked] = [i for i in items if i['text'].startswith('Tell them')]
+        assert asked['pending'] and asked['receipt'] == 'working', asked
+        x.say('/stop', control={'command': '/stop', 'args': ''})
+        wait('the stop', lambda: any(c['stopped'] for c in x.observe()['conversations']))
+        commit(*direct)
+        x.restart()
+        x.say('/resume', control={'command': '/resume', 'args': ''})
+        x.say('Go on [fixture:reply=After the restart]')
+        wait('the answer', lambda: any(e['text'] == 'After the restart' for e in g.mine()))
+        assert echoes() == all_of_them, echoes()
+
+
 if __name__ == '__main__':
     assert OLD, 'usage: j_app_stream.py <daimon-entry> <daimon-reference-adapter> <telecodex (release)>'
     if len(sys.argv) > 4:
@@ -1003,4 +1041,5 @@ if __name__ == '__main__':
          ('S23 a delivery settled by hand ends the wait of its message', settled_by_hand),
          ('S24 a file of a message and of an answer, read by its event', files_both_ways),
          ('S25 an answer cut in its row is read whole', cut_answer),
-         ('S27 one asked in the app too, exactly, before the Gateway shows it', cut_answer_in_the_app)])
+         ('S27 one asked in the app too, exactly, before the Gateway shows it', cut_answer_in_the_app),
+         ('S28 what the being sends to other beings is there once, as sent', sent_to_others)])

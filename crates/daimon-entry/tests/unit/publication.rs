@@ -109,6 +109,48 @@ fn the_journal_survives_a_restart_and_both_settings_go_together() {
     assert!(ok(configured(None, None)).is_none());
 }
 
+/// Part `index` of `count` of what `obligation` echoes.
+fn part(obligation: char, index: u32, count: u32, text: &str) -> String {
+    let binding = obligation.to_string().repeat(64);
+    let id = uuid_v5(&format!("dm:visibility:{binding}:4102444800000:{index}"));
+    let mut raw: Value = ok(serde_json::from_str(&request(index, text)));
+    (raw["binding_sha256"], raw["publication_id"]) = (binding.into(), id.into());
+    raw["part_count"] = count.into();
+    raw.to_string()
+}
+
+/// The app gets each publication once it is whole, once, and none of before it
+/// was told of them; one that was not written is given again.
+#[test]
+fn the_app_is_told_of_each_echo_once_it_is_whole() {
+    let dir = ok(tempfile::tempdir());
+    let commit = |p: &Publisher, raw: &str| ok(p.answer(&format!("commit {raw}"), &RUNNING));
+    let texts = |e: &mut Echoes| -> Vec<String> {
+        ok(e.news()).into_iter().map(|echo| echo.text).collect()
+    };
+    let p = Arc::new(publisher(dir.path()));
+    commit(&p, &part('a', 0, 1, "Before the app"));
+    commit(&p, &part('b', 0, 2, "To the tribe, "));
+    let mut echoes = ok(Echoes::of(&p));
+    assert!(texts(&mut echoes).is_empty());
+    // Its first part is of before, and it is whole now. The parts come in any order.
+    commit(&p, &part('c', 1, 2, "Noodles"));
+    commit(&p, &part('b', 1, 2, "in two parts"));
+    assert_eq!(texts(&mut echoes), ["To the tribe, in two parts"]);
+    // The app's store was away: the same again, with what came since.
+    commit(&p, &part('c', 0, 2, "To "));
+    let all = ["To the tribe, in two parts", "To Noodles"];
+    assert_eq!(texts(&mut echoes), all);
+    echoes.written();
+    assert!(texts(&mut echoes).is_empty());
+    commit(&p, &part('c', 0, 2, "To "));
+    assert!(texts(&mut echoes).is_empty(), "a repeat is nothing new");
+    // A restart gives them again from the same point: the rows are replays.
+    drop((echoes, p));
+    let p = Arc::new(publisher(dir.path()));
+    assert_eq!(texts(&mut ok(Echoes::of(&p))), all);
+}
+
 // ---- review of #1853: admission decided with the commit -----------------
 
 use daimon_core::Store;

@@ -272,6 +272,8 @@
       // The item under which Gateway presents this same delivery, if it does.
       if (event.source === "core_deliveries" && d.conversation && d.delivery) item.native_item = `newcore:${d.conversation}:${d.delivery}`;
       if (d.console === true) item.console = true;
+      // What the daimon sent to other beings, as its echo says: no answer here.
+      if (d.sent === "matrix") item.sent = true;
       if (TURN_REPLIES.has(event.source)) {
         item.turn_reply = true;
         if (typeof d.item === "string" && d.item) item.result_item = d.item;
