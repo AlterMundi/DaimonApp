@@ -1276,11 +1276,11 @@ impl Staying {
     /// The ids of the notices that the app shows.
     fn notices(&self) -> Vec<String> {
         let conn = rusqlite::Connection::open(self.db.path()).unwrap();
-        let of = "json_extract(details_json,'$.new_core_delivery')";
         let mut read = conn
-            .prepare(&format!(
-                "SELECT {of} FROM audit_log WHERE {of} LIKE 'stays-%' ORDER BY id"
-            ))
+            .prepare(
+                "SELECT substr(item_id, instr(item_id, 'stays-')) FROM interaction_native_messages
+                 WHERE item_id LIKE 'newcore:%:stays-%'",
+            )
             .unwrap();
         let rows = read.query_map([], |r| r.get(0)).unwrap();
         rows.map(Result::unwrap).collect()
@@ -1478,6 +1478,8 @@ async fn a_notice_is_of_the_surface_that_showed_it() {
 #[tokio::test]
 async fn what_waits_for_a_conversation_that_stays_is_told_the_truth() {
     let x = Staying::new().await;
+    // Both chosen before the Stop: one that is held cannot be chosen.
+    let [before, after] = ["before", "after"].map(|text| given_to(&x.app, B, text));
     let sql = rusqlite::Connection::open(x.db.path()).unwrap();
     let target = json!({"scope": "topic", "targets": [{"key": B}]});
     sql.execute(
@@ -1492,12 +1494,10 @@ async fn what_waits_for_a_conversation_that_stays_is_told_the_truth() {
     };
     // It does not stay yet.
     x.driver.say_stays(&[]).unwrap();
-    let before = given_to(&x.app, B, "before");
     routing::dispatch(&x.app, &before, 100).await.unwrap();
     assert_eq!((said("is held for now"), x.waits(B)), (1, 0));
 
     x.driver.say_stays(&[key(B).as_str().to_owned()]).unwrap();
-    let after = given_to(&x.app, B, "after");
     routing::dispatch(&x.app, &after, 100).await.unwrap();
     telegram_ingress::release_waiting_choices(&x.app).await;
     // Each has its own notice.

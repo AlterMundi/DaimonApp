@@ -721,13 +721,14 @@ class Which(unittest.TestCase):
         base, flagged = self.moves.conf, self.host.flagged
         text, stay, only, allow = {'text': {'100:60': 'a decision'}}, {'stay': ['100:60']}, {'only': ['100:61']}, {'allow': []}
         # Only one that the new engine serves is named, whatever else is said of it. Its owner is told of one that cannot open; not of one that sleeps.
-        for off, more, served, trouble in ((True, text, False, True), (True, stay, False, True), (True, only, False, False), (True, {}, False, False), (False, text, False, False),
+        for off, more, served, trouble in ((True, text, False, True), (True, stay, False, True), (True, only, False, False), (True, allow, False, True), (True, {}, False, False), (False, text, False, False),
                                            (True, {}, True, False), (True, stay, True, False), (True, {**only, **allow}, True, False)):
             owners = [['100:60', {'engine': 'new'}]] if served else []
             self.host.flagged = lambda what, *a, owners=owners: [] if what == 'moves' else owners if what == 'owners' else flagged(what, *a)
             with self.subTest(off=off, served=served, **more):
                 self.host.conf['moves'], self.host.off, self.host.troubles, self.host.told = {**base, **more}, off, [], []
                 self.moves = Moves(self.host, open_topic)
+                self.moves.named = {*self.moves.named, *(['100:60'] if 'allow' in more else [])}
                 self.moves.measure = lambda *_: None
                 self.moves.tick()
                 self.assertEqual(['100:61 goes on in 100:60' in t for t in self.host.troubles], [True] if trouble else [])

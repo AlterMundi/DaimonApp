@@ -3392,7 +3392,11 @@ async fn who_asks_a_conversation_that_stays_reads_where_to_send_it() {
     let database = x.fixture._root.path().join("general.sqlite");
     for (consultation, goes_on, says) in [
         ("c-in", true, "It goes on in topic 6: send it there."),
-        ("c-nowhere", false, "Nobody answers for it in another one now."),
+        (
+            "c-nowhere",
+            false,
+            "Nobody answers for it in another one now.",
+        ),
     ] {
         x.app.shared.shutdown.cancel();
         rusqlite::Connection::open(&database)
