@@ -1618,6 +1618,9 @@ fn evidenced(mut incoming: Incoming, evidence: AuthorEvidence, p: &Value) -> Inc
 /// The most a file of an app original may weigh, as a Telegram file.
 const MAX_WEB_FILE: u64 = 20 * 1024 * 1024;
 
+/// How the line begins that tells the model where a picture was marked.
+pub(crate) const MARKED: &str = "[The person marked a point on ";
+
 /// The files an app original brings (`SabioAstra` r4 #1797-3): staged by the
 /// Gateway beside the flag store, kept here under their digest, as a
 /// Telegram file is. The text says which point the person marked on a
@@ -1632,7 +1635,7 @@ fn web_files(config: &Config, p: &Value) -> (Vec<daimon_core::model::Attachment>
             (at("x"), at("y"), at("width"), at("height"))
         {
             said.push(format!(
-                "[The person marked a point on {name}: x={x}, y={y} of its {width} by {height} pixels, from the top-left corner. A mark drawn in the picture itself is part of the picture.]"
+                "{MARKED}{name}: x={x}, y={y} of its {width} by {height} pixels, from the top-left corner. A mark drawn in the picture itself is part of the picture.]"
             ));
         }
         let taken = f["sha256"]

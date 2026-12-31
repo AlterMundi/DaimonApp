@@ -366,7 +366,7 @@ def app_submission(x):
               'old_native_turns': x.native_starts() - x.old_starts}
     assert counts == {'journal_items': 1, 'new_core_originals': 1,
                       'surface': 'web', 'author': {'kind': 'human', 'id': '100'}, 'destination': [x.general, body['id']],
-                      'gateway_deliveries': 1, 'receipt_native': True, 'shown_in_app': 1, 'telegram_posts': 0,
+                      'gateway_deliveries': 1, 'receipt_native': True, 'shown_in_app': 1, 'telegram_posts': 2,  # what was asked and its answer: j_copies.py
                       'harness_read': 1, 'old_native_turns': 0}, counts
     report('W DaimonApp submission answered in the app through the Gateway', counts)
 
@@ -558,7 +558,7 @@ def voice(x):
               'telegram_posts': len(x.posts(answer)),
               'old_native_turns': x.native_starts() - x.old_starts}
     assert counts == {'journal_items': 1, 'voice': True, 'transcript_journaled': True, 'new_core_originals': 1,
-                      'surface': 'web', 'author': {'kind': 'human', 'id': '100'}, 'old_phase': 'journaled', 'shown_in_app': 1, 'telegram_posts': 0,
+                      'surface': 'web', 'author': {'kind': 'human', 'id': '100'}, 'old_phase': 'journaled', 'shown_in_app': 1, 'telegram_posts': 2,
                       'old_native_turns': 0}, counts
     report('V voice capture transcribed, journaled once and answered in the app', counts)
 

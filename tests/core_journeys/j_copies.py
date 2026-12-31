@@ -1,0 +1,357 @@
+#!/usr/bin/env python3
+"""What the paired person writes in DaimonApp, and its answer, in the Telegram
+topic of the conversation too: the production entry and its relay, a fake Bot
+API, and the app's own side read from the flag store the Gateway shares.
+
+E1. written in the app while it shows another conversation's window, with this
+    one chosen: the message is once in this topic, silent, under who wrote it
+    and from which client; the answer is there whole and formatted, under it,
+    and the app has its own. Nothing goes to the other window's topic, the
+    conversation got one message, a restart sends nothing again, and what is
+    written in the topic is not copied there.
+E2. files, both ways.
+E3. what a worker's end opens, and a step of the goal, answered in the app
+    where the person wrote last, are in the topic too.
+E4. nothing private, of somebody else, or said while a turn runs; an answer
+    that the topic gets as its own is there once.
+E5. a rate limit at the person's message: it is there before its answer.
+E6. the entry is killed once Telegram has a copy and before that is kept; the
+    answer to a copy is lost; a copy is refused: none is sent again, the rest
+    goes on, and the turn ends as if nothing had happened.
+E7. the first start copies no history; after a release that knows nothing of
+    copies served for a while, neither what was copied nor what was missed is
+    sent.
+E8. what the core says of a copied message (no quota) is in the topic too; an
+    answer to a command of the app is not.
+E9. the person answers a copy in Telegram: the words of that one are told.
+
+usage: j_copies.py <daimon-entry> <daimon-reference-adapter>
+(daimon-engine-flag is taken from beside daimon-entry)
+"""
+import contextlib
+import hashlib
+import json
+import sqlite3
+import time
+
+import j_files
+from harness import run
+from j_files import CHAT, kept, wait
+
+WINDOW = f'{CHAT}:1'   # the conversation whose window the app shows
+
+
+def identity(root):
+    path = root / 'human.json'
+    path.write_text(json.dumps({'name': 'Person', 'identifiers': [
+        {'client': c, 'id': '100'} for c in ('telegram', 'web')]}))
+    path.chmod(0o600)
+    return str(path)
+
+
+class Rig(j_files.Rig):
+    def __init__(self, **config):
+        super().__init__(human_identity=identity, **config)
+        self.asked = 0
+
+    def app(self, text, client=('daimonapp', 'phone'), files=(), author='100', chosen=True, **more):
+        """The person writes in the app with this conversation chosen, or in
+        its own window."""
+        self.asked += 1
+        key, given = f'app-{self.asked}', []
+        for name, media_type, body in files:
+            sha = hashlib.sha256(body).hexdigest()
+            kept_at = self.root / 'flag.sqlite.files'
+            kept_at.mkdir(mode=0o700, exist_ok=True)
+            (kept_at / sha).write_bytes(body)
+            (kept_at / sha).chmod(0o600)
+            given.append({'name': name, 'media_type': media_type, 'sha256': sha})
+        said = {'text': text, 'author': author, 'files': given, 'client': dict(zip(('surface', 'device'), client)),
+                'return': {'surface': 'web', 'conversation': WINDOW if chosen else self.key, 'message': key}, **more}
+        if chosen:
+            self.flag('admit', self.key, 'old', 'session_request', 'return', f'instruction:{key}', json.dumps({'instruction': key, **said}))
+        else:
+            self.flag('admit', self.key, 'old', 'web', 'human', 'web:' + key, json.dumps({'client_id': key, **said}))
+
+    def chat(self):
+        """What the topic shows, in its order: words, or the name of a file."""
+        with self.bot.lock:
+            return [m['file'][0] if 'file' in m else m['text'] for m in self.bot.sent]
+
+    def in_app(self):
+        """The answers the app was given, and for which window."""
+        with contextlib.closing(sqlite3.connect(self.root / 'flag.sqlite', timeout=10)) as db:
+            return db.execute('SELECT destination, coalesce(file_name, text) FROM gateway_answers ORDER BY rowid').fetchall()
+
+    def humans(self):
+        return [o for o in self.observe()['originals'] if o['author']['kind'] == 'human']
+
+    def settled(self, *shown):
+        wait(f'{shown} in the topic', lambda: self.chat() == list(shown) or None, 30) if shown else None
+        time.sleep(1.5)
+        kept(self)
+        assert self.chat() == list(shown), self.chat()
+
+
+def shown_once():
+    with Rig() as x:
+        x.app('How is it? [fixture:reply=**All** well]')
+        copy = 'Person · DaimonApp (teléfono)\nHow is it? [fixture:reply=All well]'
+        x.settled(copy, 'All well')
+        first, second = x.bot.sent
+        assert first['x_html'].startswith('<b>Person · DaimonApp (teléfono)</b>\n') and second['x_html'] == '<b>All</b> well', x.bot.sent
+        for m in (first, second):
+            assert (m['chat_id'], m['message_thread_id'], m['disable_notification']) == (CHAT, x.thread, True), m
+        assert second['reply_parameters']['message_id'] == first['message_id'] and 'reply_parameters' not in first, second
+        assert x.in_app() == [(WINDOW, '**All** well')], x.in_app()
+        [o] = x.humans()
+        assert o['answers'] == 1 and o['outcome'] == 'settled', o
+        assert all(d['destination']['surface'] == 'web' for d in x.observe()['deliveries']), 'a copy is in the core'
+        x.app('And here? [fixture:reply=Too]', client=('daimonapp-web', 'desktop'), chosen=False)
+        more = ['Person · DaimonApp web (computadora)\nAnd here? [fixture:reply=Too]', 'Too']
+        x.settled(copy, 'All well', *more)
+        asked = x.say('From Telegram [fixture:reply=Mine]')
+        x.settled(copy, 'All well', *more, 'Mine')
+        mine = x.bot.sent[-1]
+        assert mine['reply_parameters']['message_id'] == asked and not mine.get('disable_notification'), mine
+        x.restart()
+        x.app('Still there? [fixture:reply=Yes]', client=())
+        x.settled(copy, 'All well', *more, 'Mine', 'Person · DaimonApp\nStill there? [fixture:reply=Yes]', 'Yes')
+        assert len(x.humans()) == 4, x.humans()
+        long = 'palabra ' * 700 + 'the end'
+        x.app(f'Long [fixture:reply={long}]')
+        wait('the end of it', lambda: x.texts('the end') and x.texts('the end')[-1].endswith('the end') and len(x.chat()) >= 10, 30)
+        x.settled(*x.chat())
+        with x.bot.lock:
+            words = ''.join(m['text'] for m in x.bot.sent[7:])
+        assert words.count('palabra') == 1400 and words.count('Person · ') == 1, words[:80]
+
+
+def files():
+    with Rig() as x:
+        x.app('Look [fixture:file=out.glb]', files=[('in.png', 'image/png', b'a picture'), ('notes ñ.txt', 'text/plain', b'words')])
+        head = 'Person · DaimonApp (teléfono)\nLook [fixture:file=out.glb]'
+        wait('all of it', lambda: 'out.glb' in x.chat())
+        got = x.chat()
+        x.settled(*got)
+        assert got[:3] == [head, 'in.png', 'notes ñ.txt'] and got[-1] == 'out.glb', got
+        sent = {m['file'][0]: (m['x_method'], m['file'][2], m['disable_notification'], m['reply_parameters']['message_id'])
+                for m in x.bot.sent if 'file' in m}
+        first = x.bot.sent[0]['message_id']
+        assert sent == {'in.png': ('sendPhoto', b'a picture', True, first), 'notes ñ.txt': ('sendDocument', b'words', True, first),
+                        'out.glb': ('sendDocument', b'out.glb', True, first)}, sent
+        # Telegram does not take one as a picture: it goes as a document.
+        x.bot.refuse_when = lambda method, body: 400 if method == 'sendPhoto' else None
+        x.app('', files=[('odd.png', 'image/png', b'odd')])
+        wait('the document', lambda: 'odd.png' in x.chat())
+        [odd] = [m for m in x.bot.sent if m.get('file', ('',))[0] == 'odd.png']
+        assert odd['x_method'] == 'sendDocument', odd
+
+
+def opened_by_others():
+    with Rig() as x:
+        done = x.root / 'Build.done'
+        x.app(f'Build it [fixture:worker=Build|{done},reply=It goes on behind]')
+        wait('the first answer', lambda: len(x.in_app()) == 1)
+        done.write_text('built')
+        wait('the turn of its end', lambda: len([t for t in x.observe()['turns'] if t['state'] == 'finished']) == 2, 30)
+        wait('both answers', lambda: len(x.in_app()) >= 2)
+        app = [text for _, text in x.in_app()]
+        x.settled(x.chat()[0], *app)
+        turns = {t['id']: t for t in x.observe()['turns']}
+        people = {o['id'] for o in x.humans()}
+        last = [d for d in x.observe()['deliveries'] if d['kind'] == 'answer'][-1]
+        assert not set(turns[last['turn']]['originals']) & people, 'the person asked for that one'
+    with Rig() as x:
+        x.app('Start [fixture:goal=Draft it,finish_after=2,reply=Begun]')
+        wait('its steps', lambda: len([t for t in x.observe()['turns'] if t.get('continuation') and t['state'] == 'finished']) >= 2, 40)
+        time.sleep(1)
+        app = [text for _, text in x.in_app()]
+        # What the daimon changed of its goal is shown: in the turn of what they
+        # wrote, and in one that no person began.
+        assert [t for t in app if t.startswith('The session ')] == [
+            'The session set the goal (revision 1). Objective: Draft it', 'The session cleared the goal (revision 2). Objective: Draft it'], app
+        assert len(app) == 5, app
+        x.settled(x.chat()[0], *app)
+    with Rig() as x:
+        # From Telegram it is there already, once, and not of a copy.
+        x.say('Start [fixture:goal=Draft it,finish_after=1,reply=Begun]')
+        wait('it is over', lambda: any('cleared the goal' in t for t in x.chat()), 40)
+        time.sleep(1.5)
+        assert [t.split(' (')[0] for t in x.chat() if t.startswith('The session ')] == [
+            'The session set the goal', 'The session cleared the goal'], x.chat()
+        assert x.in_app() == [], x.in_app()
+
+
+def kept_apart():
+    with Rig() as x:
+        # Each has a turn of its own: written together, they would be one.
+        def settled(n):
+            wait(f'{n} are answered', lambda: len([o for o in x.humans() if o['outcome'] == 'settled']) == n, 40)
+        x.app('Not mine [fixture:reply=For another]', author='200')
+        settled(1)
+        x.app('In private [fixture:reply=Open words,private=100]')
+        settled(2)
+        wait('the last of it', lambda: 'Open words' in x.chat())
+        time.sleep(1.5)
+        got = x.chat()
+        assert not any('For another' in t or 'Not mine' in t for t in got), got
+        # The core keeps what is for one person alone from both; that a copy of
+        # it is refused too is a unit test (daimon-entry, `copies`).
+        assert not any('Private note' in t for t in (*got, *(t for _, t in x.in_app()))), (got, x.in_app())
+    # An adapter that tells each text as it is written, as every real one does.
+    words = {'program': str(j_files.pathlib.Path(j_files.ADAPTER).resolve()), 'profile': 'words', 'args': []}
+    with Rig(adapter=words) as x:
+        x.app('Slow [fixture:texts=First.+Then.+Last.,every=300,linger=300]')
+        wait('the last of it', lambda: 'Last.' in x.chat())
+        time.sleep(1.5)
+        # The app has each of these; the first two were said on the way.
+        assert [t for _, t in x.in_app()] == ['First.', 'Then.', 'Last.'], x.in_app()
+        assert len(x.chat()) == 2 and x.chat()[1] == 'Last.', x.chat()
+    # A message of each client while the other's is worked on. The core gives a
+    # turn one destination (j03_steer.py), so there are two turns; were they
+    # one, its answer would be in both places. Either way the topic has each
+    # answer once: its own is not copied to it.
+    for first in ('telegram', 'app'):
+        with Rig() as x:
+            ways = [x.say, x.app] if first == 'telegram' else [x.app, x.say]
+            ways[0]('Go [fixture:slow=2000,reply=For both]')
+            wait('it works', lambda: any(o['receipts'].get('incorporation') for o in x.humans()))
+            ways[1]('Meanwhile')
+            wait('both have it', lambda: len(x.humans()) == 2 and all(o['outcome'] == 'settled' for o in x.humans()), 40)
+            answers = {d['text'] for d in x.observe()['deliveries'] if d['kind'] == 'answer'}
+            wait('the topic has them', lambda: answers <= set(x.chat()))
+            time.sleep(1.5)
+            assert any(t.startswith('For both') for t in answers), answers
+            shown = [t for t in x.chat() if not t.startswith('Person · ')]
+            assert sorted(shown) == sorted(answers), (first, shown, answers)
+            assert len(x.chat()) == len(shown) + 1, (first, x.chat())
+
+
+def before_its_answer():
+    with Rig() as x:
+        x.bot.limit_when = lambda method, body: 'Asked' in body.get('text', '')
+        x.bot.retry_after = 3
+        x.app('Asked [fixture:reply=Answered]')
+        wait('the answer in the app', lambda: x.in_app())
+        assert x.chat() == [], x.chat()
+        x.settled('Person · DaimonApp (teléfono)\nAsked [fixture:reply=Answered]', 'Answered')
+
+
+def never_twice():
+    head = 'Person · DaimonApp (teléfono)\n'
+    for case in ('killed', 'lost', 'refused'):
+        for at in ('words', 'answer'):
+            with Rig() as x:
+                needle = 'Asked' if at == 'words' else 'Answered'
+                mine = lambda body: body.get('text', '').startswith(head) == (at == 'words') and needle in body.get('text', '')
+
+                def reached(body):
+                    if not mine(body):
+                        return False
+                    if case == 'killed':
+                        x.entry.kill()
+                    return True
+                if case == 'refused':
+                    x.bot.refuse_when = lambda method, body: 403 if method == 'sendMessage' and mine(body) else None
+                else:
+                    x.bot.drop_when = reached
+                x.app('Asked [fixture:reply=Answered]')
+                if case == 'killed':
+                    x.entry.wait(20)
+                    x.start()
+                want = [head + 'Asked [fixture:reply=Answered]', 'Answered']
+                if case == 'refused':
+                    want.pop(0 if at == 'words' else 1)
+                wait('the answer in the app', lambda: x.in_app(), 30)
+                x.settled(*want)
+                tries = [w for w in x.bot.writes if w['x_method'] == 'sendMessage' and mine(w)]
+                assert len(tries) == 1, (case, at, tries)
+                [o] = x.humans()
+                assert o['outcome'] == 'settled', (case, at, o)
+
+
+def again_after(x, other):
+    """The entry ends, and a release that knows nothing of copies serves for a
+    while: its process is the one that the ready file names."""
+    x.entry.kill()
+    x.entry.wait(10)
+    copies = x.root / 'entry' / 'copies.json'
+    mine = copies.read_bytes()
+    x.start()
+    other()
+    x.entry.kill()
+    x.entry.wait(10)
+    before = (x.root / 'ready.json').read_text()
+    copies.write_bytes(mine)
+    with open(x.root / 'entry.log', 'ab') as log:
+        x.entry = j_files.child([str(j_files.BIN / 'daimon-entry'), str(x.root / 'entry.json')], stdout=log, stderr=log)
+    x.procs.append(x.entry)
+    ready = x.root / 'ready.json'
+    wait('the entry again', lambda: ready.read_text().strip() and ready.read_text() != before)
+    x.status = 'http://' + json.loads(ready.read_text())['status']
+
+
+def from_here_on():
+    with Rig() as x:
+        x.app('One [fixture:reply=First]')
+        wait('its answer', lambda: 'First' in x.chat())
+        # A start with no record of copies: as the first one on a history.
+        x.entry.kill()
+        x.entry.wait(10)
+        (x.root / 'entry' / 'copies.json').unlink()
+        x.start()
+        time.sleep(2)
+        assert len(x.chat()) == 2, x.chat()
+
+        def other():
+            for n in range(5):
+                x.app(f'Missed {n} [fixture:reply=Old {n}]')
+                wait('its answer', lambda: f'Old {n}' in x.chat(), 40)
+            with x.bot.lock:
+                x.bot.sent.clear()   # that release showed none of them
+        again_after(x, other)
+        time.sleep(2)
+        assert x.chat() == [], x.chat()
+        x.app('Two [fixture:reply=Second]')
+        x.settled('Person · DaimonApp (teléfono)\nTwo [fixture:reply=Second]', 'Second')
+        size = (x.root / 'entry' / 'copies.json').stat().st_size
+        assert size < 1000, size
+
+
+def notices():
+    with Rig() as x:
+        x.app('Needs quota [fixture:quota_once]')
+        wait('it is told', lambda: len(x.chat()) >= 2, 30)
+        told = [d['text'] for d in x.observe()['deliveries'] if d['kind'] == 'notice']
+        assert told and told[0] in [m.get('text') for m in x.bot.sent], (told, x.chat())
+        got = x.chat()
+        x.app('/status', chosen=False)
+        wait('the app has it', lambda: any('Status of' in text for _, text in x.in_app()))
+        time.sleep(1.5)
+        assert not any('Status of' in t or '/status' in t for t in x.chat()), (got, x.chat())
+
+
+def answered_in_telegram():
+    with Rig() as x:
+        x.app('Red or blue? [fixture:reply=Blue]')
+        wait('the answer', lambda: 'Blue' in x.chat())
+        answer = x.bot.sent[-1]
+        x.say('Why that one? [fixture:reply=Because]', reply_to_message={
+            'message_id': answer['message_id'], 'from': {'id': 7, 'is_bot': True}, 'text': answer['text']})
+        wait('its answer', lambda: 'Because' in x.chat())
+        [o] = [o for o in x.humans() if 'Why that one?' in o['text']]
+        assert o['kind'] == {'kind': 'quoted_reply', 'quoted': 'Blue'}, o['kind']
+        assert o['surface'] == 'telegram' and len(x.humans()) == 2, x.humans()
+
+
+if __name__ == '__main__':
+    run([('E1 what is written in the app and its answer are once in the topic, with who and from where', shown_once),
+         ('E2 its files too, both ways', files),
+         ('E3 an answer that nobody asked for in the app is in the topic as well', opened_by_others),
+         ('E4 nothing private, of another person or unfinished is copied, nor what the topic has', kept_apart),
+         ('E5 a message is there before its answer, also after a rate limit', before_its_answer),
+         ('E6 a copy that may be there is never sent again, and holds nothing', never_twice),
+         ('E7 no history is copied, nor what another release left behind', from_here_on),
+         ('E8 what the core says of a copied message is there, and no answer to a command', notices),
+         ('E9 a copy is answered in Telegram as any other message', answered_in_telegram)])

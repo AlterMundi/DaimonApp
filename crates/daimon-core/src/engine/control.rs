@@ -3386,6 +3386,23 @@ impl Core {
         &first.unwrap_or(d).text
     }
 
+    /// Every original, as recorded.
+    pub fn originals(&self) -> impl Iterator<Item = &Original> {
+        self.state.originals.values()
+    }
+
+    /// Every delivery, as recorded.
+    pub fn deliveries(&self) -> impl Iterator<Item = &Delivery> {
+        self.state.deliveries.values()
+    }
+
+    /// Whether a turn has not ended: what it said may still prove to be its
+    /// answer.
+    #[must_use]
+    pub fn turn_goes_on(&self, turn: &TurnId) -> bool {
+        self.state.turns.get(turn).is_some_and(Turn::is_live)
+    }
+
     /// What the parts before this one say of the text it goes on with: a
     /// surface that shows the format needs to know what the cut left open.
     /// Empty for a first part, and for one whose text begins with it.

@@ -2571,6 +2571,43 @@ edits.
 
 Journey: `tests/core_journeys/j_progress.py`, P20 and P21.
 
+### What is written in the app, in Telegram too
+
+A person with more than one client sees the whole conversation in each. What is
+written in Telegram and its answer reach the app by `app_stream`. The other way
+is `crates/daimon-entry/src/copies.rs`: what the paired person writes in the app
+to this conversation, and what is answered there, is once in its Telegram topic,
+under who wrote it and from which client, as the door recorded it. The answer is
+under that message.
+
+- **What.** The message and its files; the final answer and its files; the
+  core's own notices about either, and about the conversation itself (its goal, a
+  Stop), which the core says only where a person wrote last. An answer is copied
+  by where it went, so one that a worker's end opened is too. Not a text written
+  on the way to an answer, nothing for one person
+  alone, nothing of somebody else, no answer to a command, and nothing that this
+  topic already got as its own. Of a recording, its words.
+- **A copy is no record of the core.** It is no original, no delivery and no
+  obligation: it starts, answers and closes nothing, and no turn waits for it.
+- **Where.** The topic of the conversation that owns the turn, whichever window
+  of the app it was written in.
+- **How.** By the send loop, as an answer: the same format, pacing, budget and
+  rate limit, without a sound. A message goes before what answers it.
+- **Once.** `copies.json`, in the entry's directory, has the id of each one owed
+  and marks it before the write. A restart, or an answer that was lost, counts as
+  sent. Only what is proven not sent is owed, for a day.
+- **From here on.** The first start copies no history. After a release that knows
+  nothing of this served, it begins again from there: what was copied is not sent
+  again, and what was missed is not told late. An earlier release does not read
+  the file, so a way back needs nothing.
+- **Kept.** Ids only, 256 at most. The bytes of a file stay where they were.
+
+When Telegram deliveries go through the shared outbox (#2151), these go with
+them: they are one more thing for that change to take over.
+
+Journeys: `tests/core_journeys/j_copies.py`, X of `j_rewrite_entry.py`, and J22
+of `tests/core_routes/journeys.py`.
+
 ## Requests across engines (`src/ledger.rs`)
 
 - **Old asks new** (the Integradora asks #Rewrite): the old engine registers

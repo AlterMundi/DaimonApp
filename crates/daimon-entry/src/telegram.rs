@@ -65,6 +65,7 @@ use daimon_core::{Core, CoreError};
 use daimon_engine_flag::{BotBudget, ConversationKey, Engine, FlagStore};
 use serde_json::{Value, json};
 
+use crate::copies::Copies;
 use crate::http::{self, Sent};
 use crate::settings::{Icon, Outcome, Rename, Settings};
 use crate::{Config, Flag, call, now, record};
@@ -394,7 +395,13 @@ fn shown_operation(id: &OriginalId) -> String {
 
 /// The send loop: woken by every core change.
 #[allow(clippy::too_many_lines)]
-pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, settings: &Settings) {
+pub(crate) fn run(
+    handle: &HostHandle,
+    config: &Config,
+    flag: &Flag,
+    settings: &Settings,
+    mut copies: Copies,
+) {
     let Some((wake, cursor, owed)) = call(handle, |core, _| {
         (
             core.wake(),
@@ -434,6 +441,24 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, settings: &
             }
             None => return,
         }
+        if !copies.look(handle, config) {
+            return;
+        }
+        // What the person wrote in the app, before any answer.
+        let mut wait = false;
+        while !wait && copies.owes(true) {
+            wait = !copy(
+                handle,
+                config,
+                &mut copies,
+                &mut Sender {
+                    pace: &mut pace,
+                    account: &mut account,
+                    format: &mut format,
+                    as_document: &mut as_document,
+                },
+            );
+        }
         // A text that may still prove to be the answer waits for that, and one
         // whose message is on its way for its id.
         let (early, pending): (Vec<_>, Vec<_>) = call(handle, |core, now| {
@@ -443,7 +468,7 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, settings: &
         .unwrap_or_default();
         let mut pending = pending;
         pending.retain(|d| !opening.as_ref().is_some_and(|o| o.holds(d)));
-        let mut held = false;
+        let mut held = wait;
         let mut together: BTreeSet<DeliveryId> = BTreeSet::new();
         let replies_owed = (pending.iter()).any(|d| d.progress.is_none() || !edits.wait());
         for d in pending {
@@ -486,48 +511,28 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, settings: &
                 }
                 None => return,
             }
-            let mut misread = false;
-            let sent = if let Some(file) = &d.file {
-                let document = as_document.contains(&d.id);
-                let Some(sent) = send_file(handle, config, &d, file, document) else {
-                    // Refused as what it is, which proves it unpublished: owed
-                    // again, first, as a document; that POST asks the
-                    // pacing and the bot's budget like any other (review of
-                    // #1777, round 2).
-                    // Held until recorded (review of #1777, round 4): a
-                    // failed record is retried alone, the file is not
-                    // posted again for it.
-                    as_document.insert(d.id.clone());
-                    reports.hold(Known::Unsent(d.id.clone()));
-                    if record(handle, &mut reports).is_none() {
-                        return;
-                    }
-                    held = true;
-                    break;
-                };
-                sent
-            } else {
-                let mut body = address(&d);
-                match spoken(handle, &d) {
-                    Some(before) => format.put(&mut body, &before, &d.text),
-                    None => body["text"] = json!(d.text),
+            let Some((sent, misread)) = write(
+                handle,
+                config,
+                &d,
+                spoken(handle, &d).as_deref(),
+                &mut format,
+                as_document.contains(&d.id),
+            ) else {
+                // Refused as what it is, which proves it unpublished: owed
+                // again, first, as a document; that POST asks the
+                // pacing and the bot's budget like any other (review of
+                // #1777, round 2).
+                // Held until recorded (review of #1777, round 4): a
+                // failed record is retried alone, the file is not
+                // posted again for it.
+                as_document.insert(d.id.clone());
+                reports.hold(Known::Unsent(d.id.clone()));
+                if record(handle, &mut reports).is_none() {
+                    return;
                 }
-                if d.quiet {
-                    body["disable_notification"] = json!(true);
-                }
-                if let Some(buttons) = buttons(handle, config, &d) {
-                    body["reply_markup"] = buttons;
-                }
-                let bytes = body.to_string();
-                let sent = post(
-                    config,
-                    "sendMessage",
-                    "application/json",
-                    bytes.as_bytes(),
-                    TEXT_WAIT,
-                );
-                misread = format.is_refused(&body, &d.text, &sent);
-                sent
+                held = true;
+                break;
             };
             limit(&mut account, &sent);
             as_document.remove(&d.id);
@@ -556,6 +561,22 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, settings: &
                 held = true;
                 break;
             }
+        }
+        // The rest of the app's: one at a time, so an answer of this topic
+        // that comes meanwhile goes before it.
+        if !replies_owed && !held && copies.owes(false) {
+            copy(
+                handle,
+                config,
+                &mut copies,
+                &mut Sender {
+                    pace: &mut pace,
+                    account: &mut account,
+                    format: &mut format,
+                    as_document: &mut as_document,
+                },
+            );
+            held = copies.owes(false);
         }
         // A created topic whose owner is not recorded yet: only the record
         // is retried (nothing is written to Telegram).
@@ -1714,6 +1735,83 @@ fn buttons(handle: &HostHandle, config: &Config, d: &Delivery) -> Option<Value> 
     })?
 }
 
+/// What a write of the loop needs beside the text.
+struct Sender<'a> {
+    pace: &'a mut Pace,
+    account: &'a mut Account,
+    format: &'a mut Format,
+    as_document: &'a mut BTreeSet<DeliveryId>,
+}
+
+/// One POST of a delivery, its text rendered from `before` on (as it is with
+/// none) or its file. With it, whether its format was refused; `None` where
+/// the file is refused as what it is.
+fn write(
+    handle: &HostHandle,
+    config: &Config,
+    d: &Delivery,
+    before: Option<&str>,
+    format: &mut Format,
+    document: bool,
+) -> Option<(Sent, bool)> {
+    if let Some(file) = &d.file {
+        return send_file(handle, config, d, file, document).map(|sent| (sent, false));
+    }
+    let mut body = address(d);
+    match before {
+        Some(before) => format.put(&mut body, before, &d.text),
+        None => body["text"] = json!(d.text),
+    }
+    if let Some(buttons) = buttons(handle, config, d) {
+        body["reply_markup"] = buttons;
+    }
+    let bytes = body.to_string();
+    let sent = post(
+        config,
+        "sendMessage",
+        "application/json",
+        bytes.as_bytes(),
+        TEXT_WAIT,
+    );
+    let misread = format.is_refused(&body, &d.text, &sent);
+    Some((sent, misread))
+}
+
+/// Writes the next message of what is copied from the app, as any reply is
+/// written ([`crate::copies`]). False when it waits.
+fn copy(handle: &HostHandle, config: &Config, copies: &mut Copies, by: &mut Sender<'_>) -> bool {
+    if by.account.held().is_some() || !by.pace.reply() || !by.account.write(false) {
+        return false;
+    }
+    let Some(next) = copies.next(handle, config) else {
+        return !copies.owes(false);
+    };
+    let d = next.delivery;
+    let document = by.as_document.contains(&d.id);
+    // What is read back by its words when a person answers it, as it is.
+    let raw = crate::pending::view(&d.text).is_some();
+    let before = (!raw).then_some(next.before.as_str());
+    let Some((sent, misread)) = write(handle, config, &d, before, by.format, document) else {
+        by.as_document.insert(d.id);
+        copies.unsent();
+        return false;
+    };
+    limit(by.account, &sent);
+    if misread || matches!(sent, Sent::Refused | Sent::Answered { status: 429, .. }) {
+        copies.unsent();
+        return false;
+    }
+    if !matches!(sent, Sent::Answered { status: 200, .. }) {
+        eprintln!(
+            "daimon-entry: {} is not known to be in Telegram; it is not sent again",
+            d.id.0
+        );
+    }
+    by.as_document.remove(&d.id);
+    copies.sent(new_message(&sent), next.last);
+    true
+}
+
 /// What a text goes on from, to show its format. `None` for what is read back
 /// by its words when a person answers it (`/pending`, `/status`): as it is.
 fn spoken(handle: &HostHandle, d: &Delivery) -> Option<String> {
@@ -1725,7 +1823,11 @@ fn spoken(handle: &HostHandle, d: &Delivery) -> Option<String> {
 
 /// Where a delivery goes, as the Bot API names it.
 fn address(d: &Delivery) -> Value {
-    place(&d.destination)
+    let mut body = place(&d.destination);
+    if d.quiet {
+        body["disable_notification"] = json!(true);
+    }
+    body
 }
 
 fn place(to: &ReturnAddress) -> Value {
@@ -1766,8 +1868,7 @@ fn send_file(
     file: &TurnFile,
     document: bool,
 ) -> Option<Sent> {
-    let digest = file.digest.clone();
-    let Some(Ok(Some(bytes))) = call(handle, move |core, _| core.file(&digest)) else {
+    let Some(bytes) = crate::copies::bytes(handle, config, &file.digest) else {
         eprintln!("daimon-entry: the bytes of {} are not here", d.id.0);
         return Some(Sent::Unacknowledged);
     };
@@ -2018,6 +2119,7 @@ pub(crate) mod writer_tests {
                 .unwrap_or_else(|e| panic!("{e}"));
             crate::prepare(&mut core, &config, None).unwrap_or_else(|e| panic!("{e}"));
             setup(&mut core);
+            let copies = crate::copies::Copies::open(&config, core.sequence());
             let stop = Arc::new(AtomicBool::new(false));
             let (tx, rx) = std::sync::mpsc::channel();
             {
@@ -2051,7 +2153,7 @@ pub(crate) mod writer_tests {
                 std::thread::Builder::new()
                     .name(name.into())
                     .spawn(move || match config.telegram {
-                        Some(_) => super::run(&handle, &config, &flag, &settings),
+                        Some(_) => super::run(&handle, &config, &flag, &settings, copies),
                         None => crate::app_home::run(&handle, &config, &flag, &settings),
                     })
                     .unwrap_or_else(|e| panic!("{e}"));
