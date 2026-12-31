@@ -51,11 +51,12 @@
 //!   confirmations and the list are served throughout. Only the cutover id
 //!   that placed it changes or lifts it (#1829 rollback).
 //! - **Seen in the app.** With `app_stream` set too, the stream's writer is
-//!   given each publication whose parts are all committed ([`Echoes`]), from
-//!   the first start that has both settings on: where that was is kept in the
-//!   journal, so what was published before never comes as something new.
+//!   given each publication whose parts are all committed ([`Echoes`]). A part
+//!   is owed to the app from its own commit, in the same transaction, until the
+//!   app has its row: nothing owed is retired, and what was committed without
+//!   the app never comes as something new.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -96,53 +97,64 @@ pub(crate) struct Echo {
     pub text: String,
     /// When its last part was committed (ms).
     pub at: u64,
+    /// The parts of the journal it is made of.
+    pub parts: Vec<i64>,
 }
 
-/// The publications that the app was not told of yet.
+/// The publications that the app does not have yet.
 pub(crate) struct Echoes {
     publisher: Arc<Publisher>,
-    /// The last sequence told.
-    after: i64,
-    /// The commits looked at.
+    /// The commits up to which nothing is left to write.
     seen: Option<u64>,
-    /// What both are once the ones given are written.
-    given: Option<(i64, u64)>,
+    /// Those of the last read, if it was good.
+    read: Option<u64>,
+    /// Publications whose parts disagree, told once.
+    broken: BTreeSet<String>,
 }
 
 impl Echoes {
-    /// From where the journal says; the first time, from here.
+    /// From now on what is committed is owed to the app.
     pub(crate) fn of(publisher: &Arc<Publisher>) -> Result<Self, String> {
-        let after = publisher
-            .told_from()
-            .map_err(|e| format!("matrix_publication: where the app is told from: {e}"))?;
+        publisher
+            .owes()
+            .map_err(|e| format!("matrix_publication: what the app is owed: {e}"))?;
         Ok(Self {
             publisher: publisher.clone(),
-            after,
             seen: None,
-            given: None,
+            read: None,
+            broken: BTreeSet::new(),
         })
     }
 
-    /// Those that are whole and new, in the order they were completed.
+    /// Those that are whole and owed, in the order they were completed.
     /// Given again until [`Self::written`].
     pub(crate) fn news(&mut self) -> anyhow::Result<Vec<Echo>> {
+        self.read = None;
         let commits = self.publisher.commits.load(Ordering::Acquire);
         if self.seen == Some(commits) {
             return Ok(Vec::new());
         }
-        let (echoes, last) = self.publisher.since(self.after)?;
-        self.given = Some((last, commits));
+        let (echoes, broken) = self.publisher.owed()?;
+        for obligation in broken {
+            if self.broken.insert(obligation.clone()) {
+                eprintln!(
+                    "daimon-entry: app_stream: the parts of the publication {obligation} disagree on how many they are; it is not shown"
+                );
+            }
+        }
+        self.read = Some(commits);
         if echoes.is_empty() {
-            self.written();
+            self.seen = self.read;
         }
         Ok(echoes)
     }
 
-    /// The app has what was given.
-    pub(crate) fn written(&mut self) {
-        if let Some((after, seen)) = self.given.take() {
-            (self.after, self.seen) = (after, Some(seen));
-        }
+    /// The app has `echoes`, of the last ones given. What it does not have
+    /// stays owed.
+    pub(crate) fn written(&mut self, echoes: &[&Echo]) -> anyhow::Result<()> {
+        self.publisher.told(echoes)?;
+        self.seen = self.read.take().or(self.seen);
+        Ok(())
     }
 }
 
@@ -176,70 +188,86 @@ impl Publisher {
         })
     }
 
-    /// The last sequence before the app was first told of publications.
-    fn told_from(&self) -> anyhow::Result<i64> {
-        let conn = self.journal()?;
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS app_stream_from(
-             entry_session INTEGER PRIMARY KEY REFERENCES sessions(id),sequence INTEGER NOT NULL);",
+    /// What this connection commits from now on is owed to the app, with the
+    /// commit itself.
+    fn owes(&self) -> anyhow::Result<()> {
+        // A release that does not know of what is owed may have retired some.
+        self.journal()?.execute_batch(
+            "DELETE FROM conversation_matrix_publication_owed WHERE sequence NOT IN (
+             SELECT sequence FROM conversation_matrix_publications);
+             CREATE TEMP TRIGGER IF NOT EXISTS owed_to_the_app
+             AFTER INSERT ON main.conversation_matrix_publications BEGIN
+             INSERT INTO conversation_matrix_publication_owed VALUES(NEW.sequence); END;",
         )?;
-        conn.execute(
-            "INSERT OR IGNORE INTO app_stream_from
-             SELECT ?1,COALESCE(max(sequence),0) FROM conversation_matrix_publications",
-            [self.session],
-        )?;
-        Ok(conn.query_row(
-            "SELECT sequence FROM app_stream_from WHERE entry_session=?1",
-            [self.session],
-            |r| r.get(0),
-        )?)
+        Ok(())
     }
 
-    /// The publications with a part committed after `after`, if all of theirs
-    /// are; and the last sequence there is.
-    fn since(&self, after: i64) -> anyhow::Result<(Vec<Echo>, i64)> {
-        type Parts = BTreeMap<u32, String>;
+    /// The app has these.
+    fn told(&self, echoes: &[&Echo]) -> anyhow::Result<()> {
+        if echoes.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.journal()?;
+        let tx = conn.transaction()?;
+        for part in echoes.iter().flat_map(|echo| &echo.parts) {
+            tx.execute(
+                "DELETE FROM conversation_matrix_publication_owed WHERE sequence=?1",
+                [part],
+            )?;
+        }
+        Ok(tx.commit()?)
+    }
+
+    /// The publications with a part that is owed, if all of theirs are there;
+    /// and those whose parts disagree on how many they are.
+    fn owed(&self) -> anyhow::Result<(Vec<Echo>, Vec<String>)> {
+        #[derive(Default)]
+        struct Group {
+            counts: BTreeSet<u32>,
+            parts: BTreeMap<u32, String>,
+            sequences: Vec<i64>,
+            at: u64,
+        }
         let conn = self.journal()?;
-        let mut parts = conn.prepare(
+        let mut rows = conn.prepare(
             "SELECT sequence,committed_at_ms,request FROM conversation_matrix_publications
              WHERE human_id=?1 AND entry_session=?2
              AND (not_after_ms,json_extract(request,'$.binding_sha256')) IN (
              SELECT not_after_ms,json_extract(request,'$.binding_sha256')
              FROM conversation_matrix_publications
-             WHERE human_id=?1 AND entry_session=?2 AND sequence>?3) ORDER BY sequence",
+             WHERE human_id=?1 AND entry_session=?2 AND sequence IN (
+             SELECT sequence FROM conversation_matrix_publication_owed)) ORDER BY sequence",
         )?;
-        let mut parts = parts.query(rusqlite::params![self.human, self.session, after])?;
-        let mut last = after;
-        let mut groups: BTreeMap<(i64, String), (i64, u64, u32, Parts)> = BTreeMap::new();
-        while let Some(row) = parts.next()? {
-            let (sequence, at): (i64, i64) = (row.get(0)?, row.get(1)?);
+        let mut rows = rows.query([self.human, self.session])?;
+        let mut groups: BTreeMap<(i64, String), Group> = BTreeMap::new();
+        while let Some(row) = rows.next()? {
+            let at: i64 = row.get(1)?;
             let raw: String = row.get(2)?;
             let part: daimon_publication::PublicationRequest = serde_json::from_str(&raw)?;
-            last = last.max(sequence);
             let group = groups
                 .entry((part.not_after_ms, part.binding_sha256))
                 .or_default();
-            (group.0, group.1) = (sequence, u64::try_from(at)?);
-            group.2 = part.part_count;
-            group.3.insert(part.part_index, part.text);
+            group.counts.insert(part.part_count);
+            group.parts.insert(part.part_index, part.text);
+            group.sequences.push(row.get(0)?);
+            group.at = u64::try_from(at)?;
         }
-        let mut whole: Vec<_> = groups
-            .into_iter()
-            .filter(|(_, (_, _, count, parts))| parts.len() == *count as usize)
-            .map(|((_, obligation), (sequence, at, _, parts))| {
-                let text = parts.into_values().collect();
-                (
-                    sequence,
-                    Echo {
-                        obligation,
-                        text,
-                        at,
-                    },
-                )
-            })
-            .collect();
-        whole.sort_by_key(|(sequence, _)| *sequence);
-        Ok((whole.into_iter().map(|(_, echo)| echo).collect(), last))
+        let (mut whole, mut broken) = (Vec::new(), Vec::new());
+        for ((_, obligation), group) in groups {
+            let count = group.counts.first().copied().unwrap_or_default();
+            if group.counts.len() > 1 {
+                broken.push(obligation);
+            } else if group.parts.keys().copied().eq(0..count) {
+                whole.push(Echo {
+                    obligation,
+                    text: group.parts.into_values().collect(),
+                    at: group.at,
+                    parts: group.sequences,
+                });
+            }
+        }
+        whole.sort_by_key(|echo| echo.parts.last().copied());
+        Ok((whole, broken))
     }
 
     fn journal(&self) -> anyhow::Result<std::sync::MutexGuard<'_, Connection>> {

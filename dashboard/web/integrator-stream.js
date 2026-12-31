@@ -98,7 +98,7 @@
   async function whole(api, item) {
     const page = await api(adapter()?.text ? adapter().text(item.seq) : `gateway/v1/stream/${item.seq}/text`);
     if (page?.schema !== SCHEMA || page.seq !== item.seq || typeof page.text !== "string") throw unavailable("Message unavailable");
-    return item.role === "assistant" ? visibleAnswer(page.text) : page.text;
+    return item.role === "assistant" && !item.sent ? visibleAnswer(page.text) : page.text;
   }
   // What a cut message shows below its text: that it is cut, and the button that
   // reads the rest. read() is that whole text, for whoever else needs it.
@@ -254,7 +254,8 @@
       if (event.kind !== "reply" || d.internal === true) continue;
       // A selected portable report repeats the result reply it publishes.
       if (event.source === "topic_publications" && d.kind === "portable_report" && results.has(key(d.source))) continue;
-      const files = filesOf(event), said = visibleAnswer(event.text);
+      // What it sent over Matrix is no answer of a model: its words are all of its message.
+      const files = filesOf(event), said = d.sent === "matrix" ? String(event.text ?? "") : visibleAnswer(event.text);
       // A file that the daimon sends has its name as its text: the file says it.
       const text = (d.kind === "file" || d.kind === "original_notice") && files.files?.some((file) => file.name === said.trim()) ? "" : said;
       if (!text.trim() && !files.files) continue;
@@ -272,7 +273,7 @@
       // The item under which Gateway presents this same delivery, if it does.
       if (event.source === "core_deliveries" && d.conversation && d.delivery) item.native_item = `newcore:${d.conversation}:${d.delivery}`;
       if (d.console === true) item.console = true;
-      // What the daimon sent to other beings, as its echo says: no answer here.
+      // What the daimon sent over Matrix, as its echo says: no answer here. To whom, its words say.
       if (d.sent === "matrix") item.sent = true;
       if (TURN_REPLIES.has(event.source)) {
         item.turn_reply = true;

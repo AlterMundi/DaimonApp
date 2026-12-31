@@ -794,6 +794,7 @@ fn what_the_being_sent_is_there_once_and_answers_nothing() {
         obligation: "a".repeat(64),
         text: text.into(),
         at: 5,
+        parts: Vec::new(),
     };
     let long = "Mensaje directo a Noodles\n\n".to_owned() + &"ñandú ".repeat(1000);
     let row = sent(&echo(&long), "-1001:8");

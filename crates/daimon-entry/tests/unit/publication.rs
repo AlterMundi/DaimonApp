@@ -125,30 +125,65 @@ fn part(obligation: char, index: u32, count: u32, text: &str) -> String {
 fn the_app_is_told_of_each_echo_once_it_is_whole() {
     let dir = ok(tempfile::tempdir());
     let commit = |p: &Publisher, raw: &str| ok(p.answer(&format!("commit {raw}"), &RUNNING));
-    let texts = |e: &mut Echoes| -> Vec<String> {
-        ok(e.news()).into_iter().map(|echo| echo.text).collect()
-    };
+    let texts =
+        |all: &[Echo]| -> Vec<String> { all.iter().map(|echo| echo.text.clone()).collect() };
     let p = Arc::new(publisher(dir.path()));
     commit(&p, &part('a', 0, 1, "Before the app"));
     commit(&p, &part('b', 0, 2, "To the tribe, "));
     let mut echoes = ok(Echoes::of(&p));
-    assert!(texts(&mut echoes).is_empty());
+    assert!(ok(echoes.news()).is_empty());
     // Its first part is of before, and it is whole now. The parts come in any order.
     commit(&p, &part('c', 1, 2, "Noodles"));
     commit(&p, &part('b', 1, 2, "in two parts"));
-    assert_eq!(texts(&mut echoes), ["To the tribe, in two parts"]);
+    assert_eq!(texts(&ok(echoes.news())), ["To the tribe, in two parts"]);
     // The app's store was away: the same again, with what came since.
     commit(&p, &part('c', 0, 2, "To "));
     let all = ["To the tribe, in two parts", "To Noodles"];
-    assert_eq!(texts(&mut echoes), all);
-    echoes.written();
-    assert!(texts(&mut echoes).is_empty());
-    commit(&p, &part('c', 0, 2, "To "));
-    assert!(texts(&mut echoes).is_empty(), "a repeat is nothing new");
-    // A restart gives them again from the same point: the rows are replays.
+    assert_eq!(texts(&ok(echoes.news())), all);
+    // A restart before it is noted gives them again: the rows are replays.
     drop((echoes, p));
     let p = Arc::new(publisher(dir.path()));
-    assert_eq!(texts(&mut ok(Echoes::of(&p))), all);
+    let mut echoes = ok(Echoes::of(&p));
+    let given = ok(echoes.news());
+    assert_eq!(texts(&given), all);
+    // Only one of them is there: the other is owed still, and after a restart too.
+    ok(echoes.written(&[&given[0]]));
+    assert!(ok(echoes.news()).is_empty(), "nothing else was committed");
+    drop((echoes, p));
+    let p = Arc::new(publisher(dir.path()));
+    let mut echoes = ok(Echoes::of(&p));
+    let given = ok(echoes.news());
+    assert_eq!(texts(&given), ["To Noodles"]);
+    ok(echoes.written(&[&given[0]]));
+    commit(&p, &part('c', 0, 2, "To "));
+    assert!(ok(echoes.news()).is_empty(), "a repeat is nothing new");
+    // Parts that disagree on how many they are make nothing, in any order.
+    commit(&p, &part('d', 2, 3, "three"));
+    commit(&p, &part('d', 0, 2, "one "));
+    commit(&p, &part('d', 1, 3, "two "));
+    assert!(ok(echoes.news()).is_empty());
+}
+
+/// A read that failed says nothing of what the app has: a write of other rows
+/// does not take the echo as written.
+#[test]
+fn an_echo_that_was_not_read_is_given_later() {
+    let dir = ok(tempfile::tempdir());
+    let p = Arc::new(publisher(dir.path()));
+    let mut echoes = ok(Echoes::of(&p));
+    ok(p.answer(&format!("commit {}", part('a', 0, 1, "Hello")), &RUNNING));
+    // Given, and the app's store refuses it.
+    assert_eq!(ok(echoes.news()).len(), 1);
+    let sql = |sql: &str| {
+        let conn = ok(Connection::open(dir.path().join("publications.sqlite")));
+        ok(conn.execute(sql, []));
+    };
+    let turned = "UPDATE conversation_matrix_publications SET request=";
+    sql(&format!("{turned}json_set(request,'$.part_count','one')"));
+    assert!(echoes.news().is_err());
+    ok(echoes.written(&[]));
+    sql(&format!("{turned}json_set(request,'$.part_count',1)"));
+    assert_eq!(ok(echoes.news()).len(), 1);
 }
 
 // ---- review of #1853: admission decided with the commit -----------------

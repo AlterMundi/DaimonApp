@@ -87,9 +87,10 @@ S25. an answer over the 4000 characters: its row keeps its size and says how
      long the whole is, and the whole is read by its event.
 S27. the same asked in the app with this topic selected: exactly the answer,
      before the Gateway shows it, whatever words it repeats.
-S28. what the being sends to other beings (its signed echo, #1829): one row,
-     whole once its parts are, also after a repeat and a restart; it is shown
-     as sent, and the message that waits still waits.
+S28. what the being sends over Matrix (its signed echo, #1829): one row, whole
+     once its parts are, with its exact words, also after a repeat and a
+     restart; the message that waits still waits. One that the store refused,
+     and then could not be read, is kept however old it is and comes later.
 S26. (only with the earlier release's programs) a store where that column is:
      the earlier entry and the Gateway write and read on, the Gateway exports a
      topic, and this release goes on after them.
@@ -984,7 +985,19 @@ def sent_to_others():
         def commit(*parts):
             for index, text in enumerate(parts):
                 echo = publication.request(index, text, len(parts), parts[0].encode())
-                publication.ok(x, 'matrix publication commit ' + publication.canonical(echo))
+                receipt = publication.ok(x, 'matrix publication commit ' + publication.canonical(echo))
+                publication.ok(x, f"matrix publication confirm {echo['publication_id']} {receipt['request_sha256']}")
+
+        def journal(sql):
+            with closing(sqlite3.connect(x.root / 'entry' / 'publications.sqlite', timeout=20)) as db, db:
+                db.execute(sql)
+
+        def store(sql):
+            with closing(sqlite3.connect(g.db, timeout=20)) as db, db:
+                db.execute(sql)
+
+        def stream():
+            return health(x)['app_stream']['ok']
 
         def echoes():
             return [e['text'] for e in g.mine() if (e['doc'] or {}).get('sent') == 'matrix']
@@ -1008,6 +1021,25 @@ def sent_to_others():
         x.say('Go on [fixture:reply=After the restart]')
         wait('the answer', lambda: any(e['text'] == 'After the restart' for e in g.mine()))
         assert echoes() == all_of_them, echoes()
+        # Refused by the store, old, and then not readable: it is owed all along.
+        ours = ('Mensaje a mis otros cuerpos\n\nHello, ', 'me\n<daimon-result>{"requests":[],"covered":[]}</daimon-result>')
+        store("CREATE TRIGGER no_echo BEFORE INSERT ON integrator_stream WHEN NEW.source_key LIKE '%/matrix:%' "
+              "BEGIN SELECT RAISE(ABORT,'not now'); END")
+        commit(*ours)
+        wait('the refusal', lambda: not stream())
+        journal('UPDATE conversation_matrix_publications SET not_after_ms=1,confirmed_at_ms=1')
+        assert publication.ok(x, 'matrix publication retire')['retired'] == 3, 'only what the app has'
+        journal("UPDATE conversation_matrix_publications SET request=json_set(request,'$.part_count','two')")
+        store('DROP TRIGGER no_echo')
+        x.say('And now [fixture:reply=Only this]')
+        wait('the answer', lambda: any(e['text'] == 'Only this' for e in g.mine()))
+        assert echoes() == all_of_them and not stream(), (echoes(), health(x))
+        journal("UPDATE conversation_matrix_publications SET request=json_set(request,'$.part_count',2)")
+        wait('what was owed', lambda: echoes() == [*all_of_them, ''.join(ours)])
+        wait('its health', stream)
+        assert [i['text'] for i in g.thread() if i.get('sent')][-1] == ''.join(ours), g.thread()
+        journal('UPDATE conversation_matrix_publications SET not_after_ms=1,confirmed_at_ms=1')
+        assert publication.ok(x, 'matrix publication retire')['retired'] == 2
 
 
 if __name__ == '__main__':
@@ -1042,4 +1074,4 @@ if __name__ == '__main__':
          ('S24 a file of a message and of an answer, read by its event', files_both_ways),
          ('S25 an answer cut in its row is read whole', cut_answer),
          ('S27 one asked in the app too, exactly, before the Gateway shows it', cut_answer_in_the_app),
-         ('S28 what the being sends to other beings is there once, as sent', sent_to_others)])
+         ('S28 what the being sends over Matrix is there once, whole', sent_to_others)])

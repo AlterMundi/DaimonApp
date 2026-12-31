@@ -30,9 +30,9 @@
 //!   stream says what reached the core (#1787). A Tribu request is a peer's original with
 //!   its phases, since it is answered in the topic. What another body asks
 //!   (`/we`) is a request: it is shown where the person wrote it.
-//! - **What the being sent over Matrix is there as sent.** The echo of each
-//!   message to the tribe or to another being (`matrix_publication`, #1829) is
-//!   one row, whole once its parts are committed, under the send it echoes: a
+//! - **What the being sent over Matrix is there as such.** The echo of each
+//!   message to the tribe, to another being or to its other bodies
+//!   (`matrix_publication`, #1829) is one row, whole once its parts are committed, under the send it echoes: a
 //!   retry or a restart adds nothing. It is a `notice` with `sent: "matrix"`,
 //!   and names no turn: it answers nobody and completes nothing. Its words say
 //!   to whom it went.
@@ -800,6 +800,11 @@ impl Writer {
         read(self.conn()?).map_err(|e| e.to_string())
     }
 
+    /// Whether the store is known to have this row.
+    fn has(&self, row: &Row) -> bool {
+        self.written.contains(&row.id())
+    }
+
     fn unwritten<'a>(&self, rows: &'a [Row]) -> Vec<&'a Row> {
         rows.iter()
             .filter(|r| !self.written.contains(&r.id()) && !self.conflicts.contains(&r.id()))
@@ -1063,6 +1068,8 @@ pub(crate) fn run(
     let human = writer.human.to_string();
     let in_app = config.app_home.is_some();
     let mut from = None;
+    // Why what was sent over Matrix is not read, until it is.
+    let mut unread: Option<String> = None;
     loop {
         let Ok(point) = switch.ready(handle, || writer.told()) else {
             return;
@@ -1086,35 +1093,47 @@ pub(crate) fn run(
         let Some(news) = told else {
             return;
         };
+        let was_unread = unread.take();
         let sent = echoes.as_mut().map_or(Ok(Vec::new()), Echoes::news);
         let sent = sent.unwrap_or_else(|e| {
-            eprintln!("daimon-entry: app_stream: what was sent over Matrix: {e}; read again later");
+            unread = Some(format!("what was sent over Matrix is not read: {e}"));
             Vec::new()
         });
+        if unread != was_unread {
+            if let Some(why) = &unread {
+                eprintln!("daimon-entry: app_stream: {why}; read again later");
+            }
+            switch.waits(unread.clone());
+        }
         let news = match news {
             None if sent.is_empty() => None,
             None => Some((after, Vec::new())),
             Some((at, rows)) => Some((Some(at), rows)),
         };
         if let Some((at, mut rows)) = news {
-            rows.extend(sent.iter().map(|echo| self::sent(echo, home)));
+            let as_rows: Vec<_> = sent.iter().map(|echo| self::sent(echo, home)).collect();
+            rows.extend(as_rows.iter().cloned());
             rows.sort_by_key(|r| r.at);
             stage_files(config, &writer.unwritten(&rows));
             match writer.write(&rows) {
                 Ok(Some(_)) => {
                     after = at;
-                    if let Some(echoes) = &mut echoes {
-                        echoes.written();
+                    // Only what is there: a key that holds something else is still owed.
+                    let there = sent.iter().zip(&as_rows);
+                    let there: Vec<_> = there
+                        .filter(|(_, row)| writer.has(row))
+                        .map(|(echo, _)| echo)
+                        .collect();
+                    if let Some(Err(e)) = echoes.as_mut().map(|e| e.written(&there)) {
+                        unread = Some(format!("what was sent over Matrix is not noted: {e}"));
                     }
-                    switch.waits(None);
+                    switch.waits(unread.clone());
                 }
                 Ok(None) => switch.waits(writer.lacks.clone()),
-                Err(e) => {
-                    switch.waits(Some(format!("the last rows are not written yet: {e}")));
-                    eprintln!(
-                        "daimon-entry: app_stream {}: {e}; written again later",
-                        writer.path.display()
-                    );
+                Err(why) => {
+                    switch.waits(Some(why.clone()));
+                    // Read again on the next pass, with a new connection.
+                    eprintln!("daimon-entry: app_stream: {why}; the stream is written again later");
                     writer.conn = None;
                 }
             }
