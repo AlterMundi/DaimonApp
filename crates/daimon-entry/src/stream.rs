@@ -624,6 +624,27 @@ pub(crate) fn rows(
                 .max(started);
             statuses.push((status, ended));
         }
+        // That its harness compacts, and that it went on: the turn runs all
+        // the while, and says so to a reader that knows nothing of this.
+        for c in (t.compacting.iter()).filter(|_| status == "running") {
+            let on = Some(("compacting", c.since, true));
+            for (word, at, now) in on
+                .into_iter()
+                .chain(c.until.map(|at| ("compacted", at, false)))
+            {
+                out.push(Row {
+                    kind: "status",
+                    source: "core_turns",
+                    key: format!("{}:{word}:{}", t.id.0, c.since.0),
+                    at: at.0.max(started),
+                    text: None,
+                    whole: None,
+                    doc: json!({"local_turn": t.id.0, "status": "running", "compacting": now,
+                        "continuation": t.continuation, "conversation": home, "engine": "new"}),
+                    only: Only::Always,
+                });
+            }
+        }
         for (status, at) in statuses {
             out.push(Row {
                 kind: "status",

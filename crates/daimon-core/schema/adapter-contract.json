@@ -770,6 +770,29 @@
           "type": "object"
         },
         {
+          "description": "The harness began to compact its context while the turn runs, or left\nit without having compacted (1.33): the model says nothing meanwhile.\n[`AdapterEvent::Compacted`] and the turn's end finish it too.\nOptional: an adapter that cannot tell never sends it.",
+          "properties": {
+            "event": {
+              "const": "compacting",
+              "type": "string"
+            },
+            "now": {
+              "description": "Whether it compacts now.",
+              "type": "boolean"
+            },
+            "turn": {
+              "$ref": "#/$defs/TurnId",
+              "description": "The turn that waits for it."
+            }
+          },
+          "required": [
+            "event",
+            "turn",
+            "now"
+          ],
+          "type": "object"
+        },
+        {
           "description": "The harness compacted and waits, before its model goes on, for what\nthe core gives back (1.24): [`Request::Restore`]. An adapter that got\nno answer in its own time lets the harness go on, and the next prompt\ncarries it.",
           "properties": {
             "event": {

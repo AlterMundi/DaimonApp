@@ -335,7 +335,13 @@ impl Core {
                 }
                 self.on_background(sid, tasks, &ids, &ended, &told);
             }
-            AdapterEvent::Compacted { .. } => self.on_compacted(sid),
+            AdapterEvent::Compacting { turn, now } => self.compacting(sid, &turn, now),
+            AdapterEvent::Compacted { turn } => {
+                if let Some(turn) = turn {
+                    self.compacting(sid, &turn, false);
+                }
+                self.on_compacted(sid);
+            }
             AdapterEvent::RestoreRequest { request } => self.on_restore_request(sid, request),
             AdapterEvent::Restored { request, bytes } => self.on_restored(sid, &request, bytes),
             AdapterEvent::NotRestored { why } => self.not_restored(sid, why),

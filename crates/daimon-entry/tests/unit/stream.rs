@@ -421,6 +421,7 @@ fn turn(
         started_at: Timestamp(5),
         goal_revision: None,
         for_another: false,
+        compacting: None,
     }
 }
 
@@ -533,6 +534,43 @@ fn a_step_of_the_goal_is_told_while_it_runs() {
     assert_eq!(
         told(&path),
         ["t-e0000000003:running", "t-e0000000003:completed"]
+    );
+}
+
+/// That its harness compacts is told once as it begins and once as it ends,
+/// as a turn that runs all the while; one that ended says only its end.
+#[test]
+fn a_turn_whose_harness_compacts_says_so_while_it_runs() {
+    let dir = ok(tempfile::tempdir());
+    let path = store(dir.path(), true);
+    let mut w = ok(Writer::new(&path, "100", "-1001:8"));
+    let mut obs = observed(Vec::new());
+    let mut at = |since: u64, until: Option<u64>, ended: bool| {
+        obs.turns = vec![turn(3, true, ended.then(completed))];
+        obs.turns[0].compacting = Some(daimon_core::model::Compacting {
+            since: Timestamp(since),
+            until: until.map(Timestamp),
+        });
+        let rows = rows(&obs, "-1001:8", "e", "100", Timestamp(20));
+        ok(w.write(&rows));
+        rows
+    };
+    let began = at(7, None, false);
+    assert_eq!(began[1].doc["status"], "running");
+    assert_eq!(began[1].doc["compacting"], true);
+    let ended = at(7, Some(9), false);
+    assert_eq!(ended[2].doc["compacting"], false);
+    at(11, None, false);
+    at(11, None, true);
+    assert_eq!(
+        told(&path),
+        [
+            "t-e0000000003:running",
+            "t-e0000000003:compacting:7",
+            "t-e0000000003:compacted:7",
+            "t-e0000000003:compacting:11",
+            "t-e0000000003:completed"
+        ]
     );
 }
 

@@ -490,6 +490,45 @@ fn works(s: &mut Sim, sid: &SessionId, turn: &TurnId, tools: Option<u32>) {
     );
 }
 
+/// The model says nothing while its harness compacts (1.33): the line says
+/// so, and the turn keeps when it began and ended.
+#[test]
+fn a_turn_whose_harness_compacts_says_so_until_it_goes_on() {
+    let (mut s, mut chat) = (sim(), Chat::default());
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "build it");
+    let (turn, _) = s.start(&sid);
+    told(&mut s, &mut chat, &sid, &turn, &["One."]);
+    let compacting = |s: &mut Sim, now| {
+        let turn = turn.clone();
+        s.event(&sid, AdapterEvent::Compacting { turn, now });
+        s.obs().turns[0].compacting
+    };
+    assert_eq!(compacting(&mut s, false), None, "it never began");
+    let first = compacting(&mut s, true).unwrap();
+    assert_eq!(first.until, None);
+    s.advance(10_000);
+    assert_eq!(compacting(&mut s, true), Some(first), "told once");
+    assert_eq!(chat.lines(&mut s), 1);
+    assert!(chat.all(&mut s)[0].contains("\n\nCompacting · "));
+    // It compacted, and the turn goes on.
+    let ours = Some(turn.clone());
+    s.event(&sid, AdapterEvent::Compacted { turn: ours });
+    let ended = s.obs().turns[0].compacting.unwrap();
+    assert!(ended.since == first.since && ended.until > Some(first.since));
+    assert_eq!(compacting(&mut s, false), Some(ended));
+    s.advance(30_000);
+    assert_eq!(chat.lines(&mut s), 1);
+    assert!(chat.all(&mut s)[0].contains("\n\nWorking · "));
+    // Another one, that it leaves; and none once the turn ended.
+    let second = compacting(&mut s, true).unwrap();
+    assert!(second.since > first.since && second.until.is_none());
+    let left = compacting(&mut s, false);
+    assert!(left.unwrap().until.is_some());
+    s.complete(&sid, &turn, "Built.");
+    assert_eq!(compacting(&mut s, true), left);
+}
+
 #[test]
 fn a_quiet_turn_has_a_last_line_that_goes_with_the_next_text_and_with_the_turn() {
     let (mut s, mut chat) = (sim(), Chat::default());

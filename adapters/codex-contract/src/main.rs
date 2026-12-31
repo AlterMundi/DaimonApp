@@ -832,6 +832,9 @@ impl Codex {
             }
             "item/started" => {
                 let item = &p["item"];
+                if item["type"] == "contextCompaction" {
+                    out.push(Native::Compacting(true));
+                }
                 let tool = !matches!(
                     item["type"].as_str(),
                     Some(
@@ -2091,6 +2094,29 @@ mod tests {
             "{told:?}"
         );
         assert!(c.running().is_empty());
+    }
+
+    /// Codex says that a compaction began and that it ended, each as an item;
+    /// a subagent's own is not the session's.
+    #[test]
+    fn that_it_compacts_is_told_as_it_begins() {
+        let mut c = Codex {
+            thread: "root".into(),
+            ..Codex::default()
+        };
+        let mut told = |thread: &str, method: &str| -> Vec<String> {
+            let item = json!({ "type": "contextCompaction", "id": "c1" });
+            let out = c.frame(&note(
+                thread,
+                method,
+                json!({ "turnId": "t1", "item": item }),
+            ));
+            let all = out.iter().map(|n| format!("{n:?}"));
+            all.filter(|n| n.starts_with("Compact")).collect()
+        };
+        assert!(told("sub", "item/started").is_empty());
+        assert_eq!(told("root", "item/started"), ["Compacting(true)"]);
+        assert_eq!(told("root", "item/completed"), ["Compacted"]);
     }
 
     /// The account's notifications name no thread, and a notification before

@@ -702,8 +702,11 @@ impl Muse {
             return;
         }
         // In a turn or between two; one that failed took nothing away.
-        if over && item["kind"] == "compaction" && item["outcome"] == "compacted" {
-            out.push(Native::Compacted);
+        if item["kind"] == "compaction" {
+            out.push(match item["outcome"].as_str() {
+                Some("compacted") if over => Native::Compacted,
+                _ => Native::Compacting(!over),
+            });
         }
         if is_tool(item) {
             self.track(id, item, over);

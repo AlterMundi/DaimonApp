@@ -22,8 +22,9 @@ use crate::direction::DirectionFile;
 use crate::ids::{ConversationId, DeliveryId, RequestId, SessionId, Timestamp, TurnId};
 use crate::margin;
 use crate::model::{
-    Author, DeliveryKind, DeliveryState, FileGiven, GoalStatus, ObligationState, Original, Phase,
-    ProjectMark, ResolveAction, Restoration, RestoreCause, RestoreRoute, RestoredFile, Session,
+    Author, Compacting, DeliveryKind, DeliveryState, FileGiven, GoalStatus, ObligationState,
+    Original, Phase, ProjectMark, ResolveAction, Restoration, RestoreCause, RestoreRoute,
+    RestoredFile, Session, Turn,
 };
 
 use super::Core;
@@ -325,6 +326,26 @@ impl Core {
         }
         out.reverse();
         out
+    }
+
+    /// The harness compacts while this turn runs, or no longer does (1.33).
+    pub(crate) fn compacting(&mut self, sid: &SessionId, turn: &TurnId, now: bool) {
+        let live = |t: &&Turn| &t.session == sid && t.is_live();
+        let Some(mut t) = self.state.turns.get(turn).filter(live).cloned() else {
+            return;
+        };
+        match &mut t.compacting {
+            Some(c) if c.until.is_none() && !now => c.until = Some(self.now),
+            Some(c) if c.until.is_none() => return,
+            _ if !now => return,
+            other => {
+                *other = Some(Compacting {
+                    since: self.now,
+                    until: None,
+                });
+            }
+        }
+        self.put_turn(t);
     }
 
     /// Marks the session: its harness compacted (1.13).

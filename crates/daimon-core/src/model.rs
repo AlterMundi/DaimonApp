@@ -882,6 +882,17 @@ pub enum TurnState {
     },
 }
 
+/// When a harness compacted while a turn ran: the model says nothing
+/// meanwhile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Compacting {
+    /// When it began.
+    pub since: Timestamp,
+    /// When it ended, once it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<Timestamp>,
+}
+
 /// One adapter execution; at most one per session (A.3 Turn).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Turn {
@@ -955,6 +966,9 @@ pub struct Turn {
     /// The status line of its progress message (#1931).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_line: Option<StatusLine>,
+    /// The latest time its harness compacted while it ran (1.33).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacting: Option<Compacting>,
     /// It tried whether a conversation held for its failed turns works again
     /// (#1833): what it left cut is told when the hold ends.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

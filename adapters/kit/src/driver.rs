@@ -255,6 +255,8 @@ pub enum Native {
     StopHook(String),
     /// The native process went away.
     Gone,
+    /// The harness began to compact its context, or left it (1.33).
+    Compacting(bool),
     /// The harness compacted its context by itself (1.13, #1802): earlier
     /// messages are now its own summary.
     Compacted,
@@ -3082,6 +3084,11 @@ impl<B: Backend> Driver<B> {
             Native::GoalSync { ok: false, .. } => {
                 let retry = Some(Instant::now() + Duration::from_millis(500));
                 self.sync_pending = Some((self.goal.revision, retry));
+            }
+            Native::Compacting(now) => {
+                if let Some(turn) = self.turn.as_ref().map(|a| a.id.clone()) {
+                    Kit::emit(&AdapterEvent::Compacting { turn, now });
+                }
             }
             Native::Compacted => {
                 self.compacted = true;

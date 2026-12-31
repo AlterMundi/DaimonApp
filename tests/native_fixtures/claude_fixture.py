@@ -230,6 +230,8 @@ class Harness:
         self.accepted(text)
         if self.started(d):
             return self.interrupted()
+        if d.get('compact') and d['compact'] != 'sub':
+            self.compacting()
         if d.get('compact') in ('ask', 'step', 'cut', 'back'):
             self.restore(None, d['compact'])
         elif d.get('compact') == 'sub':
@@ -316,6 +318,9 @@ class Harness:
         return done
 
     def work(self):
+        pass
+
+    def compacting(self):
         pass
 
     def compacted(self):
@@ -734,6 +739,10 @@ class Sdk(Harness):
                 self.wakes.append((time.monotonic() + float(d['sub_command']) / 1000.0, f'sub-{tool}', {
                     'owner': 'task-' + tool, 'description': SCRIPT}))
             self.tasks()
+
+    def compacting(self):
+        # An automatic compaction says that it begins, 30 to 100 s before its end.
+        self.emit({'type': 'system', 'subtype': 'status', 'status': 'compacting', 'session_id': self.session})
 
     def compacted(self):
         # As Claude Code 2.1 writes it after an automatic compaction.
