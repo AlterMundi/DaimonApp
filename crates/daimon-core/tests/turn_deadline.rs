@@ -728,21 +728,9 @@ fn late_text_waits_while_the_conversation_is_stopped() {
     late(&mut s, &sid, "l1", Some(&turn), "the report");
     s.advance(60_000);
     assert!(!texts(&s).contains(&"the report".to_string()));
-    // Nor is it done for whoever shows it elsewhere, before or after.
-    let given = |s: &Sim| {
-        let d = (s.core.deliveries()).find(|d| d.text == "the report");
-        s.core.given(d.unwrap())
-    };
-    assert!(!given(&s));
     let t = s.t();
     s.core.resume(t, &c("c1")).unwrap();
     assert!(texts(&s).contains(&"the report".to_string()));
-    assert!(!given(&s), "released, and not handed over");
-    publish(&mut s);
-    assert!(given(&s));
-    let t = s.t();
-    s.core.stop(t, &c("c1"), &human()).unwrap();
-    assert!(!given(&s));
 }
 
 #[test]

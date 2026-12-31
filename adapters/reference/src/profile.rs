@@ -103,6 +103,7 @@ impl Profile {
                 SteerMode::None,
             ),
             "stop-hook" => (stop_hook, SteerMode::Incorporate),
+            "stop-hook-declines" => (stop_hook, SteerMode::Decline),
             "native-goal" => (
                 Capabilities {
                     controller_tools: true,

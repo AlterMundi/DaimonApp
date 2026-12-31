@@ -24,9 +24,9 @@ E7. the first start copies no history; after a release that knows nothing of
 E8. what the core says of a copied message (no quota) is in the topic too; an
     answer to a command of the app is not.
 E9. the person answers a copy in Telegram: the words of that one are told.
-E10. a text that comes after its turn is not copied when somebody else asked.
-E11. one of what the person asked is copied once, and not while a Stop holds
-    it, also after a restart.
+E10. a text that comes after its turn is only in the app, whoever asked, also
+    after a Stop held it and over a restart; what comes next is copied.
+E11. an answer that Telegram refused for now is there once, over a Stop.
 E12. a copy that cannot be marked holds no answer of the topic and takes no
     place of the bot's writes; it is there once it can.
 E13. what the person wrote is there with every mark, as they wrote it.
@@ -34,15 +34,24 @@ E14. so is a line of theirs that looks like those of the entry itself.
 E15. and the whole of a long one, once, when the entry is killed between its
     messages and their name is another by then.
 E16. the paired person is who has their identifier on that client, not their
-    name: with another in the app than in Telegram, their messages, answers and
-    late texts are copied, and nothing of somebody whose identifier in the app
-    is theirs in Telegram; from the chosen window and from its own, whoever
-    writes first.
-E17. a step of a goal speaks to whom it began for: its late text too, whoever
-    wrote meanwhile.
+    name: with another in the app than in Telegram, their messages and answers
+    are copied, and nothing of somebody whose identifier in the app is theirs
+    in Telegram; from the chosen window and from its own, whoever writes first.
+E17. a step of a goal speaks to whom it began for, whoever wrote meanwhile.
 E18. a long block of code cut between messages loses no sign, whichever part is
     the longer, in Telegram's own answer and in a copy; nor a text with other
     formats around it.
+E19. a step of a goal takes in a message of the other while it runs, and its
+    harness says so only after the answer: the app has the answer and its file
+    at once, and the topic nothing until that is known; then both, once, if the
+    message was the paired person's, and never if it was somebody else's.
+E20. so does the turn of a message, whose harness says it to the next worker:
+    whoever of the two began it, both asked, and the topic has the answer and
+    its file once, after what they wrote and before what comes next.
+E21. where nobody can say it any more, the answer and its file are in no topic,
+    it is known why, and what comes next is copied.
+E22. and where the entry is killed while that is not known, or once it is and
+    before Telegram has the answer, it is there once.
 
 usage: j_copies.py <daimon-entry> <daimon-reference-adapter>
 (daimon-engine-flag is taken from beside daimon-entry)
@@ -375,41 +384,45 @@ def answered_in_telegram():
         assert o['surface'] == 'telegram' and len(x.humans()) == 2, x.humans()
 
 
-def late_of_another():
-    with Rig() as x:
-        x.app('Not mine [fixture:reply=For another,late=300:Report for another]', author='200')
-        wait('the late text in the app', lambda: any('Report for another' in t for _, t in x.in_app()))
-        time.sleep(1.5)
-        assert x.chat() == [], x.chat()
-
-
-def late_while_stopped():
+def only_in_the_app_after_its_turn():
+    for author in ('200', '100'):
+        with Rig() as x:
+            x.app('Work [fixture:reply=On it,late=300:The report]', author=author)
+            wait('the late text in the app', lambda: any('The report' in t for _, t in x.in_app()))
+            time.sleep(1.5)
+            x.app('Next [fixture:reply=Final]')
+            wait('what comes next', lambda: 'Final' in x.chat())
+            time.sleep(1.5)
+            assert 'The report' not in x.chat() and ('On it' in x.chat()) == (author == '100'), (author, x.chat())
     with Rig() as x:
         x.app('Work [fixture:reply=On it,late=2500:The report]')
         wait('the answer', lambda: 'On it' in x.chat())
         x.app('/stop', chosen=False)
         late = lambda: [d for d in x.observe()['deliveries'] if d['text'] == 'The report']
         wait('the late text', late)
-        time.sleep(1.5)
-        assert 'The report' not in x.chat(), x.chat()
         x.restart()
         time.sleep(1.5)
         assert 'The report' not in x.chat() and late()[0]['state']['state'] == 'pending', (x.chat(), late())
         x.app('/resume', chosen=False)
-        wait('it is there', lambda: 'The report' in x.chat())
+        wait('the app has it', lambda: any('The report' in t for _, t in x.in_app()))
+        x.app('Next [fixture:reply=Final]')
+        wait('what comes next', lambda: 'Final' in x.chat())
         time.sleep(1.5)
-        assert x.chat().count('The report') == 1, x.chat()
-    # The app has it already, and Telegram not yet, when the Stop comes.
+        assert 'The report' not in x.chat(), x.chat()
+
+
+def refused_for_now_over_a_stop():
     with Rig() as x:
-        x.bot.limit_when = lambda method, body: body.get('text') == 'The report'
+        x.bot.limit_when = lambda method, body: body.get('text') == 'Answered'
         x.bot.retry_after = 3
-        x.app('Work [fixture:reply=On it,late=300:The report]')
+        x.app('Work [fixture:reply=Answered]')
         wait('it is refused for now', lambda: any(w['x_limited'] for w in x.bot.writes))
         x.app('/stop', chosen=False)
         time.sleep(5)
-        assert 'The report' not in x.chat(), x.chat()
         x.app('/resume', chosen=False)
-        wait('it is there', lambda: x.chat().count('The report') == 1)
+        wait('it is there', lambda: 'Answered' in x.chat())
+        time.sleep(1.5)
+        assert x.chat().count('Answered') == 1, x.chat()
 
 
 def unmarkable():
@@ -478,32 +491,39 @@ def by_the_identifier_of_each_client():
             with Rig(who=with_mail) as x:
                 for n, author in enumerate(order):
                     mine = 'Mine' if author == MAIL else 'Theirs'
-                    x.app(f'{mine} [fixture:reply=Answer to {mine},late=150:Late of {mine}]', author=author, chosen=chosen)
-                    wait('the app has both', lambda: len(x.in_app()) == 2 * (n + 1), 30)
-                want = [head + 'Mine [fixture:reply=Answer to Mine,late=150:Late of Mine]', 'Answer to Mine', 'Late of Mine']
-                assert [t for _, t in x.in_app()].count('Late of Theirs') == 1, x.in_app()
-                x.settled(*want)
+                    x.app(f'{mine} [fixture:reply=Answer to {mine}]', author=author, chosen=chosen)
+                    wait('the app has it', lambda: len(x.in_app()) == n + 1, 30)
+                assert [t for _, t in x.in_app()].count('Answer to Theirs') == 1, x.in_app()
+                x.settled(head + 'Mine [fixture:reply=Answer to Mine]', 'Answer to Mine')
+
+
+def begin_a_step(x, author, objective):
+    """A turn of this one's message, which a step of a goal goes on from."""
+    x.app('Start [fixture:slow=2500,finish_after=1,reply=Begun]', author=author)
+    wait('it works', lambda: any(o['receipts'].get('incorporation') for o in x.humans()))
+    x.say('/goal', control={'command': '/goal', 'args': f'Draft it {objective}'})
+
+
+def steps(texts):
+    return [t for t in texts if t.startswith('Continuing goal')]
 
 
 def a_step_of_a_goal():
-    late = 'Late of the step'
+    # A harness that takes nothing into a turn that runs.
+    alone = {'program': str(j_files.pathlib.Path(j_files.ADAPTER).resolve()), 'profile': 'stop-hook-declines', 'args': []}
     for author, copied in (('200', False), (MAIL, True)):
-        with Rig(who=with_mail) as x:
-            x.app('Start [fixture:slow=2500,finish_after=1,reply=Begun]', author=author)
-            wait('it works', lambda: any(o['receipts'].get('incorporation') for o in x.humans()))
-            x.say('/goal', control={'command': '/goal', 'args': f'Draft it [fixture:late=2500:{late}]'})
-            step = lambda texts: [t for t in texts if t.startswith('Continuing goal')]
+        with Rig(who=with_mail, adapter=alone) as x:
+            begin_a_step(x, author, '[fixture:slow=2500]')
+            wait('the step', lambda: running(x, step=True), 40)
+            # The other writes meanwhile.
+            other = '200' if copied else MAIL
+            x.app(f'Meanwhile [fixture:reply=To {"another" if copied else "the person"}]', author=other, chosen=False)
             app = lambda: [t for _, t in x.in_app()]
-            wait('the step', lambda: step(app()), 40)
-            # The other writes before its late text.
-            if copied:
-                x.app('Meanwhile [fixture:reply=To another]', author='200')
-            else:
-                x.say('Meanwhile [fixture:reply=To the person]')
-            wait('its late text in the app', lambda: late in app(), 40)
+            wait('its answer in the app', lambda: steps(app()), 40)
+            wait('all is answered', lambda: all(o['outcome'] == 'settled' for o in x.humans()), 40)
             time.sleep(1.5)
             got = x.chat()
-            assert (late in got, len(step(got))) == (copied, int(copied)), (author, got)
+            assert len(steps(got)) == int(copied), (author, got)
             assert 'To another' not in got and ('Begun' in got) == copied, (author, got)
 
 
@@ -532,6 +552,123 @@ def no_sign_lost():
         assert shown == f'So\n{words}\nend', (shown[:40], shown[-40:])
 
 
+def running(x, step=False):
+    return [t for t in x.observe()['turns'] if t['state'] == 'running' and bool(t.get('continuation')) == step]
+
+
+def takes_in(x, text, author, step=False):
+    """Written from the same window while the turn runs: its harness has it."""
+    wait('the turn', lambda: running(x, step), 40)
+    x.app(text, author=author)
+    wait('it is sent into it', lambda: [o for o in x.humans() if o['text'] == text and o['attempts']], 10)
+    [o] = [o for o in x.humans() if o['text'] == text]
+    assert [a['via'] for a in o['attempts']] == ['steer'], o
+
+
+def then(x, author, mine, others):
+    """What comes next is copied, after all of `mine` and nothing that begins
+    as one of `others`."""
+    x.app('After [fixture:reply=Final]', author=MAIL)
+    wait('what comes next', lambda: 'Final' in x.chat(), 40)
+    time.sleep(1.5)
+    kept(x)
+    got = x.chat()
+    after = got.index(HEAD + 'After [fixture:reply=Final]')
+    assert got.count('Final') == 1 and got.index('Final') > after, (author, got)
+    for part in mine:
+        assert got.count(part) == 1 and got.index(part) < after, (author, part, got)
+    assert not [t for t in got if t.removeprefix(HEAD).startswith(tuple(others))], (author, got)
+
+
+HEAD = 'Person · DaimonApp (teléfono)\n'
+
+
+def a_step_that_took_one_more():
+    for first, second in ((MAIL, '200'), ('200', MAIL)):
+        with Rig(who=with_mail) as x:
+            begin_a_step(x, first, '[fixture:slow=2500,steer_ack_late=2500,file=step.txt]')
+            takes_in(x, 'One more', second, step=True)
+            app = lambda: [t for _, t in x.in_app()]
+            wait('the app has it all', lambda: steps(app()) and 'step.txt' in app(), 20)
+            # Its harness has not said it yet, and the app did not wait.
+            time.sleep(1)
+            assert not steps(x.chat()) and 'step.txt' not in x.chat(), (first, x.chat())
+            [o] = [o for o in x.humans() if o['text'] == 'One more']
+            assert o['attempts'][0]['state'] == 'exposed_unconfirmed', o
+            wait('it is said', lambda: [o for o in x.humans() if o['text'] == 'One more' and o['outcome'] == 'settled'], 20)
+            [answer] = steps(app())
+            mine = [HEAD + 'One more', answer, 'step.txt'] if second == MAIL else []
+            then(x, first, mine, [] if mine else ['One more', 'Continuing goal', 'step.txt'])
+
+
+ASKED = '[fixture:slow=1750,{how},reply=Joint,file=joint.txt]'
+
+
+def a_turn_that_took_one_more():
+    for first, second in (('100', MAIL), (MAIL, '100')):
+        with Rig(who=with_mail) as x:
+            x.app('First ' + ASKED.format(how='steer_silent'), author=first)
+            takes_in(x, 'One more', second)
+            app = lambda: [t for _, t in x.in_app()]
+            wait('the app has it', lambda: any(t.startswith('Joint') for t in app()) and 'joint.txt' in app(), 20)
+            [answer] = [t for t in app() if t.startswith('Joint')]
+            time.sleep(1)
+            assert answer not in x.chat() and 'joint.txt' not in x.chat(), (first, x.chat())
+            # What the person writes meanwhile comes after it.
+            x.app('Meanwhile', author=MAIL)
+            time.sleep(1)
+            assert not any('Meanwhile' in t for t in x.chat()), (first, x.chat())
+            wait('both are answered', lambda: all(o['outcome'] == 'settled' for o in x.humans()), 40)
+            asked = HEAD + ('First ' + ASKED.format(how='steer_silent') if first == MAIL else 'One more')
+            then(x, first, [asked, answer, 'joint.txt'], ['One more' if first == MAIL else 'First'])
+            got = x.chat()
+            assert got[0] == asked and sorted(got[1:3]) == sorted((answer, 'joint.txt')), got
+            assert got.index(HEAD + 'Meanwhile') > 2, got
+
+
+def nobody_can_say():
+    for first, second in (('100', MAIL), (MAIL, '100')):
+        with Rig(who=with_mail) as x:
+            x.app('First ' + ASKED.format(how='steer_drop'), author=first)
+            takes_in(x, 'One more', second)
+            app = lambda: [t for _, t in x.in_app()]
+            wait('the app has it', lambda: any(t.startswith('Joint') for t in app()) and 'joint.txt' in app(), 20)
+            wait('its attempt is over', lambda: any(o['attempts'] and o['attempts'][-1]['state'] == 'unknown' for o in x.humans()), 40)
+            of = [d for d in x.observe()['deliveries'] if d['text'].startswith('Joint') or (d.get('file') or {}).get('name') == 'joint.txt']
+            assert [d['speaks_to'] for d in of] == ['unknown'] * 2, of
+            then(x, first, [HEAD + 'One more'] if second == MAIL else [], ['Joint', 'joint.txt'])
+
+
+def killed_while_it_waits():
+    for first, second in (('100', MAIL), (MAIL, '100')):
+        for at in ('waiting', 'sending'):
+            with Rig(who=with_mail) as x:
+                killed = []
+
+                def reached(body):
+                    if at == 'sending' and body.get('text', '').startswith('Joint') and not killed:
+                        killed.append(1)
+                        x.entry.kill()
+                        return True
+                x.bot.drop_when = reached
+                x.app('First ' + ASKED.format(how='steer_silent'), author=first)
+                takes_in(x, 'One more', second)
+                app = lambda: [t for _, t in x.in_app()]
+                wait('the app has it', lambda: 'joint.txt' in app(), 20)
+                [answer] = [t for t in app() if t.startswith('Joint')]
+                if at == 'waiting':
+                    time.sleep(1)
+                    assert answer not in x.chat(), x.chat()
+                    x.entry.kill()
+                x.entry.wait(40)
+                x.start()
+                wait('both are answered', lambda: all(o['outcome'] == 'settled' for o in x.humans()), 40)
+                then(x, (first, at), [answer, 'joint.txt'], [])
+                tries = [w for w in x.bot.writes if w.get('text', '').startswith('Joint')]
+                assert len(tries) == 1, (first, at, tries)
+                assert [t for t in app() if t.startswith('Joint')] == [answer], app()
+
+
 if __name__ == '__main__':
     run([('E1 what is written in the app and its answer are once in the topic, with who and from where', shown_once),
          ('E2 its files too, both ways', files),
@@ -542,12 +679,16 @@ if __name__ == '__main__':
          ('E7 no history is copied, nor what another release left behind', from_here_on),
          ('E8 what the core says of a copied message is there, and no answer to a command', notices),
          ('E9 a copy is answered in Telegram as any other message', answered_in_telegram),
-         ('E10 a late text of what somebody else asked is not copied', late_of_another),
-         ('E11 a late text that a Stop holds is copied once it is released, and once', late_while_stopped),
+         ('E10 a text that comes after its turn is only in the app', only_in_the_app_after_its_turn),
+         ('E11 an answer refused for now is there once, over a Stop', refused_for_now_over_a_stop),
          ('E12 a copy that cannot be marked holds nothing', unmarkable),
          ('E13 what the person wrote is there with every mark', with_every_mark),
          ('E14 a line of theirs like the entry\'s own is there', a_line_like_ours),
          ('E15 a long message is whole and once after a kill and another name', whole_with_another_name),
          ('E16 whose a message is goes by the identifier of each client', by_the_identifier_of_each_client),
-         ('E17 a step of a goal speaks to whom it began for, late or not', a_step_of_a_goal),
-         ('E18 a long answer cut between messages loses no sign', no_sign_lost)])
+         ('E17 a step of a goal speaks to whom it began for', a_step_of_a_goal),
+         ('E18 a long answer cut between messages loses no sign', no_sign_lost),
+         ('E19 a step that took one more message is copied once it is known whose it is', a_step_that_took_one_more),
+         ('E20 a turn that took one more message is copied once, in its place', a_turn_that_took_one_more),
+         ('E21 what nobody can say any more is not copied, and holds nothing', nobody_can_say),
+         ('E22 an entry killed while it waits copies it once', killed_while_it_waits)])

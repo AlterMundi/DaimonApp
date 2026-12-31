@@ -16,9 +16,14 @@
 //!   what its turn began with: one that a worker's end opened goes to where
 //!   the person wrote last. Never a text written on the way to an answer, an
 //!   internal message, or anything for one person alone.
-//! - **When it is in the app.** The core decides where an answer goes, once,
-//!   and when: it is copied after our side gave it to the app, or may have
-//!   ([`Core::given`]; no proof that a device has it), and what a Stop or a pause holds has no copy. That is asked again as it is sent.
+//! - **When it is in the app.** It is copied after our side gave it to the
+//!   app, or may have: no proof that a device has it.
+//! - **Decided once.** While the harness owes an answer about a message sent
+//!   into the turn, whom the turn's answer speaks to may still change
+//!   ([`Core::may_answer_more`]): the answer and its files wait, and what comes
+//!   after them. If nobody can say it any more, the delivery says that it is
+//!   not known, and it is not copied. The app waits for none of it.
+//! - **No text that comes after its turn** ([`Delivery::late`]) is copied.
 //! - **To the topic of this conversation**, whichever window of the app it was
 //!   written in or shown in.
 //! - **By the way an answer goes** (`telegram.rs`): the same writes, format,
@@ -114,8 +119,9 @@ struct Kept {
     first: u64,
     /// Everything up to this id was looked at.
     seen: u64,
-    /// Except these: what the app does not have yet, and a text of a turn that
-    /// goes on, which may prove to be the answer.
+    /// Except these: what the app does not have yet, a text of a turn that goes
+    /// on, which may prove to be the answer, and what waits to know whom an
+    /// answer speaks to.
     waits: BTreeSet<String>,
     owed: Vec<Owed>,
     /// The Telegram message of what the person wrote.
@@ -353,6 +359,8 @@ fn written(core: &Core, o: &Original, home: &str) -> bool {
 enum Verdict {
     Copy,
     Wait,
+    /// It waits, and everything after it.
+    Unsettled,
     No,
 }
 
@@ -362,6 +370,7 @@ fn verdict(core: &Core, d: &Delivery) -> Verdict {
     };
     if d.destination.surface != Surface::Web
         || d.audience != Audience::Everyone
+        || d.late.is_some()
         || d.state == dismissed
     {
         return Verdict::No;
@@ -380,12 +389,19 @@ fn verdict(core: &Core, d: &Delivery) -> Verdict {
             d.turn.is_some() || !d.covers.is_empty() || of_the_conversation
         }
     };
-    if !copied || d.speaks_to != Some(SpeaksTo::Paired) {
-        Verdict::No
-    } else if core.given(d) {
-        Verdict::Copy
-    } else {
-        Verdict::Wait
+    if !copied {
+        return Verdict::No;
+    }
+    // Decided once, when whom it speaks to can change no more.
+    if d.turn.as_ref().is_some_and(|t| core.may_answer_more(t)) {
+        return Verdict::Unsettled;
+    }
+    if d.speaks_to != Some(SpeaksTo::Paired) {
+        return Verdict::No;
+    }
+    match d.state {
+        DeliveryState::Pending | DeliveryState::Sending { .. } => Verdict::Wait,
+        _ => Verdict::Copy,
     }
 }
 
@@ -414,19 +430,24 @@ fn found(core: &Core, kept: &Kept) -> (Vec<String>, BTreeSet<String>) {
     let mut copied = Vec::new();
     // An answer goes after everything recorded before its last part.
     let mut last: BTreeMap<_, u64> = BTreeMap::new();
-    for (n, d) in core.deliveries().filter_map(|d| Some((new(&d.id.0)?, d))) {
-        match verdict(core, d) {
+    let news: Vec<_> = (core.deliveries())
+        .filter_map(|d| Some((new(&d.id.0)?, d, verdict(core, d))))
+        .collect();
+    let unsettled = |(n, _, v): &(u64, _, Verdict)| matches!(v, Verdict::Unsettled).then_some(*n);
+    let until = news.iter().filter_map(unsettled).min().unwrap_or(u64::MAX);
+    for (n, d, verdict) in news {
+        match verdict {
             Verdict::No => {}
-            Verdict::Wait => {
-                waits.insert(d.id.0.clone());
-            }
-            Verdict::Copy => {
+            Verdict::Copy if n < until => {
                 let of = (d.turn.clone(), d.late.clone());
                 if of != (None, None) {
                     let at = last.entry(of).or_default();
                     *at = n.max(*at);
                 }
                 copied.push((n, d));
+            }
+            _ => {
+                waits.insert(d.id.0.clone());
             }
         }
     }
@@ -442,11 +463,13 @@ fn found(core: &Core, kept: &Kept) -> (Vec<String>, BTreeSet<String>) {
             ((at.unwrap_or(n), rank(d.kind), d.part, n), d.id.0.clone())
         })
         .collect();
-    line.extend(
-        core.originals()
-            .filter(|o| written(core, o, &kept.of))
-            .filter_map(|o| Some(((new(&o.id.0)?, 0, 0, 0), o.id.0.clone()))),
-    );
+    for o in core.originals().filter(|o| written(core, o, &kept.of)) {
+        match new(&o.id.0) {
+            Some(n) if n < until => line.push(((n, 0, 0, 0), o.id.0.clone())),
+            Some(_) => _ = waits.insert(o.id.0.clone()),
+            None => {}
+        }
+    }
     line.sort();
     (line.into_iter().map(|(_, id)| id).collect(), waits)
 }
@@ -524,7 +547,7 @@ fn message(core: &Core, owed: &Owed, kept: &Kept, who: Option<&str>) -> Next {
         };
         match verdict(core, d) {
             Verdict::Copy => {}
-            Verdict::Wait => return Next::Held,
+            Verdict::Wait | Verdict::Unsettled => return Next::Held,
             Verdict::No => return Next::Over,
         }
         whole = d.cut() == Some(Cut::default());
