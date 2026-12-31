@@ -9,6 +9,8 @@ use daimon_engine_flag::{
 use serde_json::{Value, json};
 
 const OLD: u64 = 100;
+const TOLD: u64 = OLD + 50;
+const MONTH: u64 = 30 * 24 * 60 * 60 * 1_000;
 
 fn asleep() -> (FlagStore, ConversationKey, ConversationKey) {
     let mut s = FlagStore::memory().unwrap();
@@ -400,7 +402,6 @@ fn what_a_person_was_told_nobody_answers_is_kept_and_no_engine_takes_it() {
         seq
     };
     let ids = |all: Vec<JournalEntry>| all.into_iter().map(|e| e.dedup).collect::<Vec<_>>();
-    const TOLD: u64 = OLD + 50;
 
     // The ones that they were told of, and no other; at the moment they were.
     let (mut s, garden, _) = asleep();
@@ -445,15 +446,14 @@ fn what_a_person_was_told_nobody_answers_is_kept_and_no_engine_takes_it() {
     assert_eq!(s.admitted("one").unwrap().unwrap().seq, one);
     assert_eq!(ids(s.written_to(&garden, 9).unwrap()), ["later", "one"]);
     assert_eq!(ids(s.claim(Engine::Old, 200, 9).unwrap()), ["later"]);
-    // It is not one that was never used.
-    assert!(s.assign(&garden, Engine::New, 200).is_err());
 
     // It is forgotten a month after they were told, as what `compact` takes, and
     // then the same one would come in as new.
-    const MONTH: u64 = 30 * 24 * 60 * 60 * 1_000;
     let (mut s, garden, _) = asleep();
     let one = write(&mut s, &garden, "one", human, &said(1, "hi"));
     s.close_told(&garden, 1, &[one], TOLD, TOLD).unwrap();
+    // Until then it is not one that was never used.
+    assert!(s.assign(&garden, Engine::New, 200).is_err());
     for (now, kept) in [(TOLD + MONTH, true), (TOLD + MONTH + 1, false)] {
         s.close_told(&garden, 1, &[], now, now).unwrap();
         assert_eq!(s.admitted("one").unwrap().is_some(), kept, "{now}");
