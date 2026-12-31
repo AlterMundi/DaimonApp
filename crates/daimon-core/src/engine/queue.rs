@@ -949,6 +949,7 @@ impl Core {
             unguided: None,
             project_line: None,
             status_line: None,
+            compacting: None,
             trial,
             for_another: false,
             replaced_goal: None,

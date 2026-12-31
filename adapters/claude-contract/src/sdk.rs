@@ -241,6 +241,8 @@ pub struct Sdk {
     restore: Option<Restore>,
     /// Those hooks said it: the boundary that follows tells nothing new.
     hooked: bool,
+    /// It said that it compacts now.
+    compacts: bool,
     /// What Claude last said of its session (`session_state_changed`): idle,
     /// once a turn and all that follows it is over, or running, from the
     /// moment work in the background wakes it, seconds before its first word.
@@ -391,7 +393,7 @@ impl Sdk {
         self.cancels = false;
         self.background.clear();
         self.over.clear();
-        (self.restore, self.hooked) = (None, false);
+        (self.restore, self.hooked, self.compacts) = (None, false, false);
         self.agents.clear();
         self.inside.clear();
         self.ends.clear();
@@ -1174,6 +1176,8 @@ impl Sdk {
 
     pub fn submit(&mut self, kit: &mut Kit, text: &str) -> Result<(), String> {
         self.interrupting = false;
+        // A compaction whose end nobody told was the last turn's.
+        self.compacts = false;
         self.last.clear();
         self.past.extend(self.steers.drain(..).map(|(id, _)| id));
         self.past.extend(self.answered.drain(..));
@@ -1357,7 +1361,7 @@ impl Sdk {
         if let Some(r) = self.restore.as_mut() {
             r.came[part] = Some(id.clone());
         }
-        self.hooked = true;
+        (self.hooked, self.compacts) = (true, false);
         vec![Native::Compacted, Native::RestoreAsk(token)]
     }
 
@@ -1504,10 +1508,24 @@ impl Sdk {
                 self.idles = Some(v["state"] == "idle");
                 self.woken &= v["state"] != "idle";
             }
+            // What Claude does while it says nothing: it compacts, asks its
+            // model, or neither. Only the first is told, and its end where
+            // no compaction came of it. A subagent's own is not the session's.
+            "system"
+                if v["subtype"] == "status"
+                    && v["parent_tool_use_id"].is_null()
+                    && v["agent_id"].is_null() =>
+            {
+                let now = v["status"] == "compacting";
+                if now != std::mem::replace(&mut self.compacts, now) {
+                    out.push(Native::Compacting(now));
+                }
+            }
             // Claude compacted its context (auto or /compact): what the
             // summary lost goes with the next prompt (#1802), unless its
             // hooks asked for it already.
             "system" if v["subtype"] == "compact_boundary" => {
+                self.compacts = false;
                 self.restore_over();
                 if !std::mem::take(&mut self.hooked) {
                     out.push(Native::Compacted);
