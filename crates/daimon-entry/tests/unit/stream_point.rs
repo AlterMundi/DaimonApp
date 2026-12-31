@@ -72,7 +72,6 @@ fn part(n: u64, turn: u64, original: u64, state: DeliveryState) -> Delivery {
         late: None,
         said: None,
         progress: None,
-        took: None,
         quiet: false,
     }
 }

@@ -340,7 +340,6 @@ fn answer(
         late: None,
         said: None,
         progress: None,
-        took: None,
         quiet: false,
     }
 }
@@ -492,10 +491,9 @@ fn what_a_turn_says_is_told_while_it_runs_and_once() {
     ended[0].parts = 2;
     (ended[2].part, ended[2].parts) = (1, 2);
     ended[1].progress = Some(ProgressText::Gone);
-    ended[2].took = Some(ended[1].id.clone());
     assert_eq!(write(&mut w, true, ended.clone()).new, 2);
-    let named = ["d-e0000000004:answer"];
-    let all = [&live[..], &named, &["t-e0000000002:completed"]].concat();
+    let own = ["d-e0000000005 answer"];
+    let all = [&live[..], &own, &["t-e0000000002:completed"]].concat();
     assert_eq!(told(&path), all);
     // A restart finds the same.
     let mut again = ok(Writer::new(&path, "100", "-1001:8"));
@@ -764,9 +762,9 @@ fn an_end_that_was_told_is_not_told_again_with_the_answer() {
     }
 }
 
-/// What was said on the way is named once as the answer where the core made it
-/// so, in whatever pass that is seen: never because something says the same. An
-/// answer that has its own row says so by itself.
+/// The last text of a turn is its answer once, in whatever pass that is seen:
+/// named where it was said on the way and is the same delivery, with a row of
+/// its own where it is another one. Never because something says the same.
 #[test]
 fn the_row_that_proves_to_be_the_answer_is_named() {
     let of = |n: u32, kind, text: &str, state| {
@@ -792,11 +790,6 @@ fn the_row_that_proves_to_be_the_answer_is_named() {
         one.progress = Some(ProgressText::Moved { to: id(to) });
         one
     };
-    let took = |n, text, was, state| {
-        let mut one = of(n, said, text, state);
-        one.took = Some(id(was));
-        one
-    };
     // the same answer for a message read late, that came by the app's general
     let elsewhere = |n, text| {
         let mut one = seen(n, said, text);
@@ -810,7 +803,11 @@ fn the_row_that_proves_to_be_the_answer_is_named() {
     };
     let part = |mut one: daimon_core::model::Delivery, part| {
         (one.part, one.parts) = (part, 2);
-        one.said = one.took.is_none().then_some(part);
+        one.said = Some(part);
+        one
+    };
+    let last = |mut one: daimon_core::model::Delivery| {
+        (one.part, one.parts) = (1, 2);
         one
     };
     let piece = |mut one: daimon_core::model::Delivery, part| {
@@ -835,62 +832,62 @@ fn the_row_that_proves_to_be_the_answer_is_named() {
         (
             "sent apart, and its words were there",
             vec![seen(5, progress, "World")],
-            vec![gone(5, "World"), took(6, "World", 5, published())],
-            vec![5],
+            vec![gone(5, "World"), seen(6, said, "World")],
             vec![],
+            vec![6],
         ),
         (
             "the same, seen before it is taken out",
             vec![seen(5, progress, "World")],
-            vec![moves(5, 6), took(6, "World", 5, published())],
-            vec![5],
+            vec![moves(5, 6), seen(6, said, "World")],
             vec![],
+            vec![6],
         ),
         (
             "the same, settled by a person",
             vec![seen(5, progress, "World")],
             vec![
                 seen(5, progress, "World"),
-                took(6, "World", 5, settled.clone()),
+                of(6, said, "World", settled.clone()),
             ],
-            vec![5],
             vec![],
+            vec![6],
         ),
         (
             "it is given at a second place too",
             vec![seen(5, progress, "World")],
             vec![
                 gone(5, "World"),
-                took(6, "World", 5, published()),
+                seen(6, said, "World"),
                 elsewhere(7, "World"),
             ],
-            vec![5],
             vec![],
+            vec![6],
         ),
         (
             "only the second place has it",
             vec![seen(5, progress, "World")],
             vec![
                 moves(5, 6),
-                took(6, "World", 5, dismissed.clone()),
-                elsewhere(7, "World"),
-            ],
-            vec![5],
-            vec![],
-        ),
-        (
-            "the second place has it, and its words were never there",
-            vec![],
-            vec![
-                gone(5, "World"),
-                took(6, "World", 5, dismissed.clone()),
+                of(6, said, "World", dismissed.clone()),
                 elsewhere(7, "World"),
             ],
             vec![],
             vec![7],
         ),
         (
-            "nobody took what says the same",
+            "the second place has it, and its words were never there",
+            vec![],
+            vec![
+                gone(5, "World"),
+                of(6, said, "World", dismissed.clone()),
+                elsewhere(7, "World"),
+            ],
+            vec![],
+            vec![7],
+        ),
+        (
+            "only the second place has it, and the words stay there",
             vec![seen(5, progress, "World")],
             vec![seen(5, progress, "World"), elsewhere(7, "World")],
             vec![],
@@ -902,10 +899,10 @@ fn the_row_that_proves_to_be_the_answer_is_named() {
             vec![
                 part(seen(5, said, "World"), 0),
                 gone(6, "World"),
-                part(took(7, "World", 6, published()), 1),
+                last(seen(7, said, "World")),
             ],
-            vec![6],
             vec![],
+            vec![7],
         ),
         (
             "written outside the turn, and it says what was said",
@@ -913,24 +910,24 @@ fn the_row_that_proves_to_be_the_answer_is_named() {
             vec![
                 seen(4, progress, "I look"),
                 gone(5, "World"),
-                took(6, "World", 5, published()),
+                seen(6, said, "World"),
                 apart(7, "I look"),
                 apart(8, "World"),
             ],
-            vec![5],
-            vec![7, 8],
+            vec![],
+            vec![6, 7, 8],
         ),
         (
-            "from before the core kept what it took",
+            "in its place, and given at a second one",
             vec![seen(5, progress, "World")],
-            vec![gone(5, "World"), seen(6, said, "World")],
-            vec![],
+            vec![seen(5, said, "World"), elsewhere(7, "World")],
+            vec![5],
             vec![],
         ),
         (
             "sent apart, and its words were never there",
             vec![],
-            vec![gone(5, "World"), took(6, "World", 5, published())],
+            vec![gone(5, "World"), seen(6, said, "World")],
             vec![],
             vec![6],
         ),
@@ -976,7 +973,7 @@ fn the_row_that_proves_to_be_the_answer_is_named() {
             vec![seen(5, progress, "World")],
             vec![
                 seen(5, progress, "World"),
-                took(6, "World", 5, dismissed.clone()),
+                of(6, said, "World", dismissed.clone()),
             ],
             vec![],
             vec![],

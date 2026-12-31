@@ -66,15 +66,14 @@
 //!   can grow (a steer acknowledged late), so they are not part of it.
 //! - **As it happens.** What a turn says while it runs is written once
 //!   Telegram has it, as a `progress` reply that answers nothing: it keeps its
-//!   key and stays as it was written when it proves to be a part of the answer,
-//!   and an answer with the same words, sent as a message of its own, is not
-//!   written again. Then a status (`ID:answer`) says of the row with the last
-//!   text of the turn that it is the answer, once for each row, because the
-//!   core made it so: the same delivery, or the one that the answer took
-//!   (`Delivery::took`). Never because the words are the same. The texts
-//!   before it were only said on the way. A text written outside any turn is of its
-//!   own, whatever it says. After the turn none is written any more. A step of the goal
-//!   is told to run from its start, though it said nothing yet.
+//!   key and stays as it was written when it proves to be a part of the answer.
+//!   Where that same delivery is the last text of its turn, a status
+//!   (`ID:answer`) says once that it is the answer; the texts before it were
+//!   only said on the way. An answer sent as a message of its own has its own
+//!   row, also where its words were there as said on the way: they are there
+//!   twice, and only one of them is the answer. The words are never compared
+//!   to know which it was. After the turn none is written any more. A step of
+//!   the goal is told to run from its start, though it said nothing yet.
 //! - **Settled by hand is said so.** An answer whose acknowledgement was lost
 //!   and that a person settled as seen, or dismissed, ends the wait of its
 //!   original (#1861), with `by_hand` in the status: never a receipt of
@@ -103,10 +102,10 @@ use std::time::Duration;
 use daimon_core::Core;
 use daimon_core::files::MAX_FILE_BYTES;
 use daimon_core::host::HostHandle;
-use daimon_core::ids::{DeliveryId, OriginalId, Timestamp, TurnId};
+use daimon_core::ids::{OriginalId, Timestamp, TurnId};
 use daimon_core::model::{
     Audience, Author, ConsultationState, Delivery, DeliveryKind, DeliveryState, PEER_MESSAGES,
-    ProgressText, ResolveAction, Surface, TRIBE_MEMBER, TurnResult, anothers, whose_turn,
+    ResolveAction, Surface, TRIBE_MEMBER, TurnResult, anothers, whose_turn,
 };
 use daimon_core::observe::{Observation, OriginalView, TurnView};
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, params};
@@ -156,7 +155,8 @@ pub(crate) struct Row {
 pub(crate) enum Only {
     #[default]
     Always,
-    /// Not if one of these is there: the same words, shown while the turn ran.
+    /// Not if one of these is there: the same text of the answer, at another
+    /// place.
     Without(Vec<String>),
     /// Not if the Gateway already shows this message of the app here, as it
     /// does with what was said by voice.
@@ -456,25 +456,6 @@ fn for_others(obs: &Observation, home: &str) -> HashMap<TurnId, Value> {
     turns.filter_map(|t| Some((t.id.clone(), of(t)?))).collect()
 }
 
-/// The text said on the way that the core made this answer (`Delivery::took`):
-/// its own, or that of the same part of the same answer at another destination,
-/// where a message that was read late gets it again. One that was said on the
-/// way itself (`said`) took none.
-fn took<'a>(all: &'a [Delivery], d: &'a Delivery) -> Option<&'a DeliveryId> {
-    let same = |x: &&Delivery| {
-        x.kind == d.kind
-            && x.late.is_none()
-            && (&x.turn, x.part, x.parts) == (&d.turn, d.part, d.parts)
-            && x.destination != d.destination
-            && x.text == d.text
-    };
-    d.took.as_ref().or_else(|| {
-        (d.said.is_none())
-            .then(|| all.iter().filter(same).find_map(|x| x.took.as_ref()))
-            .flatten()
-    })
-}
-
 /// Whether it is the last text of its turn, or a piece of it. The core makes
 /// all that a turn said on the way parts of its result, and only the last one
 /// is what the person waits for: the others stay where they were said.
@@ -492,17 +473,14 @@ fn is_last(all: &[Delivery], d: &Delivery) -> bool {
         .is_some_and(|last| last.id == d.id || d.said.is_some() && last.said == d.said)
 }
 
-/// The same for an answer of before the core kept which text it took: those of
-/// its turn that say the same and were taken by one, or by whoever settled it.
-/// It is not written twice; which one it was is not said.
-fn taken_before(all: &[Delivery], d: &Delivery) -> Vec<String> {
-    let settled = matches!(d.state, DeliveryState::Resolved { .. });
+/// The same last text of the answer at another place, where a message that was
+/// read late gets it again: the conversation has it once.
+fn elsewhere(all: &[Delivery], d: &Delivery) -> Vec<String> {
     (all.iter())
-        .filter(|x| x.kind == DeliveryKind::Progress && x.turn == d.turn && x.text == d.text)
-        .filter(|x| {
-            let gone = Some(ProgressText::Gone);
-            settled || x.progress == gone || matches!(x.progress, Some(ProgressText::Moved { .. }))
-        })
+        .filter(|x| x.kind == DeliveryKind::Answer && d.kind == x.kind)
+        .filter(|x| d.late.is_none() && x.late.is_none() && x.destination != d.destination)
+        .filter(|x| (&x.turn, x.part, x.parts) == (&d.turn, d.part, d.parts) && x.text == d.text)
+        .filter(|x| is_last(all, x))
         .map(|x| x.id.0.clone())
         .collect()
 }
@@ -720,16 +698,6 @@ pub(crate) fn rows(
         let turn = (d.turn.as_ref())
             .filter(|_| answers || kind == "progress")
             .map(|t| t.0.clone());
-        // What was said on the way and the core made this answer, or the same
-        // one where it was given first.
-        let took = (kind == "answer" && d.late.is_none())
-            .then(|| took(&obs.deliveries, d))
-            .flatten();
-        let before = match took {
-            Some(id) => vec![id.0.clone()],
-            None if kind == "answer" && d.late.is_none() => taken_before(&obs.deliveries, d),
-            None => Vec::new(),
-        };
         // Nothing that changes after it is written: the originals a reply
         // covers can grow (a steer acknowledged late), so coverage is the
         // originals' own answered status, not part of the reply.
@@ -757,15 +725,13 @@ pub(crate) fn rows(
             text,
             whole,
             doc,
-            only: if before.is_empty() {
-                Only::Always
-            } else {
-                Only::Without(before.clone())
+            only: match elsewhere(&obs.deliveries, d) {
+                other if other.is_empty() => Only::Always,
+                other => Only::Without(other),
             },
         });
-        if kind == "answer" && (took.is_some() || is_last(&obs.deliveries, d)) {
-            // It took that one, or is that one itself.
-            let it = took.unwrap_or(&d.id).0.clone();
+        if kind == "answer" && is_last(&obs.deliveries, d) {
+            let it = d.id.0.clone();
             let mut doc = json!({"local_turn": turn, "conversation": home, "engine": "new",
                 "answer": it});
             if let Some(who) = d.turn.as_ref().and_then(|t| others.get(t)) {

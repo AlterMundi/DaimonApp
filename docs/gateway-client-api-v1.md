@@ -383,16 +383,18 @@ readers are not switched yet.
   `matrix:MESSAGE`): a client that reads both shows it once.
   Who wrote over Matrix has `name` too, when the owner's labels registry names
   that being.
-  What a turn says while it runs is a `reply` with `kind: "progress"`, and is not
-  written again if it proves to be the answer: the last text of its turn, which
-  may be in pieces. Then a `status` of `core_deliveries` comes, with the
-  `doc.delivery` of that `reply` in `answer`: it is the answer from there on, as
-  one with `kind: "answer"` that came at that moment. It comes once for each of
-  those replies, which may be after the end of its turn. A `progress` reply of
-  `core_deliveries` that no `status` names is, so far, only what was said on the way. Nothing else follows from there being no
-  `status`: not about the turn, nor about an answer that has its own row or that
-  the Gateway wrote. An earlier release wrote none, and an answer that was moved
-  before this one stays as it was.
+  What a turn says while it runs is a `reply` with `kind: "progress"`. The answer
+  of the turn is its last text, which may be in pieces, and it is said in one of
+  two ways. Where that text is the same delivery that was said on the way, its
+  `reply` is not written again: a `status` of `core_deliveries` comes with its
+  `doc.delivery` in `answer`, once, which may be after the end of the turn. It is
+  the answer from there on, as one with `kind: "answer"` that came at that moment.
+  Where the answer has a message of its own, it is a `reply` with
+  `kind: "answer"`, also if the same words are there as said on the way: then
+  they are shown twice, and only that one is the answer. A `progress` reply that
+  no `status` names is, so far, only what was said on the way; nothing follows
+  from it about the turn. An earlier release wrote neither for an answer whose
+  words were there: this one writes its `reply` when it starts.
   What it says in a turn that serves nothing of the person has `asked_by`, with
   whose it is in `kind`: `topic` (another conversation, with `conversation` and
   `name`), `being` (another being, or somebody of the tribe, with `author` and

@@ -74,7 +74,8 @@ S21. what the stream shows is never taken as input, by either engine: not
 
 S22. what a turn says while it runs is in the app while it runs, after the
      message it works on, which still waits; an answer with the same words, a
-     message of its own in Telegram, is not there twice, nor after a restart.
+     message of its own in Telegram, has its own row, once, also after a
+     restart.
 
 S23. a delivery that a person settles by hand (#1861): the running writer ends
      the wait of its message and says who ended it, never a receipt of
@@ -283,14 +284,12 @@ def as_it_happens():
         events = g.until('the turn completed', lambda m: 'completed' in str(kinds(m)) and 'answered' in str(kinds(m)))
         x.restart()
         time.sleep(3)
-        assert g.mine() == events and said(events) == ['I look first.', 'It is built.'], kinds(g.mine())
-        # Both were there as said on the way. The last one, which has a message
-        # of its own in Telegram, is named as the answer, once.
-        there = [e['doc']['delivery'] for e in events if e['kind'] == 'reply' and e['doc']['kind'] == 'progress']
-        named = [e['doc']['answer'] for e in events if e['kind'] == 'status' and e['source'] == 'core_deliveries']
-        assert len(there) == 2 and named == there[1:], (there, named)
+        assert g.mine() == events and said(events) == ['I look first.', 'It is built.', 'It is built.'], kinds(g.mine())
+        # The answer has a message of its own in Telegram, and its own row here;
+        # its words stay where they were said on the way.
+        assert [e['doc']['kind'] for e in events if e['kind'] == 'reply'] == ['progress', 'progress', 'answer'], kinds(events)
         items = g.thread()
-        assert [(i['role'], i.get('receipt')) for i in items] == [('user', 'done'), ('assistant', None), ('assistant', None)], items
+        assert [(i['role'], i.get('receipt')) for i in items] == [('user', 'done'), *[('assistant', None)] * 3], items
 
 
 def stopped():

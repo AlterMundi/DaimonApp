@@ -369,7 +369,7 @@ impl Core {
         }
     }
 
-    /// This text is the answer, which `to` carries now, and says so for good.
+    /// This text is the answer, which `to` carries now.
     pub(crate) fn move_out(&mut self, mut d: Delivery, to: DeliveryId) {
         let was = match d.progress.take() {
             // Perhaps there: taken out like one that is.
@@ -381,10 +381,6 @@ impl Core {
             }
             _ => d.state.clone(),
         };
-        if let Some(mut answer) = self.state.deliveries.get(&to).cloned() {
-            answer.took = Some(d.id.clone());
-            self.put_delivery(answer);
-        }
         d.progress = Some(ProgressText::Moved { to });
         settle_progress(&mut d, was, self.now);
         self.put_delivery(d);

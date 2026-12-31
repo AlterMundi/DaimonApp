@@ -1372,13 +1372,6 @@ pub struct Delivery {
     /// message of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<ProgressText>,
-    /// The text of the turn's progress message that proved to be this answer:
-    /// it has said the same since then. It is written with
-    /// [`ProgressText::Moved`] and stays when that text is taken out, or a
-    /// person settles this one. Nothing is decided by it here: whoever shows
-    /// both follows it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub took: Option<DeliveryId>,
     /// It is shown without a sound or a notification of the surface.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quiet: bool,

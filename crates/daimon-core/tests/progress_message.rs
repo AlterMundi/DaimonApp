@@ -9,11 +9,10 @@ use std::collections::BTreeMap;
 use common::{Sim, caps};
 use daimon_core::contract::{AdapterEvent, Capabilities, ContinuationDecision, Request, SteerAck};
 use daimon_core::engine::status_line::StatusEnd;
-use daimon_core::ids::{DeliveryId, HumanId, SessionId, Timestamp, TurnId};
+use daimon_core::ids::{HumanId, SessionId, Timestamp, TurnId};
 use daimon_core::model::Spend;
 use daimon_core::model::{
-    Author, Delivery, DeliveryKind, DeliveryState, ProgressText, ResolveAction, ResultPart,
-    Surface, TurnResult,
+    Author, Delivery, DeliveryState, ProgressText, ResolveAction, ResultPart, Surface, TurnResult,
 };
 use daimon_core::{CoreConfig, Store};
 
@@ -136,26 +135,6 @@ impl Chat {
     }
 }
 
-/// The answer that took each of the texts that stood in a progress message, by
-/// what both say. A text that is moving names the same answer.
-fn took(s: &Sim) -> Vec<(DeliveryId, String)> {
-    let all = s.obs().deliveries;
-    let find = |id: &DeliveryId| all.iter().find(|d| d.id == *id).unwrap();
-    for d in &all {
-        if let Some(ProgressText::Moved { to }) = &d.progress {
-            assert_eq!(find(to).took.as_ref(), Some(&d.id));
-        }
-    }
-    (all.iter())
-        .filter_map(|d| {
-            let was = find(d.took.as_ref()?);
-            assert_eq!((was.kind, &was.text), (DeliveryKind::Progress, &d.text));
-            assert_eq!((d.kind, &d.turn), (DeliveryKind::Answer, &was.turn));
-            Some((was.id.clone(), d.text.clone()))
-        })
-        .collect()
-}
-
 /// Shows each text while it is the newest, as a turn that works on does.
 fn told(s: &mut Sim, chat: &mut Chat, sid: &SessionId, turn: &TurnId, texts: &[&str]) {
     for (n, text) in (0..).zip(texts) {
@@ -213,9 +192,6 @@ fn an_answer_shown_early_is_never_missing_from_the_chat() {
         s.outcome(&sid, &turn, completed(texts));
         assert!(s.core.progress_removals(Surface::Telegram).is_empty());
         assert!(s.original(&o).receipts.publication.is_none());
-        let taken = took(&s);
-        assert_eq!(taken.len(), 1);
-        assert_eq!(taken[0].1, "Built.");
         // Handed over and not confirmed, or lost: it stays where it is.
         let now = s.t();
         let answer = s.core.pending_deliveries(Surface::Telegram);
@@ -233,7 +209,6 @@ fn an_answer_shown_early_is_never_missing_from_the_chat() {
         assert_eq!(chat.all(&mut s), expected);
         assert_eq!(s.outcome_of(&o), "settled");
         assert!(s.core.progress_removals(Surface::Telegram).is_empty());
-        assert_eq!(took(&s), taken, "also once it is taken out");
     }
 }
 
@@ -261,7 +236,6 @@ fn a_person_who_settles_an_answer_that_may_be_lost_ends_its_removal() {
         assert_eq!(chat.all(&mut s), ["One.\n\nBuilt."]);
         let moved = |d: &Delivery| matches!(d.progress, Some(ProgressText::Moved { .. }));
         assert!(!s.core.observe().deliveries.iter().any(moved));
-        assert_eq!(took(&s).len(), 1, "a person settles whether it arrived");
     }
 }
 
