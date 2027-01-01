@@ -32,7 +32,7 @@ BINDING = 'a' * 64
 ENTRY = [100, {'chat_id': 100, 'thread_id': 1}, 1, 'entry']
 # What the native app calls by its v1 name; the page still has its own route for each.
 APP_OPERATIONS = {'topic.list', 'topic.commands', 'changes', 'file.upload', 'voice.submit',
-    'speech.read', 'request.list', 'request.read', 'request.receipt', 'request.decide', 'alert.list'}
+    'speech.read', 'request.list', 'request.read', 'request.receipt', 'request.decide'}
 ORIGINAL_OPERATIONS = {'original.list', 'original.submit', 'original.receipt', 'original.trace', 'original.updates'}
 
 RUNNING_TABLES = '''CREATE TABLE turns(id INTEGER PRIMARY KEY,status TEXT,session_id INTEGER,from_user_id INTEGER,
@@ -215,7 +215,7 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
         device = self.device()
         limited = valid('descriptor', self.client.get('/api/gateway/v1', headers=device).json())
         self.assertEqual(limited['client'], {'kind': 'device'})
-        self.assertEqual(set(limited['operations']), ORIGINAL_OPERATIONS | (APP_OPERATIONS - {'topic.list', 'request.decide', 'alert.list'}) | {'stream.events', 'event.text'})
+        self.assertEqual(set(limited['operations']), ORIGINAL_OPERATIONS | (APP_OPERATIONS - {'topic.list', 'request.decide'}) | {'stream.events', 'event.text'})
         body = self.original()
         self.assertEqual(self.client.post('/api/gateway/v1/originals', json=body, headers=device).status_code, 200)
         self.assertEqual(self.submissions[-1][0], 'submit')  # A device never gets private host access.

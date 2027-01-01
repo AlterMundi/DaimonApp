@@ -19,7 +19,6 @@ pub fn schema() -> Value {
     root::<v1::StreamPage>(&mut generator);
     root::<v1::StreamInstructions>(&mut generator);
     root::<v1::EventText>(&mut generator);
-    root::<v1::Alerts>(&mut generator);
     root::<v1::OriginalSubmit>(&mut generator);
     root::<v1::OriginalSubmitted>(&mut generator);
     root::<v1::OriginalReceipt>(&mut generator);

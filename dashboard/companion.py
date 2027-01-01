@@ -135,7 +135,7 @@ def permitted(method, path, scope='interaction_only', artifact_access=False, ale
         return method == 'GET' and scope == 'interaction_only' and coordination_access is True
     if path == '/api/interaction/foreground':
         return method=='GET' and scope in ('interaction_only','monitor_readonly')
-    if path in ('/api/interaction/alerts', '/api/gateway/v1/alerts'):
+    if path == '/api/interaction/alerts':
         return scope == 'interaction_only' and alerts_access is True and method == 'GET'
     if path == '/api/interaction/artifacts' or path.startswith('/api/interaction/artifacts/'):
         return scope == 'interaction_only' and artifact_access is True and method == 'GET' and re.fullmatch(r'/api/interaction/artifacts(?:/[a-f0-9-]{36})?', path) is not None

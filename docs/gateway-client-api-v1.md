@@ -60,7 +60,6 @@ takes effect at once.
 | `speech.read` | `POST /api/gateway/v1/speech` | a part of an answer read aloud (`/api/interaction/audio`) |
 | `request.list`, `request.read`, `request.receipt` | `GET /api/gateway/v1/requests[/{request}[/receipt]]` | what conversations ask of the person (`/api/interaction/requests`) |
 | `request.decide` | `POST /api/gateway/v1/requests/{request}` | their decision |
-| `alert.list` | `GET /api/gateway/v1/alerts?language=TAG` | what is wrong now that [concerns the person](#what-is-wrong) |
 | `home.read` | `GET /api/gateway/v1/topics/{topic}/home` | scoped Home publisher |
 | `home.publish` | `POST /api/gateway/v1/topics/{topic}/home/publications` | scoped Home publisher |
 | `home.set-visibility` | `POST /api/gateway/v1/topics/{topic}/home/visibility` | scoped Home publisher |
@@ -349,19 +348,6 @@ original ID and CSRF header. An identical retry returns the existing receipt; an
 interrupted HTTP response is resolved by reading the receipt. Admission, native
 acceptance, completion and projection delivery stay distinct. The topic reads
 do not add a direct topic writer or a transport grant.
-
-## What is wrong
-
-`alert.list` gives `daimon.gateway-alerts/v1`: what is wrong now that concerns the
-person, each one while it is open. The rule is the one of the Telegram notices
-([alerts](alerts.md#what-the-human-reads)), in the same function: what needs the person, what is
-critical, and a broken channel of the daimon's, after its grace; it is selected once for each look of the receiver. What the daimon handles
-by itself is not in it, and neither is how much of that there is. Each one has the words of the
-lexicon in the language asked (`language`, else the receiver's) and no identifier, code or text
-of a producer. `state` is `unknown` while the last look is old or failed: nothing is then said to be wrong,
-nor to be well. `valid_for` is for how many seconds from the answer it holds without another one: a client that has
-no newer one by then says that it cannot be known since `observed_at`, and reads again before it. Its permission is the one of the web's alerts (`alerts_access`); a Gateway without Alerts answers 404.
-`changes` names `alerts` to a device only when this changed, and not each time that the receiver looks.
 
 ## Integrator stream
 

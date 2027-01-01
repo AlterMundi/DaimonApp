@@ -43,7 +43,6 @@ OPERATIONS = {
     "request.read": ("GET", "/api/gateway/v1/requests/{request}", "/api/gateway/v1/requests/" + "0" * 32),
     "request.receipt": ("GET", "/api/gateway/v1/requests/{request}/receipt", "/api/gateway/v1/requests/" + "0" * 32 + "/receipt"),
     "request.decide": ("POST", "/api/gateway/v1/requests/{request}", "/api/gateway/v1/requests/" + "0" * 32),
-    "alert.list": ("GET", "/api/gateway/v1/alerts", "/api/gateway/v1/alerts"),
     "file.read": ("GET", "/api/gateway/v1/stream/{seq}/files/{sha256}", "/api/gateway/v1/stream/1/files/" + "0" * 64),
 }
 HOME_OPERATIONS = {

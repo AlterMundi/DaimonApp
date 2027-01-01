@@ -6,7 +6,6 @@ affected, the consequence and whether the human needs to do anything.
 Producer summaries, actions, identifiers and codes never enter it: they stay in
 the Sessions diagnostic disclosure and in the daimon report.
 """
-import copy
 import json
 from pathlib import Path
 import re
@@ -46,14 +45,6 @@ class Notices:
                 if candidate in self.languages:
                     return candidate
         return self.default
-
-    def in_language(self, requested):
-        """The same policy in the words that a reader asks for, or in these."""
-        if not requested:
-            return self
-        other = copy.copy(self)
-        other.language = self.select(requested)
-        return other
 
     def owner(self, projection):
         return 'human' if projection.get('problem_code') in self.human_codes else 'daimon'

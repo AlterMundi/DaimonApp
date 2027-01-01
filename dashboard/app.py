@@ -16,7 +16,7 @@ import time
 import tomllib
 from urllib.parse import parse_qsl, urlparse, urlencode
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, HTMLResponse, Response, StreamingResponse, RedirectResponse
 from init_data_py import errors, validate_by_signature
 
@@ -519,8 +519,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         device = bool(request.headers.getlist('authorization'))
         alert_reads = dict(session).get('scope') is None or dict(session).get('alerts_access') is True
         subscriptions = {'conversation': app.state.native_history.subscribe}
-        # Each look of the receiver is told to a page. A phone would wake, and read again, every few seconds.
-        alert_subscribe = getattr(alerts, 'subscribe_person' if device else 'subscribe', None) if alert_reads else None
+        alert_subscribe = getattr(alerts, 'subscribe', None) if alert_reads else None
         if alert_subscribe:
             subscriptions['alerts'] = alert_subscribe
         async def stream():
@@ -1873,15 +1872,6 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         # The conversation has what concerns the person; the technical record is of the Sessions page.
         return {**{key: result[key] for key in ('state', 'observed_at', 'observer_state', 'person') if key in result},
                 'attention':attention_projection(result, getattr(alerts, 'notices', None)), 'read_only':True}
-
-    @app.get('/api/gateway/v1/alerts')
-    def alerts_of_the_person(request: Request, language: str | None = Query(None, max_length=35)):
-        authorize(request)
-        if alerts is None:
-            raise HTTPException(404, 'Alerts are not configured')
-        result = alerts.for_person(language)
-        authorize(request)
-        return JSONResponse(result, headers={'Cache-Control': 'private, no-store'})
 
     @app.get('/api/alerts')
     def incidents(request: Request):
