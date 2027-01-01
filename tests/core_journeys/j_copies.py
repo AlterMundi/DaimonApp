@@ -24,9 +24,8 @@ E7. the first start copies no history; after a release that knows nothing of
 E8. what the core says of a copied message (no quota) is in the topic too; an
     answer to a command of the app is not.
 E9. the person answers a copy in Telegram: the words of that one are told.
-E10. a text that comes after its turn, of work that went on behind it, is there
-    once and whole, after what the turn answered and under the same message;
-    one that a Stop holds only once the app has it, also over a restart.
+E10. a text that comes after its turn is only in the app, whoever asked, also
+    after a Stop held it and over a restart; what comes next is copied.
 E11. an answer that Telegram refused for now is there once, over a Stop.
 E12. a copy that cannot be marked holds no answer of the topic and takes no
     place of the bot's writes; it is there once it can.
@@ -51,9 +50,6 @@ E19. a step of a goal takes in one message more, from another window than the
 E20. the same for the turn of a message, whichever of the two began it.
 E21. and where nobody ever says it: it holds nothing that comes after.
 E22. and where the entry is killed between the answer and that word.
-E23. a text that comes after a turn speaks to whom that turn did, whoever wrote
-    meanwhile: of somebody else's message or step it is only in the app, and of
-    a turn that nobody knows whole as well.
 
 usage: j_copies.py <daimon-entry> <daimon-reference-adapter>
 (daimon-engine-flag is taken from beside daimon-entry)
@@ -386,85 +382,31 @@ def answered_in_telegram():
         assert o['surface'] == 'telegram' and len(x.humans()) == 2, x.humans()
 
 
-def late_ones(x):
-    return [d for d in x.observe()['deliveries'] if d.get('late') and 'The report' in d['text']]
-
-
-def after_its_turn():
-    """Work that went on behind the turn, and what it says when it ends."""
-    report = 'The report ' + 'a' * 5000 + ' and its end'
-    with Rig() as x:
-        x.app(f'Work [fixture:reply=On it,background=1200,late=1500:{report}]')
-        wait('the turn is answered', lambda: 'On it' in x.chat())
-        assert not late_ones(x), x.chat()
-        wait('the whole of it', lambda: x.chat()[-1].endswith('and its end'))
-        x.app('Next [fixture:reply=Final]')
-        wait('what comes next', lambda: 'Final' in x.chat())
-        x.restart()
-        time.sleep(1.5)
-        kept(x)
-        got = x.chat()
-        at = got.index('On it')
-        assert ''.join(got[at + 1:-2]) == report and got[-1] == 'Final' and got.count('On it') == 1, got
-        with x.bot.lock:
-            sent = list(x.bot.sent)
-        under = {(m.get('reply_parameters') or {}).get('message_id') for m in sent[at:-2]}
-        assert len(under) == 1 and None not in under, sent
-        assert {d['speaks_to'] for d in late_ones(x)} == {'paired'}, late_ones(x)
-    # Held by a Stop it is not ahead of the app.
+def only_in_the_app_after_its_turn():
+    for author in ('200', '100'):
+        with Rig() as x:
+            x.app('Work [fixture:reply=On it,late=300:The report]', author=author)
+            wait('the late text in the app', lambda: any('The report' in t for _, t in x.in_app()))
+            time.sleep(1.5)
+            x.app('Next [fixture:reply=Final]')
+            wait('what comes next', lambda: 'Final' in x.chat())
+            time.sleep(1.5)
+            assert 'The report' not in x.chat() and ('On it' in x.chat()) == (author == '100'), (author, x.chat())
     with Rig() as x:
         x.app('Work [fixture:reply=On it,late=2500:The report]')
         wait('the answer', lambda: 'On it' in x.chat())
         x.app('/stop', chosen=False)
-        wait('the late text', lambda: late_ones(x))
+        late = lambda: [d for d in x.observe()['deliveries'] if d['text'] == 'The report']
+        wait('the late text', late)
         x.restart()
         time.sleep(1.5)
-        assert 'The report' not in x.chat() and late_ones(x)[0]['state']['state'] == 'pending', (x.chat(), late_ones(x))
+        assert 'The report' not in x.chat() and late()[0]['state']['state'] == 'pending', (x.chat(), late())
         x.app('/resume', chosen=False)
         wait('the app has it', lambda: any('The report' in t for _, t in x.in_app()))
-        wait('so has the topic', lambda: 'The report' in x.chat())
-        x.restart()
+        x.app('Next [fixture:reply=Final]')
+        wait('what comes next', lambda: 'Final' in x.chat())
         time.sleep(1.5)
-        kept(x)
-        assert x.chat().count('The report') == 1, x.chat()
-
-
-def after_the_turn_of(x, said, copied, case):
-    """The app has the late text; the topic only if it is the paired person's,
-    whatever comes next."""
-    # A step of a goal says its objective, which names it too.
-    wait('the late text in the app', lambda: 'The report' in [t for _, t in x.in_app()], 40)
-    x.app('Last [fixture:reply=Final]', author=MAIL)
-    wait('what comes next', lambda: 'Final' in x.chat(), 40)
-    time.sleep(1.5)
-    kept(x)
-    assert x.chat().count('The report') == int(copied), (case, x.chat())
-    assert {d['speaks_to'] for d in late_ones(x)} == {said}, (case, late_ones(x))
-
-
-def whose_turn_it_was():
-    late = 'late=2500:The report'
-    # Of one message; the other writes before the late text is there.
-    for author, other in ((MAIL, '200'), ('200', MAIL)):
-        with Rig(who=with_mail) as x:
-            x.app(f'Work [fixture:reply=On it,{late}]', author=author)
-            wait('it is answered', lambda: any('On it' in t for _, t in x.in_app()))
-            x.app('Meanwhile [fixture:reply=Another]', author=other, chosen=False)
-            after_the_turn_of(x, 'paired' if author == MAIL else 'another', author == MAIL, author)
-    # Of a goal's step, which goes on for whom it began.
-    alone = {'program': str(j_files.pathlib.Path(j_files.ADAPTER).resolve()), 'profile': 'stop-hook-declines', 'args': []}
-    for author, other in ((MAIL, '200'), ('200', MAIL)):
-        with Rig(who=with_mail, adapter=alone) as x:
-            begin_a_step(x, author, f'[fixture:slow=1500,{late}]')
-            wait('the step', lambda: running(x, step=True), 40)
-            x.say('/goal', control={'command': '/goal', 'args': 'pause'})
-            x.app('Meanwhile [fixture:reply=Another]', author=other, chosen=True)
-            after_the_turn_of(x, 'paired' if author == MAIL else 'another', author == MAIL, ('step', author))
-    # Of a turn that took a message nobody confirmed as it ended.
-    for first, second in ((MAIL, '200'), ('200', MAIL)):
-        with Rig(who=with_mail) as x:
-            one_more(x, first, second, f'steer_silent,{late},')
-            after_the_turn_of(x, 'unknown', False, ('unsaid', first))
+        assert 'The report' not in x.chat(), x.chat()
 
 
 def refused_for_now_over_a_stop():
@@ -717,7 +659,7 @@ if __name__ == '__main__':
          ('E7 no history is copied, nor what another release left behind', from_here_on),
          ('E8 what the core says of a copied message is there, and no answer to a command', notices),
          ('E9 a copy is answered in Telegram as any other message', answered_in_telegram),
-         ('E10 a text that comes after its turn is there once, after its answer', after_its_turn),
+         ('E10 a text that comes after its turn is only in the app', only_in_the_app_after_its_turn),
          ('E11 an answer refused for now is there once, over a Stop', refused_for_now_over_a_stop),
          ('E12 a copy that cannot be marked holds nothing', unmarkable),
          ('E13 what the person wrote is there with every mark', with_every_mark),
@@ -729,5 +671,4 @@ if __name__ == '__main__':
          ('E19 a step that took one more message is copied only if that was said in time', a_step_that_took_one_more),
          ('E20 so is the turn of a message, whoever began it', a_turn_that_took_one_more),
          ('E21 what nobody ever says holds nothing', nobody_can_say),
-         ('E22 nor does a restart before it is said copy it', killed_before_it_is_said),
-         ('E23 a text that comes after a turn speaks to whom the turn did', whose_turn_it_was)])
+         ('E22 nor does a restart before it is said copy it', killed_before_it_is_said)])

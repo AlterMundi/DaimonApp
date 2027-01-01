@@ -601,8 +601,6 @@ fn a_goal_continuation_speaks_to_whom_it_began_for() {
         else {
             panic!("not continued");
         };
-        // Nobody knows yet all that a turn takes while it goes on.
-        late(&mut s, &sid, "l0", Some(&turn), "too soon");
         s.complete(&sid, &turn, "left it running");
         // Somebody else's message, before its late text.
         say(&mut s, "meanwhile", then.0, &person(then.1));
@@ -614,7 +612,6 @@ fn a_goal_continuation_speaks_to_whom_it_began_for() {
         for text in ["started", "left it running", "the report"] {
             assert_eq!(of(text), (first.0, Some(speaks_to)), "{text}");
         }
-        assert_eq!(of("too soon"), (first.0, Some(SpeaksTo::Unknown)));
     }
 }
 

@@ -2690,15 +2690,13 @@ under that message.
   Stop), which the core says only where a person wrote last. An answer is copied
   by where it went, so one that a worker's end opened is too. Not a text written on the way to an
   answer, nothing for one person alone and no answer to a command. A text that
-  comes after its turn (the report of work that went on behind it) is an answer
-  like any other: after what the turn answered, under the same message. Of a
+  comes after its turn is only in the client where the turn was answered. Of a
   recording, its words.
 - **Whose.** A message is the paired person's by the identifier they have on its
   client, and `Core::wrote_paired` is the one that says so: the same identifier
   on another client may be somebody else. Whom an answer speaks to is decided
   where it is made and written with it (`speaks_to` of the delivery): `paired`,
-  `another` or `unknown`. It is of the messages it answers; of a text that comes
-  after its turn, that of the turn, and `unknown` while that one still goes on; of a goal's step,
+  `another` or `unknown`. It is of the messages it answers; of a goal's step,
   fixed as the step begins, that of the turn before it; and of a notice about the conversation, or a message of the core to it,
   that of the message which gives it its place. Only `paired` is copied. A record
   of an earlier release does not say it, so it is not copied; an earlier release

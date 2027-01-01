@@ -11,9 +11,8 @@
 //!   wrote it and from which client, as the door recorded it; and what went to
 //!   the app for everyone and speaks to them ([`Delivery::speaks_to`], decided
 //!   when it was made; what does not say is not copied): the final
-//!   answer, its files, a text that comes after its turn ([`Delivery::late`]),
-//!   and the core's own notices about either or about the conversation (its
-//!   goal). The rule for an answer is where it went, not
+//!   answer, its files, and the core's own notices about either or about the
+//!   conversation (its goal). The rule for an answer is where it went, not
 //!   what its turn began with: one that a worker's end opened goes to where
 //!   the person wrote last. Never a text written on the way to an answer, an
 //!   internal message, or anything for one person alone.
@@ -21,8 +20,8 @@
 //!   app, or may have: no proof that a device has it.
 //! - **Nothing that is known later.** What a turn gives is not copied where its
 //!   harness had not said, as it ended, whether it took a message sent into it
-//!   ([`daimon_core::model::Turn::took_unsaid`]), nor a text that came for a
-//!   turn that still went on.
+//!   ([`daimon_core::model::Turn::took_unsaid`]); nor is a text that comes after
+//!   its turn ([`Delivery::late`]).
 //! - **To the topic of this conversation**, whichever window of the app it was
 //!   written in or shown in.
 //! - **By the way an answer goes** (`telegram.rs`): the same writes, format,
@@ -36,9 +35,7 @@
 //!   sent (no connection, a rate limit) stays owed, for a day.
 //! - **Holding nothing.** One that cannot be marked, or is held, is passed
 //!   over: it takes no place of the bot's writes, and nothing waits for it.
-//! - **In order.** One line: a message goes before what answers it, and what a
-//!   turn answered before a text that came after it, which is under the same
-//!   message.
+//! - **In order.** One line: a message goes before what answers it.
 //! - **From here on.** `copies.json` begins at the core's newest id, with no
 //!   history. It begins again so where another release served in between (its
 //!   process id is in the ready file, which every release writes) or the store
@@ -368,6 +365,7 @@ fn verdict(core: &Core, d: &Delivery) -> Verdict {
     };
     if d.destination.surface != Surface::Web
         || d.audience != Audience::Everyone
+        || d.late.is_some()
         || d.state == dismissed
     {
         return Verdict::No;
@@ -421,23 +419,11 @@ fn found(core: &Core, kept: &Kept) -> (Vec<String>, BTreeSet<String>) {
     };
     let mut waits = BTreeSet::new();
     let mut copied = Vec::new();
-    // What a turn answered goes before a text that came after it.
-    let answering: BTreeSet<_> = core
-        .deliveries()
-        .filter(|d| d.late.is_none() && new(&d.id.0).is_some())
-        .filter(|d| matches!(verdict(core, d), Verdict::Wait))
-        .filter_map(|d| d.turn.as_ref())
-        .collect();
     // An answer goes after everything recorded before its last part.
     let mut last: BTreeMap<_, u64> = BTreeMap::new();
     for (n, d) in core.deliveries().filter_map(|d| Some((new(&d.id.0)?, d))) {
         match verdict(core, d) {
             Verdict::No => {}
-            Verdict::Copy
-                if d.late.is_some() && d.turn.as_ref().is_some_and(|t| answering.contains(t)) =>
-            {
-                waits.insert(d.id.0.clone());
-            }
             Verdict::Wait => {
                 waits.insert(d.id.0.clone());
             }
@@ -553,12 +539,7 @@ fn message(core: &Core, owed: &Owed, kept: &Kept, who: Option<&str>) -> Next {
         let files: Vec<TurnFile> = d.file.iter().cloned().collect();
         let empty = !files.is_empty() || d.text.trim().is_empty();
         let text = if empty { String::new() } else { d.text.clone() };
-        // A text that came after its turn covers nothing: it is under what its turn took.
-        let about = match &d.turn {
-            Some(turn) if d.late.is_some() => core.taken_by(turn),
-            _ => &d.covers,
-        };
-        (text, files, about.iter().find_map(|o| of(&o.0)))
+        (text, files, d.covers.iter().find_map(|o| of(&o.0)))
     };
     let all = text.len() + files.len();
     let (end, (part, cut), file) = if let Some(rest) = text.get(owed.at..).filter(|t| !t.is_empty())
