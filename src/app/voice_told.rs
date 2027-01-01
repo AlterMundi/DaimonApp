@@ -5,35 +5,47 @@
 //! Nothing is kept for it: what is owed are the failed clips of the last
 //! `HOURS` whose notice is not in the conversation's journal, read again in each
 //! pass of the alert loop, so a crash after the failure was written loses none.
+//!
+//! It goes only where the clip was for when it was captured: what that was is
+//! kept with the clip, and another place is never chosen later.
 use super::*;
 use serde_json::json;
+use std::collections::BTreeSet;
 
-/// A clip captured before this is not told: the many that failed before this
-/// notice existed are old news, and the daimon is not flooded with them.
+/// Only a clip captured in the hours before a pass is told. They count back from
+/// each pass, not from when this version was installed: its first pass also
+/// tells the clips that failed under the earlier one in that time, and never an
+/// older one.
 const HOURS: i64 = 24;
 
-pub(super) fn run(app: &App, human: i64) -> Result<()> {
+/// `gone`: the clips whose destination is no more, each said once in the log.
+pub(super) fn run(app: &App, human: i64, gone: &mut BTreeSet<String>) -> Result<()> {
     let since = (Utc::now() - chrono::Duration::hours(HOURS)).to_rfc3339();
     let store = &app.shared.store;
     for (clip, at) in store.conversation_voice_unwritten(human, &since)? {
-        if let Err(error) = tell(app, &clip, &at) {
+        if let Err(error) = tell(app, &clip, &at, gone) {
             tracing::warn!(input_id = clip.id, "A failed clip is not told: {error:#}");
         }
     }
     Ok(())
 }
 
-fn tell(app: &App, clip: &crate::store::ConversationInput, at: &str) -> Result<()> {
+fn tell(
+    app: &App,
+    clip: &crate::store::ConversationInput,
+    at: &str,
+    gone: &mut BTreeSet<String>,
+) -> Result<()> {
     use crate::engine_flag::{EntryPoint, IngressKind};
     let flag = &app.shared.engine_flag;
-    let selected = match &clip.reply {
-        Some(reply) if reply.routes_by_gateway() => app
-            .shared
-            .store
-            .conversation_selected_key(clip.human, reply)?,
-        _ => None,
+    let routed =
+        (clip.reply.as_ref()).is_some_and(crate::store::ConversationReply::routes_by_gateway);
+    let (to, session, retired) = if routed {
+        let chosen = clip.focus.as_ref().context("It kept no destination")?;
+        (chosen.target, chosen.session, chosen.retired)
+    } else {
+        (clip.entry, clip.session, false)
     };
-    let to = selected.unwrap_or(clip.entry);
     let dedup = format!("alert:voice_failure:{}", clip.id);
     if crate::client_surface::ClientSurface::is_deploy_canary(clip.client)
         || !super::new_core::owned_by_new(app, to)
@@ -49,6 +61,16 @@ fn tell(app: &App, clip: &crate::store::ConversationInput, at: &str) -> Result<(
         None | Some("held" | "moving" | "owner_unreadable") => true,
         Some(_) => false,
     };
+    let store = &app.shared.store;
+    if retired || !store.conversation_session_owned(clip.human, to, session)? {
+        if gone.insert(clip.id.clone()) {
+            tracing::warn!(
+                input_id = clip.id,
+                "A failed clip is not told: the conversation it was for is gone"
+            );
+        }
+        return Ok(());
+    }
     let kept = super::conversation_inputs::voice_original(app, &clip.id).is_file();
     let text = text(app, clip, at, kept, again);
     let route = flag.admit(

@@ -830,6 +830,22 @@ impl Store {
             .optional()?)
     }
 
+    /// Whether that conversation still is that session, and the person's.
+    pub(crate) fn conversation_session_owned(
+        &self,
+        human: i64,
+        key: SessionKey,
+        session: i64,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id
+             WHERE s.id=?1 AND s.chat_id=?2 AND s.thread_id=?3 AND s.creator_user_id=?4 AND u.allowed=1)",
+            params![session, key.chat_id, key.thread_id, human],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Current owned targets for an explicit UI pin, not router enrollment.
     pub(crate) fn conversation_command_topic(
         &self,

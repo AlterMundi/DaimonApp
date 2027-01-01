@@ -309,10 +309,13 @@ client, whether its sound is kept and what the person can do. It is an `alert` o
 its journal, a turn by the alerts module and never the person's words; a Stop or
 a held conversation treats it as any other alert. Its key is
 `alert:voice_failure:ID`, so a restart or another failed attempt gives no second
-one. What is owed is read again from the failed clips of the last 24 hours in
-each pass of the alert loop, so the first pass after an update also tells what
-failed in the day before it; older ones are never told. None is given for a clip with no sound, of the Avatar or of the
-deploy canary, nor to a conversation of the old engine.
+one. It goes where the clip was for when it was captured, and nowhere else: if
+that conversation is no more, nobody is told and the log says so. What is owed is
+read again in each pass of the alert loop from the clips captured in the 24 hours
+before it, so the first pass of a new version also tells those that failed under
+the earlier one in that time; older ones are never told. None is given for a clip
+with no sound, of the Avatar or of the deploy canary, nor to a conversation of
+the old engine.
 
 #### Transcribe again
 

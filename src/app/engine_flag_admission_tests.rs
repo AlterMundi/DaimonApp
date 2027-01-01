@@ -2504,11 +2504,41 @@ echo '{{"cause":"no_receipt"}}'; exit 1"#,
 
     /// The notices the conversation has after a pass of the alert loop.
     fn told(&self) -> Vec<Value> {
-        voice_told::run(&self.app, 100).unwrap();
-        let journal = self.driver.journal(&key(A)).unwrap();
+        voice_told::run(&self.app, 100, &mut Default::default()).unwrap();
+        self.notices(A)
+    }
+
+    fn notices(&self, at: SessionKey) -> Vec<Value> {
+        let journal = self.driver.journal(&key(at)).unwrap();
         (journal.into_iter().filter(|e| e.entry == EntryPoint::Alert))
             .map(|e| e.payload)
             .collect()
+    }
+
+    /// The clip with what its capture keeps of a selection of topic B, where the
+    /// new core has both.
+    async fn selecting(source: &str, context_only: bool) -> Self {
+        let mut f = Self::new(None).await;
+        f.move_to_new_core(Arc::new(StdMutex::new(Some(true))));
+        f.driver.assign(&key(B), Engine::New, now()).unwrap();
+        let store = &f.app.shared.store;
+        store
+            .ensure_session(B, 100, &f.app.shared.session_defaults)
+            .unwrap();
+        let session = store.get_session(B).unwrap().unwrap().id;
+        let source = source.replace("B", &session.to_string());
+        let reply = json!({"source": source, "revision": "a".repeat(64),
+            "context_only": context_only});
+        let focus = json!({"target": B, "session": session, "native": null, "requests": []});
+        f.change(&format!(
+            "UPDATE conversation_inputs SET doc=json_set(doc,'$.reply',json('{reply}'),'$.focus',json('{focus}'))"
+        ));
+        f
+    }
+
+    /// How many notices A and B have after a pass.
+    fn told_each(&self) -> (usize, usize) {
+        (self.told().len(), self.notices(B).len())
     }
 
     fn change(&self, sql: &str) {
@@ -2608,6 +2638,61 @@ async fn the_daimon_is_told_once_of_a_clip_that_could_not_be_written_down() {
     f.again(1).await.unwrap();
     assert_eq!(f.settled().await["phase"], "journaled");
     assert_eq!(f.told(), told);
+}
+
+/// #2187: with no selection, or one that is only context, it is for the
+/// conversation the person wrote in.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_clip_that_selects_nothing_is_told_where_it_was_said() {
+    let f = FailedClip::selecting("session:B", true).await;
+    assert_eq!(f.told_each(), (1, 0), "only context");
+    f.change("DELETE FROM sessions WHERE thread_id=8");
+    assert_eq!(f.told_each(), (1, 0));
+}
+
+/// SabioAstra on #2192, 1: the answer to another Topic's question is told there,
+/// also once the question is no longer open.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_answer_is_told_to_the_topic_that_asked() {
+    let f = FailedClip::selecting(&format!("request:{}", "b".repeat(32)), false).await;
+    assert_eq!(f.told_each(), (0, 1));
+    assert_eq!(f.told_each(), (0, 1));
+}
+
+/// SabioAstra on #2192, 1: and one on another Topic's result, to that Topic.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_clip_on_a_result_is_told_to_the_topic_of_the_result() {
+    let f = FailedClip::selecting("native:1", false).await;
+    assert_eq!(f.told_each(), (0, 1));
+}
+
+/// SabioAstra on #2192, 1: a selection that is gone is never another place's:
+/// not after its notice, nor before it, which the log says once.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_clip_for_a_topic_that_is_gone_is_told_nowhere_else() {
+    let f = FailedClip::selecting("session:B", false).await;
+    assert_eq!(f.told_each(), (0, 1));
+    f.change("DELETE FROM sessions WHERE thread_id=8");
+    assert_eq!(f.told_each(), (0, 1), "one clip, one notice");
+
+    for gone in [
+        "DELETE FROM sessions WHERE thread_id=8",
+        "UPDATE sessions SET creator_user_id=101 WHERE thread_id=8",
+        "UPDATE conversation_inputs SET doc=json_set(doc,'$.focus.retired',json('true'))",
+    ] {
+        let f = FailedClip::selecting("session:B", false).await;
+        f.change(gone);
+        let mut said = Default::default();
+        for _ in 0..2 {
+            voice_told::run(&f.app, 100, &mut said).unwrap();
+            assert_eq!(said.len(), 1, "{gone}");
+        }
+        assert_eq!(f.told_each(), (0, 0), "{gone}");
+    }
 }
 
 /// #2187: a clip with no sound, one of the Avatar, a canary's and one that
