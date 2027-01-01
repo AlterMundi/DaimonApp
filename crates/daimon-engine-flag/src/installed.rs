@@ -79,7 +79,7 @@ pub(crate) fn all_keep_heard(store: &FlagStore, releases: &Path) -> Result<File,
     let mut why = Vec::new();
     if !retire.is_empty() {
         why.push(format!(
-            "these releases would lose where it was heard, or do not say, and are to be retired from {}: {}",
+            "these releases would lose where it was heard, or do not say, and are to be retired (`daimon-release retire REL`) from {}: {}",
             releases.display(),
             retire.join(", ")
         ));

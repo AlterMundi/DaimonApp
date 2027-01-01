@@ -9,6 +9,7 @@ import io
 import json
 import os
 import pathlib
+import shutil
 import signal
 import socket
 import sqlite3
@@ -398,8 +399,8 @@ class Answers(unittest.TestCase):
         self.keep = set()  # the releases that say that they keep where something was heard
         self.instead, self.open, self.asked = {}, False, []  # what one says in place of its answer; whether something is open; what was asked
         self.posts = mock.MagicMock()
-        for of, name, value in ((releases, 'RELEASES', self.root), (releases, 'STATE', self.root), (releases, 'topics', lambda: [('t60', self.at)]),
-                                (releases, 'entry', self.entry), (start, 'relay_runs', lambda *_: True), (start, 'say', mock.Mock()),
+        for of, name, value in ((releases, 'RELEASES', self.root), (releases, 'RETIRED', self.root / 'retired'), (releases, 'STATE', self.root),
+                                (releases, 'UNITS', self.root / 'units'), (releases, 'topics', lambda: [('t60', self.at)]), (releases, 'entry', self.entry), (start, 'relay_runs', lambda *_: True), (start, 'say', mock.Mock()),
                                 (start.time, 'sleep', mock.Mock()), (releases.urllib.request, 'urlopen', self.posts), (serves, 'whole', lambda _: None)):
             patch = mock.patch.object(of, name, value)
             patch.start()
@@ -409,6 +410,8 @@ class Answers(unittest.TestCase):
 
     def entry(self, release, what, _, *args, **__):
         self.asked.append((release, what, *args))
+        if not releases.program(release).exists():
+            raise FileNotFoundError(release)
         if instead := self.instead.get((release, what)):
             return instead()
         said = {'takes-over': {'ok': True, 'state': self.states[release], 'error': None, **({'heard': True} if release in self.keep else {})},
@@ -695,12 +698,59 @@ class Answers(unittest.TestCase):
         self.instead = {('core-new', 'takes-over'): self.says('no adapter of a')}
         releases.keep(self.at, {'opened': 'core-old', 'ran': 'core-old'})
         self.assertEqual(self.started(), ['core-old'])
-        (self.root / 'core-old/bin/daimon-entry').unlink()
+        self.assertIn('core-old is retired, and its daimon-entry is kept', self.retire('core-old'))
         self.assertEqual(self.started(2), [1] * 2)
         self.assertIn('core-old is not installed', releases.record(self.at)['silent']['why'])
         self.assertEqual(len(self.texts()), 1)
+        self.assertIn('core-old is not installed', self.use('core-old'))
+        # It is asked what it left, as if it were there: its no counts, and so does its silence.
         self.instead.clear()
+        for self.open, self.instead in ((True, {}), (False, {('core-old', 'rollback-check'): self.times_out})):
+            self.assertEqual(self.started(), [1])
+        self.instead = {}
         self.assertEqual(self.started(), ['core-new'])
+        self.assertEqual(self.asked[-1], ('core-old', 'rollback-check', '--for', 2))
+
+    def retire(self, release):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            try:
+                serves.retire(release)
+            except SystemExit as e:
+                return str(e)
+        return out.getvalue()
+
+    def test_only_what_nothing_needs_is_retired_and_what_no_topic_needs_is_deleted(self):
+        releases.keep(self.at, {'opened': 'core-old', 'ran': 'core-old'})
+        old, unit, kept = self.root / 'core-old', self.root / 'units/a.service', self.root / 'retired/core-old/bin'
+        for name, why in (('core-new', 'the one of `current`'), ('core-none', 'is no release'), ('..', 'is no release'), ('current', 'is no release')):
+            self.assertRegex(self.retire(name), f'{why}.*Nothing changed')
+        unit.parent.mkdir()
+        unit.write_text(f'ExecStart={old}/bin/daimon-engine-flag\n')
+        self.assertRegex(self.retire('core-old'), 'still needed: .*a.service. Nothing changed')
+        unit.write_text(f'ExecStart={self.root}/core-older/bin/daimon-engine-flag\n')
+        shutil.copy2('/bin/sleep', old / 'bin/daimon-entry')
+        with subprocess.Popen([str(old / 'bin/daimon-entry'), '60']) as runs:
+            self.assertRegex(self.retire('core-old'), f'still needed: process {runs.pid}. Nothing changed')
+            # One that starts just then: it is put back.
+            with mock.patch.object(serves, 'held', mock.Mock(side_effect=[[], ['process 1']])):
+                self.assertIn('was started meanwhile: process 1', self.retire('core-old'))
+            self.assertTrue((old / 'bin/daimon-entry').exists())
+            runs.kill()
+        (self.root / 'daimon-t61').mkdir()
+        (self.root / 'daimon-t61/release.json').write_text('{')
+        self.assertRegex(self.retire('core-old'), 'is not known: .*Nothing changed')
+        (self.root / 'daimon-t61/release.json').unlink()
+        self.assertIn('is kept to say what it left', self.retire('core-old'))
+        self.assertEqual((old.exists(), [p.name for p in kept.iterdir()]), (False, ['daimon-entry']))
+        # One that no Topic names goes whole, and with it what none names any more.
+        (self.root / 'core-third').mkdir()
+        self.assertEqual(self.retire('core-third'), 'core-third is retired\n')
+        self.assertTrue(kept.exists())
+        releases.keep(self.at, {'opened': 'core-new', 'ran': 'core-new'})
+        (self.root / 'core-third').mkdir()
+        self.assertRegex(self.retire('core-third'), 'core-third is retired. Deleted, .*: core-old')
+        self.assertFalse(kept.exists())
 
     def test_nobody_uses_one_that_would_lose_where_something_was_heard(self):
         releases.keep(self.at, {'opened': 'core-new', 'ran': 'core-new'})

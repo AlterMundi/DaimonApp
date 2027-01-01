@@ -12,17 +12,23 @@ daimon-release close-projects TOPIC REASON  closes what is open for projects, or
                               of `current`. By hand, of a person. Its entry is stopped and nothing is asked of it: the release that ran last closes it in
                               the store, cut and with the reason, and whoever asked is told. A Topic that was closed stays so
 
+daimon-release retire REL     takes REL out of the releases: nobody goes to it from here on, nor back to it. Not the one of `current`, nor one that a process
+                              runs or a file of a Topic or a unit names. While the record of some Topic names it as the last that ran or opened there, its
+                              `daimon-entry` alone is kept apart (releases.py, `RETIRED`), to say what it left when that Topic crosses; what
+                              no record names any more is deleted with the next one
 daimon-release reads-pause    of each release here, whether it reads the person's pause of everything, does not, cannot serve (and why), or that is not known.
                               By the Gateway, which leaves /stop all off unless each one that could serve does ([engine_flag] global_stop)
 
 What serves is named by one link, `current`; there is no list, request nor other release for one Topic."""
 import concurrent.futures
+import contextlib
 import datetime
 import fcntl
 import json
 import os
 import pathlib
 import re
+import shutil
 import signal
 import stat
 import subprocess
@@ -226,6 +232,62 @@ def use(release):
               f'these stay where they are and then cross by themselves: {", ".join(held)}')
 
 
+def held(release):
+    """What needs this release where it is: the processes that run from it, and the files that name it."""
+    where = tuple(f'{at}/{release}/' for at in {releases.RELEASES, releases.RELEASES.resolve()})
+    found = []
+    for process in pathlib.Path('/proc').glob('[0-9]*'):
+        said = ''
+        for what in ('exe', 'cwd'):
+            with contextlib.suppress(OSError):  # it ended, or is of somebody else
+                said += f'{os.readlink(process / what)}/\n'
+        with contextlib.suppress(OSError):
+            said += (process / 'cmdline').read_text(errors='replace')
+        if int(process.name) != os.getpid() and any(w in said for w in where):
+            found.append(f'process {process.name}')
+    files = {p for at in releases.STATE.glob('daimon-*/entry.json') for p in releases.files(at.parent.name.removeprefix('daimon-'), at.parent)}
+    files.update(p for what in ('*.service', '*.timer', '*.d/*.conf') for p in releases.UNITS.glob(what) if p.exists())
+    return found + [str(p) for p in sorted(files) if any(w in p.read_text(errors='replace') for w in where)]
+
+
+def retire(release):
+    with open(releases.RELEASES / 'use.lock', 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        at, program = releases.RELEASES / release, releases.RELEASES / release / 'bin/daimon-entry'
+        if not re.fullmatch(r'\w[\w.-]*', release) or at.is_symlink() or not at.is_dir():
+            sys.exit(f'{release} is no release in {releases.RELEASES}. Nothing changed')
+        if releases.current()[0] == release:
+            sys.exit(f'{release} is the one of `current`. Nothing changed')
+        try:
+            left, last = held(release), releases.last_in()
+        except (OSError, ValueError, KeyError, AttributeError) as e:
+            sys.exit(f'whether {release} is still needed is not known: {type(e).__name__}: {e}. Nothing changed')
+        if left:
+            sys.exit(f'{release} is still needed: {", ".join(left)}. Nothing changed')
+        if release in last and program.exists():
+            kept, new = releases.RETIRED / release, releases.RETIRED / f'.{release}'
+            shutil.rmtree(new, ignore_errors=True)  # one that was cut
+            (new / 'bin').mkdir(parents=True)
+            shutil.copy2(program, new / 'bin')
+            shutil.rmtree(kept, ignore_errors=True)
+            new.rename(kept)
+        # Without it nobody starts it. Whoever did until now is seen, and it is put back.
+        away = at / 'daimon-entry.retired'
+        if program.exists():
+            program.rename(away)
+        if left := held(release):
+            away.rename(program)
+            sys.exit(f'{release} was started meanwhile: {", ".join(left)}. Nothing changed')
+        shutil.rmtree(at)
+        said = f'{release} is retired'
+        if release in last:
+            said += ', and its daimon-entry is kept to say what it left, until no Topic has it as its last one'
+        gone = [p for p in releases.RETIRED.glob('*') if p.name not in last]
+        for old in gone:
+            shutil.rmtree(old)
+        print(said + (f'. Deleted, as nobody needs them any more: {", ".join(sorted(p.name for p in gone))}' if gone else ''))
+
+
 def named(link):
     """What `current` is: another link with the same name is another one."""
     try:
@@ -400,6 +462,8 @@ if __name__ == '__main__':
     match sys.argv[1:]:
         case ['use', release]:
             use(release)
+        case ['retire', release]:
+            retire(release)
         case ['close-projects', name, why]:
             close_projects(name, why)
         case ['reads-pause']:

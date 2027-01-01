@@ -14,7 +14,8 @@ B2. Beta is served by an earlier release. Nothing heard is taken, whoever is
     release is installed, which is named. With Beta closed and that one retired
     it is taken. The same with each MID_BIN.
 B3. Beta goes back after it was heard and before Alpha asks: Beta is given
-    nothing, and Alpha is told why.
+    nothing, and Alpha is told why. What is heard under the id of that request,
+    before or after it, is another thing: both are there.
 
 usage: heard_brakes.py <daimon-test-entry> <daimon-reference-adapter> OLD_BIN [MID_BIN ...]
 OLD_BIN is the `bin` of a release, or its programs, from before `heard`; MID_BIN
@@ -140,12 +141,12 @@ def taken_by_the_earlier():
             beta.start()
 
 
-def gone_back_meanwhile():
+def gone_back_meanwhile(first):
     releases = Releases(new=BIN)  # noqa: F841 - its folder is there while this is
     with pair() as (alpha, beta, flag):
         down(beta)
         down(alpha)
-        assert hears(flag, 'mic:1', 'Turn off the lights [fixture:consult=Beta]', alpha) is None
+        assert hears(flag, first, 'Turn off the lights [fixture:consult=Beta]', alpha) is None
         assert back(beta) == [], 'nothing was asked yet'
         beta.start(OLD / 'daimon-entry')
         alpha.start()
@@ -154,10 +155,24 @@ def gone_back_meanwhile():
         time.sleep(3)
         assert not asked(beta) and not rows(flag, 'SELECT id FROM obligations'), asked(beta)
         answers(beta, 'At your service')
+        ids = dict(rows(alpha.root / 'entry/core.sqlite', "SELECT json_extract(body, '$.text'), json_extract(body, '$.dedup') FROM docs WHERE kind = 'original'"))
+        family, request = ids[told['text']].split(':')
+        assert family == 'gone_back' and f'heard:{first}' in ids.values(), ids
+        if first != request:
+            down(beta)
+            assert hears(flag, request, 'And now? [fixture:reply=Here I am]', alpha) is None
+            done = subprocess.run([str(BIN / 'daimon-engine-flag'), str(flag), 'heard-answer', alpha.key, request, '0', '30000'], capture_output=True, text=True, timeout=60)
+            assert json.loads(done.stdout).get('text') == 'Here I am', done
+        return request
+
+
+def both_orders():
+    request = gone_back_meanwhile('mic:1')
+    assert gone_back_meanwhile(request) == request, 'the request has another id now: this shows nothing of the other order'
 
 
 if __name__ == '__main__':
     assert number(OLD) < number(BIN) and b'journal_aside' not in (OLD / 'daimon-entry').read_bytes(), 'the earlier release knows what is heard: this shows nothing'
     run([('B1 no conversation goes back while a request made on something heard is open, also one that its entry does not have yet', not_taken_yet),
          ('B2 nothing heard is taken while an earlier release serves a conversation or is installed', taken_by_the_earlier),
-         ('B3 whoever went back meanwhile is not asked on it, and whoever asks is told', gone_back_meanwhile)])
+         ('B3 whoever went back meanwhile is not asked on it, and whoever asks is told, whatever was heard under its id', both_orders)])

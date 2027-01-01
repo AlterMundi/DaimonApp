@@ -2444,6 +2444,45 @@ fn what_is_heard_is_answered_up_to_the_bound_and_the_conversation_says_so() {
     s.complete(&sid, &turn, "here");
 }
 
+/// #2189: an id of what was heard is of nothing else, before it or after it: who
+/// gives one is told so, and is never answered with the other.
+#[test]
+fn an_id_of_what_was_heard_is_of_nothing_else() {
+    let mut s = sim(caps());
+    s.conversation("c1", "alpha");
+    for heard in [false, true] {
+        if heard {
+            s.hear("c1", "hello?"); // heard:h1
+        }
+        let received = s.core.receive(
+            daimon_core::ids::Timestamp(1),
+            daimon_core::engine::Incoming {
+                conversation: c("c1"),
+                author: Author::Module { name: "m".into() },
+                surface: Surface::Internal,
+                kind: InputKind::Text,
+                text: "an alert".into(),
+                attachments: Vec::new(),
+                return_address: daimon_core::model::ReturnAddress {
+                    surface: Surface::Internal,
+                    conversation: "c1".into(),
+                    message: None,
+                },
+                audience: Audience::Everyone,
+                dedup: Some("heard:h1".into()),
+                envelope: None,
+                wake: daimon_core::model::WakeClass::Routine,
+            },
+        );
+        let no = received.unwrap_err().to_string();
+        assert!(
+            no.contains("heard:h1 is of what a microphone heard"),
+            "{no}"
+        );
+        assert_eq!(s.core.originals().count(), usize::from(heard));
+    }
+}
+
 /// #2189: what joins the turn that answers another counts as one with its own:
 /// a loudspeaker heard by its microphone does not go on for ever in one turn.
 #[test]

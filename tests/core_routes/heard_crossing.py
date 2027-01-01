@@ -23,17 +23,24 @@ H6. the same request, and this release does not open: the Topic does not go on i
     the earlier one, which had opened. It stays closed, and says why. Once the
     request ended it goes on there.
 
+H7. the Topic sleeps, and the earlier release, which was the last one there, is
+    retired (`daimon-release retire`), which the one that serves is not: only what
+    says what it left is kept. With this release broken the Topic has nobody: it
+    does not go back. Repaired, it opens here by its own launcher, after the
+    earlier one was asked, and what was kept goes with the next one retired.
+
 What is heard is given while the earlier release is not installed, and that one is
 put there afterwards: with it nothing heard is taken, which H1 sees too.
 
 usage: heard_crossing.py <daimon-test-entry> <daimon-reference-adapter> OLD_BIN
 OLD_BIN is the `bin` of a release, or its programs, from before `heard`. With one
-that has it, and would lose it when it goes back, only H6 is run.
+that has it, and would lose it when it goes back, only H6 and H7 are run.
 """
 import contextlib
 import json
 import os
 import pathlib
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -276,6 +283,38 @@ def does_not_open():
         x.person('Are you there?', 'At your service.')
 
 
+def retired():
+    with Heard(first='earlier') as x:
+        kept, unit = x.topic.found.parent / 'releases-retired', x.topic.unit.name
+        refused = x.topic.act('later', 'retire', 'earlier')
+        assert refused.returncode and 'the one of `current`' in refused.stderr, refused
+        x.person('Are you there?', 'At your service.')
+        shutil.copytree(x.topic.found / 'later', x.topic.found / 'another')
+        x.topic.breaks_now()
+        x.topic.ctl('stop', unit, x.topic.relay.name)
+        x.goes('later', by='earlier', seconds=0)
+        for name in ('earlier', 'another'):
+            done = x.topic.act('later', 'retire', name)
+            assert done.returncode == 0 and ('is kept' in done.stdout) == (name == 'earlier'), done
+        assert sorted(str(p.relative_to(kept)) for p in kept.rglob('*') if p.is_file()) == ['earlier/bin/daimon-entry'] and not (x.topic.found / 'earlier').exists()
+        if KNOWS:  # one from before it is given nothing until it crossed
+            code, said = x.gives('mic:1', 'While asleep [fixture:texts=Awake.]')
+            assert code == 0, said
+        x.topic.ctl('start', unit)
+        said = wait('no release can take it', lambda: (last := x.topic.record().get('silent') or {}).get('told') and last, 120)
+        assert said['no'] and 'earlier is not installed' in said['why'], said
+        for what in ('broken', 'silent'):
+            (x.topic.found / 'later/bin' / what).unlink(missing_ok=True)
+        x.topic.ctl('restart', unit)
+        x.topic.serves('later')
+        if KNOWS:
+            assert x.answer('mic:1')[1]['text'] == 'Awake.'
+        x.person('And now?', 'Here.')
+        (x.topic.found / 'another').mkdir()
+        done = x.topic.act('later', 'retire', 'another')
+        assert 'nobody needs them any more: earlier' in done.stdout and not list(kept.iterdir()), done
+
+
 if __name__ == '__main__':
     own_manager.own()
     KNOWS = b'journal_aside' in (OLD / 'daimon-entry').read_bytes()
@@ -285,4 +324,5 @@ if __name__ == '__main__':
          ('H3 what a turn has is ended here first, also after a kill, and is not done again', both_ways_under_way),
          ('H4 what does not end, where this release does not start: a person closes it, and the earlier one serves', closed_by_a_person),
          ('H5 while a request made on something heard is open on the host it stays, and then crosses by itself', asked_elsewhere)]),
-         ('H6 while that is open it does not go on in the earlier release when this one does not open', does_not_open)])
+         ('H6 while that is open it does not go on in the earlier release when this one does not open', does_not_open),
+         ('H7 the last one that ran is retired while the Topic sleeps: it opens here, and not before the one that is gone is asked', retired)])

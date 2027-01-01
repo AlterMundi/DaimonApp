@@ -23,9 +23,19 @@ use crate::{Admission, ConversationKey, EntryPoint, FlagError, IngressKind};
 /// The module that brings it.
 pub const MODULE: &str = "heard";
 
-/// What the id of each thing heard begins with wherever it is kept: two
-/// producers may give the same one.
+/// What the id of each thing heard begins with wherever it is kept, and no
+/// other's does ([`reserved`]): two producers may give the same one.
 const KEYS: &str = "heard:";
+
+/// That an item which is not of this module has no id of it, neither its own nor
+/// the one that its payload says: it is told, and never taken for the other.
+pub(crate) fn reserved(dedup: &str, payload: &Value) -> Result<(), FlagError> {
+    let said = [Some(dedup), payload["dedup"].as_str()];
+    match said.into_iter().flatten().find(|id| id.starts_with(KEYS)) {
+        Some(id) if payload["module"] != MODULE => Err(FlagError::Reserved(id.into())),
+        _ => Ok(()),
+    }
+}
 
 /// The id under which what was given as `dedup` is kept.
 #[must_use]

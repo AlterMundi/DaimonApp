@@ -50,8 +50,15 @@ pub struct Incoming {
 
 impl Incoming {
     /// Whether the core takes a message of that client, and an answer for the
-    /// one it asks for ([`Surface::admitted`]).
+    /// one it asks for ([`Surface::admitted`]). An id that begins with `heard:` is
+    /// of what a microphone heard, and of nothing else.
     pub(crate) fn admitted(&self) -> Result<(), CoreError> {
+        let heard = self.envelope.as_ref().is_some_and(|e| e.heard.is_some());
+        if let Some(id) = (self.dedup.as_ref()).filter(|id| !heard && id.starts_with("heard:")) {
+            return Err(CoreError::Rejected(format!(
+                "{id} is of what a microphone heard"
+            )));
+        }
         self.surface.admitted()?;
         self.return_address.surface.admitted()
     }

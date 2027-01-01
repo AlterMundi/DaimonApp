@@ -610,10 +610,7 @@ fn what_is_heard_is_not_taken_while_a_release_that_would_lose_it_is_installed() 
     installed(dir.path(), &[("core-a", false)]);
     let no = hears(&mut s, &releases, "m:1").unwrap_err();
     assert!(
-        no.contains(&format!(
-            "retired from {}: core-a, core-b.",
-            releases.display()
-        )),
+        no.contains(&format!("from {}: core-a, core-b.", releases.display())),
         "{no}"
     );
     std::fs::remove_dir_all(releases.join("core-a")).unwrap();
@@ -701,6 +698,58 @@ fn what_is_heard_is_not_taken_while_another_program_serves() {
         .unwrap();
     let no = hears(&mut s, &releases, "m:3").unwrap_err();
     assert!(no.contains("is served now is not known"), "{no}");
+}
+
+/// An id of what was heard is of nothing else, whoever comes first: another that
+/// gives one is told so, and the same thing given again is one.
+#[test]
+fn what_begins_with_heard_is_only_of_what_was_heard() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("flag.sqlite");
+    installed(dir.path(), &[("core-c", true)]);
+    knows_heard(&mut FlagStore::open(&path).unwrap(), &key());
+    let run = |args: &[&str]| {
+        let mut flag = std::process::Command::new(env!("CARGO_BIN_EXE_daimon-engine-flag"));
+        flag.env("DAIMON_CORE_RELEASES", dir.path().join("releases"));
+        let out = flag.arg(&path).args(args).output().unwrap();
+        (out.status.success(), String::from_utf8(out.stdout).unwrap())
+    };
+    let here = key().to_string();
+    let hear = |id: &str, text: &str| {
+        let given = json!({"text": text, "place": "kitchen", "microphone": "table",
+            "at": 1_767_225_600_000_u64});
+        run(&["heard", &here, id, &given.to_string()])
+    };
+    let another = |id: &str| {
+        let raw = json!({"module": "m", "kind": "alert", "text": "t", "dedup": id}).to_string();
+        for args in [
+            vec!["alert", &here, id, "An alert"],
+            vec!["say-in-app", &here, "100:1", id, "A notice"],
+            vec!["admit", &here, "new", "alert", "return", "a:1", &raw],
+            vec!["admit", &here, "new", "alert", "return", id, "{}"],
+        ] {
+            let (ok, said) = run(&args);
+            let told = said.contains(&format!("nothing was written under {id}"));
+            assert!(!ok && told, "{args:?}: {said}");
+        }
+    };
+    another("heard:test:1");
+    assert!(hear("test:1", "One").0);
+    assert!(hear("test:2", "Two").0);
+    another("heard:test:2");
+    let (ok, again) = hear("test:2", "Two");
+    assert!(ok && again.contains("true"), "{again}");
+    assert!(run(&["alert", &here, "test:2", "An alert"]).0);
+    let journal = FlagStore::open(&path).unwrap().journal(&key()).unwrap();
+    let said = |e: &daimon_engine_flag::JournalEntry| (e.dedup.clone(), e.payload["text"].clone());
+    assert_eq!(
+        json!(journal.iter().map(said).collect::<Vec<_>>()),
+        json!([
+            ["heard:test:1", "One"],
+            ["heard:test:2", "Two"],
+            ["test:2", "An alert"]
+        ])
+    );
 }
 
 /// Two producers that give the same id have each its own.

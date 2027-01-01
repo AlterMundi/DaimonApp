@@ -22,6 +22,9 @@ STATE = HOME / '.local/state'
 UNITS = HOME / '.config/systemd/user'
 # This file is RELEASES/REL/scripts/topic/releases.py, whatever link it was read by.
 RELEASES = pathlib.Path(os.environ.get('DAIMON_CORE_RELEASES') or pathlib.Path(__file__).resolve().parents[3])
+# Beside it: of each release that was retired and that the record of a Topic still names, `bin/daimon-entry` alone. It is asked what it left there
+# (`entry`), and nobody activates nor goes back to one of these.
+RETIRED = RELEASES.parent / f'{RELEASES.name}-retired'
 ANSWERS = 60  # seconds for an answer (docs/core-rewrite-entry.md, One pointer, has the measure)
 KEPT = 24 * 3600  # seconds that the copy of core/ stays, which a crossing takes, once the release it was taken for serves the Topic
 LOOKS = 3  # PROJECTS of crates/daimon-entry/src/rollback.rs: the first number whose `rollback-check` may write, and takes `--look`
@@ -162,9 +165,15 @@ def names(what, now):
     return bool(what) and (what['release'], what['since']) == now
 
 
+def program(release):
+    """Its `daimon-entry`, to ask it something: of one that is retired, the one that is kept."""
+    here = RELEASES / release / 'bin/daimon-entry'
+    return here if here.exists() else RETIRED / release / 'bin/daimon-entry'
+
+
 def entry(release, *args, tmp=None, seconds=300):
     env = {**os.environ, **({'TMPDIR': str(tmp)} if tmp else {})}
-    return subprocess.run([str(RELEASES / release / 'bin/daimon-entry'), *map(str, args)], capture_output=True, text=True, timeout=seconds, env=env)
+    return subprocess.run([str(program(release)), *map(str, args)], capture_output=True, text=True, timeout=seconds, env=env)
 
 
 class Silent(Exception):
@@ -173,6 +182,12 @@ class Silent(Exception):
 
 APP_HOME = 5  # APP_HOME of crates/daimon-entry/src/rollback.rs: the first number whose release serves a being with no Telegram
 IN_APP = 'this being has no Telegram, and {} cannot serve a being without it'
+
+
+def last_in():
+    """The releases that the record of some Topic names, as the one that ran there last or that opened there. An error where one cannot be read."""
+    kept = [record(path.parent) for path in STATE.glob('daimon-*/release.json')]
+    return {k[what] for k in kept for what in ('ran', 'opened') if k.get(what)}
 
 
 def says(release, what, at, *args, tmp=None):

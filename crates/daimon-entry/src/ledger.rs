@@ -729,7 +729,7 @@ fn publish(core: &mut Core, now: Timestamp, view: &Observation, home: &str, flag
             // asked is told, and it is not kept for later.
             Some(Err(e @ FlagError::NotRead(..))) => {
                 let text = format!("Not asked: {e}.");
-                let told = internal(home, "session_request", text, format!("heard:{}", c.id));
+                let told = internal(home, "session_request", text, format!("gone_back:{}", c.id));
                 let of = Some((&c.id, CommissionState::Declined));
                 let by = Provenance::of(Born::Word {
                     about: c.project.as_ref(),

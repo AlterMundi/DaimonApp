@@ -1695,6 +1695,7 @@ fn admit_in(
     payload: &Value,
     now: u64,
 ) -> Result<Admission, FlagError> {
+    crate::heard::reserved(dedup, payload)?;
     let owner = owner_in(tx, key)?;
     let handover = handover_of(tx, key)?.is_some();
     let existing: Option<(i64, Option<String>, bool)> = tx

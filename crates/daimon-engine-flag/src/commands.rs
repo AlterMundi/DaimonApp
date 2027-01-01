@@ -213,6 +213,7 @@ impl FlagStore {
         payload: &Value,
         now: u64,
     ) -> Result<CommandAdmission, FlagError> {
+        crate::heard::reserved(dedup, payload)?;
         let tx = self.tx()?;
         expire_in(&tx, now)?;
         let known: Option<i64> = tx
