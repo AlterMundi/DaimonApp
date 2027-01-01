@@ -481,6 +481,8 @@ struct Current {
     committed: bool,
     waiting: usize,
     consulted: Option<String>,
+    /// What the core said beside it.
+    consult_note: Option<String>,
     continuation: bool,
     lost: bool,
     hook_output: Option<String>,
@@ -842,6 +844,7 @@ impl Fixture {
                         committed: true,
                         waiting,
                         consulted: None,
+                        consult_note: None,
                         continuation: true,
                         lost: false,
                         hook_output: None,
@@ -872,10 +875,12 @@ impl Fixture {
                     c.waiting = c.waiting.saturating_sub(1);
                     if let ControllerReply::Ok {
                         consultation: Some(id),
+                        note,
                         ..
                     } = &reply
                     {
                         c.consulted = Some(id.0.clone());
+                        c.consult_note.clone_from(note);
                     }
                     if let ControllerReply::Refused { reason } = &reply {
                         c.consulted = Some(format!("refused:{reason:?}"));
@@ -1071,6 +1076,7 @@ impl Fixture {
             committed: false,
             waiting: 0,
             consulted: None,
+            consult_note: None,
             continuation: false,
             lost: false,
             hook_output: None,
@@ -1563,7 +1569,9 @@ impl Fixture {
         } else if let Some(answer) = self.given_answer(c) {
             answer
         } else if let Some(consulted) = &c.consulted {
-            format!("Consulting ({consulted}); I will answer when it returns.")
+            let note = c.consult_note.iter().map(|n| format!(" {n}"));
+            let note = note.collect::<String>();
+            format!("Consulting ({consulted}); I will answer when it returns.{note}")
         } else {
             let said = c
                 .inputs

@@ -6,11 +6,14 @@
 
 mod common;
 
+use std::sync::{Arc, Mutex};
+
 use common::{Sim, c, caps, config};
 use daimon_core::contract::{
     AdapterEvent, ContinuationDecision, ControllerOp, ControllerRefusal, ControllerReply, Request,
 };
-use daimon_core::ids::{RequestId, SessionId, TurnId};
+use daimon_core::engine::{HoldKind, Holding, HoldingSeen};
+use daimon_core::ids::{RequestId, SessionId, Timestamp, TurnId};
 use daimon_core::model::{Author, CommissionState, ConsultScope, ConsultationState, Visibility};
 use daimon_core::provenance::{Born, Provenance};
 use daimon_core::{CoreConfig, Store};
@@ -285,4 +288,109 @@ fn outside_a_later_message_of_the_person_is_never_the_reason_it_is_blocked() {
     let waits = s.core.blocked_commissions(&c("c1"));
     assert!(waits[0].why.contains("I need the key"), "{waits:?}");
     assert!(!waits[0].why.contains("another place"), "{waits:?}");
+}
+
+/// #1998: whoever asks a conversation that is held reads why, since when and
+/// what lifts it, in the answer to its request and in its check, and no more
+/// once it is not. It gets no turn nor return for it.
+#[test]
+fn whoever_asks_one_that_is_held_is_told_so_until_it_is_not() {
+    let note = |reply: ControllerReply| match reply {
+        ControllerReply::Ok { note, .. } => note,
+        other => panic!("{other:?}"),
+    };
+    let held = Holding {
+        kind: HoldKind::LoopBrake,
+        since: Timestamp(1_000),
+        lifts: "It goes on after a person's message there.".into(),
+        waiting: 27,
+    };
+    for (seen, tells) in [
+        (
+            HoldingSeen::Held(held),
+            "It is held by the loop brake since 1970-01-01T00:00:01Z. It goes on after a person's message there. ",
+        ),
+        (HoldingSeen::NotKnown, "Whether it is held is not known."),
+    ] {
+        let mut s = sim(true);
+        let says = Arc::new(Mutex::new(seen.clone()));
+        let asks = says.clone();
+        s.core.ask_holdings(Box::new(move |to| {
+            assert_eq!(to, &c("c9"));
+            asks.lock().unwrap().clone()
+        }));
+        let told = note(asked(&mut s)).expect("told as it asks");
+        assert!(told.starts_with(tells), "{told}");
+        if seen != HoldingSeen::NotKnown {
+            assert!(
+                told.ends_with(
+                    "Asking does not lift it. Requests that waited there before this one: 27."
+                ),
+                "{told}"
+            );
+        }
+        let sid = s.obs().conversations[0].session.clone().unwrap();
+        let turn = s.obs().turns[0].id.clone();
+        s.complete(&sid, &turn, "asked");
+        let originals = s.obs().originals.len();
+        s.advance(config().consultation_deadline_ms - 10_000);
+        assert_eq!(
+            s.obs().originals.len(),
+            originals,
+            "only its own check tells it"
+        );
+        let check = |s: &Sim, n: u32| {
+            let start = format!("[core] Check {n} of 4 of commission");
+            let all = s.obs().originals.into_iter();
+            all.map(|o| o.text).find(|t| t.starts_with(&start))
+        };
+        s.advance(10_001);
+        let first = check(&s, 1).expect("its check");
+        assert!(
+            first.contains("There is no word since ") && first.contains(tells),
+            "{first}"
+        );
+        *says.lock().unwrap() = HoldingSeen::Nothing;
+        let (turn, _) = s.start(&sid);
+        s.complete(&sid, &turn, "seen");
+        s.advance(2 * config().consultation_deadline_ms + 1);
+        let second = check(&s, 2).expect("its next check");
+        assert!(!second.contains("held"), "{second}");
+    }
+}
+
+/// A message handed over says both; one that waits to be sent says no hold.
+#[test]
+fn a_hold_is_told_beside_what_was_handed_over_and_not_of_what_was_not_sent() {
+    for room in [true, false] {
+        let config = CoreConfig {
+            outside_consult: true,
+            open_requests_limit: usize::from(room),
+            ..config()
+        };
+        let mut s = Sim::with(config, Store::memory().unwrap(), caps());
+        s.core.ask_holdings(Box::new(|_| HoldingSeen::NotKnown));
+        let sid = s.conversation("c1", "alpha");
+        s.say("c1", "do this");
+        let (turn, _) = s.start(&sid);
+        let hand = ControllerOp::HandOver {
+            to: c("c9"),
+            message: None,
+            scope: ConsultScope::Conversation,
+            visibility: Visibility::Shared,
+            project: None,
+        };
+        let ControllerReply::Ok {
+            note: Some(note), ..
+        } = op(&mut s, &sid, &turn, hand)
+        else {
+            panic!("not handed over")
+        };
+        assert_eq!(note.starts_with("Handed over to c9"), room, "{note}");
+        assert_eq!(
+            note.ends_with("Whether it is held is not known."),
+            room,
+            "{note}"
+        );
+    }
 }

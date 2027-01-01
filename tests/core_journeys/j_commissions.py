@@ -232,10 +232,59 @@ def never():
         wait('withdrawn at the ledger', lambda: rows(flag, "SELECT 1 FROM obligations WHERE state = 'withdrawn'"))
 
 
+def held():
+    def pending():
+        alpha.say('/pending', control={'command': '/pending', 'args': ''})
+        before = len(listed)
+        listed[:] = wait('the list', lambda: (lambda got: got if len(got) > before else None)(
+            answered(alpha, 'Waiting for you in Alpha: ')))
+        return listed[-1]['text']
+
+    def checks():
+        return [o['text'] for o in alpha.observe()['originals'] if o['text'].startswith('[core] Check ')]
+
+    listed = []
+    braked = {'automatic_limit': 3, 'human_goal_limit': 3, 'wait_backoff_ms': 0}
+    j_direct.Node.own = {'Alpha': {'role': {'name': 'general'}}, 'Beta': {'core': braked}}
+    try:
+        with nodes(8_000) as (alpha, beta, flag, root):
+            assert pending().startswith('Waiting for you in Alpha: 0\n'), listed
+            beta.say('Start [fixture:goal=Polish the draft,repeat_continuations]')
+            wait('the brake', lambda: beta.observe()['conversations'][0].get('loop_paused'), 60)
+            wait('its row', lambda: rows(flag, "SELECT 1 FROM holds WHERE kind = 'loop_brake'"))
+            # The check repeats the question: this one reads the script too.
+            does = script(root, 'does', 'reply=Noted')
+            alpha.say(f'Is it ready? [fixture:consult=Beta,consulted_script={does}]')
+            [d] = wait("the answer to the request", lambda: answered(alpha, 'Consulting ('))
+            says = 'It is held by the loop brake since '
+            assert says in d['text'] and "a person's message there" in d['text'], d['text']
+            assert d['text'].endswith('Requests that waited there before this one: 0.'), d['text']
+            wait('it waits there', lambda: rows(flag, 'SELECT 1 FROM holds WHERE waiting = 1'))
+            first = wait('the first check', checks, 30)
+            assert says in first[0] and 'Requests that wait there: 1.' in first[0], first
+            text = pending()
+            assert text.startswith('Waiting for you in Alpha: 1\n- #Beta is held by the loop brake since '), text
+            assert beta.observe()['conversations'][0].get('loop_paused'), 'a request lifted it'
+            wait('it was read', lambda: settled(told(alpha, '[core] Check 1')))
+            script(root, 'does', 'slow=60000')
+            beta.say('Enough, the draft is done [fixture:goal_clear]')
+            wait('lifted', lambda: not rows(flag, 'SELECT 1 FROM holds'))
+            assert pending().startswith('Waiting for you in Alpha: 0\n'), listed
+            _, second = wait('the next check', lambda: (lambda c: c if len(c) == 2 else None)(checks()), 40)
+            assert 'held' not in second and 'There is no word since ' in second, second
+            wait('its turn', lambda: len(alpha.observe()['turns']) >= 3)
+            view = alpha.observe()
+            assert len(view['turns']) == 3, view['turns']
+            assert [o['author']['kind'] for o in view['originals']] == ['human', 'core', 'core'], view['originals']
+    finally:
+        j_direct.Node.own = {}
+
+
 if __name__ == '__main__':
     run([('B two workers end at different times, across a restart', journey_b),
          ('C the verdict arrives with no second question', journey_c),
          ('C2 the check date wakes an executor that forgot', journey_c2),
          ('D a topic of the old engine is asked again at the check date', journey_d),
          ('S neither a reminder nor a worker opens a turn under a Stop', under_a_stop),
-         ('N what never ends is blocked, shown and closed by its owner', never)])
+         ('N what never ends is blocked, shown and closed by its owner', never),
+         ('H whoever asks one that is held is told so, until a person lifts it', held)])

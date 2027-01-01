@@ -7,7 +7,8 @@
 //! are listed apart and not counted: nothing is asked of the person there.
 //! Each has its number, also the older ones, and `/pending done NUMBER` takes it off with
 //! no turn of the model ([`done`]). Then a Stop or the loop brake, which only
-//! the person lifts, and, apart, the requests the daimon holds until their
+//! the person lifts (the general conversation lists those of the others too,
+//! `crate::holds`), and, apart, the requests the daimon holds until their
 //! conditions hold, with what each waits for, and what was not confirmed: messages with no
 //! certain outcome and answers that may not have arrived. The native
 //! questions of a harness, which the old engine lists too, are not recorded:
@@ -29,9 +30,9 @@ use daimon_core::model::{Audience, DeliveryKind, DeliveryState, ReturnAddress, S
 use daimon_core::segment::shortened;
 use daimon_core::{Core, CoreError};
 
-use crate::Config;
 use crate::settings::Chosen;
 use crate::status;
+use crate::{Config, holds};
 
 /// How much of each text is shown, in Telegram's units.
 const SHOWN: usize = 160;
@@ -590,6 +591,8 @@ pub(crate) fn text(core: &Core, config: &Config, chosen: &Chosen, reply: &Return
         ));
     }
 
+    let held_there = holds::elsewhere(config);
+
     // A text goes back only where it was written or sent: what was said in
     // the app, or to one person, is not repeated in the Topic.
     let mut unconfirmed = Vec::new();
@@ -625,19 +628,21 @@ pub(crate) fn text(core: &Core, config: &Config, chosen: &Chosen, reply: &Return
         ));
     }
 
-    let count = items.len() + waits.len();
+    let count = items.len() + waits.len() + held_there.theirs.len();
     let mut lines = vec![format!("{LIST}{name}: {count}")];
     lines.extend(waits.into_iter().map(|w| format!("- {w}")));
+    lines.extend(held_there.theirs);
     lines.extend(numbered(&items));
     if !items.is_empty() {
         lines.push("Answer here, or take one off with /pending done NUMBER.".into());
     }
-    if !ours.is_empty() {
+    if !ours.is_empty() || !held_there.ours.is_empty() {
         lines.push(format!(
             "\nEntre nosotros · Between us, nothing for you to do: {}",
-            ours.len()
+            ours.len() + held_there.ours.len()
         ));
         lines.extend(numbered(&ours));
+        lines.extend(held_there.ours);
     }
     let held = core.held_requests(&id);
     if !held.is_empty() {
