@@ -120,7 +120,7 @@ class NoticeSender:
     def __init__(self):
         self.calls, self.notices = [], load_notices('es')
     def assert_binding(self): pass
-    def settled(self): return []
+    def settled(self, over): return []
     def forget(self, db, name): pass
     def send(self, name, projection, card=None):
         self.calls.append((projection, card, self.notices.render(projection, card=card)))

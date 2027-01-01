@@ -41,7 +41,7 @@ CHANNEL_GRACE = 600
 DECIDING_SECONDS, SENDS = 10, 10
 # How often it looks where its settings do not say.
 INTERVAL = 15
-# For how long what was written for the daimon holds. Longer than for the person, who is told only what is
+# For how long what was written for the daimon holds, at least. Longer than for the person, who is told only what is
 # so now: a restart or a service that is slow is no news for who repairs.
 REPORT_HOLDS = 300
 # The largest report (its reader takes no more) and view that are written.
@@ -385,11 +385,32 @@ class Receiver:
 
     def settle(self):
         """Keeps how each one ended that was given before, and was not known until now. Its receipt goes with the others."""
-        for delivery_id, ended in self.sender.settled():
+        known = True
+
+        def over(producer, incident):
+            """Whether it ended with nothing lost. A service that does not answer is asked once for all of them."""
+            nonlocal known
+            try:
+                current = self.incident_of({'producer_id': producer, 'incident_id': incident})['projection'] if known else None
+            except AlertsUnavailable as error:
+                known, current = str(error) in ('not_found', 'incident_binding_mismatch'), None
+            return current is not None and current['processing_state'] == 'resolved' and current['work_preserved']
+
+        for delivery_id, ended in self.sender.settled(over):
+            try:
+                if ended['outcome'] == 'withheld' and not self.takes_withheld():
+                    ended = {**ended, 'outcome': 'failed'}
+            except DeliveryDeferred:
+                continue  # It was taken back, and that stays: the next look withholds it.
             self.ended(delivery_id, ended)
 
     def ended(self, delivery_id, outcome):
+        reason = outcome.get('withheld_reason')
+        if outcome['outcome'] == 'failed':
+            outcome = {'outcome': 'failed'}
         with self.database() as db:
+            if reason:
+                db.execute('INSERT OR REPLACE INTO withheld VALUES(?,?,?)', (delivery_id, reason, int(time.time())))
             result = {'request_id': db.execute('SELECT request_id FROM attempts WHERE delivery_id=?', (delivery_id,)).fetchone()[0], **outcome}
             validate(result, 'ReceiptInput')
             db.execute('UPDATE attempts SET state=?,receipt=?,updated=? WHERE delivery_id=?',
@@ -579,6 +600,7 @@ class Receiver:
 
         Incidents of a daimon-only scope are the daimon's whatever their code: they are
         reported here and nowhere else, and leave the report when they resolve."""
+        told = self.told_of(incidents)
         rows = [r['projection'] for r in incidents
                 if r['projection']['processing_state'] == 'open'
                 and self.notices.owner(r['projection']) == 'daimon']
@@ -592,12 +614,25 @@ class Receiver:
                   'incidents': [{**{key: p[key] for key in fields},
                                  **({'receiving_scope': p['receiving_scope']}
                                     if p['receiving_scope'] != self.scope else {}),
-                                 'human_notified': p['receiving_scope'] == self.scope
+                                 'for_the_person': p['receiving_scope'] == self.scope
                                                    and self.notices.notify_human(p),
+                                 'told': told.get(self.key_of(p)) if p['receiving_scope'] == self.scope else None,
                                  **self.brief_of(p)} for p in taken]}
         at = time.time() if at is None else at
-        write_json(self.daimon_report_path, {**report, 'observed_at': at, 'valid_until': at + REPORT_HOLDS},
+        write_json(self.daimon_report_path, {**report, 'observed_at': at, 'valid_until': at + max(REPORT_HOLDS, 2 * self.interval)},
                    limit=REPORT)
+
+    def told_of(self, incidents):
+        """How the person was told of each one (`told_by`), by what its notices came to: that it was told goes
+        before that it is not known, and that before that it was not. None where no notice was given yet."""
+        order, found = ('not_told', 'not_known', 'last_resort', 'core'), {}
+        with self.database() as db:
+            for incident in incidents:
+                names = [d['delivery_id'] for d in incident.get('deliveries', ()) if d['adapter_id'] == self.adapter]
+                rows = db.execute(f'''SELECT a.receipt,w.reason FROM attempts a LEFT JOIN withheld w USING(delivery_id)
+                    WHERE a.delivery_id IN ({','.join('?' * len(names))})''', names).fetchall()
+                found[self.key_of(incident['projection'])] = max(map(told_by, rows), key=order.index, default=None)
+        return found
 
     def brief_of(self, projection):
         brief = self.briefs.for_incident(projection) if getattr(self, 'briefs', None) else None

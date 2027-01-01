@@ -12,6 +12,9 @@ entry took cannot be taken back, is not told here, and is not known until the en
 how it went. What may have arrived is never sent again. A being with no bot has no last
 resort: its notice stays written, and the entry tells it when it comes back.
 
+**What ended is not told late.** While one still waits to be taken, and while Telegram asks
+to wait, its incident may end: where nothing was lost it is taken back and withheld.
+
 What was given is kept in the journal of deliveries, before it is given: a cut is no reason
 to lose it nor to tell it twice.
 """
@@ -32,7 +35,7 @@ ASKED = 24 * 3600
 FLAG = Path(__file__).resolve().parents[1] / 'bin/daimon-engine-flag'
 
 TABLE = '''CREATE TABLE IF NOT EXISTS given(delivery_id TEXT PRIMARY KEY, text TEXT NOT NULL,
-    at INTEGER NOT NULL, way TEXT NOT NULL, again INTEGER NOT NULL DEFAULT 0, tried INTEGER NOT NULL DEFAULT 0)'''
+    producer_id TEXT NOT NULL, incident_id TEXT NOT NULL, at INTEGER NOT NULL, way TEXT NOT NULL, again INTEGER NOT NULL DEFAULT 0, tried INTEGER NOT NULL DEFAULT 0)'''
 
 
 def notices_for(config, provider):
@@ -96,20 +99,22 @@ class Sender:
         # Plain notice in the human's language; producer text, IDs and codes stay diagnostic.
         text = self.notices.render(projection, card=card)
         with self.database() as db:
-            db.execute("INSERT OR IGNORE INTO given(delivery_id,text,at,way) VALUES(?,?,?,'core')", (name, text, int(time.time())))
+            db.execute("INSERT OR IGNORE INTO given(delivery_id,text,producer_id,incident_id,at,way) VALUES(?,?,?,?,?,'core')",
+                       (name, text, projection['producer_id'], projection['incident_id'], int(time.time())))
         try:
             return self.look(name)
         except AlertsUnavailable:
             return None
 
-    def settled(self):
-        """[(name, how it ended)] of those given before that ended now. One that cannot be asked holds no other."""
+    def settled(self, over):
+        """[(name, how it ended)] of those given before that ended now. One that cannot be asked holds no other.
+        `over(producer, incident)` says whether an incident ended with nothing lost; not known, it is not."""
         with self.database() as db:
             names = [row['delivery_id'] for row in db.execute('SELECT delivery_id FROM given ORDER BY at, delivery_id')]
         found = []
         for name in names:
             try:
-                if (ended := self.look(name)) is not None:
+                if (ended := self.look(name, over)) is not None:
                     found.append((name, ended))
             except AlertsUnavailable:
                 continue
@@ -119,17 +124,21 @@ class Sender:
         """In the same step in which its receipt is kept."""
         db.execute('DELETE FROM given WHERE delivery_id=?', (name,))
 
-    def look(self, name):
+    def look(self, name, over=lambda *_: False):
         with self.database() as db:
             row = db.execute('SELECT * FROM given WHERE delivery_id=?', (name,)).fetchone()
-        now = time.time()
-        if row['way'] == 'last_resort':
-            return self.by_the_bot(row)
+        now, way = time.time(), row['way']
+        if way == 'last_resort':
+            if not row['again'] or not over(row['producer_id'], row['incident_id']):
+                return self.by_the_bot(row)
+            way = self.goes(name, 'over')
         old = now - row['at'] > ASKED
         try:
             # The same one given again is nothing, and says where it stands.
             state = self.flagged('notice', self.key, name, row['text'])['state']
-            if state == 'written' and self.bot is not None and now - row['at'] >= WAIT:
+            if way == 'core' and state in ('written', 'withdrawn') and over(row['producer_id'], row['incident_id']):
+                way = self.goes(name, 'over')  # Kept first: a cut after it is taken back does not tell it.
+            if state == 'written' and (way == 'over' or (self.bot is not None and now - row['at'] >= WAIT)):
                 state = self.flagged('notice-withdraw', self.key, name)['state']
         except AlertsUnavailable:
             if old:
@@ -141,10 +150,16 @@ class Sender:
             return {'outcome': 'uncertain'}
         if state == 'withdrawn':
             # Only here: no entry tells it any more.
-            with self.database() as db:
-                db.execute("UPDATE given SET way='last_resort' WHERE delivery_id=?", (name,))
+            if way == 'over':
+                return {'outcome': 'withheld', 'withheld_reason': 'already_resolved'}
+            self.goes(name, 'last_resort')
             return self.by_the_bot(row)
         return {'outcome': 'uncertain'} if old else None
+
+    def goes(self, name, way):
+        with self.database() as db:
+            db.execute('UPDATE given SET way=? WHERE delivery_id=?', (way, name))
+        return way
 
     def by_the_bot(self, row):
         """Once, and once more after the time that Telegram asks for."""

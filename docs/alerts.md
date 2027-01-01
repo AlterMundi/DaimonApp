@@ -22,7 +22,7 @@ seen by what it stopped writing:
 | File | Who reads it | It holds |
 | --- | --- | --- |
 | `person.json` | the door of the apps (`alert.list`) and the old web: what concerns the person, in the words of each language | two looks, at least 30 s; not at all after a look that failed |
-| `daimon-report.json` | the heartbeat of the daimon | 300 s |
+| `daimon-report.json` | the heartbeat of the daimon | two looks, at least 300 s |
 | `view.json` | `--state`, and the technical record of the old web | two looks, at least 30 s |
 
 A Questbook card is a task of its person and has no clock: how the cards are is in `view.json`.
@@ -65,6 +65,12 @@ An alert may be that this entry is down, so there is one exception, and it stays
 - **Once.** What may have arrived is not sent again. Telegram that asks to wait is asked
   once more after that time.
 - **Its text says so** (`last_resort` in the lexicon).
+- **What ended is not told late.** At each look, one that the entry did not take, or that
+  Telegram asked to wait for, is withheld (`already_resolved`) if its incident ended with
+  nothing lost. With the service of Alerts down that is not known, and it goes on.
+- **Its limit:** if what fails is the way from the entry to Telegram, the entry took the
+  notice and keeps it until that way is back. The bot does not tell it: it would be told
+  twice. The apps show it meanwhile.
 - The sending itself is `scripts/topic/bot_message.py`, the one piece of this host for a
   message by the bot without an entry, and it counts in the same limit of the bot.
 - A being with no bot has none: its notice stays written, and the entry tells it when it
@@ -234,7 +240,8 @@ confirmed card the complete plain notice is sent as before.
 Each successful observation also writes the owner-only
 `state_dir/alerts/daimon-report.json` (`telecodex.daimon-alert-report/v2`): the
 open daimon-handled incidents of this scope with their producer summary, action,
-codes and whether the human was told, bounded to 40 with explicit truncation.
+codes, whether it is one for the person (`for_the_person`) and how they were told
+(`told`, as in `view.json`; null while no notice was given), bounded to 40 with explicit truncation.
 When they are more, it takes the gravest of every producer, then the second of each, and
 the latest to begin among equals (`source_at`), so a producer with many open ones does not
 hide another's. An update of a text puts no incident in or out, and the order is fixed: the
@@ -251,7 +258,7 @@ daimon-only scope with no route in the service, so the service creates no
 delivery for it. List that scope in `alerts.daimon_scopes` (at most sixteen,
 never the receiving scope) and grant the receiver's credential `read` on it.
 Its open incidents then enter the same report whatever their code or severity,
-with their `receiving_scope` and `human_notified: false`. They never enter the
+with their `receiving_scope` and `for_the_person: false`. They never enter the
 Sessions view, menu attention, Questbook or a Telegram notice and cannot be
 acknowledged from Sessions. A resolved one simply leaves the report, so a repair
 leaves nothing for the human to see. This also works with `deliver = false`, so

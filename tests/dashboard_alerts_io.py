@@ -51,7 +51,7 @@ class NoticeSender:
         self.calls = []
         self.outcome = {'outcome': 'delivered', 'message_ref': 'message-17', 'destination_ref': 'human-100'}
     def assert_binding(self): pass
-    def settled(self): return []
+    def settled(self, over): return []
     def forget(self, db, name): pass
     def send(self, name, projection, card=None):
         self.calls.append(projection)
@@ -518,6 +518,85 @@ sys.exit(1) if said == 'down' else print(json.dumps(said))
         self.assertEqual((self.state(receiver), calls), (('uncertain', 'not_known'), []))
         with receiver.database() as db:
             self.assertEqual(db.execute('SELECT count(*) FROM given').fetchone()[0], 0)
+
+    def resolve(self, **changes):
+        self.publish({**self.projection, 'revision': 2, 'processing_state': 'resolved', 'updated_at': self.projection['updated_at'] + 1, **changes})
+
+    def ends_before_it_is_taken(self, **bot):
+        receiver = self.core(**bot)
+        receiver.tick()
+        self.resolve()
+        # It is known, but the service does not say yet if it takes that: taken back, it is not told by the bot.
+        call = self.client.call
+        self.client.call = lambda method, route, *rest: call(method, route, *rest) if route != '/v1/contract' else (
+            _ for _ in ()).throw(AlertsUnavailable('service_unavailable'))
+        self.older(receiver, sender.WAIT)
+        receiver.tick()
+        self.assertEqual(len(self.asked('notice-withdraw')), 1)
+        self.client.call = lambda *_: (_ for _ in ()).throw(AlertsUnavailable('service_unavailable'))
+        self.says(notice={'state': 'withdrawn'})
+        receiver.tick()
+        self.client.call = call
+        for _ in range(2):
+            receiver.tick()
+        [local] = [d for d in receiver.snapshot()['local_deliveries'] if d.get('withheld_reason') == 'already_resolved']
+        self.assertEqual((local['outcome'], local['told']), ('withheld', 'not_told'))
+        self.assertEqual(self.incident()['deliveries'][0]['state'], self.held)
+        with receiver.database() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM given').fetchone()[0], 0)
+
+    def test_what_ended_before_it_was_taken_is_withheld(self):
+        self.ends_before_it_is_taken(**self.bot()[1])
+
+    def test_what_ended_before_it_was_taken_is_withheld_also_with_no_bot(self):
+        self.ends_before_it_is_taken()
+
+    def test_what_ended_is_told_if_work_may_be_lost_and_what_was_taken_stays_so(self):
+        calls, bot = self.bot((200, {'ok': True}))
+        receiver = self.core(**bot)
+        receiver.tick()
+        self.resolve(work_preserved=False)
+        self.older(receiver, sender.WAIT)
+        receiver.tick()
+        self.assertEqual(len(calls), 1)
+
+    def test_what_the_entry_took_as_it_ended_is_told_by_the_entry(self):
+        receiver = self.core()
+        receiver.tick()
+        self.resolve()
+        self.says(notice_withdraw={'state': 'pending'})
+        receiver.tick()
+        self.says(notice={'state': 'delivered'})
+        receiver.tick()
+        self.assertEqual({d['told'] for d in receiver.snapshot()['local_deliveries']} - {'not_told'}, {'core'})
+
+    def test_what_ended_while_telegram_asked_to_wait_is_withheld(self):
+        calls, bot = self.bot(self.LIMIT)
+        receiver = self.core(**bot)
+        receiver.tick()
+        self.older(receiver, sender.WAIT)
+        receiver.tick()
+        self.assertEqual(len(calls), 1)
+        self.resolve()
+        self.says(notice={'state': 'withdrawn'})
+        receiver.tick()
+        self.older(receiver, 60)
+        receiver.tick()
+        self.assertEqual(len(calls), 1)
+        self.assertIn('already_resolved', [d.get('withheld_reason') for d in receiver.snapshot()['local_deliveries']])
+
+    def test_the_report_says_how_the_person_was_told_and_not_only_that_it_is_for_them(self):
+        receiver = self.core()
+        self.publish(self.attention_incident('grave-1', severity='critical'))
+
+        def reported():
+            receiver.tick()
+            return {i['incident_id']: (i['for_the_person'], i['told']) for i in json.loads(receiver.daimon_report_path.read_text())['incidents']}
+
+        self.assertEqual(reported(), {'grave-1': (True, None)})
+        self.assertEqual(reported(), {'grave-1': (True, 'not_known')})
+        self.says(notice={'state': 'delivered'})
+        self.assertEqual(reported(), {'grave-1': (True, 'core')})
 
     def asked_more(self, ended, *replies):
         """The bot answers each time as in `replies`; asked no more than that, it ended so."""
@@ -1467,7 +1546,7 @@ sys.exit(1) if said == 'down' else print(json.dumps(said))
         self.assertEqual(self.receiver.daimon_report_path.stat().st_mode & 0o077, 0)
         self.assertEqual(report['schema'], 'telecodex.daimon-alert-report/v2')
         [item] = report['incidents']  # The human-actionable credit incident is not the daimon's.
-        self.assertEqual((item['incident_id'], item['human_notified']), ('attention-3', False))
+        self.assertEqual((item['incident_id'], item['for_the_person']), ('attention-3', False))
         self.assertIn('Gateway heartbeat', item['action'])
         self.publish(self.attention_incident('attention-3', revision=2, processing_state='resolved'))
         self.receiver.tick()
@@ -1526,7 +1605,7 @@ sys.exit(1) if said == 'down' else print(json.dumps(said))
         reasons = {d.get('withheld_reason') for d in self.receiver.snapshot()['local_deliveries']}
         self.assertNotIn('daimon_handles', reasons)
         report = {i['incident_id']: i for i in json.loads(self.receiver.daimon_report_path.read_text())['incidents']}
-        self.assertEqual({i: report[i]['human_notified'] for i in (reports, messaging)}, {reports: True, messaging: True})
+        self.assertEqual({i: report[i]['for_the_person'] for i in (reports, messaging)}, {reports: True, messaging: True})
         # Resolved: told no more, and a later stall is a new one.
         for incident, lane in ((reports, 'heartbeat_reports'), (messaging, 'heartbeat_messaging')):
             self.publish(self.lane_incident(incident, phase=lane, revision=2, processing_state='resolved'))
@@ -1603,7 +1682,7 @@ sys.exit(1) if said == 'down' else print(json.dumps(said))
         self.assertNotIn('loop-1', [r['projection']['incident_id'] for r in view['incidents']])
         report = json.loads(self.receiver.daimon_report_path.read_text())
         [item] = report['incidents']
-        self.assertEqual((item['incident_id'], item['receiving_scope'], item['human_notified']),
+        self.assertEqual((item['incident_id'], item['receiving_scope'], item['for_the_person']),
                          ('loop-1', 'daimon', False))
         self.publish(self.attention_incident('loop-1', revision=2, receiving_scope='daimon',
                                              processing_state='resolved', work_preserved=False))
@@ -1628,7 +1707,7 @@ sys.exit(1) if said == 'down' else print(json.dumps(said))
         self.publish(self.attention_incident('loop-2', receiving_scope='daimon'))
         receiver.tick()
         [item] = json.loads(receiver.daimon_report_path.read_text())['incidents']
-        self.assertEqual((item['incident_id'], item['receiving_scope'], item['human_notified']),
+        self.assertEqual((item['incident_id'], item['receiving_scope'], item['for_the_person']),
                          ('loop-2', 'daimon', False))
         self.assertEqual(self.deliveries_of('loop-2'), [])
         with self.assertRaises(ValueError):
