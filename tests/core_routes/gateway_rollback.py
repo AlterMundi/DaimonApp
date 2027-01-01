@@ -29,11 +29,15 @@ def g1():
     with host() as (x, h):
         store, new = x.j.root / 'state.sqlite', x.j.binary
         tables = lambda: {name for name, in sql_read(store, "SELECT name FROM sqlite_master WHERE type = 'table'")}  # noqa: E731
+
         def text():
             """What the app is given of the conversation that stays as text, and the turns that it had."""
-            page = control(str(x.j.socket), command='input stream 0')
-            [session] = sql_read(store, 'SELECT id FROM sessions WHERE thread_id = 7')[0]
-            return [(i['kind'], i['text']) for i in page['items'] if i.get('thread_id', i.get('topic')) in (7, '7', 't7', '100:7')], sql_read(store, f'SELECT id, status FROM turns WHERE session_id = {session} ORDER BY id')
+            session = sql_read(store, 'SELECT id FROM sessions WHERE thread_id = 7')[0][0]
+            items, page = [], {'after': 0, 'more': True}
+            while page['more']:
+                page = control(str(x.j.socket), command=f'input stream {page["after"]}')
+                items += [(i['kind'], i['text']) for i in page['items'] if i['session_id'] == session and i['text']]
+            return items, sql_read(store, f'SELECT id, status FROM turns WHERE session_id = {session} ORDER BY id')
         more, _, _ = gateway_alerts(x)
         x.j.config.write_text(x.j.config.read_text().replace('[interaction]\n', f'[interaction]\n{RETIRED}'))
         x.j.binary = OLD

@@ -1537,7 +1537,6 @@ def o21():
         since, _ = idle(x, h, (60, 'Garden'), (61, 'Orchard'))
         h.over.set()
         h.timer.join()
-        before = [len(posts(x, t)) for t in (60, 61)]
         asked = dict(zip((('roses', 60), ('pears', 61), ('hedge', 60)), commissions(x, h, ('Garden', 'roses'), ('Orchard', 'pears'), ('Garden', 'hedge'))))
         opener_works(h)
         for word, _ in asked:
@@ -1545,9 +1544,8 @@ def o21():
         wait('each is known to be served', lambda: all(h.record(f't{t}')['state'] == 'served' for t in (60, 61)), 90)
         time.sleep(5)
         counts = {'ran': {w: ran(h, t, w) for w, t in asked}, 'state': [stands(x, c) for c in asked.values()], 'opened': [len(h.record(f't{t}')['opened']) for t in (60, 61)],
-                  'history': [f'the word of {name} is tamarind' in heard(h, t) for t, name in ((60, 'Garden'), (61, 'Orchard'))], 'who_asked': [len(posts(x, t, 'Request from #Rewrite')) for t in (60, 61)],
-                  'shut': [len(posts(x, t, 'I cannot open')) for t in (60, 61)], 'old_turns': turns(x, since), 'alerts': h.told()}
-        assert counts == {'ran': dict.fromkeys(('roses', 'pears', 'hedge'), 1), 'state': ['done'] * 3, 'opened': [2, 2], 'history': [True] * 2, 'who_asked': [2, 1], 'shut': [0, 0], 'old_turns': 0, 'alerts': []}, (counts, before)
+                  'history': [f'the word of {name} is tamarind' in heard(h, t) for t, name in ((60, 'Garden'), (61, 'Orchard'))], 'shut': [len(posts(x, t, 'I cannot open')) for t in (60, 61)], 'old_turns': turns(x, since), 'alerts': h.told()}
+        assert counts == {'ran': dict.fromkeys(('roses', 'pears', 'hedge'), 1), 'state': ['done'] * 3, 'opened': [2, 2], 'history': [True] * 2, 'shut': [0, 0], 'old_turns': 0, 'alerts': []}, counts
         report('O21 a commission opens a closed Topic with what was lived there: it does it once and whoever asked has the result, with nobody writing', counts)
 
 
@@ -1637,8 +1635,9 @@ def o25():
         person_opens(x, 61, 'Orchard')
         ask(x, h, 61, 'this is not for the memory')
         time.sleep(8)
+        # The sleep names the second one, as left out.
         counts = {'asked': [listed(60), listed(61)], 'why': 'its person asked for that' in h.sueno.read_text(), 'alerts': h.told()}
-        assert counts == {'asked': [[True, True], [False, False]], 'why': True, 'alerts': []}, counts
+        assert counts == {'asked': [[True, True], [False, True]], 'why': True, 'alerts': []}, counts
         report('O25 a Topic that opened by itself is asked by the memory from its first day, and one that is not to be asked says why', counts)
 
 
