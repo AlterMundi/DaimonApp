@@ -317,6 +317,13 @@ the earlier one in that time; older ones are never told. None is given for a cli
 with no sound, of the Avatar or of the deploy canary, nor to a conversation of
 the old engine.
 
+A clip that found every preparation place taken, or its conversation held, is
+kept as `retained_unsent` and is never transcribed, by itself or by request
+(#2193). It is told the same way, with the same key, destination and 24 hours.
+The notice says that its transcription never began, and that the person can
+record it again or write it; it does not say why, which nothing keeps, nor
+whether the clip has any sound.
+
 #### Transcribe again
 
 A clip whose words could not be written down (`preparation_unconfirmed`) keeps

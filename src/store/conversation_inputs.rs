@@ -853,8 +853,8 @@ impl Store {
             CREATE INDEX IF NOT EXISTS conversation_inputs_entry ON conversation_inputs(session_id,human_id,native_thread);
             CREATE INDEX IF NOT EXISTS conversation_inputs_queued ON conversation_inputs(session_id,human_id,native_thread,instance_id)
                 WHERE phase='queued' AND retired=0;
-            CREATE INDEX IF NOT EXISTS conversation_inputs_unconfirmed ON conversation_inputs(human_id,created_at)
-                WHERE phase='preparation_unconfirmed';
+            CREATE INDEX IF NOT EXISTS conversation_inputs_unwritten ON conversation_inputs(human_id,created_at)
+                WHERE phase IN ('preparation_unconfirmed','retained_unsent');
             CREATE INDEX IF NOT EXISTS audit_log_voice_again ON audit_log(json_extract(details_json,'$.original'))
                 WHERE action='conversation_voice_again';")?;
         conn.execute_batch(
@@ -880,7 +880,7 @@ impl Store {
             WHEN ((OLD.codex_thread_id IS NOT NULL AND OLD.codex_thread_id IS NOT NEW.codex_thread_id)
                 OR NEW.force_fresh_thread=1 OR OLD.creator_user_id!=NEW.creator_user_id)
               AND NOT ({continuity}) BEGIN
-            UPDATE conversation_inputs SET doc=json_set(doc,'$.focus.retired',json('true')) WHERE json_extract(doc,'$.focus.session')=NEW.id AND phase IN ('preparing','preparation_unconfirmed','retained','queued','awaiting_target'); END;
+            UPDATE conversation_inputs SET doc=json_set(doc,'$.focus.retired',json('true')) WHERE json_extract(doc,'$.focus.session')=NEW.id AND phase IN ('preparing','preparation_unconfirmed','retained','queued','awaiting_target','retained_unsent'); END;
             CREATE TRIGGER IF NOT EXISTS conversation_focus_session_deleted AFTER DELETE ON sessions BEGIN
             UPDATE conversation_inputs SET doc=json_set(doc,'$.focus.retired',json('true')) WHERE json_extract(doc,'$.focus.session')=OLD.id AND phase IN ('preparing','retained','queued','awaiting_target'); END; COMMIT;"))?;
         let recovery = conn.unchecked_transaction()?;
@@ -2275,7 +2275,8 @@ impl Store {
     }
 
     /// The person's clips captured since then whose words could not be written
-    /// down, also because a restart interrupted it, and when each was captured.
+    /// down, also because a restart interrupted it, or whose transcription never
+    /// began (`retained_unsent`), and when each was captured.
     pub(crate) fn conversation_voice_unwritten(
         &self,
         human: i64,
@@ -2285,7 +2286,9 @@ impl Store {
         let clips = conn
             .prepare(
                 "SELECT id,created_at FROM conversation_inputs
-                 WHERE human_id=?1 AND phase='preparation_unconfirmed' AND created_at>=?2
+                 WHERE human_id=?1 AND phase IN ('preparation_unconfirmed','retained_unsent')
+                   AND created_at>=?2 AND json_extract(doc,'$.voice') IS NOT NULL
+                   AND json_extract(doc,'$.voice.transcription') IS NULL
                  ORDER BY created_at",
             )?
             .query_map(params![human, since], |r| Ok((r.get(0)?, r.get(1)?)))?
