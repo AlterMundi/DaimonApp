@@ -652,9 +652,9 @@ impl FlagStore {
     }
 
     /// Tells whoever commissioned something to this conversation, and waits
-    /// for its first word, how its opening stands: once for each `name` and
-    /// commission. `blocked`: it does not open, and the commission is blocked
-    /// with that; it stays, and is done if the conversation opens later.
+    /// for its first word, what holds it: once for each `name` and commission.
+    /// `blocked`: it does not open, or its person stopped it, and the
+    /// commission is blocked with that; it stays, and is done if that ends.
     /// Otherwise it goes on waiting. Returns how many were told now.
     pub fn tell_asked(
         &mut self,
@@ -669,7 +669,20 @@ impl FlagStore {
         } else {
             serde_json::json!({"text": text, "parts": [], "notice": true})
         };
-        let waiting = self.asked(Some(executor))?;
+        // Asked again all the time a conversation is stopped: nothing is
+        // written, nor its writer held, for those that were told.
+        let written = "SELECT EXISTS(SELECT 1 FROM obligation_events WHERE event_id = ?1)";
+        let mut waiting = Vec::new();
+        for one in self.asked(Some(executor))? {
+            let event = format!("{}{OPENER}{name}", one.id);
+            let told: bool = self.conn.query_row(written, [event], |r| r.get(0))?;
+            if !told {
+                waiting.push(one);
+            }
+        }
+        if waiting.is_empty() {
+            return Ok(0);
+        }
         let tx = self.tx()?;
         let mut told = 0;
         for one in waiting {

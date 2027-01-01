@@ -98,7 +98,10 @@ O21. nobody writes: three commissions open two Topics that were closed, once
     each, with what was lived there; each is done once and whoever asked has the
     result.
 O22. one that its person stopped and was closed: a commission does not make it
-    work, and it stays open. After /resume it does it. A name that no Topic has is refused at once.
+    work, and whoever asked reads once that it is stopped and that it waits for
+    its person's /resume; the same of one that is open and stopped. After
+    /resume each is done once. One that is withdrawn meanwhile leaves nothing.
+    A name that no Topic has is refused at once.
 O23. a commission to a closed Topic waits for room and is withdrawn: nothing
     opens, the alert ends, and the next message opens it as ever.
 O24. a conversation that stays as text: whoever writes there is told each time
@@ -1551,24 +1554,35 @@ def o21():
 def o22():
     with host() as (x, h):
         since = sleeps(x)
-        person_opens(x, 60, 'Garden')
-        ask(x, h, 60, 'the word is tamarind')
-        x.j.admit('/stop', topic=60)
-        wait('it is stopped', lambda: sql_read(h.state / 'daimon-t60/core/core.sqlite', "SELECT 1 FROM docs WHERE kind = 'conversation' AND json_extract(body, '$.stop') IS NOT NULL"), 30)
-        wait('it is closed', lambda: h.do('close', 't60').returncode == 0, 200)
+        for thread, name in ((60, 'Garden'), (61, 'Orchard')):
+            person_opens(x, thread, name)
+            ask(x, h, thread, 'the word is tamarind')
+            x.j.admit('/stop', topic=thread)
+            wait('it is stopped', lambda t=thread: sql_read(h.state / f'daimon-t{t}/core/core.sqlite', "SELECT 1 FROM docs WHERE kind = 'conversation' AND json_extract(body, '$.stop') IS NOT NULL"), 30)
+        wait('one of them is closed', lambda: h.do('close', 't60').returncode == 0, 200)
         x.say('See to the seeds [fixture:consult=Nursery]')
         wait('one that there is not is refused', lambda: x.harness_read('No topic is named "Nursery"'), 60)
-        [roses] = commissions(x, h, ('Garden', 'roses'))
-        wait('it opens', lambda: len(h.record('t60')['opened']) == 2, 200)
-        time.sleep(20)
-        # It has it, and its harness was not given it.
-        held = {'state': stands(x, roses), 'had': ran(h, 60, 'roses'), 'given': 'See to the roses' in heard(h, 60), 'alerts': h.told()}
-        x.j.admit('/resume', topic=60)
-        wait('after /resume it does it', lambda: x.harness_read('the roses is done'), 300)
-        time.sleep(5)
-        counts = {**held, 'after': stands(x, roses), 'had_after': ran(h, 60, 'roses'), 'given_after': 'See to the roses' in heard(h, 60), 'old_turns': turns(x, since)}
-        assert counts == {'state': 'asked', 'had': 1, 'given': False, 'alerts': [], 'after': 'done', 'had_after': 1, 'given_after': True, 'old_turns': 0}, counts
-        report('O22 one that its person stopped does not do what is commissioned to it until their /resume, and a name that no Topic has is refused', counts)
+        asked = dict(zip((('roses', 60), ('tulips', 60), ('pears', 61)), commissions(x, h, ('Garden', 'roses'), ('Garden', 'tulips'), ('Orchard', 'pears'))))
+        for (word, _), c in asked.items():
+            wait(f'#Rewrite reads that the {word} waits for a /resume', lambda c=c: stands(x, c) == 'blocked', 200)
+        tulips = asked[('tulips', 60)]
+        x.say(f'No need of commission {tulips}, which is still open [fixture:report=declined:not needed]')
+        wait('it is withdrawn', lambda: obligation(x, tulips)[0][1] == 'withdrawn', 60)
+        time.sleep(15)
+        # It has them, and its harness was not given them.
+        given = lambda: {w: f'See to the {w}' in heard(h, t) for w, t in asked}  # noqa: E731
+        once = lambda: {w: [(b, 'until their /resume' in t) for b, t in told(x, c)] for (w, _), c in asked.items()}  # noqa: E731
+        held = {'state': {w: stands(x, c) for (w, _), c in asked.items() if w != 'tulips'}, 'given': given(), 'opened': len(h.record('t60')['opened']), 'alerts': h.told()}
+        for thread in (60, 61):
+            x.j.admit('/resume', topic=thread)
+        for word in ('roses', 'pears'):
+            wait(f'after /resume the {word} are done', lambda word=word: x.harness_read(f'the {word} is done'), 300)
+        time.sleep(8)
+        counts = {**held, 'told': once(), 'after': {w: stands(x, c) for (w, _), c in asked.items() if w != 'tulips'}, 'given_after': given(), 'times': {w: heard(h, t).count(f'See to the {w}') for w, t in asked}, 'old_turns': turns(x, since)}
+        both = lambda what: {'roses': what, 'pears': what}  # noqa: E731
+        assert counts == {'state': both('blocked'), 'given': dict.fromkeys(('roses', 'tulips', 'pears'), False), 'opened': 2, 'alerts': [], 'told': dict.fromkeys(('roses', 'tulips', 'pears'), [(True, True)]),
+                          'after': both('done'), 'given_after': {**both(True), 'tulips': False}, 'times': {**both(1), 'tulips': 0}, 'old_turns': 0}, counts
+        report('O22 one that its person stopped does not do what is commissioned to it until their /resume: whoever asked reads that once, and it is done once; one withdrawn meanwhile leaves nothing', counts)
 
 
 def o23():
