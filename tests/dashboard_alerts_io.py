@@ -665,7 +665,7 @@ class Receiving(unittest.TestCase):
         self.receiver.tick()
         count()
         self.assertEqual((counts[-1], self.receiver.accepted), (1, {}))
-        # The look was of an earlier revision than the one that was acknowledged; a later one is news.
+        # The look was of an earlier revision than the one that was acknowledged. What a later look says is news.
         self.publish({**self.projection, 'incident_id': 'credit-2', 'revision': 2, 'summary': 'Another.'})
         self.receiver.acknowledge('fixture', 'credit-2', 'seen-3')
         count()
@@ -675,6 +675,72 @@ class Receiving(unittest.TestCase):
         self.receiver.publish({**self.receiver.view, 'incidents': [later], 'observed_at': time.time()})
         self.assertEqual((len(self.receiver.for_person()['alerts']), self.receiver.accepted), (1, {}))
 
+    def test_only_a_look_that_began_after_what_was_acknowledged_can_say_else(self):
+        """What happens while the service takes an acknowledgment, in each order in which the two can end."""
+        call, client = self.receiver.client.call, self.receiver.client
+        count = lambda: (len(self.receiver.for_person()['alerts']), attention_projection(self.receiver.snapshot())['count'])
+        def news(revision):
+            self.publish({**self.projection, 'revision': revision, 'summary': f'Now {revision}.'})
+        self.publish(self.projection)
+        self.receiver.tick()
+        self.assertEqual(count(), (1, 1))
+        # A newer revision is published and read by a look before the service has the acknowledgment.
+        whole, held = client.collection, []
+        def during(route, *args, **fields):
+            result = whole(route, *args, **fields)
+            if route == '/v1/incidents' and fields.get('processing_state') == 'open':
+                def put(method, path, *rest):
+                    if method == 'PUT' and '/acknowledgments/' in path and not held:
+                        held.append(1)
+                        news(2)
+                        held.append(whole(route, *args, **fields))
+                    return call(method, path, *rest)
+                with patch.object(client, 'call', put):
+                    self.receiver.acknowledge('fixture', 'credit-1', 'seen-1')
+                self.assertEqual(count(), (0, 0))
+                return held[1]
+            return result
+        with patch.object(client, 'collection', during):
+            self.receiver.tick()
+        self.assertEqual(held[1][0][0]['projection']['revision'], 2)
+        self.assertEqual(held[1][0][0]['acknowledgments'], [])
+        self.assertEqual(count(), (0, 0), 'this look was read before the acknowledgment')
+        self.receiver.tick()
+        self.assertEqual((count(), self.receiver.accepted), ((0, 0), {}))
+        # Two, of which the older ends last, with another name or with the same one.
+        for turn, names in enumerate((('seen-3', 'seen-4'), ('seen-5', 'seen-5'))):
+            incident = f'credit-{turn + 2}'
+            self.publish({**self.projection, 'incident_id': incident})
+            self.receiver.tick()
+            self.assertEqual(count(), (1, 1))
+            first = []
+            def put(method, path, *rest):
+                if method == 'PUT' and '/acknowledgments/' in path and not first:
+                    first.append(1)
+                    self.publish({**self.projection, 'incident_id': incident, 'revision': 2, 'summary': 'Now.'})
+                    self.receiver.tick()
+                    self.receiver.acknowledge('fixture', incident, names[1])
+                    self.assertEqual(count(), (0, 0))
+                return call(method, path, *rest)
+            with self.subTest(names=names), patch.object(client, 'call', put):
+                self.receiver.acknowledge('fixture', incident, names[0])
+                self.assertEqual(count(), (0, 0))
+                self.receiver.tick()
+                self.assertEqual((count(), self.receiver.accepted), ((0, 0), {}))
+
+    def test_what_the_person_saw_in_sessions_is_still_told_once_in_telegram(self):
+        """An acknowledgment takes the card away from the screens. It withholds no first notice."""
+        self.receiver.grace, clock = 180, time.time
+        self.publish(self.projection)
+        self.receiver.tick()
+        self.assertEqual(self.sender.calls, [])
+        self.receiver.acknowledge('fixture', 'credit-1', 'seen-1')
+        with patch('dashboard.alerts.time.time', lambda: clock() + 190):
+            for _ in range(2):
+                self.receiver.tick()
+                self.assertEqual([p['incident_id'] for p in self.sender.calls], ['credit-1'])
+                self.assertEqual(len(self.receiver.snapshot()['person']['alerts']), 0)
+
     def test_one_reading_looks_at_the_clock_once(self):
         self.publish(self.projection)
         self.receiver.tick()
@@ -682,12 +748,13 @@ class Receiving(unittest.TestCase):
         self.addCleanup(self.receiver.subscribe_person(lambda: woken.append(1)))
         limit = self.receiver.view['observed_at'] + max(30, self.receiver.interval * 2)
         self.assertAlmostEqual(self.receiver.for_person()['valid_for'], limit - time.time(), delta=5)
-        for clock in ([limit - 1e-5, limit + 1e-5, limit + 2e-5], [limit + 1e-5, limit - 1e-5]):
+        for clock in ([limit - 5e-3, limit + 1e-5, limit + 2e-5], [limit + 1e-5, limit - 5e-3], [limit - 1e-5, limit - 5e-3]):
             left = iter(clock)
             with patch('dashboard.alerts.time.time', lambda: next(left)):
                 value = self.receiver.for_person()
             count = len(value['alerts'])
             self.assertEqual((value['state'], value['valid_for'] is None), (('known', False) if count else ('unknown', True)))
+            self.assertNotEqual(value['valid_for'], 0, 'what does not hold is not known')
             left = iter(clock)
             with patch('dashboard.alerts.time.time', lambda: next(left)):
                 shown = self.receiver.snapshot()

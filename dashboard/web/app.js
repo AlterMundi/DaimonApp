@@ -510,24 +510,31 @@ function alerts(data) {
 const unknownAlerts = (before) => ({...before, state:"unavailable", person:{state:"unknown", alerts:[]},
   attention:{symbol:"⚪"}});
 let alertsAsked = 0, lastAlerts, alertsHeld;
-/** What was answered holds for so long, also if no change is heard: then it is read again. */
+/** An answer holds for `valid_for` seconds, counted from when it was asked for: one that comes later than that is not now. */
+function datedAlerts(data, asked) {
+  const person = data.person;
+  if (person?.state !== "known" || !Number.isFinite(person.valid_for)) return data;
+  const until = asked + person.valid_for * 1000;
+  return until > Date.now() ? {...data, person:{...person, until}} : unknownAlerts(data);
+}
+/** When it does not hold any more it is not shown as if it did, whatever the next reading takes. */
 function holdAlerts(person) {
   clearTimeout(alertsHeld); alertsHeld = undefined;
-  if (person.state !== "known" || !(person.valid_for > 0)) return;
+  if (person.until === undefined) return;
   alertsHeld = setTimeout(() => {
-    alertsHeld = undefined;
+    if (conversationMode) unknownConversationAlerts(); else alerts(unknownAlerts(lastAlerts));
     if (document.hidden) return; // it is read when it is seen again
     void (conversationMode ? refreshConversationAlerts() : sessionAlerts());
-  }, person.valid_for * 1000);
+  }, Math.max(0, person.until - Date.now()));
 }
 /** The alerts of Sessions. Only the last one that was asked for is shown, whichever comes first. */
 function sessionAlerts() {
-  const asked = ++alertsAsked;
+  const asked = ++alertsAsked, at = Date.now();
   const current = () => asked === alertsAsked && !conversationMode;
   return api("alerts").then((data) => {
     if (!current()) return;
-    csrf = data.csrf; lastAlerts = data;
-    alerts(data);
+    csrf = data.csrf; lastAlerts = datedAlerts(data, at);
+    alerts(lastAlerts);
   }).catch(() => {
     if (!current()) return;
     alerts(unknownAlerts(lastAlerts));
@@ -544,17 +551,27 @@ function clearConversationAlerts() {
   $("#conversation-alerts-toggle").hidden=true;$("#conversation-alerts-close").hidden=true;
   $("#incidents").replaceChildren();$("#alerts-state").textContent="";$("#operations-summary").textContent="Operational alerts";
 }
+function unknownConversationAlerts() {
+  const button=$("#conversation-alerts-toggle");button.hidden=false;button.dataset.level="unknown";button.textContent="⚪";
+  button.title="Alerts unavailable";button.setAttribute("aria-label","Open alerts · unavailable");
+  alerts({...unknownAlerts(lastConversationAlerts),read_only:true});
+  $("#conversation-alerts-close").hidden=false;
+}
 async function refreshConversationAlerts() {
   if(!authenticated || !conversationMode || monitorOnly || conversationAlertsDenied)return;
   if(conversationAlertsRead){conversationAlertsAgain=true;return conversationAlertsRead;}
   const generation=conversationAlertsGeneration;
   const current=()=>generation===conversationAlertsGeneration && authenticated && conversationMode;
+  const asked=Date.now();
   const operation=api("interaction/alerts").then(data=>{
     if(!current())return;
     const attention=data.attention;
     if(attention?.schema!=="telecodex.alert-attention/v1" || !["clear","info","warning","error","unknown"].includes(attention.level)
       || !Number.isSafeInteger(attention.count) || attention.count<0 || typeof attention.symbol!=="string")throw Error("Alert projection unavailable");
-    lastConversationAlerts={...data,read_only:true};alerts(lastConversationAlerts);
+    const dated=datedAlerts(data,asked);
+    lastConversationAlerts={...dated,read_only:true};
+    if(dated!==data && dated.person.state==="unknown"){unknownConversationAlerts();return;}
+    alerts(lastConversationAlerts);
     const button=$("#conversation-alerts-toggle");button.hidden=attention.level==="clear";
     button.dataset.level=attention.level;button.textContent=attention.symbol;
     const label=`Open alerts · ${attention.level}${attention.count ? " · "+attention.count+" for you" : ""}`;
@@ -565,10 +582,7 @@ async function refreshConversationAlerts() {
     if(error.status===403){clearConversationAlerts();conversationAlertsDenied=true;return;}
     if(error.status===401){clearConversationAlerts();authenticated=false;conversationView?.unauthenticated?.();sharedSignInAction?.();return;}
     // A failed optional read does not stop speech or lose the conversation draft.
-    const button=$("#conversation-alerts-toggle");button.hidden=false;button.dataset.level="unknown";button.textContent="⚪";
-    button.title="Alerts unavailable";button.setAttribute("aria-label","Open alerts · unavailable");
-    alerts({...unknownAlerts(lastConversationAlerts),read_only:true});
-    $("#conversation-alerts-close").hidden=false;
+    unknownConversationAlerts();
   }).finally(()=>{
     if(conversationAlertsRead!==operation)return;
     conversationAlertsRead=undefined;

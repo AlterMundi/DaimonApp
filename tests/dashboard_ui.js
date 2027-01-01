@@ -125,6 +125,20 @@ const hung = (options) => new Promise((resolve, reject) => {
   assert(['A service has a problem.','A task waits.','Renew it when you can.'].every(t=>inConversation.includes(t)),'The person reads plain words');
   assert(!inConversation.some(t=>/safe incident|daimon handles|Technical/.test(t||'')),'Nothing of a producer, nor of what the daimon handles');
   assert.match(alertView.nodes.get('#operations-summary').textContent,/Alerts · 1 for you$/);
+  // In the conversation the badge, the count and the cards end together, also while the next reading hangs.
+  alertSnapshot={...alertSnapshot,person:{...alertSnapshot.person,valid_for:1}};
+  await vm.runInContext('refreshConversationAlerts()',alertView.context);
+  assert.equal(badge.textContent,'🔴');
+  const ends=[...alertView.timers.values()].filter(t=>t.milliseconds<=1000&&t.milliseconds>0).at(-1);
+  const answered=alertSnapshot;alertSnapshot=undefined;ends.callback();
+  assert.equal(badge.textContent,'⚪');assert.equal(badge.dataset.level,'unknown');
+  assert.match(alertView.nodes.get('#operations-summary').textContent,/not known now$/);
+  assert(!texts(alertView.nodes.get('#incidents')).includes('A service has a problem.'));
+  alertSnapshot={...answered,person:{...answered.person,valid_for:0}};
+  await settle();await vm.runInContext('refreshConversationAlerts()',alertView.context);
+  assert.equal(badge.textContent,'⚪','one that holds no more when it comes is not shown');
+  alertSnapshot={...answered,person:{...answered.person,valid_for:undefined}};
+  await vm.runInContext('refreshConversationAlerts()',alertView.context);assert.equal(badge.textContent,'🔴');
   badge.handlers.click();await settle();
   assert.equal(panel.open,true);assert.equal(panel.dataset.conversationOverlay,'true');assert.equal(badge['aria-expanded'],'true');
   alertView.nodes.get('#conversation-alerts-close').handlers.click();assert.equal(panel.open,false);
@@ -404,6 +418,34 @@ const hung = (options) => new Promise((resolve, reject) => {
   assert.equal(independent.nodes.get("#operations-summary").textContent,"⚪ Alerts · not known now");
   assert.equal(independent.nodes.get("#operations").dataset.attention,"false");
   assert(!texts(independent.nodes.get("#incidents")).includes("Another one."));
+  {
+  // What was answered stops being shown when it does not hold any more, also while the next reading hangs.
+  const finite = {...operations,person:{...operations.person,valid_for:1}};
+  const summary = () => independent.nodes.get("#operations-summary").textContent;
+  const deadline = () => [...independent.timers.values()].filter((t) => t.milliseconds <= 1000 && t.milliseconds > 0);
+  const unheld = deadline().length;
+  answer = answers(finite); await vm.runInContext("sessionAlerts()",independent.context);
+  assert.match(summary(),/1 for you/);
+  const [held] = deadline().slice(-1); assert.equal(deadline().length,unheld+1);
+  answer = () => new Promise(() => {}); independent.context.document.hidden = false;
+  const readings = () => independent.requests.filter((r) => r.route === "api/alerts").length, before = readings();
+  held.callback();
+  assert.equal(summary(),"⚪ Alerts · not known now");
+  assert.equal(independent.nodes.get("#operations").dataset.attention,"false");
+  assert(!texts(independent.nodes.get("#incidents")).includes(forPerson.title));
+  assert.equal(readings(),before+1,"And it is read again");
+  independent.context.document.hidden = true;
+  // Nor is one shown that holds no more when it comes.
+  for (const valid_for of [0,-1]) {
+    answer = answers({...operations,person:{...operations.person,valid_for}});
+    await vm.runInContext("sessionAlerts()",independent.context);
+    assert.equal(summary(),"⚪ Alerts · not known now");
+  }
+  answer = () => new Promise((resolve) => setTimeout(() => resolve({ok:true,
+    json:async () => ({...operations,person:{...operations.person,valid_for:0.02}})}),40));
+  await vm.runInContext("sessionAlerts()",independent.context);
+  assert.equal(summary(),"⚪ Alerts · not known now");
+  }
   answer = answers(acknowledged);
   const sent = independent.requests.find((r) => r.route === "api/alerts/acknowledge");
   assert.equal(sent.options.headers["X-Dashboard-CSRF"],"alerts-csrf");

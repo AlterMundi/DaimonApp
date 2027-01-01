@@ -366,7 +366,7 @@ class Receiver:
         self.person_listeners = set()  # Devices: only what concerns the person, and only when it changed.
         self.person_told = None
         self.person_read = set()  # What devices were answered since the last time they were woken.
-        self.accepted = {}  # Acknowledged here: (revision, receipt), until a look at the service brings it.
+        self.accepted = {}  # Acknowledged here: (when, receipt), until a look at the service that began after it.
         self.view = {'state': 'checking', 'observed_at': None, 'incidents': [], 'personal': [], 'observers': [],
                      'observer_state': 'unobserved', 'truncated': False, 'delivery_enabled': self.deliver}
 
@@ -471,6 +471,7 @@ class Receiver:
         if not self.tick_lock.acquire(blocking=False):
             return
         try:
+            began = time.monotonic_ns()
             self.authorized()
             status = self.client.call('GET', '/v1/status', 'Status')
             records, truncated = self.client.collection('/v1/incidents', 'IncidentPage', processing_state='open')
@@ -487,7 +488,7 @@ class Receiver:
                     'observer_state': ('unobserved' if not observers else 'degraded'
                         if any(r['freshness'] != 'fresh' or r['source_state'] != 'healthy' for r in observers)
                         else 'healthy')}
-            self.publish(view)
+            self.publish(view, began)
             try:
                 self.report_to_daimon(incidents, truncated, daimon_only)
             except (OSError, ValueError):
@@ -649,17 +650,14 @@ class Receiver:
             return 'wait'
         return 'send' if self.notices.notify_human(projection) else 'daimon_handles'
 
-    def publish(self, view):
+    def publish(self, view, began=None):
         """The look at the service and what of it concerns the person, selected once, as one thing. All that
-        tells them reads it: Telegram's sending, the web, the menu, the launcher and the app."""
+        tells them reads it: Telegram's sending, the web, the menu, the launcher and the app.
+        What was acknowledged here stays so until a look that `began` after it: only that one can say else."""
         view = {**view, 'personal': self.select(view['incidents'], view['observed_at'])}
-        open_now = {self.key_of(row['projection']): row for row in view['incidents']}
-        def waits(key, revision):  # Only what the service says takes one out of what was acknowledged here.
-            row = open_now.get(key)
-            return view['truncated'] if row is None else (
-                not row['acknowledgments'] and row['projection']['revision'] <= revision)
+        began = time.monotonic_ns() if began is None else began
         with self.lock:
-            self.accepted = {key: value for key, value in self.accepted.items() if waits(key, value[0])}
+            self.accepted = {key: value for key, value in self.accepted.items() if value[0] >= began}
             self.view = view
 
     def select(self, incidents, at):
@@ -705,6 +703,7 @@ class Receiver:
         if view['observed_at'] is None:
             return 0, []
         fresh = max(0, max(30, self.interval * 2) - max(0, time.time() - view['observed_at']))
+        fresh = int(fresh * 1000) / 1000  # What is said of it is what is decided by: no zero that holds.
         known = fresh and view['state'] == 'available'
         return fresh, [row for row in view['personal'] if not self.seen(row, accepted)] if known else []
 
@@ -714,7 +713,7 @@ class Receiver:
         # An open list that was cut may hold one of the person's: none found is not none.
         known = bool(fresh) and view['state'] == 'available' and not (view['truncated'] and not told)
         return {'schema': 'daimon.gateway-alerts/v1', 'state': 'known' if known else 'unknown',
-                'observed_at': view['observed_at'], 'valid_for': round(fresh, 3) if known else None,
+                'observed_at': view['observed_at'], 'valid_for': fresh if known else None,
                 'alerts': [{'id': row['id'], 'since': row['since'],
                             'needs_you': notices.owner(row['projection']) == 'human',
                             **notices.told(row['projection'])} for row in told]}
@@ -730,8 +729,7 @@ class Receiver:
 
     def seen(self, row, accepted):
         """The person said so: the service has it, or this receiver does until the service says it."""
-        revision = accepted.get(self.key_of(row['projection']), (-1,))[0]
-        return bool(row['acknowledgments']) or row['projection']['revision'] <= revision
+        return bool(row['acknowledgments']) or self.key_of(row['projection']) in accepted
 
     def person_id(self, projection):
         """The same each time for the same incident, without a meaning."""
@@ -854,7 +852,7 @@ class Receiver:
         receipt = self.client.call('PUT', route + '/acknowledgments/' + identifier(request_id), 'Acknowledgment', {})
         # It counts at once, wherever it is shown, and not from the next look at the service.
         with self.lock:
-            self.accepted[producer, incident] = (value['revision'], receipt)
+            self.accepted[producer, incident] = (time.monotonic_ns(), receipt)
         self.notify_views()
         return receipt
 
