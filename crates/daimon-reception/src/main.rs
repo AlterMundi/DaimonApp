@@ -5,13 +5,19 @@
 //!   each. It opens no port.
 //! - `daimon-reception devices CONFIG`: the devices that have access, one on each
 //!   line, and whether each one comes by this door or still goes by the web.
+//! - `daimon-reception asks CONFIG`: the apps that wait to be accepted, one on each
+//!   line.
+//! - `daimon-reception accept CONFIG [CODE] --operator WHO [--authorization WORDS]`:
+//!   accepts one for the person: the one with this code, or the only one that waits.
+//!   Who answers for it is kept, and the words as what was said. It says what it did, and
+//!   ends well only if one was accepted.
 
 #![forbid(unsafe_code)]
 
 use std::io::{BufRead as _, Write as _};
 use std::process::ExitCode;
 
-use daimon_reception::{Answer, Ask, Config, Door, Refusal, list, serve};
+use daimon_reception::{Answer, Ask, Config, Door, Operator, Refusal, list, serve};
 use serde_json::json;
 
 fn main() -> ExitCode {
@@ -21,8 +27,13 @@ fn main() -> ExitCode {
         ["check", config] => read(config).and_then(|config| checks(&config)),
         ["ask", config] => read(config).and_then(|config| ask(&config)),
         ["devices", config] => read(config).and_then(|config| devices(&config)),
+        ["asks", config] => read(config).and_then(|config| asks(&config)),
+        ["accept", config, ref rest @ ..] => read(config).and_then(|c| accept(&c, rest)),
         _ => {
-            eprintln!("usage: daimon-reception serve|check|ask|devices CONFIG");
+            eprintln!("usage: daimon-reception serve|check|ask|devices|asks CONFIG");
+            eprintln!(
+                "       daimon-reception accept CONFIG [CODE] --operator WHO [--authorization WORDS]"
+            );
             return ExitCode::from(2);
         }
     };
@@ -66,8 +77,36 @@ fn serves(config: Config) -> Result<(), String> {
 }
 
 fn devices(config: &Config) -> Result<(), String> {
+    lines(&daimon_reception::devices(config)?)
+}
+
+fn asks(config: &Config) -> Result<(), String> {
+    lines(&daimon_reception::asks(config)?)
+}
+
+fn accept(config: &Config, rest: &[&str]) -> Result<(), String> {
+    let (code, rest) = match rest {
+        [code, rest @ ..] if !code.starts_with("--") => (Some(*code), rest),
+        rest => (None, rest),
+    };
+    let (operator, said) = match *rest {
+        ["--operator", operator] => (operator, None),
+        ["--operator", operator, "--authorization", said] => (operator, Some(said)),
+        _ => return Err("say who answers for it: --operator WHO [--authorization WORDS]".into()),
+    };
+    let done = daimon_reception::approve(config, code, &Operator { operator, said })?;
+    let why = match done["state"].as_str() {
+        Some("accepted") => None,
+        Some("choose") => Some("more than one waits: say the code of one"),
+        _ => Some("nobody waits with this code"),
+    };
+    lines(&[done])?;
+    why.map_or(Ok(()), |why| Err(why.into()))
+}
+
+fn lines(all: &[serde_json::Value]) -> Result<(), String> {
     let mut out = std::io::stdout().lock();
-    for one in daimon_reception::devices(config)? {
+    for one in all {
         writeln!(out, "{one}").map_err(|e| e.to_string())?;
     }
     Ok(())

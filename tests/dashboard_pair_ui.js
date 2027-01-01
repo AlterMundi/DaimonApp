@@ -76,6 +76,13 @@ const home = more => ({ devices: [], waits: true, calls: [], fail: () => null, .
   await page.press("#devices", "Try again");
   assert.match(page.list(), /Phone/);
 
+  // One that who takes care of the home let in says so; the others do not.
+  const approved = { operator: "human:telegram:1", user: 1000, said: "Nicolás, by CompAII", at: 86400 * 40 };
+  one = home({ waits: false, devices: [{ id: "c".repeat(64), label: "New", used: 1, expires: 2, approved }, { id: "b".repeat(64), label: "Old", used: 1, expires: 2, approved: null }] });
+  page = await open(one, "");
+  assert.match(page.list(), /New.*by who takes care of this home: “Nicolás, by CompAII”.*Old/s);
+  assert.equal(page.list().split("takes care").length, 2);
+
   // The same when one is removed.
   one = home({ waits: false, devices: [{ id: "b".repeat(64), label: "Old", used: 1, expires: 2 }] });
   page = await open(one, "");

@@ -111,31 +111,12 @@ impl Grants {
         }
         let mut grant = alive(authority, path)?;
         grant.insert("expires".into(), (now() + LIFE).into());
-        self.write(path, grant)
-    }
-
-    fn write(&self, path: &Path, grant: Map<String, Value>) -> Result<(), Unknown> {
-        let beside = self.folder.join(format!(".write-{}", std::process::id()));
-        let _ = std::fs::remove_file(&beside);
-        let mut file = (OpenOptions::new().write(true).create_new(true))
-            .mode(0o600)
-            .open(&beside)?;
-        file.write_all(Value::from(grant).to_string().as_bytes())?;
-        file.sync_all()?;
-        std::fs::rename(&beside, path)?;
-        File::open(&self.folder)?.sync_all()?;
-        Ok(())
+        write(path, &grant)
     }
 
     /// Who changes the grants, one at a time, here and in the dashboard.
     fn lock(&self) -> std::io::Result<File> {
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(self.folder.join("owner-mutation.lock"))
+        lock(&self.folder.join("owner-mutation.lock"))
     }
 
     fn of(&self, name: &str) -> PathBuf {
@@ -164,7 +145,7 @@ impl Grants {
             "made": now(), "expires": now() + LIFE, "csrf": token(name),
         });
         let grant = grant.as_object().cloned().unwrap_or_default();
-        self.write(&self.of(name), grant)
+        write(&self.of(name), &grant)
     }
 
     /// What an app is told of its access.
@@ -234,8 +215,34 @@ fn token(name: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(format!("daimonapp-csrf:{name}")))
 }
 
-/// A grant: a file of this user that nobody else reads.
-fn read(path: &Path) -> Result<Map<String, Value>, Unknown> {
+/// What one holds while it changes what is beside it.
+pub(crate) fn lock(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)
+}
+
+/// Writes one whole or not at all. Who writes has the lock of its folder.
+pub(crate) fn write(path: &Path, what: &Map<String, Value>) -> Result<(), Unknown> {
+    let folder = path.parent().unwrap_or(Path::new("."));
+    let beside = folder.join(format!(".write-{}", std::process::id()));
+    let _ = std::fs::remove_file(&beside);
+    let mut file = (OpenOptions::new().write(true).create_new(true))
+        .mode(0o600)
+        .open(&beside)?;
+    file.write_all(Value::from(what.clone()).to_string().as_bytes())?;
+    file.sync_all()?;
+    std::fs::rename(&beside, path)?;
+    File::open(folder)?.sync_all()?;
+    Ok(())
+}
+
+/// A grant, or one that asks for it: a file of this user that nobody else reads.
+pub(crate) fn read(path: &Path) -> Result<Map<String, Value>, Unknown> {
     let about = match std::fs::symlink_metadata(path) {
         Ok(about) => about,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Unknown::Nobody),

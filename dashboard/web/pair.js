@@ -9,6 +9,7 @@
       gone: "This request ended. Start again from the app.", start: "To connect a phone, open DaimonApp on it.",
       open: "Open DaimonApp here", yours: "Your devices", remove: "Remove", sure: "Remove now",
       used: day => `Last used ${day}. It has access until you remove it.`,
+      approved: (day, said) => `Let in for you on ${day} by who takes care of this home${said ? `: “${said}”` : "."}`,
       removed: name => `“${name}” no longer has access.`, sign: "Sign in", signText: "Sign in to connect your phone.",
       other: "This account does not have access to this conversation.", failed: "There is no connection.", again: "Try again",
       unsure: "No answer came, so it may be done or not.", look: "See how it is", unlisted: "Your devices could not be read.",
@@ -20,6 +21,7 @@
       gone: "Este pedido terminó. Empezá de nuevo desde la app.", start: "Para conectar un teléfono, abrí DaimonApp en él.",
       open: "Abrir DaimonApp acá", yours: "Tus dispositivos", remove: "Quitar", sure: "Quitar ahora",
       used: day => `Último uso: ${day}. Tiene acceso hasta que lo quites.`,
+      approved: (day, said) => `Lo dejó entrar por vos quien cuida esta casa, el ${day}${said ? `: «${said}»` : "."}`,
       removed: name => `«${name}» ya no tiene acceso.`, sign: "Iniciar sesión", signText: "Iniciá sesión para conectar tu teléfono.",
       other: "Esta cuenta no tiene acceso a esta conversación.", failed: "No hay conexión.", again: "Reintentar",
       unsure: "No llegó la respuesta: puede estar hecho o no.", look: "Ver cómo quedó", unlisted: "No se pudieron leer tus dispositivos.",
@@ -112,10 +114,14 @@
     const all = (await call("api/gateway/v1/devices")).devices;
     list.hidden = all.length === 0;
     const items = make("ul");
+    const of = at => new Date(at * 1000).toLocaleDateString(language, { day: "numeric", month: "long" });
     for (const one of all) {
-      const day = new Date(one.used * 1000).toLocaleDateString(language, { day: "numeric", month: "long" });
+      const day = of(one.used);
       const about = make("div", one.label);
       about.append(make("div", say.used(day), { className: "soft" }));
+      // who let it in, when it was not this person
+      const how = one.approved;
+      if (how) about.append(make("div", say.approved(of(how.at), how.said), { className: "soft" }));
       const item = make("li");
       // two presses: what is removed has to be connected again
       const remove = button(say.remove, async () => {

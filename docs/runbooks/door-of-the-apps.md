@@ -115,6 +115,40 @@ on its way or in doubt. Only the app knows what it has in doubt, so it is the ap
    `/interaction/api/gateway/v1*`, `/interaction/pair*`, `/interaction/assets/pair*` and
    `/interaction/api/interaction/access`, and the web may be turned off. New devices ask there.
 
+## Letting an app in by name
+
+An app that asks to be a device waits for half an hour. Its person accepts it on the page that
+the app opens, signed in at their Home. When they cannot, who takes care of the home lets it in
+for them, with no step of theirs: the app that is waiting comes in by itself.
+
+    bin/daimon-reception accept ~/.config/daimon-reception/door.json \
+        --operator human:telegram:160773344 --authorization "Nicolás, run by CompAII"
+
+- **Where**: on the machine where the door of that home is, as the user that it runs as. There
+  is no way to do it over the network: who may run it could already write the devices. Of a home
+  on another machine, CompAII starts it from Ítaca by the way that it already uses to take care of
+  that home: `home-sign-in approve NAME` finds the home of that name and runs this one there.
+- **What it says**: one line of JSON, and it ends well only with the first.
+  `{"state": "accepted", "device": …}`: that one is in. `{"state": "choose", "waiting": […]}`:
+  more than one waits and none was accepted; show the `label` and the hour (`asked`, in seconds)
+  of each one, and say the `code` of the right one after the configuration. `{"state": "nobody"}`:
+  nobody waits, or not with this code; the app has to ask again.
+- **Who did it** is kept: the `operator` that `home-sign-in` names, the same as for the sign-in;
+  the user of the machine that ran it; and the words of `--authorization`, only as what was said.
+- **The home sees it**: its person on the page of their devices, where they take one back, and its
+  daimon with `devices CONFIG`, in `approved`.
+- **For whom**: always for the paired person of that home, and only while they are let in.
+- **Asking needs no credential**, so the only one that waits may be of somebody else. Look at the
+  `label`, the `code` and the hour of the one that was accepted, and say them to who asked for it.
+  The `label` is what the app says of itself: it decides nothing. The person takes a device back
+  on the page of their devices.
+- `bin/daimon-reception asks CONFIG` only shows those that wait, 16 at most. They are kept in
+  `asks`, in the folder of the door, and how each one came in, in `approved`. Whether it is in is
+  said only by its grant, in the folder of the devices.
+
+It works for the apps that ask at the door. One that asks at the web waits in the web, and this
+command does not see it.
+
 ## The way back
 
 - **The address**: without `/app` in the proxy (it has to answer 404, not 502) the apps go back

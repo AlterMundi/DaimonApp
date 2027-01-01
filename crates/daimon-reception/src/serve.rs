@@ -149,6 +149,7 @@ pub(crate) fn app(config: Config) -> Result<(Router, tokio::task::JoinHandle<()>
     let follows = tokio::spawn(follow(config.clone(), (kept, tail), tell, count));
     let works = Works::default();
     let seen = config.state.as_deref().map(Seen::new);
+    let asks = Asks::new(config.state.as_deref());
     let shared = Arc::new(Shared {
         config,
         person,
@@ -159,7 +160,7 @@ pub(crate) fn app(config: Config) -> Result<(Router, tokio::task::JoinHandle<()>
         told,
         missed,
         reading: Semaphore::new(READS),
-        asks: Asks::default(),
+        asks,
         works: works.clone(),
     });
     let app = Router::new()
@@ -1182,7 +1183,7 @@ async fn claims(State(of): State<Serves>, body: Body) -> Result<Response, No> {
 
 async fn devices(State(of): State<Serves>, headers: HeaderMap) -> Result<Response, No> {
     person(&of, &headers).await?;
-    let all = kept(&of, |of| Ok(of.grants.list(of.person)?)).await?;
+    let all = kept(&of, |of| Ok(of.asks.list(&of.grants, of.person)?)).await?;
     Ok(private(Json(json!({ "devices": all }))))
 }
 
@@ -1192,7 +1193,8 @@ async fn waiting(
     Path(name): Path<String>,
 ) -> Result<Response, No> {
     person(&of, &headers).await?;
-    Ok(private(Json(of.asks.waiting(&name)?)))
+    let said = kept(&of, move |of| of.asks.waiting(&of.grants, of.person, &name));
+    Ok(private(Json(said.await?)))
 }
 
 #[derive(Deserialize)]
