@@ -459,7 +459,10 @@ class Companion(unittest.TestCase):
                 return {'state':'available','observer_state':'healthy','incidents':[
                     {'projection':{'producer_id':'fixture','incident_id':'case','severity':'error',
                                    'processing_state':'open','summary':'Safe operational summary'},
-                     'acknowledgments':[]}], 'resolved_incidents':[]}
+                     'acknowledgments':[],'person_alert':'a'*32}], 'resolved_incidents':[],'person':self.for_person()}
+            def for_person(self,language=None):
+                return {'schema':'daimon.gateway-alerts/v1','state':'known','observed_at':1.0,'alerts':[
+                    {'id':'a'*32,'since':1,'needs_you':True,'title':'A service has a problem.','meaning':'A task waits.','next':'Renew it.'}]}
         alerts=Alerts()
         self.config['shared_auth']={'enabled':True,'home_origin':'https://home.example.test'}
         self.config['additional_origins']=['https://home.example.test']
@@ -472,6 +475,7 @@ class Companion(unittest.TestCase):
                   'actor':{'ref':'human:telegram:100','kind':'human','name':'Fixture'}}
         with patch('dashboard.home_auth.identity_response',return_value=identity):
             self.assertEqual(self.client.get('/api/interaction/alerts',headers=headers).status_code,403)
+            self.assertEqual(self.client.get('/api/gateway/v1/alerts',headers=headers).status_code,403)
             self.assertEqual(alerts.calls,0,'A default conversation grant must not read operational incidents')
             self.config['shared_auth']['alerts_access']=True
             reopen()
@@ -480,6 +484,8 @@ class Companion(unittest.TestCase):
             self.assertEqual(response.json()['attention']['level'],'error')
             self.assertEqual(response.json()['attention']['count'],1)
             self.assertIs(response.json()['read_only'],True)
+            self.assertNotIn('Safe operational summary',response.text,'The record of a producer is not of the conversation')
+            self.assertEqual(self.client.get('/api/gateway/v1/alerts',headers=headers).json(),response.json()['person'])
             for path in ('/api/alerts','/api/state','/api/traffic'):
                 self.assertEqual(self.client.get(path,headers=headers).status_code,403,path)
             self.assertEqual(self.client.post('/api/alerts/acknowledge',json={},headers=headers).status_code,403)

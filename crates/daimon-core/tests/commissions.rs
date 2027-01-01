@@ -2034,12 +2034,15 @@ fn what_is_blocked_between_conversations_does_not_wait_for_the_person() {
     let (mut s, asker, _, id) = asked();
     let waits = |s: &Sim| s.core.topic_status(&c("c1")).unwrap().waiting_for_human;
     report(&mut s, &asker, None, &id, ReportState::Blocked, "a machine");
-    assert_eq!(s.core.blocked_commissions(&c("c1")).len(), 1);
+    let blocked = s.core.blocked_commissions(&c("c1"));
+    assert_eq!((blocked.len(), blocked[0].for_person), (1, false));
     assert!(!waits(&s));
     s.say("c1", "go on");
     let (turn, _) = s.start(&asker);
     for_person(&mut s, &asker, &turn, "pay the domain", "it expires");
-    assert_eq!(s.core.blocked_commissions(&c("c1")).len(), 2);
+    let blocked = s.core.blocked_commissions(&c("c1"));
+    assert_eq!(blocked.iter().filter(|b| b.for_person).count(), 1);
+    assert_eq!(blocked.len(), 2);
     assert!(waits(&s));
 }
 

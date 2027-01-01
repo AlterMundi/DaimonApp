@@ -108,7 +108,9 @@ const hung = (options) => new Promise((resolve, reject) => {
   const ordinary=await requestCase("state",undefined,[cut(),complete]);assert.equal(ordinary.calls.length,1);
   const alertAccess=()=>Promise.resolve({ok:true,json:async()=>({csrf:'shared-csrf',label:'Human'})});
   const conversationIncident={projection:{producer_id:'fixture',incident_id:'case',phase:'pending',summary:'A safe incident',action:'Inspect the retained attempt',processing_state:'open',severity:'error'},acknowledgments:[],deliveries:[],freshness:'fresh'};
-  let alertSnapshot={state:'available',observer_state:'healthy',incidents:[conversationIncident],resolved_incidents:[],
+  const handled={...conversationIncident,projection:{...conversationIncident.projection,incident_id:'handled',summary:'The daimon handles this'}};
+  let alertSnapshot={state:'available',observer_state:'healthy',incidents:[conversationIncident,handled],resolved_incidents:[],
+    person:{state:'known',alerts:[{id:'a'.repeat(32),since:1792000000,needs_you:true,title:'A service has a problem.',meaning:'A task waits.',next:'Renew it when you can.'}]},
     attention:{schema:'telecodex.alert-attention/v1',level:'error',count:1,symbol:'🔴'}};
   let alertFailure;
   const alertView=boot(alertAccess,()=>alertFailure ? Promise.resolve({ok:false,status:alertFailure,json:async()=>({detail:'Unavailable'})})
@@ -118,7 +120,30 @@ const hung = (options) => new Promise((resolve, reject) => {
   assert.equal(badge.hidden,false);assert.equal(badge.textContent,'🔴');assert.equal(badge.dataset.level,'error');
   assert.notEqual(panel.open,true,'An incident notification must not open a layer without human navigation');
   const texts=node=>[node.textContent,...(node.children||[]).flatMap(texts)];
-  assert(!texts(alertView.nodes.get('#incidents')).includes('Acknowledge'),'Conversation list grants no acknowledgment control');
+  const inConversation=texts(alertView.nodes.get('#incidents'));
+  assert(!inConversation.includes('Acknowledge'),'Conversation list grants no acknowledgment control');
+  assert(['A service has a problem.','A task waits.','Renew it when you can.'].every(t=>inConversation.includes(t)),'The person reads plain words');
+  assert(!inConversation.some(t=>/safe incident|daimon handles|Technical/.test(t||'')),'Nothing of a producer, nor of what the daimon handles');
+  assert.match(alertView.nodes.get('#operations-summary').textContent,/Alerts · 1 for you$/);
+  // In the conversation the badge, the count and the cards end together, also while the next reading hangs.
+  alertSnapshot={...alertSnapshot,person:{...alertSnapshot.person,valid_for:1}};
+  await vm.runInContext('refreshConversationAlerts()',alertView.context);
+  assert.equal(badge.textContent,'🔴');
+  const ends=[...alertView.timers.values()].filter(t=>t.milliseconds<=1000&&t.milliseconds>0).at(-1);
+  const answered=alertSnapshot;alertSnapshot=undefined;ends.callback();
+  assert.equal(badge.textContent,'⚪');assert.equal(badge.dataset.level,'unknown');
+  assert.match(alertView.nodes.get('#operations-summary').textContent,/not known now$/);
+  assert(!texts(alertView.nodes.get('#incidents')).includes('A service has a problem.'));
+  alertSnapshot={...answered,person:{...answered.person,valid_for:0}};
+  await settle();await vm.runInContext('refreshConversationAlerts()',alertView.context);
+  assert.equal(badge.textContent,'⚪','one that holds no more when it comes is not shown');
+  // Nothing of it stays to end later where the alerts are no more of this view.
+  alertSnapshot=answered;await vm.runInContext('refreshConversationAlerts()',alertView.context);
+  const ending=()=>[...alertView.timers.values()].filter(t=>t.milliseconds<=1000&&t.milliseconds>0).length,open=ending();
+  vm.runInContext('clearConversationAlerts()',alertView.context);
+  assert.equal(ending(),open-1);assert.equal(badge.hidden,true);
+  alertSnapshot={...answered,person:{...answered.person,valid_for:undefined}};
+  await vm.runInContext('refreshConversationAlerts()',alertView.context);assert.equal(badge.textContent,'🔴');
   badge.handlers.click();await settle();
   assert.equal(panel.open,true);assert.equal(panel.dataset.conversationOverlay,'true');assert.equal(badge['aria-expanded'],'true');
   alertView.nodes.get('#conversation-alerts-close').handlers.click();assert.equal(panel.open,false);
@@ -143,7 +168,8 @@ const hung = (options) => new Promise((resolve, reject) => {
   const lateAck=boot((route)=>route==='api/session'?ok():route==='api/alerts/acknowledge'
     ?new Promise(resolve=>finishAck=resolve):unavailable(),()=>Promise.resolve({ok:true,json:async()=>alertSnapshot}));
   await settle();await settle();
-  const ackCard=lateAck.nodes.get('#incidents').children.find(n=>n.dataset.processingState==='open');
+  const ackCard=lateAck.nodes.get('#incidents').children.find(n=>n.className==='incident-record')
+    .children.find(n=>n.dataset?.processingState==='open');
   const pendingAck=ackCard.children.at(-1).handlers.click();
   vm.runInContext('conversationMode=true;clearConversationAlerts()',lateAck.context);
   finishAck({ok:true,json:async()=>({request_id:'accepted-before-mode-change'})});await pendingAck;
@@ -326,17 +352,26 @@ const hung = (options) => new Promise((resolve, reject) => {
   const incident = {projection:{producer_id:"fixture",incident_id:"one",phase:"index",
     summary:"<img src=x onerror=attack()>",action:"Restore credit",processing_state:"open"},
     freshness:"stale",deliveries:[{state:"uncertain"}],acknowledgments:[]};
-  const operations = {state:"available",observer_state:"unobserved",incidents:[incident],csrf:"alerts-csrf"};
+  const forPerson = {id:"b".repeat(32),since:1792000000,needs_you:true,title:"Something has a problem.",meaning:"A task waits.",next:"Write to me."};
+  incident.person_alert = forPerson.id;
+  const operations = {state:"available",observer_state:"unobserved",incidents:[incident],csrf:"alerts-csrf",
+    person:{state:"known",alerts:[forPerson]},attention:{symbol:"🔴"}};
+  const answers = (value) => () => Promise.resolve({ok:true,json:async () => value});
+  const acknowledged = {...operations,attention:{symbol:""},person:{state:"known",alerts:[]},
+    incidents:[{...incident,acknowledgments:[{request_id:"one"}],person_alert:null}]};
+  let answer = answers(operations);
   const independent = boot((route) => route === "api/session" ? ok()
     : route === "api/alerts/acknowledge" ? Promise.resolve({ok:true,json:async () => ({request_id:"one"})})
-    : unavailable(), () => Promise.resolve({ok:true,json:async () => operations}));
+    : unavailable(), () => answer());
   await settle();
   assert.equal(independent.nodes.get("#overview").textContent,"State unavailable");
   assert.equal(independent.nodes.get("#operations").hidden,false);
   assert.equal(independent.nodes.get("#operations").dataset.attention,"true");
-  assert.match(independent.nodes.get("#operations-summary").textContent,/⚠.*1 unacknowledged/);
+  assert.match(independent.nodes.get("#operations-summary").textContent,/^🔴 Alerts · 1 for you$/);
   assert.match(independent.nodes.get("#alerts-state").textContent,/not been established/);
-  const activeArticle = () => independent.nodes.get("#incidents").children.find((n) => n.dataset.processingState === "open");
+  const record = () => independent.nodes.get("#incidents").children.find((n) => n.className === "incident-record");
+  assert.notEqual(record().open,true,"The technical record waits for who wants it");
+  const activeArticle = () => record().children.find((n) => n.dataset?.processingState === "open");
   const article = activeArticle();
   assert.equal(article.children[1].textContent,"fixture · index");
   assert.equal(article.children[2].textContent,"Reported by: fixture · Resource: Unspecified");
@@ -362,10 +397,71 @@ const hung = (options) => new Promise((resolve, reject) => {
   vm.runInContext('alerts('+JSON.stringify(operations)+')',independent.context);
   assert.equal(article.dataset.acknowledgment,"unacknowledged");
   const acknowledge = activeArticle().children.at(-1);
+  answer = answers(acknowledged);
   await acknowledge.handlers.click();
   assert.equal(acknowledge.textContent,"Acknowledged");
   assert.equal(independent.nodes.get("#operations").dataset.attention,"false");
-  assert.doesNotMatch(independent.nodes.get("#operations-summary").textContent,/unacknowledged/);
+  assert.equal(independent.nodes.get("#operations-summary").textContent,"Alerts · nothing for you");
+  // It goes when the service has it, and not when the next reading comes, however long that takes.
+  answer = answers(operations); await vm.runInContext("sessionAlerts()",independent.context);
+  assert.match(independent.nodes.get("#operations-summary").textContent,/1 for you/);
+  let read; answer = () => new Promise((resolve) => { read = resolve; });
+  const marking = activeArticle().children.at(-1).handlers.click(); await settle(); await settle();
+  assert.equal(independent.nodes.get("#operations-summary").textContent,"⚪ Alerts · not known now");
+  assert.equal(independent.nodes.get("#operations").dataset.attention,"false");
+  assert(!texts(independent.nodes.get("#incidents")).includes(forPerson.title));
+  read({ok:true,json:async () => acknowledged}); await marking;
+  assert.equal(independent.nodes.get("#operations-summary").textContent,"Alerts · nothing for you");
+  // What the daimon handles asks nothing of the person, also while many are open.
+  vm.runInContext('alerts('+JSON.stringify({...operations,incidents:[incident,incident],attention:{symbol:""},person:{state:"known",alerts:[]}})+')',independent.context);
+  assert.equal(independent.nodes.get("#operations-summary").textContent,"Alerts · nothing for you");
+  assert.equal(independent.nodes.get("#operations").dataset.attention,"false");
+  vm.runInContext('alerts('+JSON.stringify({...operations,attention:{symbol:"⚪"},person:{state:"unknown",alerts:[]}})+')',independent.context);
+  assert.equal(independent.nodes.get("#operations-summary").textContent,"⚪ Alerts · not known now");
+  // What came while it was being acknowledged is newer: an older answer never takes its place.
+  const other = {...operations,attention:{symbol:"🟠"},person:{state:"known",alerts:[{...forPerson,id:"c".repeat(32),title:"Another one."}]}};
+  vm.runInContext('alerts('+JSON.stringify(operations)+')',independent.context);
+  let finishOlder; answer = () => new Promise((resolve) => { finishOlder = resolve; });
+  const older = activeArticle().children.at(-1).handlers.click(); await settle();
+  answer = answers(other); await vm.runInContext("sessionAlerts()",independent.context);
+  finishOlder({ok:true,json:async () => acknowledged}); await older;
+  assert.equal(independent.nodes.get("#operations-summary").textContent,"🟠 Alerts · 1 for you");
+  assert(texts(independent.nodes.get("#incidents")).includes("Another one."));
+  // What cannot be read is not known: nothing of before stays as if it were now.
+  answer = () => Promise.resolve({ok:false,status:503,json:async () => ({})});
+  await vm.runInContext("sessionAlerts()",independent.context);
+  assert.equal(independent.nodes.get("#operations-summary").textContent,"⚪ Alerts · not known now");
+  assert.equal(independent.nodes.get("#operations").dataset.attention,"false");
+  assert(!texts(independent.nodes.get("#incidents")).includes("Another one."));
+  {
+  // What was answered stops being shown when it does not hold any more, also while the next reading hangs.
+  const finite = {...operations,person:{...operations.person,valid_for:1}};
+  const summary = () => independent.nodes.get("#operations-summary").textContent;
+  const deadline = () => [...independent.timers.values()].filter((t) => t.milliseconds <= 1000 && t.milliseconds > 0);
+  const unheld = deadline().length;
+  answer = answers(finite); await vm.runInContext("sessionAlerts()",independent.context);
+  assert.match(summary(),/1 for you/);
+  const [held] = deadline().slice(-1); assert.equal(deadline().length,unheld+1);
+  answer = () => new Promise(() => {}); independent.context.document.hidden = false;
+  const readings = () => independent.requests.filter((r) => r.route === "api/alerts").length, before = readings();
+  held.callback();
+  assert.equal(summary(),"⚪ Alerts · not known now");
+  assert.equal(independent.nodes.get("#operations").dataset.attention,"false");
+  assert(!texts(independent.nodes.get("#incidents")).includes(forPerson.title));
+  assert.equal(readings(),before+1,"And it is read again");
+  independent.context.document.hidden = true;
+  // Nor is one shown that holds no more when it comes.
+  for (const valid_for of [0,-1]) {
+    answer = answers({...operations,person:{...operations.person,valid_for}});
+    await vm.runInContext("sessionAlerts()",independent.context);
+    assert.equal(summary(),"⚪ Alerts · not known now");
+  }
+  answer = () => new Promise((resolve) => setTimeout(() => resolve({ok:true,
+    json:async () => ({...operations,person:{...operations.person,valid_for:0.02}})}),40));
+  await vm.runInContext("sessionAlerts()",independent.context);
+  assert.equal(summary(),"⚪ Alerts · not known now");
+  }
+  answer = answers(acknowledged);
   const sent = independent.requests.find((r) => r.route === "api/alerts/acknowledge");
   assert.equal(sent.options.headers["X-Dashboard-CSRF"],"alerts-csrf");
   const original = JSON.parse(sent.options.body).request_id;
@@ -376,11 +472,10 @@ const hung = (options) => new Promise((resolve, reject) => {
   // A resolved incident disappears from the human's view: no history, badge, note or attention.
   const resolved = {...incident, projection:{...incident.projection,processing_state:"resolved"}};
   for (const shape of [{incidents:[],resolved_incidents:[resolved]},{incidents:[resolved],resolved_incidents:[resolved]}]) {
-    vm.runInContext('alerts('+JSON.stringify({...operations,...shape})+')',independent.context);
+    vm.runInContext('alerts('+JSON.stringify({...operations,...shape,attention:{symbol:""},person:{state:"known",alerts:[]}})+')',independent.context);
     assert.equal(independent.nodes.get("#operations").dataset.attention,"false");
-    assert.match(independent.nodes.get("#operations-summary").textContent,/0 open/);
-    assert.doesNotMatch(independent.nodes.get("#operations-summary").textContent,/⚠|unacknowledged/);
-    const shown = independent.nodes.get("#incidents").children;
+    assert.equal(independent.nodes.get("#operations-summary").textContent,"Alerts · nothing for you");
+    const shown = record().children;
     assert.equal(shown.some((n) => n.className === "incident-history"),false);
     assert.equal(shown.some((n) => n.dataset?.processingState === "resolved"),false);
     assert.doesNotMatch(shown.map((n) => n.textContent || "").join(" "),/Resolved/);
@@ -392,7 +487,6 @@ const hung = (options) => new Promise((resolve, reject) => {
   vm.runInContext('alerts('+JSON.stringify({...operations,incidents:[acknowledgedOpen],resolved_incidents:[resolved]})+')',independent.context);
   assert.equal(activeArticle().dataset.processingState,"open");
   assert.equal(activeArticle().dataset.acknowledgment,"acknowledged");
-  assert.match(independent.nodes.get("#operations-summary").textContent,/1 open/);
   // Traffic renders independently and keeps labels literal. Missing capture never claims health.
   const observed = {state:"available",observed_at:Date.now()/1000,capture_started:Date.now()/1000-300,
     meter_healthy:true,alerts_state:"available",requests_last_5m:150,dropped_records:2,

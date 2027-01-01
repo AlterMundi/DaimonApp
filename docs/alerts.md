@@ -73,7 +73,11 @@ lanes and the attention probe), or the owner's `alerts.daimon_channel` patterns
 told to the human once they have lasted ten minutes, saying that the daimon may
 not notice and what to ask. While one is told and open, another of them is
 kept pending: one stall, one notice. If the told one ends and the other goes on,
-the other is told then.
+the other is told then. First is the one that Telegram already delivered, and with none
+the one whose grace ends first. So a receiver that looks late, and finds a warning and a
+critical one of the same channel that began together, tells only the critical: until January
+2027 it told both or one, by the order of its queue. Where the grace of the warning ended
+first, both are told: the critical one is never held.
 There is no general rule for "nobody took it": no producer or reader records that
 the daimon took an incident, so a time limit alone would send the human every
 long incident.
@@ -216,12 +220,17 @@ stale or unavailable; missing worker observation is explicitly unobserved.
 The compact Operations disclosure retains literal producer text, freshness,
 processing, delivery and acknowledgment separately.
 
-The disclosure uses an amber warning icon and explicit unacknowledged count,
-including displayed resolved notices that have not been acknowledged. Open
-incidents stay visible with an Open badge, a separate acknowledgment badge and
-their delivery state. Resolved incidents move into a history disclosure closed
-by default. Acknowledgment removes attention for that notice immediately after
-confirmed acceptance, but never moves an open incident into resolved history.
+**What concerns the person is decided once.** Of each look at the service there is one selection
+(`Receiver.select`), published together with the rows that it came from. Telegram's sending, the Sessions summary, the Conversation badge and its
+list, the Telegram menu, the launcher and the app (`alert.list`) all read it and none selects again, in the
+words of the lexicon. None of them counts what the daimon handles. The Conversation gets only
+that. In Sessions, the incidents as their producers wrote them are in a closed "Technical
+record", with their open, acknowledgment and delivery state and without a count. An
+acknowledgment takes the notice away from all of these places after confirmed acceptance; it
+does not resolve the incident, and it withholds no first notice in Telegram: one acknowledged within
+its grace is still told there once. Only a look that began after it can say else. When the last look is old or failed they say that it is not
+known, and repeat nothing.
+
 Refreshing reads the service's durable acknowledgment state.
 
 History is a bounded receiving view, not deletion. The service owns retention;
@@ -263,10 +272,10 @@ or an externally changed label. It neither registers an app nor consumes updates
 Telegram's `MenuButtonWebApp` exposes text and a URL, without an icon color or
 animation field: https://core.telegram.org/bots/api#menubuttonwebapp . The supported
 indicator is therefore a colored emoji in the label: red for error/critical, orange
-for warning, blue for information, plain Apps when clear. Only open unacknowledged
-incidents request attention. Acknowledgment does not resolve their conditions.
+for warning, blue for information, plain Apps when clear. Only what concerns the
+person requests attention. Acknowledgment does not resolve their conditions.
 Unavailable/stale/unobserved or truncated observation displays a white unknown
-indicator unless a known error/critical already warrants red. Resolved incidents
+indicator unless something known already concerns the person: then its severity is shown. Resolved incidents
 are not shown and do not request attention. Rendering and refresh timing depend on Telegram clients.
 
 The existing Alerts receiving loop owns this projection. Updates happen only on
@@ -281,7 +290,7 @@ the existing operator authority after verifying the current binding and destinat
 ## Follow attention from Apps to the incident
 
 The same `attention_projection` drives the Telegram menu, launcher card/banner
-and Sessions summary. Only open unacknowledged incidents contribute. The compact
+and Sessions summary. Only what concerns the person contributes. The compact
 projection includes a count, at most three plain headlines in the human's language
 (the alert lexicon's `headline` with whether the human needs to act) and matching
 severity symbols. Producer summaries stay in the Sessions incident disclosure. Resolved incidents are not shown; acknowledgment remains separate from recovery.

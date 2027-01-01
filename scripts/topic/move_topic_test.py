@@ -27,7 +27,7 @@ import core_native_transcript  # noqa: E402
 
 KEY = '100:60'
 REPO = pathlib.Path(__file__).resolve().parents[2]
-NATIVE = 'a-session-that-no-process-names'  # `lives` looks for it in those of this host
+NATIVE = f'a-session-that-no-process-names-{os.getpid()}'  # `lives` looks for it in those of this host, where this may run twice at once
 
 
 def done(code=0, out='', err=''):

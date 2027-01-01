@@ -1135,6 +1135,7 @@ def o14():
 
 def run_cases(cases, at_once):
     """Those that are asked for, or all, some at once: each has a host of its own, and most of its time is waiting."""
+    os.environ['FIXTURE_SESSIONS'] = f'{os.getpid()}-'  # each case is a process that comes here
     def alone(name):
         done = subprocess.run([sys.executable, '-B', *sys.argv[:5], name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         print(done.stdout, end='', flush=True)

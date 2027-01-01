@@ -6,6 +6,7 @@ affected, the consequence and whether the human needs to do anything.
 Producer summaries, actions, identifiers and codes never enter it: they stay in
 the Sessions diagnostic disclosure and in the daimon report.
 """
+import copy
 import json
 from pathlib import Path
 import re
@@ -46,6 +47,14 @@ class Notices:
                     return candidate
         return self.default
 
+    def in_language(self, requested):
+        """The same policy in the words that a reader asks for, or in these."""
+        if not requested:
+            return self
+        other = copy.copy(self)
+        other.language = self.select(requested)
+        return other
+
     def owner(self, projection):
         return 'human' if projection.get('problem_code') in self.human_codes else 'daimon'
 
@@ -80,10 +89,16 @@ class Notices:
             # The card holds the consequence and the action; the notice only points to it.
             return '\n'.join((words['open'].format(**names),
                               words['card_pointer' if card == 'own' else 'card_pointer_other']))
-        consequence = (words['channel_consequence'] if self.channel(projection)
-                       else self.consequence(projection))
-        following = self.following(projection)
-        return '\n'.join((words['open'].format(**names), f'{consequence} {preserved}', following))
+        told = self.told(projection)
+        return '\n'.join((words['open'].format(**names), told['meaning'], told['next']))
+
+    def told(self, projection):
+        """An open incident for its reader: what is affected, what it means for them, and who does what next."""
+        words = self.languages[self.language]
+        consequence = words['channel_consequence'] if self.channel(projection) else self.consequence(projection)
+        preserved = words['work_preserved'] if projection['work_preserved'] else words['work_unconfirmed']
+        return {'title': words['headline'].format(**self.names(projection)),
+                'meaning': f'{consequence} {preserved}', 'next': self.following(projection)}
 
     def consequence(self, projection):
         """By phase before code: Alerts takes a closed list of codes, and a phase can say more than one of them."""

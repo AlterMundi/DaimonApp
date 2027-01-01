@@ -29,7 +29,7 @@ let snapshot,
   controlIntent;
 let conversationMode = false;
 const acknowledgmentRequests = new Map();
-let alertTrailOpened = false;
+let alertTrailOpened = false, alertRecordOpened = false;
 let conversationAlertsRead, conversationAlertsAgain=false, conversationAlertsDenied=false, conversationAlertsGeneration=0, lastConversationAlerts;
 const statuses = {
   active: "Working",
@@ -400,11 +400,14 @@ function alerts(data) {
   section.hidden = false;
   const openIncidents = (data.incidents || []).filter((i) => i.projection.processing_state === "open");
   const open = openIncidents.length;
-  const unacknowledged = openIncidents.filter((i) => !i.acknowledgments.length).length;
-  section.dataset.attention = String(unacknowledged > 0);
-  if (!conversationMode && !alertTrailOpened && unacknowledged > 0) { section.open = true; alertTrailOpened = true; }
-  $("#operations-summary").textContent = `${data.attention?.symbol ? data.attention.symbol + " " : unacknowledged ? "⚠ " : ""}Operational alerts · ${open} open`
-    + (unacknowledged ? ` · ${unacknowledged} unacknowledged` : "");
+  // What concerns the person is decided once, by the receiver: the same that Telegram tells them.
+  const person = data.person || {state:"unknown", alerts:[]};
+  const mine = person.alerts;
+  section.dataset.attention = String(mine.length > 0);
+  holdAlerts(person);
+  if (!conversationMode && !alertTrailOpened && mine.length > 0) { section.open = true; alertTrailOpened = true; }
+  $("#operations-summary").textContent = `${data.attention?.symbol ? data.attention.symbol + " " : ""}Alerts · `
+    + (mine.length ? `${mine.length} for you` : person.state === "known" ? "nothing for you" : "not known now");
   $("#alerts-state").textContent = data.state === "unavailable"
     ? "Alert service unavailable. Processing and delivery cannot be confirmed."
     : data.state === "stale" ? "Showing an older observation. Refresh before acting."
@@ -420,8 +423,25 @@ function alerts(data) {
   };
   if (data.state === "unavailable" && explanations[data.error])
     $("#alerts-state").textContent += " " + explanations[data.error];
-  const target = $("#incidents"); target.replaceChildren();
-  target.append(el("h3", `Open incidents · ${open}`, "incident-group-title"));
+  const shown = $("#incidents"); shown.replaceChildren();
+  for (const alert of mine) {
+    const item = el("article", undefined, "incident incident--open");
+    item.dataset.forPerson = "true";
+    const since = el("time", new Date(alert.since * 1000).toLocaleString(undefined, {timeZoneName:"short"}));
+    since.setAttribute("datetime", new Date(alert.since * 1000).toISOString());
+    const dates = el("p", "Since ", "note incident-dates"); dates.append(since);
+    item.append(el("h3", alert.title), el("p", alert.meaning), el("p", alert.next), dates);
+    shown.append(item);
+  }
+  if (conversationMode) {
+    $("#alerts-state").textContent = person.state === "known" ? "" : "It cannot be known now whether something is wrong.";
+    return;
+  }
+  // The technical record, for whoever operates: closed, and without a count that asks for attention.
+  const target = el("details", undefined, "incident-record");
+  target.open = alertRecordOpened;
+  target.addEventListener("toggle", () => { alertRecordOpened = target.open; });
+  target.append(el("summary", "Technical record")); shown.append(target);
   // Resolved incidents leave the human's view entirely; their record stays in the service.
   for (const incident of openIncidents) {
     const p = incident.projection;
@@ -466,13 +486,13 @@ function alerts(data) {
         const requestId = acknowledgmentRequests.get(requestKey); button.disabled = true;
         const modeGeneration = conversationAlertsGeneration;
         try {
-          const acknowledgment = await api("alerts/acknowledge", {producer_id:p.producer_id, incident_id:p.incident_id, request_id:requestId});
+          await api("alerts/acknowledge", {producer_id:p.producer_id, incident_id:p.incident_id, request_id:requestId});
           if (conversationMode || modeGeneration !== conversationAlertsGeneration) return;
           button.textContent = "Acknowledged";
-          // Reflect confirmed acceptance immediately; polling supplies durable state.
-          const accepted = (items) => (items || []).map((i) => i === incident
-            ? {...i, acknowledgments:[acknowledgment]} : i);
-          alerts({...data, incidents:accepted(data.incidents)});
+          // The receiver already counts it. What is here may be older than what came meanwhile; while
+          // the next reading comes, what was seen is not shown as if it still waited.
+          if (stillAsks(p)) alerts(lastAlerts = unknownAlerts(lastAlerts));
+          await sessionAlerts();
         } catch (e) {
           if (conversationMode || modeGeneration !== conversationAlertsGeneration) return;
           $("#alerts-state").textContent = e.message; button.disabled = false;
@@ -488,31 +508,79 @@ function alerts(data) {
     ["uncertain", "failed"].includes(d.outcome) || d.state === "claim_unconfirmed").length;
   if (uncertain) target.append(el("p", `${uncertain} recent delivery attempt(s) failed or unconfirmed. No automatic resend.`, "note"));
 }
+// What was wrong and cannot be read now is not known: no card, number or symbol of before stays.
+const unknownAlerts = (before) => ({...before, state:"unavailable", person:{state:"unknown", alerts:[]},
+  attention:{symbol:"⚪"}});
+/** Whether what is shown in Sessions still tells the person of this one. */
+const stillAsks = (p) => (lastAlerts?.incidents || []).some((i) => i.person_alert
+  && i.projection.producer_id === p.producer_id && i.projection.incident_id === p.incident_id);
+let alertsAsked = 0, lastAlerts, alertsHeld;
+/** An answer holds for `valid_for` seconds, counted from when it was asked for: one that comes later than that is not now. */
+function datedAlerts(data, asked) {
+  const person = data.person;
+  if (person?.state !== "known" || !Number.isFinite(person.valid_for)) return data;
+  const until = asked + person.valid_for * 1000;
+  return until > Date.now() ? {...data, person:{...person, until}} : unknownAlerts(data);
+}
+/** When it does not hold any more it is not shown as if it did, whatever the next reading takes. */
+function holdAlerts(person) {
+  clearTimeout(alertsHeld); alertsHeld = undefined;
+  if (person.until === undefined) return;
+  alertsHeld = setTimeout(() => {
+    if (conversationMode) unknownConversationAlerts(); else alerts(unknownAlerts(lastAlerts));
+    if (document.hidden) return; // it is read when it is seen again
+    void (conversationMode ? refreshConversationAlerts() : sessionAlerts());
+  }, Math.max(0, person.until - Date.now()));
+}
+/** The alerts of Sessions. Only the last one that was asked for is shown, whichever comes first. */
+function sessionAlerts() {
+  const asked = ++alertsAsked, at = Date.now();
+  const current = () => asked === alertsAsked && !conversationMode;
+  return api("alerts").then((data) => {
+    if (!current()) return;
+    csrf = data.csrf; lastAlerts = datedAlerts(data, at);
+    alerts(lastAlerts);
+  }).catch(() => {
+    if (!current()) return;
+    alerts(unknownAlerts(lastAlerts));
+  });
+}
 function closeConversationAlerts() {
   const section=$("#operations");section.open=false;
   $("#conversation-alerts-toggle").setAttribute("aria-expanded","false");
 }
 function clearConversationAlerts() {
   heartbeatView?.reset();
+  clearTimeout(alertsHeld);alertsHeld=undefined;
   conversationAlertsGeneration++;conversationAlertsRead=undefined;conversationAlertsAgain=false;conversationAlertsDenied=false;lastConversationAlerts=undefined;
   closeConversationAlerts();delete $("#operations").dataset.conversationOverlay;$("#operations").hidden=true;
   $("#conversation-alerts-toggle").hidden=true;$("#conversation-alerts-close").hidden=true;
   $("#incidents").replaceChildren();$("#alerts-state").textContent="";$("#operations-summary").textContent="Operational alerts";
+}
+function unknownConversationAlerts() {
+  const button=$("#conversation-alerts-toggle");button.hidden=false;button.dataset.level="unknown";button.textContent="⚪";
+  button.title="Alerts unavailable";button.setAttribute("aria-label","Open alerts · unavailable");
+  alerts({...unknownAlerts(lastConversationAlerts),read_only:true});
+  $("#conversation-alerts-close").hidden=false;
 }
 async function refreshConversationAlerts() {
   if(!authenticated || !conversationMode || monitorOnly || conversationAlertsDenied)return;
   if(conversationAlertsRead){conversationAlertsAgain=true;return conversationAlertsRead;}
   const generation=conversationAlertsGeneration;
   const current=()=>generation===conversationAlertsGeneration && authenticated && conversationMode;
+  const asked=Date.now();
   const operation=api("interaction/alerts").then(data=>{
     if(!current())return;
     const attention=data.attention;
     if(attention?.schema!=="telecodex.alert-attention/v1" || !["clear","info","warning","error","unknown"].includes(attention.level)
       || !Number.isSafeInteger(attention.count) || attention.count<0 || typeof attention.symbol!=="string")throw Error("Alert projection unavailable");
-    lastConversationAlerts={...data,read_only:true};alerts(lastConversationAlerts);
+    const dated=datedAlerts(data,asked);
+    lastConversationAlerts={...dated,read_only:true};
+    if(dated!==data && dated.person.state==="unknown"){unknownConversationAlerts();return;}
+    alerts(lastConversationAlerts);
     const button=$("#conversation-alerts-toggle");button.hidden=attention.level==="clear";
     button.dataset.level=attention.level;button.textContent=attention.symbol;
-    const label=`Open alerts · ${attention.level}${attention.count ? " · "+attention.count+" unacknowledged" : ""}`;
+    const label=`Open alerts · ${attention.level}${attention.count ? " · "+attention.count+" for you" : ""}`;
     button.title=label;button.setAttribute("aria-label",label);
     $("#conversation-alerts-close").hidden=false;
   }).catch(error=>{
@@ -520,10 +588,7 @@ async function refreshConversationAlerts() {
     if(error.status===403){clearConversationAlerts();conversationAlertsDenied=true;return;}
     if(error.status===401){clearConversationAlerts();authenticated=false;conversationView?.unauthenticated?.();sharedSignInAction?.();return;}
     // A failed optional read does not stop speech or lose the conversation draft.
-    const button=$("#conversation-alerts-toggle");button.hidden=false;button.dataset.level="unknown";button.textContent="⚪";
-    button.title="Alerts unavailable";button.setAttribute("aria-label","Open alerts · unavailable");
-    alerts({...lastConversationAlerts,state:"unavailable",read_only:true});
-    $("#conversation-alerts-close").hidden=false;
+    unknownConversationAlerts();
   }).finally(()=>{
     if(conversationAlertsRead!==operation)return;
     conversationAlertsRead=undefined;
@@ -617,15 +682,7 @@ async function refresh(force = false, readAlerts = true) {
   if (!snapshot) $("#overview").textContent = "Reading native state…";
   else if (isStale()) offerStop();
   // This request remains independent of native Codex availability.
-  const operations = api("alerts").then((data) => {
-    csrf = data.csrf;
-    alerts(data);
-  }).catch(() => {
-    $("#operations").hidden = false;
-    $("#operations-summary").textContent = "Operational alerts · unavailable";
-    $("#alerts-state").textContent = "Alert observation unavailable. Processing and delivery cannot be confirmed.";
-    for (const button of document.querySelectorAll("#incidents button")) button.disabled = true;
-  });
+  const operations = sessionAlerts();
   const trafficRead = api("traffic").then(traffic).catch(() => traffic({state:"unavailable"}));
   try {
     snapshot = await api("state");

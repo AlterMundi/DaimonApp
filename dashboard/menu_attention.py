@@ -13,15 +13,17 @@ SYMBOLS = {'clear':'', 'info':'🔵', 'warning':'🟠', 'error':'🔴', 'unknown
 
 
 def attention(view):
+    """Of what concerns the person, which the receiver marked (`person_alert`): what the daimon handles
+    has no symbol and no count here."""
     ranks = {'info': 1, 'warning': 2, 'error': 3, 'critical': 3}
-    pending = [row['projection'] for row in view.get('incidents', [])
-               if row['projection']['processing_state'] == 'open' and not row.get('acknowledgments')]
+    pending = [row['projection'] for row in view.get('incidents', []) if row.get('person_alert')]
     rank = max((ranks.get(p['severity'], 0) for p in pending), default=0)
-    if rank >= 3:
-        return 'error'
+    # What is known to be wrong is said first; whether the observer is well is for when nothing is.
+    if rank:
+        return {1:'info', 2:'warning', 3:'error'}[rank]
     if view.get('state') != 'available' or view.get('observer_state') != 'healthy' or view.get('truncated'):
         return 'unknown'
-    return {0:'clear', 1:'info', 2:'warning'}[rank]
+    return 'clear'
 
 
 def attention_projection(view, notices=None):
@@ -34,8 +36,7 @@ def attention_projection(view, notices=None):
         from .alert_notice import load
         notices = load()
     level = attention(view)
-    pending = [r['projection'] for r in view.get('incidents', [])
-               if r['projection']['processing_state'] == 'open' and not r.get('acknowledgments')]
+    pending = [r['projection'] for r in view.get('incidents', []) if r.get('person_alert')]
     ranks = {'critical':4, 'error':3, 'warning':2, 'info':1}
     pending.sort(key=lambda p: ranks.get(p['severity'], 0), reverse=True)
     return {'schema':'telecodex.alert-attention/v1', 'level':level, 'symbol':SYMBOLS[level],

@@ -6,13 +6,13 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from dashboard.menu_attention import MenuAttention, MenuUnavailable, attention
+from dashboard.menu_attention import MenuAttention, MenuUnavailable, attention, attention_projection
 from dashboard.private_state import read_json
 
 
 def view(severity=None):
     return dict(state='available', observer_state='healthy', incidents=[] if severity is None else [
-        {'projection':{'severity':severity,'processing_state':'open'},'acknowledgments':[]}])
+        {'projection':{'severity':severity,'processing_state':'open'},'acknowledgments':[],'person_alert':'a'*32}])
 
 
 class MenuTests(unittest.TestCase):
@@ -29,13 +29,16 @@ class MenuTests(unittest.TestCase):
         self.assertEqual(attention(view()), 'clear')
         self.assertEqual(attention(view('critical')), 'error')
         self.assertEqual(attention(view('warning')), 'warning')
-        v = view('critical'); v['incidents'][0]['acknowledgments'] = [{'actor':'fictional'}]
+        # What the receiver does not mark is the daimon's, or was seen: no symbol and no count.
+        v = view('critical'); v['incidents'][0]['person_alert'] = None
         self.assertEqual(attention(v), 'clear')
-        v['incidents'][0]['projection']['processing_state'] = 'resolved'
-        v['incidents'][0]['acknowledgments'] = []
-        self.assertEqual(attention(v), 'clear')
+        self.assertEqual(attention_projection(v)['count'], 0)
         self.assertEqual(attention(dict(view(), state='unavailable')), 'unknown')
         self.assertEqual(attention(dict(view(), truncated=True)), 'unknown')
+        # What is known to be wrong is said, however the observer is; only without any is it not known.
+        for state in ('degraded', 'unobserved'):
+            self.assertEqual(attention(dict(view('warning'), observer_state=state)), 'warning')
+            self.assertEqual(attention(dict(view(), observer_state=state)), 'unknown')
 
     def test_menu_target_preservation_throttle_rollback_and_external_change(self):
         with tempfile.TemporaryDirectory() as tmp:
