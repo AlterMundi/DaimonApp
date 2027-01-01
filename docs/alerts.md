@@ -75,8 +75,9 @@ not notice and what to ask. While one is told and open, another of them is
 kept pending: one stall, one notice. If the told one ends and the other goes on,
 the other is told then. First is the one that Telegram already delivered, and with none
 the one whose grace ends first. So a receiver that looks late, and finds a warning and a
-critical one of the same channel at once, tells only the critical: until January 2027 it
-told both or one, by the order of its queue.
+critical one of the same channel that began together, tells only the critical: until January
+2027 it told both or one, by the order of its queue. Where the grace of the warning ended
+first, both are told: the critical one is never held.
 There is no general rule for "nobody took it": no producer or reader records that
 the daimon took an incident, so a time limit alone would send the human every
 long incident.
@@ -274,7 +275,7 @@ indicator is therefore a colored emoji in the label: red for error/critical, ora
 for warning, blue for information, plain Apps when clear. Only what concerns the
 person requests attention. Acknowledgment does not resolve their conditions.
 Unavailable/stale/unobserved or truncated observation displays a white unknown
-indicator unless a known error/critical already warrants red. Resolved incidents
+indicator unless something known already concerns the person: then its severity is shown. Resolved incidents
 are not shown and do not request attention. Rendering and refresh timing depend on Telegram clients.
 
 The existing Alerts receiving loop owns this projection. Updates happen only on
