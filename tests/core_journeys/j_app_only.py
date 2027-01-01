@@ -539,10 +539,6 @@ def canary():
         x.j.stop()
         text = x.j.config.read_text()
         x.j.config.write_text(text.replace('cross_engine = false\n', 'cross_engine = false\nold_engine_off = true\n'))
-        # As in the beings that moved: their general keeps the thread it had, by
-        # which the canary finds the answer in the conversation.
-        with sqlite3.connect(x.db, timeout=5) as db:
-            db.execute("UPDATE sessions SET codex_thread_id='native-general', force_fresh_thread=0 WHERE thread_id=1")
         x.j.start()
         x.j.wait_control_socket(x.j.socket)
         entry = x.entry(TOPIC, 'Beta', adapter={'program': ADAPTER, 'profile': 'canary', 'args': []})
@@ -551,7 +547,12 @@ def canary():
         def run(timeout):
             return daimon_deploy.canary(x.j.binary, str(x.j.config), {'target': 'Beta', 'timeout_seconds': timeout})
         try:
-            served = [run(60), run(60)]
+            # This being began on the new core: its general has no thread, and the page shows its answers as notices.
+            served = [run(60)]
+            # One that moved keeps the thread it had, and its answers are in it.
+            with sqlite3.connect(x.db, timeout=5) as db:
+                db.execute("UPDATE sessions SET codex_thread_id='native-general', force_fresh_thread=0 WHERE thread_id=1")
+            served.append(run(60))
             entry.kill()
             gone = run(8)
             report('A14 the deploy canary goes through the production entry', {

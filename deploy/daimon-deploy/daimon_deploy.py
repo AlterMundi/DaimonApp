@@ -772,6 +772,10 @@ def canary(binary, profile, cfg, clock=time.monotonic, sleep=time.sleep):
             # binding until the timeout. The original ID stays the same and the
             # Gateway captures it once, so a retry never makes a second original.
             binding = control("presentation", "list", "0", "0")["binding"]
+            try:
+                shown = control("input", "stream", "newest").get("after")
+            except Refused:
+                shown = None  # a release before this reading: only the presentation is read
             request = {"id": original, "binding": binding, "text": f"#{target} {nonce}",
                        **({"client": client} if client else {})}
             try:
@@ -800,7 +804,17 @@ def canary(binary, profile, cfg, clock=time.monotonic, sleep=time.sleep):
             # The newest page of the conversation presentation (the human-visible conversation surface).
             items = control("presentation", "before", NEWEST, NEWEST).get("items") or []
             replies = {item.get("kind") for item in items if nonce in (item.get("preview") or "")}
-            if "integrator_answer" in replies and not require_publication:
+            # A general that began on the new core has no native thread: the page shows its
+            # answers as notices of the stream, with no item in the presentation.
+            noticed = False
+            while shown is not None and not noticed:
+                page = control("input", "stream", str(shown))
+                noticed = any(item.get("kind") == "reply" and (item.get("doc") or {}).get("notice")
+                              and nonce in (item.get("text") or "") for item in page["items"])
+                shown = page["after"]
+                if not page["more"]:
+                    break
+            if ("integrator_answer" in replies or noticed) and not require_publication:
                 # The new core owns the target: the Gateway journaled the original for its entry
                 # and shows the entry's answer here. The old engine's delivery never settles it.
                 return {**receipt, "state": "verified", "served_by": "new_core", "reply_visible": True,
