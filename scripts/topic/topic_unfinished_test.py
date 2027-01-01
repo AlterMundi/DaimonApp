@@ -49,6 +49,11 @@ class Case(unittest.TestCase):
         process.stdout.readline()  # it runs: its command line is there to read
         return process.pid
 
+    def codex(self):
+        """A stand-in for an app-server: its name is what tells one. A script, as a program of a multi-call coreutils does not run under another name."""
+        (self.root / 'codex').write_text('#!/bin/sh\n[ "$1" = -f ] && exec 3<"$2"\nread _\n')
+        (self.root / 'codex').chmod(0o755)
+
     def transcript(self, name, age, *records):
         path = self.home / '.local/state/claude-altermundi/a/config/projects/p' / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -82,7 +87,7 @@ class Case(unittest.TestCase):
         self.assertEqual(self.asked('claude', SESSION, 0), '2', 'it ended just now')
 
     def test_a_codex_session_that_never_had_a_turn_has_nothing_to_finish(self):
-        shutil.copy(shutil.which('sleep'), self.root / 'codex')  # its name is what tells an app-server
+        self.codex()
         for kinds, said in ((('conversation',), '0'), (('conversation', 'turn'), '99')):
             with self.subTest(kinds):
                 shutil.rmtree(self.root / 'daimon-t60', ignore_errors=True)
@@ -90,7 +95,7 @@ class Case(unittest.TestCase):
                 self.assertEqual(self.asked('codex', SESSION, main), said)
 
     def test_what_codex_holds_open_is_work_also_before_the_first_turn_of_the_core(self):
-        shutil.copy(shutil.which('tail'), self.root / 'codex')
+        self.codex()
         held = self.root / 'rollout-held.jsonl'
         for last, said in (('task_started', '1'), ('task_complete', '0')):
             with self.subTest(last):
