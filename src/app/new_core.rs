@@ -679,9 +679,9 @@ pub(super) fn asleep_text(
         }
     }
     Some(if spanish {
-        "Tu mensaje quedó guardado, pero todavía no lo atiende nadie: el motor que atendía esta conversación está apagado. Se atenderá, en orden, cuando la conversación pase al motor nuevo o ese vuelva a encenderse. No hace falta reenviarlo."
+        "Tu mensaje quedó guardado, pero todavía no lo atiende nadie: el motor que atendía esta conversación está apagado. Se atenderá, en orden, cuando la conversación pase al motor nuevo. No hace falta reenviarlo."
     } else {
-        "Your message is saved, but nothing is working on it yet: the engine that served this conversation is switched off. It will be handled, in order, when the conversation moves to the new engine or that one is switched on again. You need not send it again."
+        "Your message is saved, but nothing is working on it yet: the engine that served this conversation is switched off. It will be handled, in order, when the conversation moves to the new engine. You need not send it again."
     })
 }
 
