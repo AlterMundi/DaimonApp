@@ -1274,7 +1274,11 @@ jobs:
           python3 -B scripts/live_probes_test.py
           python3 -B scripts/core_handoff_seed_test.py
       - name: Build the adapters, the test entry, the suite, the engine flag and the bridge
-        run: cargo build --locked -p daimon-adapter-reference -p daimon-entry -p daimon-test-entry -p daimon-conformance -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-adapter-agy-sdk -p daimon-engine-flag -p daimon-continuity-bridge
+        run: cargo build --locked -p daimon-adapter-reference -p daimon-entry -p daimon-test-entry -p daimon-conformance -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-adapter-agy-sdk -p daimon-engine-flag -p daimon-continuity-bridge -p daimon-stream
+      - name: The one pass that gives the new engine the history of the old store, with the real programs
+        run: |
+          python3 -B scripts/topic/seed_being_index_test.py
+          python3 -B tests/core_journeys/j_seed_index.py target/debug/daimon-entry target/debug/daimon-reference-adapter
       - name: Core invariants, one regression per class F1-F16, property tests (§7.5)
         run: |
           set -o pipefail
