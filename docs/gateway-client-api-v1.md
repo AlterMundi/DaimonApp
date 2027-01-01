@@ -355,11 +355,12 @@ do not add a direct topic writer or a transport grant.
 `alert.list` gives `daimon.gateway-alerts/v1`: what is wrong now that concerns the
 person, each one while it is open. The rule is the one of the Telegram notices
 ([alerts](alerts.md#what-the-human-reads)), in the same function: what needs the person, what is
-critical, and a broken channel of the daimon's, after its grace. What the daimon handles
+critical, and a broken channel of the daimon's, after its grace; it is selected once for each look of the receiver. What the daimon handles
 by itself is not in it, and neither is how much of that there is. Each one has the words of the
 lexicon in the language asked (`language`, else the receiver's) and no identifier, code or text
 of a producer. `state` is `unknown` while the last look is old or failed: nothing is then said to be wrong,
-nor to be well. Its permission is the one of the web's alerts (`alerts_access`); a Gateway without Alerts answers 404.
+nor to be well. `valid_for` is for how many seconds from the answer it holds without another one: a client that has
+no newer one by then says that it cannot be known since `observed_at`, and reads again before it. Its permission is the one of the web's alerts (`alerts_access`); a Gateway without Alerts answers 404.
 `changes` names `alerts` to a device only when this changed, and not each time that the receiver looks.
 
 ## Integrator stream

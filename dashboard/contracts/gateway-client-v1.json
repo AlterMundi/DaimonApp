@@ -73,12 +73,21 @@
             "unknown"
           ],
           "type": "string"
+        },
+        "valid_for": {
+          "description": "For how many seconds from this answer it holds without another one, as the Gateway decides;\nnull when it is not known. After them it cannot be known, since `observed_at`.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
         }
       },
       "required": [
         "schema",
         "state",
         "observed_at",
+        "valid_for",
         "alerts"
       ],
       "type": "object"

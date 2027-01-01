@@ -73,7 +73,10 @@ lanes and the attention probe), or the owner's `alerts.daimon_channel` patterns
 told to the human once they have lasted ten minutes, saying that the daimon may
 not notice and what to ask. While one is told and open, another of them is
 kept pending: one stall, one notice. If the told one ends and the other goes on,
-the other is told then.
+the other is told then. First is the one that Telegram already delivered, and with none
+the one whose grace ends first. So a receiver that looks late, and finds a warning and a
+critical one of the same channel at once, tells only the critical: until January 2027 it
+told both or one, by the order of its queue.
 There is no general rule for "nobody took it": no producer or reader records that
 the daimon took an incident, so a time limit alone would send the human every
 long incident.
@@ -216,9 +219,9 @@ stale or unavailable; missing worker observation is explicitly unobserved.
 The compact Operations disclosure retains literal producer text, freshness,
 processing, delivery and acknowledgment separately.
 
-**What concerns the person is decided once.** `Receiver.for_person` asks the rule of the
-Telegram notices (`concerns_human`), and the Sessions summary, the Conversation badge and its
-list, the Telegram menu, the launcher and the app (`alert.list`) all show its answer, in the
+**What concerns the person is decided once.** Of each look at the service there is one selection
+(`Receiver.select`), published together with the rows that it came from. Telegram's sending, the Sessions summary, the Conversation badge and its
+list, the Telegram menu, the launcher and the app (`alert.list`) all read it and none selects again, in the
 words of the lexicon. None of them counts what the daimon handles. The Conversation gets only
 that. In Sessions, the incidents as their producers wrote them are in a closed "Technical
 record", with their open, acknowledgment and delivery state and without a count. An

@@ -404,6 +404,7 @@ function alerts(data) {
   const person = data.person || {state:"unknown", alerts:[]};
   const mine = person.alerts;
   section.dataset.attention = String(mine.length > 0);
+  holdAlerts(person);
   if (!conversationMode && !alertTrailOpened && mine.length > 0) { section.open = true; alertTrailOpened = true; }
   $("#operations-summary").textContent = `${data.attention?.symbol ? data.attention.symbol + " " : ""}Alerts · `
     + (mine.length ? `${mine.length} for you` : person.state === "known" ? "nothing for you" : "not known now");
@@ -508,7 +509,17 @@ function alerts(data) {
 // What was wrong and cannot be read now is not known: no card, number or symbol of before stays.
 const unknownAlerts = (before) => ({...before, state:"unavailable", person:{state:"unknown", alerts:[]},
   attention:{symbol:"⚪"}});
-let alertsAsked = 0, lastAlerts;
+let alertsAsked = 0, lastAlerts, alertsHeld;
+/** What was answered holds for so long, also if no change is heard: then it is read again. */
+function holdAlerts(person) {
+  clearTimeout(alertsHeld); alertsHeld = undefined;
+  if (person.state !== "known" || !(person.valid_for > 0)) return;
+  alertsHeld = setTimeout(() => {
+    alertsHeld = undefined;
+    if (document.hidden) return; // it is read when it is seen again
+    void (conversationMode ? refreshConversationAlerts() : sessionAlerts());
+  }, person.valid_for * 1000);
+}
 /** The alerts of Sessions. Only the last one that was asked for is shown, whichever comes first. */
 function sessionAlerts() {
   const asked = ++alertsAsked;

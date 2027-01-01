@@ -432,6 +432,9 @@ pub struct Alerts {
     pub state: String,
     /// When it was last looked at, in seconds since 1970; null before the first look.
     pub observed_at: Option<f64>,
+    /// For how many seconds from this answer it holds without another one, as the Gateway decides;
+    /// null when it is not known. After them it cannot be known, since `observed_at`.
+    pub valid_for: Option<f64>,
     /// Each one, the oldest first. Never what the daimon handles by itself, nor how much that is.
     pub alerts: Vec<Alert>,
 }
