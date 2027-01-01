@@ -12,6 +12,11 @@
 //! showing, it is never uncertain, and showing it again changes nothing. One
 //! that also expires ("working now") is forgotten as it is given.
 //!
+//! Each put has a number of its own (`seq`), and the client names by it what it
+//! has and what it answers for: an item that is put again after it could not be
+//! shown has another number, so a late word about the first time says nothing
+//! of the second.
+//!
 //! It is a table of its own, beside `gateway_answers`: a Gateway of an earlier
 //! release shows in the app every row of that one, whoever it is for.
 
@@ -39,10 +44,19 @@ pub(crate) const OUTBOX: &str = "CREATE TABLE IF NOT EXISTS outbox(
 const OWED_KEPT_MS: u64 = 30 * 24 * 3_600_000;
 const LATEST_KEPT_MS: u64 = 3_600_000;
 
+/// How long a run that ended without a word is waited for, once another has its
+/// place: its goodbye may still be on its way, and says what never reached it.
+const GOODBYE_MS: u64 = 10_000;
+
+/// What an earlier run has, when its goodbye is waited for no more. A clock
+/// that went back waits for nothing.
+const LEFT: &str = "client = ?1 AND state = 'taken' AND holder <> ?2 AND EXISTS(
+    SELECT 1 FROM outbox_clients c WHERE c.client = ?1 AND c.holder = ?2
+      AND (c.at <= ?3 - ?4 OR c.at > ?3))";
+
 /// What a run was given and does not have: its answer was lost on the way.
 const LOST: &str = "client = ?1 AND holder = ?2 AND state = 'taken' AND NOT EXISTS(
-    SELECT 1 FROM json_each(?3) h WHERE json_extract(h.value, '$[0]') = outbox.conversation
-      AND json_extract(h.value, '$[1]') = outbox.id)";
+    SELECT 1 FROM json_each(?3) h WHERE h.value = outbox.seq)";
 
 /// One thing a conversation says through a client.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,7 +107,7 @@ fn give_back(
     conn: &rusqlite::Connection,
     client: &str,
     holder: &str,
-    in_hand: &[(ConversationKey, String)],
+    in_hand: &[u64],
 ) -> Result<(), FlagError> {
     let in_hand = serde_json::to_string(in_hand)?;
     // Asked with each item, and almost never so: only a read then.
@@ -111,10 +125,30 @@ fn give_back(
     Ok(())
 }
 
+/// What an earlier run of the client still has is nobody's now: it may be
+/// shown, and nobody will say.
+fn settle(
+    conn: &rusqlite::Connection,
+    client: &str,
+    holder: &str,
+    now: u64,
+) -> Result<(), FlagError> {
+    let lost = Outcome::Uncertain {
+        reason: "the client ended before it said".into(),
+    };
+    conn.execute(
+        "UPDATE outbox SET state = 'settled', result = ?3, settled_at = ?4, document = NULL
+         WHERE client = ?1 AND state = 'taken' AND holder <> ?2",
+        params![client, holder, serde_json::to_string(&lost)?, i(now)],
+    )?;
+    Ok(())
+}
+
 impl FlagStore {
     /// A client says who it is and what it shows, as it starts. Items another
     /// run of it had in hand are nobody's now: an owed one is uncertain, any
-    /// other one is gone.
+    /// other one is gone. Where that run said no goodbye, it is waited for a
+    /// moment: one of them may never have reached it ([`Self::next_out`]).
     pub fn out_client(
         &mut self,
         client: &str,
@@ -123,23 +157,28 @@ impl FlagStore {
         now: u64,
     ) -> Result<(), FlagError> {
         let tx = self.tx()?;
-        let lost = Outcome::Uncertain {
-            reason: "the client ended before it said".into(),
-        };
+        let before: Option<String> = tx
+            .query_row(
+                "SELECT holder FROM outbox_clients WHERE client = ?1",
+                [client],
+                |r| r.get(0),
+            )
+            .optional()?;
         tx.execute(
             "DELETE FROM outbox WHERE client = ?1 AND state = 'taken' AND holder <> ?2
              AND slot IS NOT NULL",
             [client, holder],
         )?;
-        tx.execute(
-            "UPDATE outbox SET state = 'settled', result = ?3, settled_at = ?4, document = NULL
-             WHERE client = ?1 AND state = 'taken' AND holder <> ?2",
-            params![client, holder, serde_json::to_string(&lost)?, i(now)],
-        )?;
+        // The one before said goodbye: what it kept is known.
+        if before.is_some_and(|b| b.is_empty()) {
+            settle(&tx, client, holder, now)?;
+        }
         tx.execute(
             "INSERT INTO outbox_clients(client, holder, kinds, at) VALUES(?1, ?2, ?3, ?4)
              ON CONFLICT(client) DO UPDATE SET
-               holder = excluded.holder, kinds = excluded.kinds, at = excluded.at",
+               kinds = excluded.kinds,
+               at = CASE holder WHEN excluded.holder THEN at ELSE excluded.at END,
+               holder = excluded.holder",
             params![client, holder, serde_json::to_string(kinds)?, i(now)],
         )?;
         tx.commit()?;
@@ -153,7 +192,7 @@ impl FlagStore {
         &mut self,
         client: &str,
         holder: &str,
-        in_hand: &[(ConversationKey, String)],
+        in_hand: &[u64],
     ) -> Result<(), FlagError> {
         let tx = self.tx()?;
         tx.execute(
@@ -170,12 +209,12 @@ impl FlagStore {
         &mut self,
         client: &str,
         holder: &str,
-        (conversation, id): (&ConversationKey, &str),
+        number: u64,
     ) -> Result<(), FlagError> {
         self.conn.execute(
-            "UPDATE outbox SET state = 'waiting', holder = NULL WHERE client = ?1 AND holder = ?2
-               AND conversation = ?3 AND id = ?4 AND state = 'taken'",
-            [client, holder, conversation.as_str(), id],
+            "UPDATE outbox SET state = 'waiting', holder = NULL
+             WHERE client = ?1 AND holder = ?2 AND seq = ?3 AND state = 'taken'",
+            params![client, holder, i(number)],
         )?;
         Ok(())
     }
@@ -194,9 +233,10 @@ impl FlagStore {
     }
 
     /// Puts an item for its client. The same one again changes nothing, unless
-    /// the client could not show it then: it waits again. One that ends by
-    /// itself and still waits lasts until the new end. Other content
-    /// under the same id is refused. One that is the latest of its slot takes
+    /// the client could not show it then: it waits again, as it is now. One
+    /// that ends by itself and still waits lasts until the new end. Other
+    /// content under the same id is refused, unless it is known that none of it
+    /// was shown. One that is the latest of its slot takes
     /// the place of those of the slot that no client took.
     pub fn put_out(&mut self, item: &OutItem, now: u64) -> Result<(), FlagError> {
         let digest = digest(item)?;
@@ -210,12 +250,6 @@ impl FlagStore {
             )
             .optional()?;
         if let Some((kept, result, lasts)) = known {
-            if kept != digest {
-                return Err(FlagError::DeliveryConflict(
-                    item.conversation.clone(),
-                    item.id.clone(),
-                ));
-            }
             let result: Option<Outcome> = result.map(|r| serde_json::from_str(&r)).transpose()?;
             let later = |r| {
                 matches!(
@@ -226,9 +260,17 @@ impl FlagStore {
                     }
                 )
             };
-            // one that ends by itself, said again, lasts until the new end
-            if !lasts && !result.is_some_and(later) {
-                return Ok(());
+            if !result.is_some_and(later) {
+                if kept != digest {
+                    return Err(FlagError::DeliveryConflict(
+                        item.conversation.clone(),
+                        item.id.clone(),
+                    ));
+                }
+                // one that ends by itself, said again, lasts until the new end
+                if !lasts {
+                    return Ok(());
+                }
             }
             tx.execute(
                 "DELETE FROM outbox WHERE conversation = ?1 AND id = ?2",
@@ -277,18 +319,26 @@ impl FlagStore {
     /// conversation, in the order they were put; one conversation never waits
     /// for another. Nothing for a run that is not the latest of its client.
     ///
-    /// `in_hand`: all that this run has and has not answered for, by
-    /// conversation and id. One given to it that is not there never reached
+    /// It comes with its number. `in_hand`: the numbers of all that this run
+    /// has and has not answered for. One given to it that is not there never reached
     /// it, so nothing was done with it, and it waits again. A run asks one at
     /// a time.
     pub fn next_out(
         &mut self,
         client: &str,
         holder: &str,
-        in_hand: &[(ConversationKey, String)],
+        in_hand: &[u64],
         now: u64,
-    ) -> Result<Option<OutItem>, FlagError> {
+    ) -> Result<Option<(u64, OutItem)>, FlagError> {
         give_back(&self.conn, client, holder, in_hand)?;
+        let left: bool = self.conn.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM outbox WHERE {LEFT})"),
+            params![client, holder, i(now), i(GOODBYE_MS)],
+            |r| r.get(0),
+        )?;
+        if left {
+            settle(&self.conn, client, holder, now)?;
+        }
         // Asked often and almost always empty: only a read then.
         let waits = |conn: &rusqlite::Connection| {
             conn.query_row(
@@ -339,7 +389,7 @@ impl FlagStore {
             )?;
         }
         tx.commit()?;
-        Ok(Some(OutItem { document, ..item }))
+        Ok(Some((u(seq), OutItem { document, ..item })))
     }
 
     /// The client says what became of an item it has in hand, written once;
@@ -349,20 +399,18 @@ impl FlagStore {
         &mut self,
         client: &str,
         holder: &str,
-        (conversation, id): (&ConversationKey, &str),
+        number: u64,
         result: &Outcome,
         now: u64,
     ) -> Result<bool, FlagError> {
         let tx = self.tx()?;
         let written = tx.execute(
-            "UPDATE outbox SET state = 'settled', result = ?5, settled_at = ?6, document = NULL
-             WHERE client = ?1 AND holder = ?2 AND conversation = ?3 AND id = ?4
-               AND state = 'taken'",
+            "UPDATE outbox SET state = 'settled', result = ?4, settled_at = ?5, document = NULL
+             WHERE client = ?1 AND holder = ?2 AND seq = ?3 AND state = 'taken'",
             params![
                 client,
                 holder,
-                conversation.as_str(),
-                id,
+                i(number),
                 serde_json::to_string(result)?,
                 i(now)
             ],

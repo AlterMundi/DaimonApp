@@ -3,12 +3,12 @@
 //!
 //! The conversation decides what is said, in which order and at what pace.
 //! Here is only how Telegram shows it.
-use super::{GATEWAY_CLIENT_API, projection::UploadKind};
+use super::{GATEWAY_CLIENT_API, projection::UploadKind, watch::Round};
 use crate::telegram::{NotSubmitted, TelegramClient, TelegramError, answering};
 use anyhow::{Context, Result, bail};
 use daimon_client::delivery::{
-    Close, Failed, File, Item, Message, Next, Open, Outcome, REPLACED, Receipt, Said, Stage,
-    operation,
+    Close, Failed, File, Item, Message, Next, Open, Outcome, REPLACED, Reads, Receipt, Said, Stage,
+    Words, operation,
 };
 use serde_json::{Value, json};
 use std::{
@@ -50,10 +50,14 @@ impl Silence {
         if self.0 == 0 {
             tracing::warn!("The Gateway gives no deliveries now: {error:#}");
         }
-        let pause = AGAIN * 2_u32.saturating_pow(self.0.min(5));
+        sleep(pause(self.0)).await;
         self.0 += 1;
-        sleep(pause.min(AGAIN_AT_MOST)).await;
     }
+}
+
+/// The pause after so many failures in a row.
+fn pause(times: u32) -> Duration {
+    (AGAIN * 2_u32.saturating_pow(times.min(5))).min(AGAIN_AT_MOST)
 }
 
 impl std::fmt::Display for Refused {
@@ -68,7 +72,8 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
-type InHand = Arc<Mutex<BTreeSet<(String, String)>>>;
+/// The numbers of what this run has and has not answered for.
+type InHand = Arc<Mutex<BTreeSet<u64>>>;
 
 pub(crate) struct Receiver {
     socket: PathBuf,
@@ -78,6 +83,7 @@ pub(crate) struct Receiver {
     shown: JoinSet<()>,
     /// The Gateway knows of this run.
     known: bool,
+    round: Round,
 }
 
 impl Receiver {
@@ -89,7 +95,13 @@ impl Receiver {
             in_hand: InHand::default(),
             shown: JoinSet::new(),
             known: false,
+            round: Round::new(),
         }
+    }
+
+    /// Whether it goes round, for the service manager.
+    pub(super) fn round(&self) -> Round {
+        self.round.clone()
     }
 
     #[cfg(test)]
@@ -106,6 +118,7 @@ impl Receiver {
     pub(crate) async fn run(&mut self) -> Infallible {
         let mut silence = Silence::default();
         loop {
+            self.round.again();
             match self.open().await {
                 Ok(()) => self.known = true,
                 Err(error) => {
@@ -115,6 +128,7 @@ impl Receiver {
             }
             let refused = self.take(&mut silence).await;
             if refused.0 == REPLACED {
+                self.round.rests();
                 tracing::error!("Another run takes the deliveries of Telegram: this one rests");
                 return std::future::pending().await;
             }
@@ -129,6 +143,7 @@ impl Receiver {
                 self.shown.join_next().await;
             }
             while self.shown.try_join_next().is_some() {}
+            self.round.again();
             let item = match self.next().await {
                 Ok(item) => {
                     *silence = Silence::default();
@@ -143,21 +158,21 @@ impl Receiver {
                     }
                 },
             };
-            let which = (item.conversation.clone(), item.id.clone());
+            let number = item.number;
             // Before it is asked for the next one, which says what is in hand.
-            self.hands(|hands| hands.insert(which.clone()));
+            self.hands(|hands| hands.insert(number));
             let (client, socket, run) =
                 (self.client.clone(), self.socket.clone(), self.run.clone());
             let in_hand = self.in_hand.clone();
             self.shown.spawn(async move {
                 let outcome = show(&client, &item).await;
                 if item.answered {
-                    answer(&socket, run, which.clone(), outcome).await;
+                    answer(&socket, run, &item, outcome).await;
                 }
                 in_hand
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&which);
+                    .remove(&number);
             });
         }
     }
@@ -178,7 +193,7 @@ impl Receiver {
         let close = Close {
             client: CLIENT.into(),
             run: self.run.clone(),
-            in_hand: self.hands(|hands| hands.iter().cloned().collect()),
+            in_hand: self.hands(|hands| hands.iter().copied().collect()),
         };
         let said = async {
             let request = framed(operation::CLOSE, &close)?;
@@ -189,7 +204,7 @@ impl Receiver {
         }
     }
 
-    fn hands<R>(&self, f: impl FnOnce(&mut BTreeSet<(String, String)>) -> R) -> R {
+    fn hands<R>(&self, f: impl FnOnce(&mut BTreeSet<u64>) -> R) -> R {
         f(&mut self
             .in_hand
             .lock()
@@ -209,7 +224,7 @@ impl Receiver {
         let next = Next {
             client: CLIENT.into(),
             run: self.run.clone(),
-            in_hand: self.hands(|hands| hands.iter().cloned().collect()),
+            in_hand: self.hands(|hands| hands.iter().copied().collect()),
             wait_ms: ASK.as_millis() as u64,
         };
         let mut answer = ask(&self.socket, operation::NEXT, &next).await?;
@@ -240,33 +255,31 @@ async fn ask(socket: &Path, operation: &str, body: &impl serde::Serialize) -> Re
 }
 
 /// Says what became of an item until the Gateway has it: it is in this hand
-/// meanwhile.
-async fn answer(
-    socket: &Path,
-    run: String,
-    (conversation, id): (String, String),
-    outcome: Outcome,
-) {
+/// meanwhile. A Gateway of an earlier release refuses the word; the next one
+/// takes it, and never gives again what was shown.
+async fn answer(socket: &Path, run: String, item: &Item, outcome: Outcome) {
     let receipt = Receipt {
         client: CLIENT.into(),
         run,
-        conversation,
-        id,
+        number: item.number,
         outcome,
     };
+    let mut times = 0_u32;
     loop {
         match ask(socket, operation::RECEIPT, &receipt).await {
             Ok(answer) => {
                 if answer["recorded"] != true {
-                    tracing::warn!(id = %receipt.id, "The answer for a delivery came late");
+                    tracing::warn!(id = %item.id, "The answer for a delivery came late");
                 }
                 return;
             }
-            Err(error) if error.is::<Refused>() => {
-                tracing::error!(id = %receipt.id, "The answer for a delivery was not taken: {error:#}");
-                return;
+            Err(error) => {
+                if times == 0 {
+                    tracing::warn!(id = %item.id, "The answer for a delivery waits: {error:#}");
+                }
+                sleep(pause(times)).await;
+                times += 1;
             }
-            Err(_) => sleep(AGAIN).await,
         }
     }
 }
@@ -307,15 +320,13 @@ async fn show(client: &TelegramClient, item: &Item) -> Outcome {
         .await
         .and_then(|topic| named(&topic["message_thread_id"])),
         Said::PlaceChange { title, icon } => change(client, at, title.as_deref(), icon).await,
-        Said::Live { receipt, text } => {
-            let mut body = json!({"chat_id": chat, "message_id": number(receipt)});
-            let method = if let Some(text) = text {
-                body["text"] = json!(text);
-                "editMessageText"
-            } else {
-                "deleteMessage"
+        Said::Live { receipt, words } => {
+            let body = json!({"chat_id": chat, "message_id": number(receipt)});
+            let changed = match words {
+                Some(words) => worded(client, "editMessageText", body, words).await,
+                None => post(client, "deleteMessage", &body).await,
             };
-            post(client, method, &body).await.map(|_| receipt.clone())
+            changed.map(|_| receipt.clone())
         }
         Said::Stage { original, stage } => {
             let reaction: Vec<Value> = emoji(*stage)
@@ -370,7 +381,7 @@ async fn show(client: &TelegramClient, item: &Item) -> Outcome {
 }
 
 /// What an error of Telegram proves.
-fn failed(error: &anyhow::Error) -> Outcome {
+pub(super) fn failed(error: &anyhow::Error) -> Outcome {
     let later = |reason: String, wait: Option<u64>| Outcome::Failed {
         failure: Failed::Later,
         reason,
@@ -419,9 +430,8 @@ fn named(number: &Value) -> Result<String> {
     Ok(number.to_string())
 }
 
-async fn send(client: &TelegramClient, at: Value, message: &Message) -> Result<String> {
+pub(super) async fn send(client: &TelegramClient, at: Value, message: &Message) -> Result<String> {
     let mut body = at;
-    body["text"] = json!(message.text);
     if message.quiet {
         body["disable_notification"] = json!(true);
     }
@@ -438,8 +448,81 @@ async fn send(client: &TelegramClient, at: Value, message: &Message) -> Result<S
             .collect();
         body["reply_markup"] = json!({"inline_keyboard": rows});
     }
-    let sent = post(client, "sendMessage", &body).await?;
+    let sent = worded(client, "sendMessage", body, &message.words).await?;
     named(&sent["message_id"])
+}
+
+/// Writes a text as Telegram's HTML. A refused format proves that nothing was
+/// shown: the words go bare.
+async fn worded(
+    client: &TelegramClient,
+    method: &str,
+    mut body: Value,
+    words: &Words,
+) -> Result<Value> {
+    if !words.made_of.is_empty() {
+        body["text"] = json!(html(words));
+        body["parse_mode"] = json!("HTML");
+        match post(client, method, &body).await {
+            Err(error) if misread(&error) => {
+                tracing::warn!("A text goes with no format: {error:#}");
+            }
+            done => return done,
+        }
+        if let Some(body) = body.as_object_mut() {
+            body.remove("parse_mode");
+        }
+    }
+    body["text"] = json!(words.text);
+    post(client, method, &body).await
+}
+
+/// Each of its texts by its own marks.
+fn html(words: &Words) -> String {
+    use daimon_telegram_text::{render_part, render_said};
+    let (mut html, mut from) = (String::new(), 0);
+    let mut add = |piece: &str, reads: &Reads| {
+        if piece.is_empty() {
+            return;
+        }
+        html.push_str(&match reads {
+            Reads::AsItIs => render_said("", piece),
+            Reads::Heading => render_said(piece, ""),
+            Reads::Markdown(part) => {
+                let part = daimon_telegram_text::Part {
+                    block: part.block.as_deref(),
+                    closes: part.closes,
+                    begun: part.begun,
+                    goes_on: part.goes_on,
+                };
+                render_part(piece, &part)
+            }
+        });
+    };
+    for stretch in &words.made_of {
+        add(
+            words.text.get(from..stretch.end).unwrap_or_default(),
+            &stretch.reads,
+        );
+        from = stretch.end;
+    }
+    add(words.text.get(from..).unwrap_or_default(), &Reads::AsItIs);
+    html
+}
+
+/// Whether Telegram refused how a text was written, and not the text.
+fn misread(error: &anyhow::Error) -> bool {
+    let Some(said) = error.downcast_ref::<TelegramError>() else {
+        return false;
+    };
+    let why = said.description.to_lowercase();
+    let of_the_format = [
+        "parse entities",
+        "too long",
+        "text is empty",
+        "text must be non-empty",
+    ];
+    said.status == reqwest::StatusCode::BAD_REQUEST && of_the_format.iter().any(|w| why.contains(w))
 }
 
 /// How a file is shown in the chat: a picture, a video and a sound open and

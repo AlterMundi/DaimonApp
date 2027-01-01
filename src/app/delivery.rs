@@ -9,7 +9,7 @@ use crate::tele_daimon::GATEWAY_CLIENT_API;
 use daimon_client::delivery::{
     Close, Failed, Item, NOT_OPEN, Next, Open, Outcome, REPLACED, Receipt, Said, operation,
 };
-use daimon_engine_flag::{ConversationKey, OutItem};
+use daimon_engine_flag::OutItem;
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -76,20 +76,13 @@ fn open(app: &App, frame: &Value) -> Done {
     Ok(Ok(json!({})))
 }
 
-fn keys(in_hand: Vec<(String, String)>) -> Vec<(ConversationKey, String)> {
-    (in_hand.into_iter())
-        .map(|(conversation, id)| (ConversationKey::new(conversation), id))
-        .collect()
-}
-
 fn close(app: &App, frame: &Value) -> Done {
     let Some(close) = read::<Close>(frame) else {
         return Ok(Err("invalid_request"));
     };
-    let in_hand = keys(close.in_hand);
     app.shared
         .engine_flag
-        .outbox(|s, _| s.out_close(&close.client, &close.run, &in_hand))?;
+        .outbox(|s, _| s.out_close(&close.client, &close.run, &close.in_hand))?;
     Ok(Ok(json!({})))
 }
 
@@ -100,18 +93,16 @@ pub(super) fn not_handed(app: &App, asked: &Value, answer: &Value) {
     let (Some(client), Some(run)) = (frame["client"].as_str(), frame["run"].as_str()) else {
         return;
     };
-    let (Some(conversation), Some(id)) = (item["conversation"].as_str(), item["id"].as_str())
-    else {
+    let Some(number) = item["number"].as_u64() else {
         return;
     };
-    let conversation = ConversationKey::new(conversation);
     let back = app
         .shared
         .engine_flag
-        .outbox(|s, _| s.out_not_handed(client, run, (&conversation, id)));
+        .outbox(|s, _| s.out_not_handed(client, run, number));
     if let Err(error) = back {
         tracing::warn!(
-            id,
+            number,
             "A delivery that was not handed over is not back yet: {error:#}"
         );
     }
@@ -122,16 +113,16 @@ async fn next(app: &App, frame: &Value) -> Done {
         return Ok(Err("invalid_request"));
     };
     let flag = &app.shared.engine_flag;
-    let in_hand = keys(next.in_hand);
     let until = tokio::time::Instant::now() + LONGEST.min(Duration::from_millis(next.wait_ms));
     loop {
         if !flag.outbox(|s, _| s.out_holds(&next.client, &next.run))? {
             let known = flag.outbox(|s, _| s.out_kinds(&next.client))?.is_some();
             return Ok(Err(if known { REPLACED } else { NOT_OPEN }));
         }
-        let given = flag.outbox(|s, now| s.next_out(&next.client, &next.run, &in_hand, now))?;
-        if let Some(given) = given {
-            match item(app, &given)? {
+        let given =
+            flag.outbox(|s, now| s.next_out(&next.client, &next.run, &next.in_hand, now))?;
+        if let Some((number, given)) = given {
+            match item(app, number, &given)? {
                 Ok(item) => return Ok(Ok(json!({"item": item}))),
                 Err(reason) => {
                     tracing::warn!(id = %given.id, kind = %given.kind, reason, "A delivery was not given to its client");
@@ -141,8 +132,7 @@ async fn next(app: &App, frame: &Value) -> Done {
                         retry_after_ms: None,
                     };
                     let (client, run) = (&next.client, &next.run);
-                    let which = (&given.conversation, given.id.as_str());
-                    flag.outbox(|s, now| s.out_receipt(client, run, which, &outcome, now))?;
+                    flag.outbox(|s, now| s.out_receipt(client, run, number, &outcome, now))?;
                 }
             }
         } else if tokio::time::Instant::now() >= until {
@@ -154,7 +144,11 @@ async fn next(app: &App, frame: &Value) -> Done {
 }
 
 /// The item as its client is given it, or why it is not.
-fn item(app: &App, given: &OutItem) -> Result<std::result::Result<Item, &'static str>> {
+fn item(
+    app: &App,
+    number: u64,
+    given: &OutItem,
+) -> Result<std::result::Result<Item, &'static str>> {
     let flag = &app.shared.engine_flag;
     let Ok(said) = serde_json::from_value::<Said>(given.document.clone()) else {
         return Ok(Err("it says nothing this Gateway knows"));
@@ -186,6 +180,7 @@ fn item(app: &App, given: &OutItem) -> Result<std::result::Result<Item, &'static
         _ => None,
     };
     Ok(Ok(Item {
+        number,
         conversation: conversation.into(),
         id: given.id.clone(),
         place: given.place.clone(),
@@ -199,11 +194,10 @@ fn receipt(app: &App, frame: &Value) -> Done {
     let Some(said) = read::<Receipt>(frame) else {
         return Ok(Err("invalid_request"));
     };
-    let conversation = ConversationKey::new(said.conversation);
-    let recorded = app.shared.engine_flag.outbox(|s, now| {
-        let which = (&conversation, said.id.as_str());
-        s.out_receipt(&said.client, &said.run, which, &said.outcome, now)
-    })?;
+    let recorded = app
+        .shared
+        .engine_flag
+        .outbox(|s, now| s.out_receipt(&said.client, &said.run, said.number, &said.outcome, now))?;
     Ok(Ok(json!({"recorded": recorded})))
 }
 

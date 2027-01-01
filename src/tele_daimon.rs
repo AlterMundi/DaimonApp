@@ -10,6 +10,8 @@ use tokio::time::sleep;
 pub(crate) mod delivery;
 #[cfg(unix)]
 pub(crate) mod projection;
+#[cfg(unix)]
+mod watch;
 
 use crate::config::TelegramConfig;
 use crate::render::render_markdown_to_html;
@@ -525,6 +527,7 @@ struct RemoteGateway<'a> {
     strict_peer: std::sync::atomic::AtomicBool,
     /// The latest Ready reply announced v1 `original.submit`.
     submit_v1: std::sync::atomic::AtomicBool,
+    round: watch::Round,
 }
 
 #[cfg(unix)]
@@ -537,6 +540,7 @@ impl<'a> RemoteGateway<'a> {
             initial_offset: None,
             strict_peer: Default::default(),
             submit_v1: Default::default(),
+            round: watch::Round::new(),
         }
     }
 
@@ -708,6 +712,7 @@ impl GatewayIngress for RemoteGateway<'_> {
     }
 
     async fn before_poll(&self, _offset: Option<i64>) -> Result<Option<i64>> {
+        self.round.again();
         self.synchronize().await
     }
 
@@ -748,6 +753,26 @@ pub(crate) async fn run_external(config: crate::config::TelegramPollConfig) -> R
     );
     let socket = &config.session_control.socket_path;
     let client = client(&config.telegram)?;
+    let gateway = watch::Gateway {
+        socket,
+        client: &client,
+        person: config.session_control.human_id,
+        language: config.telegram.human_request_language,
+    };
+    // From the start: this process ends and begins again while the Gateway is
+    // away.
+    tokio::select! {
+        never = gateway.watch() => match never {},
+        result = serve_telegram(&config, &client) => result,
+    }
+}
+
+#[cfg(unix)]
+async fn serve_telegram(
+    config: &crate::config::TelegramPollConfig,
+    client: &TelegramClient,
+) -> Result<()> {
+    let socket = &config.session_control.socket_path;
     let identity = client.get_me().await?;
     let mut gateway = RemoteGateway::new(socket, identity, client.credential_fingerprint());
     let IngressReply::Ready {
@@ -765,12 +790,13 @@ pub(crate) async fn run_external(config: crate::config::TelegramPollConfig) -> R
         .repeat_while_unavailable(|| gateway.projection_ready())
         .await?;
     let bot_id = gateway.identity.id;
-    let mut deliveries = delivery::Receiver::new(socket, &client);
+    let mut deliveries = delivery::Receiver::new(socket, client);
     let result = tokio::select! {
         result = projection::serve(listener, client.clone(), bot_id) => result,
+        never = watch::keep([gateway.round.clone(), deliveries.round()]) => match never {},
         never = deliveries.run() => match never {},
         result = poll(
-            &client,
+            client,
             &menu,
             config.poll_timeout_seconds,
             &mut gateway,

@@ -4,8 +4,6 @@
 //!
 //! An item says what is shown, never how. It names nothing by the client's own
 //! names except what the client itself gave: a `receipt`, an original, a place.
-//!
-//! Not in use yet (#1787): no conversation puts items, so nobody is given any.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -56,7 +54,7 @@ pub enum Said {
         /// The receipt of that message.
         receipt: String,
         /// Its whole text. `None`: it is there no more.
-        text: Option<String>,
+        words: Option<Words>,
     },
     /// How far one of the person's messages went.
     Stage {
@@ -99,8 +97,8 @@ impl Said {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[schemars(rename = "saidMessage")]
 pub struct Message {
-    /// Its words, as they are: no markup of any client.
-    pub text: String,
+    /// Its words.
+    pub words: Words,
     /// The client's name for the message it answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answers: Option<String>,
@@ -110,6 +108,60 @@ pub struct Message {
     /// What it offers to choose, in rows.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub choices: Vec<Vec<Choice>>,
+}
+
+/// The words of a text, with no markup of any client, and how they read.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "saidWords")]
+pub struct Words {
+    /// All of them.
+    pub text: String,
+    /// The texts it is made of, in order: one has no mark of another's. What
+    /// is after the last one is as it is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub made_of: Vec<Stretch>,
+}
+
+/// One of the texts that a text is made of.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "saidStretch")]
+pub struct Stretch {
+    /// Where it ends, in bytes of the whole.
+    pub end: usize,
+    /// How it reads.
+    pub reads: Reads,
+}
+
+/// How a text reads.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "saidReads")]
+pub enum Reads {
+    /// As it is.
+    AsItIs,
+    /// A daimon's markdown, and which part of a longer text it is.
+    Markdown(Part),
+    /// Who wrote what follows, and from where.
+    Heading,
+}
+
+/// What a part of a longer text cannot say of itself, of its marks. The
+/// default is a whole text.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "saidPart")]
+pub struct Part {
+    /// The line that opened the block of code it begins in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block: Option<String>,
+    /// The backticks of the longest line after it that may close a block.
+    #[serde(default)]
+    pub closes: usize,
+    /// Its first line began in the part before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub begun: bool,
+    /// Its last line goes on in the part after.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub goes_on: bool,
 }
 
 /// One thing the person can choose.
@@ -198,8 +250,7 @@ pub enum Failed {
     Refused,
 }
 
-/// Body of `delivery.open`. No `delivery.*` operation is in use yet: no
-/// conversation puts items for a client (#1787).
+/// Body of `delivery.open`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[schemars(rename = "deliveryOpen")]
 pub struct Open {
@@ -219,9 +270,9 @@ pub struct Next {
     pub client: String,
     /// This run of it.
     pub run: String,
-    /// All it has and has not answered for, by conversation and id: one given
-    /// to it that is not here never reached it, and is given again.
-    pub in_hand: Vec<(String, String)>,
+    /// The numbers of all it has and has not answered for: one given to it that
+    /// is not here never reached it, and is given again.
+    pub in_hand: Vec<u64>,
     /// How long the answer may wait for an item.
     #[serde(default)]
     pub wait_ms: u64,
@@ -236,17 +287,20 @@ pub struct Close {
     pub client: String,
     /// This run of it.
     pub run: String,
-    /// All it has and could not answer for.
-    pub in_hand: Vec<(String, String)>,
+    /// The numbers of all it has and could not answer for.
+    pub in_hand: Vec<u64>,
 }
 
 /// One item, as `delivery.next` gives it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[schemars(rename = "deliveryItem")]
 pub struct Item {
+    /// Its number, of this time alone: if it cannot be shown now and is given
+    /// again later, it has another one.
+    pub number: u64,
     /// The conversation that says it.
     pub conversation: String,
-    /// Its id within the conversation.
+    /// Its id within the conversation, the same each time.
     pub id: String,
     /// Where in the client.
     pub place: String,
@@ -267,10 +321,8 @@ pub struct Receipt {
     pub client: String,
     /// This run of it.
     pub run: String,
-    /// The conversation of the item.
-    pub conversation: String,
-    /// Its id.
-    pub id: String,
+    /// The number of the item.
+    pub number: u64,
     /// What became of it.
     pub outcome: Outcome,
 }
@@ -291,7 +343,7 @@ mod tests {
         };
         let live = Said::Live {
             receipt: "9".into(),
-            text: None,
+            words: None,
         };
         let stage = Said::Stage {
             original: "7".into(),
@@ -316,7 +368,7 @@ mod tests {
         }
         assert_eq!(
             serde_json::to_value(&all[0])?,
-            json!({"kind": "message", "text": ""})
+            json!({"kind": "message", "words": {"text": ""}})
         );
         Ok(())
     }
