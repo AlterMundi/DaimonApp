@@ -86,7 +86,7 @@ pub(super) fn outside_request(o: &Original) -> Option<&str> {
 }
 
 /// Whether nothing works on it, nor will by itself.
-fn rests(o: &Original) -> bool {
+pub(super) fn rests(o: &Original) -> bool {
     o.phase.is_terminal() || matches!(o.phase, Phase::Unanswered { .. })
 }
 
@@ -2301,7 +2301,7 @@ fn number(id: &ConsultationId) -> &str {
 
 /// Whether the conversation opened it for the person: asked of nobody else,
 /// with no external work or wait behind it.
-fn for_person(c: &Consultation) -> bool {
+pub(super) fn for_person(c: &Consultation) -> bool {
     c.from == c.to && c.wait().is_none() && c.commission.is_some()
 }
 

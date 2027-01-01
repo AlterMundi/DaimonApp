@@ -261,6 +261,27 @@ impl Crossing {
         ))
     }
 
+    /// Why the release that is wanted is not to come yet: it does not know what
+    /// a microphone heard, or does not say, and a request made on that is open
+    /// somewhere on this host, which may reach this conversation.
+    fn asked_on_heard(&self) -> Option<String> {
+        let flag = self.paused.get()?;
+        let of = self.current().filter(|(to, _)| *to != self.own)?;
+        let to = name(&of.0);
+        if (self.state_of(of)).is_some_and(|n| n >= u64::from(rollback::HEARD)) {
+            return None;
+        }
+        match flag.with(|s| s.on_heard(0)) {
+            Some(Ok(open)) => {
+                let open = open.first()?;
+                Some(format!(
+                    "{open} is open, and {to} would lose where it was heard"
+                ))
+            }
+            _ => Some("whether a request made on something heard is open could not be read".into()),
+        }
+    }
+
     /// Why the release that is wanted is not to come: this being is only in the
     /// app, and it does not say that it serves such a one, by its number. Until
     /// it says one, it is not known, and this one goes on.
@@ -508,6 +529,7 @@ impl daimon_core::Successor for Crossing {
         reads
             .or_else(|| self.only_in_app())
             .or_else(|| self.paused(resumed))
+            .or_else(|| self.asked_on_heard())
     }
 
     fn closes(&self) -> bool {
@@ -519,6 +541,11 @@ impl daimon_core::Successor for Crossing {
     fn serves_projects(&self) -> Option<bool> {
         let state = self.state_of(self.current()?)?;
         Some(state >= u64::from(rollback::PROJECTS))
+    }
+
+    fn knows_heard(&self) -> Option<bool> {
+        let state = self.state_of(self.current()?)?;
+        Some(state >= u64::from(rollback::HEARD))
     }
 }
 

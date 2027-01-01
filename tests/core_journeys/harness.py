@@ -49,6 +49,29 @@ def child(args, **kwargs):
     return subprocess.Popen(args, preexec_fn=lambda: LIBC.prctl(1, signal.SIGKILL), **kwargs)  # PR_SET_PDEATHSIG
 
 
+class Releases:
+    """The releases of a host: a folder with `bin` of each, `current`, and the line that `daimon-release use` writes of it. What is started from here
+    on looks at this one (DAIMON_CORE_RELEASES), as what hears does to know which may serve."""
+
+    def __init__(self, **bins):
+        self.tmp = tempfile.TemporaryDirectory(prefix='core-releases-')  # gone with this object
+        self.at = pathlib.Path(self.tmp.name)
+        for name, at in bins.items():
+            (self.at / name).mkdir()
+            (self.at / name / 'bin').symlink_to(pathlib.Path(at).resolve())
+        os.environ['DAIMON_CORE_RELEASES'] = str(self.at)
+        self.serves = None
+        self.use(next(iter(bins)))
+
+    def use(self, name):
+        link, new = self.at / 'current', self.at / 'current.new'
+        new.symlink_to(name)
+        new.replace(link)
+        with open(self.at / 'deploy-log.txt', 'a') as log:
+            log.write(f'2027-01-01T00:00:00Z current: {self.serves} -> {name}\n')
+        self.serves = name
+
+
 # The methods that carry a file.
 UPLOADS = ('sendPhoto', 'sendVideo', 'sendAudio', 'sendDocument')
 WAIT_SCALE = float(os.environ.get('CORE_JOURNEY_WAIT_SCALE', '1'))

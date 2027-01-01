@@ -268,10 +268,15 @@ impl FlagStore {
     /// The entry that holds the writer's lock of this conversation. Read,
     /// never taken: an entry that starts meanwhile would find it busy.
     pub(crate) fn holder(&self, key: &ConversationKey, locks: &Locks) -> Option<u32> {
-        let store = std::fs::canonicalize(self.conn.path()?).ok()?;
-        let lock = std::fs::metadata(writer_lock(&store, key)).ok()?;
-        locks.get(&lock.ino()).copied()
+        holder_in(&self.conn, key, locks)
     }
+}
+
+/// [`FlagStore::holder`], also within a write.
+pub(crate) fn holder_in(conn: &Connection, key: &ConversationKey, locks: &Locks) -> Option<u32> {
+    let store = std::fs::canonicalize(conn.path()?).ok()?;
+    let lock = std::fs::metadata(writer_lock(&store, key)).ok()?;
+    locks.get(&lock.ino()).copied()
 }
 
 /// Where the one writer of a conversation holds its lock: beside the store,

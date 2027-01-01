@@ -396,7 +396,7 @@ fn knows_heard(s: &mut FlagStore, key: &ConversationKey) {
 fn what_is_heard_for_the_being_goes_where_it_was_written_and_is_counted_there() {
     const HOUR: u64 = 3_600_000;
     let mut s = FlagStore::memory().unwrap();
-    assert_eq!(s.journal_heard(None, heard("m:0"), 1).unwrap(), None);
+    assert_eq!(s.journal_heard(None, heard("m:0"), &[], 1).unwrap(), None);
     assert_eq!(s.receives().unwrap(), None);
     let receives = Receives {
         conversation: key(),
@@ -409,7 +409,7 @@ fn what_is_heard_for_the_being_goes_where_it_was_written_and_is_counted_there() 
     knows_heard(&mut s, &ConversationKey::new("100:9"));
     let mut hear = |to: Option<&str>, id: &str, at: u64| {
         let to = to.map(ConversationKey::new);
-        let taken = s.journal_heard(to, heard(id), at).unwrap().unwrap();
+        let taken = s.journal_heard(to, heard(id), &[], at).unwrap().unwrap();
         (taken.conversation.to_string(), taken.held)
     };
     let (here, t) = (key().to_string(), 100 * HOUR);
@@ -472,6 +472,16 @@ fn what_was_heard_comes_in_only_where_it_is_counted() {
     assert!(said.contains("nothing was written"), "{said}");
     knows_heard(&mut FlagStore::open(&path).unwrap(), &key());
     let (code, said) = run(&["heard", "mic:1", &given]);
+    assert_eq!(code, Some(1), "of no release: {said}");
+    assert!(said.contains("is of no release"), "{said}");
+    may_serve(dir.path(), &[("core-b", "6")], "None -> core-b");
+    let run = |args: &[&str]| {
+        let mut flag = std::process::Command::new(env!("CARGO_BIN_EXE_daimon-engine-flag"));
+        flag.env("DAIMON_CORE_RELEASES", dir.path().join("releases"));
+        let out = flag.arg(&path).args(args).output().unwrap();
+        (out.status.code(), String::from_utf8(out.stdout).unwrap())
+    };
+    let (code, said) = run(&["heard", "mic:1", &given]);
     let said: serde_json::Value = serde_json::from_str(&said).unwrap();
     assert_eq!(code, Some(0));
     assert_eq!(
@@ -511,19 +521,19 @@ fn what_was_heard_waits_apart_while_an_earlier_release_serves() {
     let mut s = FlagStore::memory().unwrap();
     s.assign(&key(), Engine::New, 0).unwrap();
     let here = || Some(key());
-    let no = s.journal_heard(here(), heard("m:0"), 1).unwrap_err();
+    let no = s.journal_heard(here(), heard("m:0"), &[], 1).unwrap_err();
     assert!(no.to_string().contains("knows what is `heard`"), "{no}");
     let now = daimon_engine_flag::READS_HEARD;
     assert_eq!(s.put_back(&key(), now).unwrap(), 0);
     // One that the engine took and did not apply yet, and one that it did not take.
-    s.journal_heard(here(), heard("m:1"), 1).unwrap();
+    s.journal_heard(here(), heard("m:1"), &[], 1).unwrap();
     s.claim_conversation(Engine::New, &key(), 2, 9).unwrap();
-    s.journal_heard(here(), heard("m:2"), 3).unwrap();
+    s.journal_heard(here(), heard("m:2"), &[], 3).unwrap();
     let whole = s.journal(&key()).unwrap();
     assert_eq!(s.set_aside(&key(), now - 1).unwrap(), 2);
     assert_eq!(s.set_aside(&key(), now - 1).unwrap(), 0, "twice is as once");
     assert!(s.journal(&key()).unwrap().is_empty());
-    assert!(s.journal_heard(here(), heard("m:3"), 4).is_err());
+    assert!(s.journal_heard(here(), heard("m:3"), &[], 4).is_err());
     // The earlier one goes on: what comes later takes a later place.
     let other = json!({"kind": "alert", "module": "m", "text": "t", "dedup": "a"});
     let (door, kind) = (EntryPoint::Alert, IngressKind::Return);
@@ -544,5 +554,179 @@ fn what_was_heard_waits_apart_while_an_earlier_release_serves() {
         s.ack(Engine::New, e.seq).unwrap();
     }
     assert!(!s.waits(&key(), Engine::New).unwrap());
-    assert!(s.journal_heard(here(), heard("m:3"), 7).is_ok());
+    assert!(s.journal_heard(here(), heard("m:3"), &[], 7).is_ok());
+}
+
+/// A folder of releases, each with the number that it says, `current` on the
+/// last one, and what its log says of it.
+fn may_serve(at: &std::path::Path, all: &[(&str, &str)], log: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let releases = at.join("releases");
+    for (name, number) in all {
+        let bin = releases.join(name).join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let says = format!("#!/bin/sh\necho '{{\"ok\":false,\"state\":{number}}}'\nexit 1\n");
+        std::fs::write(bin.join("daimon-entry"), says).unwrap();
+        let may = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(bin.join("daimon-entry"), may).unwrap();
+    }
+    let current = releases.join("current");
+    let _ = std::fs::remove_file(&current);
+    std::os::unix::fs::symlink(all.last().unwrap().0, current).unwrap();
+    let lines = log.split(", ").map(|set| {
+        format!("2027-01-01T00:00:00Z current: {set}\n2027-01-01T00:00:01Z t8: closed\n")
+    });
+    std::fs::write(releases.join("deploy-log.txt"), lines.collect::<String>()).unwrap();
+}
+
+/// The release to go back to is the last other one that `current` named and is
+/// there; what the log does not say is not known, and no reason to go on.
+#[test]
+fn the_release_to_go_back_to_is_the_one_before_that_is_there() {
+    use daimon_engine_flag::way_back::may_serve_of;
+    let dir = tempfile::tempdir().unwrap();
+    let all = [
+        ("core-a", "5"),
+        ("core-b", "6"),
+        ("core-m", "\"x\""),
+        ("core-c", "7"),
+    ];
+    let said = |all: &[(&str, &str)], log: &str| {
+        may_serve(dir.path(), all, log);
+        may_serve_of(&dir.path().join("releases")).map(|all| {
+            let one = |r: daimon_engine_flag::way_back::MayServe| (r.name, r.reads, r.back);
+            all.into_iter().map(one).collect::<Vec<_>>()
+        })
+    };
+    let c = || ("core-c".to_string(), Some(7), false);
+    let back = |name: &str, reads| (name.to_string(), reads, true);
+    for (log, before) in [
+        ("None -> core-c", None),
+        (
+            "core-a -> core-b, core-b -> core-c",
+            Some(back("core-b", Some(6))),
+        ),
+        // Set again, it is the same one.
+        (
+            "core-b -> core-c, core-c -> core-c",
+            Some(back("core-b", Some(6))),
+        ),
+        // One that was not written: the last that is known to have served.
+        (
+            "core-a -> core-b, core-c -> core-c",
+            Some(back("core-b", Some(6))),
+        ),
+        // Gone from the folder nobody goes back to it, but to the one before.
+        (
+            "core-a -> core-gone, core-gone -> core-c",
+            Some(back("core-a", Some(5))),
+        ),
+        ("core-m -> core-c", Some(back("core-m", None))),
+    ] {
+        let wanted: Vec<_> = [c()].into_iter().chain(before).collect();
+        assert_eq!(said(&all, log), Ok(wanted), "{log}");
+    }
+    for log in ["", "core-a -> core-b"] {
+        let no = said(&all, log).unwrap_err();
+        assert!(no.contains("is not known"), "{log}: {no}");
+    }
+    std::fs::remove_file(dir.path().join("releases/deploy-log.txt")).unwrap();
+    assert!(may_serve_of(&dir.path().join("releases")).is_err());
+}
+
+/// What is heard is not taken while something that may have it does not know it:
+/// a release that may serve, or the entry that serves any conversation now,
+/// whoever is named. One that nobody serves, or the old engine, holds nothing.
+#[test]
+fn what_is_heard_is_not_taken_while_an_earlier_release_may_have_it() {
+    use daimon_engine_flag::way_back::MayServe;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("flag.sqlite");
+    let mut s = FlagStore::open(&path).unwrap();
+    knows_heard(&mut s, &key());
+    let now = u64::from(daimon_engine_flag::READS_HEARD);
+    let of = |name: &str, reads, back| MayServe {
+        name: name.into(),
+        reads,
+        back,
+    };
+    let current = of("core-c", Some(now), false);
+    let mut n = 0;
+    let mut hear = |s: &mut FlagStore, may_serve: &[MayServe]| {
+        n += 1;
+        let id = format!("m:{n}");
+        let said = s.journal_heard(Some(key()), heard(&id), may_serve, 1);
+        assert_eq!(
+            s.journal(&key()).unwrap().iter().any(|e| e.dedup == id),
+            said.is_ok()
+        );
+        said.map(drop).map_err(|e| e.to_string())
+    };
+    assert_eq!(
+        hear(&mut s, &[current.clone(), of("core-b", Some(now), true)]),
+        Ok(())
+    );
+    for reads in [Some(now - 1), None] {
+        let no = hear(&mut s, &[current.clone(), of("core-a", reads, true)]).unwrap_err();
+        assert!(
+            no.contains("core-a") && no.contains("to go back to"),
+            "{no}"
+        );
+        let no = hear(&mut s, &[of("core-a", reads, false), current.clone()]).unwrap_err();
+        assert!(
+            no.contains("core-a") && no.contains("`current` names"),
+            "{no}"
+        );
+    }
+    // One that no entry ever served, one of the old engine, one that is closed and
+    // was of an earlier release.
+    let other = ConversationKey::new("100:9");
+    s.register_conversation(&other, "Beta", 1).unwrap();
+    assert_eq!(hear(&mut s, &[]), Ok(()), "of the old engine");
+    s.assign(&other, Engine::New, 1).unwrap();
+    let lock = daimon_engine_flag::writer_lock(&std::fs::canonicalize(&path).unwrap(), &other);
+    let serves = || {
+        let held = std::fs::File::create(&lock).unwrap();
+        held.lock().unwrap();
+        held
+    };
+    for reads in [None, Some(now - 1)] {
+        if reads.is_some() {
+            s.set_aside(&other, daimon_engine_flag::READS_HEARD - 1)
+                .unwrap();
+        }
+        assert_eq!(
+            hear(&mut s, std::slice::from_ref(&current)),
+            Ok(()),
+            "nobody serves it"
+        );
+        let held = serves();
+        let no = hear(&mut s, std::slice::from_ref(&current)).unwrap_err();
+        assert!(no.contains("100:9 (Beta)"), "{no}");
+        drop(held);
+    }
+    s.put_back(&other, daimon_engine_flag::READS_HEARD).unwrap();
+    let _held = serves();
+    assert_eq!(hear(&mut s, &[current]), Ok(()));
+}
+
+/// Two producers that give the same id have each its own.
+#[test]
+fn what_was_heard_shares_no_id_with_another_producer() {
+    let mut s = FlagStore::memory().unwrap();
+    knows_heard(&mut s, &key());
+    let given = json!({"text": "Hello?", "place": "kitchen", "microphone": "table",
+        "at": 1_767_225_600_000_u64});
+    let now = 1_767_225_600_000;
+    let payload = daimon_engine_flag::heard::payload("tg:1", &given.to_string(), now).unwrap();
+    let here = || Some(key());
+    s.journal_heard(here(), payload.clone(), &[], now).unwrap();
+    let number = daimon_engine_flag::READS_HEARD;
+    s.set_aside(&key(), number - 1).unwrap();
+    // The earlier release takes the message of the person with that id.
+    message(&mut s, "tg:1", now);
+    assert_eq!(s.put_back(&key(), number).unwrap(), 1);
+    let ids = || s.journal(&key()).unwrap().into_iter().map(|e| e.dedup);
+    assert_eq!(ids().collect::<Vec<_>>(), ["heard:tg:1", "tg:1"]);
+    assert_eq!(daimon_engine_flag::heard::given_as("heard:tg:1"), "tg:1");
 }

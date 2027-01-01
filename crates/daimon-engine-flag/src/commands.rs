@@ -375,6 +375,12 @@ impl FlagStore {
     }
 }
 
+/// Whether an entry ever served a conversation, of whatever release.
+pub(crate) fn served(conn: &Connection, key: &ConversationKey) -> Result<bool, FlagError> {
+    let sql = "SELECT EXISTS(SELECT 1 FROM takes_commands WHERE conversation = ?1)";
+    Ok(conn.query_row(sql, [key.as_str()], |r| r.get(0))?)
+}
+
 fn takes_in(conn: &Connection, key: &ConversationKey) -> Result<bool, FlagError> {
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM takes_commands t JOIN conversations n ON n.id = t.conversation

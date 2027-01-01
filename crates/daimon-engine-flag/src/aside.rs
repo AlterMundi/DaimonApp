@@ -29,7 +29,8 @@ pub(crate) const ASIDE: &str = "CREATE TABLE IF NOT EXISTS journal_aside(seq INT
     payload TEXT NOT NULL, at INTEGER NOT NULL, taken_by TEXT, applied INTEGER NOT NULL DEFAULT 0);";
 const COLUMNS: &str = "seq, conversation, entry, kind, dedup, payload, at, taken_by, applied";
 
-fn of(key: &ConversationKey) -> String {
+/// Where a conversation has the number of the release that serves it.
+pub(crate) fn of(key: &ConversationKey) -> String {
     format!("reads:{key}")
 }
 
@@ -65,9 +66,14 @@ impl FlagStore {
     /// Returns how many.
     ///
     /// # Errors
-    /// The store's: nothing is changed then.
+    /// A request made on something heard is open, or the store's: nothing is
+    /// changed then.
     pub fn set_aside(&mut self, key: &ConversationKey, number: u32) -> Result<u64, FlagError> {
         let tx = self.tx()?;
+        // In the write after which none is made to this one ([`reads`]).
+        if let Some(open) = crate::obligation::on_heard_in(&tx, number)?.pop() {
+            return Err(FlagError::OpenOnHeard(open.to_string()));
+        }
         let mut n = 0;
         for (kind, _) in SINCE.iter().filter(|(_, since)| number < *since) {
             let waits = "conversation = ?1 AND applied = 0 AND entry = 'alert' AND json_extract(payload, '$.kind') = ?2";

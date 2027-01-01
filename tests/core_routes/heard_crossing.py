@@ -15,11 +15,16 @@ H3. one that a turn has: the Topic stays until it is answered, and crosses by
 H4. the same where this release does not start any more: the earlier one is not
     opened over it, which is said with the way out, a person closes it, and the
     earlier one serves.
+H5. a request made on something heard, between two other conversations, is open:
+    the Topic stays, says which one and why, answers a person, and crosses by
+    itself when it ends. It is not started again and again meanwhile.
 
 usage: heard_crossing.py <daimon-test-entry> <daimon-reference-adapter> OLD_BIN
 OLD_BIN is the `bin` of a release, or its programs, from before `heard`.
 """
+import contextlib
 import json
+import os
 import pathlib
 import sqlite3
 import subprocess
@@ -46,6 +51,8 @@ class Heard:
         self.rig = Rig(adapter=words, door=lambda root: str(root / 'door.sock')).__enter__()
         self.topic = Topic(self.rig, pathlib.Path(self.tmp.name)).__enter__()
         self.topic.serves('later')
+        # The earlier release is here, and nobody went from it to this one yet.
+        (self.topic.found / 'deploy-log.txt').write_text('2027-01-01T00:00:00Z current: None -> later\n')
         self.rig.flag('receives', self.rig.key, *self.limit)
         return self
 
@@ -56,7 +63,8 @@ class Heard:
 
     def cli(self, *args):
         """The newest producer, whatever serves."""
-        done = subprocess.run([str(BIN / 'daimon-engine-flag'), str(self.rig.root / 'flag.sqlite'), *args], capture_output=True, text=True, timeout=60)
+        done = subprocess.run([str(BIN / 'daimon-engine-flag'), str(self.rig.root / 'flag.sqlite'), *args], capture_output=True, text=True, timeout=60,
+                              env={**os.environ, 'DAIMON_CORE_RELEASES': str(self.topic.found)})
         return done.returncode, json.loads(done.stdout)
 
     def hear(self, id, text):
@@ -120,6 +128,10 @@ def past_its_limit(hour, day):
         time.sleep(6)
         assert x.heard('Second call') == second and x.heard('One call') == first, (x.heard('Second call'), second, x.heard('One call'), first)
         assert x.answer('mic:2', 300) == (3, {'state': 'not_yet', 'as': 'held'}) and x.turns() == 2
+        # Nothing more is taken while the earlier one is the way back.
+        code, said = x.hear('mic:3', 'Third call')
+        assert code == 1 and 'earlier, the release to go back to' in said['error'], said
+        (x.topic.found / 'earlier').rename(x.topic.found.parent / 'gone')
         assert x.hear('mic:3', 'Third call')[1]['held']
         x.person('It is me', 'Good.')
         # What waited together is one turn, and the first has its answer.
@@ -203,10 +215,33 @@ def closed_by_a_person():
         assert x.turns() == 2 and len(x.turns_of('A long one')) == 1 and not x.said('Ended.')
 
 
+def asked_elsewhere():
+    with Heard() as x:
+        def ledger(sql, *args):
+            with contextlib.closing(sqlite3.connect(x.rig.root / 'flag.sqlite', timeout=20)) as db, db:
+                db.execute(sql, args)
+        ledger("INSERT INTO obligations(id, requester, executor, instruction, author, state, created_at) VALUES('direct:one', '100:1', '100:2', 'i', ?, 'open', 1)",
+               json.dumps({'kind': 'session_request', 'on_heard': {'place': 'kitchen', 'microphone': 'table', 'at': 1}}))
+        x.goes('earlier', by='later', seconds=0)
+        said = wait('it says what holds it', lambda: (h := x.topic.health()) and 'direct:one' in (h.get('waits') or '') and h, 60)
+        assert said['running'] == 'later' and 'earlier would lose where it was heard' in said['waits'], said
+        process = x.topic.ctl('show', '-p', 'MainPID', '--value', x.topic.unit.name)
+        x.person('Are you there?', 'Here.')
+        time.sleep(25)
+        assert x.topic.ctl('show', '-p', 'MainPID', '--value', x.topic.unit.name) == process, 'it was started again'
+        # With its entry killed the earlier launcher is told the same, and this one goes on.
+        x.topic.kill()
+        wait('it goes on here', lambda: x.topic.health().get('running') == 'later' and 'direct:one' in (x.topic.health().get('waits') or ''), 120)
+        ledger("UPDATE obligations SET state = 'returned'")
+        x.topic.serves('earlier')
+        x.person('And now?', 'At your service.')
+
+
 if __name__ == '__main__':
     own_manager.own()
     assert b'journal_aside' not in (OLD / 'daimon-entry').read_bytes(), 'the earlier release knows what is heard: this shows nothing'
     run([('H1 what waits past the limit, of an hour or of a day, is not of the earlier release, and is held here again', both_limits),
          ('H2 what waits in the journal of a Topic that is down is not taken by a cold start of the earlier release', in_the_journal),
          ('H3 what a turn has is ended here first, also after a kill, and is not done again', both_ways_under_way),
-         ('H4 what does not end, where this release does not start: a person closes it, and the earlier one serves', closed_by_a_person)])
+         ('H4 what does not end, where this release does not start: a person closes it, and the earlier one serves', closed_by_a_person),
+         ('H5 while a request made on something heard is open on the host it stays, and then crosses by itself', asked_elsewhere)])

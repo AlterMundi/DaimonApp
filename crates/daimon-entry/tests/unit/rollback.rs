@@ -495,7 +495,7 @@ fn what_was_heard_is_set_aside_in_the_core_and_in_the_journal() {
     let hear = |flag: &mut FlagStore, id: &str| {
         let payload = json!({"module": "heard", "kind": "heard", "dedup": id, "text": "Hello?",
             "heard": {"place": "kitchen", "microphone": "table", "at": 1}});
-        flag.journal_heard(Some(key.clone()), payload, now.0)
+        flag.journal_heard(Some(key.clone()), payload, &[], now.0)
     };
     hear(&mut flag, "mic:1").unwrap();
     let open = || {
@@ -550,6 +550,29 @@ fn what_was_heard_is_set_aside_in_the_core_and_in_the_journal() {
         assert_eq!((waiting(&open()), waits(&flag)), (0, 0));
     }
     assert!(hear(&mut flag, "mic:2").is_err(), "it would take it");
+    // A request made on something heard is open, between two others.
+    let (from, to) = (ConversationKey::new("100:1"), ConversationKey::new("100:2"));
+    let request = daimon_engine_flag::Obligation {
+        id: "direct:one".into(),
+        requester: from.clone(),
+        executor: to,
+        instruction: "i".into(),
+        author: json!({"on_heard": {"place": "kitchen", "microphone": "table", "at": 1}}),
+        state: "open".into(),
+        epoch: String::new(),
+    };
+    flag.register_obligation(&request, now.0).unwrap();
+    for only_looks in [true, false] {
+        let found = check(&path, APP_HOME, only_looks).unwrap();
+        let [why] = &found.blockers[..] else {
+            panic!("{found:?}");
+        };
+        let says = ["direct:one", GOES_BACK_BY_ITSELF, "in the Topic of 100:1"];
+        assert!(says.iter().all(|w| why.contains(w)), "{why}");
+    }
+    assert_eq!(check(&path, HEARD, false), Ok(Found::default()));
+    flag.withdraw(&from, None, now.0).unwrap();
+    assert_eq!(check(&path, APP_HOME, false), Ok(Found::default()));
     let mut core = open();
     crate::prepare(&mut core, &config, None).unwrap();
     flag.put_back(&key, STATE).unwrap();

@@ -16,14 +16,33 @@ use crate::model::{
     AttemptState, InterruptCause, Original, Phase, Report, ReportState, TurnResult,
 };
 
-/// What the release that is wanted is for what is kept for projects.
-enum Way {
+/// What the release that is wanted is for what is kept for projects, or for
+/// what was heard.
+pub(super) enum Way {
     /// None is, or it serves that too, or nothing is kept.
     On,
     /// It has not said yet whether it does.
     Unknown,
     /// One from before.
     Back,
+}
+
+/// What whoever asked reads of what a person closed.
+fn closed(why: &str) -> String {
+    format!(
+        "Closed before its end, by a person's order: {why}. What was done so far stands, how far it got is not known, and nothing of it is done again. Ask again for what is still needed."
+    )
+}
+
+fn declined(text: &str, at: Timestamp) -> Report {
+    Report {
+        state: ReportState::Declined,
+        text: text.into(),
+        at,
+        turn: None,
+        for_another: false,
+        person_paused_at: None,
+    }
 }
 
 impl Core {
@@ -64,10 +83,10 @@ impl Core {
         .collect()
     }
 
-    /// What of the projects holds the crossing, in words.
+    /// What of the projects holds the crossing, or of what was heard, in words.
     pub(super) fn projects_wait(&self) -> Option<String> {
         match self.way() {
-            Way::On => None,
+            Way::On => self.heard_waits(),
             Way::Unknown => {
                 Some("whether the other release serves the conversations kept for projects is not known yet, and is asked again".into())
             }
@@ -76,16 +95,19 @@ impl Core {
                     id,
                     format!("{} (the other release is from before projects, and does not serve it)", open.join("; ")),
                 )
-            }),
+            }).or_else(|| self.heard_waits()),
         }
     }
 
     /// Whether that ends with no turn that runs now: no message is held for it.
     pub(super) fn projects_stay(&self) -> bool {
         match self.way() {
-            Way::On => false,
+            Way::On => self.heard_stays(),
             Way::Unknown => true,
-            Way::Back => (self.projects_begun().iter()).any(|(id, _)| !self.may_run(id)),
+            Way::Back => {
+                (self.projects_begun().iter()).any(|(id, _)| !self.may_run(id))
+                    || self.heard_stays()
+            }
         }
     }
 
@@ -203,8 +225,9 @@ impl Core {
     /// order of a person, so that an earlier release can serve: what a
     /// turn began is cut where it is, whoever asked reads why in the report
     /// that closes their request, and what nobody began stays. So is what a
-    /// turn has of what a microphone heard ([`Core::heard_begun`]). For a core
-    /// whose harnesses are gone.
+    /// turn has of what a microphone heard, and every request made on that, by
+    /// this conversation or to it, begun or not ([`Core::heard_open`]). For a
+    /// core whose harnesses are gone.
     ///
     /// # Errors
     /// Something of it did not close (nothing is changed then), or the store's.
@@ -219,12 +242,30 @@ impl Core {
                 core.close_project(id, why);
             }
             core.nothing_begun()?;
+            let text = closed(why);
+            let all: Vec<ConversationId> = core.state.conversations.keys().cloned().collect();
+            for (id, c) in core.asked_on_heard() {
+                core.settle(&c, ReportState::Declined, &text);
+                begun.push((id, vec![format!("{c}, asked on what a microphone heard")]));
+            }
+            for id in &all {
+                let (here, _) = core.unfinished(id);
+                let here = here.into_iter().filter(|o| o.asked_on().is_some());
+                for o in here.cloned().collect::<Vec<_>>() {
+                    core.report_apart(&o, declined(&text, now));
+                    let what = format!("{}, asked here on what a microphone heard", o.id);
+                    begun.push((id.clone(), vec![what]));
+                }
+            }
             for (id, heard) in core.heard_begun() {
                 let Ok(o) = core.original(&heard) else {
                     continue;
                 };
+                let here = o.heard().is_some();
                 core.cut(&id, vec![o]);
-                begun.push((id, vec![format!("{heard}, which a microphone heard")]));
+                if here {
+                    begun.push((id, vec![format!("{heard}, which a microphone heard")]));
+                }
             }
             Ok(begun)
         })
@@ -244,19 +285,9 @@ impl Core {
                 .map(|c| c.id.clone())
                 .collect(),
         );
-        let text = format!(
-            "Closed before its end, by a person's order: {why}. What was done so far stands, how far it got is not known, and nothing of it is done again. Ask again for what is still needed."
-        );
+        let text = closed(why);
         for o in &originals {
-            let report = Report {
-                state: ReportState::Declined,
-                text: text.clone(),
-                at: self.now,
-                turn: None,
-                for_another: false,
-                person_paused_at: None,
-            };
-            self.report_apart(o, report);
+            self.report_apart(o, declined(&text, self.now));
         }
         for c in &asked {
             self.settle(c, ReportState::Declined, &text);

@@ -144,7 +144,7 @@ fn hear(s: &mut Sim, text: &str) -> String {
 fn hear_in(s: &mut Sim, place: &str, text: &str) -> String {
     let id = s.hear_in(place, "c1", text);
     let given = s.core.originals().find(|o| o.id == id);
-    given.and_then(|o| o.dedup.clone()).unwrap_or_default()
+    given_as(given.and_then(|o| o.dedup.as_deref()).unwrap_or_default()).into()
 }
 
 /// What the core offers to the turn that runs, as the harness answers it.

@@ -137,7 +137,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tests'))
 
 import own_processes
-from harness import run
+from harness import Releases, run
 import j_publication as publication
 from j_files import BIN, CHAT, THREAD, Rig, kept, wait
 
@@ -1184,6 +1184,7 @@ def sent_to_others():
 
 
 def heard_aloud():
+    releases = Releases(new=BIN)  # noqa: F841 - its folder is there while this is
     with Gateway() as g, rig(g, core={'automatic_limit': 2}) as x:
         x.say('Hello [fixture:reply=Hi]')
         wait('the first answer', lambda: x.texts('Hi'))
@@ -1241,6 +1242,7 @@ def heard_aloud():
 def heard_for_the_being():
     """What names no conversation goes to the one that receives it, and its
     answer is read there piece by piece, as it is written."""
+    releases = Releases(new=BIN)  # noqa: F841 - its folder is there while this is
     words = {'program': str(pathlib.Path(sys.argv[2]).resolve()), 'profile': 'words', 'args': []}
     with Gateway() as g, rig(g, adapter=words, core={'automatic_limit': 1}, door=lambda root: str(root / 'door.sock')) as x:
         cli = [str(BIN / 'daimon-engine-flag'), str(x.root / 'flag.sqlite')]
@@ -1283,6 +1285,7 @@ def heard_for_the_being():
 def heard_together():
     """Two microphones hear the same call: one turn and one answer. What was
     heard of it begins what the model reads next, and the app has it."""
+    releases = Releases(new=BIN)  # noqa: F841 - its folder is there while this is
     words = {'program': str(pathlib.Path(sys.argv[2]).resolve()), 'profile': 'words', 'args': []}
     with Gateway() as g, rig(g, adapter=words, door=lambda root: str(root / 'door.sock')) as x:
         def cli(*args, code=0):

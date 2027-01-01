@@ -2659,7 +2659,7 @@ fn what_was_heard_and_a_turn_has_ends_first_or_a_person_closes_it() {
     assert_eq!(s.core.heard_begun(), [(c("c1"), one.clone())]);
     let t = s.t();
     let no = s.core.set_heard_aside(t).unwrap_err().to_string();
-    assert!(no.contains(&one.0) && no.contains("under way"), "{no}");
+    assert!(no.contains(&one.0) && no.contains("is open"), "{no}");
     assert!(s.core.owes_heard_aside());
     let t = s.t();
     let closed = s.core.close_projects(t, "it does not start").unwrap();

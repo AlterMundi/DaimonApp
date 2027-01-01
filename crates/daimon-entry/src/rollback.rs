@@ -73,7 +73,8 @@ const NEW_SETTINGS: [&str; 14] = [
 ///    such a configuration depends on the order of its settings;
 /// 6. what a microphone heard (#2189): it would take what waits as any module's
 ///    message, past its limit, and lose where it was heard. What waits is set
-///    aside ([`leave`]); what a turn has is a blocker.
+///    aside ([`leave`]); what a turn has is a blocker, and so is any open
+///    request made on that, anywhere on this host.
 ///
 /// The first release that writes a message or a delivery of a client that the
 /// core does not name (`Surface::Client`, #1787) takes the next number: one from
@@ -89,7 +90,7 @@ const MEMORIES: u32 = 4;
 /// `scripts/topic/releases.py` has it too.
 pub(crate) const APP_HOME: u32 = 5;
 /// The first number whose release knows what a microphone heard.
-const HEARD: u32 = daimon_engine_flag::READS_HEARD;
+pub(crate) const HEARD: u32 = daimon_engine_flag::READS_HEARD;
 /// How the blocker of a pause begins.
 const PAUSED: &str = "everything is paused until ";
 /// Ends every other blocker that is over by itself: with one, the entry that
@@ -399,12 +400,19 @@ pub(crate) fn check(path: &Path, reads: u32, only_looks: bool) -> Result<Found, 
         blockers.extend(converted_bindings(&config)?);
     }
     let mut view = core_view(&config, &[])?;
-    let owes = (reads < PROJECTS && view.owes_earlier, view.owes_heard);
-    blockers.extend(std::mem::take(&mut view.heard_begun).iter().map(|id| {
-        format!(
-            "{id}, which a microphone heard, is under way, and an earlier entry would lose where it was heard; {GOES_BACK_BY_ITSELF}, or a person closes it (`daimon-release close-projects`)"
-        )
-    }));
+    let before = reads < HEARD;
+    let owes = (
+        reads < PROJECTS && view.owes_earlier,
+        before && view.owes_heard,
+    );
+    if before {
+        blockers.extend(std::mem::take(&mut view.heard_open).iter().map(|open| {
+            format!(
+                "{open} is under way, and an earlier entry would lose where it was heard; {GOES_BACK_BY_ITSELF}, or a person closes it (`daimon-release close-projects`)"
+            )
+        }));
+        blockers.extend(asked_on_heard(&config, reads)?);
+    }
     if reads < PROJECTS {
         blockers.extend(projects(view));
     }
@@ -416,6 +424,26 @@ pub(crate) fn check(path: &Path, reads: u32, only_looks: bool) -> Result<Found, 
     }
     let until = paused.filter(|_| blockers.len() == 1);
     Ok(Found { blockers, until })
+}
+
+/// The requests made on what a microphone heard that are open, of any
+/// conversation of this host: who has one may ask this one, and it may have come
+/// to this one with no entry to take it. In words.
+fn asked_on_heard(config: &Config, reads: u32) -> Result<Vec<String>, String> {
+    if !there(&config.flag_store)? {
+        return Ok(Vec::new());
+    }
+    let open = snapshot(&config.flag_store, JOURNAL, false, |copy| {
+        let flag = FlagStore::open(copy).map_err(|e| e.to_string())?;
+        flag.on_heard(reads).map_err(|e| e.to_string())
+    })?;
+    let said = open.iter().map(|o| {
+        format!(
+            "{o} is open, and an earlier entry would lose where it was heard; {GOES_BACK_BY_ITSELF}, or a person closes it (`daimon-release close-projects` in the Topic of {})",
+            o.requester
+        )
+    });
+    Ok(said.collect())
 }
 
 /// Leaves for an earlier entry, of a release that says `reads` of itself, what it
@@ -957,8 +985,8 @@ struct CoreView {
     owes_earlier: bool,
     /// What was heard is to be set aside for it.
     owes_heard: bool,
-    /// What was heard and a turn has.
-    heard_begun: Vec<String>,
+    /// What was heard and a turn has, and what is open of what was asked on it.
+    heard_open: Vec<String>,
     /// Whoever asked them has what they answered.
     told: bool,
 }
@@ -1048,8 +1076,8 @@ fn core_view(config: &Config, keys: &[String]) -> Result<CoreView, Unfit> {
                 .collect(),
             owes_earlier: core.owes_earlier(),
             owes_heard: core.owes_heard_aside(),
-            heard_begun: (core.heard_begun().into_iter())
-                .map(|(_, id)| id.0)
+            heard_open: (core.heard_open().into_iter())
+                .map(|(_, open)| open)
                 .collect(),
             told: told(config, &core)?,
         })
