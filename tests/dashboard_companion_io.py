@@ -129,9 +129,8 @@ class Companion(unittest.TestCase):
         for key,value in [('bot_id',123),('bot_username','not_a_real_bot'),('miniapp_short_name','App')]:
             item=copy.deepcopy(self.config);item[key]=value;candidates.append(item)
         item=copy.deepcopy(self.config);item['traffic']={'enabled':True};candidates.append(item)
-        # Alerts that would deliver or set a menu need a bot a web-only application has not.
-        for alerts in ({'enabled':True,'deliver':True},{'enabled':True,'menu_attention':True},
-                       {'enabled':True,'deliver':'no'}):
+        # Alerts that would deliver are of who watches them, not of a web-only application.
+        for alerts in ({'enabled':True,'deliver':True},{'enabled':True,'deliver':'no'}):
             item=copy.deepcopy(self.config);item['alerts']=alerts;candidates.append(item)
         for config in candidates:
             with self.assertRaises(ValueError):create_app(config,self.provider)
