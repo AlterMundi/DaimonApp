@@ -24,6 +24,9 @@ T6. the same, where it was kept closed: what they wrote waits, and /resume opens
 T7. with the engine before switched off, a Topic that nobody moves (`goes_on`):
     what the person sends it from the app is answered there with that nobody answers, once for each message, and is kept;
     nobody is woken, and the engine before, on again, runs nothing of it.
+T8. whoever opens the Topics stops, and the person writes from the app to one
+    that was closed: they are told there, once, that it could not be opened yet,
+    and are answered when that works again.
 
 usage: j_app_topics.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> [T1 ...]
 """
@@ -37,8 +40,8 @@ import time
 import types
 
 from j_app_only import GENERAL, OLD, TOPIC, App, cli, report, wait
-from j_topic_open import Host, host_entry, run_cases
-from j_topic_moves import its_turns, kit, move_of, starts, swept
+from j_topic_open import Host, host_entry, kit, opener_stops, opener_works, run_cases
+from j_topic_moves import its_turns, move_of, starts, swept
 
 
 class Being(Host):
@@ -266,5 +269,27 @@ def t7():
             {'told': 2, 'where': True, 'kept': [(2, 0)], 'alerts': [], 'moves': None, 'ran': 0, 'answers': 0})
 
 
+def t8():
+    with being((GENERAL, TOPIC), before=lambda h: h.configure()) as (x, h):
+        x.entry(GENERAL, 'General')
+        wait('such a Topic is accepted', lambda: accepted(x), 90)
+        switched(x, True)
+        key = garden(x)
+        name = f't{key.split(":")[1]}'
+        x.write('#Garden Good morning [fixture:reply=A-in-the-garden]')
+        wait('it answers', lambda: x.answers('A-in-the-garden', key), 120)
+        wait('it is closed', lambda: h.do('close', name).returncode == 0, 200)
+        opener_stops(x, h)
+        x.write('#Garden And now? [fixture:reply=A-and-now]')
+        told = lambda: [t['text'] for k in (GENERAL, key) for t in x.answers('I could not open this Topic yet', k)]  # noqa: E731
+        wait('they are told that nobody opens it', told, 150)
+        time.sleep(15)
+        silent = {'told': len(told()), 'answers': len(x.answers('A-and-now', key))}
+        opener_works(h)
+        wait('it opens and answers', lambda: x.answers('A-and-now', key), 200)
+        report('T8 whoever opens the Topics stops: who waits is told in the app, once, and is answered when that works again', {
+            **silent, 'after': [len(told()), len(x.answers('A-and-now', key))]}, {'told': 1, 'answers': 0, 'after': [1, 1]})
+
+
 if __name__ == '__main__':
-    run_cases({'T1': t1, 'T2': t2, 'T3': t3, 'T4': t4, 'T5': t5, 'T6': t6, 'T7': t7}, 4)
+    run_cases({'T1': t1, 'T2': t2, 'T3': t3, 'T4': t4, 'T5': t5, 'T6': t6, 'T7': t7, 'T8': t8}, 4)
