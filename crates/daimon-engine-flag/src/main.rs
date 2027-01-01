@@ -47,6 +47,11 @@
 //! daimon-engine-flag STORE stop KEY
 //! daimon-engine-flag STORE admit KEY old|new ENTRY human|return|control DEDUP PAYLOAD_JSON
 //! daimon-engine-flag STORE alert KEY DEDUP TEXT
+//! daimon-engine-flag STORE receives [KEY HOUR DAY]
+//! daimon-engine-flag STORE heard [KEY] DEDUP JSON
+//! daimon-engine-flag STORE heard-answer KEY DEDUP AFTER WAIT_MS
+//! daimon-engine-flag STORE heard-receipt KEY DEDUP PIECE spoken|not_spoken
+//! daimon-engine-flag STORE heard-receipt KEY DEDUP PIECE cut TEXT
 //! daimon-engine-flag STORE say-in-app KEY HOME ID TEXT
 //! daimon-engine-flag STORE recover
 //! ```
@@ -70,12 +75,35 @@
 //! `alert` gives a conversation something to act on, as the alerts module's
 //! message: it waits in the journal of whichever engine owns it and begins a
 //! turn there. The same DEDUP is given once.
+//!
+//! `heard` gives it, by the same door, what a microphone heard that calls the
+//! daimon ([`daimon_engine_flag::heard`]): it is shown in the conversation as a
+//! message that comes in, and so is its answer. With no KEY it goes to the one
+//! that `receives` names.
+//!
+//! `receives` says which conversation receives what comes for the being and
+//! names none, or writes it, with how much may be heard there in an HOUR and in
+//! a DAY. Nothing is guessed: until it is written there is none.
+//!
+//! `heard-answer` gives what follows the piece AFTER (0: the first) of the
+//! answer to what was heard as DEDUP, as the conversation shows it: a piece as
+//! it is written, or that it finished. It waits for it once, up to `WAIT_MS`, and
+//! then says that it is not there yet, with the exit status 3. What was heard
+//! while another was being answered may share its turn: it then says which DEDUP
+//! has the one answer of both (`with`), and gives no pieces.
+//!
+//! `heard-receipt` says what was heard of a PIECE of that answer as it was read
+//! aloud: all of it, nothing, or until it was cut, with the TEXT heard until
+//! then, which is its beginning. It is no message and begins no turn: the model
+//! reads it with the next thing that it reads there. Said again it is nothing;
+//! another outcome for the same piece is refused.
 
 #![forbid(unsafe_code)]
 
 use std::path::Path;
 
 use daimon_engine_flag::acceptance::{self, Accepted};
+use daimon_engine_flag::heard;
 use daimon_engine_flag::{
     BotBudget, ConversationKey, Engine, FlagError, FlagStore, WriterEvidence,
 };
@@ -85,6 +113,12 @@ fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// The local door of the entry that serves a conversation.
+fn door(store: &FlagStore, key: &ConversationKey) -> Result<std::path::PathBuf, String> {
+    let door = store.door(key).map_err(|e| e.to_string())?;
+    door.ok_or_else(|| format!("no entry serves {key}"))
 }
 
 fn arg(args: &[String], n: usize) -> Result<&str, String> {
@@ -331,6 +365,9 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
                 _ => daimon_engine_flag::IngressKind::Control,
             };
             let payload: Value = serde_json::from_str(arg(args, 6)?).map_err(|e| e.to_string())?;
+            if payload["module"] == heard::MODULE {
+                return Err("what was heard comes in by `heard`, which counts it".into());
+            }
             value(store.admit(&key()?, receiving, entry, kind, arg(args, 5)?, &payload, t))
         }
         "alert" => value(store.journal_for_owner(
@@ -341,6 +378,44 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
             &json!({"module": "alerts", "kind": "alert", "dedup": arg(args, 2)?, "text": arg(args, 3)?}),
             t,
         )),
+        "heard" => {
+            // With or without the conversation.
+            let (to, n) = match args.len() {
+                3 => (None, 1),
+                _ => (Some(key()?), 2),
+            };
+            let payload = heard::payload(arg(args, n)?, arg(args, n + 1)?, t)?;
+            let taken = store.journal_heard(to, payload, t).map_err(|e| e.to_string())?;
+            let taken = taken.ok_or("no conversation is named, and none receives what comes for the being: name it, or write it with `receives KEY HOUR DAY`")?;
+            if let Ok(Some(door)) = store.door(&taken.conversation) {
+                heard::ring(door, &taken.conversation);
+            }
+            value(Ok(taken))
+        }
+        "heard-answer" => {
+            let (key, wait) = (key()?, num(args, 4)?);
+            if wait > heard::LONGEST_WAIT_MS {
+                return Err(format!("WAIT_MS is {} at most", heard::LONGEST_WAIT_MS));
+            }
+            heard::answer(&door(store, &key)?, &key, (arg(args, 2)?, num(args, 3)?), wait)
+        }
+        "heard-receipt" => {
+            let (key, piece) = (key()?, (arg(args, 2)?, num(args, 3)?));
+            let cut = args.get(5).map(String::as_str);
+            heard::receipt(&door(store, &key)?, &key, piece, arg(args, 4)?, cut)
+        }
+        "receives" => {
+            if args.len() > 1 {
+                let per = |n| num(args, n).and_then(|n| if n > 0 { Ok(n) } else { Err("HOUR and DAY are 1 or more".into()) });
+                let receives = heard::Receives {
+                    conversation: key()?,
+                    hour: per(2)?,
+                    day: per(3)?,
+                };
+                store.set_receives(&receives).map_err(|e| e.to_string())?;
+            }
+            value(store.receives())
+        }
         // Of a being with no Telegram, by who opens and starts its Topics:
         // one sentence of a conversation, which the Gateway shows in the app
         // conversation HOME once for each ID.
@@ -383,7 +458,12 @@ fn main() {
             .and_then(|mut store| command(&mut store, &args[1..]))
     };
     match result {
-        Ok(v) => println!("{v}"),
+        Ok(v) => {
+            println!("{v}");
+            if v["state"] == "not_yet" {
+                std::process::exit(3);
+            }
+        }
         Err(e) => {
             println!("{}", json!({ "error": e }));
             std::process::exit(1);

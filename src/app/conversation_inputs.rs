@@ -3227,6 +3227,9 @@ async fn voice_submit(
                     "Committed conversation voice preparation unconfirmed; no automatic retry");
             }
         });
+    } else if fresh && input.phase == "retained_unsent" {
+        // It never begins: the daimon is told of this one too.
+        app.shared.alerts_wakeup.notify_one();
     }
     response(
         app,

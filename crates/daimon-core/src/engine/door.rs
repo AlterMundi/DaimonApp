@@ -372,6 +372,7 @@ impl Core {
             quiet: false,
             speaks_to: Some(speaks_to),
             cut: Some(cut),
+            aloud: None,
         });
         self.emit(EventKind::Delivery {
             delivery: id.clone(),
@@ -422,6 +423,7 @@ impl Core {
             quiet: false,
             speaks_to: Some(to.whom),
             cut: Some(cut),
+            aloud: None,
         });
         self.emit(EventKind::Delivery {
             delivery: id.clone(),

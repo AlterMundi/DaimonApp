@@ -40,7 +40,8 @@ impl Core {
     }
 
     /// Where the people of a turn read it: one entry per destination and
-    /// audience, with their originals. What modules, conversations and
+    /// audience, with their originals: what was heard is somebody speaking, who
+    /// waits for the words as they come. What other modules, conversations and
     /// returns of consultations asked is not told before the turn ends. A
     /// steer counts from the moment its model read it, where the adapter
     /// tells that (#1795): before, the turn's words were written without it.
@@ -52,7 +53,8 @@ impl Core {
             .filter(|o| !turn.unread.contains(o))
             .chain(turn.read.iter().filter(|o| !turn.originals.contains(o)))
             .filter_map(|o| self.state.originals.get(o))
-            .filter(|o| o.author.is_human() && o.return_address.surface != Surface::Internal)
+            .filter(|o| o.author.is_human() || o.heard().is_some())
+            .filter(|o| o.return_address.surface != Surface::Internal)
             .filter(|o| matches!(o.phase, Phase::Submitting | Phase::Accepted))
         {
             let a = &o.return_address;

@@ -159,9 +159,17 @@
   const unsettled = (now) => !SETTLED.has(now.status);
 
   // Who wrote an original that is not the person's: another being over Matrix,
-  // by the start of its reference, or a member of the tribe that nobody named.
+  // by the start of its reference, a member of the tribe that nobody named, or
+  // somebody that a microphone heard: where, when and who it seems to be.
   function from(doc) {
     if (doc.role !== "peer") return undefined;
+    if (doc.heard) {
+      const { place, microphone, at, seems, sure, cap } = doc.heard;
+      const time = new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      const who = seems ? ` · seems ${seems}${Number.isFinite(sure) ? ` (${Math.round(sure * 100)}%)` : ""}` : "";
+      const kept = cap?.past ? ` · kept: past the limit of ${cap.hour} an hour and ${cap.day} a day` : "";
+      return `Heard in ${place} (${microphone}) · ${time}${who}${kept}`;
+    }
     const ref = typeof doc.author === "string" && doc.author.startsWith("dm:being:") ? doc.author.split(":").pop() : "";
     return ref ? `A peer · ${ref.slice(0, 8)}` : "A member of the tribe";
   }
@@ -275,7 +283,8 @@
         role: "assistant", text, timestamp: event.at, ...rest(event), ...files };
       // What the daimon said in the new core is heard from its own event.
       // Not what it said for another conversation, for another being or on its own rounds.
-      if (text.trim() && !d.asked_by && (event.source === "core_deliveries" ? d.kind === "answer" || d.kind === "progress" : noticed(event))) item.spoken = true;
+      // What was read aloud where a microphone heard the question can be heard here too, if asked for.
+      if (text.trim() && (!d.asked_by || d.asked_by.kind === "heard") && (event.source === "core_deliveries" ? d.kind === "answer" || d.kind === "progress" : noticed(event))) item.spoken = true;
       const turn = key(d.local_turn);
       // A core notice (a quota refusal, a stop) answers nothing: only an
       // answer completes its turn's originals.

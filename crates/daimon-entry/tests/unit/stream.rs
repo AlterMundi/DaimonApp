@@ -492,6 +492,7 @@ fn answer(
         quiet: false,
         speaks_to: None,
         cut: None,
+        aloud: None,
     }
 }
 
@@ -540,6 +541,42 @@ fn an_answer_whose_coverage_grows_is_replayed_not_a_conflict() {
         })
     );
     assert_eq!(keys(&path).len(), 1);
+}
+
+/// #2189: what was heard of an answer that was read aloud comes later than its
+/// reply, which stays as it was: a status names it, and says that a cut is
+/// approximate.
+#[test]
+fn what_was_heard_of_an_answer_is_a_status_that_names_it() {
+    use daimon_core::model::{Aloud, AloudOutcome};
+    let mut d = answer(&["o-e0000000001"], published());
+    let seen = |d: &Delivery| {
+        let all = observed(vec![d.clone()]);
+        rows(&all, "-1001:8", "e", "100", Timestamp(30))
+    };
+    let before = seen(&d);
+    let text = "Wor".into();
+    d.aloud = Some(Aloud {
+        outcome: AloudOutcome::Cut { text },
+        at: Timestamp(20),
+        told: None,
+    });
+    let (said, rest): (Vec<Row>, Vec<Row>) =
+        (seen(&d).into_iter()).partition(|r| r.key.ends_with(":aloud"));
+    assert_eq!(rest, before);
+    let [said] = said.as_slice() else {
+        panic!("{said:?}");
+    };
+    assert_eq!(
+        (said.kind, said.source, said.at),
+        ("status", "core_deliveries", 20)
+    );
+    assert_eq!(said.doc["delivery"], "d-e0000000006");
+    let cut = json!({"outcome": "cut", "text": "Wor", "approximate": true, "at": 20});
+    assert_eq!(said.doc["aloud"], cut);
+    // Nobody saw it yet: nothing is said of it either.
+    d.state = DeliveryState::Pending;
+    assert!(seen(&d).is_empty());
 }
 
 fn turn(
@@ -1523,6 +1560,61 @@ fn an_answer_to_another_conversation_says_whose_request_it_was() {
     }
 }
 
+/// #2189: the answer of a turn on nothing but what microphones heard says so,
+/// since it is read aloud where they are; also each text on the way. One that a
+/// person wrote into too is theirs, and so is what a request of such a turn
+/// brings back.
+#[test]
+fn an_answer_to_what_was_heard_says_so_unless_a_person_wrote_too() {
+    let module = |name: &str| Author::Module { name: name.into() };
+    let voice = |id: &str| {
+        let by = module("heard, on somebody else's words");
+        let mut o = written(id, by, Surface::Internal, "Are you there?");
+        o.heard = ok(serde_json::from_value(
+            json!({"place": "kitchen", "microphone": "table", "at": 1}),
+        ));
+        o
+    };
+    let person = Author::Human {
+        id: daimon_core::ids::HumanId::new("100"),
+    };
+    let person = written("o-e0000000003", person, Surface::Telegram, "And mine?");
+    let result = module("session_result from -1001:7");
+    let result = written("o-e0000000004", result, Surface::Internal, "It is ready");
+    let of = |originals: Vec<OriginalView>, kind: DeliveryKind| {
+        let mut said = answer(&[], published());
+        said.kind = kind;
+        let mut obs = observed(vec![said]);
+        let over = (kind != DeliveryKind::Progress).then(completed);
+        let mut turn = turn(2, false, over);
+        turn.originals = originals.iter().map(|o| o.id.clone()).collect();
+        obs.turns = vec![turn];
+        obs.originals = originals;
+        obs.consultations = vec![ok(serde_json::from_value(json!({
+            "id": "c-e0000000001", "from": "-1001:8", "to": "-1001:7", "original": null,
+            "effective_author": module("heard, on somebody else's words"),
+            "return_to": "-1001:8", "visibility": "shared", "scope": "conversation",
+            "question": "Is it?", "request": "o-e0000000099", "state": {"state": "open"},
+            "deadline": 1, "opened_at": 1, "answer": null, "goal_revision": null,
+            "chain_revoked": false, "depth": 0,
+            "commission": {"state": "progress", "returns": ["o-e0000000004"]}
+        })))];
+        let rows = rows(&obs, "-1001:8", "e", "100", Timestamp(20));
+        let reply = ok(rows.into_iter().find(|r| r.kind == "reply").ok_or("none"));
+        assert_eq!(reply.text.as_deref(), Some("World"), "it is shown");
+        reply.doc.get("asked_by").cloned()
+    };
+    let (one, two) = (voice("o-e0000000001"), voice("o-e0000000002"));
+    let heard = Some(json!({"kind": "heard"}));
+    for kind in [DeliveryKind::Progress, DeliveryKind::Answer] {
+        assert_eq!(of(vec![one.clone(), two.clone()], kind), heard);
+    }
+    for with in [person, result.clone()] {
+        assert_eq!(of(vec![one.clone(), with], DeliveryKind::Answer), None);
+    }
+    assert_eq!(of(vec![result], DeliveryKind::Answer), None);
+}
+
 /// What the heartbeat, another being or a request made for one of them brought
 /// is not said to the person; what they asked for, or their goal, is. A notice
 /// is always for them.
@@ -1719,6 +1811,7 @@ fn an_answer_settled_by_hand_ends_as_the_person_said() {
             commission: None,
             again: None,
             project: None,
+            heard: None,
         }];
         let rows = rows(&obs, "-1001:8", "e", "100", Timestamp(20));
         let last = rows.last().map(|r| (r.key.clone(), r.doc.clone()));
@@ -1774,6 +1867,7 @@ fn asked(author: &str, surface: Surface, door: &str) -> daimon_core::observe::Or
         commission: None,
         again: None,
         project: None,
+        heard: None,
     }
 }
 
@@ -1799,6 +1893,7 @@ fn written(id: &str, author: Author, surface: Surface, text: &str) -> OriginalVi
         commission: None,
         again: None,
         project: None,
+        heard: None,
     }
 }
 
@@ -2055,4 +2150,31 @@ fn a_tribu_request_is_a_peers_with_its_phases_and_without_the_note() {
             (&json!("peer"), &json!(TRIBE_MEMBER), &json!("matrix"))
         );
     }
+}
+
+/// #2189: what a microphone heard is there as what comes in, with where it was
+/// heard; nothing says that the person wrote it. Any other module's is not.
+#[test]
+fn what_was_heard_comes_in_with_its_origin() {
+    let name = "heard, on somebody else's words".into();
+    let by = Author::Module { name };
+    let mut o = written("o-e0000000001", by, Surface::Internal, "Are you there?");
+    let mut obs = observed(Vec::new());
+    obs.originals = vec![o.clone()];
+    let seen = |obs: &Observation| rows(obs, "-1001:8", "e", "100", Timestamp(20));
+    assert!(seen(&obs).is_empty());
+    let heard = json!({"place": "kitchen", "microphone": "table", "at": 1_798_000_000_000_u64,
+        "seems": "Ana", "sure": 0.82});
+    o.heard = Some(ok(serde_json::from_value(heard.clone())));
+    o.kind = daimon_core::model::InputKind::VoiceTranscript;
+    obs.originals = vec![o];
+    let rows = seen(&obs);
+    assert_eq!(rows[0].text.as_deref(), Some("Are you there?"));
+    assert_eq!(
+        rows[0].doc,
+        json!({"channel": "heard", "role": "peer", "client": {"surface": "heard"}, "heard": heard,
+            "input_id": "o-e0000000001", "update_id": null, "conversation": "-1001:8",
+            "engine": "new", "voice": true})
+    );
+    assert_eq!(rows[1].key, "o-e0000000001:queued:-");
 }

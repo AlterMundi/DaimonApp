@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+"""What a microphone heard (#2189) when a Topic goes back to a release that does
+not know it, and comes here again, by `daimon-release use`, each release with its
+own programs and its own launcher, as units of a systemd manager of this test
+alone (tests/own_manager.py; the Topic is the one of project_crossing.py).
+
+H1. one that waits past the limit, of an hour and of a day: the earlier release
+    has no turn of it, answers a person, and is given nothing more that was
+    heard, which its producer says. Here again it is as it was, its limit holds,
+    and it is answered once, when a person writes.
+H2. one that is in the journal with the entry down, under the limit, and a cold
+    start of the earlier release: it does not take it. Here it is answered once.
+H3. one that a turn has: the Topic stays until it is answered, and crosses by
+    itself; also with the entry killed meanwhile. Nothing is done twice.
+H4. the same where this release does not start any more: the earlier one is not
+    opened over it, which is said with the way out, a person closes it, and the
+    earlier one serves.
+
+usage: heard_crossing.py <daimon-test-entry> <daimon-reference-adapter> OLD_BIN
+OLD_BIN is the `bin` of a release, or its programs, from before `heard`.
+"""
+import json
+import pathlib
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path[1:1] = [str(pathlib.Path(__file__).resolve().parents[n]) + d for n, d in ((1, '/core_journeys'), (1, ''))]
+import own_manager  # noqa: E402
+from harness import run  # noqa: E402
+from j_files import BIN, Rig, wait  # noqa: E402
+from project_crossing import OLD, Topic  # noqa: E402
+
+
+class Heard:
+    """A conversation that receives what is heard, as a Topic."""
+
+    def __init__(self, hour=90, day=600):
+        self.limit = (str(hour), str(day))
+
+    def __enter__(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        words = {'program': str(pathlib.Path(sys.argv[2]).resolve()), 'profile': 'words', 'args': []}
+        self.rig = Rig(adapter=words, door=lambda root: str(root / 'door.sock')).__enter__()
+        self.topic = Topic(self.rig, pathlib.Path(self.tmp.name)).__enter__()
+        self.topic.serves('later')
+        self.rig.flag('receives', self.rig.key, *self.limit)
+        return self
+
+    def __exit__(self, *why):
+        self.topic.__exit__(*why)
+        self.rig.__exit__(*why)
+        self.tmp.cleanup()
+
+    def cli(self, *args):
+        """The newest producer, whatever serves."""
+        done = subprocess.run([str(BIN / 'daimon-engine-flag'), str(self.rig.root / 'flag.sqlite'), *args], capture_output=True, text=True, timeout=60)
+        return done.returncode, json.loads(done.stdout)
+
+    def hear(self, id, text):
+        given = {'text': text, 'place': 'kitchen', 'microphone': 'table', 'at': int(time.time() * 1000), 'seems': 'Ana', 'sure': 0.82}
+        return self.cli('heard', id, json.dumps(given))
+
+    def answer(self, id, wait_ms=20000):
+        return self.cli('heard-answer', self.rig.key, id, '0', str(wait_ms))
+
+    def docs(self, kind):
+        with sqlite3.connect(f'file:{self.rig.root}/entry/core.sqlite?mode=ro', uri=True) as db:
+            return [json.loads(b) for (b,) in db.execute('SELECT body FROM docs WHERE kind = ? ORDER BY id', (kind,))]
+
+    def heard(self, text):
+        """The original of it, as the store has it: nothing of when it was touched."""
+        found = [o for o in self.docs('original') if text in o['text']]
+        return [{k: o[k] for k in ('id', 'text', 'phase', 'envelope', 'dedup', 'author', 'attempts')} for o in found]
+
+    def turns_of(self, text):
+        ids = {o['id'] for o in self.docs('original') if text in o['text']}
+        return [t['id'] for t in self.docs('turn') if ids & set(t['originals'])]
+
+    def said(self, words):
+        """Where the chat has them as an answer: what was heard is shown there too, with what the test asks of the harness."""
+        return [t for t in self.rig.texts(words) if 'fixture' not in t]
+
+    def turns(self):
+        return len(self.docs('turn'))
+
+    def goes(self, release, by, seconds=120):
+        done = self.topic.use(release, by=by)
+        assert done.returncode == 0, done
+        if seconds:
+            self.topic.serves(release, seconds)
+
+    def person(self, text, says):
+        self.rig.say(f'{text} [fixture:texts={says}]')
+        wait('the answer to the person', lambda: self.said(says), 60)
+
+
+def past_its_limit(hour, day):
+    with Heard(hour, day) as x:
+        assert not x.hear('mic:1', 'One call [fixture:texts=Here.]')[1]['held']
+        assert x.answer('mic:1')[1]['text'] == 'Here.'
+        assert x.hear('mic:2', 'Second call [fixture:texts=Yes.]')[1]['held']
+        wait('it is in the queue', lambda: x.heard('Second call'), 40)
+        assert x.answer('mic:2', 300) == (3, {'state': 'not_yet', 'as': 'held'})
+        first, second, turns = x.heard('One call'), x.heard('Second call'), x.turns()
+        assert turns == 1 and second[0]['envelope']['heard']['cap'] == {'hour': hour, 'day': day, 'past': True}, second
+
+        x.goes('earlier', by='later')
+        time.sleep(6)  # several passes of its pump and of its journal
+        assert x.turns() == 1 and not x.said('Yes.') and not x.heard('Second call'), x.docs('original')
+        code, said = x.hear('mic:3', 'Third call')
+        assert code == 1 and 'nothing was written' in said['error'], said
+        x.person('Are you there?', 'At your service.')
+        assert x.turns() == 2 and not x.said('Yes.')
+
+        x.goes('later', by='earlier')
+        wait('it is there again', lambda: x.heard('Second call'), 40)
+        time.sleep(6)
+        assert x.heard('Second call') == second and x.heard('One call') == first, (x.heard('Second call'), second, x.heard('One call'), first)
+        assert x.answer('mic:2', 300) == (3, {'state': 'not_yet', 'as': 'held'}) and x.turns() == 2
+        assert x.hear('mic:3', 'Third call')[1]['held']
+        x.person('It is me', 'Good.')
+        # What waited together is one turn, and the first has its answer.
+        code, said = x.answer('mic:2')
+        assert (code, said.get('text')) == (0, 'Yes.'), said
+        assert x.answer('mic:3')[1]['state'] == 'joined', x.answer('mic:3')
+        wait('it is said there', lambda: x.said('Yes.'), 40)
+        assert len(x.turns_of('Second call')) == 1 and len(x.said('Yes.')) == 1, x.rig.bot.sent
+
+
+def both_limits():
+    past_its_limit(1, 9)
+    past_its_limit(90, 1)
+
+
+def in_the_journal():
+    with Heard() as x:
+        x.topic.ctl('stop', x.topic.unit.name)
+        assert x.hear('mic:1', 'While down [fixture:texts=Up again.]')[1]['held'] is False
+        x.goes('earlier', by='later', seconds=0)
+        x.topic.ctl('start', x.topic.unit.name)
+        x.topic.serves('earlier')
+        time.sleep(6)
+        assert x.turns() == 0 and not x.heard('While down') and not x.said('Up again.')
+        x.person('Are you there?', 'At your service.')
+        x.goes('later', by='earlier')
+        assert x.answer('mic:1')[1]['text'] == 'Up again.'
+        [got] = x.heard('While down')
+        assert got['envelope']['heard']['place'] == 'kitchen' and len(x.turns_of('While down')) == 1, got
+        time.sleep(3)
+        assert x.turns() == 2 and len(x.said('Up again.')) == 1
+
+
+def under_way(killed):
+    with Heard() as x:
+        x.hear('mic:1', 'A long one [fixture:texts=Begun.+Ended.,every=15000,linger=500]')
+        assert x.answer('mic:1')[1]['text'] == 'Begun.'
+        x.goes('earlier', by='later', seconds=0)
+        time.sleep(3)
+        assert x.topic.health()['running'] == 'later', x.topic.health()
+        if killed:
+            x.topic.kill()
+        x.topic.serves('earlier', 240)
+        turns, [was] = x.turns_of('A long one'), x.heard('A long one')
+        assert turns and was['phase'] != {'state': 'queued'}, was
+        ended = x.said('Ended.')
+        time.sleep(6)
+        assert x.turns_of('A long one') == turns and x.said('Ended.') == ended, 'the earlier one did it again'
+        x.goes('later', by='earlier')
+        time.sleep(3)
+        [now] = x.heard('A long one')
+        # The earlier one may have written it again, without what it does not know.
+        origin = now['envelope'].pop('heard')
+        was['envelope'].pop('heard', None)
+        assert (origin['place'], origin['microphone'], origin['seems']) == ('kitchen', 'table', 'Ana'), origin
+        assert now == was and x.turns_of('A long one') == turns, (now, was)
+        if not killed:
+            assert len(turns) == len(ended) == 1, x.rig.bot.sent
+
+
+def both_ways_under_way():
+    under_way(False)
+    under_way(True)
+
+
+def closed_by_a_person():
+    with Heard() as x:
+        x.hear('mic:1', 'A long one [fixture:texts=Begun.+Ended.,every=600000,linger=500]')
+        assert x.answer('mic:1')[1]['text'] == 'Begun.'
+        x.topic.breaks_now()
+        x.topic.kill()
+        x.goes('earlier', by='later', seconds=0)
+        log = x.topic.at / 'entry.log'
+        wait('it says what holds it, and the way out', lambda: 'which a microphone heard, is under way' in log.read_text()
+             and 'close-projects' in log.read_text(), 60)
+        assert x.topic.health().get('running') != 'earlier' and x.turns() == 1
+        done = x.topic.act('later', 'close-projects', 'judge', 'the new one does not start')
+        assert done.returncode == 0 or 'not seen to run' in done.stderr, done
+        x.topic.serves('earlier')
+        x.person('Are you there?', 'At your service.')
+        assert x.turns() == 2 and len(x.turns_of('A long one')) == 1 and not x.said('Ended.')
+
+
+if __name__ == '__main__':
+    own_manager.own()
+    assert b'journal_aside' not in (OLD / 'daimon-entry').read_bytes(), 'the earlier release knows what is heard: this shows nothing'
+    run([('H1 what waits past the limit, of an hour or of a day, is not of the earlier release, and is held here again', both_limits),
+         ('H2 what waits in the journal of a Topic that is down is not taken by a cold start of the earlier release', in_the_journal),
+         ('H3 what a turn has is ended here first, also after a kill, and is not done again', both_ways_under_way),
+         ('H4 what does not end, where this release does not start: a person closes it, and the earlier one serves', closed_by_a_person)])

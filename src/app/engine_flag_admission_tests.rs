@@ -2390,6 +2390,42 @@ async fn a_voice_capture_for_the_new_core_says_what_it_was_spoken_into() {
     assert_eq!(spoken(None)["client"], json!({"surface": "voice"}));
 }
 
+/// What selects the topic in the app, as its page names it.
+fn selected(app: &App, k: SessionKey) -> Value {
+    let store = &app.shared.store;
+    let all = store.conversation_workspace_destinations(100, A).unwrap();
+    let key = key(k);
+    let items = all["items"].as_array().unwrap();
+    let one = items.iter().find(|v| v["audio_key"] == key.as_str());
+    one.unwrap_or_else(|| panic!("{all}"))["destination"].clone()
+}
+
+/// A message for the conversation that they chose in the app, given to it and not
+/// handed over yet.
+fn given_to(app: &App, k: SessionKey, text: &str) -> String {
+    let store = &app.shared.store;
+    let profile = routing::profile(&app.shared).unwrap();
+    let to = serde_json::from_value(selected(app, k)).unwrap();
+    let id = uuid::Uuid::now_v7().to_string();
+    let binding = page_binding(app).as_str().unwrap().to_owned();
+    store
+        .conversation_input_capture_reply(100, A, &binding, &id, text, Some(to))
+        .unwrap();
+    match store.conversation_route(100, &id, &profile, None).unwrap() {
+        Some(crate::store::ConversationRouteAction::Worker(i, _)) => i.id,
+        _ => panic!("{text} was not given to it"),
+    }
+}
+
+/// What of topic B a clip selects.
+enum Selects {
+    Topic,
+    Work,
+    Question,
+    /// Heard, and not answered: it is for the conversation they wrote in.
+    QuestionAsContext,
+}
+
 /// A general of this engine whose transcriber works only when the person asked
 /// for a new attempt, and one clip of it that failed (#2045).
 #[cfg(unix)]
@@ -2515,25 +2551,109 @@ echo '{{"cause":"no_receipt"}}'; exit 1"#,
             .collect()
     }
 
-    /// The clip with what its capture keeps of a selection of topic B, where the
-    /// new core has both.
-    async fn selecting(source: &str, context_only: bool) -> Self {
+    /// A clip that failed, captured with a selection of topic B, where the new
+    /// core has both since then.
+    async fn selecting(what: Selects) -> Self {
         let mut f = Self::new(None).await;
+        let config = &mut Arc::get_mut(&mut f.app.shared).unwrap().config;
+        config.telegram.enabled = false;
+        config.interaction.as_mut().unwrap().targets =
+            serde_json::from_value(json!([{"name": "Bee", "topic_id": B.thread_id}])).unwrap();
+        let store = &f.app.shared.store;
+        let defaults = &f.app.shared.session_defaults;
+        store.ensure_session(B, 100, defaults).unwrap();
+        store.set_session_codex_thread(B, "native-bee").unwrap();
+        let reply = match what {
+            Selects::Topic => selected(&f.app, B),
+            Selects::Work => f.work_of_bee().1,
+            Selects::Question | Selects::QuestionAsContext => {
+                let mut asked = f.question_of_bee().await;
+                asked["context_only"] = json!(matches!(what, Selects::QuestionAsContext));
+                asked
+            }
+        };
+        let sent = f.send(reply).await;
+        assert!(sent["phase"] == "preparing", "{sent}");
+        assert_eq!(f.settled().await["phase"], "preparation_unconfirmed");
+        let id = f.request["id"].as_str().unwrap().to_owned();
+        let store = &f.app.shared.store;
+        let kept = store.conversation_input_read(100, A, &id).unwrap();
+        assert_eq!(kept.focus.unwrap().target, B, "what it was for is kept");
+        // The question closes, and with it what waits for its answer.
+        f.app.shared.pending_questions.lock().await.clear();
+        for _ in 0..100 {
+            if Arc::strong_count(&f.app.shared) == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
         f.move_to_new_core(Arc::new(StdMutex::new(Some(true))));
         f.driver.assign(&key(B), Engine::New, now()).unwrap();
-        let store = &f.app.shared.store;
-        store
-            .ensure_session(B, 100, &f.app.shared.session_defaults)
-            .unwrap();
-        let session = store.get_session(B).unwrap().unwrap().id;
-        let source = source.replace("B", &session.to_string());
-        let reply = json!({"source": source, "revision": "a".repeat(64),
-            "context_only": context_only});
-        let focus = json!({"target": B, "session": session, "native": null, "requests": []});
-        f.change(&format!(
-            "UPDATE conversation_inputs SET doc=json_set(doc,'$.reply',json('{reply}'),'$.focus',json('{focus}'))"
-        ));
         f
+    }
+
+    /// A message from the app that topic B has, and what selects it.
+    fn work_of_bee(&self) -> (String, Value) {
+        let store = &self.app.shared.store;
+        let given = given_to(&self.app, B, "go on with it");
+        let given = store.interaction_source(&given, 100).unwrap().event_id;
+        let reply = store.conversation_continuation(100, A, &given).unwrap();
+        (given, json!(reply.unwrap()))
+    }
+
+    /// The turn of topic B for a message from the app asks the person something:
+    /// what selects that question.
+    async fn question_of_bee(&self) -> Value {
+        let store = &self.app.shared.store;
+        let (given, _) = self.work_of_bee();
+        let request = super::tests::sample_turn_request(B);
+        let session = store.get_session(B).unwrap().unwrap().id;
+        let turn = store.record_turn_started(session, &request).unwrap();
+        store.record_turn_native_thread(turn, "native-bee").unwrap();
+        self.change(&format!(
+            "INSERT OR REPLACE INTO conversation_returns(human_id,native_thread,source_input,selected_at)
+             VALUES(100,'native-bee','{given}','2027-01-01T00:00:00Z')"
+        ));
+        let asks = serde_json::from_value(json!({"threadId": "native-bee", "turnId": "t",
+            "itemId": "i", "isBlocking": true,
+            "questions": [{"id": "q", "header": "Bed", "question": "Which bed?"}]}))
+        .unwrap();
+        let (app, id) = (
+            self.app.clone(),
+            crate::user_input::NativeRequestId::Number(1),
+        );
+        let (closed, route) = (self.app.shared.shutdown.clone(), None);
+        // Its turn is not there to take an answer: it only has to be open.
+        let answer = questions::begin_dialogue(app, B, turn, 100, id, asks, closed, route);
+        std::mem::forget(answer.await.unwrap());
+        for _ in 0..100 {
+            let open = conversation_requests::command(&self.app, 100, "list 0").await;
+            let open = open.unwrap()["items"].as_array_mut().unwrap().pop();
+            let open = open.unwrap_or_default();
+            if open["actionable"] == true {
+                let id = open["id"].as_str().unwrap();
+                return json!({"source": format!("request:{id}"), "revision": open["revision"]});
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the question is not open");
+    }
+
+    /// Another clip, sent now. It is the only one left.
+    async fn send(&mut self, reply: Value) -> Value {
+        let id = uuid::Uuid::now_v7().to_string();
+        let clip = self.clip.with_file_name(&id);
+        std::fs::copy(&self.clip, &clip).unwrap();
+        self.clip = clip;
+        let mut sent = json!({"binding": self.request["binding"], "id": id, "mime": "audio/wav",
+            "audio_sha256": self.request["audio_sha256"]});
+        if !reply.is_null() {
+            sent["reply"] = reply;
+        }
+        self.request["id"] = json!(id);
+        let shown = self.command(format!("voice submit {sent}")).await.unwrap();
+        self.change(&format!("DELETE FROM conversation_inputs WHERE id!='{id}'"));
+        shown
     }
 
     /// How many notices A and B have after a pass.
@@ -2645,7 +2765,7 @@ async fn the_daimon_is_told_once_of_a_clip_that_could_not_be_written_down() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_failed_clip_that_selects_nothing_is_told_where_it_was_said() {
-    let f = FailedClip::selecting("session:B", true).await;
+    let f = FailedClip::selecting(Selects::QuestionAsContext).await;
     assert_eq!(f.told_each(), (1, 0), "only context");
     f.change("DELETE FROM sessions WHERE thread_id=8");
     assert_eq!(f.told_each(), (1, 0));
@@ -2656,16 +2776,16 @@ async fn a_failed_clip_that_selects_nothing_is_told_where_it_was_said() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_failed_answer_is_told_to_the_topic_that_asked() {
-    let f = FailedClip::selecting(&format!("request:{}", "b".repeat(32)), false).await;
+    let f = FailedClip::selecting(Selects::Question).await;
     assert_eq!(f.told_each(), (0, 1));
     assert_eq!(f.told_each(), (0, 1));
 }
 
-/// SabioAstra on #2192, 1: and one on another Topic's result, to that Topic.
+/// SabioAstra on #2192, 1: and one on another Topic's work, to that Topic.
 #[cfg(unix)]
 #[tokio::test]
-async fn a_failed_clip_on_a_result_is_told_to_the_topic_of_the_result() {
-    let f = FailedClip::selecting("native:1", false).await;
+async fn a_failed_clip_on_the_work_of_a_topic_is_told_to_that_topic() {
+    let f = FailedClip::selecting(Selects::Work).await;
     assert_eq!(f.told_each(), (0, 1));
 }
 
@@ -2674,7 +2794,7 @@ async fn a_failed_clip_on_a_result_is_told_to_the_topic_of_the_result() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_failed_clip_for_a_topic_that_is_gone_is_told_nowhere_else() {
-    let f = FailedClip::selecting("session:B", false).await;
+    let f = FailedClip::selecting(Selects::Topic).await;
     assert_eq!(f.told_each(), (0, 1));
     f.change("DELETE FROM sessions WHERE thread_id=8");
     assert_eq!(f.told_each(), (0, 1), "one clip, one notice");
@@ -2682,16 +2802,86 @@ async fn a_failed_clip_for_a_topic_that_is_gone_is_told_nowhere_else() {
     for gone in [
         "DELETE FROM sessions WHERE thread_id=8",
         "UPDATE sessions SET creator_user_id=101 WHERE thread_id=8",
-        "UPDATE conversation_inputs SET doc=json_set(doc,'$.focus.retired',json('true'))",
+        "UPDATE sessions SET force_fresh_thread=1 WHERE thread_id=8",
     ] {
-        let f = FailedClip::selecting("session:B", false).await;
-        f.change(gone);
-        let mut said = Default::default();
-        for _ in 0..2 {
+        for phase in ["preparation_unconfirmed", "retained_unsent"] {
+            let f = FailedClip::selecting(Selects::Topic).await;
+            f.change(&format!("UPDATE conversation_inputs SET phase='{phase}'"));
+            f.change(gone);
+            let mut said = Default::default();
+            for _ in 0..2 {
+                voice_told::run(&f.app, 100, &mut said).unwrap();
+                assert_eq!(said.len(), 1, "{phase}: {gone}");
+            }
+            assert_eq!(f.told_each(), (0, 0), "{phase}: {gone}");
+            f.change(
+                r#"UPDATE conversation_inputs SET created_at=strftime('%Y-%m-%dT%H:%M:%f+00:00','now','-25 hours')"#,
+            );
             voice_told::run(&f.app, 100, &mut said).unwrap();
-            assert_eq!(said.len(), 1, "{gone}");
+            assert!(said.is_empty(), "only those of the last pass are kept");
         }
-        assert_eq!(f.told_each(), (0, 0), "{gone}");
+    }
+}
+
+/// #2193: a clip that found every place taken, or its conversation held, is
+/// told once as what it is, and nothing transcribes it.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_daimon_is_told_once_of_a_clip_whose_transcription_never_began() {
+    for held in [false, true] {
+        let mut f = FailedClip::new(None).await;
+        f.move_to_new_core(Arc::new(StdMutex::new(Some(true))));
+        // The wake of the clip that failed.
+        f.app.shared.alerts_wakeup.notified().await;
+        let calls = f.calls();
+        if held {
+            let store = &f.app.shared.store;
+            store
+                .save_bot_state("native_writer_hold:100:7", "{}")
+                .unwrap();
+            let sent = f.send(Value::Null).await;
+            assert_eq!(sent["phase"], "retained_unsent", "{sent}");
+        } else {
+            let places = f.app.shared.voice_preparations.clone();
+            let _taken = places.acquire_many_owned(2).await.unwrap();
+            let sent = f.send(Value::Null).await;
+            assert_eq!(sent["phase"], "retained_unsent", "{sent}");
+        }
+        let woken = f.app.shared.alerts_wakeup.notified();
+        let woken = tokio::time::timeout(std::time::Duration::from_secs(1), woken).await;
+        assert!(woken.is_ok(), "it wakes the alert loop");
+
+        f.change("CREATE TABLE kept AS SELECT doc,created_at FROM conversation_inputs");
+        for other in [
+            r#"doc=json_set(doc,'$.voice.avatar_interrupt',json('true'))"#,
+            r#"doc=json_set(doc,'$.voice.transcription',json('{"audio_sha256":"a",
+                "configured_transcriber":"c","committed_at":"2027-01-01T00:00:00Z","audio_millis":1,
+                "preparation_millis":1,"transcription_millis":1,"interpretation":"i"}'))"#,
+            r#"doc=json_remove(doc,'$.voice')"#,
+            r#"doc=json_set(doc,'$.client',json('{"surface":"deploy-canary"}'))"#,
+            r#"created_at=strftime('%Y-%m-%dT%H:%M:%f+00:00','now','-25 hours')"#,
+        ] {
+            f.change(&format!("UPDATE conversation_inputs SET {other}"));
+            assert!(f.told().is_empty(), "{other}");
+            f.change(
+                "UPDATE conversation_inputs SET (doc,created_at)=(SELECT doc,created_at FROM kept)",
+            );
+        }
+
+        let told = f.told();
+        assert_eq!(told.len(), 1, "{told:?}");
+        let text = told[0]["text"].as_str().unwrap();
+        for said in [
+            "was not written down: its transcription never began, and it did not reach you",
+            "What it says is not known. Its sound is kept.",
+            "can record it again or write it",
+        ] {
+            assert!(text.contains(said), "{said}: {text}");
+        }
+        assert!(!text.contains("could not") && !text.contains("Transcribe again"));
+        assert_eq!(f.told(), told, "one clip, one notice");
+        assert_eq!(f.calls(), calls, "nothing transcribes it");
+        assert_eq!(f.settled().await["phase"], "retained_unsent");
     }
 }
 

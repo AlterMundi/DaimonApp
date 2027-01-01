@@ -13,7 +13,7 @@ use crate::error::CoreError;
 use crate::events::EventKind;
 use crate::ids::{ConsultationId, ConversationId, OriginalId, Timestamp};
 use crate::model::{
-    Attempt, AttemptState, AttemptVia, Author, ConsultScope, Conversation, Goal, GoalStatus,
+    Attempt, AttemptState, AttemptVia, Author, ConsultScope, Conversation, Goal, GoalStatus, Heard,
     ON_ANOTHERS_WORDS, Obligation, ObligationState, Original, PEER_MESSAGES, PersonAsked, Phase,
     Receipts, Report, ReportState, ResolveAction, ReturnAddress, Turn, TurnKind, TurnState,
     Visibility, WordsOf,
@@ -490,6 +490,18 @@ impl Core {
         self.last_heard(conversation, turn, persons, |o| self.words_of_another(o))
     }
 
+    /// What a microphone heard that a conversation acts on in `turn` (`None`:
+    /// now), by the same rule: a turn that had it and the person's own message
+    /// stands on both, and what is asked in it says that it was heard.
+    pub(super) fn heard_before(
+        &self,
+        conversation: &ConversationId,
+        turn: Option<&Turn>,
+    ) -> Option<Heard> {
+        let persons = |o: &Original| self.words_of_the_person(o);
+        self.last_heard(conversation, turn, persons, |o| o.stands_on().cloned())
+    }
+
     /// The same for who may read what is private. A request that does not
     /// record whose words it stands on counts as another's too, and so does
     /// what is only presumed to be the person's: only their own message, by an
@@ -518,13 +530,13 @@ impl Core {
     /// Whoever `another` says that wrote the words that are not the person's
     /// (`persons`), up to `turn`, if they came after or with the person's last
     /// ones.
-    fn last_heard(
+    fn last_heard<T>(
         &self,
         conversation: &ConversationId,
         turn: Option<&Turn>,
         persons: impl Fn(&Original) -> bool,
-        another: impl Fn(&Original) -> Option<Author>,
-    ) -> Option<Author> {
+        another: impl Fn(&Original) -> Option<T>,
+    ) -> Option<T> {
         let mut turns: Vec<&Turn> = (self.state.turns.values())
             .filter(|t| &t.conversation == conversation && t.state != TurnState::Withdrawn)
             .filter(|t| turn.is_none_or(|now| (t.started_at, &t.id) <= (now.started_at, &now.id)))

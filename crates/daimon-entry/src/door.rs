@@ -10,6 +10,10 @@
 //! while earlier journal items (a Stop) or a handover are pending. The answer
 //! goes back as a ledger event (ledger.rs), kept until the old engine
 //! acknowledges it.
+//!
+//! It is also the entry's bell: `{"rings": CHAT:THREAD}` says that something
+//! waits in its journal, which it then reads at once. What gives something heard
+//! rings it, asks here for the answer, and says what was heard of it (heard.rs).
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
@@ -22,11 +26,12 @@ use daimon_core::contract::TopicGoalChange;
 use daimon_core::host::HostHandle;
 use daimon_core::ids::ConversationId;
 use daimon_core::model::HumanParent;
+use daimon_core::wake::Wake;
 use daimon_engine_flag::{ConversationKey, Engine, request_content};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Config, Flag, call, ingress, now};
+use crate::{Config, Flag, call, heard, ingress, now};
 
 /// A request's text is at most 16,000 bytes in the old engine.
 const REQUEST_LIMIT: u64 = 256 * 1024;
@@ -76,6 +81,10 @@ pub(crate) struct SessionRequest {
     /// that same record.
     #[serde(skip)]
     pub person_asked: Option<daimon_core::model::PersonAsked>,
+    /// What a microphone heard that the sender asks it on, from that same
+    /// record.
+    #[serde(skip)]
+    pub on_heard: Option<daimon_core::model::Heard>,
 }
 
 /// Opens the socket: mode 0600 in a directory only this user enters.
@@ -112,11 +121,13 @@ pub(crate) fn serve(
     handle: &HostHandle,
     config: &Arc<Config>,
     flag: &Arc<Flag>,
+    bell: &Arc<Wake>,
 ) {
     for stream in listener.incoming().flatten() {
         let (handle, config, flag) = (handle.clone(), config.clone(), flag.clone());
+        let bell = bell.clone();
         std::thread::spawn(move || {
-            let answer = match exchange(&stream, &handle, &config, &flag) {
+            let answer = match exchange(&stream, &handle, &config, &flag, &bell) {
                 Ok(answer) => answer,
                 Err(why) => json!({ "refused": why }),
             };
@@ -159,6 +170,7 @@ fn exchange(
     handle: &HostHandle,
     config: &Config,
     flag: &Flag,
+    bell: &Wake,
 ) -> Result<Value, String> {
     admit_peer(
         rustix::net::sockopt::socket_peercred(stream)
@@ -176,8 +188,33 @@ fn exchange(
         let takes = takes_work(handle, config, flag, &asked.takes_work)?;
         return Ok(json!({ "takes_work": takes }));
     }
+    if let Ok(asked) = serde_json::from_str::<Beside>(&line) {
+        let (Beside::Rings(to)
+        | Beside::HeardAnswer { of: to, .. }
+        | Beside::HeardReceipt { of: to, .. }) = &asked;
+        if *to != config.conversation.id {
+            return Err("this is not that conversation".into());
+        }
+        return match asked {
+            Beside::Rings(_) => {
+                bell.bump();
+                Ok(json!({ "rung": true }))
+            }
+            Beside::HeardAnswer { of, asked } => heard::answer(handle, &of, &asked),
+            Beside::HeardReceipt { of, said } => heard::receipt(handle, &of, said),
+        };
+    }
     let request = read(&line)?;
     take(handle, config, flag, &request).map(|original| json!({ "accepted": original }))
+}
+
+/// What `daimon-engine-flag` says here (`daimon_engine_flag::heard`).
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum Beside {
+    Rings(String),
+    HeardAnswer { of: String, asked: heard::Asked },
+    HeardReceipt { of: String, said: heard::Receipt },
 }
 
 /// The old engine asks, before it pays for something this conversation would
@@ -293,6 +330,9 @@ fn chained(request: &SessionRequest, author: &Value) -> SessionRequest {
             .ok()
             .flatten(),
         person_asked: serde_json::from_value(author["person_asked"].clone())
+            .ok()
+            .flatten(),
+        on_heard: serde_json::from_value(author["on_heard"].clone())
             .ok()
             .flatten(),
         ..request.clone()
@@ -419,7 +459,9 @@ mod tests {
                 let (handle, config) = (handle.clone(), Arc::new(config));
                 let flag = Arc::new(Flag(Mutex::new(flag)));
                 // It ends with the process; the next life takes the path.
-                std::thread::spawn(move || serve(&listener, &handle, &config, &flag));
+                std::thread::spawn(move || {
+                    serve(&listener, &handle, &config, &flag, &Arc::default());
+                });
             }
             Self {
                 door,
@@ -802,6 +844,7 @@ mod tests {
     #[test]
     fn a_direct_request_brings_its_chain_from_the_ledger() {
         let dir = Dir::new("chain");
+        let heard = json!({"place": "kitchen", "microphone": "table", "at": 1, "seems": "Ana"});
         let from = ConversationKey::new("100:7");
         let r = request("r1");
         dir.ledger(|s| {
@@ -814,7 +857,7 @@ mod tests {
                     instruction: "i-r1".into(),
                     author: json!({"kind": "session_request", "consultation": "c1",
                         "direct": true, "depth": 3, "arbiter": true,
-                        "words": "another"}),
+                        "words": "another", "on_heard": heard}),
                     state: "open".into(),
                     epoch: String::new(),
                 },
@@ -847,6 +890,33 @@ mod tests {
             "{:?}",
             view.originals[0].author
         );
+        // What a voice asked of its sender comes with it (#2189).
+        let on = crate::call(&entry.handle, |core, _| {
+            let request = core.originals().next()?;
+            request.asked_on().map(|heard| json!(heard))
+        });
+        assert_eq!(on.flatten(), Some(heard));
+        entry.end();
+    }
+
+    /// #2189: the bell of the entry, and what is asked of it of something heard.
+    #[test]
+    fn the_door_rings_and_waits_no_longer_than_it_is_asked_to() {
+        let dir = Dir::new("bell");
+        let entry = Entry::start(&dir);
+        let rung = entry.ask(&json!({"rings": "100:8"}));
+        assert_eq!(rung, json!({"rung": true}));
+        let asks = |of: &str, wait: u64| {
+            let asked = json!({"dedup": "mic:1", "after": 0, "wait_ms": wait});
+            json!({"heard_answer": {"of": of, "asked": asked}})
+        };
+        for other in [json!({"rings": "100:9"}), asks("100:9", 0)] {
+            assert!(entry.ask(&other)["refused"].is_string());
+        }
+        let start = std::time::Instant::now();
+        let said = entry.ask(&asks("100:8", 300));
+        assert_eq!(said, json!({"state": "not_yet", "as": "not_here"}));
+        assert!(start.elapsed() >= Duration::from_millis(300));
         entry.end();
     }
 

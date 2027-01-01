@@ -100,6 +100,21 @@ fn a_heading_uses_the_words_of_the_app() {
     assert_eq!(said(voice), "Person · DaimonApp (teléfono) · voz");
     assert_eq!(said(Value::Null), "Person · DaimonApp");
     assert_eq!(heading(&o, None), "DaimonApp");
+    // Nobody wrote it: where it was heard, whoever the paired person is.
+    let mut said = |more: Value| {
+        let mut heard =
+            json!({"place": "cocina", "microphone": "mesa", "at": 1_798_000_000_000_u64});
+        for (k, v) in more.as_object().unwrap() {
+            heard[k] = v.clone();
+        }
+        let envelope = json!({"chat_type": null, "raw": null, "heard": heard});
+        o.envelope = Some(serde_json::from_value(envelope).unwrap());
+        heading(&o, Some("Person"))
+    };
+    let place = "Oído en cocina (mesa) · 2026-12-23 04:26 UTC";
+    assert_eq!(said(json!({})), place);
+    let seems = said(json!({"seems": "Ana", "sure": 0.82}));
+    assert_eq!(seems, format!("{place} · parece Ana (82 %)"));
 }
 
 /// Review of #2158, case 1: whose a message is goes by the identifier its
@@ -161,7 +176,7 @@ fn only_what_is_for_everyone_and_of_the_paired_person_is_copied() {
         .unwrap();
     }
     let first = core.originals().find(|o| o.text == "message 0").unwrap();
-    assert_eq!(found(&core, &kept).0, std::slice::from_ref(&first.id.0));
+    assert_eq!(found(&core, &kept).0, [(first.id.0.clone(), None)]);
     let delivery = |audience: &Audience, more: Value| {
         let mut d = json!({
             "id": "d-0000000099", "conversation": "100:8", "turn": null, "covers": [],

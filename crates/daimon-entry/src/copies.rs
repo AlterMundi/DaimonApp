@@ -16,6 +16,8 @@
 //!   what its turn began with: one that a worker's end opened goes to where
 //!   the person wrote last. Never a text written on the way to an answer, an
 //!   internal message, or anything for one person alone.
+//! - **And what a microphone heard**, under where and when: no client wrote it,
+//!   so every one is shown it.
 //! - **When it is in the app.** It is copied after our side gave it to the
 //!   app, or may have: no proof that a device has it.
 //! - **Nothing that is known later.** What a turn gives is not copied where its
@@ -55,8 +57,9 @@ use daimon_core::Core;
 use daimon_core::files::MAX_FILE_BYTES;
 use daimon_core::host::HostHandle;
 use daimon_core::ids::{DeliveryId, Timestamp};
+use daimon_core::margin::name;
 use daimon_core::model::{
-    Audience, Delivery, DeliveryKind, DeliveryState, InputKind, Original, ResolveAction,
+    Audience, Delivery, DeliveryKind, DeliveryState, Heard, InputKind, Original, ResolveAction,
     ReturnAddress, SpeaksTo, Surface, TurnFile,
 };
 use daimon_core::segment::{self, Cut};
@@ -239,7 +242,10 @@ impl Copies {
             self.after = Some(at);
             self.kept.seen = sequence;
             self.kept.waits = waits;
-            let owed = owed.into_iter().map(|id| Owed::new(id, since));
+            let owed = owed.into_iter().map(|(id, heading)| Owed {
+                heading,
+                ..Owed::new(id, since)
+            });
             self.kept.owed.extend(owed);
         }
         let me = u64::from(std::process::id());
@@ -352,6 +358,11 @@ fn written(core: &Core, o: &Original, home: &str) -> bool {
         && o.again.is_none()
 }
 
+/// Whether it is what was heard in this conversation.
+fn overheard(o: &Original, home: &str) -> bool {
+    o.conversation.0 == home && o.heard().is_some()
+}
+
 /// What became of one delivery.
 enum Verdict {
     Copy,
@@ -412,8 +423,10 @@ fn on_the_way(core: &Core, d: &Delivery) -> bool {
         })
 }
 
-/// What is new to copy, in order, and what is not known yet.
-fn found(core: &Core, kept: &Kept) -> (Vec<String>, BTreeSet<String>) {
+/// What is new to copy, in order, and what is not known yet. What was heard has
+/// its heading already: a release that knows nothing of it, and finds it owed,
+/// would say that the person wrote it.
+fn found(core: &Core, kept: &Kept) -> (Vec<(String, Option<String>)>, BTreeSet<String>) {
     let new = |id: &str| {
         number(id).filter(|n| *n > kept.seen && *n >= kept.first || kept.waits.contains(id))
     };
@@ -446,21 +459,47 @@ fn found(core: &Core, kept: &Kept) -> (Vec<String>, BTreeSet<String>) {
         .into_iter()
         .map(|(n, d)| {
             let at = last.get(&(d.turn.clone(), d.late.clone())).copied();
-            ((at.unwrap_or(n), rank(d.kind), d.part, n), d.id.0.clone())
+            let at = (at.unwrap_or(n), rank(d.kind), d.part, n);
+            (at, (d.id.0.clone(), None))
         })
         .collect();
     line.extend(
         core.originals()
-            .filter(|o| written(core, o, &kept.of))
-            .filter_map(|o| Some(((new(&o.id.0)?, 0, 0, 0), o.id.0.clone()))),
+            .filter(|o| written(core, o, &kept.of) || overheard(o, &kept.of))
+            .filter_map(|o| {
+                let heading = o.heard().map(heard_at);
+                Some(((new(&o.id.0)?, 0, 0, 0), (o.id.0.clone(), heading)))
+            }),
     );
     line.sort();
     (line.into_iter().map(|(_, id)| id).collect(), waits)
 }
 
+/// Where and when it was heard, and who it seems to be.
+fn heard_at(heard: &Heard) -> String {
+    let (place, microphone) = (name(&heard.place), name(&heard.microphone));
+    let mut said = format!("Oído en {place} ({microphone}) · {}", heard.when());
+    if let Some(who) = &heard.seems {
+        said = format!("{said} · parece {}", name(who));
+        if let Some(sure) = heard.percent() {
+            said = format!("{said} ({sure} %)");
+        }
+    }
+    if let Some(cap) = heard.past() {
+        said = format!(
+            "{said} · retenido: pasó el tope de {} por hora y {} por día",
+            cap.hour, cap.day
+        );
+    }
+    said
+}
+
 /// Who wrote it, and from which client, in the words the app shows
 /// (`dashboard/web/integrator-stream.js`).
 fn heading(o: &Original, who: Option<&str>) -> String {
+    if let Some(heard) = o.heard() {
+        return heard_at(heard);
+    }
     let client = o.envelope.as_ref().and_then(|e| e.client.as_ref());
     let (surface, device) = client.map_or((None, None), |c| {
         (Some(c.surface.as_str()), c.device.as_deref())
@@ -601,6 +640,7 @@ fn message(core: &Core, owed: &Owed, kept: &Kept, who: Option<&str>) -> Next {
             quiet: true,
             speaks_to: None,
             cut: None,
+            aloud: None,
         },
     };
     let marked = Owed {

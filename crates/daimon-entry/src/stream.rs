@@ -30,6 +30,10 @@
 //!   stream says what reached the core (#1787). A Tribu request is a peer's original with
 //!   its phases, since it is answered in the topic. What another body asks
 //!   (`/we`) is a request: it is shown where the person wrote it.
+//! - **What a microphone heard is a message that comes in.** It is the one
+//!   original of a module that the person sees: with role `peer`, since nobody
+//!   authenticated who spoke, where it was heard in `heard`, and its phases, as
+//!   its answer is in the conversation.
 //! - **What the being sent over Matrix is there as such.** The echo of each
 //!   message to the tribe, to another being or to its other bodies
 //!   (`matrix_publication`, #1829) is one row, whole once its parts are committed, under the send it echoes: a
@@ -110,8 +114,8 @@ use daimon_core::files::MAX_FILE_BYTES;
 use daimon_core::host::HostHandle;
 use daimon_core::ids::{OriginalId, Timestamp, TurnId};
 use daimon_core::model::{
-    Audience, Author, ConsultationState, Delivery, DeliveryKind, DeliveryState, PEER_MESSAGES,
-    ResolveAction, Surface, TRIBE_MEMBER, TurnResult, anothers, whose_turn,
+    AloudOutcome, Audience, Author, ConsultationState, Delivery, DeliveryKind, DeliveryState,
+    PEER_MESSAGES, ResolveAction, Surface, TRIBE_MEMBER, TurnResult, anothers, whose_turn,
 };
 use daimon_core::observe::{Observation, OriginalView, TurnView};
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, params};
@@ -430,6 +434,11 @@ pub(crate) fn asked_by(obs: &Observation, home: &str, d: &Delivery) -> Option<Va
 /// said to the person. What a request of its own brought back is of whom that
 /// request was made for. A turn that serves the person too, a step of the goal,
 /// or one that has anything of which that is not known goes on with the person.
+///
+/// So is told one on nothing but what microphones heard: its answer is for
+/// whoever is there, and is read aloud there ([`crate::heard`]). It is of the
+/// conversation all the same, and every client shows it. What a request of such
+/// a turn brings back later is not: nobody reads that one there.
 fn for_others(obs: &Observation, home: &str) -> HashMap<TurnId, Value> {
     let originals: HashMap<_, _> = obs.originals.iter().map(|o| (&o.id, o)).collect();
     let mut brought = HashMap::new();
@@ -451,7 +460,11 @@ fn for_others(obs: &Observation, home: &str) -> HashMap<TurnId, Value> {
         let by = anothers(&o.author, o.surface, o.obligation.is_some())?;
         Some((by, Some(o)))
     };
+    let heard = |id: &OriginalId| originals.get(id).is_some_and(|o| o.heard.is_some());
     let of = |t: &TurnView| {
+        if !t.originals.is_empty() && t.originals.iter().all(heard) {
+            return Some(json!({"kind": "heard"}));
+        }
         let (by, o) = whose_turn(t.originals.iter().map(whose))?;
         let mut who = presented(&by);
         let wrote = o.filter(|_| matches!(&by, Author::Module { name } if name == PEER_MESSAGES));
@@ -594,7 +607,7 @@ pub(crate) fn rows(
             .flatten();
         if asked.is_some() {
             of_app.extend(o.attempts.iter().map(|a| &a.turn));
-        } else if !posted {
+        } else if !posted && o.heard.is_none() {
             continue;
         }
         let at = o.receipts.reception.0;
@@ -615,6 +628,11 @@ pub(crate) fn rows(
         if tribe {
             (doc["channel"], doc["role"]) = ("matrix".into(), "peer".into());
             doc["author"] = TRIBE_MEMBER.into();
+        }
+        if let Some(heard) = &o.heard {
+            (doc["channel"], doc["role"]) = ("heard".into(), "peer".into());
+            doc["client"] = json!({"surface": "heard"});
+            doc["heard"] = json!(heard);
         }
         // What the app calls it is in every row of it.
         let of = |mut doc: Value| {
@@ -737,6 +755,27 @@ pub(crate) fn rows(
                 .iter()
                 .any(|x| x.id == *t && x.finished_at.is_none())
         };
+        // What was heard of it aloud: known later, and its reply stays as it was.
+        let seen = seen_at(d).filter(|_| shown(d));
+        if let Some((aloud, seen)) = d.aloud.as_ref().zip(seen) {
+            let mut how = json!(aloud.outcome);
+            how["at"] = json!(aloud.at);
+            if matches!(aloud.outcome, AloudOutcome::Cut { .. }) {
+                how["approximate"] = true.into();
+            }
+            out.push(Row {
+                kind: "status",
+                source: "core_deliveries",
+                key: format!("{}:aloud", d.id.0),
+                at: aloud.at.0.max(seen),
+                text: None,
+                whole: None,
+                doc: json!({"conversation": home, "engine": "new", "delivery": d.id.0,
+                    "aloud": how}),
+                only: Only::Always,
+                batch: None,
+            });
+        }
         let (kind, answers) = match d.kind {
             DeliveryKind::Answer => ("answer", true),
             DeliveryKind::File => ("file", true),

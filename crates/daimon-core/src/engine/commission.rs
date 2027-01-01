@@ -34,8 +34,8 @@ use crate::model::{
     Attachment, AttemptState, AttemptVia, Audience, Author, Commission, CommissionState,
     ConsultScope, Consultation, ConsultationState, Conversation, InputKind, Obligation,
     ObligationState, Original, Phase, ProjectMark, Receipts, Report, ReportState, ResultPart,
-    ReturnAddress, Surface, TakenOff, TaskEnd, Turn, TurnKind, TurnResult, TurnState, Visibility,
-    Wait, WaitBy, WakeClass, WakeOn, short_time,
+    ReturnAddress, Surface, SurfaceEnvelope, TakenOff, TaskEnd, Turn, TurnKind, TurnResult,
+    TurnState, Visibility, Wait, WaitBy, WakeClass, WakeOn, short_time,
 };
 use crate::provenance::{Born, Provenance, Told};
 
@@ -687,6 +687,20 @@ impl Core {
         ended
     }
 
+    /// Whether a turn told its model nothing of what the core added to it, as
+    /// far as is known.
+    pub(super) fn told_nothing(&self, turn: &TurnId) -> bool {
+        self.state.turns.get(turn).is_some_and(|t| match &t.state {
+            TurnState::Withdrawn => true,
+            TurnState::Finished { result, .. } => match result {
+                TurnResult::RefusedBeforeWork { .. } | TurnResult::Uncertain => true,
+                TurnResult::Interrupted { .. } => !self.heard(t),
+                TurnResult::Completed { .. } => false,
+            },
+            _ => false,
+        })
+    }
+
     /// What the person took off their list since this conversation's last
     /// turn, for the turn that starts now. A turn that never did its work, or
     /// whose end is not known, told nothing; one that was cut told it only if
@@ -696,17 +710,7 @@ impl Core {
         conv: &ConversationId,
         turn: &TurnId,
     ) -> Option<String> {
-        let unheard = |t: &TurnId| {
-            self.state.turns.get(t).is_some_and(|t| match &t.state {
-                TurnState::Withdrawn => true,
-                TurnState::Finished { result, .. } => match result {
-                    TurnResult::RefusedBeforeWork { .. } | TurnResult::Uncertain => true,
-                    TurnResult::Interrupted { .. } => !self.heard(t),
-                    TurnResult::Completed { .. } => false,
-                },
-                _ => false,
-            })
-        };
+        let unheard = |t: &TurnId| self.told_nothing(t);
         let mut news: Vec<Consultation> = self
             .state
             .consultations
@@ -894,7 +898,7 @@ impl Core {
         o.attempts = Vec::new();
         o.wake = WakeClass::Routine;
         o.dedup = Some(format!("{REMINDER}{id}:{n}"));
-        o.envelope = None;
+        o.envelope = SurfaceEnvelope::on_heard(o.asked_on().cloned());
         o.commission = None;
         self.emit(EventKind::OriginalReceived {
             original: o.id.clone(),
@@ -1303,6 +1307,7 @@ impl Core {
             shared_turn: Vec::new(),
             handed: None,
             answered_for: None,
+            on_heard: None,
         });
         self.emit(EventKind::ConsultationOpened {
             consultation: cid.clone(),

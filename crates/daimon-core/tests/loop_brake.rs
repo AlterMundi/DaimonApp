@@ -2405,3 +2405,269 @@ fn a_trial_cut_at_the_whole_limit_is_owed_and_the_next_one_waits() {
         assert_eq!(told_cut(&s, 1), 1, "{:?}", every_notice(&s));
     }
 }
+
+/// #2189: the answer may come out of a loudspeaker that the microphone hears.
+/// A turn on what was heard counts; past the bound the next one waits, the
+/// conversation says so once, and only a person's message lets it go on.
+#[test]
+fn what_is_heard_is_answered_up_to_the_bound_and_the_conversation_says_so() {
+    let mut s = sim(caps());
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "start");
+    s.serve(&sid, "started");
+    for n in 0..LIMIT {
+        s.hear("c1", &format!("call {n}"));
+        s.serve(&sid, "here");
+    }
+    assert_eq!((paused(&s), notices(&s)), (None, 0), "nothing waits yet");
+    let waits = s.hear("c1", "one call more");
+    s.advance(60_000);
+    assert!(s.take_prepare(&sid).is_none(), "it went on");
+    let reason = "3 turns on what a microphone heard, with no message of a person";
+    assert_eq!((paused(&s).as_deref(), notices(&s)), (Some(reason), 1));
+    s.hear("c1", "and another");
+    s.advance(60_000);
+    assert_eq!(notices(&s), 1, "it is said once");
+    // An alert is heard of all the same, and lifts nothing.
+    s.routine("c1", "[attention] alert");
+    s.serve(&sid, "noted");
+    // Nor does what its own work brings.
+    s.module("c1", "CI finished: green");
+    s.serve(&sid, "ok");
+    assert_eq!((paused(&s).as_deref(), notices(&s)), (Some(reason), 1));
+    assert_eq!(s.outcome_of(&waits), "queued");
+    s.say("c1", "it is me");
+    s.serve(&sid, "hello");
+    assert_eq!(paused(&s), None);
+    let (turn, inputs) = s.start(&sid);
+    assert!(inputs[0].text.contains("one call more"));
+    s.complete(&sid, &turn, "here");
+}
+
+/// #2189: what joins the turn that answers another counts as one with its own:
+/// a loudspeaker heard by its microphone does not go on for ever in one turn.
+#[test]
+fn what_is_heard_and_joins_a_turn_counts_too() {
+    let mut s = sim(caps());
+    let sid = s.conversation("c1", "alpha");
+    s.hear("c1", "a call");
+    let (turn, _) = s.start(&sid);
+    let steer = |s: &mut Sim| s.take_request(&sid, |r| matches!(r, Request::Steer { .. }));
+    for _ in 1..LIMIT {
+        s.hear("c1", "its echo");
+        let Some(Request::Steer { input, .. }) = steer(&mut s) else {
+            panic!("it does not join");
+        };
+        let event = AdapterEvent::Steered {
+            attempt: input.attempt,
+            ack: SteerAck::Incorporated,
+            unread: false,
+        };
+        s.event(&sid, event);
+    }
+    let waits = s.hear("c1", "its echo");
+    assert!(steer(&mut s).is_none(), "it went on");
+    s.complete(&sid, &turn, "here");
+    assert!(s.take_prepare(&sid).is_none(), "it went on");
+    assert_eq!(s.outcome_of(&waits), "queued");
+}
+
+/// A goal paused by the brake leaves what is heard answered, as an alert is;
+/// when that reaches its own bound the conversation says that too.
+#[test]
+fn what_is_heard_is_never_mute_under_another_pause() {
+    let mut s = sim(caps());
+    let sid = with_goal(&mut s);
+    continue_times(&mut s, &sid, LIMIT);
+    assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
+    let goal = paused(&s);
+    assert!(goal.is_some());
+    for _ in 0..LIMIT {
+        s.hear("c1", "a call");
+        s.serve(&sid, "here");
+    }
+    assert_eq!((paused(&s), notices(&s)), (goal, 1));
+    s.hear("c1", "one more");
+    s.advance(60_000);
+    assert!(s.take_prepare(&sid).is_none());
+    assert_eq!(notices(&s), 2);
+    assert!(paused(&s).unwrap().contains("microphone"));
+}
+
+/// #2189: in the conversation made to speak with the being the door counts what
+/// is heard, by the hour and the day: it spends nothing here. What comes past
+/// that is kept, which is said once, until a person writes or there is room.
+#[test]
+fn what_its_door_counted_spends_no_turn_and_waits_only_past_its_cap() {
+    let mut s = sim(caps());
+    let sid = s.conversation("c1", "alpha");
+    for n in 0..3 * LIMIT {
+        s.hear_counted("c1", &format!("call {n}"), false);
+        s.serve(&sid, "here");
+    }
+    assert_eq!((paused(&s), notices(&s)), (None, 0));
+    let kept_notices = |s: &Sim| {
+        let told = s.obs().deliveries.into_iter().map(|d| d.text);
+        told.filter(|t| t.starts_with("Kept: what the microphones hear"))
+            .count()
+    };
+    for (release, person) in [("there is room", false), ("it is me", true)] {
+        let told = kept_notices(&s);
+        let kept = s.hear_counted("c1", "past it", true);
+        s.hear_counted("c1", "past it too", true);
+        s.advance(60_000);
+        assert!(s.take_prepare(&sid).is_none(), "it went on");
+        assert_eq!(
+            (paused(&s), kept_notices(&s)),
+            (None, told + 1),
+            "said once"
+        );
+        assert_eq!(s.outcome_of(&kept), "queued");
+        // What its own work brings goes on, and frees nothing.
+        s.module("c1", "CI finished: green");
+        s.serve(&sid, "ok");
+        assert_eq!(s.outcome_of(&kept), "queued");
+        if person {
+            s.say("c1", release);
+        } else {
+            s.hear_counted("c1", release, false);
+        }
+        for _ in 0..2 {
+            if s.outcome_of(&kept) != "settled" {
+                s.serve(&sid, "yes");
+            }
+        }
+        assert_eq!(s.outcome_of(&kept), "settled", "{release}");
+    }
+}
+
+/// The documents of a kind, as an earlier release reads them.
+fn docs(path: &std::path::Path, kind: &str) -> Vec<serde_json::Value> {
+    let db = rusqlite::Connection::open(path).unwrap();
+    let mut all = db
+        .prepare("SELECT body FROM docs WHERE kind = ?1 ORDER BY id")
+        .unwrap();
+    let rows = all.query_map([kind], |r| r.get::<_, String>(0)).unwrap();
+    rows.map(|b| serde_json::from_str(&b.unwrap()).unwrap())
+        .collect()
+}
+
+/// What a release that does not know `heard` makes of a document that it writes
+/// again.
+fn written_before(path: &std::path::Path, kind: &str) {
+    let db = rusqlite::Connection::open(path).unwrap();
+    for mut doc in docs(path, kind) {
+        let before = doc.clone();
+        for (at, lost) in [
+            ("/envelope", "heard"),
+            ("/automatic", "heard"),
+            ("/automatic", "heard_past"),
+            ("", "aloud"),
+        ] {
+            if let Some(of) = doc.pointer_mut(at).and_then(|d| d.as_object_mut()) {
+                of.remove(lost);
+            }
+        }
+        db.execute(
+            "UPDATE docs SET body = ?1 WHERE kind = ?2 AND body = ?3",
+            [doc.to_string(), kind.into(), before.to_string()],
+        )
+        .unwrap();
+    }
+}
+
+/// #2189: a release that does not know what was heard finds none of it waiting,
+/// whatever it writes again loses nothing for good, and what was past its limit
+/// is past it here again, until a person writes.
+#[test]
+fn what_was_heard_is_not_there_for_an_earlier_release_and_comes_back_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let config = || CoreConfig {
+        adapter: daimon_core::contract::AdapterConfig::default(),
+        ..limited()
+    };
+    let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
+    let sid = s.conversation("c1", "alpha");
+    let answered = s.hear_counted("c1", "one call", false);
+    s.serve(&sid, "here");
+    let kept = s.hear_counted("c1", "past it", true);
+    s.advance(60_000);
+    let seen = |s: &Sim| serde_json::to_value(s.original(&kept)).unwrap();
+    let before = seen(&s);
+    let told = notices_all(&s);
+    drop(s);
+    let whole = docs(&path, "original");
+    assert_eq!(whole.len(), 2);
+
+    let mut s = Sim::reopen(&path, config(), caps(), 100_000);
+    assert!(s.core.owes_heard_aside());
+    for _ in 0..2 {
+        let t = s.t();
+        s.core.set_heard_aside(t).unwrap();
+        assert!(!s.core.owes_heard_aside());
+    }
+    // Nothing goes on here until it is back, nor is that said.
+    s.advance(60_000);
+    assert!(s.take_prepare(&sid).is_none());
+    drop(s);
+    let there = docs(&path, "original");
+    assert_eq!(there.len(), 1, "it would take it: {there:?}");
+    assert_eq!(there[0]["id"], answered.0);
+    for kind in ["original", "conversation", "delivery"] {
+        written_before(&path, kind);
+    }
+
+    let mut s = Sim::reopen(&path, config(), caps(), 200_000);
+    let t = s.t();
+    s.core.serves_again(t).unwrap();
+    assert_eq!(seen(&s), before);
+    assert_eq!(notices_all(&s), told, "it is not said again");
+    assert!(docs(&path, "heard_aside").is_empty());
+    let same = docs(&path, "original");
+    let origin = |all: &[serde_json::Value]| {
+        let of = all.iter().map(|o| o["envelope"]["heard"].clone());
+        of.collect::<Vec<_>>()
+    };
+    assert_eq!(origin(&same), origin(&whole));
+    s.advance(60_000);
+    s.boot(&sid);
+    assert!(s.take_prepare(&sid).is_none(), "its limit was let go of");
+    s.say("c1", "it is me");
+    for _ in 0..2 {
+        if s.outcome_of(&kept) != "settled" {
+            s.serve(&sid, "yes");
+        }
+    }
+    assert_eq!(s.outcome_of(&kept), "settled");
+}
+
+fn notices_all(s: &Sim) -> usize {
+    (s.obs().deliveries.iter())
+        .filter(|d| d.kind == DeliveryKind::Notice)
+        .count()
+}
+
+/// #2189: one that a turn has is not set aside: nothing is changed then. A
+/// person closes it where its turn cannot end, and that is the way out.
+#[test]
+fn what_was_heard_and_a_turn_has_ends_first_or_a_person_closes_it() {
+    let mut s = sim(caps());
+    let sid = s.conversation("c1", "alpha");
+    let one = s.hear("c1", "one call");
+    s.start(&sid);
+    assert_eq!(s.core.heard_begun(), [(c("c1"), one.clone())]);
+    let t = s.t();
+    let no = s.core.set_heard_aside(t).unwrap_err().to_string();
+    assert!(no.contains(&one.0) && no.contains("under way"), "{no}");
+    assert!(s.core.owes_heard_aside());
+    let t = s.t();
+    let closed = s.core.close_projects(t, "it does not start").unwrap();
+    assert_eq!(closed.len(), 1, "{closed:?}");
+    assert!(s.core.heard_begun().is_empty());
+    let t = s.t();
+    s.core.set_heard_aside(t).unwrap();
+    s.core.serves_again(t).unwrap();
+    assert!(s.original(&one).heard.is_some());
+    assert_eq!(s.outcome_of(&one), "interrupted");
+}

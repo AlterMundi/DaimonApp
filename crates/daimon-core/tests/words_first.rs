@@ -7,12 +7,13 @@ mod common;
 use common::{Sim, c, caps, config, human};
 use daimon_core::Store;
 use daimon_core::contract::{
-    AdapterEvent, CONTRACT_VERSION, Capabilities, Descriptor, IdentityCheck, RecoveredTurn,
-    Request, SteerAck,
+    AdapterEvent, CONTRACT_VERSION, Capabilities, ContinuationDecision, Descriptor, IdentityCheck,
+    RecoveredTurn, Request, SteerAck,
 };
-use daimon_core::ids::{HumanId, OriginalId, SessionId, TurnId};
+use daimon_core::ids::{HumanId, OriginalId, RequestId, SessionId, TurnId};
 use daimon_core::model::{
-    Audience, Delivery, DeliveryKind, InputKind, InterruptCause, ResultPart, Surface, TurnResult,
+    AloudOutcome, Audience, Delivery, DeliveryKind, InputKind, InterruptCause, ResultPart, Surface,
+    TurnResult,
 };
 
 /// What the production adapters declare: no audience of its own per part.
@@ -693,4 +694,60 @@ fn a_correction_acknowledged_unread_after_the_end_is_not_answered() {
     assert_eq!(s.outcome_of(&a), "settled");
     assert_eq!(s.original(&b).answers, 0);
     assert_ne!(s.outcome_of(&b), "settled");
+}
+
+/// #2189: whoever speaks to a microphone waits for the words as they come too:
+/// each text is the conversation's as the harness completes it, once.
+#[test]
+fn what_is_heard_is_told_as_it_is_written() {
+    let mut s = sim();
+    let sid = s.conversation("c1", "alpha");
+    s.hear("c1", "are you there?");
+    let (turn, _) = s.start(&sid);
+    message(&mut s, &sid, &turn, 0, "I am here.");
+    assert_eq!(seen(&mut s), ["I am here."]);
+    message(&mut s, &sid, &turn, 1, "It is noon.");
+    assert_eq!(seen(&mut s), ["It is noon."]);
+    s.outcome(&sid, &turn, completed(&["I am here.", "It is noon."]));
+    assert!(seen(&mut s).is_empty());
+}
+
+/// #2189: what was heard of an answer is told also to a goal that goes on, which
+/// reads no message.
+#[test]
+fn a_goal_that_goes_on_reads_what_was_heard() {
+    let mut s = sim();
+    let sid = s.conversation("c1", "alpha");
+    let heard = s.hear("c1", "are you there?");
+    s.serve(&sid, "I am here.");
+    let t = s.t();
+    (s.core)
+        .set_goal(t, &c("c1"), "ship it".into(), human())
+        .unwrap();
+    s.drain();
+    if let Some(turn) = s.take_core_continuation(&sid) {
+        s.complete(&sid, &turn, "a step");
+    }
+    let answer = (s.core.deliveries().find(|d| d.covers.contains(&heard))).unwrap();
+    let (answer, t) = (answer.id.clone(), s.t());
+    assert!(
+        s.core
+            .said_aloud(t, &answer, AloudOutcome::NotSpoken)
+            .unwrap()
+    );
+    s.drain();
+    let ask = AdapterEvent::ContinuationRequest {
+        request: RequestId::new("r"),
+        goal_revision: s.obs().goals[0].revision,
+    };
+    s.event(&sid, ask);
+    let given = s.take_request(&sid, |r| matches!(r, Request::Continuation { .. }));
+    let Some(Request::Continuation {
+        decision: ContinuationDecision::Continue { note, .. },
+        ..
+    }) = given
+    else {
+        panic!("{given:?}");
+    };
+    assert!(note.is_some_and(|n| n.contains("\"I am here.\": not said")));
 }

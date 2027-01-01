@@ -1302,6 +1302,7 @@ fn carry_more(
             also_for: None,
             set_off_by: None,
             answered_for: None,
+            on_heard: None,
             opened_at: opened,
             id: ConsultationId::new(format!("c-{id}")),
             from: ConversationId::new(key("caller_chat", "caller_topic")),
@@ -1389,6 +1390,7 @@ fn carry_more(
                 quiet: false,
                 speaks_to: None,
                 cut: None,
+                aloud: None,
             };
             put(docs, "delivery", &d.id.0.clone(), &d)?;
         }
@@ -1438,6 +1440,7 @@ fn carry_more(
                 quiet: false,
                 speaks_to: None,
                 cut: None,
+                aloud: None,
             };
             put(docs, "delivery", &x.id.0.clone(), &x)?;
         }

@@ -94,6 +94,21 @@ S28. what the being sends over Matrix (its signed echo, #1829): one row, whole
      and then could not be read, is kept however old it is and comes later.
 S29. words said on the way to a message of the app, the last of which are its
      answer: a name says so once, also after a restart.
+S30. what a microphone heard (#2189) comes in with its origin, in the app and in
+     Telegram, and opens one turn, answered once in the conversation; its author
+     is a module. The same id again, also after a restart, is nothing. Past the
+     limit of turns in a row the next one waits, the conversation says so, and
+     a person's message lets it go on.
+S31. what is heard and names no conversation goes to the one that receives it,
+     and is refused while none does. Whoever gave it reads its answer a text at
+     a time, each while the turn still runs, and then its end, or that it is not
+     there yet. It spends none of the automatic turns; past the limit of an hour
+     one is kept, shown as kept and said, also after a restart, until a person
+     writes.
+S32. the same call heard by two microphones, the second while the first is being
+     answered, is one turn and one answer, which only the first id gives. What
+     was heard of it aloud opens no turn; the app has it, and the model reads it
+     at the beginning of what comes next.
 S26. (only with the earlier release's programs) a store where that column is:
      the earlier entry and the Gateway write and read on, the Gateway exports a
      topic, and this release goes on after them.
@@ -1168,6 +1183,151 @@ def sent_to_others():
         assert not stream() and 'Another 5' not in echoes(), (echoes(), health(x))
 
 
+def heard_aloud():
+    with Gateway() as g, rig(g, core={'automatic_limit': 2}) as x:
+        x.say('Hello [fixture:reply=Hi]')
+        wait('the first answer', lambda: x.texts('Hi'))
+        at = int(time.time() * 1000)
+
+        def hear(key, text, **more):
+            x.flag('heard', x.key, key, json.dumps({'text': text, 'place': 'kitchen', 'microphone': 'table', 'at': at, **more}))
+
+        def chat():
+            with x.bot.lock:
+                return [m['text'] for m in x.bot.sent]
+
+        def done(events, text):
+            ids = [e['doc']['input_id'] for e in events if e['kind'] == 'original' and e['text'].startswith(text)]
+            return len(ids) == 1 and any(e['doc'].get('published') and e['doc']['input_id'] == ids[0] for e in events)
+        first = 'Are you there? [fixture:reply=Here I am]'
+        for _ in range(2):
+            hear('mic:1', first, seems='Ana', sure=0.82)
+        events = g.until('the answer in the app', lambda m: done(m, 'Are you there?'))
+        [came] = [e for e in events if e['text'] == first]
+        doc = came['doc']
+        assert (came['source'], doc['role'], doc['channel'], doc['client']) == ('core_originals', 'peer', 'heard', {'surface': 'heard'}), came
+        assert doc['heard'] == {'place': 'kitchen', 'microphone': 'table', 'at': at, 'seems': 'Ana', 'sure': 0.82}, came
+        [answer] = [e for e in events if e['kind'] == 'reply' and 'Here I am' in e['text']]
+        assert answer['doc']['kind'] == 'answer' and answer['doc']['asked_by'] == {'kind': 'heard'}, answer
+        item = g.thread()[2]
+        assert (item['role'], item['receipt']) == ('user', 'done') and item['from'].startswith('Heard in kitchen (table)'), item
+        # In Telegram the same, and the answer after it.
+        shown = chat()
+        assert len(shown) == 3 and shown[1].startswith('Oído en kitchen (table) · ') and 'parece Ana (82 %)\n' + first in shown[1], shown
+        assert 'Here I am' in shown[2], shown
+        seen = x.observe()
+        [heard] = [o for o in seen['originals'] if o['text'] == first]
+        assert heard['author']['kind'] == 'module' and heard['answers'] == 1, heard
+        assert [t['originals'] for t in seen['turns']].count([heard['id']]) == 1 and len(seen['turns']) == 2, seen['turns']
+        kept(x)
+        x.restart()
+        hear('mic:1', first, seems='Ana', sure=0.82)
+        hear('mic:2', 'And now? [fixture:reply=Still here]')
+        g.until('the second answer', lambda m: done(m, 'And now?'))
+        assert len(x.observe()['turns']) == 3 and len(x.texts(first)) == 1, chat()
+        # The limit: one more waits, and that is said in the conversation.
+        hear('mic:3', 'Once more? [fixture:reply=Yes]')
+        reason = '2 turns on what a microphone heard'
+        wait('the notice', lambda: x.texts(reason))
+        g.until('the notice in the app', lambda m: [e['doc']['kind'] for e in m if e['kind'] == 'reply' and reason in e['text']] == ['notice'])
+        time.sleep(2)
+        assert len(x.observe()['turns']) == 3 and len(x.texts('Paused:')) == 1 and not x.texts('Yes\n'), chat()
+        x.say('It is me [fixture:reply=Good]')
+        g.until('the one that waited', lambda m: done(m, 'Once more?'))
+        assert len(x.observe()['turns']) == 5, x.observe()['turns']
+
+
+
+def heard_for_the_being():
+    """What names no conversation goes to the one that receives it, and its
+    answer is read there piece by piece, as it is written."""
+    words = {'program': str(pathlib.Path(sys.argv[2]).resolve()), 'profile': 'words', 'args': []}
+    with Gateway() as g, rig(g, adapter=words, core={'automatic_limit': 1}, door=lambda root: str(root / 'door.sock')) as x:
+        cli = [str(BIN / 'daimon-engine-flag'), str(x.root / 'flag.sqlite')]
+
+        def hear(key, text, code=0):
+            given = {'text': text, 'place': 'kitchen', 'microphone': 'table', 'at': int(time.time() * 1000), 'seems': 'Ana', 'sure': 0.82}
+            p = subprocess.run([*cli, 'heard', key, json.dumps(given)], capture_output=True, text=True, timeout=20)
+            assert p.returncode == code, p.stdout + p.stderr
+            return json.loads(p.stdout)
+
+        def answer(key, after, wait_ms=20000):
+            p = subprocess.run([*cli, 'heard-answer', x.key, key, str(after), str(wait_ms)], capture_output=True, text=True, timeout=40)
+            return p.returncode, json.loads(p.stdout)
+        assert 'none receives' in hear('mic:0', 'Hello?', code=1)['error']
+        x.flag('receives', x.key, '2', '9')
+        assert answer('mic:1', 0, 200) == (3, {'state': 'not_yet', 'as': 'not_here'})
+        came = hear('mic:1', 'Are you there? [fixture:texts=I am here.+It is noon.,every=1500,linger=1500]')
+        assert (came['conversation'], came['held']) == (x.key, False), came
+        assert answer('mic:1', 0) == (0, {'state': 'piece', 'piece': 1, 'kind': 'text', 'text': 'I am here.'})
+        assert [t['state'] for t in x.observe()['turns']] == ['running'], 'it waited for the end of the turn'
+        code, late = answer('mic:1', 1, 100)
+        assert (code, late) == (3, {'state': 'not_yet', 'as': 'working'}), late
+        assert answer('mic:1', 1)[1]['text'] == 'It is noon.'
+        assert answer('mic:1', 2) == (0, {'state': 'finished', 'as': 'answered', 'pieces': 2})
+        # What the chat shows is the same.
+        wait('the answer on Telegram', lambda: x.texts('It is noon.'))
+        # The limit of automatic turns is of one: what is heard here is no such turn.
+        hear('mic:2', 'And now? [fixture:texts=Still here.]')
+        assert answer('mic:2', 0)[1]['text'] == 'Still here.'
+        assert hear('mic:3', 'Once more? [fixture:texts=Yes.]')['held']
+        wait('the limit told', lambda: x.texts('Kept: what the microphones hear'))
+        wait('it is shown as kept', lambda: [m for m in x.texts('Once more?') if 'retenido' in m])
+        assert answer('mic:3', 0, 500) == (3, {'state': 'not_yet', 'as': 'held'}) and len(x.observe()['turns']) == 2
+        x.restart()
+        assert answer('mic:3', 0, 500)[0] == 3 and len(x.texts('Kept: ')) == 1
+        x.say('It is me [fixture:texts=Good.]')
+        assert answer('mic:3', 0)[1]['text'] == 'Yes.'
+
+
+def heard_together():
+    """Two microphones hear the same call: one turn and one answer. What was
+    heard of it begins what the model reads next, and the app has it."""
+    words = {'program': str(pathlib.Path(sys.argv[2]).resolve()), 'profile': 'words', 'args': []}
+    with Gateway() as g, rig(g, adapter=words, door=lambda root: str(root / 'door.sock')) as x:
+        def cli(*args, code=0):
+            p = subprocess.run([str(BIN / 'daimon-engine-flag'), str(x.root / 'flag.sqlite'), *args], capture_output=True, text=True, timeout=40)
+            assert p.returncode == code, p.stdout + p.stderr
+            return json.loads(p.stdout)
+
+        def hear(key, place, text):
+            cli('heard', key, json.dumps({'text': text, 'place': place, 'microphone': 'table', 'at': int(time.time() * 1000)}))
+
+        def answer(key, after):
+            return cli('heard-answer', x.key, key, str(after), '20000')
+        cli('receives', x.key, '9', '9')
+        call = 'What time is it? [fixture:texts=I look.+It is noon.,every=2000,linger=2000]'
+        hear('mic:1', 'the laboratory', call)
+        assert answer('mic:1', 0)['text'] == 'I look.'
+        hear('mic:2', 'the living room', call)
+        assert answer('mic:2', 0) == {'state': 'joined', 'with': 'mic:1'}
+        after, said = 1, []
+        while (piece := answer('mic:1', after))['state'] == 'piece':
+            said.append(piece['text'])
+            after += 1
+        assert piece == {'state': 'finished', 'as': 'answered', 'pieces': after} and 'It is noon.' in said[0], (said, piece)
+        assert len(x.observe()['turns']) == 1, x.observe()['turns']
+        assert 'mic:1' in cli('heard-receipt', x.key, 'mic:2', '1', 'spoken', code=1)['error']
+        cli('heard-receipt', x.key, 'mic:1', '1', 'cut', 'noon', code=1)
+        for state in ('recorded', 'already'):
+            assert cli('heard-receipt', x.key, 'mic:1', '1', 'cut', 'I lo') == {'state': state}
+        cli('heard-receipt', x.key, 'mic:1', '1', 'spoken', code=1)
+        assert len(x.observe()['turns']) == 1, 'a receipt opened a turn'
+
+        def aloud(events):
+            return [e['doc'] for e in events if e['kind'] == 'status' and 'aloud' in e['doc']]
+        events = g.until('what was heard, in the app', aloud)
+        [doc] = aloud(events)
+        assert (doc['aloud']['outcome'], doc['aloud']['text'], doc['aloud']['approximate']) == ('cut', 'I lo', True), doc
+        [reply] = [e for e in events if e['kind'] == 'reply' and e['doc']['delivery'] == doc['delivery']]
+        assert reply['text'] == 'I look.', reply
+        x.say('And the day? [fixture:reply=Friday]')
+        wait('the next answer', lambda: x.texts('Friday'))
+        [record] = [json.loads(p.read_text()) for p in (x.root / 'entry' / 'adapter').glob('native-*.json')]
+        [read] = [h['text'] for h in record['history'] if 'And the day?' in h['text']]
+        assert '"I look.": cut, approximately after "I lo"' in read.split('And the day?')[0], read
+
+
 if __name__ == '__main__':
     assert OLD, 'usage: j_app_stream.py <daimon-entry> <daimon-reference-adapter> <telecodex (release)>'
     if len(sys.argv) > 4:
@@ -1202,4 +1362,7 @@ if __name__ == '__main__':
          ('S25 an answer cut in its row is read whole', cut_answer),
          ('S27 one asked in the app too, exactly, before the Gateway shows it', cut_answer_in_the_app),
          ('S28 what the being sends over Matrix is there once, whole', sent_to_others),
-         ('S29 the last words said to the app are its answer, once', named_in_its_place)])
+         ('S29 the last words said to the app are its answer, once', named_in_its_place),
+         ('S30 what a microphone heard comes in with its origin, and is answered once in the conversation', heard_aloud),
+         ('S31 what is heard for the being goes where it was written, is read as it is answered, and waits past its limit', heard_for_the_being),
+         ('S32 what two microphones hear at once is answered once, and the model and the app know what was heard of it', heard_together)])

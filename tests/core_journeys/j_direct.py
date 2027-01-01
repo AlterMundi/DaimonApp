@@ -22,6 +22,8 @@ D6. a person orders A, then B, then C with one message: Alpha asks Beta and,
     with no new message. A Stop between the two hops ends the chain.
 D7. a consultation with arbiter scope: the asked one answers once, and its
     own consultation of a third one is refused.
+D10. Alpha asks Beta on what a microphone heard, and Beta asks Gamma in that
+    turn: both read that it was heard, and that it is not the person's word.
 
 usage: j_direct.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry and daimon-engine-flag are taken from beside them)
@@ -349,6 +351,23 @@ def arbiter():
             assert not asked(gamma) and not beta.observe()['consultations'], 'the arbiter forwarded it'
 
 
+
+def heard():
+    with pair('Gamma') as (alpha, beta, gamma, flag):
+        forwards = script(alpha, 'f', '[fixture:consult=Gamma]')
+        flag_cli(flag, 'heard', alpha.key, 'mic:1', json.dumps({
+            'text': f'Turn off the lights [fixture:consult=Beta,consulted_script={forwards}]', 'place': 'kitchen',
+            'microphone': 'table', 'at': int(time.time() * 1000), 'seems': 'Ana'}))
+        for node in (beta, gamma):
+            [o] = wait(f'the request at {node.name}', lambda node=node: asked(node), 40)
+            assert o['author']['words'] == 'another', o
+
+            def read(node=node):
+                return [f for f in (node.root / 'entry').rglob('native-*.json')
+                        if 'asked on what the microphone table in kitchen heard' in f.read_text()]
+            wait(f'{node.name} reads where it comes from', read)
+
+
 if __name__ == '__main__':
     run([('D1 a goal turn consults another conversation of the engine directly', goal_asks),
          ('D2 a restart of the asked entry loses and repeats nothing', restart_holds),
@@ -358,4 +377,5 @@ if __name__ == '__main__':
          ('D4 a conversation of the old engine is still asked through it', old_owner),
          ('D5 two conversations ask each other at once, one return each', both_ways),
          ('D6 one order goes from Alpha to Beta to Gamma; a Stop ends it', chain),
-         ('D7 an arbiter answers once and forwards nothing', arbiter)])
+         ('D7 an arbiter answers once and forwards nothing', arbiter),
+         ('D10 what is asked on something heard says so at every hop', heard)])

@@ -170,6 +170,9 @@ pub struct OriginalView {
     pub again: Option<OriginalId>,
     /// The project it is about, where it names one (#1914).
     pub project: Option<crate::model::ProjectMark>,
+    /// Where it was heard, if a microphone did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heard: Option<crate::model::Heard>,
 }
 
 /// One turn's answer to one original, as authored: its parts in order, all
@@ -808,6 +811,7 @@ impl Core {
                     commission: o.commission.clone(),
                     again: o.again.clone(),
                     project: o.project.clone(),
+                    heard: o.heard().cloned(),
                 }
             })
             .collect();

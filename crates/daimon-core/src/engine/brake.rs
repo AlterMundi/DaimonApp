@@ -7,6 +7,13 @@
 //! goal a human set. The pause has its reason stored and shown, and nothing
 //! queued is dropped.
 //!
+//! A turn on what a microphone heard counts too: the answer may come out of a
+//! loudspeaker that the same microphone hears. Past the bound the next ones
+//! wait, and the conversation says so, until a person writes. In the one
+//! conversation that receives what comes for the being, made to speak with it,
+//! they are not counted here ([`counts`]) but by the hour and the day, at the
+//! door where they come in.
+//!
 //! A conversation whose automatic turns fail in a row is held too (#1833),
 //! or each would spend on the same failure. Then what
 //! comes by itself waits (its goal, a module's rounds and events, returns, the
@@ -73,6 +80,17 @@ pub(crate) enum HoldChange {
     Ends(LoopPause),
 }
 
+/// Whether a turn on it counts as an automatic one: what was heard does, but
+/// what its door counted against the cap of the conversation made for it.
+fn counts(o: &Original) -> bool {
+    o.heard().is_some_and(|heard| heard.cap.is_none())
+}
+
+/// Whether it was heard past that cap.
+fn past_cap(o: &Original) -> bool {
+    o.heard().is_some_and(|heard| heard.past().is_some())
+}
+
 impl Core {
     /// Something from outside arrived: a human, a module's event, a writer
     /// in the native session. The count starts again and a pause is lifted.
@@ -86,9 +104,11 @@ impl Core {
             return;
         }
         // Only a person ends the pause of a goal whose turns are cut: what
-        // comes by itself would send it into the same cut again.
+        // comes by itself would send it into the same cut again. Nor does it
+        // say that what was heard is not the daimon's own voice.
         let person = matches!(author, Author::Human { .. } | Author::ExternalWriter { .. });
-        if !person && self.cuts_hold(conversation) {
+        let heard = (self.counted(conversation)).is_some_and(|c| self.heard_spent(&c).is_some());
+        if !person && (heard || self.cuts_hold(conversation)) {
             return;
         }
         let automatic = if person {
@@ -113,7 +133,8 @@ impl Core {
         &counted.unwrap_or(conv).automatic
     }
 
-    /// A count that starts again and keeps what the failed turns left.
+    /// A count that starts again and keeps what the failed turns left, and the
+    /// turns on what was heard.
     fn with_failures(&self, conversation: &ConversationId, automatic: Automatic) -> Automatic {
         let Some(c) = self.counted(conversation) else {
             return automatic;
@@ -122,6 +143,8 @@ impl Core {
             failures: c.automatic.failures.clone(),
             failing: c.automatic.failing.clone(),
             cuts: c.automatic.cuts,
+            heard: c.automatic.heard,
+            heard_past: c.automatic.heard_past,
             ..automatic
         }
     }
@@ -606,10 +629,68 @@ impl Core {
             .unwrap_or(self.config.automatic_limit)
     }
 
-    /// The conversation consulted on its own up to the bound: its returns
-    /// wait in the queue.
+    /// The conversation consulted on its own, or heard, up to the bound: its
+    /// returns wait in the queue.
     pub(crate) fn chain_spent(&self, conv: &Conversation) -> bool {
         self.count_of(conv).consult_rounds >= self.automatic_limit(conv)
+            || self.heard_spent(conv).is_some()
+    }
+
+    /// Counts a turn on what was heard, or what was heard that joins one: its
+    /// answer is said aloud all the same.
+    pub(crate) fn count_heard(&mut self, conversation: &ConversationId, batch: &[OriginalId]) {
+        let originals = batch.iter().filter_map(|o| self.state.originals.get(o));
+        if originals.filter(|o| counts(o)).count() > 0
+            && let Some(mut c) = self.counted(conversation)
+        {
+            c.automatic.heard += 1;
+            self.put_conversation(c);
+        }
+    }
+
+    /// The turns on what was heard reached the bound, as the reason of the
+    /// pause.
+    fn heard_spent(&self, conv: &Conversation) -> Option<String> {
+        let limit = self.automatic_limit(conv).max(1);
+        (self.count_of(conv).heard >= limit).then(|| {
+            format!("{limit} turns on what a microphone heard, with no message of a person")
+        })
+    }
+
+    /// Whether a chain that fed itself up to the bound keeps this original in
+    /// the queue. What was heard waits only for its own.
+    pub(crate) fn chain_keeps(&self, conv: &Conversation, o: &Original) -> bool {
+        waits_on_brake(o) && self.chain_spent(conv)
+            || counts(o) && self.heard_spent(conv).is_some()
+            || past_cap(o) && self.count_of(conv).heard_past
+    }
+
+    /// Something heard came in: past its cap it is kept, which the conversation
+    /// says once; within it there is room again, also for what was kept.
+    pub(crate) fn heard_came(&mut self, id: &OriginalId) {
+        let Some(o) = self.state.originals.get(id) else {
+            return;
+        };
+        let (Some(cap), Some(mut c)) =
+            (o.heard().and_then(|h| h.cap), self.counted(&o.conversation))
+        else {
+            return;
+        };
+        if c.automatic.heard_past == cap.past {
+            return;
+        }
+        c.automatic.heard_past = cap.past;
+        let conversation = c.id.clone();
+        self.put_conversation(c);
+        if cap.past {
+            self.notice_topic(
+                &conversation,
+                format!(
+                    "Kept: what the microphones hear reached its limit of {} in an hour and {} in a day. What comes past it stays here with no answer until a person writes here, or until something is heard once there is room again.",
+                    cap.hour, cap.day
+                ),
+            );
+        }
     }
 
     /// The last continuation was granted a moment ago: it did not wait, and
@@ -644,6 +725,9 @@ impl Core {
         let (a, config) = (self.count_of(conv), &self.config);
         let automatic = self.automatic_limit(conv);
         // Before the others: less lifts it.
+        if let Some(heard) = self.heard_spent(conv) {
+            return Some(heard);
+        }
         if self.chain_spent(conv) {
             return Some(format!(
                 "{automatic} rounds of requests to other conversations, with nothing new from outside"
@@ -688,7 +772,7 @@ impl Core {
             }
         } else if count.failing.is_some() {
             "It is also held for failed turns: a person's message here or their decision on its goal (/goal resume) lifts both; goal_resume lifts neither."
-        } else if self.cuts_hold(&conv.id) {
+        } else if self.cuts_hold(&conv.id) || self.heard_spent(conv).is_some() {
             "It goes on after a person's message here or their decision on its goal (/goal resume); nothing else lifts it."
         } else if self.chain_spent(conv) {
             "It goes on after a person's message here, their decision on its goal (/goal resume) or a module's new event; neither goal_resume nor the answers of other conversations lift it."
@@ -732,7 +816,8 @@ impl Core {
         let Some(conv) = self.state.conversations.get(conversation) else {
             return;
         };
-        if let Some(reason) = self.stalled(conv) {
+        let heard = self.heard_spent(conv).is_some();
+        if let Some(reason) = self.stalled(conv).filter(|_| !heard) {
             self.pause_loop(conversation, &reason, true);
         } else if let Some(reason) = self.spent(conv) {
             self.pause_loop(conversation, &reason, false);
@@ -740,13 +825,18 @@ impl Core {
     }
 
     /// Records the pause and its reason, once, and shows it at the
-    /// conversation's home. The goal keeps its status.
+    /// conversation's home. The goal keeps its status. What was heard is
+    /// answered in a conversation paused for anything else, so that it is not
+    /// any more is said there too.
     fn pause_loop(&mut self, conversation: &ConversationId, reason: &str, stalled: bool) {
         let Some(mut c) = self.counted(conversation) else {
             return;
         };
         let conversation = &c.id.clone();
-        if c.automatic.paused.is_some() {
+        let heard = self.heard_spent(&c);
+        if (c.automatic.paused.as_ref())
+            .is_some_and(|p| p.reason == reason || heard.as_deref() != Some(reason))
+        {
             return;
         }
         c.automatic.paused = Some(LoopPause {

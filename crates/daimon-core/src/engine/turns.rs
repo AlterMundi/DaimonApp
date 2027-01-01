@@ -667,7 +667,10 @@ impl Core {
             self.force_phase(&oid, Phase::Queued);
             return;
         }
-        // Incorporated.
+        // Incorporated. What was heard and joins a turn counts as one with its own.
+        if via == AttemptVia::Steer {
+            self.count_heard(&turn.conversation, std::slice::from_ref(&oid));
+        }
         if o.receipts.incorporation.is_none() {
             o.receipts.incorporation = Some(self.now);
         }

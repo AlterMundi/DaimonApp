@@ -50,33 +50,6 @@ async fn a_message_from_the_app_begins_the_move_of_its_topic() {
     assert_eq!(item.payload["return"]["conversation"], "100:7");
 }
 
-/// What selects the topic in the app, as its page names it.
-fn selected(app: &App, k: SessionKey) -> Value {
-    let store = &app.shared.store;
-    let all = store.conversation_workspace_destinations(100, A).unwrap();
-    let key = key(k);
-    let items = all["items"].as_array().unwrap();
-    let one = items.iter().find(|v| v["audio_key"] == key.as_str());
-    one.unwrap_or_else(|| panic!("{all}"))["destination"].clone()
-}
-
-/// A message for the conversation that they chose in the app, given to it and not
-/// handed over yet.
-fn given_to(app: &App, k: SessionKey, text: &str) -> String {
-    let store = &app.shared.store;
-    let profile = routing::profile(&app.shared).unwrap();
-    let to = serde_json::from_value(selected(app, k)).unwrap();
-    let id = uuid::Uuid::now_v7().to_string();
-    let binding = page_binding(app).as_str().unwrap().to_owned();
-    store
-        .conversation_input_capture_reply(100, A, &binding, &id, text, Some(to))
-        .unwrap();
-    match store.conversation_route(100, &id, &profile, None).unwrap() {
-        Some(crate::store::ConversationRouteAction::Worker(i, _)) => i.id,
-        _ => panic!("{text} was not given to it"),
-    }
-}
-
 /// A move is no change of what they chose: the message that begins it is handed
 /// over once, and so is one that waited while it was done.
 #[tokio::test]

@@ -129,7 +129,8 @@ impl Core {
             .state
             .originals
             .values()
-            .filter(|o| &o.conversation == conv && o.author.is_human())
+            .filter(|o| &o.conversation == conv)
+            .filter(|o| o.author.is_human() || o.heard().is_some())
             // What has not reached the harness yet comes as an input, the
             // current turn's among it: it is not repeated here.
             .filter(|o| {
@@ -757,9 +758,10 @@ fn render(
             for o in &x.humans {
                 let _ = writeln!(
                     s,
-                    "- {} {} wrote: {}",
+                    "- {} {}{}: {}",
                     when(o.receipts.reception),
                     who(o),
+                    if o.heard().is_some() { "" } else { " wrote" },
                     indent(&trim(&o.text, HUMAN_CHARS))
                 );
             }
@@ -799,8 +801,12 @@ pub(super) fn when(t: Timestamp) -> String {
 }
 
 /// Who wrote it, as the record tells it: a member of the tribe is never the
-/// paired human, whatever identifier an earlier entry kept.
+/// paired human, whatever identifier an earlier entry kept, and neither is
+/// somebody that a microphone heard.
 fn who(o: &Original) -> String {
+    if let Some(heard) = o.heard() {
+        return heard.told();
+    }
     if o.tribe_member() {
         return "a member of the tribe (who is not recorded; not your paired human)".into();
     }
@@ -809,7 +815,10 @@ fn who(o: &Original) -> String {
             Some(by) => format!("human:{id}, forwarding a message of {by}"),
             None => format!("human:{id}"),
         },
-        other => format!("{other:?}"),
+        other => match o.asked_on() {
+            Some(heard) => format!("{other:?}, {}", heard.behind()),
+            None => format!("{other:?}"),
+        },
     }
 }
 

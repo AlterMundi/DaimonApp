@@ -2,6 +2,7 @@
 //! order, and how one nobody takes ends.
 #![allow(clippy::unwrap_used)]
 
+use daimon_engine_flag::heard::Receives;
 use daimon_engine_flag::{
     COMMAND_WAIT_MS, CommandAdmission, ConversationKey, Engine, EntryPoint, FlagStore, IngressKind,
     WriterEvidence,
@@ -313,4 +314,235 @@ fn a_sentence_for_the_app_is_handed_to_the_gateway_once() {
     assert_eq!(one["surface"], "web");
     assert_eq!(one["destination"], "100:1");
     assert_eq!(one["text"], "It could not open.");
+}
+
+/// What a microphone heard waits for the entry that serves the conversation, as
+/// an alert does, once for its id, and nothing out of bounds does (#2189).
+#[test]
+fn what_was_heard_is_journaled_once_and_within_bounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("flag.sqlite");
+    knows_heard(
+        &mut FlagStore::open(&path).unwrap(),
+        &ConversationKey::new("100:9"),
+    );
+    let given = |more: serde_json::Value| {
+        let mut all = json!({"text": "Are you there?", "place": "kitchen", "microphone": "table",
+            "at": 1_798_000_000_000_u64});
+        for (k, v) in more.as_object().unwrap() {
+            all[k] = v.clone();
+        }
+        all
+    };
+    let heard = |id: &str, given: &serde_json::Value| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_daimon-engine-flag"))
+            .arg(&path)
+            .args(["heard", "100:9", id, &given.to_string()])
+            .status()
+            .unwrap()
+            .success()
+    };
+    let whole = given(json!({"at": 1_767_225_600_000_u64, "seems": "Ana", "sure": 0.82}));
+    assert!(heard("mic:1", &whole) && heard("mic:1", &whole));
+    for wrong in [
+        json!({"text": " "}),
+        json!({"text": "x".repeat(4_001)}),
+        json!({"place": ""}),
+        json!({"microphone": "one\ntwo"}),
+        json!({"seems": "x".repeat(81)}),
+        json!({"at": 1_767_225_600}),
+        json!({"at": 9_999_999_999_999_u64}),
+        json!({"at": "now"}),
+        json!({"sure": 0.5}),
+        json!({"seems": "Ana", "sure": 1.1}),
+        json!({"author": "100"}),
+    ] {
+        let mut given = given(json!({"at": 1_767_225_600_000_u64}));
+        for (k, v) in wrong.as_object().unwrap() {
+            given[k] = v.clone();
+        }
+        assert!(!heard("mic:2", &given), "{wrong}");
+    }
+    let store = FlagStore::open(&path).unwrap();
+    let journal = store.journal(&ConversationKey::new("100:9")).unwrap();
+    assert_eq!(journal.len(), 1);
+    assert_eq!(
+        (journal[0].entry, journal[0].kind),
+        (EntryPoint::Alert, IngressKind::Return)
+    );
+    assert_eq!(
+        journal[0].payload,
+        json!({"module": "heard", "kind": "heard", "dedup": "mic:1", "text": "Are you there?",
+            "heard": {"place": "kitchen", "microphone": "table", "at": 1_767_225_600_000_u64,
+                "seems": "Ana", "sure": 0.82}})
+    );
+}
+
+fn heard(id: &str) -> serde_json::Value {
+    json!({"module": "heard", "kind": "heard", "dedup": id, "text": "Are you there?",
+        "heard": {"place": "kitchen", "microphone": "table", "at": 1}})
+}
+
+/// Its entry is of this release, and says so as it starts.
+fn knows_heard(s: &mut FlagStore, key: &ConversationKey) {
+    s.assign(key, Engine::New, 0).unwrap();
+    s.put_back(key, daimon_engine_flag::READS_HEARD).unwrap();
+}
+
+/// #2189: what names no conversation goes to the one that receives it, never to
+/// a guess; only there the door counts it, by the hour and the day, and what is
+/// past that is kept and takes no room.
+#[test]
+fn what_is_heard_for_the_being_goes_where_it_was_written_and_is_counted_there() {
+    const HOUR: u64 = 3_600_000;
+    let mut s = FlagStore::memory().unwrap();
+    assert_eq!(s.journal_heard(None, heard("m:0"), 1).unwrap(), None);
+    assert_eq!(s.receives().unwrap(), None);
+    let receives = Receives {
+        conversation: key(),
+        hour: 2,
+        day: 3,
+    };
+    s.set_receives(&receives).unwrap();
+    assert_eq!(s.receives().unwrap(), Some(receives));
+    knows_heard(&mut s, &key());
+    knows_heard(&mut s, &ConversationKey::new("100:9"));
+    let mut hear = |to: Option<&str>, id: &str, at: u64| {
+        let to = to.map(ConversationKey::new);
+        let taken = s.journal_heard(to, heard(id), at).unwrap().unwrap();
+        (taken.conversation.to_string(), taken.held)
+    };
+    let (here, t) = (key().to_string(), 100 * HOUR);
+    for (id, at, held) in [
+        ("m:1", t, false),
+        ("m:2", t + 1, false),
+        ("m:3", t + 2, true),
+        ("m:3", t + HOUR + 2, true),
+        ("m:4", t + HOUR + 3, false),
+        // The day, now.
+        ("m:5", t + 3 * HOUR, true),
+        ("m:6", t + 25 * HOUR, false),
+    ] {
+        assert_eq!(hear(None, id, at), (here.clone(), held), "{id} at {at}");
+    }
+    // Named, it is the same one and the same count.
+    assert_eq!(hear(Some("100:8"), "m:7", t + 25 * HOUR), (here, false));
+    assert!(hear(None, "m:8", t + 25 * HOUR).1);
+    // Another conversation counts none of it here: its turns do, in the core.
+    for n in 0..5 {
+        let id = format!("o:{n}");
+        assert_eq!(hear(Some("100:9"), &id, t), ("100:9".into(), false));
+    }
+    let cap = |key: &ConversationKey| {
+        let journal = s.journal(key).unwrap();
+        journal.last().unwrap().payload["heard"]["cap"].clone()
+    };
+    assert_eq!(cap(&key()), json!({"hour": 2, "day": 3, "past": true}));
+    assert_eq!(cap(&ConversationKey::new("100:9")), json!(null));
+}
+
+/// Nobody leaves the count by giving it by another way.
+#[test]
+fn what_was_heard_comes_in_only_where_it_is_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("flag.sqlite");
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_daimon-engine-flag"))
+            .arg(&path)
+            .args(args)
+            .output()
+            .unwrap();
+        (out.status.code(), String::from_utf8(out.stdout).unwrap())
+    };
+    let given = json!({"text": "Are you there?", "place": "kitchen", "microphone": "table",
+        "at": 1_767_225_600_000_u64})
+    .to_string();
+    let (code, said) = run(&["heard", "mic:1", &given]);
+    assert_eq!(code, Some(1));
+    assert!(
+        said.contains("none receives what comes for the being"),
+        "{said}"
+    );
+    assert_eq!(run(&["receives"]), (Some(0), "null\n".into()));
+    assert_eq!(run(&["receives", "100:8", "0", "5"]).0, Some(1));
+    assert_eq!(run(&["receives", "100:8", "1", "5"]).0, Some(0));
+    // No entry that knows it served there yet.
+    let (code, said) = run(&["heard", "mic:1", &given]);
+    assert_eq!(code, Some(1));
+    assert!(said.contains("nothing was written"), "{said}");
+    knows_heard(&mut FlagStore::open(&path).unwrap(), &key());
+    let (code, said) = run(&["heard", "mic:1", &given]);
+    let said: serde_json::Value = serde_json::from_str(&said).unwrap();
+    assert_eq!(code, Some(0));
+    assert_eq!(
+        (&said["conversation"], &said["held"]),
+        (&json!("100:8"), &json!(false))
+    );
+    let forged = heard("mic:2").to_string();
+    let admit = ["admit", "100:8", "old", "alert", "return", "mic:2", &forged];
+    assert_eq!(run(&admit).0, Some(1));
+    let asks = ["heard-answer", "100:8", "mic:1", "0", "10"];
+    assert_eq!(run(&asks).0, Some(1), "no entry serves it");
+}
+
+/// An entry asks many times a second whether anything waits. When nothing does
+/// it takes no turn of the one writer of the store that the whole host shares.
+#[test]
+fn an_idle_look_at_the_journal_waits_for_no_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("flag.sqlite");
+    let mut s = FlagStore::open(&path).unwrap();
+    s.assign(&key(), Engine::New, 1).unwrap();
+    let writer = rusqlite::Connection::open(&path).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let start = std::time::Instant::now();
+    assert!(taken(&mut s, 2, 50).is_empty());
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    writer.execute_batch("COMMIT").unwrap();
+    message(&mut s, "m1", 3);
+    assert_eq!(taken(&mut s, 4, 50), ["m1"]);
+}
+
+/// A release that does not know what is heard is given none of it, finds none of
+/// it in the journal, and what waited is there again, as it was and taken once,
+/// for the one that does.
+#[test]
+fn what_was_heard_waits_apart_while_an_earlier_release_serves() {
+    let mut s = FlagStore::memory().unwrap();
+    s.assign(&key(), Engine::New, 0).unwrap();
+    let here = || Some(key());
+    let no = s.journal_heard(here(), heard("m:0"), 1).unwrap_err();
+    assert!(no.to_string().contains("knows what is `heard`"), "{no}");
+    let now = daimon_engine_flag::READS_HEARD;
+    assert_eq!(s.put_back(&key(), now).unwrap(), 0);
+    // One that the engine took and did not apply yet, and one that it did not take.
+    s.journal_heard(here(), heard("m:1"), 1).unwrap();
+    s.claim_conversation(Engine::New, &key(), 2, 9).unwrap();
+    s.journal_heard(here(), heard("m:2"), 3).unwrap();
+    let whole = s.journal(&key()).unwrap();
+    assert_eq!(s.set_aside(&key(), now - 1).unwrap(), 2);
+    assert_eq!(s.set_aside(&key(), now - 1).unwrap(), 0, "twice is as once");
+    assert!(s.journal(&key()).unwrap().is_empty());
+    assert!(s.journal_heard(here(), heard("m:3"), 4).is_err());
+    // The earlier one goes on: what comes later takes a later place.
+    let other = json!({"kind": "alert", "module": "m", "text": "t", "dedup": "a"});
+    let (door, kind) = (EntryPoint::Alert, IngressKind::Return);
+    s.journal_for_owner(&key(), door, kind, "a", &other, 5)
+        .unwrap();
+    let took = s.claim_conversation(Engine::New, &key(), 6, 9).unwrap();
+    assert_eq!(took.len(), 1);
+    s.ack(Engine::New, took[0].seq).unwrap();
+    assert_eq!(s.put_back(&key(), now).unwrap(), 2);
+    assert_eq!(s.put_back(&key(), now).unwrap(), 0);
+    assert_eq!(s.journal(&key()).unwrap()[..2], whole[..]);
+    let waits = s.unapplied_conversation(Engine::New, &key()).unwrap();
+    assert_eq!(
+        waits, whole,
+        "behind what was taken since, it is still taken"
+    );
+    for e in waits {
+        s.ack(Engine::New, e.seq).unwrap();
+    }
+    assert!(!s.waits(&key(), Engine::New).unwrap());
+    assert!(s.journal_heard(here(), heard("m:3"), 7).is_ok());
 }
