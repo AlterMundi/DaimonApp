@@ -2108,8 +2108,9 @@ impl FlagStore {
         held_in(&self.conn, human)
     }
 
-    /// Does `work` if nothing can wake the conversation, and says `None` if
-    /// something can or somebody still waits for it: the old engine keeps it,
+    /// Does `work` if nothing waits for the conversation, and says `None` if
+    /// something does, or can still wake it in the old engine: the new engine
+    /// keeps it, or the old one where it sleeps,
     /// nobody moves it or is writing what came for it, nothing that was written
     /// to it waits, nor a Stop that nobody took or that settles, and nothing
     /// that was asked of it is open, also what has no number of its asker, as
@@ -2122,11 +2123,11 @@ impl FlagStore {
         work: impl FnOnce() -> T,
     ) -> Result<Option<T>, FlagError> {
         let tx = self.tx()?;
-        let sleeps = owner_in(&tx, key)?.kept_by() == Engine::Old
-            && handover_of(&tx, key)?.is_none()
+        let keeps = owner_in(&tx, key)?.kept_by();
+        let sleeps = handover_of(&tx, key)?.is_none()
             && pending_direct(&tx, key)? == 0
             && !crate::intent::stop_open(&tx, key)?
-            && waiting_on(&tx, Engine::Old, key)?.is_empty()
+            && waiting_on(&tx, keeps, key)?.is_empty()
             && !crate::obligation::commissioned(&tx, key)?
             && !held_in(&tx, human)?.iter().any(|h| h.conversation == *key);
         // Nothing was written: the end of the transaction only lets the others in.

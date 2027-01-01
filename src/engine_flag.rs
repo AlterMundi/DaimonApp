@@ -779,8 +779,8 @@ impl EngineFlag {
         Ok(self.with(|s| s.held(human))?.unwrap_or_default())
     }
 
-    /// Does `work` on a conversation that sleeps with this engine switched off,
-    /// while nothing can come in for it ([`FlagStore::while_it_sleeps`]). It
+    /// Does `work` on a conversation that moved or sleeps with this engine switched
+    /// off, while nothing can come in for it ([`FlagStore::while_it_sleeps`]). It
     /// refuses one that something may still wake. Whoever calls it may have the
     /// Gateway's store, and `work` asks nothing of the flag.
     pub(crate) fn while_asleep<R>(
@@ -795,7 +795,7 @@ impl EngineFlag {
             None
         };
         done.flatten().context(
-            "Unsettled work is closed only in a topic that sleeps with the old engine switched off, that is not being moved and where nothing waits: no message, no commission and no Stop",
+            "Unsettled work is closed only with the old engine switched off, in a topic that moved or sleeps, that is not being moved and where nothing waits: no message, no commission and no Stop",
         )?
     }
 
