@@ -2042,6 +2042,8 @@ def app_files(x):
     wait('the model read the points', lambda: x.harness_read('selected-view-8.png: x=37'), 60)
     assert x.harness_read('selected-view-8.png: x=37') == 1, 'the model did not read the points'
     wait('the answer in the app', lambda: app.conversation('I looked at them'), 60)
+    # The bot writes only so many a minute, and a copy waits for its room.
+    wait('both in Telegram', lambda: len(x.posts('I looked at them')) >= 2, 90)
     time.sleep(2)
     counts = {'pictures_in_order': len(visual), 'files': 1, 'given_to_the_topic': len(x.originals(lambda o: 'Look at these' in o['text'])),
               'answers_in_the_app': len(app.conversation('I looked at them')), 'telegram_posts': len(x.posts('I looked at them')),

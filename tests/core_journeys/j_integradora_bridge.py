@@ -351,6 +351,7 @@ def app_submission(x):
     wait('the answer is shown in the app', shown, 60)
     receipts = wait('the Gateway receipt', lambda: [r for r in x.flag_rows(
         'SELECT id, destination, message, receipt FROM gateway_answers WHERE text LIKE ?', (f'%{answer}%',)) if r[3]])
+    wait('both in Telegram', lambda: len(x.posts(answer)) >= 2, 90)  # a copy waits for room in the bot's budget
     time.sleep(2)
     web = x.originals(lambda o: (o.get('dedup') or '') == f'web:{body["id"]}')
     counts = {'journal_items': len([e for e in x.journal('web') if e['dedup'] == f'web:{body["id"]}']),
@@ -544,6 +545,7 @@ def voice(x):
         page = j.read('presentation', 'list', '0', '0')['result']
         return [i for i in page['items'] if i['kind'] == 'integrator_answer' and answer in i.get('preview', '')]
     wait('the voice answer is shown in the app', shown, 90)
+    wait('both in Telegram', lambda: len(x.posts(answer)) >= 2, 90)  # a copy waits for room in the bot's budget
     time.sleep(2)
     items = [e for e in x.journal('web') if e['dedup'] == f'web:{ident}']
     originals = x.originals(lambda o: (o.get('dedup') or '') == f'web:{ident}')
