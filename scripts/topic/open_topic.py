@@ -635,6 +635,10 @@ class Host:
                 self.tell(at, record, 'failed')
                 return False
             if not (waits or record['tries'] or record['asked'] or record['state'] == 'open' or left(at)):
+                if record['state'] == 'opening':  # what came was withdrawn while it waited for room
+                    record.update(state='closed', said={}, why=None)
+                    record['alert'] = ended(record['alert'], 'Nothing waits for it any more. It opens when something comes.')
+                    self.sends(at, record)
                 return False
             if record['state'] in ('open', 'served'):  # it was up, and nobody stopped it here
                 record['fell'] = [*(t for t in record['fell'] if time.time() - t < DAY), int(time.time())]
