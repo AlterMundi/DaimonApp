@@ -16,6 +16,8 @@ import threading
 import time
 import unittest
 
+import jsonschema
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from dashboard.alerts import Client, Receiver, Sender, AlertsUnavailable
@@ -470,6 +472,83 @@ class Receiving(unittest.TestCase):
                 'problem_code': 'service_unavailable', 'summary': 'automatic attention could not be observed.',
                 'action': 'Inspect the Gateway heartbeat status, then resume it through the supported control.',
                 **changes}
+
+    def test_the_app_is_told_what_telegram_is_and_nothing_of_what_the_daimon_handles(self):
+        schema = json.loads((ROOT / 'dashboard/contracts/gateway-client-v1.json').read_text())
+        app = create_app(self.config, self.provider, lambda raw, bot: int(raw), alerts=self.receiver)
+        client = TestClient(app, base_url='https://example.test')
+        self.addCleanup(client.close)
+        def read(query=''):
+            response = client.get('/api/gateway/v1/alerts' + query)
+            self.assertEqual(response.status_code, 200, response.text)
+            value = response.json()
+            jsonschema.validate(value, {**schema, '$ref': '#/$defs/alerts'})
+            return value
+        self.assertEqual(client.get('/api/gateway/v1/alerts').status_code, 401)
+        session = client.post('/api/session', headers={'origin': 'https://example.test'}, json={'init_data': '100'})
+        client.headers['authorization'] = 'Bearer ' + session.json()['session_token']
+        # Before the first look nothing is said, neither that all is well.
+        self.assertEqual(read(), {'schema': 'daimon.gateway-alerts/v1', 'state': 'unknown',
+                                  'observed_at': None, 'alerts': []})
+        self.publish(self.attention_incident('quiet-1', severity='error', resource_ref='index', phase='index'))
+        self.publish(self.attention_incident('critical-1'))
+        self.receiver.tick()
+        value = read('?language=es-AR')
+        self.assertEqual(value['state'], 'known')
+        self.assertEqual(sorted(a['needs_you'] for a in value['alerts']), [False, True])
+        self.assertEqual({p['incident_id'] for p in self.sender.calls}, {'credit-1', 'critical-1'})
+        [credit] = [a for a in value['alerts'] if a['needs_you']]
+        words = load_notices('es').render(self.projection).split('\n')
+        self.assertEqual(['⚠️ ' + credit['title'], credit['meaning'], credit['next']], words)
+        self.assertEqual([read('?language=en')['alerts'][0]['id'], read()['alerts'][0]['id']], [value['alerts'][0]['id']] * 2)
+        self.assertNotEqual(read('?language=en')['alerts'][0]['title'], value['alerts'][0]['title'])
+        for private in ('fixture', 'credit-1', 'payment_required', self.projection['summary'], 'quiet'):
+            self.assertNotIn(private, json.dumps(value))
+        # It is not there any more once it ends.
+        self.publish({**self.projection, 'revision': 2, 'processing_state': 'resolved'})
+        self.receiver.tick()
+        self.assertEqual([a['needs_you'] for a in read()['alerts']], [False])
+        # A device is woken only when this changes; a page, each time that the receiver looked.
+        woken, seen = [], []
+        ends = [self.receiver.subscribe_person(lambda: woken.append(1)), self.receiver.subscribe(lambda: seen.append(1))]
+        self.receiver.tick()
+        self.publish(self.attention_incident('quiet-2', severity='error', resource_ref='index', phase='index'))
+        self.receiver.tick()
+        self.assertEqual((woken, seen), ([], [1, 1]))
+        self.publish(self.attention_incident('critical-1', revision=2, processing_state='resolved'))
+        self.receiver.tick()
+        self.assertEqual((woken, read()['alerts']), ([1], []))
+        for end in ends:
+            end()
+        self.publish(self.attention_incident('critical-2'))
+        self.receiver.tick()
+        self.assertEqual(woken, [1])
+        # An old look is not repeated as if it were now.
+        with self.receiver.lock:
+            self.receiver.view = {**self.receiver.view, 'observed_at': time.time() - 3600}
+        self.assertEqual((read()['state'], read()['alerts']), ('unknown', []))
+
+    def test_the_app_waits_the_same_grace_and_tells_one_stall_once(self):
+        now, channel = time.time(), ('^stuck-',)
+        self.receiver.notices = load_notices('es', channel)
+        def incident(name, ago, **changes):
+            projection = {**self.attention_incident(name, severity='error'), 'source_at': int(now - ago), **changes}
+            return {'projection': projection, 'deliveries': []}
+        def told(*incidents, truncated=False):
+            with self.receiver.lock:
+                self.receiver.view = {**self.receiver.view, 'state': 'available', 'observed_at': time.time(),
+                                      'incidents': list(incidents), 'truncated': truncated}
+            value = self.receiver.for_person()
+            return value['state'], [int(now) - a['since'] for a in value['alerts']]
+        self.receiver.grace = 180
+        paid = {'problem_code': 'payment_required'}
+        self.assertEqual(told(incident('credit-2', 60, **paid)), ('known', []))
+        self.assertEqual(told(incident('credit-2', 200, **paid)), ('known', [200]))
+        self.assertEqual(told(incident('stuck-1', 500)), ('known', []))
+        self.assertEqual(told(incident('stuck-2', 700), incident('stuck-1', 900), incident('credit-2', 200, **paid)),
+                         ('known', [900, 200]))
+        # None of the person's in a list that was cut is not none.
+        self.assertEqual(told(incident('quiet-1', 900), truncated=True), ('unknown', []))
 
     def deliveries_of(self, incident_id):
         return self.client.call('GET', f'/v1/incidents/fixture/{incident_id}', 'Incident')['deliveries']

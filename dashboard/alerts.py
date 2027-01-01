@@ -363,6 +363,8 @@ class Receiver:
         self.tick_lock = threading.Lock()
         self.thread = None
         self.listeners = set()
+        self.person_listeners = set()  # Devices: only what concerns the person, and only when it changed.
+        self.person_told = None
         self.view = {'state': 'checking', 'observed_at': None, 'incidents': [], 'observers': [],
                      'observer_state': 'unobserved', 'truncated': False, 'delivery_enabled': self.deliver}
 
@@ -421,9 +423,22 @@ class Receiver:
                 self.listeners.discard(listener)
         return unsubscribe
 
+    def subscribe_person(self, listener):
+        """As `subscribe`, for a device: it is woken only when `for_person` says something else."""
+        with self.lock:
+            self.person_listeners.add(listener)
+        def unsubscribe():
+            with self.lock:
+                self.person_listeners.discard(listener)
+        return unsubscribe
+
     def notify_views(self):
+        told = {key: value for key, value in self.for_person().items() if key != 'observed_at'}
         with self.lock:
             listeners = tuple(self.listeners)
+            if told != self.person_told:
+                self.person_told = told
+                listeners += tuple(self.person_listeners)
         for listener in listeners:
             try:
                 listener()
@@ -600,15 +615,53 @@ class Receiver:
                 # Possible work loss is never hidden, not even within the grace: the open
                 # notice is sent once and its wording carries the unconfirmed work.
         # The current severity decides, so a later escalation still reaches the human.
-        channel = self.notices.channel(current) and current['severity'] not in self.notices.human_severities
-        # What repairs itself within the bound is not told; a broken channel of the daimon's gets longer for it.
-        grace = max(self.grace, self.channel_grace) if channel else self.grace
-        waiting = current['processing_state'] == 'open' and now - delivery['created_at'] < grace
-        if waiting:
-            return 'wait'
-        if channel and self.channel_told(key, open_keys):
+        decision = self.concerns_human(current, delivery['created_at'], now)
+        if decision == 'send' and self.by_channel(current) and self.channel_told(key, open_keys):
             return 'wait'  # Told when that one ends and this one goes on.
-        return 'send' if self.notices.notify_human(current) else 'daimon_handles'
+        return decision
+
+    def by_channel(self, projection):
+        """Told only because what the daimon hears of incidents by is broken."""
+        return self.notices.channel(projection) and projection['severity'] not in self.notices.human_severities
+
+    def concerns_human(self, projection, opened, now):
+        """send, wait or daimon_handles: the one rule of what reaches the person, in Telegram and in their app."""
+        # What repairs itself within the bound is not told; a broken channel of the daimon's gets longer for it.
+        grace = max(self.grace, self.channel_grace) if self.by_channel(projection) else self.grace
+        if projection['processing_state'] == 'open' and now - opened < grace:
+            return 'wait'
+        return 'send' if self.notices.notify_human(projection) else 'daimon_handles'
+
+    def for_person(self, language=None):
+        """What is wrong now that concerns the person, in plain words. What the daimon handles is not in
+        it, nor how much that is. It is `unknown` when the last look is old or failed: nothing is then
+        said to be wrong, nor to be well."""
+        with self.lock:
+            view = self.view
+        now, notices, told, channel = time.time(), self.notices.in_language(language), [], False
+        known = view['state'] == 'available' and now - view['observed_at'] <= max(30, self.interval * 2)
+        for since, projection in sorted(((self.opened(row), row['projection']) for row in view['incidents']),
+                                        key=lambda row: row[0]) if known else ():
+            if self.concerns_human(projection, since, now) != 'send':
+                continue
+            if self.by_channel(projection):
+                if channel:
+                    continue  # One stall is told once: by the one that began first.
+                channel = True
+            name = '\0'.join((self.scope, projection['producer_id'], projection['incident_id']))
+            told.append({'id': hashlib.sha256(name.encode()).hexdigest()[:32], 'since': since,
+                         'needs_you': notices.owner(projection) == 'human', **notices.told(projection)})
+        # An open list that was cut may hold one of the person's: none found is not none.
+        if known and view['truncated'] and not told:
+            known = False
+        return {'schema': 'daimon.gateway-alerts/v1', 'state': 'known' if known else 'unknown',
+                'observed_at': view['observed_at'], 'alerts': told}
+
+    @staticmethod
+    def opened(incident):
+        """When this receiver was first given it; its source's own time where nothing is delivered."""
+        return min((row['created_at'] for row in incident['deliveries']
+                    if row['projection']['processing_state'] == 'open'), default=incident['projection']['source_at'])
 
     def channel_told(self, key, open_keys):
         """Another open incident of the same channel already reached the person: one stall is told once."""

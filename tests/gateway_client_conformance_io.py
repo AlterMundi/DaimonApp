@@ -310,7 +310,7 @@ def qualify(binary, checkout, rust):
         web('use', authorization=device['authorization'], csrf=device['csrf'])
         described = web('descriptor')['body']
         assert described['client'] == {'kind': 'device'} and set(described['operations']) == (
-            ORIGINAL_OPERATIONS | (APP_OPERATIONS - {'topic.list', 'request.decide'}) | {'stream.events', 'event.text'})
+            ORIGINAL_OPERATIONS | (APP_OPERATIONS - {'topic.list', 'request.decide', 'alert.list'}) | {'stream.events', 'event.text'})
         assert web('receipt', id=w['id'])['body']['text'] == w['text']
 
         # The Rust client with the same grant: what it reads is what the others wrote.
