@@ -707,15 +707,16 @@ only to a transcription session with no assistant response/tools. Existing mono
 the new capture retains that exact16kHz PCM as its canonical WAV original.
 Partials update the display only. Send commits the SAME transcription session;
 its completed receipt supplies canonical text without a file-ASR call. Cancel
-closes without work. Missing completion keeps audio held, without reconnect,
-audio replay or a provider fallback. Historical `mode="captions"` captures keep
+closes without work. Missing completion keeps audio held, without reconnect or
+audio replay; once sent, the Gateway transcribes that sound as a file
+([Transcribe again](interaction-v02.md#transcribe-again)). Historical `mode="captions"` captures keep
 their frozen compressed/file route; never reinterpret old originals at rollout.
 
 `openai_can_stream_transcribe` advertises this configured route independently of
 previous-provider streaming. New clients freeze the selected route before
 microphone permission; unsupported/older servers retain completed-only ASR.
 Historical captions-only captures and their final file interpretation retained
-separate provider usage; new live-only profiles never make that second call.
+separate provider usage; new live-only profiles make that call only where the session left no transcript.
 Include both when comparing historical costs. Software tests, model access and synthetic streaming
 measurements do not prove real microphone/accent/noise/hearing acceptance.
 
@@ -736,10 +737,10 @@ Qwen/Gemini to fit an older native streaming-model enum.
 
 New browser captures freeze their live-only profile before permission and retain
 PCM WAV plus recovery v6 metadata. Complete/commit the existing stream once;
-read its source/binding/model-checked result unchanged. Missing completion stays
-held with audio preserved; completed-only recovery may read a later exact receipt
-but cannot start another recognition, also when the person asks for a new
-transcription ([Transcribe again](interaction-v02.md#transcribe-again)). Existing compressed/historical captures
+read its source/binding/model-checked result unchanged. Where the session left
+none, the Gateway calls the file profile beside it once
+([Transcribe again](interaction-v02.md#transcribe-again)); completed-only recovery
+may read a later exact receipt but cannot start another recognition. Existing compressed/historical captures
 retain their selected route. Never reinterpret those originals during rollout.
 
 Synthetic qualification: `tests/single_live_voice_http_io.py NATIVE_BINARY`

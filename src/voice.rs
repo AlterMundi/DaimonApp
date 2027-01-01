@@ -61,6 +61,8 @@ pub enum VoiceFailureClass {
     Quota,
     Refusal,
     Silence,
+    /// The live session of the clip left no completed transcript at all.
+    NoReceipt,
     #[serde(other)]
     Other,
 }
@@ -115,7 +117,7 @@ impl VoiceFailureCause {
 }
 
 /// These profiles only read the completed receipt of their own ended session.
-/// Nothing else may transcribe such a clip.
+/// Where there is none, `VoiceConfig::file_beside` has the clip's words.
 pub fn live_profile(profile: Option<&str>) -> bool {
     matches!(profile, Some("openai-live" | "previous-live"))
 }
@@ -300,6 +302,12 @@ impl VoiceConfig {
         config.default_transcription_profile = None;
         config.validate()?;
         Ok(config)
+    }
+
+    /// The configured transcriber of files of a live profile's own provider.
+    pub fn file_beside(&self, profile: Option<&str>) -> Option<Self> {
+        let live = profile.filter(|_| live_profile(profile))?;
+        self.select_profile(live.strip_suffix("-live")).ok()
     }
 
     pub fn validate(&self) -> Result<()> {

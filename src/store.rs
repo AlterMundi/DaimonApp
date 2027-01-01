@@ -14,7 +14,7 @@ mod artifacts;
 pub(crate) use artifacts::ArtifactRecord;
 mod conversation_entry;
 mod conversation_inputs;
-pub(crate) use conversation_inputs::{LIVE_RECEIPT, PortableSteerBegin, PrivateMatrixOrigin};
+pub(crate) use conversation_inputs::{PortableSteerBegin, PrivateMatrixOrigin};
 mod conversation_routing;
 pub(crate) use conversation_routing::ChoiceDecision;
 pub use conversation_routing::{

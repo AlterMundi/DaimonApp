@@ -134,6 +134,17 @@ class LiveTranscription(unittest.TestCase):
         self.assertEqual(event['audio_bytes'],3200)
         self.assertNotIn('private fixture exception',str(logged.output))
         self.assertNotIn('Draft words',str(logged.output))
+    def test_a_failure_before_the_first_audio_leaves_one_line(self):
+        refused=patch('dashboard.live_transcription.TranscriptionStream',side_effect=TranscriptionUnavailable('private words'))
+        for meta,stage,error in ((self.meta(),'provider_open','TranscriptionUnavailable'),
+                ({**self.meta(),'csrf':'private words'},'authorization','HTTPException')):
+            with self.subTest(stage=stage),refused,self.assertLogs('dashboard.live_transcription',level='WARNING') as logged:
+                with self.open() as ws:
+                    ws.send_json(meta);self.assertEqual(ws.receive_json()['type'],'unavailable')
+            self.assertEqual(len(logged.output),1)
+            event=json.loads(logged.output[0].split('voice_preparation_closed ',1)[1])
+            self.assertEqual((event['stage'],event['error_type'],event['audio_bytes']),(stage,error,0))
+            self.assertNotIn('private words',logged.output[0])
     def test_openai_caption_route_is_explicit_no_original_or_work_authority(self):
         self.config['streaming_transcription_openai']={
             'enabled':True,'provider':'openai','mode':'captions',
