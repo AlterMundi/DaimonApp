@@ -74,9 +74,10 @@ When the voice of `speech.read` cannot read, the refusal says whether another on
 (`backup_available`, `backup_provider`). It is never used by itself: the client shows it,
 and asks again with it as `speech_provider`, from the same offset, when the person wants.
 
-`daimon-reception` writes a recording down before it answers `voice.submit`, and its
-words are the original, with `voice` in its origin. Until then the app keeps the sound:
-when it cannot be written down, the answer is 409 `not_submitted` and says why.
+With `daimon-reception` the recording itself is the original. It is answered as soon as its
+conversation has it in its journal, in the order in which it came, and that conversation
+writes it down as it does a voice message of Telegram: what comes later waits for it. If it
+cannot be written down the conversation gets the recording as a file, and the app shows that.
 With `sounds` (`folder`, `days`, `most` bytes) in its configuration the recording is
 then kept for that time, for who wants to choose one later: see
 `crates/daimon-reception/src/sounds.rs`.

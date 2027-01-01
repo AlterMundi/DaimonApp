@@ -35,7 +35,7 @@ use daimon_core::host::HostHandle;
 use daimon_core::ids::ConversationId;
 use daimon_core::model::{Attachment, InputKind};
 use daimon_engine_flag::JournalEntry;
-use daimon_stream::words::{KEPT_FOR_IT, NOT_GIVEN, OPEN_IT, kept_as};
+use daimon_stream::words::{KEPT_FOR_IT, KEPT_OF_APP, NOT_GIVEN, OPEN_IT, kept_as};
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -122,6 +122,24 @@ pub(crate) struct Brought {
     media_type: String,
     bytes: u64,
     seconds: u64,
+    /// The digest under which the door of the apps left it beside the journal.
+    /// None: it is at Telegram.
+    left: Option<String>,
+}
+
+/// What the person said in an app: the recording that its item names.
+pub(crate) fn recorded(file: &Value) -> Option<Brought> {
+    let of = |name: &str| file[name].as_str().map(str::to_owned);
+    Some(Brought {
+        kind: Kind::Voice,
+        what: "voice",
+        file_id: String::new(),
+        name: of("name")?,
+        media_type: of("media_type")?,
+        bytes: 0,
+        seconds: 0,
+        left: Some(of("sha256")?),
+    })
 }
 
 /// The file a Telegram message brings, if any.
@@ -174,6 +192,7 @@ pub(crate) fn brought(m: &Value) -> Option<Brought> {
         media_type,
         bytes: size(file),
         seconds: file["duration"].as_u64().unwrap_or(0),
+        left: None,
     })
 }
 
@@ -415,11 +434,17 @@ pub(crate) fn finish(
                 said
             };
             message.attachments = file.into_iter().collect();
-            (Some(message), Some(told))
+            // The app shows the words where the person said them.
+            (Some(message), brought.left.is_none().then_some(told))
         }
         Got::Kept { file, said, why } => {
             let at = file.kept_at.clone().unwrap_or_default();
-            let mut note = format!("{KEPT_FOR_IT}{what}{}", kept_as(&file, &at));
+            let begins = if brought.left.is_some() {
+                KEPT_OF_APP
+            } else {
+                KEPT_FOR_IT
+            };
+            let mut note = format!("{begins}{what}{}", kept_as(&file, &at));
             if brought.seconds > 0 {
                 let _ = write!(note, ", {} seconds", brought.seconds);
             }
@@ -449,6 +474,14 @@ pub(crate) fn finish(
                 told.push('\n');
             }
             let _ = write!(told, "📎 {} · {} → {shown}", file.name, size(file.bytes));
+            if brought.left.is_some() {
+                // They saw no words of it: why, and that it is not lost.
+                told = format!(
+                    "[No se pudo transcribir la grabación: {}. Se la pasé a la conversación como audio.]\n\
+                     [The recording was not written down: {why}. The conversation has it as a sound.]",
+                    spanish(&why)
+                );
+            }
             message.attachments = vec![file];
             (Some(message), Some(told))
         }
@@ -948,7 +981,11 @@ impl Reader {
         };
         let path = match self.here(&file) {
             Some(path) => Ok(path),
-            None => match self.download(b) {
+            None => match b
+                .left
+                .as_ref()
+                .map_or_else(|| self.download(b), |digest| self.left(b, digest))
+            {
                 Ok((again, path)) if again.digest == file.digest => Ok(path),
                 Ok(_) | Err(_) if self.stopped.is() => Err(STOPPED.to_string()),
                 Ok(_) | Err(_) => Err(LOST.to_string()),
@@ -994,7 +1031,10 @@ impl Reader {
         {
             return Ok((file.clone(), path));
         }
-        let (file, path) = self.download(b)?;
+        let (file, path) = match &b.left {
+            Some(digest) => self.left(b, digest)?,
+            None => self.download(b)?,
+        };
         // What an earlier run kept is the file: other bytes are not it (the
         // review of #1850, round 3).
         if before.is_some_and(|before| before.digest != file.digest) {
@@ -1002,6 +1042,19 @@ impl Reader {
         }
         self.reached(&Step::Kept(file.clone()))?;
         Ok((file, path))
+    }
+
+    /// The file that came with the item, kept here as one that is downloaded.
+    fn left(&self, b: &Brought, digest: &str) -> Result<(Attachment, PathBuf), String> {
+        let unkept = |e: &dyn std::fmt::Display| format!("it could not be kept ({e})");
+        let store = &self.config.flag_store;
+        let most = self.config.max_file_bytes;
+        let body = daimon_engine_flag::read_gateway_file(store, digest, most);
+        let body = body.map_err(|e| unkept(&e))?;
+        let stem = self.receipt.file_stem().unwrap_or_default();
+        let part = (self.config.attachments()).join(format!("{}.part", stem.to_string_lossy()));
+        write(&part, &body).map_err(|e| unkept(&e))?;
+        self.named(b, &part)
     }
 
     /// Where a kept file is, when it is still the one that was kept.
@@ -1077,6 +1130,8 @@ impl Reader {
             return given.map_err(long);
         }
         match (self.transcribe(file, path), given) {
+            // The words are what the person gave to the app.
+            (Ok(said), _) if b.left.is_some() => Ok(Got::Speech(said, None)),
             (Ok(said), Ok(_)) => Ok(Got::Speech(said, Some(file.clone()))),
             (Ok(said), Err((_, why))) => Err((Some(said), why)),
             (Err(why), _) => Err((None, why)),

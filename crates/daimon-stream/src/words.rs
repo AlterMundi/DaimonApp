@@ -6,6 +6,8 @@ use serde_json::Value;
 
 /// How the note for the model of a file kept for it begins.
 pub const KEPT_FOR_IT: &str = "[Gateway kept the Telegram ";
+/// The same, of what came from an app.
+pub const KEPT_OF_APP: &str = "[Gateway kept the app's ";
 /// What it says after the digest of the file.
 pub const NOT_GIVEN: &str = "It is not given to you as is: ";
 /// How it ends.
@@ -24,14 +26,16 @@ pub fn kept_as(file: &Attachment, at: &str) -> String {
 /// with for the model, if that is of one of its files.
 #[must_use]
 pub fn without_note<'a>(text: &'a str, files: &[Attachment]) -> &'a str {
-    let at = text.rfind(&format!("\n{KEPT_FOR_IT}")).unwrap_or(0);
+    let starts = [KEPT_FOR_IT, KEPT_OF_APP];
+    let last = starts.map(|s| text.rfind(&format!("\n{s}")));
+    let at = last.into_iter().flatten().max().unwrap_or(0);
     let (before, note) = text.split_at(at);
     let ours = files.iter().any(|f| {
         note.contains(&kept_as(f, f.kept_at.as_deref().unwrap_or_default()))
             && note.contains(&format!(", {}. {NOT_GIVEN}", f.digest))
     });
     let noted = note.strip_prefix('\n').unwrap_or(note);
-    let ours = ours && noted.starts_with(KEPT_FOR_IT) && note.ends_with(OPEN_IT);
+    let ours = ours && starts.iter().any(|s| noted.starts_with(s)) && note.ends_with(OPEN_IT);
     if ours { before } else { text }
 }
 

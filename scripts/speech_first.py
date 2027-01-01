@@ -13,13 +13,17 @@ words. A failure of both is a failure.
 import json
 import os
 from pathlib import Path
+import selectors
 import signal
 import subprocess
 import sys
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+# What is no sound for the one that asks is none here: it would be too late there to read with the other.
+from speech_render import MAX_AUDIO, RenderError, audio_info  # noqa: E402
+
 MAX_REQUEST = 32768
-MAX_SOUND = 64 * 1024 * 1024
 JOURNAL = 256 * 1024
 
 
@@ -38,10 +42,6 @@ def read(path):
     return config
 
 
-def sound(data):
-    return 44 < len(data) <= MAX_SOUND and data[:4] == b'RIFF' and data[8:12] == b'WAVE'
-
-
 def say(what, request, seconds=None):
     """Its sound, or why there is none. What it began ends with it."""
     try:
@@ -50,14 +50,57 @@ def say(what, request, seconds=None):
     except OSError as e:
         return None, f'it did not start: {e.strerror}'
     try:
-        data, _ = child.communicate(request, timeout=seconds)
+        data, why = heard(child, request, seconds)
+    finally:
+        if child.poll() is None:
+            os.killpg(child.pid, signal.SIGKILL) if seconds is not None else child.kill()
+            child.wait()
+    if why is None and child.returncode:
+        why = f'it ended with {child.returncode}'
+    if why is None:
+        try:
+            audio_info(data, provider='local-command')
+        except RenderError as e:
+            why = f'its sound: {e}'
+    return (None, why) if why else (data, None)
+
+
+def heard(child, request, seconds):
+    """What it says until its end, never more than what is read of a sound."""
+    end = None if seconds is None else time.monotonic() + seconds
+    data, rest = bytearray(), memoryview(request)
+    with selectors.DefaultSelector() as ready, child.stdin, child.stdout:
+        for pipe, what in ((child.stdin, selectors.EVENT_WRITE), (child.stdout, selectors.EVENT_READ)):
+            os.set_blocking(pipe.fileno(), False)
+            ready.register(pipe, what)
+        while True:
+            left = None if end is None else end - time.monotonic()
+            if left is not None and left <= 0:
+                return data, f'it took more than {seconds:g} s'
+            for key, _ in ready.select(left):
+                if key.fileobj is child.stdout:
+                    part = os.read(child.stdout.fileno(), 1 << 16)
+                    data += part
+                    if len(data) > MAX_AUDIO:
+                        return data, 'it says more than a sound'
+                    if not part:
+                        return data, None if ended(child, end) else f'it took more than {seconds:g} s'
+                else:
+                    try:
+                        rest = rest[os.write(child.stdin.fileno(), rest):]
+                    except BrokenPipeError:
+                        rest = rest[:0]  # It needs no more of it.
+                    if not rest:
+                        ready.unregister(child.stdin)
+                        child.stdin.close()
+
+
+def ended(child, end):
+    try:
+        child.wait(None if end is None else max(end - time.monotonic(), 0))
     except subprocess.TimeoutExpired:
-        os.killpg(child.pid, signal.SIGKILL)
-        child.communicate()
-        return None, f'it took more than {seconds:g} s'
-    if child.returncode:
-        return None, f'it ended with {child.returncode}'
-    return (data, None) if sound(data) else (None, 'it gave no sound')
+        return False
+    return True
 
 
 def note(journal, **what):

@@ -7,7 +7,8 @@ test alone (tests/own_manager.py).
 R1. what the person writes in the app is answered in its conversation, and the
     app reads both by the door. It is one original of the person, and says by
     which channel it came, whose unit gave it and with which permission. The
-    same id again is nothing new; with other words it is refused.
+    same id again is nothing new; with other words, or for another conversation,
+    it is refused. Words that come too late are not given.
 R2. nobody but the main process of that unit gives it: not another process of
     the same user, nor one inside the group of the unit, nor when systemd does
     not say which one it is. Each refusal says why, and leaves nothing.
@@ -16,14 +17,20 @@ R3. the door ends and another one comes, as a new version does: the app goes on
     is in use it ends by itself.
 R4. a conversation that sleeps: the general one leaves the words in its journal
     and has nothing of them, not in its core, its stream nor its turns. They are
-    answered there, and say who received them.
+    answered there, and say who received them. The same when the person chooses
+    it by writing `#its name` first, to no conversation in particular.
 R5. (only with the earlier release's programs) the earlier entry starts and
     serves with the file that names the door, which it does not know; nothing is
-    given to it, and that is said. This release goes on after it.
+    given to it, and that is said. This release goes on after it. A recording
+    that was not written down yet when it came back is given by it as a file.
 R6. beside the messages: where each one stands, for who gave it and never
     "it did not arrive" when it is not known; a conversation that the person
     puts away, the same with another version of the door, comes back by itself
-    with what they say there; what is wrong, until what was written is old.
+    with what they say there; what is wrong, until what was written is old; what
+    the person may not do any more, which their device does not either.
+R7. what was said aloud keeps its place: what is written after it waits until it
+    is written down, which is asked once. One that another start of the entry cut,
+    or that cannot be written down, is given as a file in its place, and that is said.
 
 usage: j_reception.py <daimon-entry> <daimon-reference-adapter> <telecodex (release)> [<earlier programs>]
 (daimon-engine-flag, daimon-reception and daimon-stream are taken from beside daimon-entry)
@@ -52,19 +59,44 @@ if __name__ == '__main__':
 
 from harness import run
 from j_app_stream import HUMAN, Gateway, core_sql
-from j_files import BIN, THREAD, Rig, wait
+from j_files import BIN, CHAT, THREAD, Rig, wait
 
 SECRET = 'A' * 43
 ORIGIN = 'https://h.example'
 PROGRAM = 'daimon-reception'
+# What the other conversation is called.
+NAMED = 'Ratios'
 
 
 def listens(root):
     return str(root / 'entry.sock')
 
 
+# Writes down what it is given, once it may, and says how many times it was asked.
+HEARS = """import json,pathlib,sys,time
+root=pathlib.Path(sys.argv[1]); asked=root/'heard'
+json.loads(sys.stdin.read() or '{}')
+with asked.open('a') as f: f.write('x')
+end=time.time()+40
+while (root/'slow').exists() and time.time()<end: time.sleep(.05)
+if (root/'deaf').exists(): sys.exit('it hears nothing')
+print(json.dumps({'text':'Hablado [fixture:reply=Oido]'}))"""
+
+
 def rig(g):
-    return Rig(app_stream={'store': str(g.db)}, door=listens)
+    return Rig(app_stream={'store': str(g.db)}, door=listens, voice=hears)
+
+
+def hears(root):
+    return {'transcription_command': [sys.executable, '-c', HEARS, str(root)], 'timeout_seconds': 60}
+
+
+def sound(n=0):
+    with io.BytesIO() as out:
+        with wave.open(out, 'wb') as to:
+            to.setparams((1, 2, 16000, 0, 'NONE', None))
+            to.writeframes(b'\x00\x20\x00\xe0' * (8000 + n))
+        return out.getvalue()
 
 
 def systemctl(*args):
@@ -80,7 +112,8 @@ class Beside(Rig):
 
     def __init__(self, first, **config):
         self.first = first
-        super().__init__(thread=THREAD + 1, flag_store=str(first.root / 'flag.sqlite'), **config)
+        super().__init__(thread=THREAD + 1, flag_store=str(first.root / 'flag.sqlite'),
+                         conversation={'id': f'{CHAT}:{THREAD + 1}', 'name': NAMED, 'harness': 'reference'}, **config)
 
     def flag(self, *args):
         if args[0] == 'assign':
@@ -113,11 +146,21 @@ class Door:
         assert p.returncode == 0, p.stderr
         (self.root / 'reception-config.json').write_text(json.dumps({
             'person': str(HUMAN), 'index': str(self.index), 'main': main.key, 'listen': f'127.0.0.1:{self.port}', 'files': str(main.root / 'flag.sqlite'),
-            'hears': {'command': ['sh', '-c', 'echo \'{"text": "Hablado [fixture:reply=Oido]"}\'', 'sh']},
             'sounds': {'folder': str(self.root / 'sounds'), 'days': 30, 'most': 1 << 20},
-            'alerts': str(self.root / 'person.json'), 'devices': {'folder': str(self.root / 'grants'), 'origin': ORIGIN, 'binding': 'b', 'human_ref': 'human:1'}}))
+            'alerts': str(self.root / 'person.json'), 'devices': {'folder': str(self.root / 'grants'), 'origin': ORIGIN, 'binding': 'b', 'human_ref': 'human:1',
+                                                                  'permits': {'settings': str(self.root / 'web.toml'), 'people': str(g.db)}},
+            'state': str(self.root / 'state')}))
+        (self.root / 'state').mkdir(mode=0o700)
+        with closing(sqlite3.connect(g.db)) as people, people:
+            people.execute("INSERT OR REPLACE INTO users VALUES(?, 'owner', 1, '', '')", (HUMAN,))
+        self.permits('artifact_access', 'alerts_access', 'workspace_access')
         for x in (main, *others):
             self.names(x, general=x is main)
+
+    def permits(self, *what):
+        """What the person may do now, as the web says it."""
+        says = '\n'.join(f'{name} = true' for name in ('enabled', *what))
+        (self.root / 'web.toml').write_text(f'[shared_auth]\nhome_origin = "{ORIGIN}"\n{says}\n')
 
     def names(self, x, **more):
         (x.root / 'entry/reception.json').write_text(json.dumps({'unit': f'{self.unit}.service', **more}))
@@ -162,11 +205,18 @@ class Door:
     def speak(self, sound):
         """A recording, to the general conversation."""
         id = str(uuid.uuid4())
+        code, said = self.speaks(sound, id)
+        assert code == 200, said
+        return id
+
+    def speaks(self, sound, id):
         headers = {'authorization': f'Companion {SECRET}', 'x-dashboard-csrf': SECRET, 'content-type': 'audio/wav', 'x-input-id': id,
                    'x-input-binding': self.ask('/originals')[1]['binding'], 'x-audio-sha256': hashlib.sha256(sound).hexdigest()}
-        with urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{self.port}/api/gateway/v1/voice', sound, headers), timeout=40) as r:
-            assert r.status == 200
-        return id
+        try:
+            with urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{self.port}/api/gateway/v1/voice', sound, headers), timeout=40) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
 
     def give(self, text, id=None, to=None, ago=10):
         """What the app sends, to the general conversation or to another."""
@@ -244,9 +294,10 @@ def from_the_app():
         # the Topic of the person in Telegram shows what they wrote, with its client, and the answer
         told = x.texts('Hola a la app')
         assert told.count('Hola a la app') == 1 and len(told) == 2 and told[0].endswith(text) and told[0] != text, told
-        # a late order is none
-        _, code, said = door.give('/stop', ago=60_000)
-        assert code == 409 and 'too late' in said['detail'], said
+        # a late order is none, and words alone may be one
+        for late in ('/stop', 'stop that'):
+            _, code, said = door.give(late, ago=60_000)
+            assert code == 409 and 'too late' in said['detail'], said
 
 
 def only_the_door():
@@ -342,6 +393,23 @@ def asleep():
         [proof] = [b for (b,) in core_sql(y, "SELECT body FROM docs WHERE kind='original'") if word in b]
         assert x.key in proof, proof
         assert len(x.observe()['originals']) == 1 and not x.texts('Buen dia')
+        # chosen by its name, and the same id is not of the general one
+        y.entry.kill()
+        y.entry.wait(10)
+        word = 'palabras-por-su-nombre'
+        id, code, said = door.give(f'#{NAMED} {word} [fixture:reply=Me llamaste]')
+        assert code == 200, said
+        _, code, said = door.give('Hola', id)
+        assert code == 409 and 'identity' in said['detail'], said
+        _, code, said = door.give(f'#{NAMED}')
+        assert code == 409, said
+        time.sleep(1)
+        kept = [row for (table,) in core_sql(x, "SELECT name FROM sqlite_schema WHERE type='table'") for row in core_sql(x, f'SELECT * FROM "{table}"')]
+        assert word not in str(kept), 'the core of the general conversation has words of another'
+        y.start()
+        answered(door, y, id, 'Me llamaste')
+        [o] = originals(y, word)
+        assert NAMED not in o['text'] and len(x.observe()['originals']) == 1, o
 
 
 def beside_the_messages():
@@ -364,17 +432,12 @@ def beside_the_messages():
         assert code == 503 and 'code' not in said, said
 
         # what was said aloud is there as words, and its sound is kept for some time
-        with io.BytesIO() as out:
-            with wave.open(out, 'wb') as to:
-                to.setparams((1, 2, 16000, 0, 'NONE', None))
-                to.writeframes(b'\x00\x20\x00\xe0' * 8000)
-            sound = out.getvalue()
-        said_id = door.speak(sound)
+        said_id = door.speak(sound())
         answered(door, x, said_id, 'Oido')
         [receipt] = wait('the receipt of the recording', lambda: list((door.root / 'sounds').glob('*.json')))
         kept = json.loads(receipt.read_text())
         assert kept['source'] == {'id': said_id, 'conversation': x.key}, kept
-        assert (door.root / 'sounds' / kept['audio_sha256']).read_bytes() == sound
+        assert (door.root / 'sounds' / kept['audio_sha256']).read_bytes() == sound()
 
         # put away, and brought back
         def lists():
@@ -409,6 +472,62 @@ def beside_the_messages():
             code, said = door.ask('/alerts?language=es-AR')
             assert (code, said['state'], len(said['alerts'])) == (200, state, count), said
 
+        # the person may not see them any more, nor the list: the same device asks
+        has = lambda: set(door.ask('')[1]['operations'])  # noqa: E731
+        before = has()
+        door.permits('artifact_access')
+        assert before - has() == {'alert.list', 'topic.list', 'topic.archive'}, before - has()
+        assert [door.ask(path)[0] for path in ('/alerts', '/topics', '/stream?before=0')] == [403, 403, 200]
+        door.permits('artifact_access', 'alerts_access', 'workspace_access')
+        assert has() == before
+
+
+def spoken_in_order():
+    with Gateway() as g, rig(g) as x, Door(g, x) as door:
+        slow, asked = x.root / 'slow', x.root / 'heard'
+
+        def first_words():
+            return [o['text'].split(' [')[0] for o in x.observe()['originals']]
+
+        def waits(n, text):
+            """One that is being written down, and what is written after it."""
+            slow.touch()
+            first = door.speak(sound(n))
+            wait('it is being written down', lambda: asked.exists() and len(asked.read_text()) == n + 1)
+            then, code, said = door.give(text)
+            assert code == 200, said
+            time.sleep(2)
+            return first, then
+        first, then = waits(0, 'Despues [fixture:reply=Lo escrito]')
+        assert not first_words(), 'what was written went before what was said'
+        slow.unlink()
+        answered(door, x, first, 'Oido')
+        answered(door, x, then, '')  # Maybe with the one before.
+        assert first_words() == ['Hablado', 'Despues'], first_words()
+        # said again it is the same, and is not written down again; another sound is not it, nor words
+        code, said = door.speaks(sound(), first)
+        assert code == 200, said
+        for code, said in (door.speaks(sound(9), first), door.give('Hablado', first)[1:]):
+            assert (code, said['code']) == (409, 'not_submitted') and 'identity' in said['detail'], said
+        assert asked.read_text() == 'x' and len(first_words()) == 2
+
+        def a_file(id):
+            return [b for (b,) in core_sql(x, "SELECT body FROM docs WHERE kind='original'") if id in b and 'voice.wav' in b]
+        # the entry starts again meanwhile: that is not asked twice, and keeps its place as a file
+        lost, then = waits(1, 'Y despues [fixture:reply=Lo otro]')
+        x.entry.kill()
+        x.entry.wait(10)
+        slow.unlink()
+        x.start()
+        answered(door, x, then, '')
+        assert first_words() == ['Hablado', 'Despues', '', 'Y despues'] and a_file(lost), first_words()
+        assert asked.read_text() == 'xx'
+        # nobody can write it down
+        (x.root / 'deaf').touch()
+        lost = door.speak(sound(2))
+        wait('it is given as a file', lambda: len(first_words()) == 5 and a_file(lost))
+        wait('the app says so', lambda: [e for e in door.stream() if 'No se pudo transcribir' in (e['text'] or '')])
+
 
 def with_the_earlier():
     earlier = pathlib.Path(sys.argv[4]) / 'daimon-entry'
@@ -435,8 +554,20 @@ def with_the_earlier():
         answered(door, x, lost, 'Despues')
         _, code, _ = door.give('Before [fixture:reply=Antes]', id)
         assert code == 200
+        # one that was not written down yet: the earlier one does not know how, and it is not lost
+        (x.root / 'slow').touch()
+        said = door.speak(sound())
+        wait('it is being written down', (x.root / 'heard').exists)
+        x.entry.kill()
+        x.entry.wait(10)
+        x.start(earlier)
+        wait('the earlier one gives it as a file', lambda: [
+            b for (b,) in core_sql(x, "SELECT body FROM docs WHERE kind='original'") if said in b and 'voice.wav' in b])
+        x.entry.kill()
+        x.entry.wait(10)
+        x.start()
         time.sleep(1)
-        assert [o['text'].split(' [')[0] for o in x.observe()['originals']] == ['Before', 'With the earlier', 'Given to the earlier'], x.observe()['originals']
+        assert [o['text'].split(' [')[0] for o in x.observe()['originals']][:3] == ['Before', 'With the earlier', 'Given to the earlier'], x.observe()['originals']
 
 
 if __name__ == '__main__':
@@ -445,4 +576,5 @@ if __name__ == '__main__':
         ('R2 only the main process of the unit of the door gives it', only_the_door),
         ('R3 another version of the door, and back: the same device, and nothing twice', another_version),
         ('R4 a conversation that sleeps gets its words, and the general one has none of them', asleep),
-        ('R6 where a message stands, a conversation that is put away, and what is wrong', beside_the_messages)])
+        ('R6 where a message stands, a conversation that is put away, what is wrong, and what the person may', beside_the_messages),
+        ('R7 what is said aloud keeps its place, and is written down once', spoken_in_order)])

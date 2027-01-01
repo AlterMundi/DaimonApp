@@ -16,7 +16,7 @@ fn config() -> Config {
         files: Some("/none".into()),
         alerts: None,
         reads: None,
-        hears: None,
+        state: None,
         sounds: None,
     }
 }
@@ -26,6 +26,7 @@ fn phone() -> Device {
         id: "g".repeat(64),
         person: "p".into(),
         kind: "phone".into(),
+        may: crate::May::default(),
         token: "t".into(),
     }
 }
@@ -80,7 +81,7 @@ fn store(dir: &tempfile::TempDir, doors: &[(&str, &Path)]) -> PathBuf {
 }
 
 fn goes(store: &Path, all: &[Conversation], more: Value) -> Result<Message, Not> {
-    message(&config(), store, all, &phone(), &original(more), 2)
+    message(&config(), store, all, &phone(), &original(more), None, 2)
 }
 
 #[test]
@@ -130,7 +131,7 @@ fn what_is_not_as_the_contract_says_is_not_looked_at_further() {
     let with = |change: &dyn Fn(&mut OriginalSubmit)| {
         let mut it = original(json!({}));
         change(&mut it);
-        message(&config(), Path::new("/none"), &all, &phone(), &it, 0)
+        message(&config(), Path::new("/none"), &all, &phone(), &it, None, 0)
     };
     assert!(with(&|_| {}).is_ok());
     let wrong: [&dyn Fn(&mut OriginalSubmit); 6] = [
@@ -205,6 +206,7 @@ fn a_socket_that_nobody_serves_is_an_entry_that_sleeps() {
         &all,
         &phone(),
         &original(json!({})),
+        None,
         0,
     );
     assert!(matches!(give(&it.unwrap()), Err(Not::Given(_))));
@@ -237,7 +239,7 @@ fn a_file_is_kept_whole_and_named_by_a_message_while_it_is() {
 
     let all = [known("1:1")];
     let it = original(json!({ "files": [kept] }));
-    let goes = || message(&config(), &store, &all, &phone(), &it, 0);
+    let goes = || message(&config(), &store, &all, &phone(), &it, None, 0);
     let its = goes().unwrap().says["submit"]["files"].clone();
     assert_eq!(its[0]["media_type"], "text/plain");
     std::fs::remove_dir_all(daimon_engine_flag::gateway_files(&store)).unwrap();
@@ -246,4 +248,73 @@ fn a_file_is_kept_whole_and_named_by_a_message_while_it_is() {
         matches!(&gone, Not::Given(why) if why.contains("100%.txt")),
         "{gone:?}"
     );
+}
+
+/// What begins with the name of a conversation is for it, and no other is told.
+#[test]
+fn words_that_choose_a_conversation_go_there_and_only_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let doors = ["/a", "/b", "/c"].map(Path::new);
+    let path = store(
+        &dir,
+        &[("1:1", doors[0]), ("1:2", doors[1]), ("1:3", doors[2])],
+    );
+    let all = [
+        known("1:1"),
+        known("1:2"),
+        known("1:3"),
+        known("1:4"),
+        known("1:5"),
+    ];
+    let all = all.map(|c| Conversation {
+        name: match c.id.as_str() {
+            "1:2" => "Garden",
+            "1:4" | "1:5" => "Same",
+            _ => "Other name",
+        }
+        .into(),
+        ..c
+    });
+    let mut flag = FlagStore::open(&path).unwrap();
+    for (id, name) in [("1:1", "Home"), ("1:3", "Ratios")] {
+        let key = ConversationKey::new(id);
+        flag.assign(&key, daimon_engine_flag::Engine::New, 1)
+            .unwrap();
+        flag.register_conversation(&key, name, 1).unwrap();
+    }
+    let goes = |text: &str, more| {
+        let mut it = original(more);
+        it.text = text.into();
+        message(&config(), &path, &all, &phone(), &it, None, 2).map(|m| {
+            let said = m.says["submit"].clone();
+            let text = |name: &str| said[name].as_str().unwrap_or_default().to_owned();
+            (text("to"), text("text"), text("typed"))
+        })
+    };
+    let to = |to: &str, text: &str, typed: &str| Ok((to.into(), text.into(), typed.into()));
+    for (text, came) in [
+        ("#Ratios hola", to("1:3", "hola", "#Ratios hola")),
+        ("/self#ratios hola", to("1:3", "hola", "/self#ratios hola")),
+        ("#garden /stop", to("1:2", "/stop", "#garden /stop")),
+        ("#t2 hola", to("1:2", "hola", "#t2 hola")),
+        // the general one itself, and what is no conversation: words like others
+        ("#Home hola", to("1:1", "#Home hola", "")),
+        ("#nobody hola", to("1:1", "#nobody hola", "")),
+        ("hola #Ratios", to("1:1", "hola #Ratios", "")),
+    ] {
+        assert_eq!(goes(text, json!({})), came, "{text}");
+    }
+    for text in ["#Same hola", "#Ratios", "#Ratios  "] {
+        let no = goes(text, json!({}));
+        assert!(matches!(no, Err(Not::Given(_))), "{text}: {no:?}");
+    }
+    // one that they chose in the list gets all that they wrote
+    let named = json!({"reply": destination(&all[1])});
+    assert_eq!(goes("#Ratios hola", named), to("1:2", "#Ratios hola", ""));
+    // without the store it is not known which one it is: nobody is given it
+    let none = Path::new("/none/at/all");
+    let mut it = original(json!({}));
+    it.text = "#Ratios hola".into();
+    let no = message(&config(), none, &all, &phone(), &it, None, 0);
+    assert!(matches!(no, Err(Not::Given(_))), "{no:?}");
 }

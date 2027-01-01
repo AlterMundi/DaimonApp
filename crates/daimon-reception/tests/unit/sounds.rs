@@ -91,6 +91,12 @@ fn the_oldest_make_room_and_what_does_not_fit_is_said() {
     let early = std::fs::read(of.folder.join("early.json")).unwrap();
     let early: Value = serde_json::from_slice(&early).unwrap();
     assert_eq!(early, json!({"gone": 1, "whole_after": first}));
+    // one that would not fit though all the others went takes none of them
+    std::fs::write(age(&of, 2, 2).with_extension("kept"), "").unwrap();
+    assert!(of.keep(&json!({}), "audio/wav", &vec![4; 24_000]).is_err());
+    assert_eq!(there(&of), [2, 3]);
+    let still = std::fs::read(of.folder.join("early.json")).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&still).unwrap(), early);
     for name in [2, 3] {
         std::fs::write(age(&of, name, 2).with_extension("kept"), "").unwrap();
     }

@@ -90,7 +90,7 @@ impl Being {
             files: None,
             alerts: None,
             reads: None,
-            hears: None,
+            state: None,
             sounds: None,
         })
         .unwrap()

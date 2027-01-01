@@ -66,7 +66,7 @@ fn what_the_person_wrote_is_one_original_of_theirs_that_says_how_it_came() {
     let done = json!({ "submitted": ID });
     assert_eq!(here.gives(&json!({})), Ok(done.clone()));
     // the same again, later and from another device, is the same one
-    let again = json!({"grant": "g2", "given_ago_ms": 90_000, "client": null});
+    let again = json!({"grant": "g2", "given_ago_ms": 90_000, "client": null, "to": "100:8"});
     assert_eq!(here.gives(&again), Ok(done));
     // another one under its identity is not
     let other = here.gives(&json!({"text": "Bye"}));
@@ -124,14 +124,81 @@ fn an_order_that_waited_is_not_given_and_one_that_was_taken_is_said_again() {
     assert!(late("1", "/stop", ORDERS + 1).is_err());
     assert!(late("2", "/stop", 0).is_ok());
     assert!(late("2", "/stop", ORDERS + 1).is_ok());
-    // words are words whenever they come
-    assert!(late("3", "stop it", ORDERS + 1).is_ok());
+    // words alone may be read as one: they are not given either
+    assert!(late("3", "stop it", ORDERS + 1).is_err());
+    assert!(late("3", "stop it", ORDERS).is_ok());
+    // what has a file, or was said aloud, is given whenever it comes
+    let file = json!({"name": "a", "media_type": "text/plain", "sha256": "a".repeat(64)});
+    let more = |id: &str, more: Value| {
+        let mut it = json!({"id": format!("3b1f0c2e-0000-4000-8000-00000000000{id}"),
+            "given_ago_ms": 600_000});
+        it.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        here.gives(&it)
+    };
+    assert!(more("4", json!({"files": [file]})).is_ok());
+    assert!(more("5", json!({"text": "", "recording": file})).is_ok());
+    // an app that does not say when: its words are, an order is not
+    assert!(more("6", json!({"given_ago_ms": null})).is_ok());
+    assert!(more("7", json!({"given_ago_ms": null, "text": "/stop"})).is_err());
     let all = here.journal();
-    let stops: Vec<_> = all
-        .iter()
-        .map(daimon_engine_flag::JournalEntry::is_stop)
-        .collect();
-    assert_eq!(stops, [true, false]);
+    let stops = all.iter().filter(|one| one.is_stop()).count();
+    assert_eq!((all.len(), stops), (5, 1));
+}
+
+/// An identity is of one thing, for all the conversations of the being.
+#[test]
+fn another_thing_under_the_same_identity_is_refused_wherever_it_goes() {
+    let file =
+        |of: &str| json!({"name": "voice.wav", "media_type": "audio/wav", "sha256": of.repeat(64)});
+    let (one, two) = (file("a"), file("b"));
+    let text = json!({});
+    let sound = json!({"text": "", "recording": one});
+    let other = json!({"text": "", "recording": two});
+    let there = json!({"to": "100:9", "named": true});
+    let here_named = json!({"named": true});
+    for (first, second) in [
+        (&text, &sound),
+        (&sound, &text),
+        (&sound, &other),
+        (&here_named, &there),
+        (&there, &here_named),
+        (&text, &json!({"text": "Hello", "files": [one]})),
+    ] {
+        let here = here();
+        let done = Ok(json!({ "submitted": ID }));
+        assert_eq!(here.takes(first, true), done, "{first}");
+        assert_eq!(here.takes(first, true), done, "{first}");
+        let no = here.takes(second, true);
+        assert_eq!(no, Err("another one has this identity".into()), "{second}");
+        let key = ConversationKey::new("100:9");
+        let other = here.flag.with(|s| s.journal(&key)).unwrap().unwrap();
+        assert_eq!(here.journal().len() + other.len(), 1);
+    }
+    // its words chose where it goes: said again it is the same, wherever that is now
+    let here = here();
+    let typed = json!({"to": "100:9", "text": "hola", "typed": "#Ratios hola"});
+    assert!(here.takes(&typed, true).is_ok());
+    let moved = json!({"text": "#Ratios hola"});
+    assert!(here.takes(&moved, true).is_ok());
+    assert_eq!(here.journal(), []);
+}
+
+/// What they said takes its place as it is, and is written down there.
+#[test]
+fn a_recording_is_read_by_who_writes_down_what_is_said() {
+    let here = here();
+    let sound = json!({"name": "voice.wav", "media_type": "audio/wav", "sha256": "a".repeat(64)});
+    let both = json!({"recording": sound});
+    assert!(here.gives(&both).is_err(), "words, or a recording");
+    assert!(here.gives(&json!({"text": "", "recording": sound})).is_ok());
+    let [one] = here.journal().try_into().unwrap();
+    assert!(matches!(ingress::item(&here.config, &one), Item::Media(..)));
+    // as an earlier release has it: what the person said, with its file
+    let it = &one.payload;
+    assert_eq!((&it["voice"], &it["files"][0]), (&json!(true), &sound));
+    assert_eq!(it["text"], "");
 }
 
 /// Who asks is a process, and only the main one of the unit is the door.

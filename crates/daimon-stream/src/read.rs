@@ -46,6 +46,15 @@ impl Reader {
         Ok(self.conn.query_row(sql, [], |r| r.get(0))?)
     }
 
+    /// Holds what is read on one state of the index, until it is dropped. What
+    /// reads within it takes its own hold for nothing.
+    pub fn still(&self) -> Result<Option<rusqlite::Transaction<'_>>, Error> {
+        if self.conn.is_autocommit() {
+            return Ok(Some(self.conn.unchecked_transaction()?));
+        }
+        Ok(None)
+    }
+
     /// Up to `limit` rows with a number greater than `seq`.
     pub fn after(&self, seq: i64, limit: usize) -> Result<Page, Error> {
         let sql = format!("{ROW} WHERE seq>?1 ORDER BY seq LIMIT ?2");
@@ -63,7 +72,7 @@ impl Reader {
     /// all), of one conversation if `shown` says which.
     pub fn before(&self, seq: i64, shown: Option<&str>, limit: usize) -> Result<Page, Error> {
         // One state of the file for all that the page says.
-        let now = self.conn.unchecked_transaction()?;
+        let _still = self.still()?;
         let top = if seq == 0 { i64::MAX } else { seq };
         let mut rows = if let Some(shown) = shown {
             let sql = format!("{ROW} WHERE shown=?1 AND seq<?2 ORDER BY seq DESC LIMIT ?3");
@@ -76,7 +85,7 @@ impl Reader {
         rows.truncate(limit);
         rows.reverse();
         let newest = rows.last().map_or((seq - 1).max(0), |r| r.seq);
-        let more = now
+        let more = (self.conn)
             .prepare_cached("SELECT 1 FROM stream WHERE seq>?1 LIMIT 1")?
             .exists([newest])?;
         Ok(Page {

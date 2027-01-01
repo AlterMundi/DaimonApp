@@ -142,6 +142,8 @@ impl Asks {
         challenge: &str,
         accept: bool,
     ) -> Result<Value, Not> {
+        // Who is not let in any more lets in no app.
+        grants.may(person)?;
         let mut all = self.open();
         let one = all.get_mut(challenge);
         let one = one.filter(|o| o.stands == Stands::Waiting).ok_or(NOBODY)?;

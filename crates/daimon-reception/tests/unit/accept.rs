@@ -8,6 +8,7 @@ use axum::{Json, Router};
 use daimon_client::{Asking, Client, Decision};
 
 use super::*;
+use crate::permits::tests::{ALL, says_at};
 
 const SESSION: &str = "hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh";
 
@@ -63,6 +64,7 @@ impl Home {
                 origin: origin.clone(),
                 binding: "b".into(),
                 human_ref: "human:1".into(),
+                permits: says_at(&origin, dir.path(), &ALL, true),
             }),
             accepts: Some(Accepts {
                 entry: "/i/".into(),
@@ -71,10 +73,10 @@ impl Home {
             files: None,
             alerts: None,
             reads: None,
-            hears: None,
+            state: None,
             sounds: None,
         };
-        let (app, follows) = crate::serve::app(config).unwrap();
+        let (app, follows, _) = crate::serve::app(config).unwrap();
         // As the one in front of it has it: at a path of the Home.
         let app = Router::new().nest("/i", app);
         tokio::spawn(async move { axum::serve(listen, app).await });
@@ -215,6 +217,7 @@ fn only_so_many_wait_and_only_what_says_what_it_is() {
         origin: "https://h.example".into(),
         binding: "b".into(),
         human_ref: "human:1".into(),
+        permits: says_at("https://h.example", dir.path(), &ALL, true),
     };
     let asks = Asks::default();
     let ask = |n: usize, label: &str, device: &str| {
@@ -235,7 +238,7 @@ fn only_so_many_wait_and_only_what_says_what_it_is() {
     // the same one again is the same
     ask(0, "a", "phone").unwrap();
     let first = sha256("0");
-    asks.decide(&grants, 1, &first, true).unwrap();
+    asks.decide(&grants, 100, &first, true).unwrap();
     assert!(grants.has(&first));
     assert_eq!(
         asks.claim(&grants, "/i/", "0").unwrap()["state"],

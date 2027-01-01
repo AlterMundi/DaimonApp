@@ -17,6 +17,8 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
+use crate::permits::{May, Permits};
+
 /// How long an app that is not used keeps its access, in seconds.
 const LIFE: i64 = 30 * 86_400;
 /// What an app may say that it is.
@@ -36,6 +38,8 @@ pub struct Grants {
     pub binding: String,
     /// The person, as the Home names them.
     pub human_ref: String,
+    /// What the person may do here.
+    pub permits: Permits,
 }
 
 /// An app of the person.
@@ -47,6 +51,8 @@ pub struct Device {
     pub person: String,
     /// What it is (`phone`), as the person accepted it.
     pub kind: String,
+    /// What its person may do now, and so it.
+    pub may: May,
     /// What it says with each thing that it gives.
     pub(crate) token: String,
 }
@@ -79,16 +85,23 @@ impl Grants {
         let id = sha256(secret);
         let path = self.folder.join(format!("{id}.json"));
         let grant = self.alive(human, &path)?;
+        let may = self.may(human)?;
         if expires(&grant) < now() + LIFE - 86_400 {
             self.used(human, &path)?;
         }
         let text = |name: &str| grant.get(name).and_then(Value::as_str);
         Ok(Device {
             id,
+            may,
             kind: text("device").unwrap_or_default().to_owned(),
             token: text("csrf").unwrap_or_default().to_owned(),
             person: sha256(format!("daimonapp-person:{}", self.authority(human))),
         })
+    }
+
+    /// What the person may do now, if they are let in.
+    pub(crate) fn may(&self, human: i64) -> Result<May, Unknown> {
+        self.permits.of(&self.origin, human)
     }
 
     /// Whose Home, and which application: what a device was accepted for.

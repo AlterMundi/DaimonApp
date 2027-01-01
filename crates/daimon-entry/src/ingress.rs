@@ -503,7 +503,8 @@ fn apply(
             })
         }
         Item::Read(message, told) => {
-            let address = home(config, message_of(&e.payload)["message_id"].as_i64());
+            let message_id = message_of(&e.payload)["message_id"].as_i64();
+            let address = asked_in_app(config, e).unwrap_or_else(|| home(config, message_id));
             call(handle, move |core, now| {
                 core.apply_once(now, &key, |core, now| {
                     if let Some(told) = told {
@@ -1702,6 +1703,7 @@ fn web_files(config: &Config, p: &Value) -> WebFiles {
 /// The files of an app original, and the lines the model reads before its
 /// words: where a picture was marked, which the app shows on it, and which
 /// file could not be taken.
+#[derive(Default)]
 struct WebFiles {
     kept: Vec<daimon_core::model::Attachment>,
     marked: String,
@@ -1741,9 +1743,17 @@ pub(crate) fn web(config: &Config, p: &Value) -> Item {
             return item;
         }
     }
-    let files = web_files(config, p);
+    // A recording is written down as one of Telegram is.
+    let recording = (p["recording"] == true)
+        .then(|| media::recorded(&p["files"][0]))
+        .flatten();
+    let files = if recording.is_some() {
+        WebFiles::default()
+    } else {
+        web_files(config, p)
+    };
     let text = files.text(text);
-    if text.trim().is_empty() && files.kept.is_empty() {
+    if text.trim().is_empty() && files.kept.is_empty() && recording.is_none() {
         return Item::Refused("a web submission with no text".into());
     }
     let Some(id) = p["client_id"].as_str().filter(|id| !id.is_empty()) else {
@@ -1767,6 +1777,9 @@ pub(crate) fn web(config: &Config, p: &Value) -> Item {
     );
     if p["voice"] == true {
         incoming.kind = InputKind::VoiceTranscript;
+    }
+    if let Some(recording) = recording {
+        return Item::Media(Box::new(incoming), recording);
     }
     files.put(&mut incoming);
     Item::Original(Box::new(incoming))

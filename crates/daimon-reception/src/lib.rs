@@ -15,6 +15,7 @@ mod accept;
 mod cores;
 mod give;
 mod grants;
+mod permits;
 mod program;
 pub mod serve;
 mod sounds;
@@ -22,6 +23,7 @@ mod stands;
 mod tail;
 mod topics;
 mod voice;
+mod works;
 mod wrong;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -39,11 +41,12 @@ use serde_json::{Map, Value};
 pub use accept::Accepts;
 use cores::{Cores, Lacks};
 pub use grants::{Device, Grants, Unknown};
+pub use permits::{May, Permits};
 pub use sounds::Sounds;
 use stands::{Stands, stands};
-pub use tail::{Missed, Tail};
+pub use tail::{Kept, Missed, Tail};
 pub use topics::{Row, Topics, list};
-pub use voice::{Hears, Reads};
+pub use voice::Reads;
 
 /// The identity of the documents of the stream.
 const STREAM: &str = "daimon.gateway-stream/v1";
@@ -81,9 +84,10 @@ pub struct Config {
     /// Who reads aloud. Without it, nothing is read.
     #[serde(default)]
     pub reads: Option<Reads>,
-    /// Who writes down a recording. Without it, none is taken.
+    /// A folder of its own, where it writes until where the stream was told.
+    /// Without it, that ends with the process.
     #[serde(default)]
-    pub hears: Option<Hears>,
+    pub state: Option<PathBuf>,
     /// Where the recordings are kept for some time. Without it, none is.
     #[serde(default)]
     pub sounds: Option<Sounds>,
@@ -192,6 +196,11 @@ impl Door {
         Ok(last.last().map_or(0, |row| row.seq))
     }
 
+    /// Which index it is.
+    pub(crate) fn epoch(&self) -> Result<String, Refusal> {
+        Ok(self.index.epoch()?)
+    }
+
     /// The numbers that there are after one, the smallest first.
     pub fn numbers(&self, after: i64, limit: usize) -> Result<Vec<i64>, Refusal> {
         Ok(self.index.numbers(after, limit)?)
@@ -200,6 +209,8 @@ impl Door {
     /// The conversations, and when something was last said in each.
     /// `archived`: those that are away, and not the others.
     pub fn topics(&self, archived: bool) -> Result<Vec<Row>, Refusal> {
+        // One state of the index for all that the list says.
+        let _now = self.index.still()?;
         let (all, away) = (self.conversations()?, self.away()?);
         let all = (all.into_iter()).filter(|c| away.contains(&c.id) == archived);
         all.map(|c| {
@@ -302,6 +313,8 @@ impl Door {
         if after < 0 || before.is_some_and(|b| b < 0 || after != 0) {
             return Err(Refusal::Invalid);
         }
+        // One state of the index: a row never comes without its conversation.
+        let now = self.index.still()?;
         let known = self.known()?;
         let only = match topic {
             None => None,
@@ -319,6 +332,7 @@ impl Door {
             None => self.index.after(after, STREAM_PAGE)?,
             Some(before) => self.index.before(before, only.as_deref(), STREAM_PAGE)?,
         };
+        drop(now);
         let items = (rows.iter())
             .map(|row| self.event(row, &known))
             .collect::<Result<Vec<_>, _>>()?;

@@ -8,13 +8,13 @@
 //! `RECEIPT.kept` beside it, and it stays until they take that away. The
 //! oldest of the others make room for a new one, and the file `early.json` says how
 //! many went before their time and since when all are there: nobody counts on days
-//! that there are not. With no room even so the new one is not kept, and the file
-//! `full` says since when.
+//! that there are not. With no room even so the new one is not kept, no other goes
+//! for it, and the file `full` says since when.
 //!
 //! The same sound said twice is one file with two receipts: it is there while one
 //! of them is, and counts once.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -102,9 +102,19 @@ impl Sounds {
             used += one.receipt_bytes + if *n == 0 { one.sound_bytes } else { 0 };
             *n += 1;
         }
+        // What was chosen, and the new one, stay whatever goes: with no room for
+        // them none goes before its time.
+        let stays = all.iter().filter(|one| one.kept);
+        let mut sounds = BTreeSet::from([new]);
+        let mut least = size + receipt;
+        for one in stays {
+            let first = sounds.insert(&one.sound);
+            least += one.receipt_bytes + if first { one.sound_bytes } else { 0 };
+        }
+        let fits = least <= self.most;
         for one in all {
             let old = now.duration_since(one.at).is_ok_and(|age| age > life);
-            if one.kept || !(old || used > self.most) {
+            if one.kept || !(old || fits && used > self.most) {
                 continue;
             }
             if !old {

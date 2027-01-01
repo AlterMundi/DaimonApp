@@ -175,6 +175,26 @@ pub fn typed_command(text: &str) -> Option<(String, &str)> {
     Some((format!("/{}", name.to_lowercase()), args.trim()))
 }
 
+/// A selector is deliberate only at the beginning of the human's message.
+/// Quoted text, code blocks and incidental mentions remain ordinary content.
+#[must_use]
+pub fn explicit_selector(text: &str) -> Option<(&str, &str)> {
+    let text = text.trim_start();
+    let selected = text
+        .strip_prefix("/self#")
+        .or_else(|| text.strip_prefix('#'))?;
+    let end = selected.find(char::is_whitespace).unwrap_or(selected.len());
+    let selector = &selected[..end];
+    if selector.is_empty()
+        || selector
+            .chars()
+            .any(|c| matches!(c, '#' | '`' | '"' | '\'' | '<' | '>'))
+    {
+        return None;
+    }
+    Some((selector, selected[end..].trim_start()))
+}
+
 /// Where an entry point hands an ingress item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "admission")]

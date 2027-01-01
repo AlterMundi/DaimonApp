@@ -15,8 +15,12 @@
 //! typed, a move of the conversation and the same id said twice are there
 //! already. Nothing here starts a turn.
 //!
-//! - **Words only, as they were given.** What a microphone heard never comes by
-//!   here, and what the person dictated in the app is a voice of the app.
+//! - **As it was given.** What a microphone heard never comes by here. What the
+//!   person dictated in the app is a voice of the app, and comes as the recording
+//!   that it is: its place is taken with it, and who writes it down is who writes
+//!   down any voice message of this conversation ([`crate::media`]).
+//! - **One thing for each identity**, in whatever conversation
+//!   (`daimon_engine_flag::FlagStore::give`).
 //! - **One that sleeps.** A conversation with no entry running has nobody to
 //!   take it. The entry of the general one does, and only it: it writes the item
 //!   in the journal of the other, which is what wakes it, and keeps nothing of
@@ -32,7 +36,7 @@ use std::time::Duration;
 use daimon_core::files::digest;
 use daimon_core::model::{ReturnAddress, Surface};
 use daimon_engine_flag::{
-    Admission, ConversationKey, EntryPoint, IngressKind, canonical_key, typed_command,
+    ConversationKey, Given as Came, Giving, JournalEntry, canonical_key, typed_command,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -45,8 +49,9 @@ pub(crate) const DOOR: &str = "door";
 const WORDS: usize = 32 * 1024;
 /// The most files that go with it.
 const FILES: usize = 8;
-/// After how long an order is not one any more, as the Gateway has it: a word
-/// about what ran then would stop what runs now.
+/// After how long words are not taken any more, as the Gateway has it: any of
+/// them could be read as an order, and one about what ran then would stop what
+/// runs now. What comes with a file, or is a recording, is content.
 const ORDERS: u64 = 30_000;
 /// How the message begins that an answer to it is addressed to.
 const ASKED: &str = "door:";
@@ -90,10 +95,18 @@ pub(crate) struct Submission {
     id: String,
     /// The person, as the door authenticated them.
     person: String,
-    text: String,
-    /// Whether the words were spoken, and written down here.
+    /// Whether the person named it. Otherwise it went to the general one, or to
+    /// the one that its words chose.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    voice: bool,
+    named: bool,
+    /// The words, for that conversation.
+    text: String,
+    /// All that they wrote, where its beginning chose the conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    typed: Option<String>,
+    /// What they said, in place of words. It is not written down yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recording: Option<File>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     files: Vec<File>,
     /// What the client says of itself.
@@ -124,8 +137,46 @@ impl Submission {
     /// What makes the same id the same original: all that the person gave, and
     /// nothing of when or from where it came again.
     fn content(&self) -> String {
-        let it = json!([self.to, self.person, self.text, self.voice, self.files]);
+        // Where it went by itself is not in it: said again after a name changed,
+        // the same words could choose another one.
+        let to = self.named.then_some(&self.to);
+        let it = json!([to, self.person, self.wrote(), self.recording, self.files]);
         digest(it.to_string().as_bytes())
+    }
+
+    fn wrote(&self) -> &str {
+        self.typed.as_ref().unwrap_or(&self.text)
+    }
+
+    /// Whether what came by the Gateway under its identity is this, where it can
+    /// be told.
+    fn is(&self, there: &JournalEntry) -> Option<bool> {
+        let p = &there.payload;
+        if !p[DOOR].is_null() {
+            return Some(p[DOOR]["content"] == self.content());
+        }
+        let spoken = p["voice"] == true;
+        if spoken != self.recording.is_some() {
+            return Some(false);
+        }
+        if self.named && there.conversation.as_str() != self.to {
+            return Some(false);
+        }
+        let files = |f: &Value| f.as_array().is_some_and(|f| !f.is_empty());
+        let wrote = p["typed"].as_str().or(p["text"].as_str());
+        if spoken || files(&p["files"]) || !self.files.is_empty() {
+            return None;
+        }
+        Some(wrote == Some(self.wrote()))
+    }
+
+    /// Why it is not taken now, if it is not there already.
+    fn late(&self) -> Option<&'static str> {
+        const LATE: &str = "it came too late: it was not given";
+        let order = || typed_command(&self.text).is_some();
+        let words = self.recording.is_none() && self.files.is_empty();
+        let late = self.given_ago_ms.map_or_else(order, |ago| ago > ORDERS);
+        (words && late).then_some(LATE)
     }
 
     fn check(&self, config: &Config) -> Result<(), String> {
@@ -137,23 +188,32 @@ impl Submission {
         if self.id.len() != 36 || !self.id.chars().all(plain) || self.grant.is_empty() {
             return Err("it has no identity, or no permission".into());
         }
-        if self.text.len() > WORDS || self.files.len() > FILES {
+        if self.wrote().len() > WORDS || self.files.len() > FILES {
             return Err("it is longer than what is taken".into());
         }
-        if self.text.trim().is_empty() && self.files.is_empty() {
-            return Err("it says nothing".into());
+        let words = !self.text.trim().is_empty() || !self.files.is_empty();
+        if words == self.recording.is_some() {
+            return Err("it has words, or is a recording".into());
         }
-        if !self.files.iter().all(|f| digest(&f.sha256)) {
+        if !self
+            .files
+            .iter()
+            .chain(&self.recording)
+            .all(|f| digest(&f.sha256))
+        {
             return Err("a file has no digest".into());
         }
         Ok(())
     }
 
-    /// The item of the journal: what `ingress::web` reads.
+    /// The item of the journal: what `ingress::web` reads. An earlier release
+    /// does not know what a recording is, and gives it as a file of the message.
     fn item(&self, door: &Value, by: &str, now: u64) -> Value {
+        let files: Vec<_> = self.recording.iter().chain(&self.files).collect();
+        let spoken = self.recording.is_some();
         json!({
-            "text": self.text, "client_id": self.id, "author": self.person,
-            "voice": self.voice, "files": self.files, "client": self.client,
+            "text": self.text, "typed": self.typed, "client_id": self.id, "author": self.person,
+            "voice": spoken, "recording": spoken, "files": files, "client": self.client,
             "return": {"surface": "web", "conversation": PLACE, "message": format!("{ASKED}{}", self.id)},
             DOOR: {
                 "channel": "app", "door": door, "received_by": by, "grant": self.grant, "content": self.content(),
@@ -263,28 +323,18 @@ fn keep(
             _ => return Err("the journal cannot be read now".into()),
         }
     }
-    let held = flag.with(|s| {
-        // A late order is not given, but one that was taken already is said again.
-        let there = s.journal(&key)?.into_iter().find(|e| e.dedup == dedup);
-        if let Some(there) = there {
-            return Ok(Some(
-                there.payload[DOOR]["content"] == item[DOOR]["content"],
-            ));
-        }
-        if said.given_ago_ms.is_none_or(|ago| ago > ORDERS) && typed_command(&said.text).is_some() {
-            return Ok(None);
-        }
-        let (point, kind) = (EntryPoint::Web, IngressKind::Human);
-        match s.journal_for_owner(&key, point, kind, &dedup, &item, now())? {
-            Admission::Journaled { .. } => Ok(Some(true)),
-            // It is not given for who owns it.
-            Admission::Direct { id, .. } => s.release_direct(id).map(|()| Some(false)),
-        }
-    });
-    match held {
-        Some(Ok(Some(true))) => Ok(json!({ "submitted": said.id })),
-        Some(Ok(Some(false))) => Err("another one has this identity".into()),
-        Some(Ok(None)) => Err("the order came too late: it was not given".into()),
+    let giving = Giving {
+        key: &key,
+        dedup: &dedup,
+        content: &said.content(),
+        item: &item,
+        refused: said.late(),
+    };
+    match flag.with(|s| s.give(giving, now(), |there| said.is(there))) {
+        Some(Ok(Came::Taken | Came::Again)) => Ok(json!({ "submitted": said.id })),
+        Some(Ok(Came::Other)) => Err("another one has this identity".into()),
+        Some(Ok(Came::Refused(why))) => Err(why.into()),
+        Some(Ok(Came::Unsure)) => Ok(json!({ "unsure": true })),
         None => Err("the journal cannot be written now".into()),
         // It may be there: the door does not say that it was not given.
         Some(Err(e)) => {

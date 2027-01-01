@@ -12,7 +12,15 @@ fn grants(dir: &tempfile::TempDir) -> Grants {
         origin: "https://h.example".into(),
         binding: "https://h.example/x:app:human:1".into(),
         human_ref: "human:1".into(),
+        permits: crate::permits::tests::says(&beside(dir), &crate::permits::tests::ALL, true),
     }
+}
+
+/// Where its Home says what it may: not among the grants.
+fn beside(dir: &tempfile::TempDir) -> PathBuf {
+    let path = dir.path().join("home");
+    std::fs::create_dir_all(&path).unwrap();
+    path
 }
 
 /// As the dashboard writes it (`Devices.decide`).
@@ -109,4 +117,30 @@ fn that_it_is_used_is_written_once_a_day() {
     assert_eq!(of(&path), almost);
     let mode = std::fs::metadata(&path).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
+}
+
+/// The same device, before and after its person loses something: nothing is asked
+/// of them again when it comes back.
+#[test]
+fn a_device_may_what_its_person_may_at_each_moment() {
+    use crate::permits::tests::{ALL, says};
+    let dir = tempfile::tempdir().unwrap();
+    let grants = grants(&dir);
+    let path = keep(&dir, &grant(now() + LIFE));
+    let whose = format!("Companion {SECRET}");
+    let may = || {
+        grants
+            .device(100, &whose)
+            .map(|d| (d.may.files, d.may.alerts, d.may.topics))
+    };
+    assert_eq!(may(), Ok((true, true, true)));
+    says(&beside(&dir), &["enabled", "alerts_access"], true);
+    assert_eq!(may(), Ok((false, true, false)));
+    for (gives, let_in) in [(&ALL[..], false), (&ALL[1..], true)] {
+        says(&beside(&dir), gives, let_in);
+        assert_eq!(may(), Err(Unknown::Nobody));
+    }
+    says(&beside(&dir), &ALL, true);
+    assert_eq!(may(), Ok((true, true, true)));
+    assert!(path.exists());
 }

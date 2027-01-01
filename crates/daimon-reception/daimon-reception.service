@@ -13,6 +13,9 @@ Restart=always
 RestartSec=2
 RestartSteps=5
 RestartMaxDelaySec=30
+# It ends what it took before it ends, and what it runs for that is not told to end.
+KillMode=mixed
+TimeoutStopSec=240
 
 [Install]
 WantedBy=default.target

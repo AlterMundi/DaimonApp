@@ -29,6 +29,7 @@ sha2 = "0.10.9"
 tempfile = "3.23.0"
 tokio = { version = "1.47.1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-stream = "0.1.17"
+toml = "0.9.7"
 
 [dev-dependencies]
 daimon-client = { path = "../daimon-client" }

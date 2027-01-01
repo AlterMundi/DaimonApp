@@ -42,6 +42,12 @@ fn checks(config: &Config) -> Result<(), String> {
     config.listen.ok_or("where it answers is not said")?;
     let devices = config.devices.as_ref().ok_or("the devices are not said")?;
     std::fs::read_dir(&devices.folder).map_err(|e| format!("the devices: {e}"))?;
+    let person = (config.person.parse())
+        .map_err(|_| format!("the person {} is not a number", config.person))?;
+    (devices.permits.of(&devices.origin, person))
+        .map_err(|e| format!("what the person may do: {e:?}"))?;
+    let state = config.state.as_ref().ok_or("its own folder is not said")?;
+    std::fs::read_dir(state).map_err(|e| format!("{}: {e}", state.display()))?;
     let door = Door::open(config).map_err(|e| format!("{e:?}"))?;
     door.newest().map_err(|e| format!("{e:?}"))?;
     Ok(())

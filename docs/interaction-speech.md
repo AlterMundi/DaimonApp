@@ -948,7 +948,8 @@ and uncertain effects keep their existing accounting and ownership checks.
 ## A new voice, with the one of always behind it
 
 `scripts/speech_first.py CONFIG` is a command for a `local-command` route. It gives the request to `first` and, if
-that one fails or takes more than `seconds`, to `then`; the person hears one of them. Each time that the first one
+that one fails, takes more than `seconds` or gives what the route would refuse (the same check, within the same 8 MiB),
+to `then`; the person hears one of them. Each time that the first one
 did not read is a line of `journal`, with why and without the words. `timeout_seconds` of the route has to be enough
 for both, and `digest_files` names CONFIG and the programs of the two. With what was tried and failed the cache keeps
 the sound of the second one: after repairing the first, change CONFIG or the route, and it is another voice for it.

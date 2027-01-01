@@ -37,7 +37,7 @@ impl Being {
             files: None,
             alerts: None,
             reads: None,
-            hears: None,
+            state: None,
             sounds: None,
         };
         let journal = FlagStore::open(&dir.path().join("flag.sqlite")).unwrap();

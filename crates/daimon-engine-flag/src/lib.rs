@@ -33,6 +33,7 @@ mod away;
 mod bot;
 mod commands;
 mod gateway;
+mod given;
 mod handover;
 pub mod heard;
 mod holds;
@@ -60,10 +61,13 @@ pub use gateway::{
     GatewayDelivery, GatewayFile, JournalOutcome, gateway_files, read_gateway_file,
     stage_gateway_file,
 };
+pub use given::{Given, Giving};
 pub use handover::{Handover, Step, StopOutcome, WriterEvidence};
 pub use holds::{HoldRow, HoldSaid};
 pub use intent::WithdrawalIntent;
-pub use journal::{Admission, EntryPoint, IngressKind, JournalEntry, typed_command};
+pub use journal::{
+    Admission, EntryPoint, IngressKind, JournalEntry, explicit_selector, typed_command,
+};
 pub use obligation::{
     Asked, EffectAdmission, OPENER, OVER_MATRIX, Obligation, ObligationEvent, Request, SWEPT,
     TakenConsultation, request_content,

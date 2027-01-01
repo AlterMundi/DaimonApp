@@ -920,6 +920,7 @@ impl FlagStore {
         tx.execute_batch(crate::pauses::PAUSES)?;
         tx.execute_batch(crate::holds::HOLDS)?;
         tx.execute_batch(crate::away::PUT_AWAY)?;
+        tx.execute_batch(crate::given::GIVEN)?;
         for (column, definition) in crate::gateway::GATEWAY_COLUMNS {
             let sql =
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('gateway_answers') WHERE name = ?1)";
@@ -1665,6 +1666,18 @@ pub fn canonical_key(selector: &str) -> Option<String> {
     explicit_key(selector).map(|(chat, thread)| format!("{chat}:{thread}"))
 }
 
+/// [`FlagStore::journaled`], also within a write.
+pub(crate) fn with_identity(
+    conn: &Connection,
+    dedup: &str,
+) -> Result<Vec<JournalEntry>, FlagError> {
+    entries(
+        conn,
+        &format!("SELECT {ENTRY_COLUMNS} FROM journal WHERE dedup = ?1 ORDER BY seq"),
+        &[&dedup],
+    )
+}
+
 /// [`FlagStore::journal_for_owner`], within a write.
 pub(crate) fn journal_in(
     tx: &Transaction<'_>,
@@ -1991,11 +2004,7 @@ impl FlagStore {
     /// The items of every conversation that came with this identity
     /// (observation). One that was applied long ago is not there any more.
     pub fn journaled(&self, dedup: &str) -> Result<Vec<JournalEntry>, FlagError> {
-        entries(
-            &self.conn,
-            &format!("SELECT {ENTRY_COLUMNS} FROM journal WHERE dedup = ?1 ORDER BY seq"),
-            &[&dedup],
-        )
+        with_identity(&self.conn, dedup)
     }
 
     /// The position up to which an engine took a conversation's items.

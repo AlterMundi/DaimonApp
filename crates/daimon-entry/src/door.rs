@@ -244,7 +244,7 @@ enum Beside {
         dedup: String,
     },
     /// What the person wrote in an app, of the door of this being.
-    Submit(submit::Submission),
+    Submit(Box<submit::Submission>),
 }
 
 /// The old engine asks, before it pays for something this conversation would

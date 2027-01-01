@@ -25,8 +25,11 @@ use crate::accept::{self, Asks, Who};
 use crate::give::{self, Not};
 use crate::grants::sha256;
 use crate::stands::Stands;
-use crate::voice::{Mute, Sound};
-use crate::{Answer, Ask, Config, Device, Door, Grants, Missed, Refusal, Tail, Topics, Unknown};
+use crate::voice::Sound;
+use crate::works::{Work, Works};
+use crate::{
+    Answer, Ask, Config, Device, Door, Grants, Kept, May, Missed, Refusal, Tail, Topics, Unknown,
+};
 use daimon_client::v1::{
     API, Archived, Binding, Instructions, Journaled, OriginalId, OriginalJournaled, OriginalPage,
     OriginalSubmit, Reference, StreamPage, operation,
@@ -55,38 +58,55 @@ struct Shared {
     missed: watch::Receiver<Missed>,
     reading: Semaphore,
     asks: Asks,
+    works: Works,
 }
 
 type Serves = Arc<Shared>;
 
 /// How often it looks whether another release is in use.
 const RELEASE: Duration = Duration::from_secs(5);
-/// How long what it has in hand may go on once it ends.
+/// How long an app has to end what it is sending once the door ends.
 const HAND: Duration = Duration::from_secs(60);
 
-/// Serves until the process is told to end: what is in hand is answered.
+/// Serves until the process is told to end, or another release is in use.
 pub async fn run(config: Config, listen: tokio::net::TcpListener) -> Result<(), String> {
-    let (app, follows) = app(config)?;
     let mut end = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| e.to_string())?;
-    let (ends, ended) = tokio::sync::oneshot::channel();
     let ends = async move {
         tokio::select! {
             _ = end.recv() => {}
             () = succeeded() => eprintln!("daimon-reception: another release is in use"),
         }
+    };
+    until_end(config, listen, ends, HAND).await
+}
+
+/// Serves until then. What was taken goes on to its end, also for an app that is
+/// gone: each thing has its own time, and no other process would know of it.
+async fn until_end(
+    config: Config,
+    listen: tokio::net::TcpListener,
+    end: impl Future<Output = ()> + Send + 'static,
+    hand: Duration,
+) -> Result<(), String> {
+    let (app, follows, works) = app(config)?;
+    let (ends, ended) = tokio::sync::oneshot::channel();
+    let ends = async move {
+        end.await;
         follows.abort();
         let _ = ends.send(());
     };
     let served = axum::serve(listen, app).with_graceful_shutdown(ends);
     let too_long = async {
         let _ = ended.await;
-        tokio::time::sleep(HAND).await;
+        tokio::time::sleep(hand).await;
     };
-    tokio::select! {
+    let served = tokio::select! {
         served = served => served.map_err(|e| e.to_string()),
         () = too_long => Ok(()),
-    }
+    };
+    works.end().await;
+    served
 }
 
 /// Until the path that this was started by leads to another program: the unit
@@ -106,15 +126,24 @@ async fn succeeded() {
 }
 
 /// What answers, and who looks for news for as long as it does.
-pub fn app(config: Config) -> Result<(Router, tokio::task::JoinHandle<()>), String> {
+pub(crate) fn app(config: Config) -> Result<(Router, tokio::task::JoinHandle<()>, Works), String> {
     let person = (config.person.parse())
         .map_err(|_| format!("the person {} is not a number", config.person))?;
     let grants = config.devices.clone().ok_or("the devices are not said")?;
     let door = Door::open(&config).map_err(|e| format!("{e:?}"))?;
     let newest = door.newest().map_err(|e| format!("{e:?}"))?;
-    let (tell, told) = watch::channel(newest);
-    let (count, missed) = watch::channel(Missed::default());
-    let follows = tokio::spawn(follow(config.clone(), newest, tell, count));
+    let (kept, tail) = match &config.state {
+        None => (None, Tail::from(newest)),
+        Some(folder) => {
+            let epoch = door.epoch().map_err(|e| format!("{e:?}"))?;
+            let (kept, tail) = Kept::open(folder, &epoch, newest)?;
+            (Some(kept), tail)
+        }
+    };
+    let (tell, told) = watch::channel(tail.told());
+    let (count, missed) = watch::channel(tail.counted());
+    let follows = tokio::spawn(follow(config.clone(), (kept, tail), tell, count));
+    let works = Works::default();
     let shared = Arc::new(Shared {
         config,
         person,
@@ -125,6 +154,7 @@ pub fn app(config: Config) -> Result<(Router, tokio::task::JoinHandle<()>), Stri
         missed,
         reading: Semaphore::new(READS),
         asks: Asks::default(),
+        works: works.clone(),
     });
     let app = Router::new()
         .route("/v1/health", get(health))
@@ -143,7 +173,7 @@ pub fn app(config: Config) -> Result<(Router, tokio::task::JoinHandle<()>), Stri
         .route("/api/gateway/v1/alerts", get(alerts))
         .merge(pages())
         .with_state(shared);
-    Ok((app, follows))
+    Ok((app, follows, works))
 }
 
 /// How it goes, for who takes care of it: no word of anybody.
@@ -160,18 +190,19 @@ async fn health(State(of): State<Serves>) -> Json<Value> {
 /// the last number would pass over a hole that is still waited for.
 async fn follow(
     config: Config,
-    newest: i64,
+    (mut kept, tail): (Option<Kept>, Tail),
     tell: watch::Sender<i64>,
     count: watch::Sender<Missed>,
 ) {
     let mut counted = Instant::now();
-    let mut of = (None::<Door>, Tail::from(newest));
+    let mut of = (None::<Door>, tail);
     let mut every = tokio::time::interval(LOOKS);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut failed = false;
     loop {
         every.tick().await;
         let (door, mut tail) = of;
+        let mut keeps = kept.take();
         let config = config.clone();
         let counts = counted.elapsed() >= BEATS;
         if counts {
@@ -182,31 +213,41 @@ async fn follow(
                 let door = door.map_or_else(|| Door::open(&config), Ok)?;
                 let next = |after, limit| door.numbers(after, limit);
                 let until = tail.until(Instant::now(), next)?;
-                let missed = (counts.then(|| tail.missed(next))).transpose()?;
-                Ok::<_, Refusal>((door, until, missed))
+                if counts {
+                    tail.missed(next)?;
+                }
+                Ok::<_, Refusal>((door, until))
             };
             let seen = looks();
-            (tail, seen)
+            // Before it is told: the next process never goes on from further.
+            let written = keeps.as_mut().map_or(Ok(()), |k| k.keep(&tail));
+            let seen = seen.and_then(|seen| {
+                written.map_err(Refusal::Unavailable)?;
+                Ok(seen)
+            });
+            (keeps, tail, seen)
         });
-        match looked.await {
-            Ok((tail, Ok((door, until, missed)))) => {
-                if let Some(missed) = missed {
-                    if missed.late > count.borrow().late {
-                        eprintln!("daimon-reception: {} came too late to be told", missed.late);
-                    }
-                    count.send_replace(missed);
+        let Ok((keeps, tail, seen)) = looked.await else {
+            return;
+        };
+        kept = keeps;
+        match seen {
+            Ok((door, until)) => {
+                let missed = tail.counted();
+                if missed.late > count.borrow().late {
+                    eprintln!("daimon-reception: {} came too late to be told", missed.late);
                 }
+                count.send_replace(missed);
                 of = (Some(door), tail);
                 failed = false;
                 tell.send_if_modified(|was| std::mem::replace(was, until) != until);
             }
-            Ok((tail, Err(why))) => {
+            Err(why) => {
                 of = (None, tail);
                 if !std::mem::replace(&mut failed, true) {
                     eprintln!("daimon-reception: the index is not followed: {why:?}");
                 }
             }
-            Err(_) => return,
         }
     }
 }
@@ -281,6 +322,21 @@ impl From<Refusal> for No {
     }
 }
 
+/// What needs more than the conversation itself, if its person may do it now.
+fn may(does: bool) -> Result<(), No> {
+    does.then_some(()).ok_or(No::Told(
+        StatusCode::FORBIDDEN,
+        "Companion access is limited to the integrating conversation",
+    ))
+}
+
+/// What is done to its end once it is taken, whatever becomes of who asked.
+fn work(of: &Serves) -> Result<Work, No> {
+    of.works.begin().ok_or(No::Given(
+        "this door is changing its version. Send it again in a moment".into(),
+    ))
+}
+
 const LOST: No = No::Told(StatusCode::SERVICE_UNAVAILABLE, "It did not end; ask again");
 
 /// Who asks: one device, named once.
@@ -328,12 +384,11 @@ fn private(answer: impl IntoResponse) -> Response {
     ([(header::CACHE_CONTROL, "private, no-store")], answer).into_response()
 }
 
-/// What this door does of the contract.
-fn operations(config: &Config) -> BTreeMap<&'static str, Value> {
+/// What this door does of the contract, for who may do that.
+fn operations(config: &Config, may: May) -> BTreeMap<&'static str, Value> {
     let gives = config.files.is_some();
-    let hears = gives && config.hears.is_some();
     let voice = [
-        (hears, operation::VOICE_SUBMIT, "/api/gateway/v1/voice"),
+        (gives, operation::VOICE_SUBMIT, "/api/gateway/v1/voice"),
         (
             config.reads.is_some(),
             operation::SPEECH_READ,
@@ -376,6 +431,12 @@ fn operations(config: &Config) -> BTreeMap<&'static str, Value> {
     read.chain(writes.into_iter().filter(|_| gives))
         .chain(alerts)
         .chain(voice.map(|(_, name, path)| (name, "POST", path)))
+        .filter(|(name, ..)| match *name {
+            operation::FILE_READ => may.files,
+            operation::ALERT_LIST => may.alerts,
+            operation::TOPIC_LIST | operation::TOPIC_ARCHIVE => may.topics,
+            _ => true,
+        })
         .map(|(name, method, path)| (name, json!({"method": method, "path": path})))
         .collect()
 }
@@ -384,7 +445,7 @@ async fn descriptor(State(of): State<Serves>, headers: HeaderMap) -> Result<Resp
     let device = device(&of, &headers).await?;
     Ok(private(Json(json!({
         "schema": API, "api": 1, "client": {"kind": "device", "person": device.person},
-        "operations": operations(&of.config),
+        "operations": operations(&of.config, device.may),
         "home_publisher": {"credential": "HomePublisher", "operations": {}, "surfaces": ["web", "holodeck"]},
     }))))
 }
@@ -447,7 +508,7 @@ async fn topics(
 ) -> Result<Response, No> {
     let wrong = No::Told(StatusCode::BAD_REQUEST, "Invalid list of conversations");
     let Query(Which { archived }) = of_which.map_err(|_| wrong)?;
-    device(&of, &headers).await?;
+    may(device(&of, &headers).await?.may.topics)?;
     let rows = read(&of, &headers, move |door| door.topics(archived));
     let (main, gives) = (of.config.main.as_deref(), of.config.files.is_some());
     let list = if archived {
@@ -455,7 +516,7 @@ async fn topics(
     } else {
         of.topics.list(main, gives, rows).await?
     };
-    device(&of, &headers).await?;
+    may(device(&of, &headers).await?.may.topics)?;
     Ok(private(Json(&*list)))
 }
 
@@ -473,7 +534,7 @@ async fn archives(
     Path(topic): Path<String>,
     body: Body,
 ) -> Result<Response, No> {
-    gives(&of, &headers).await?;
+    may(gives(&of, &headers).await?.0.may.topics)?;
     let wrong = || No::Told(StatusCode::BAD_REQUEST, "Say whether it is archived");
     let body = to_bytes(body, 1024).await.map_err(|_| wrong())?;
     let said: Archived = serde_json::from_slice(&body).map_err(|_| wrong())?;
@@ -485,7 +546,10 @@ async fn archives(
         return Err(No::Told(StatusCode::CONFLICT, why));
     }
     let (device, store) = gives(&of, &headers).await?;
+    may(device.may.topics)?;
+    let work = work(&of)?;
     let done = tokio::task::spawn_blocking(move || {
+        let _work = work;
         // One that is not there is not made here: nobody would read it.
         if !store.exists() {
             return Err("there is no store".to_owned());
@@ -519,7 +583,9 @@ async fn file(
     headers: HeaderMap,
     Path((seq, sha256)): Path<(i64, String)>,
 ) -> Result<Response, No> {
+    may(device(&of, &headers).await?.may.files)?;
     let (file, body) = read(&of, &headers, move |door| door.file(seq, &sha256)).await?;
+    may(device(&of, &headers).await?.may.files)?;
     let named = format!("attachment; filename*=UTF-8''{}", quoted(&file.name));
     Ok((
         [
@@ -591,36 +657,53 @@ async fn submit(State(of): State<Serves>, headers: HeaderMap, body: Body) -> Res
     gives(&of, &headers).await?;
     let wrong = || Not::Asked("Provide one original message of at most 32 KiB");
     let body = to_bytes(body, ORIGINAL).await.map_err(|_| wrong())?;
+    let late = since(came);
     let original = serde_json::from_slice(&body).map_err(|_| wrong())?;
-    let (answer, _) = given(&of, &headers, original, came, false).await?;
-    Ok(answer)
+    given(&of, &headers, original, None, late).await
 }
 
-/// Gives an original to who takes it, and says that it is there and of which
-/// conversation it is.
+/// How long it took to come in whole, in milliseconds. What is done with it after
+/// that does not make it older.
+fn since(came: Instant) -> u64 {
+    u64::try_from(came.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// What the person said, whole: what it is, and its bytes.
+struct Recorded {
+    mime: String,
+    audio: Vec<u8>,
+}
+
+/// Gives an original to who takes it, and says that it is there.
 async fn given(
     of: &Serves,
     headers: &HeaderMap,
     original: OriginalSubmit,
-    came: Instant,
-    spoken: bool,
-) -> Result<(Response, String), No> {
+    recorded: Option<Recorded>,
+    late: u64,
+) -> Result<Response, No> {
     let all = read(of, headers, |door| door.conversations()).await?;
     // Who it is now that it is whole.
     let (device, store) = gives(of, headers).await?;
     let (config, said) = (of.config.clone(), original.clone());
+    let work = work(of)?;
     let given = tokio::task::spawn_blocking(move || {
-        let late = u64::try_from(came.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let message = give::message(&config, &store, &all, &device, &said, late)?;
-        let to = message.says["submit"]["to"]
-            .as_str()
-            .unwrap_or("")
-            .to_owned();
-        give::give(&if spoken { message.spoken() } else { message })?;
-        Ok::<_, Not>(to)
+        let _work = work;
+        let sound = (recorded.as_ref()).map(|r| give::sound(&store, &r.mime, &r.audio));
+        let sound = sound.transpose()?;
+        let message = give::message(&config, &store, &all, &device, &said, sound, late)?;
+        give::give(&message)?;
+        // It is there already: the app is not told that it is not for this.
+        if let (Some(sounds), Some(of)) = (&config.sounds, recorded) {
+            let source = json!({"id": said.id, "conversation": message.to()});
+            if let Err(why) = sounds.keep(&source, &of.mime, &of.audio) {
+                eprintln!("daimon-reception: a recording is not kept: {why}");
+            }
+        }
+        Ok::<_, Not>(())
     });
-    let to = given.await.map_err(|e| Not::Sure(e.to_string()))??;
-    Ok((journaled(original), to))
+    given.await.map_err(|e| Not::Sure(e.to_string()))??;
+    Ok(journaled(original))
 }
 
 fn journaled(original: OriginalSubmit) -> Response {
@@ -648,11 +731,17 @@ fn spoken(headers: &HeaderMap) -> Option<OriginalSubmit> {
     ];
     let kind = said(headers, "content-type")?.split(';').next()?;
     let ago = said(headers, "x-given-ago-ms").map(str::parse).transpose();
-    let to = (said(headers, "x-reply-source")).zip(said(headers, "x-reply-revision"));
-    let to = to.map(|(source, revision)| Reference {
-        source: source.to_owned(),
-        revision: revision.to_owned(),
-    });
+    // One without the other names nothing: it is not taken for none.
+    let to = match (
+        headers.contains_key("x-reply-source"),
+        headers.contains_key("x-reply-revision"),
+    ) {
+        (false, false) => None,
+        _ => Some(Reference {
+            source: said(headers, "x-reply-source")?.to_owned(),
+            revision: said(headers, "x-reply-revision")?.to_owned(),
+        }),
+    };
     let mut more = serde_json::Map::new();
     if let Some(to) = to {
         more.insert("reply".into(), json!(to));
@@ -668,9 +757,8 @@ fn spoken(headers: &HeaderMap) -> Option<OriginalSubmit> {
     SOUNDS.contains(&kind.trim()).then_some(original)
 }
 
-/// A recording of what the person said: it is written down here, and its words
-/// are the original. The app keeps the sound until it is told that they are
-/// there.
+/// A recording of what the person said. It is the original, in its order: who
+/// takes it writes it down, and says so there if it cannot.
 async fn recording(
     State(of): State<Serves>,
     headers: HeaderMap,
@@ -678,50 +766,19 @@ async fn recording(
 ) -> Result<Response, No> {
     let came = Instant::now();
     gives(&of, &headers).await?;
-    let hears = (of.config.hears.as_ref()).ok_or(No::Told(
-        StatusCode::NOT_FOUND,
-        "Nobody writes down what is said here",
-    ))?;
     let wrong = || Not::Asked("Provide one finalized recording of at most 20 MiB");
-    let mut original = spoken(&headers).ok_or_else(wrong)?;
+    let original = spoken(&headers).ok_or_else(wrong)?;
     let most = usize::try_from(give::FILE).unwrap_or(usize::MAX);
     let audio = to_bytes(body, most).await.map_err(|_| wrong())?;
-    if Some(sha256(&audio).as_str()) != said(&headers, "x-audio-sha256") {
+    let late = since(came);
+    if audio.is_empty() || Some(sha256(&audio).as_str()) != said(&headers, "x-audio-sha256") {
         return Err(wrong().into());
     }
-    let (_, store) = gives(&of, &headers).await?;
-    // One that is there already is not listened to again: it could be heard
-    // otherwise, and then it would be another one with the same name.
-    let (config, id) = (of.config.clone(), original.id.clone());
-    match read(&of, &headers, move |door| door.stands(&config, &store, &id)).await? {
-        Stands::Here(_) => return Ok(journaled(original)),
-        Stands::Foreign => return Err(Not::Given("it is of another person".into()).into()),
-        Stands::Nowhere => {}
-    }
-    original.text = hears.words(&audio).await.map_err(|why| {
-        Not::Given(match why {
-            Mute::Told(why) => why.into(),
-            Mute::Failed(why) => {
-                eprintln!("daimon-reception: a recording: {}", why.escape_debug());
-                "it could not be written down; send it again or write it".into()
-            }
-        })
-    })?;
-    let (id, config) = (original.id.0.clone(), of.config.clone());
-    let (answer, to) = given(&of, &headers, original, came, true).await?;
-    if config.sounds.is_some() {
-        let mime = said(&headers, "content-type").unwrap_or("").to_owned();
-        // what was said is there already: it is not said that it is not for this
-        tokio::task::spawn_blocking(move || {
-            let sounds = config.sounds.as_ref();
-            let kept =
-                sounds.map(|s| s.keep(&json!({"id": id, "conversation": to}), &mime, &audio));
-            if let Some(Err(why)) = kept {
-                eprintln!("daimon-reception: a recording is not kept: {why}");
-            }
-        });
-    }
-    Ok(answer)
+    let recorded = Recorded {
+        mime: (said(&headers, "content-type").unwrap_or_default()).to_owned(),
+        audio: audio.to_vec(),
+    };
+    given(&of, &headers, original, Some(recorded), late).await
 }
 
 #[derive(Deserialize)]
@@ -735,7 +792,7 @@ async fn alerts(
     headers: HeaderMap,
     Query(asked): Query<Spoken>,
 ) -> Result<Response, No> {
-    device(&of, &headers).await?;
+    may(device(&of, &headers).await?.may.alerts)?;
     let path = of
         .config
         .alerts
@@ -744,7 +801,7 @@ async fn alerts(
     let read = move || crate::wrong::wrong(&path, asked.language.as_deref());
     let said = tokio::task::spawn_blocking(read).await;
     let said = said.map_err(|_| LOST)?;
-    device(&of, &headers).await?;
+    may(device(&of, &headers).await?.may.alerts)?;
     Ok(private(Json(said)))
 }
 
@@ -798,6 +855,8 @@ async fn speech(State(of): State<Serves>, headers: HeaderMap, body: Body) -> Res
     let (its, name, turns) = (reads.clone(), voice.to_owned(), of.clone());
     let sound = tokio::spawn(async move {
         let _turn = turns.reading.acquire().await.map_err(|e| e.to_string())?;
+        // One that did not begin is not begun by who ends.
+        let _work = turns.works.begin().ok_or("the door ends")?;
         (its.read(&name, &asked.source, &text, asked.offset)).await
     });
     let sound = sound.await.map_err(|_| LOST)?;
@@ -879,7 +938,11 @@ async fn upload(State(of): State<Serves>, headers: HeaderMap, body: Body) -> Res
     let most = usize::try_from(give::FILE).unwrap_or(usize::MAX);
     let bytes = to_bytes(body, most).await.map_err(|_| wrong())?;
     let (_, store) = gives(&of, &headers).await?;
-    let kept = tokio::task::spawn_blocking(move || give::keep(&store, &named, &bytes));
+    let work = work(&of)?;
+    let kept = tokio::task::spawn_blocking(move || {
+        let _work = work;
+        give::keep(&store, &named, &bytes)
+    });
     Ok(private(Json(
         kept.await.map_err(|e| Not::Sure(e.to_string()))??,
     )))
@@ -1000,6 +1063,17 @@ async fn person(of: &Serves, headers: &HeaderMap) -> Result<String, No> {
     }
     let cookies = said(headers, "cookie").unwrap_or_default();
     let token = accept::person(&of.config, cookies).await;
+    // Their Home knows them, and they may not be let in here any more.
+    kept(of, |of| {
+        Ok(match of.grants.may(of.person) {
+            Err(Unknown::Nobody) => Err(No::Told(
+                StatusCode::FORBIDDEN,
+                "This account has no receiving conversation grant",
+            )),
+            other => other.map(|_| Ok(()))?,
+        })
+    })
+    .await??;
     token.map_err(|who| match who {
         Who::Nobody => No::Told(StatusCode::UNAUTHORIZED, "Sign in to your conversation"),
         Who::Other => No::Told(

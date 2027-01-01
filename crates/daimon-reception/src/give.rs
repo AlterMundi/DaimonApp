@@ -7,6 +7,9 @@
 //! - **Its own entry first.** If nobody is there, the conversation sleeps, and
 //!   the entry of the general one leaves it in the journal of the other. There
 //!   is no third way.
+//! - **Its words may choose it.** A message to no conversation in particular
+//!   that begins with `#Topic` is for that one, as the Gateway has it, and no
+//!   other has a word of it.
 //! - **Nothing is given twice.** An entry that may have it is not asked again
 //!   here: the same id, given again by the app, is the same original.
 
@@ -16,7 +19,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use daimon_client::v1::{Binding, OriginalFile, OriginalSubmit, Reference};
-use daimon_engine_flag::{ConversationKey, FlagStore, read_gateway_file, stage_gateway_file};
+use daimon_engine_flag::{
+    ConversationKey, FlagStore, explicit_selector, read_gateway_file, stage_gateway_file,
+};
 use daimon_stream::Conversation;
 use serde_json::{Value, json};
 
@@ -121,21 +126,32 @@ pub(crate) struct Message {
 }
 
 impl Message {
-    /// Its words were said aloud, and written down here.
-    pub(crate) fn spoken(mut self) -> Self {
-        self.says["submit"]["voice"] = true.into();
-        self
+    /// The conversation that it is for.
+    pub(crate) fn to(&self) -> String {
+        let to = self.says["submit"]["to"].as_str();
+        to.unwrap_or_default().to_owned()
     }
 }
 
+/// Keeps what the person said, as the entry that writes it down finds it.
+pub(crate) fn sound(store: &Path, mime: &str, bytes: &[u8]) -> Result<Value, Not> {
+    let kept = stage_gateway_file(store, bytes);
+    let kept = kept.map_err(|e| Not::Given(format!("the recording could not be kept: {e}")))?;
+    let mime = mime.split(';').next().unwrap_or_default().trim();
+    let kind = mime.rsplit('/').next().unwrap_or_default();
+    Ok(json!({"name": format!("voice.{kind}"), "media_type": mime, "sha256": kept}))
+}
+
 /// What a device of the person gives, as an entry takes it. `late`: how long it
-/// took to come in, in milliseconds.
+/// took to come in, in milliseconds. `recording`: what they said, in place of
+/// words ([`sound`]).
 pub(crate) fn message(
     config: &Config,
     store: &Path,
     all: &[Conversation],
     device: &Device,
     original: &OriginalSubmit,
+    recording: Option<Value>,
     late: u64,
 ) -> Result<Message, Not> {
     let OriginalSubmit {
@@ -170,12 +186,27 @@ pub(crate) fn message(
             }
         }
     }
-    if text.trim().is_empty() && files.is_empty() {
+    if text.trim().is_empty() && files.is_empty() && recording.is_none() {
         return Err(Not::Asked("A message has words or a file"));
     }
     let main = (all.iter()).find(|c| Some(&c.id) == config.main.as_ref());
+    let named = reply.is_some();
+    let mut words = text.as_str();
     let to = match reply {
-        None => main.ok_or_else(|| Not::Given("there is no general conversation here".into()))?,
+        None => {
+            let main =
+                main.ok_or_else(|| Not::Given("there is no general conversation here".into()))?;
+            match chosen(store, all, main, text)? {
+                None => main,
+                Some((_, "")) if files.is_empty() => {
+                    return Err(Not::Given("write a message after the selector".into()));
+                }
+                Some((to, rest)) => {
+                    words = rest;
+                    to
+                }
+            }
+        }
         Some(named) => {
             let its = |c: &&Conversation| destination(c).is_some_and(|d| json!(d) == *named);
             all.iter().find(its).ok_or_else(|| {
@@ -188,9 +219,16 @@ pub(crate) fn message(
         Not::Given("the conversation cannot be reached now".into())
     })?;
     let mut says = json!({
-        "to": to.id, "id": id.0, "person": config.person, "text": text, "files": files,
+        "to": to.id, "id": id.0, "person": config.person, "text": words, "files": files,
+        "named": named,
         "client": {"surface": "daimonapp", "device": device.kind}, "grant": device.id,
     });
+    if words != text {
+        says["typed"] = text.as_str().into();
+    }
+    if let Some(recording) = recording {
+        says["recording"] = recording;
+    }
     if let Some(ago) = given_ago_ms {
         says["given_ago_ms"] = json!(ago.saturating_add(late));
     }
@@ -198,6 +236,54 @@ pub(crate) fn message(
         doors,
         says: json!({ "submit": says }),
     })
+}
+
+/// The conversation that the beginning of a text chooses, and the rest of it. None
+/// if it names none of them: it is a word like another.
+fn chosen<'a, 't>(
+    store: &Path,
+    all: &'a [Conversation],
+    main: &Conversation,
+    text: &'t str,
+) -> Result<Option<(&'a Conversation, &'t str)>, Not> {
+    let Some((name, rest)) = explicit_selector(text) else {
+        return Ok(None);
+    };
+    // By its number too: `t12`.
+    let chat = main.id.split_once(':').map_or("", |(chat, _)| chat);
+    let number = name.strip_prefix(['t', 'T']);
+    let number = number.and_then(|n| n.parse::<i64>().ok());
+    let id = if let Some(number) = number {
+        Some(format!("{chat}:{number}"))
+    } else {
+            let unknown = |e: &dyn std::fmt::Display| {
+                eprintln!("daimon-reception: what is called {name}: {e}");
+                Not::Given("it cannot be known now which conversation that is".into())
+            };
+            if !store.exists() {
+                return Err(unknown(&"there is no store"));
+            }
+            let named = FlagStore::read_only(store).and_then(|s| s.conversation_named(name));
+            let named = named.map_err(|e| unknown(&e))?;
+            named.map(|(key, _)| key.as_str().to_owned())
+    };
+    let plain = |name: &str| name.trim_start_matches('#').to_lowercase();
+    let its = |c: &&Conversation| match &id {
+        Some(id) => c.id == *id,
+        // Nobody of the new engine has that name: one that is known here may.
+        None => plain(&c.name) == plain(name),
+    };
+    let mut found = all.iter().filter(its);
+    match (found.next(), found.next()) {
+        (Some(_), Some(_)) => Err(Not::Given(format!(
+            "more than one conversation is called {name}: choose it in the list"
+        ))),
+        (Some(one), None) if one.id != main.id => Ok(Some((one, rest))),
+        (None, _) if id.is_some() && number.is_none() => Err(Not::Given(format!(
+            "the conversation {name} is not there now"
+        ))),
+        _ => Ok(None),
+    }
 }
 
 /// Where the entry of a conversation is, and after it that of the general one:
