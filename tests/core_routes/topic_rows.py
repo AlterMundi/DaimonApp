@@ -1966,28 +1966,31 @@ def written_by_turns(x, steers, tag, moment, lead, places):
         assert not settled(x, f'{tag}lead'), 'the turn at work ended before: this shows nothing'
     wait('all answered', lambda: all(settled(x, name) for name in names), 40)
 
-    # What was written in the app is in Telegram once, under its client, and
-    # its answer as that of the others.
-    def copies(name):
-        return [t for t in x.texts(name) if t.startswith('DaimonApp\n')]
+    # What was written in the app is in Telegram once, under its client. Each
+    # message, the one at work too, is answered there once: one reply may answer
+    # several, and quotes what it was told of the others.
+    sent = [*([(f'{tag}lead', lead)] if lead else []), *messages]
 
-    def answered(name):
-        return any(name in QUOTED.sub('', t) for t in x.texts(name) if t not in copies(name))
+    def counted():
+        posts = x.texts('')
+        # What the fixture adds to the prompt goes on in its last line, which may be a quoted one.
+        replies = [QUOTED.sub('', t.replace(' (I remember ', '\n(I remember ').replace(' Also incorporated: ', '\nAlso incorporated: '))
+                   for t in posts if t.startswith('Reply:')]
+        return {name: (sum(name in t for t in replies), sum(t.startswith('DaimonApp\n') and name in t for t in posts)) for name, _ in sent}
     # Each copy is one more post, and a chat takes only so many a minute.
-    wait('the answers in Telegram', lambda: all(answered(name) for name in names), 90)
+    wait('the answers in Telegram', lambda: all(answers for answers, _ in counted().values()), 90)
     whole = '\n'.join(history(x))
     text = QUOTED.sub('', whole)
     order, times = sorted(names, key=text.find), [text.count(n) for n in names]
     told = [whole.count(n) - text.count(n) for n in names]
-    copied = [len(copies(name)) for name in names]
-    of_the_app = [int(place == 'A') for _, place in messages]
+    shown, once = counted(), {name: (1, int(place == 'A')) for name, place in sent}
     # One that ends takes the first of them, or none any more.
     allowed = [names] if not steers else [in_two_queues(messages, lead), *([in_two_queues(messages, None)] if moment == 'one ends' else [])]
     # Each is told once to the one before it that was read after it.
     passed = [int(any(order.index(e) > order.index(n) for e in names[:i])) for i, n in enumerate(names)]
-    if order not in allowed or (times, told, copied) != ([1] * len(names), passed, of_the_app):
+    if order not in allowed or (times, told, shown) != ([1] * len(names), passed, once):
         return {'read in the order': order, 'expected': allowed, 'times': times, 'told to one that waited': told,
-                'copied to Telegram': copied, 'of the app': of_the_app}
+                'answers and copies in Telegram': shown, 'to be': once}
     return None
 
 
