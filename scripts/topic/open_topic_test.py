@@ -367,6 +367,36 @@ class Case(unittest.TestCase):
                 host.care('t60', {'conversation': '100:60', 'name': 'x'})
             self.assertEqual((tell.call_count, opens.call_count), (says, 0), told)
 
+    def test_whoever_asked_one_that_does_not_start_or_is_gone_reads_why_once(self):
+        """Its person was told before, or cannot be: that is no word to whoever commissioned something, also later."""
+        for no, told, says in ((True, True, 'no release can take it'), (True, 'unknown', 'no release can take it'), (False, 'queued', 'it is not known whether'), (None, None, 'does not exist any more')):
+            pathlib.Path(self.entry['flag_store']).unlink(missing_ok=True)
+            with contextlib.closing(sqlite3.connect(self.entry['flag_store'])) as db, db:
+                db.execute('CREATE TABLE obligations(executor, state)')
+            host, at = self.host(), self.at()
+            (at / 'opening.json').write_text(json.dumps({**NEW('100:60', 'Garden'), 'state': 'served' if told else 'gone', 'since': 7}))
+            (at / 'release.json').write_text(json.dumps({'opened': 'core-old', **({'silent': {'no': no, 'told': told}} if told else {})}))
+            given = []
+
+            def asked(state='open'):
+                with contextlib.closing(sqlite3.connect(self.entry['flag_store'])) as db, db:
+                    db.execute("INSERT INTO obligations VALUES('100:60', ?)", (state,))
+            with self.subTest(told=told), mock.patch.object(host, 'units', return_value={'daimon-t60'}), mock.patch.object(host, 'post') as post, mock.patch.object(host, 'open') as opens, \
+                    mock.patch.object(host, 'flagged', side_effect=lambda *a: given.append(a)):
+                def looks(times=3):
+                    for _ in range(times):
+                        host.care('t60', {'conversation': '100:60', 'name': 'x'})
+                    return len(given)
+                asked('withdrawn')
+                self.assertEqual(looks(), 0)
+                asked()
+                self.assertEqual(looks(), 1)
+                asked()  # one that comes later: the store tells each commission once for each name
+                self.assertEqual(looks(), 2)
+                verb, key, name, how, text = given[0]
+                self.assertEqual((verb, key, how, says in text, given[1]), ('tell-asked', '100:60', 'blocked', True, given[0]), text)
+                self.assertEqual((post.call_count, opens.call_count, host.troubles), (0, 0, []))
+
     def test_a_configuration_that_is_cut_is_in_the_alert_of_the_opener(self):
         """Its Topic does not start, and whoever would give the alert of that reads where from this file: nothing of it is guessed."""
         self.entry['alerts'] = ALERTS

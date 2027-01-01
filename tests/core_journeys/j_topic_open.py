@@ -89,6 +89,10 @@ O18. a commission opens a closed Topic, and its opening fails: whoever asked
 O19. a new Topic that the gate of its birth refuses: its person is told once,
     there is an alert, and what is commissioned to it then, by its name, is
     blocked with why. Repaired, both are done once.
+O26. Topics that no release can take, whose person was told (or the app has it to
+    say, or it is not known whether they were), and one that does not exist any
+    more: whoever commissioned something to one reads once that it is blocked
+    and why, also of what came later, and the person is not told again.
 
 usage: j_topic_open.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag>
 """
@@ -1434,6 +1438,35 @@ def o19():
         report('O19 a new Topic that the gate refuses: its person is told and what is commissioned to it is blocked with why; repaired, it answers and does it once', counts)
 
 
+def o26():
+    with host() as (x, h):
+        names = {60: 'Garden', 61: 'Orchard', 62: 'Meadow', 63: 'Hedge'}
+        since, _ = idle(x, h, *names.items())
+        h.over.set()
+        h.timer.join()
+        # What ran there last says no to the only other release that opened: no release can take them.
+        h.instead('core-two', '[ "$1" = rollback-check ] && { echo \'{"ok": false, "blockers": ["a store of later"], "notes": []}\'; exit 1; }')
+        for thread, said in ((60, {}), (61, {'no': 'queued'}), (62, {'no': 'unknown'})):
+            path = h.state / f'daimon-t{thread}/release.json'
+            path.write_text(json.dumps({**json.loads(path.read_text()), 'ran': 'core-two', 'said': said}))
+        host_entry.private(h.state / 'daimon-t63/opening.json', json.dumps({**h.record('t63'), 'state': 'gone'}))
+        first = commissions(x, h, *((name, f'{name.lower()}1') for name in names.values()))
+        opener_works(h)
+        for name, c in zip(names.values(), first):
+            wait(f'whoever asked {name} reads that it is blocked', lambda c=c: stands(x, c) == 'blocked', 300)
+        second = commissions(x, h, *((name, f'{name.lower()}2') for name in names.values()))
+        for name, c in zip(names.values(), second):
+            wait(f'and of what came later to {name}', lambda c=c: stands(x, c) == 'blocked', 120)
+        time.sleep(15)
+        why = lambda c: [(b, 'no release can take it' in t, 'does not exist any more' in t) for b, t in told(x, c)]  # noqa: E731
+        silent = [json.loads((h.state / f'daimon-t{t}/release.json').read_text())['silent']['told'] for t in (60, 61, 62)]
+        counts = {'silent': silent, 'told': [[why(c) for c in asked] for asked in (first, second)], 'person': [len(posts(x, t, 'ninguna versión')) + len(posts(x, t, 'no pudo abrirse')) + len(posts(x, t, 'todavía no responde')) for t in names],
+                  'state': h.record('t63')['state'], 'old_turns': turns(x, since)}
+        each = [[(True, True, False)]] * 3 + [[(True, False, True)]]
+        assert counts == {'silent': [True, 'queued', 'unknown'], 'told': [each, each], 'person': [1, 0, 0, 0], 'state': 'gone', 'old_turns': 0}, counts
+        report('O26 one that no release can take, or that does not exist any more: whoever asked it something reads that it is blocked and why, once, also later, whatever its person was told', counts)
+
+
 def run_cases(cases, at_once):
     """Those that are asked for, or all, some at once: each has a host of its own, and most of its time is waiting."""
     os.environ['FIXTURE_SESSIONS'] = f'{os.getpid()}-'  # each case is a process that comes here
@@ -1448,7 +1481,7 @@ def run_cases(cases, at_once):
             sys.exit(any(list(pool.map(alone, cases))))
 
 
-CASES = {'O1': o1, 'O2': o2, 'O3': o3, 'O4': o4, 'O5': o5, 'O6': o6, 'O7': o7, 'O8': o8, 'O9': o9, 'O10': o10, 'O11': o11, 'O12': o12, 'O13': o13, 'O14': o14, 'O15': o15, 'O16': o16, 'O17': o17, 'O18': o18, 'O19': o19}
+CASES = {'O1': o1, 'O2': o2, 'O3': o3, 'O4': o4, 'O5': o5, 'O6': o6, 'O7': o7, 'O8': o8, 'O9': o9, 'O10': o10, 'O11': o11, 'O12': o12, 'O13': o13, 'O14': o14, 'O15': o15, 'O16': o16, 'O17': o17, 'O18': o18, 'O19': o19, 'O26': o26}
 
 if __name__ == '__main__':
     run_cases(CASES, 3)
