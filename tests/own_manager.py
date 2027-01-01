@@ -59,6 +59,9 @@ def inside(command):
         home.mkdir()
         (run / 'systemd/user/basic.target').write_text('[Unit]\nDescription=Its bus, and nothing else of the host\nRequires=dbus.socket\nAfter=dbus.socket\n')
         env = {**{k: v for k, v in os.environ.items() if not k.startswith(('XDG_', 'SYSTEMD_', 'NOTIFY_', 'LISTEN_', 'MEMORY_PRESSURE_'))},
+               # Without the systemd-run of a Topic's harness (scripts/units): it names the units of the tests as the Topic's own, and it and one that a test puts
+               # in front of it, each of which runs the next one of the PATH, would run each other for ever.
+               'PATH': ':'.join(d for d in os.environ['PATH'].split(':') if not os.path.exists(f'{d}/daimon-lease')),
                # Its units get this environment and not the one of the host (/etc/environment), whose XDG_RUNTIME_DIR takes them to its manager.
                'SYSTEMD_ENVIRONMENT_GENERATOR_PATH': f'{at}/none',
                'OWN_MANAGER': at, 'HOME': str(home), 'XDG_RUNTIME_DIR': str(run), 'DBUS_SESSION_BUS_ADDRESS': f'unix:path={run}/bus'}

@@ -677,9 +677,7 @@ impl Core {
         let Waiter::Commission(cid) = waiter else {
             return false;
         };
-        (self.state.consultations.get(cid))
-            .and_then(|c| c.commission.as_ref())
-            .is_some_and(|m| m.held.is_some())
+        (self.state.consultations.get(cid)).is_some_and(|c| c.held().is_some())
     }
 
     /// What a wait needs now: the one reading of every wait. Whether it

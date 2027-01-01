@@ -343,7 +343,15 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-text-release-rust195-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml') }}-
             ${{ runner.os }}-${{ runner.arch }}-text-rust195-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml') }}-
+      # The compiler of this image writes C for processors of 2013 and later. What is kept here is installed on older ones too, and SQLite,
+      # which is compiled into it, stopped the Gateway there at its start ("invalid opcode").
       - run: cargo build --locked --release --no-default-features
+        env:
+          CFLAGS: -march=x86-64
+      - name: Its SQLite runs on any x86-64
+        run: |
+          objdump -d --no-show-raw-insn --disassemble=walCheckpoint target/release/telecodex > wal.txt
+          grep -q ret wal.txt && ! grep -q ymm wal.txt
       - name: Qualify served standing identity parity with main
         run: python3 -B tests/standing_identity_parity_io.py target/release/telecodex
       - name: Qualify standing identity template rendering
