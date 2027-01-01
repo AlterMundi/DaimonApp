@@ -1377,10 +1377,11 @@ def o18():
         since, _ = idle(x, h, (60, 'Garden'), (61, 'Orchard'))
         h.over.set()
         h.timer.join()
-        relay = h.releases / 'core-one/scripts/telegram_relay.py'
-        whole = relay.read_text()
-        relay.unlink()
-        relay.write_text('raise SystemExit(1)\n')
+        # Its harness does not stay up any more. Without its relay it would serve, as it opened here once.
+        program = h.releases / 'core-one/bin/daimon-reference-adapter'
+        whole = program.rename(program.with_suffix('.whole'))
+        program.write_text('#!/bin/sh\ncase "$*" in *--check-config*) exit 0;; esac\nexit 1\n')
+        program.chmod(0o755)
         roses, pears = commissions(x, h, ('Garden', 'roses'), ('Orchard', 'pears'))
         x.say(f'No need of commission {pears}, which is still open [fixture:report=declined:not needed]')
         wait('it is withdrawn', lambda: obligation(x, pears)[0][1] == 'withdrawn', 60)
@@ -1392,8 +1393,7 @@ def o18():
         held = {'told': [(blocked, 'did not open twice' in text, 'Your commission is kept' in text) for blocked, text in told(x, roses)], 'person': len(posts(x, 60, 'no pudo abrirse')),
                 'alerts': h.told(), 'opened': [len(h.record(t)['opened']) for t in ('t60', 't61')]}
         assert held == {'told': [(True, True, True)], 'person': 1, 'alerts': [('service_unavailable', 1, 'open')], 'opened': [1, 1]}, held
-        relay.unlink()
-        relay.write_text(whole)
+        whole.replace(program)
         assert h.do('retry', 't60').returncode == 0, h.said[-1]
         wait('repaired, it is done', lambda: x.harness_read('the roses is done'), 300)
         wait('the alert ends', lambda: len(h.told()) == 2, 60)
