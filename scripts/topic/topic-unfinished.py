@@ -30,13 +30,22 @@ def never_ran(main):
 
 
 def claude(session, main):
-    if not glob.glob(f'{HOME}/.local/state/claude-altermundi/*/config/projects/*/{session}.jsonl'):
+    # Where the session writes: a folder of the rotation of accounts, or the one that the unit itself gave its harness.
+    bases = {f'{HOME}/.local/state/claude-altermundi/*/config'}
+    for pid in tree(main) if main > 0 else ():
+        try:
+            given = open(f'/proc/{pid}/environ').read().split('\0')
+        except OSError:
+            continue
+        bases |= {glob.escape(one.split('=', 1)[1]) for one in given if re.match('CLAUDE_CONFIG_DIR=.', one)}
+    bases = sorted(bases)
+    if not any(glob.glob(f'{base}/projects/*/{session}.jsonl') for base in bases):
         if never_ran(main):
             say('no turn yet')
             return 0
         raise LookupError('no transcript of the session')
     helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'claude-unfinished.py')
-    done = subprocess.run([sys.executable, '-I', helper, session] + ['-v'] * VERBOSE,
+    done = subprocess.run([sys.executable, '-I', helper, session, *bases] + ['-v'] * VERBOSE,
                           stdout=subprocess.PIPE, text=True, check=True, timeout=60)
     return int(done.stdout)
 

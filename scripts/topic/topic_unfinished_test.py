@@ -30,7 +30,7 @@ class Case(unittest.TestCase):
                               env={**os.environ, 'HOME': str(self.home)})
         return done.stdout.strip()
 
-    def entry(self, *kinds):
+    def entry(self, *kinds, **given):
         """The process of an entry whose core has these documents; None: a store that is not one."""
         at = self.root / 'daimon-t60'
         (at / 'core').mkdir(parents=True)
@@ -40,7 +40,7 @@ class Case(unittest.TestCase):
             with contextlib.closing(sqlite3.connect(at / 'core/core.sqlite')) as db, db:
                 db.execute('CREATE TABLE docs(kind TEXT, id TEXT, body TEXT)')
                 db.executemany("INSERT INTO docs VALUES(?, 'x', '{}')", [(k,) for k in kinds])
-        process = subprocess.Popen([sys.executable, '-I', '-c', 'import sys; print(flush=True); sys.stdin.read()', at / 'entry.json'], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        process = subprocess.Popen([sys.executable, '-I', '-c', 'import sys; print(flush=True); sys.stdin.read()', at / 'entry.json'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env={**os.environ, **given})
         self.addCleanup(process.communicate)
         process.stdout.readline()  # it runs: its command line is there to read
         return process.pid
@@ -76,6 +76,17 @@ class Case(unittest.TestCase):
         self.assertEqual(self.asked('claude', SESSION, 0), '1')
         self.transcript(f'{SESSION}.jsonl', 5, END)
         self.assertEqual(self.asked('claude', SESSION, 0), '2', 'it ended just now')
+
+    def test_a_session_outside_the_rotation_of_accounts_is_read_where_its_unit_keeps_it(self):
+        own = self.home / '.claude-[body]'  # a name is a name, never a pattern
+        main = self.entry('conversation', 'turn', CLAUDE_CONFIG_DIR=str(own))
+        self.assertEqual(self.asked('claude', SESSION, main), '99', 'it is nowhere')
+        path = own / 'projects/p' / f'{SESSION}.jsonl'
+        (path.parent / SESSION / 'subagents').mkdir(parents=True)
+        shutil.move(self.transcript(f'{SESSION}.jsonl', 300, END), path)
+        self.assertEqual(self.asked('claude', SESSION, main), '0')
+        shutil.move(self.transcript('agent-1.jsonl', 300, {'type': 'user', 'message': {}}), path.parent / SESSION / 'subagents/agent-1.jsonl')
+        self.assertEqual(self.asked('claude', SESSION, main), '1', 'its subagent works')
 
     def antigravity(self, *kinds, more=(), copies=1, busy=None):
         """An entry with the adapter of an Antigravity session below it, and that adapter's state directory."""
