@@ -10,12 +10,13 @@ alerts = "~/.config/compaii-telegram/goal-recovery-alerts.json"
 harness_currency = "~/.local/state/preventive-sysops-20261122/harness-currency-current.json"
 deploy_config = "~/.config/daimon-deploy/daimon-deploy.toml"   # [[fleet.bodies]] and their routes
 
-# Catalog readers. codex: listed models; claude: the worker's alias catalog
-# (metadata only, no prompt); qwen: the configured provider catalog.
+# Catalog readers. codex: listed models; claude: its own alias catalog, read
+# with the login of this account (metadata only, no prompt; point
+# --agent-sdk-module at the Agent SDK the conversations use); qwen: the configured provider catalog.
 [observe.codex]
 command = ["~/.local/bin/codex", "debug", "models"]
 [observe.claude]
-command = ["/usr/bin/node", "@RELEASE@/adapters/claude/gateway-worker.mjs", "--observe-models", "@RELEASE@/claude-owner-profile.json"]
+command = ["/usr/bin/node", "@RELEASE@/adapters/claude-contract/models.mjs", "--agent-sdk-module", "/opt/claude-agent-sdk/sdk.mjs", "--claude-executable", "~/.local/bin/claude"]
 [observe.qwen]
 file = "~/.qwen/settings.json"
 

@@ -190,7 +190,7 @@ def parse_codex(text):
 
 
 def parse_claude(text):
-    """gateway-worker.mjs --observe-models: aliases with the concrete model they resolve to."""
+    """adapters/claude-contract/models.mjs: aliases with the concrete model they resolve to."""
     rows = json.loads(text)
     models, efforts, aliases = [], {}, {}
     for row in rows if isinstance(rows, list) else []:
