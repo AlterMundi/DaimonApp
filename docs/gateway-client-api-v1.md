@@ -439,8 +439,9 @@ readers are not switched yet.
   Tribu request (`author` `tribe-member`) is written with its statuses.
 - **The order of the being.** What an entry writes here goes also to `being-stream.sqlite3`, beside this store
   (`crates/daimon-stream`): one index of all the conversations of the being, with the same `seq` and, in place of the
-  words, which document of which core has them. This table gives the numbers and is written first; the index takes
-  what it lacks with the next write, and with each start of an entry. Nobody reads it yet. What only this table has
+  words, which document of which core has them. This table gives the numbers and is written first; a thread of
+  the entry that only follows it gives the index what it lacks, by itself and without holding the stream. So a row may
+  come there after a later one: until the index gives the numbers, nobody follows it by `seq`. Nobody reads it yet. What only this table has
   is a hole there until the mover brings it. It is what the contract is served from once it leaves this store; the
   two are written together until nothing reads this one (owner: #1787).
 - **Events.** Each row has `seq` (capture order), `human_id`, `session_id`

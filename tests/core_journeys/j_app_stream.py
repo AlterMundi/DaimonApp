@@ -593,12 +593,19 @@ def the_order_of_the_being_beside_the_earlier():
     with Gateway() as g, rig(g) as x:
         index = g.db.with_name('being-stream.sqlite3')
 
+        def ready():
+            """Whether the entry made it: who looks neither makes it nor changes it."""
+            if not index.is_file():
+                return False
+            with closing(sqlite3.connect(f'file:{index}?mode=ro', uri=True, timeout=20)) as db:
+                return bool(db.execute("SELECT 1 FROM sqlite_schema WHERE name='being'").fetchone())
+
         def orders():
             with closing(sqlite3.connect(g.db, timeout=20)) as db:
                 table = db.execute("SELECT seq, kind, source_key, at, doc FROM integrator_stream WHERE source LIKE 'core_%' ORDER BY seq").fetchall()
-            with closing(sqlite3.connect(index, timeout=20)) as db:
+            with closing(sqlite3.connect(f'file:{index}?mode=ro', uri=True, timeout=20)) as db:
                 mine = db.execute('SELECT seq, kind, key, at, links FROM stream ORDER BY seq').fetchall()
-                words = db.execute('SELECT core, doc, id FROM stream WHERE id IS NOT NULL ORDER BY seq').fetchall()
+                words = db.execute('SELECT seq, shown, core, doc, id, part FROM stream ORDER BY seq').fetchall()
             return table, mine, words
 
         def asks(n):
@@ -606,11 +613,17 @@ def the_order_of_the_being_beside_the_earlier():
             g.until(f'answer {n}', done(n))
 
         def whole_again(what):
-            wait(what, lambda: (found := orders())[0] == found[1], 20)
+            wait(what, lambda: ready() and (found := orders())[0] == found[1], 20)
             _, mine, words = orders()
             there = set(core_sql(x, "SELECT kind, id FROM docs WHERE kind IN ('original', 'delivery')"))
-            assert words and {core for core, _, _ in words} == {x.key}, words
-            assert all((doc, one) in there for _, doc, one in words), words
+            kinds = {'original': 'original', 'reply': 'delivery'}
+            for (seq, kind, key, _, _), (its, shown, *its_words) in zip(mine, words, strict=True):
+                one = (kinds.get(kind), key.rsplit('/', 1)[1])
+                assert (seq, shown) == (its, x.key), (seq, its, shown)
+                if kind == 'status':
+                    assert its_words == [None] * 4, (key, its_words)
+                else:
+                    assert one in there and its_words == [x.key, *one, None], (key, its_words)
             return mine
 
         asks(1)
@@ -622,9 +635,11 @@ def the_order_of_the_being_beside_the_earlier():
         table, mine, _ = orders()
         assert mine == first and len(table) > len(mine), 'the earlier release knows the order of the being: another has to be named'
         x.restart()
+        second = whole_again('what the earlier release wrote is in the order of the being, with nothing new')
+        assert second[:len(first)] == first and len(second) >= len(table)
         asks(3)
-        third = whole_again('what the earlier release wrote is in the order of the being')
-        assert third[:len(first)] == first
+        third = whole_again('and it goes on')
+        assert third[:len(second)] == second and len(third) > len(second)
         assert 'being-stream' not in (x.root / 'entry.log').read_text(), (x.root / 'entry.log').read_text()
 
 

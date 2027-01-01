@@ -52,7 +52,7 @@ fn row(kind: &'static str, key: &str, at: u64) -> Row {
         whole: None,
         doc: json!({"input_id": key}),
         only: Only::Always,
-        words: Some(("original", key.into(), None)),
+        batch: None,
     }
 }
 
@@ -219,6 +219,7 @@ fn orders(path: &Path) -> (Order, Order) {
         all.map(ok).collect()
     };
     let index = path.with_file_name(daimon_stream::FILE);
+    // The index first: the table may get more in between, and never less.
     (
         read(
             &index,
@@ -231,10 +232,40 @@ fn orders(path: &Path) -> (Order, Order) {
     )
 }
 
+/// Whether the order of the being is made. Who looks neither makes it nor waits for it.
+fn made(path: &Path) -> bool {
+    let read = OpenFlags::SQLITE_OPEN_READ_ONLY;
+    Connection::open_with_flags(path.with_file_name(daimon_stream::FILE), read).is_ok_and(|c| {
+        let sql = "SELECT count(*) FROM sqlite_schema WHERE name='being'";
+        c.query_row(sql, [], |r| r.get(0)) == Ok(1)
+    })
+}
+
+/// Waits until the order of the being has the rows of the table, no more and no
+/// less, and gives the place of the words of each.
+fn in_order(path: &Path) -> Vec<(i64, Option<String>)> {
+    let bare = |all: &Order| -> Vec<_> {
+        let bare = all.iter().map(|r| (r.0, r.1.clone(), r.2.clone()));
+        bare.collect()
+    };
+    let end = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if made(path) {
+            let (index, table) = orders(path);
+            if bare(&index) == bare(&table) {
+                return index.into_iter().map(|r| (r.0, r.3)).collect();
+            }
+            assert!(std::time::Instant::now() < end, "{index:?} {table:?}");
+        }
+        assert!(std::time::Instant::now() < end, "there is none");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// The order of the being has each row with the number it has in the table, and
-/// where its words are in their place. What a release that does not know it
-/// wrote meanwhile is completed by the next that does, though it is not told any
-/// more; and one that cannot be written keeps nobody from the app.
+/// where its words are in their place. What was written while it could not be,
+/// or by a release that does not know it, comes as soon as it can, with nothing
+/// new to write; and meanwhile nobody waits for it.
 #[test]
 fn the_order_of_the_being_follows_the_table() {
     let dir = ok(tempfile::tempdir());
@@ -245,67 +276,83 @@ fn the_order_of_the_being_follows_the_table() {
         let sql = "INSERT INTO integrator_stream(human_id,kind,source,source_key,at,doc) VALUES(100,'original','conversation_inputs',?1,'t','{}')";
         ok(conn.execute(sql, [key]));
     };
-    let same = || {
-        let (index, table) = orders(&path);
-        let bare = |all: &Order| -> Vec<_> {
-            all.iter()
-                .map(|r| (r.0, r.1.clone(), r.2.clone()))
-                .collect()
-        };
-        assert_eq!(bare(&index), bare(&table));
-        index
-    };
+    let writer = || ok(Writer::new(&path, "100", "-1001:8"));
     let mut mail = row("original", "matrix:m1", 10);
-    mail.words = Some(("original", "o-e0000000001".into(), Some("m1".into())));
+    mail.batch = Some("o-e0000000001".into());
     let mut said = row("reply", "d-e0000000001", 12);
-    (said.source, said.words) = (
-        "core_deliveries",
-        Some(("delivery", "d-e0000000001".into(), None)),
-    );
-    let mut state = row("status", "o-e0000000001:accepted:-", 11);
-    state.words = None;
+    said.source = "core_deliveries";
+    let mut echo = row("reply", "matrix:p1", 12);
+    echo.source = "core_deliveries";
+    let state = row("status", "o-e0000000001:accepted:-", 11);
 
     gateways("web-1"); // a hole: it is not of this entry
-    let mut w = ok(Writer::new(&path, "100", "-1001:8"));
-    ok(w.write(&[mail.clone(), state.clone()]));
-    let words: Vec<_> = same().into_iter().map(|r| (r.0, r.3)).collect();
+    let mut w = writer().followed("-1001:8");
+    ok(w.write(&[mail.clone(), state]));
     let its = "-1001:8|original|o-e0000000001|m1";
-    assert_eq!(words, [(2, Some(its.into())), (3, None)]);
+    assert_eq!(in_order(&path), [(2, Some(its.into())), (3, None)]);
 
-    // a release that does not know it, and then one that does: what was said on
-    // the way is not told again
-    let away = dir.path().join("away");
-    ok(std::fs::rename(&index, &away));
-    ok(std::fs::create_dir(&index));
-    let mut w = ok(Writer::new(&path, "100", "-1001:8"));
-    assert_eq!(
-        ok(w.write(std::slice::from_ref(&said))).map(|d| d.new),
-        Some(1)
-    );
-    ok(std::fs::remove_dir(&index));
-    ok(std::fs::rename(&away, &index));
-    gateways("web-2");
-    let mut w = ok(Writer::new(&path, "100", "-1001:8"));
-    ok(w.write(&[mail.clone(), row("original", "o-e0000000002", 13)]));
-    let words: Vec<_> = same().into_iter().map(|r| (r.0, r.3)).collect();
-    assert_eq!(words.len(), 4);
-    assert_eq!(
-        words[2],
-        (4, Some("-1001:8|delivery|d-e0000000001|".into()))
-    );
-    assert_eq!(
-        words[3].1.as_deref(),
-        Some("-1001:8|original|o-e0000000002|")
-    );
-
-    // it is lost: another one is made, whole but for what only the history has
+    // somebody holds it: the app has the rows at once, and when it is let go it
+    // has them too, though nothing else comes
+    let holds = ok(Connection::open(&index));
+    ok(holds.execute_batch("BEGIN IMMEDIATE"));
+    let start = std::time::Instant::now();
+    for one in [&said, &echo] {
+        let done = ok(w.write(std::slice::from_ref(one)));
+        assert_eq!(done.map(|d| d.new), Some(1));
+    }
+    assert!(start.elapsed() < Duration::from_secs(2));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(orders(&path).0.len(), 2);
+    ok(holds.execute_batch("COMMIT"));
+    let place = "-1001:8|delivery|d-e0000000001|";
+    assert_eq!(in_order(&path)[2..], [(4, Some(place.into())), (5, None)]);
     drop(w);
+
+    // a release that does not know it wrote, and the next has nothing to write
+    gateways("web-2");
+    ok(writer().write(&[row("original", "o-e0000000002", 13)]));
+    assert_eq!(orders(&path).0.len(), 4);
+    let w = writer().followed("-1001:8");
+    let place = "-1001:8|original|o-e0000000002|";
+    assert_eq!(in_order(&path)[4..], [(7, Some(place.into()))]);
+    drop(w);
+
+    // it is lost: another one is made, whole with what the history tells again
+    std::thread::sleep(Duration::from_millis(200));
     for end in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{end}", index.display()));
     }
-    let mut w = ok(Writer::new(&path, "100", "-1001:8"));
+    let mut w = writer().followed("-1001:8");
     ok(w.write(&[mail]));
-    assert_eq!(same().len(), 4);
+    assert_eq!(in_order(&path).len(), 5);
+}
+
+/// A conversation has in the order only its own rows, and all of them, also
+/// where they are more than what is read at once.
+#[test]
+fn the_order_of_the_being_has_a_long_conversation_whole() {
+    let dir = ok(tempfile::tempdir());
+    let path = store(dir.path(), true);
+    let all: Vec<_> = (0..1203)
+        .map(|n| row("original", &format!("o-e{n:010}"), n))
+        .collect();
+    let mut w = ok(Writer::new(&path, "100", "-1001:8"));
+    ok(w.write(&all));
+    // its name starts as the other's
+    let conn = ok(Connection::open(&path));
+    let sql = "INSERT INTO sessions(id,chat_id,thread_id,creator_user_id) VALUES(6,-1001,80,100)";
+    ok(conn.execute(sql, []));
+    let mut other = ok(Writer::new(&path, "100", "-1001:80"));
+    ok(other.write(&all[..3]));
+    let w = w.followed("-1001:8");
+    let end = std::time::Instant::now() + Duration::from_secs(30);
+    while !made(&path) || orders(&path).0.len() < 1203 {
+        assert!(std::time::Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _other = other.followed("-1001:80");
+    assert_eq!(in_order(&path).len(), 1206);
+    drop(w);
 }
 
 /// A key holding other content is a conflict: told, not taken as written,
@@ -1399,13 +1446,8 @@ fn an_echo_is_shown_only_by_its_own_words() {
 #[test]
 fn a_peer_that_the_owner_named_is_called_so() {
     let names = std::collections::BTreeMap::from([("dm:being:v1:B".into(), "eko".into())]);
-    let lane = Author::Module {
-        name: "heartbeat".into(),
-    };
-    let batch = written("o-e0000000001", lane, Surface::Internal, "");
     let of = |author: &str| {
-        let offer = json!({"author": {"being_ref": author}, "text": "Hi"});
-        ok(peer(&batch, "m1", &offer, "h").ok_or("none"))
+        ok(peer("m1", &json!({"being_ref": author}), &json!("Hi"), 3, "h").ok_or("none"))
     };
     let mut rows = [of("dm:being:v1:B"), of("dm:being:v1:C")];
     let before = rows[0].clone();

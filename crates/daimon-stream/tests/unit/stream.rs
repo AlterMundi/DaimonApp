@@ -1,3 +1,5 @@
+use rusqlite::{Connection, OpenFlags};
+
 use super::{Error, FILE, Index, Line, Words};
 
 fn line(seq: i64, key: &str) -> Line {
@@ -42,11 +44,64 @@ fn a_row_keeps_its_number_and_nobody_takes_it() {
 }
 
 #[test]
-fn one_of_another_person_or_of_a_later_release_is_left_as_it_is() {
+fn a_row_that_is_not_as_it_was_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut index = Index::open(&dir.path().join(FILE), "100").unwrap();
+    let whole = line(1, "a");
+    let mut bare = whole.clone();
+    bare.words = None;
+    assert!(index.put(std::slice::from_ref(&bare)).unwrap().is_empty());
+    assert!(index.put(std::slice::from_ref(&whole)).unwrap().is_empty());
+    // it is not taken from it, nor changed
+    assert!(index.put(&[bare]).unwrap().is_empty());
+    let mut wrong = whole.clone();
+    wrong.words.as_mut().unwrap().id = "b".into();
+    assert_eq!(index.put(std::slice::from_ref(&wrong)).unwrap(), [wrong]);
+    let id: String = (index.conn)
+        .query_row("SELECT id FROM stream", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(id, "a");
+}
+
+/// What there is to see of a database, without changing it.
+fn seen(path: &std::path::Path) -> (Vec<u8>, String, i64, u32) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let one = |sql| conn.query_row(sql, [], |r| r.get(0)).unwrap();
+    let journal = one("PRAGMA journal_mode");
+    let tables = conn
+        .query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))
+        .unwrap();
+    let mode = std::fs::metadata(path).unwrap().permissions().mode();
+    (std::fs::read(path).unwrap(), journal, tables, mode)
+}
+
+#[test]
+fn one_that_is_refused_is_left_as_it_is() {
+    use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(FILE);
     let one = Index::open(&path, "100").unwrap();
+    assert_eq!(seen(&path).3 & 0o777, 0o600);
+    (one.conn)
+        .pragma_update(None, "journal_mode", "DELETE")
+        .unwrap();
+    let open = || std::fs::Permissions::from_mode(0o644);
+    std::fs::set_permissions(&path, open()).unwrap();
+    let before = seen(&path);
     assert!(matches!(Index::open(&path, "200"), Err(Error::Another(w)) if w == "100"));
+    assert_eq!(seen(&path), before);
     one.conn.pragma_update(None, "user_version", 2).unwrap();
+    let before = seen(&path);
     assert!(matches!(Index::open(&path, "100"), Err(Error::Later(2))));
+    assert_eq!(seen(&path), before);
+
+    // a database of something else, with no version
+    let path = dir.path().join("other.sqlite3");
+    let other = Connection::open(&path).unwrap();
+    other.execute_batch("CREATE TABLE mine(a)").unwrap();
+    std::fs::set_permissions(&path, open()).unwrap();
+    let before = seen(&path);
+    assert!(matches!(Index::open(&path, "100"), Err(Error::Other)));
+    assert_eq!(seen(&path), before);
 }
