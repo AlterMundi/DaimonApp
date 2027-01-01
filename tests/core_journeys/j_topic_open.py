@@ -1561,12 +1561,13 @@ def o22():
         [roses] = commissions(x, h, ('Garden', 'roses'))
         wait('it opens', lambda: len(h.record('t60')['opened']) == 2, 200)
         time.sleep(20)
-        held = {'state': stands(x, roses), 'ran': ran(h, 60, 'roses'), 'alerts': h.told()}
+        # It has it, and its harness was not given it.
+        held = {'state': stands(x, roses), 'had': ran(h, 60, 'roses'), 'given': 'See to the roses' in heard(h, 60), 'alerts': h.told()}
         x.j.admit('/resume', topic=60)
         wait('after /resume it does it', lambda: x.harness_read('the roses is done'), 300)
         time.sleep(5)
-        counts = {**held, 'after': stands(x, roses), 'ran_after': ran(h, 60, 'roses'), 'old_turns': turns(x, since)}
-        assert counts == {'state': 'asked', 'ran': 0, 'alerts': [], 'after': 'done', 'ran_after': 1, 'old_turns': 0}, counts
+        counts = {**held, 'after': stands(x, roses), 'had_after': ran(h, 60, 'roses'), 'given_after': 'See to the roses' in heard(h, 60), 'old_turns': turns(x, since)}
+        assert counts == {'state': 'asked', 'had': 1, 'given': False, 'alerts': [], 'after': 'done', 'had_after': 1, 'given_after': True, 'old_turns': 0}, counts
         report('O22 one that its person stopped does not do what is commissioned to it until their /resume, and a name that no Topic has is refused', counts)
 
 
