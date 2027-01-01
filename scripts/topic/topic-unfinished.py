@@ -139,13 +139,10 @@ def antigravity(session, main):
 
 
 def muse_records(path):
-    """What Muse wrote, in order: a transaction holds its records as nested texts."""
-    for line in open(path, errors='replace'):
-        try:
-            entry = json.loads(line)
-            yield from [json.loads(c['record_json']) for c in entry['children']] if isinstance(entry.get('children'), list) else [entry]
-        except (ValueError, KeyError, TypeError, AttributeError):
-            continue  # cut while it is written: the age of the log tells
+    """What Muse wrote, in order: a transaction holds its records as nested texts. One that cannot be read may be work that goes on: it raises."""
+    for line in open(path, encoding='utf-8'):
+        entry = json.loads(line)
+        yield from [json.loads(c['record_json']) for c in entry['children']] if 'children' in entry else [entry]
 
 
 def muse(session, main):
@@ -178,7 +175,7 @@ def muse(session, main):
             event = payload['event']
             what = event.get('kind')
             if kind == 'runtime.session.task' or payload.get('kind') == 'task':
-                if what == 'proposed':
+                if what in ('proposed', 'started'):
                     going.add(('task', event['task_id']))
                 elif what in ('completed', 'failed', 'cancelled', 'rejected'):
                     going.discard(('task', event['task_id']))

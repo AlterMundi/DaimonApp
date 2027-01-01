@@ -149,7 +149,7 @@ class Case(unittest.TestCase):
         (state / f'adapter-{SESSION}.json').write_text(json.dumps({'busy': busy, 'turns': []}))
         if named != SESSION:
             (state / f'muse-session-{SESSION}.json').write_text(json.dumps({'session': named, 'before': SESSION, 'unused': False}))
-        log.write_text(''.join(json.dumps(r) + '\n' for r in records))
+        log.write_bytes(b''.join(r if isinstance(r, bytes) else json.dumps(r).encode() + b'\n' for r in records))
         os.utime(log, (time.time() - age,) * 2)
         wait = at / 'wait.py'
         wait.write_text('import sys, time; held = [open(p) for p in sys.argv[1:] if p.endswith("session.jsonl")]; print(flush=True); time.sleep(60)')
@@ -186,6 +186,15 @@ class Case(unittest.TestCase):
             for said in ('failed', 'cancelled', 'rejected', 'completed'):
                 text = json.loads(json.dumps(records).replace('"completed"', f'"{said}"'))
                 self.assertEqual(self.asked('muse', SESSION, self.muse(*text)), count, (why, said))
+        ended = [*turn, run('r1', 'terminal'), task('command', 'completed')]
+        self.assertEqual(self.asked('muse', SESSION, self.muse(*ended)), '0')
+        self.assertEqual(self.asked('muse', SESSION, self.muse(begun, run('r1', 'started'), task('command', 'started'), run('r1', 'terminal'))), '1', 'started, not seen proposed')
+        # What cannot be read may be work, however old it is.
+        broken = together(queued)
+        broken['children'].append({'record_json': '{'})
+        for why, record in (('a child', broken), ('a child with no record', {'children': [{}]}), ('children of another shape', {'children': None}), ('a cut line', b'{"payload_type": "runt'),
+                            ('a line that is no record', b'7\n'), ('another encoding', b'{"payload_type": "\xff"}\n')):
+            self.assertEqual(self.asked('muse', SESSION, self.muse(*ended, record)), '99', why)
         self.assertEqual(self.asked('muse', SESSION, self.muse(begun, age=5)), '1', 'it writes now')
         self.assertEqual(self.asked('muse', SESSION, self.muse(begun, busy='t1')), '1', 'the turn of its adapter')
         self.assertEqual(self.asked('muse', SESSION, self.muse(*turn, named='22222222-2222-3333-4444-555555555555')), '2', 'the session that goes on from it')
