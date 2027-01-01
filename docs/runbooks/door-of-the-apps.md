@@ -92,6 +92,10 @@ of the web. Only the app knows what it has in doubt, so it is the app that chang
    it is: apps before that one, and those with a message in doubt, go on with the web.
    An app that finds nobody at the door goes on with the web and says nothing. Once it went
    over, the door is its only way: then it is without connection, as with the web today.
+   While the web is who watches the alerts, this door has none to tell, and the proxy sends
+   `/app/api/gateway/v1/alerts` to the web, before the line of the rest: it knows the same
+   devices, and the app asks for it as it does now. Nothing tells the app that one changed: it
+   reads them again, while the person looks at it, before what it has is past its time.
 3. No device is asked again. Who still goes by the web:
 
        bin/daimon-reception devices ~/.config/daimon-reception/door.json
