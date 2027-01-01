@@ -120,7 +120,7 @@ def adapter_state(main, program, name):
 def antigravity(session, main):
     state, given = adapter_state(main, 'daimon-agy-sdk-adapter', 'Antigravity')
     root = ([v[12:] for a, v in given if a == '--option' and v.startswith('storage-dir=')] or [''])[-1] or f'{state}/agy-sdk'
-    count = json.load(open(f'{state}/adapter-{session}.json')).get('busy') is not None
+    count = json.load(open(f'{state}/adapter-{session}.json'))['busy'] is not None
     say('BUSY' if count else 'done', 'the turn of the adapter')
     # A subagent that thinks writes nothing for minutes. An adapter of before has no `works`: its turn stays open instead.
     works = json.load(open(f'{state}/agy-sdk-health.json')).get('works')
@@ -139,15 +139,30 @@ def antigravity(session, main):
 
 
 def muse_records(path):
-    """What Muse wrote, in order: a transaction holds its records as nested texts. One that cannot be read may be work that goes on: it raises."""
+    """What Muse wrote, in order. A line is one of three: a record, a transaction that holds its records as nested texts, or the mark of a piece of a
+    tool's output that it did not keep. Any other may be work that goes on, and so may a record with a part of another shape: it raises, never left out."""
+    def read(value, shape):
+        if not isinstance(value, shape) or not value:
+            raise ValueError('a log of Muse of another shape')
+        return value
     for line in open(path, encoding='utf-8'):
-        entry = json.loads(line)
-        yield from [json.loads(c['record_json']) for c in entry['children']] if 'children' in entry else [entry]
+        entry = read(json.loads(line), dict)
+        form, = entry.keys() & {'payload_type', 'children', 'omitted_record'}
+        if form == 'omitted_record':
+            if entry[form]['omission_class'] != 'task_tool_delta_v1':
+                raise ValueError('Muse left out a record that may matter')
+            continue
+        for record in [entry] if form == 'payload_type' else [json.loads(c['record_json']) for c in read(entry[form], list)]:
+            kind, payload, event = read(record['payload_type'], str), read(record['payload'], dict), None
+            if kind == 'runtime.session.task' or kind == 'runtime.session' and read(payload['kind'], str) in ('run', 'task'):
+                event = read(payload['event'], dict)
+                read(event['kind'], str)
+            yield kind, payload, event
 
 
 def muse(session, main):
     state, _ = adapter_state(main, 'daimon-acp-adapter', 'Muse')
-    count = json.load(open(f'{state}/adapter-{session}.json')).get('busy') is not None
+    count = json.load(open(f'{state}/adapter-{session}.json'))['busy'] is not None
     say('BUSY' if count else 'done', 'the turn of the adapter')
     try:  # the session that goes on from the one the core knows
         runs = json.load(open(f'{state}/muse-session-{session}.json'))['session']
@@ -166,15 +181,13 @@ def muse(session, main):
         raise LookupError('no Muse holds the log of the session')
     for path in sorted(held):
         age, begun, going, untold = time.time() - os.path.getmtime(path), False, set(), []
-        for record in muse_records(path):
-            kind, payload = record.get('payload_type'), record.get('payload') or {}
+        for kind, payload, event in muse_records(path):
             if kind == 'session.started':  # by a process: what ran in the one before ended with it, and what it had to tell is kept
                 begun, going = True, set()
-            if kind not in ('runtime.session', 'runtime.session.task') or not isinstance(payload.get('event'), dict):
+            if event is None:
                 continue
-            event = payload['event']
-            what = event.get('kind')
-            if kind == 'runtime.session.task' or payload.get('kind') == 'task':
+            what = event['kind']
+            if kind == 'runtime.session.task' or payload['kind'] == 'task':
                 if what in ('proposed', 'started'):
                     going.add(('task', event['task_id']))
                 elif what in ('completed', 'failed', 'cancelled', 'rejected'):

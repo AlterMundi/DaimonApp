@@ -189,10 +189,17 @@ class Case(unittest.TestCase):
         ended = [*turn, run('r1', 'terminal'), task('command', 'completed')]
         self.assertEqual(self.asked('muse', SESSION, self.muse(*ended)), '0')
         self.assertEqual(self.asked('muse', SESSION, self.muse(begun, run('r1', 'started'), task('command', 'started'), run('r1', 'terminal'))), '1', 'started, not seen proposed')
+        self.assertEqual(self.asked('muse', SESSION, self.muse(*ended, {'omitted_record': {'omission_class': 'task_tool_delta_v1'}})), '0', 'a piece of output it did not keep')
         # What cannot be read may be work, however old it is.
         broken = together(queued)
         broken['children'].append({'record_json': '{'})
-        for why, record in (('a child', broken), ('a child with no record', {'children': [{}]}), ('children of another shape', {'children': None}), ('a cut line', b'{"payload_type": "runt'),
+        for why, record in (('a child', broken), ('a child with no record', {'children': [{}]}), *(('children of another shape', {**queued, 'children': empty}) for empty in (None, {}, '', [], 0, False)),
+                            *(('a transaction with nothing in it', {'children': empty}) for empty in ({}, '', [])),
+                            *(('a record with no ' + part, {k: v for k, v in queued.items() if k != part}) for part in queued),
+                            *(('a payload of another shape', {**queued, 'payload': other}) for other in (None, [], '', {}, {'kind': None}, {'kind': 'run'}, {'kind': 'run', 'event': []},
+                                                                                                        {'kind': 'run', 'event': {}}, {'kind': 'task', 'event': {'kind': None}})),
+                            ('another mark of what was left out', {'omitted_record': {'omission_class': 'another'}}),
+                            ('a mark that is a record too', {**queued, 'omitted_record': {'omission_class': 'task_tool_delta_v1'}}), ('a cut line', b'{"payload_type": "runt'),
                             ('a line that is no record', b'7\n'), ('another encoding', b'{"payload_type": "\xff"}\n')):
             self.assertEqual(self.asked('muse', SESSION, self.muse(*ended, record)), '99', why)
         self.assertEqual(self.asked('muse', SESSION, self.muse(begun, age=5)), '1', 'it writes now')
