@@ -1441,14 +1441,20 @@ def o19():
 def o26():
     with host() as (x, h):
         names = {60: 'Garden', 61: 'Orchard', 62: 'Meadow', 63: 'Hedge'}
-        since, _ = idle(x, h, *names.items())
+        since = sleeps(x)
+        for thread, name in names.items():
+            person_opens(x, thread, name)
+            ask(x, h, thread, f'the word of {name} is tamarind')
         h.over.set()
         h.timer.join()
-        # What ran there last says no to the only other release that opened: no release can take them.
+        # They end, and what ran there last says no to the only release that opened: their starts ask again and again.
         h.instead('core-two', '[ "$1" = rollback-check ] && { echo \'{"ok": false, "blockers": ["a store of later"], "notes": []}\'; exit 1; }')
         for thread, said in ((60, {}), (61, {'no': 'queued'}), (62, {'no': 'unknown'})):
             path = h.state / f'daimon-t{thread}/release.json'
             path.write_text(json.dumps({**json.loads(path.read_text()), 'ran': 'core-two', 'said': said}))
+            h.systemctl('restart', f'daimon-t{thread}')
+            wait('its start says so', lambda p=path: (json.loads(p.read_text()).get('silent') or {}).get('told'), 60)
+        h.systemctl('stop', 'daimon-t63')
         host_entry.private(h.state / 'daimon-t63/opening.json', json.dumps({**h.record('t63'), 'state': 'gone'}))
         first = commissions(x, h, *((name, f'{name.lower()}1') for name in names.values()))
         opener_works(h)
