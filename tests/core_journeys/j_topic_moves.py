@@ -205,29 +205,11 @@ import sys
 import threading
 import time
 
-from j_topic_open import (COMMIT, REPO, again, cli, commissions, events_of, gateway, gateway_alerts, host, host_entry, notice, obligation, posts, ran, report, run_cases,
+from j_topic_open import (COMMIT, REPO, again, cli, commissions, events_of, gateway, gateway_alerts, host, host_entry, kit, notice, obligation, posts, ran, report, run_cases,
                           sleeps, sql_read, sql_write, stands, told, turns, untaken, validate, wait)
 
 OLD = str(pathlib.Path(sys.argv[3]).resolve())
 OLD_SAYS = 'Served by the old engine.'
-KIT = '''import json, pathlib, sys
-profile = json.loads(pathlib.Path(sys.argv[sys.argv.index('--profile') + 1]).read_text())
-if not all(e['entry'].startswith('/') for s in profile['inventory'] for e in s['entries']):
-    sys.exit('refused')
-print('{}')
-'''
-
-
-def kit(h):
-    """The memory of this host, as far as who moves a Topic writes it and asks it. (where it is)"""
-    there = h.home / 'kit'
-    there.mkdir()
-    (there / 'session_harvest.py').write_text(KIT)
-    (there / 'sueno_watch.py').write_text("""import sys\nif sys.argv[1:] != ['rules']:\n    sys.exit(2)\nprint('{"asleep": "woke-by-turn/v1"}')\n""")
-    (there / 'profile.json').write_text(json.dumps({'inventory': [{'kind': 'core-entries', 'owner': 'test-being', 'entries': [{'entry': '/x/entry.json', 'name': 'x', 'conversation': '100:1000'}]}],
-                                                    'budget': {'initial_lookback_days': 30}}))
-    (there / 'sueno.json').write_text(json.dumps({'runtime': str(there), 'profile': str(there / 'profile.json'), 'watch': {'entries': ['/x/entry.json']}}))
-    return there
 
 
 def woke(h, *threads):

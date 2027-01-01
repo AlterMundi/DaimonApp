@@ -16,6 +16,10 @@ H2. the same silence starts no other sleep, and writing the answer again writes
     nothing twice; what is said later is asked about in its turn.
 H3. the memory is locked while the answer is written: DMK says that it stays
     pending, nothing is written by halves, and the next time writes it once.
+H4. the first sleep comes three days after the last word: the conversation is
+    asked about its first day, and that is recalled.
+H5. a later sleep brings a lesson that the memory has already: it is not written
+    twice.
 A conversation that moved with its history is in j_harvest_move.py.
 
 usage: j_harvest.py <daimon-test-entry> <daimon-reference-adapter> <daimon-memory-kit checkout>
@@ -127,7 +131,36 @@ def locked():
         assert len(x.records()) == 1 and len(x.asked()) == 1, x.records()
 
 
+def first_night():
+    with Sleep() as x:
+        x.exchange('The bridge held because two people checked each knot', 'Then we crossed with the children')
+        x.remembers(('Two people for each knot', 'A rope bridge is trusted when two people have checked each knot.'))
+        x.later(72)
+        watch, night = x.sleep()
+        assert watch['state'] == 'woke (silence)' and night['state'] == 'done' and len(night['requests']) == 1, (watch, night)
+        got, _ = x.keep(night['requests'][0])
+        assert got['state'] == 'answered' and len(x.records()) == 1 and 'Two people for each knot' in x.recalled('rope bridge knot'), got
+
+
+def known():
+    with Sleep() as x:
+        x.exchange('The well ran dry in August', 'We dug two metres more')
+        x.remembers(('The well in August', 'The well runs dry in August unless it is two metres deeper.'))
+        x.later(3)
+        x.keep(x.sleep()[1]['requests'][0])
+        # The same lesson comes out of another day.
+        x.exchange('August again, and the well holds')
+        x.later(6)
+        x.dmk('sueno_watch.py', 'check', '--config', x.sueno)
+        _, night = x.sleep()
+        [request] = night['requests']
+        x.keep(request)
+        assert len(x.asked()) == 2 and len(x.records()) == 1, x.records()
+
+
 if __name__ == '__main__':
     run([('H1 what was lived in a conversation of the new core is recalled from the daimon\'s memory', reaches_memory),
          ('H2 a sleep asks once, and later only about what is new', once),
-         ('H3 a memory that is locked while the answer is written loses nothing and says so', locked)])
+         ('H3 a memory that is locked while the answer is written loses nothing and says so', locked),
+         ('H4 a conversation that nobody asked for days is asked about its first day', first_night),
+         ('H5 what the memory has already is not written twice', known)])

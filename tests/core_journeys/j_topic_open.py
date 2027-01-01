@@ -89,6 +89,26 @@ O18. a commission opens a closed Topic, and its opening fails: whoever asked
 O19. a new Topic that the gate of its birth refuses: its person is told once,
     there is an alert, and what is commissioned to it then, by its name, is
     blocked with why. Repaired, both are done once.
+O20. a Topic that its person opens while the new core accepts none: what they
+    write is kept, they are told once that it could not open, there is one
+    alert, and whoever commissions something to it by its name reads that it
+    waits. Started again, the Gateway loses and repeats nothing. Once they are
+    accepted it opens by itself: each thing is done once and the alert ends.
+O21. nobody writes: three commissions open two Topics that were closed, once
+    each, with what was lived there; each is done once and whoever asked has the
+    result.
+O22. one that its person stopped and was closed: a commission does not make it
+    work, and whoever asked reads that it is blocked. After /resume it does it. A
+    name that no Topic has is refused at once.
+O23. a commission to a closed Topic waits for room and is withdrawn: nothing
+    opens, the alert ends, and the next message opens it as ever.
+O24. a conversation that stays as text: whoever writes there is told each time
+    that nobody answers and that there is another, which is not named; a Stop is
+    answered, what is written is kept and runs nowhere, and a commission to it is
+    blocked with that reason.
+O25. a Topic that opened by itself is enrolled in the memory of the being once
+    something was lived there; one that is not to be asked says why, and is not.
+    The memory is the stand-in of `kit`: what it does with it is j_harvest.py.
 O26. Topics that no release can take, whose person was told (or the app has it to
     say, or it is not known whether they were), and one that does not exist any
     more: whoever commissioned something to one reads once that it is blocked
@@ -297,6 +317,14 @@ value = json.load(sys.stdin)
 with open(pathlib.Path(sys.argv[1]), 'a') as out:
     out.write(json.dumps(value) + '\\n')
 print(json.dumps({**{k: value[k] for k in ('schema', 'producer_id', 'incident_id', 'revision')}, 'accepted_at': value['updated_at'], 'idempotent': False}))
+'''
+
+
+KIT = '''import json, pathlib, sys
+profile = json.loads(pathlib.Path(sys.argv[sys.argv.index('--profile') + 1]).read_text())
+if not all(e['entry'].startswith('/') for s in profile['inventory'] for e in s['entries']):
+    sys.exit('refused')
+print('{}')
 '''
 
 
@@ -1438,6 +1466,182 @@ def o19():
         report('O19 a new Topic that the gate refuses: its person is told and what is commissioned to it is blocked with why; repaired, it answers and does it once', counts)
 
 
+def kit(h):
+    """The memory of this host, as far as who moves a Topic writes it and asks it. (where it is)"""
+    there = h.home / 'kit'
+    there.mkdir()
+    (there / 'session_harvest.py').write_text(KIT)
+    (there / 'sueno_watch.py').write_text("""import sys\nif sys.argv[1:] != ['rules']:\n    sys.exit(2)\nprint('{"asleep": "woke-by-turn/v1"}')\n""")
+    (there / 'profile.json').write_text(json.dumps({'inventory': [{'kind': 'core-entries', 'owner': 'test-being', 'entries': [{'entry': '/x/entry.json', 'name': 'x', 'conversation': '100:1000'}]}],
+                                                    'budget': {'initial_lookback_days': 30}}))
+    (there / 'sueno.json').write_text(json.dumps({'runtime': str(there), 'profile': str(there / 'profile.json'), 'watch': {'entries': ['/x/entry.json']}}))
+    return there
+
+
+def remembers(x, h, **more):
+    """That this host says where the memory of the being is, and the rest that it says with it."""
+    there = kit(h)
+    h.profile, h.sueno = there / 'profile.json', there / 'sueno.json'
+    kind = h.entry['conversation']['harness']
+    return {'allow': [], 'stay': [], 'models': {kind: 'model'}, 'transcripts': {kind: [str(there)]}, 'sueno': str(h.sueno), 'writes': 'the person of this test', 'repairs': x.rewrite, **more}
+
+
+def by_name(x):
+    """The Topics of the person can be asked by their name, as on a real host."""
+    x.j.config.write_text(x.j.config.read_text().replace('[interaction]\n', '[interaction]\ndiscover_owned_sessions=true\n'))
+
+
+def o20():
+    with host(accepted=False) as (x, h):
+        more, alerts, _ = gateway_alerts(x)
+        by_name(x)
+        since = sleeps(x, more=more)
+        verdict = h.state / 'daimon-open-topic/common.verdict'
+        wait('new Topics are not accepted', lambda: verdict.exists() and not json.loads(verdict.read_text())['passed'], 60)
+        x.j.admit(None, topic=62, message_fields={'forum_topic_created': {'name': 'Meadow', 'icon_color': 7322096}})
+        x.j.admit('Hello [fixture:reply=the meadow is here]', topic=62)
+        shut = lambda: gateway(x, 62, 'I could not open this new Topic yet')  # noqa: E731
+        wait('it is told that it could not open', shut, 30)
+        x.j.admit('And the gate?', topic=62)
+        [grass] = commissions(x, h, ('Meadow', 'grass'))
+        wait('whoever asked reads that it waits', lambda: stands(x, grass) == 'blocked', 180)  # the Gateway gives the opener a minute and a half
+        wait('there is an alert', alerts, 150)
+        # Without its receipt, a restart sends the same one again.
+        wait('it has its receipt', lambda: sql_read(x.j.root / 'state.sqlite', "SELECT 1 FROM goal_recovery_alert_outbox WHERE incident LIKE 'topics-not-opened-%' AND receipt IS NOT NULL"), 30)
+        again(x)
+        time.sleep(15)
+        held = {'told': len(shut()), 'said': len(gateway(x, 62, '')), 'alerts': alerts(), 'kept': len(untaken(x, 62)), 'owner': cli(x.store, 'owner', f'{x.chat}:62')['engine'],
+                'asker': [b for b, _ in told(x, grass)], 'opened': h.record('t62')}
+        assert held == {'told': 1, 'said': 1, 'alerts': [(1, 'open')], 'kept': 2, 'owner': None, 'asker': [True], 'opened': None}, held
+        h.configure(model='model')
+        h.do('check')
+        assert json.loads(verdict.read_text())['passed'], verdict.read_text()
+        wait('it opens by itself and answers', lambda: posts(x, 62, 'the meadow is here'), 300)
+        wait('the commission is done', lambda: x.harness_read('the grass is done'), 300)
+        wait('the alert ends', lambda: alerts() == [(1, 'open'), (2, 'resolved')], 60)
+        wait('its entry is recorded as served', lambda: h.record('t62').get('state') == 'served', 60)
+        time.sleep(5)
+        counts = {**held, 'told': len(shut()), 'alerts': alerts(), 'kept': len(untaken(x, 62)), 'owner': cli(x.store, 'owner', f'{x.chat}:62')['engine'], 'answers': len(posts(x, 62, 'the meadow is here')),
+                  'gate': len(notice(h, 62, 'And the gate?')), 'ran': ran(h, 62, 'grass'), 'state': stands(x, grass), 'opened': len(h.record('t62')['opened']), 'old_turns': turns(x, since)}
+        assert counts == {**held, 'alerts': [(1, 'open'), (2, 'resolved')], 'kept': 0, 'owner': 'new', 'answers': 1, 'gate': 1, 'ran': 1, 'state': 'done', 'opened': 1, 'old_turns': 0}, counts
+        report('O20 a new Topic that the core does not take yet is held, told once and alerted, also after a restart, and opens by itself with all that waits', counts)
+
+
+def heard(h, thread):
+    """Everything that its harness was given, and what it answered."""
+    return ''.join(i['text'] for p in (h.state / f'daimon-t{thread}/core/adapter').glob('native-*.json') for i in json.loads(p.read_text())['history'])
+
+
+def o21():
+    with host() as (x, h):
+        since, _ = idle(x, h, (60, 'Garden'), (61, 'Orchard'))
+        h.over.set()
+        h.timer.join()
+        before = [len(posts(x, t)) for t in (60, 61)]
+        asked = dict(zip((('roses', 60), ('pears', 61), ('hedge', 60)), commissions(x, h, ('Garden', 'roses'), ('Orchard', 'pears'), ('Garden', 'hedge'))))
+        opener_works(h)
+        for word, _ in asked:
+            wait(f'#Rewrite reads that the {word} is done', lambda word=word: x.harness_read(f'the {word} is done'), 300)
+        wait('each is known to be served', lambda: all(h.record(f't{t}')['state'] == 'served' for t in (60, 61)), 90)
+        time.sleep(5)
+        counts = {'ran': {w: ran(h, t, w) for w, t in asked}, 'state': [stands(x, c) for c in asked.values()], 'opened': [len(h.record(f't{t}')['opened']) for t in (60, 61)],
+                  'history': [f'the word of {name} is tamarind' in heard(h, t) for t, name in ((60, 'Garden'), (61, 'Orchard'))], 'who_asked': [len(posts(x, t, 'Request from #Rewrite')) for t in (60, 61)],
+                  'shut': [len(posts(x, t, 'I cannot open')) for t in (60, 61)], 'old_turns': turns(x, since), 'alerts': h.told()}
+        assert counts == {'ran': dict.fromkeys(('roses', 'pears', 'hedge'), 1), 'state': ['done'] * 3, 'opened': [2, 2], 'history': [True] * 2, 'who_asked': [2, 1], 'shut': [0, 0], 'old_turns': 0, 'alerts': []}, (counts, before)
+        report('O21 a commission opens a closed Topic with what was lived there: it does it once and whoever asked has the result, with nobody writing', counts)
+
+
+def o22():
+    with host() as (x, h):
+        since = sleeps(x)
+        person_opens(x, 60, 'Garden')
+        ask(x, h, 60, 'the word is tamarind')
+        x.j.admit('/stop', topic=60)
+        wait('it is stopped', lambda: sql_read(h.state / 'daimon-t60/core/core.sqlite', "SELECT 1 FROM docs WHERE kind = 'conversation' AND json_extract(body, '$.stop') IS NOT NULL"), 30)
+        wait('it is closed', lambda: h.do('close', 't60').returncode == 0, 200)
+        x.say('See to the seeds [fixture:consult=Nursery]')
+        wait('one that there is not is refused', lambda: x.harness_read('No topic is named "Nursery"'), 60)
+        [roses] = commissions(x, h, ('Garden', 'roses'))
+        wait('whoever asked reads that it waits for a /resume', lambda: events_of(x, roses), 300)
+        time.sleep(15)
+        held = {'state': stands(x, roses), 'ran': ran(h, 60, 'roses')}
+        print(held, events_of(x, roses), posts(x, 60), file=sys.stderr)
+        x.j.admit('/resume', topic=60)
+        wait('after /resume it does it', lambda: x.harness_read('the roses is done'), 300)
+        time.sleep(5)
+        counts = {**held, 'after': stands(x, roses), 'ran_after': ran(h, 60, 'roses'), 'old_turns': turns(x, since)}
+        assert counts == {'state': 'blocked', 'ran': 0, 'after': 'done', 'ran_after': 1, 'old_turns': 0}, counts
+        report('O22 one that its person stopped does not do what is commissioned to it until their /resume, and whoever asked reads why', counts)
+
+
+def o23():
+    with host() as (x, h):
+        since, _ = idle(x, h, (60, 'Garden'))
+        h.configure(memory_gb=10 ** 6)
+        time.sleep(3)
+        [roses] = commissions(x, h, ('Garden', 'roses'))
+        wait('there is no room', h.told, 60)
+        x.say(f'No need of commission {roses}, which is still open [fixture:report=declined:not needed]')
+        wait('it is withdrawn', lambda: obligation(x, roses)[0][1] == 'withdrawn', 60)
+        h.configure()
+        wait('the alert ends', lambda: [s for *_, s in h.told()] == ['open', 'resolved'], 60)
+        time.sleep(8)
+        counts = {'state': h.record('t60')['state'], 'opened': len(h.record('t60')['opened']), 'runs': h.running('t60')}
+        assert counts == {'state': 'closed', 'opened': 1, 'runs': False}, counts
+        # The next thing that comes opens it as ever.
+        ask(x, h, 60, 'still tamarind', times=2)
+        counts |= {'ran': ran(h, 60, 'roses'), 'old_turns': turns(x, since)}
+        assert counts['ran'] == 0 and counts['old_turns'] == 0, counts
+        report('O23 a commission that is withdrawn while its Topic waits for room opens nothing, and the alert ends', counts)
+
+
+def o24():
+    with host() as (x, h):
+        by_name(x)
+        h.configure(moves=remembers(x, h))
+        since = sleeps(x, more=f'[engine_flag.goes_on]\n"{x.chat}:7" = "{x.chat}:61"\n')
+        person_opens(x, 61, 'Orchard')
+        wait('the store has the one that stays', lambda: sql_read(x.store, f"SELECT 1 FROM meta WHERE key = 'stays' AND value LIKE '%{x.chat}:7%'"), 60)
+        nobody = lambda: gateway(x, 7, 'Nobody answers in this conversation any more')  # noqa: E731
+        x.j.admit('Are you there?', topic=7)
+        wait('its person is told', nobody, 60)
+        x.j.admit('/stop', topic=7)
+        wait('its Stop is answered', lambda: gateway(x, 7, 'Nothing is running here'), 60)
+        ask(x, h, 61, 'the word is tamarind')
+        x.j.admit('And now?', topic=7)
+        wait('its person is told again', lambda: len(nobody()) == 2, 60)
+        [roses] = commissions(x, h, ('Alpha', 'roses'))
+        wait('the commission is blocked', lambda: stands(x, roses) == 'blocked', 300)
+        time.sleep(15)
+        why, everything = ' '.join(b['text'] for _, b in events_of(x, roses)), ' '.join(gateway(x, 7, ''))
+        counts = {'told': len(nobody()), 'where': ['another of your conversations' in t for t in nobody()], 'named': [w for w in ('Orchard', f'{x.chat}:61', 'topic 61') if w in everything + why],
+                  'promises': [w for w in ('I am opening', 'when it opens', 'moved by hand') if w in everything], 'opener': posts(x, 7), 'asked': 'obody answers' in why,
+                  'kept': sql_read(x.store, f"SELECT count(*) FROM told WHERE conversation = '{x.chat}:7'"), 'waits': untaken(x, 7), 'alerts': h.told(), 'opened': h.record('t7'), 'old_turns': turns(x, since)}
+        assert counts == {'told': 2, 'where': [True] * 2, 'named': [], 'promises': [], 'opener': [], 'asked': True, 'kept': [(3,)], 'waits': [], 'alerts': [], 'opened': None, 'old_turns': 0}, (counts, why, everything)
+        report('O24 a conversation that stays as text says that nobody answers and names no other, and whoever commissions something to it reads so', counts)
+
+
+def o25():
+    with host() as (x, h):
+        moves = remembers(x, h)
+        h.configure(moves=moves)
+        listed = lambda t: [f'daimon-t{t}/' in p.read_text() for p in (h.profile, h.sueno)]  # noqa: E731
+        sleeps(x)
+        person_opens(x, 60, 'Garden')
+        time.sleep(3)
+        assert listed(60) == [False, False], 'nobody lived anything there yet'
+        ask(x, h, 60, 'the word is tamarind')
+        wait('the memory asks it from its first day', lambda: listed(60) == [True, True], 60)
+        # One that is not to be asked says why, and is not.
+        h.configure(moves={**moves, 'not_harvested': {f'{x.chat}:61': 'its person asked for that'}})
+        person_opens(x, 61, 'Orchard')
+        ask(x, h, 61, 'this is not for the memory')
+        time.sleep(8)
+        counts = {'asked': [listed(60), listed(61)], 'why': 'its person asked for that' in h.sueno.read_text(), 'alerts': h.told()}
+        assert counts == {'asked': [[True, True], [False, False]], 'why': True, 'alerts': []}, counts
+        report('O25 a Topic that opened by itself is asked by the memory from its first day, and one that is not to be asked says why', counts)
+
+
 def o26():
     with host() as (x, h):
         names = {60: 'Garden', 61: 'Orchard', 62: 'Meadow', 63: 'Hedge'}
@@ -1487,7 +1691,7 @@ def run_cases(cases, at_once):
             sys.exit(any(list(pool.map(alone, cases))))
 
 
-CASES = {'O1': o1, 'O2': o2, 'O3': o3, 'O4': o4, 'O5': o5, 'O6': o6, 'O7': o7, 'O8': o8, 'O9': o9, 'O10': o10, 'O11': o11, 'O12': o12, 'O13': o13, 'O14': o14, 'O15': o15, 'O16': o16, 'O17': o17, 'O18': o18, 'O19': o19, 'O26': o26}
+CASES = {'O1': o1, 'O2': o2, 'O3': o3, 'O4': o4, 'O5': o5, 'O6': o6, 'O7': o7, 'O8': o8, 'O9': o9, 'O10': o10, 'O11': o11, 'O12': o12, 'O13': o13, 'O14': o14, 'O15': o15, 'O16': o16, 'O17': o17, 'O18': o18, 'O19': o19, 'O20': o20, 'O21': o21, 'O22': o22, 'O23': o23, 'O24': o24, 'O25': o25, 'O26': o26}
 
 if __name__ == '__main__':
     run_cases(CASES, 3)
