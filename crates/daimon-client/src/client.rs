@@ -529,8 +529,8 @@ pub struct Changes {
 }
 
 impl Changes {
-    /// The next notice: what changed (`stream`, `conversation`), or nothing when
-    /// the Gateway only says that it is there. It is none when the notices end,
+    /// The next notice: what changed (`stream`, `conversation`, `alerts`), or nothing
+    /// when the Gateway only says that it is there. It is none when the notices end,
     /// and then they are asked for again. A call that is dropped loses nothing.
     pub async fn next(&mut self) -> Result<Option<Vec<String>>, Error> {
         loop {
