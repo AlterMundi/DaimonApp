@@ -1,6 +1,8 @@
 # Core rewrite M4: the engine flag
 
 Status: **all M4 gate items are green locally; awaiting CI and the adversarial review of this round.** The real old-engine flips (Telegram, DaimonApp) pass, and every engine-dependent journey runs with the flag on each engine (matrix below). M3's routes are verified on the new engine with their fixture harnesses.
+A move is one-way (Nicolás, 2026-12-13): the way back (R3) that this gate also
+proved was removed on 2027-01-01, and what is said of it below is history.
 [core-spec](core-spec.md) §5, with R2/R3 (§5.1) as amended by review B1.
 Built on M2 (PR #1533). Production is unchanged: without an `[engine_flag]`
 section the old engine opens no flag store and owns every conversation, and
@@ -15,9 +17,9 @@ no real conversation can move before the §0 conditions and M5.
 | Core side of a handover | [`crates/daimon-core/src/engine/handover.rs`](../crates/daimon-core/src/engine/handover.rs) | Hold, rest, external-writer evidence (contract 1.1), export/import/verify, activate/retire, consultation returns across engines, `id_space` |
 | Test entry with the flag | [`crates/daimon-test-entry/src/flag.rs`](../crates/daimon-test-entry/src/flag.rs) | Runs as either engine beside another entry on one flag store |
 | Flip journeys | [`tests/core_journeys/j_flip.py`](../tests/core_journeys/j_flip.py) | Flip old → new → old, stop during the flip, J16 with a flip at the correction |
-| Translation between the engines | [`crates/daimon-continuity-bridge`](../crates/daimon-continuity-bridge), `continuity import` in [`src/continuity.rs`](../src/continuity.rs) | M1's bundle is the interchange: old bundle → new-core bundle (originals with text, surface, return address, dedup key and outcome; the goal; the old native session archived and a seeded new session, C3); new-core bundle → the old engine's earlier bundle completed with what the new engine accepted and answered (its answers become turns of the history, C2), imported into the live old store and read back exactly |
+| Translation between the engines | [`crates/daimon-continuity-bridge`](../crates/daimon-continuity-bridge) | M1's bundle is the interchange: old bundle → new-core bundle (originals with text, surface, return address, dedup key and outcome; the goal; the old native session archived and a seeded new session, C3); new-core bundle → the old engine's earlier bundle completed with what the new engine accepted and answered (its answers become turns of the history, C2), imported into the live old store and read back exactly |
 | Flip with the real old engine | [`tests/core_journeys/j_flip_old.py`](../tests/core_journeys/j_flip_old.py) | The release build of the old engine and the new core, both directions |
-| Runbooks | [R2](runbooks/core-move-conversation.md), [R3](runbooks/core-rollback-conversation.md) | |
+| Runbooks | [R2](runbooks/core-move-conversation.md) | |
 
 ## Every entry point resolves the owner from the flag
 
@@ -52,7 +54,7 @@ back and run by the old engine's journal loop.
 | Stop during the flip | A human `/stop` during the handover aborts it; owner unchanged (old, revision 0); the conversation stops where it was, its hold is released, the imported copy stays dormant; after `/resume` the message sent during the handover is answered once by the old engine |
 | Flip of a **real old-engine** conversation | Passes 3 runs in a row with the old engine's release build: a Telegram conversation served by the old engine (its fixture Bot API and native app server) moves to the new core and back. R2: `continuity export` → bridge to-core → import → verify clean and equal to the expected result built from the originals the test sent; a human message and a late return exactly at the flip; the old process killed just before the flip and the new one just after it. R3: hold and writer evidence on the new core → export → bridge to-old → `continuity import` into the live old store, every carried row read back exactly → every original the test sent `settled` in the old engine's bundle; a human message at the flip back; the new process killed before the flip and the old one after it. Outcome: every original answered by exactly one engine (the old engine's history has one completed turn per message, the new engine's answers carried into it), the old engine never answered after the move, the new engine never ran what the old engine served, two flips and no abort |
 | J16 with a flip at the correction | The correction arrives exactly at the owner change while the arbiter (on the outgoing engine) works; the arbiter's return travels through the journal; one answer covers both originals at the promised place; the arbiter answered once |
-| R2, R3 written | [R2](runbooks/core-move-conversation.md), [R3](runbooks/core-rollback-conversation.md) |
+| R2 written | [R2](runbooks/core-move-conversation.md) |
 | Flag tests | 13 cases (every step's stop, a crash on each side of the flip, the way back, stale drivers, expired leases, own retries) and a property test over arbitrary interleavings of ingress on both engines, claims, steps in both directions, stops, lease expiry and driver crashes: one owner changed only by a flip, items taken only by the owner outside a handover, each taken at most once, none lost |
 | Core and conformance | 16 class regressions, 11 invariants, the property test, 5 handover tests; the suite passes on the reference adapter under every profile |
 

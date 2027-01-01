@@ -301,6 +301,22 @@ checks the source, route, helper and completed result digest without probing or
 calling a provider. Missing or uncertain results remain unconfirmed. Normal
 upload retries continue to observe existing captures without restarting ASR.
 
+#### The daimon is told
+
+A conversation of the new core gets one notice of a clip for it that could not
+be written down (`src/app/voice_told.rs`, #2187): who sent it, when, from which
+client, whether its sound is kept and what the person can do. It is an `alert` of
+its journal, a turn by the alerts module and never the person's words; a Stop or
+a held conversation treats it as any other alert. Its key is
+`alert:voice_failure:ID`, so a restart or another failed attempt gives no second
+one. It goes where the clip was for when it was captured, and nowhere else: if
+that conversation is no more, nobody is told and the log says so. What is owed is
+read again in each pass of the alert loop from the clips captured in the 24 hours
+before it, so the first pass of a new version also tells those that failed under
+the earlier one in that time; older ones are never told. None is given for a clip
+with no sound, of the Avatar or of the deploy canary, nor to a conversation of
+the old engine.
+
 #### Transcribe again
 
 A clip whose words could not be written down (`preparation_unconfirmed`) keeps
@@ -357,8 +373,7 @@ the same), `original_missing` (the Gateway has no sound of it),
 `owner_unreadable` (the engine that has the conversation cannot be asked whether
 it takes work: no door, no answer, or an entry of an earlier release),
 `not_configured` (no transcriber for this clip), `attachment_missing` (a picture
-or file sent with it is gone), `live_receipt_missing` (see below) and
-`live_voice` (a clip of the Avatar, which has its own recovery). A refused request
+or file sent with it is gone) and `live_voice` (a clip of the Avatar, which has its own recovery). A refused request
 answers with the same words.
 
 Before anything is called, the request asks the engine that has the conversation
@@ -367,13 +382,17 @@ new core, so they can say `offered: true` and the answer to the request `held` o
 `owner_unreadable`. Such an answer uses nothing up: `asked` stays, and the same
 request may be sent when the person presses again.
 
-`live_receipt_missing`: the clip was transcribed live, and only that session's
-own completed receipt gives its words. No file transcriber is called for it, so
-the client does not offer a new transcription. A request with the current `asked`
-only reads that receipt again, and counts as any other.
+A clip that was transcribed live (`openai-live`, `previous-live`) has its words in
+the completed receipt of that session, which is read first. Where there is none
+at all (the command answers `{"cause": "no_receipt"}`), its kept sound goes once,
+in the same preparation, to the file profile of the same provider (`openai`,
+`previous`), and the transcript names that transcriber. A receipt that is wrong
+stays a failure. Without that file profile the clip fails with `no_receipt` and
+is `not_configured`. Nothing does this for a clip of the Avatar, for the reader of
+completed transcripts, or by itself for one that failed before.
 
 `failure` is the last attempt's: `class` is `timeout`, `network`, `quota`,
-`refusal`, `silence` or `other`; `silence` is the same whether the Gateway or the
+`refusal`, `silence`, `no_receipt` or `other`; `silence` is the same whether the Gateway or the
 command found it, and is not offered again; `exit_status` is the command's own, or null when
 it did not end by itself. `failure: null` means nothing was recorded, as after a
 restart. `asked` counts the new transcriptions asked for. The Gateway ends a
@@ -392,7 +411,7 @@ The command runs with `DAIMON_VOICE_NEW_ATTEMPT=1`, for this one call.
 result, the mirror, a streaming receipt that came late) and returns it; only then,
 where it holds an unknown earlier outcome, it makes one new call. The earlier call
 may have been charged; its record is kept in the new one. The transcriber is
-always the one frozen with the clip. The reason of the earlier failure goes to the
+the one frozen with the clip, or for a live one the file profile beside it. The reason of the earlier failure goes to the
 audit log (`conversation_voice_again`).
 
 #### Operator recovery

@@ -31,9 +31,7 @@ running.
 Selected per-body receiving state belongs in the owning current service record.
 An older backend without conditional capabilities leaves control rows disabled
 with explanations; a compatible selected backend enables the explicit controls
-below. Configuration never activates resources. Messaging is the initial lane;
-Issues, Sensory, Tasks and Bitácora remain unsupported/off until separately
-qualified. Missing operational proof keeps the pulse unavailable, independently
+below. Configuration never activates resources. Messaging is the initial lane. Missing operational proof keeps the pulse unavailable, independently
 of whether conditional controls are supported.
 
 Matrix owns the shared generation-aware global/lane control contract and receiving

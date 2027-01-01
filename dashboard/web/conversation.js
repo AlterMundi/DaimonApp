@@ -1231,7 +1231,7 @@ window.Conversation = (() => {
         conversation_changed:" It belongs to an earlier conversation, so it cannot be transcribed again here.",
         held:" Transcribing is on hold for now. It will be possible again by itself.",moving:" This conversation is being moved. It will be possible again by itself.",
         owner_unreadable:" The conversation cannot take it right now. Check its status in a while.",not_configured:" No transcription service is set up for it.",
-        attachment_missing:" A picture or file sent with it is gone, so it cannot be transcribed again.",live_receipt_missing:" It was transcribed while you spoke and those words did not arrive. It cannot be transcribed again.",
+        attachment_missing:" A picture or file sent with it is gone, so it cannot be transcribed again.",
         live_voice:" Recover it from the voice conversation."}[again.why_not]||" It cannot be transcribed again now.";
       if(again.why_not==="original_missing")return `This recording was not sent: it has no words. ${failed} Its audio is no longer on the server. To send it, record it again.`;
       return `Your recording is saved, but it was not sent: it has no words yet. ${failed}${refused}`;

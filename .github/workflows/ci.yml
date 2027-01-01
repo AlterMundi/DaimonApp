@@ -639,7 +639,7 @@ jobs:
           cache-dependency-path: dashboard/requirements.lock
       - run: python3 -m pip install -r dashboard/requirements.lock
       - run: python3 -m pip install cryptography==50.0.0 jsonschema==4.26.0 wasmtime==45.0.0 idna==3.20
-      - name: Flip of a real old-engine conversation to the new core and back (core M4 gate, R2/R3)
+      - name: Flip of a real old-engine conversation to the new core (core M4 gate, R2)
         run: |
           cargo build --locked -p daimon-test-entry -p daimon-adapter-reference -p daimon-engine-flag -p daimon-continuity-bridge
           set -o pipefail
@@ -671,8 +671,6 @@ jobs:
           name: v1-ran-text-io-old-engine
           path: ${{ runner.temp }}/v1-ran-text-io-old-engine.txt
           if-no-files-found: error
-      - name: The M5 driver's old-engine steps against an isolated Gateway (M5 review r3)
-        run: python3 -B scripts/m5/test_m5_move.py target/release/telecodex target/debug/daimon-engine-flag
       - name: The move's closing act on a scratch store (#1883)
         run: python3 -B scripts/test_continuity_close.py
   # The topics that move by themselves (#1778): ten hosts with the real old
@@ -1107,7 +1105,7 @@ jobs:
           # Keep all existing gates and logs; at most four synthetic fixture processes.
           # Native/model work and physical devices are never shared by these suites.
           # Start the longer native recovery suite with the first group.
-          suites = ('native_delivery_recovery_io.py', 'pending_io.py', 'merge_io.py', 'stopping_io.py', 'attachment_io.py', 'voice_io.py', 'goals_io.py', 'nexus_io.py', 'nexus_context_io.py', 'icons_io.py', 'stickers_io.py', 'reactions_io.py', 'fork_io.py', 'tribu_io.py', 'tribu_interaction_io.py', 'topic_projection_io.py')
+          suites = ('native_delivery_recovery_io.py', 'pending_io.py', 'stopping_io.py', 'attachment_io.py', 'voice_io.py', 'goals_io.py', 'icons_io.py', 'stickers_io.py', 'reactions_io.py', 'fork_io.py', 'tribu_io.py', 'tribu_interaction_io.py', 'topic_projection_io.py')
           with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
               jobs = [pool.submit(qualify, suite) for suite in suites]
               for job in concurrent.futures.as_completed(jobs):
@@ -1180,7 +1178,7 @@ jobs:
           # Bound the existing isolated fixture concurrency at four; retain every
           # case, log and nonzero exit result.
           with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-              jobs = [pool.submit(qualify, suite) for suite in ('routing_io.py', 'observer_io.py', 'observer_tool_io.py', 'observer_interview_io.py', 'semantic_routing_io.py', 'creation_io.py', 'creation_recovery_io.py', 'attention_io.py', 'session_requests_io.py', 'team_board_io.py', 'workflow_io.py', 'presentation_control_io.py', 'conversation_input_control_io.py', 'conversation_routing_io.py', 'handoff_direct_work_io.py', 'consultation_directions_io.py', 'project_checkpoint_shadow_io.py', 'conversation_clarification_io.py')]
+              jobs = [pool.submit(qualify, suite) for suite in ('routing_io.py', 'observer_io.py', 'observer_tool_io.py', 'observer_interview_io.py', 'semantic_routing_io.py', 'creation_io.py', 'creation_recovery_io.py', 'attention_io.py', 'session_requests_io.py', 'workflow_io.py', 'presentation_control_io.py', 'conversation_input_control_io.py', 'conversation_routing_io.py', 'handoff_direct_work_io.py', 'consultation_directions_io.py', 'project_checkpoint_shadow_io.py', 'conversation_clarification_io.py')]
               for job in concurrent.futures.as_completed(jobs):
                   suite, result = job.result()
                   print(f'{suite}: exit {result.returncode}', flush=True)
@@ -1244,9 +1242,9 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-core-rust195-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}-
       - name: Formatting (§7.4)
-        run: cargo fmt -p daimon-core -p daimon-continuity-bridge -p daimon-engine-flag -p daimon-publication -p daimon-telegram-text -p daimon-client -p daimon-entry -p daimon-test-entry -p daimon-adapter-reference -p daimon-conformance -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-adapter-agy-sdk -p daimon-attention --check
+        run: cargo fmt -p daimon-core -p daimon-continuity-bridge -p daimon-engine-flag -p daimon-publication -p daimon-telegram-text -p daimon-stream -p daimon-client -p daimon-entry -p daimon-test-entry -p daimon-adapter-reference -p daimon-conformance -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-adapter-agy-sdk -p daimon-attention --check
       - name: Lints, clippy pedantic (§7.4)
-        run: cargo clippy --locked -p daimon-core -p daimon-continuity-bridge -p daimon-engine-flag -p daimon-publication -p daimon-telegram-text -p daimon-client -p daimon-entry -p daimon-test-entry -p daimon-adapter-reference -p daimon-conformance -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-adapter-agy-sdk -p daimon-attention --all-targets -- -D warnings
+        run: cargo clippy --locked -p daimon-core -p daimon-continuity-bridge -p daimon-engine-flag -p daimon-publication -p daimon-telegram-text -p daimon-stream -p daimon-client -p daimon-entry -p daimon-test-entry -p daimon-adapter-reference -p daimon-conformance -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-adapter-agy-sdk -p daimon-attention --all-targets -- -D warnings
       - name: Boundaries, harness names, unwrap, host specifics (§7.1-§7.3, §7.9)
         run: python3 -B scripts/core_boundaries.py
       - name: The v1 acceptance list is well formed and loses nothing against the base branch; the live probes (#1638)
@@ -1286,7 +1284,7 @@ jobs:
       - name: Unit tests of the entry, the adapters and the kit (scenarios of the v1 acceptance list, #1638)
         run: |
           set -o pipefail
-          cargo test --locked -p daimon-entry -p daimon-publication -p daimon-telegram-text -p daimon-client -p daimon-test-entry -p daimon-adapter-reference -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-adapter-agy-sdk -p daimon-attention 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" cargo
+          cargo test --locked -p daimon-entry -p daimon-publication -p daimon-telegram-text -p daimon-stream -p daimon-client -p daimon-test-entry -p daimon-adapter-reference -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-adapter-agy-sdk -p daimon-attention 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" cargo
       # The scenario needs the runner's own user manager, as a host has one. With
       # none this step fails: the row it shows is never skipped. These tests run
       # under managers of their own, in scopes of that one.

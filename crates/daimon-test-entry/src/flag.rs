@@ -13,10 +13,8 @@
 //!
 //! A background loop takes this engine's journal items, converges each
 //! conversation on the owner the flag names (activate a copy this engine
-//! now owns, retire one it gave away, release a handover hold left by an
-//! aborted handover) and carries consultation returns for conversations
-//! that moved to the other engine. The driver of a handover (R2/R3) uses
-//! the `/v1/handover/...` routes for the engine-side steps and the
+//! now owns, release a handover hold left by an aborted handover). The driver
+//! of a handover (R2) uses the `/v1/handover/...` routes for the engine-side steps and the
 //! `daimon-engine-flag` command for the flag steps.
 
 use std::collections::BTreeSet;
@@ -42,8 +40,6 @@ use daimon_engine_flag::{EffectAdmission, EventKind, Obligation};
 
 /// The owner name a conversation carries in this core while it runs here.
 pub(crate) const LOCAL: &str = "test-entry";
-/// The owner name of a copy this core gave away.
-const MOVED: &str = "moved";
 /// A handover hold's reason names its handover after this prefix.
 const HOLD_REASON: &str = "handover ";
 
@@ -563,12 +559,9 @@ fn converge(handle: &HostHandle, flag: &Flag, conv: &str) {
                 _ => Ok(()),
             }
         } else {
-            match handover {
-                // Being imported here: stays dormant until the flip.
-                Some(h) if h.to == me => Ok(()),
-                _ if !retired => core.retire_conversation(now, &id, MOVED),
-                _ => Ok(()),
-            }
+            // Another engine's: a copy being imported stays dormant until the
+            // flip, and one this core gave away stays held.
+            Ok(())
         }
     });
 }
@@ -829,7 +822,7 @@ fn deliver_obligation_events(handle: &HostHandle, flag: &Flag) {
     }
 }
 
-/// The entry's flag loop: take journal items, converge, carry returns.
+/// The entry's flag loop: take journal items, converge.
 pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
     // After a restart: apply again what this engine reserved and did not
     // confirm (a crash between the reservation and the effect); the dedup
@@ -845,7 +838,6 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
         std::env::var_os("DAIMON_TEST_CRASH_AFTER_CLAIM").map(std::path::PathBuf::from);
     let crash_after_apply =
         std::env::var_os("DAIMON_TEST_CRASH_AFTER_APPLY").map(std::path::PathBuf::from);
-    let mut forwarded: BTreeSet<String> = BTreeSet::new();
     loop {
         std::thread::sleep(Duration::from_millis(40));
         for c in &config.conversations {
@@ -882,34 +874,6 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
         settle_stops(handle);
         emit_obligation_events(handle, flag);
         deliver_obligation_events(handle, flag);
-        let returns = call(handle, |core, _| core.outbound_returns(LOCAL)).unwrap_or_default();
-        for r in returns {
-            let dedup = if r.state.closes() {
-                format!("return:{}", r.consultation)
-            } else {
-                format!("return:{}:{}", r.consultation, r.original)
-            };
-            if forwarded.contains(&dedup) {
-                continue;
-            }
-            let payload = json!({ "consultation": r.consultation, "text": r.text, "project": r.project, "answer": r.answer, "state": r.state, "original": r.original, "dedup": dedup });
-            match flag.try_admit(
-                r.conversation.as_str(),
-                EntryPoint::SessionRequest,
-                IngressKind::Return,
-                &dedup,
-                &payload,
-            ) {
-                // Durably journaled for the owner: forwarded.
-                Admit::Journaled => {
-                    forwarded.insert(dedup);
-                }
-                // Owned here again: the core keeps it; nothing to forward.
-                here @ Admit::Here(_) => flag.confirm(&here),
-                // Not recorded: tried again on the next pass.
-                Admit::Failed(e) => eprintln!("engine flag: return {dedup} not forwarded yet: {e}"),
-            }
-        }
     }
 }
 

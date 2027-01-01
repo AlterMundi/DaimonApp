@@ -909,7 +909,7 @@ def o9():
             time.sleep(3)
             out[way] = {'answered_in_the_middle': early, 'answers': len(posts(x, 60, f'after the {way}')), 'opened': len(h.record('t60')['opened'])}
             assert out[way] == {'answered_in_the_middle': 0, 'answers': 1, 'opened': 1}, out[way]
-        assert not h.told() and sorted(p.name for p in at.glob('before/*')) == ['core-one', 'core-two'], h.told()
+        assert not h.told() and sorted(p.name for p in at.glob('before/*')) == ['core-two'], h.told()  # the last one alone
         report('O9 an upgrade, a way back and an opening never cross, and a failed copy changes nothing', out)
 
 

@@ -21,6 +21,8 @@ daimon-engine-flag = { path = "../daimon-engine-flag" }
 daimon-continuity-bridge = { path = "../daimon-continuity-bridge" }
 # Signed conversation publications to the tribe, shared with the old engine (#1829).
 daimon-publication = { path = "../daimon-publication" }
+# The order of everything that happened to the being (#1787).
+daimon-stream = { path = "../daimon-stream" }
 # Markdown as Telegram's HTML, shared with the old engine.
 daimon-telegram-text = { path = "../daimon-telegram-text" }
 anyhow = "1.0.98"

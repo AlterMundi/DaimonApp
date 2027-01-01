@@ -337,6 +337,9 @@ const MAX_PICTURE_BYTES: u64 = 4 * 1024 * 1024;
 /// for the ones that failed to connect again.
 const CONNECT: Duration = Duration::from_secs(15);
 const RECONNECT: Duration = Duration::from_secs(5);
+/// What comes before a turn is written to the log from here on, by its parts:
+/// a person waits for it every time.
+const SLOW: Duration = Duration::from_millis(300);
 
 /// The adapter waits for the servers ([`Sdk::servers`]), so that Claude does
 /// not hold a prompt for them as well, and a slow one goes on connecting
@@ -1031,10 +1034,23 @@ impl Sdk {
 
     pub fn revive(&mut self, kit: &mut Kit) -> Result<(), String> {
         self.human = kit.from_person;
+        let began = Instant::now();
         self.sit(kit, false)?;
+        let seated = began.elapsed();
         self.follow_model(kit);
         self.revive_here(kit)?;
+        let revived = began.elapsed();
         self.servers(kit);
+        let all = began.elapsed();
+        if all >= SLOW {
+            eprintln!(
+                "before the turn: {} ms (seat {}, Claude {}, servers {})",
+                all.as_millis(),
+                seated.as_millis(),
+                revived.saturating_sub(seated).as_millis(),
+                all.saturating_sub(revived).as_millis()
+            );
+        }
         Ok(())
     }
 

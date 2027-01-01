@@ -14,6 +14,10 @@ import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
 SESSION = '11111111-2222-3333-4444-555555555555'
+# What an entry's process does here: it may start another, and is ready once it did.
+STARTS = ('import os, subprocess, sys; child = os.environ.get("starts") and '
+          'subprocess.Popen([os.environ["starts"], *(["-f", os.environ["holds"]] if "holds" in os.environ else ["60"])], stdout=subprocess.DEVNULL); '
+          'print(flush=True); sys.stdin.read(); child and child.kill()')
 END = {'type': 'assistant', 'message': {'stop_reason': 'end_turn'}}
 
 
@@ -30,7 +34,7 @@ class Case(unittest.TestCase):
                               env={**os.environ, 'HOME': str(self.home)})
         return done.stdout.strip()
 
-    def entry(self, *kinds):
+    def entry(self, *kinds, **given):
         """The process of an entry whose core has these documents; None: a store that is not one."""
         at = self.root / 'daimon-t60'
         (at / 'core').mkdir(parents=True)
@@ -40,10 +44,15 @@ class Case(unittest.TestCase):
             with contextlib.closing(sqlite3.connect(at / 'core/core.sqlite')) as db, db:
                 db.execute('CREATE TABLE docs(kind TEXT, id TEXT, body TEXT)')
                 db.executemany("INSERT INTO docs VALUES(?, 'x', '{}')", [(k,) for k in kinds])
-        process = subprocess.Popen([sys.executable, '-I', '-c', 'import sys; print(flush=True); sys.stdin.read()', at / 'entry.json'], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        process = subprocess.Popen([sys.executable, '-I', '-c', STARTS, at / 'entry.json'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env={**os.environ, **given})
         self.addCleanup(process.communicate)
         process.stdout.readline()  # it runs: its command line is there to read
         return process.pid
+
+    def codex(self):
+        """A stand-in for an app-server: its name is what tells one. A script, as a program of a multi-call coreutils does not run under another name."""
+        (self.root / 'codex').write_text('#!/bin/sh\n[ "$1" = -f ] && exec 3<"$2"\nread _\n')
+        (self.root / 'codex').chmod(0o755)
 
     def transcript(self, name, age, *records):
         path = self.home / '.local/state/claude-altermundi/a/config/projects/p' / name
@@ -76,6 +85,42 @@ class Case(unittest.TestCase):
         self.assertEqual(self.asked('claude', SESSION, 0), '1')
         self.transcript(f'{SESSION}.jsonl', 5, END)
         self.assertEqual(self.asked('claude', SESSION, 0), '2', 'it ended just now')
+
+    def test_a_codex_session_that_never_had_a_turn_has_nothing_to_finish(self):
+        self.codex()
+        for kinds, said in ((('conversation',), '0'), (('conversation', 'turn'), '99')):
+            with self.subTest(kinds):
+                shutil.rmtree(self.root / 'daimon-t60', ignore_errors=True)
+                main = self.entry(*kinds, starts=str(self.root / 'codex'))
+                self.assertEqual(self.asked('codex', SESSION, main), said)
+
+    def test_what_codex_holds_open_is_work_also_before_the_first_turn_of_the_core(self):
+        self.codex()
+        held = self.root / 'rollout-held.jsonl'
+        for last, said in (('task_started', '1'), ('task_complete', '0')):
+            with self.subTest(last):
+                shutil.rmtree(self.root / 'daimon-t60', ignore_errors=True)
+                held.unlink(missing_ok=True)
+                held.write_text(json.dumps({'type': 'event_msg', 'payload': {'type': last}}) + '\n')
+                os.utime(held, (time.time() - 300,) * 2)
+                main = self.entry('conversation', starts=str(self.root / 'codex'), holds=str(held))
+                for _ in range(50):  # it opens the file a moment after it starts
+                    child = subprocess.run(['pgrep', '-P', str(main)], capture_output=True, text=True).stdout.split()
+                    if child and any(os.path.realpath(fd) == str(held.resolve()) for fd in pathlib.Path(f'/proc/{child[0]}/fd').iterdir()):
+                        break
+                    time.sleep(0.1)
+                self.assertEqual(self.asked('codex', SESSION, main), said)
+
+    def test_a_session_outside_the_rotation_of_accounts_is_read_where_its_unit_keeps_it(self):
+        own = self.home / '.claude-[body]'  # a name is a name, never a pattern
+        main = self.entry('conversation', 'turn', CLAUDE_CONFIG_DIR=str(own))
+        self.assertEqual(self.asked('claude', SESSION, main), '99', 'it is nowhere')
+        path = own / 'projects/p' / f'{SESSION}.jsonl'
+        (path.parent / SESSION / 'subagents').mkdir(parents=True)
+        shutil.move(self.transcript(f'{SESSION}.jsonl', 300, END), path)
+        self.assertEqual(self.asked('claude', SESSION, main), '0')
+        shutil.move(self.transcript('agent-1.jsonl', 300, {'type': 'user', 'message': {}}), path.parent / SESSION / 'subagents/agent-1.jsonl')
+        self.assertEqual(self.asked('claude', SESSION, main), '1', 'its subagent works')
 
     def antigravity(self, *kinds, more=(), copies=1, busy=None):
         """An entry with the adapter of an Antigravity session below it, and that adapter's state directory."""

@@ -65,6 +65,7 @@ mod maintenance;
 mod media;
 mod moved;
 mod operator;
+mod order;
 mod pause;
 mod pending;
 mod project;
@@ -1537,7 +1538,7 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
     })
     .transpose()?;
     if let Some(app) = app.clone() {
-        let writer = app_writer(&config)?;
+        let writer = app_writer(&config)?.followed(&config.conversation.id);
         // Before the socket serves: nothing is published that it does not see.
         let echoes = (publisher.as_ref())
             .map(|(publisher, _)| publication::Echoes::of(publisher))

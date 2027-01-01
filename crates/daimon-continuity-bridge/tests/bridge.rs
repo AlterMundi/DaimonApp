@@ -1,8 +1,7 @@
-//! The translation both ways on a small M1 bundle: what the human sent comes
-//! back with its text and outcome; the new core imports and verifies the
-//! result; the bundle for the old engine carries the new engine's answer.
+//! The translation on a small M1 bundle: what the human sent keeps its text
+//! and outcome, and the new core imports and verifies the result.
 
-use daimon_continuity_bridge::{Target, core_to_old, old_to_core, stamp};
+use daimon_continuity_bridge::{Target, old_to_core};
 use daimon_core::engine::NewConversation;
 use daimon_core::ids::{ConversationId, Timestamp};
 use daimon_core::model::Embodiment;
@@ -14,34 +13,6 @@ fn update(id: i64, text: &str) -> String {
         "chat": {"id": 100, "type": "private"}, "text": text}, "callback_query": null}).to_string()
 }
 
-/// The envelope the test entry keeps from a Telegram update at ingress.
-fn envelope(id: i64, text: &str) -> Value {
-    let u: Value = serde_json::from_str(&update(id, text)).unwrap();
-    serde_json::to_value(daimon_core::model::SurfaceEnvelope::telegram(&u)).unwrap()
-}
-
-/// A table of a bundle as rows keyed by column.
-fn rows_of(bundle: &Value, table: &str) -> Vec<serde_json::Map<String, Value>> {
-    let t = &bundle["tables"][table];
-    let cols: Vec<String> = t["columns"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|c| c.as_str().unwrap().to_string())
-        .collect();
-    t["rows"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|r| {
-            cols.iter()
-                .cloned()
-                .zip(r.as_array().unwrap().iter().cloned())
-                .collect()
-        })
-        .collect()
-}
-
 /// A stop operation of topic 100:7 in a phase.
 fn stop_op(phase: &str) -> Value {
     let op = "0193a2b4-c5d6-7e8f-9a0b-1c2d3e4f5a6b";
@@ -50,7 +21,7 @@ fn stop_op(phase: &str) -> Value {
 }
 
 fn m1() -> Value {
-    let mut b = json!({
+    json!({
         "format": "daimon-continuity/1",
         "conversation": {"session": 1, "chat": 100, "thread": 7, "human": 100},
         "tables": {
@@ -65,9 +36,7 @@ fn m1() -> Value {
         },
         "contract": {"native": {"effective": {"harness": "previous", "session": "native-7"}}},
         "files": {}
-    });
-    stamp(&mut b);
-    b
+    })
 }
 
 /// A message that waited, forwarded, keeps who wrote it across the move.
@@ -87,7 +56,6 @@ fn a_forward_keeps_its_origin_across_the_move() {
     ]) {
         row.as_array_mut().unwrap().push(value);
     }
-    stamp(&mut b);
     let got = old_to_core(&b, &target()).unwrap();
     let originals = &got.docs["original"];
     assert_eq!(originals["o-tg2"]["envelope"]["forwarded"], "Ana");
@@ -100,7 +68,6 @@ fn the_seed_has_the_last_turns_by_their_number() {
     let mut b = m1();
     let row = |n: i64| json!([n, 1, format!("message {n}."), null, "failed", "previous"]);
     b["tables"]["turns"]["rows"] = json!([10, 11, 4, 5, 6, 7, 8, 9].map(row));
-    stamp(&mut b);
     let got = old_to_core(&b, &target()).unwrap();
     let seed = seed_of(&got);
     let said: Vec<i64> = seed
@@ -148,7 +115,6 @@ fn the_archived_session_keeps_the_harness_it_ran_on() {
             [9, 1, "remember it", "ok", "completed", ran]
         ]);
         b["contract"]["native"]["effective"] = json!({"harness": ran, "session": session});
-        stamp(&mut b);
         for to in [ran, failed] {
             let target = Target {
                 harness: to.into(),
@@ -182,7 +148,6 @@ fn without_an_effective_session_none_is_archived() {
     ] {
         let mut b = m1();
         b["contract"] = contract.clone();
-        stamp(&mut b);
         let got = old_to_core(&b, &target()).unwrap();
         assert_eq!(earlier(&got), [], "{contract}");
         let seed = seed_of(&got);
@@ -255,74 +220,6 @@ fn old_to_core_keeps_each_original_once_with_its_outcome_and_the_core_verifies_i
     assert!(core.verify_conversation(&core_bundle).unwrap().is_empty());
 }
 
-#[test]
-fn core_to_old_carries_the_new_engines_answers_and_queued_originals() {
-    let base = m1();
-    let mut core_bundle = old_to_core(&base, &target()).unwrap();
-    // The new engine answered "waiting" and accepted a new message it has
-    // not run yet.
-    let docs = &mut core_bundle.docs;
-    docs.get_mut("original").unwrap().get_mut("o-tg2").unwrap()["phase"] =
-        json!({"phase": "answered"});
-    let mut later = docs["original"]["o-tg2"].clone();
-    later["id"] = json!("o-n9");
-    later["dedup"] = json!("tg:9");
-    later["text"] = json!("sent after the move");
-    later["envelope"] = envelope(9, "sent after the move");
-    later["phase"] = json!({"phase": "queued"});
-    docs.get_mut("original")
-        .unwrap()
-        .insert("o-n9".into(), later);
-    docs.entry("delivery".into()).or_default().insert(
-        "d-n1".into(),
-        json!({"kind": "answer", "covers": ["o-tg2"], "text": "done", "turn": "t-n1"}),
-    );
-    let whole = core_bundle.clone();
-    // The same answer, stopped early by the harness (#1637): history says so.
-    core_bundle.docs.entry("turn".into()).or_default().insert(
-        "t-n1".into(),
-        json!({"stopped_early": {"reason": "max_tokens", "can_continue": true}}),
-    );
-    let core_bundle = daimon_core::engine::ConversationBundle::new(
-        core_bundle.conversation.clone(),
-        core_bundle.docs.clone(),
-    );
-    let stopped = core_to_old(&core_bundle, &base, "now").unwrap();
-    let turns = stopped.bundle["tables"]["turns"]["rows"]
-        .as_array()
-        .unwrap();
-    assert!(turns.iter().any(|t| {
-        t[3].as_str()
-            .is_some_and(|a| a.starts_with("done\n\n[") && a.contains("max_tokens"))
-    }));
-    let core_bundle =
-        daimon_core::engine::ConversationBundle::new(whole.conversation.clone(), whole.docs);
-    let back = core_to_old(&core_bundle, &base, "now").unwrap();
-    let rows = back.bundle["tables"]["incoming_updates"]["rows"]
-        .as_array()
-        .unwrap()
-        .clone();
-    let status = |id: i64| {
-        rows.iter()
-            .find(|r| r[0] == json!(id))
-            .map(|r| r[2].clone())
-    };
-    assert_eq!(status(2), Some(json!("settled")));
-    assert_eq!(status(9), Some(json!("received")));
-    assert_eq!(back.carry.len(), 1);
-    assert_eq!(back.carry[0]["update_id"], 9);
-    let turns = back.bundle["tables"]["turns"]["rows"].as_array().unwrap();
-    assert!(
-        turns
-            .iter()
-            .any(|t| t[2] == json!("waiting") && t[3] == json!("done"))
-    );
-    // Stamped: the digest is that of the content.
-    let mut again = back.bundle.clone();
-    stamp(&mut again);
-    assert_eq!(again["sha256"], back.bundle["sha256"]);
-}
-
 /// The source row the old engine writes with a human's instruction, in the
 /// same transaction: its channel, human and origin.
 fn source(b: &mut Value, id: &str, channel: &str, human: i64, origin: (i64, i64, Option<i64>)) {
@@ -357,12 +254,11 @@ fn rich() -> Value {
     t["topic_publication_parts"] = json!({"columns": ["publication", "part", "body", "phase", "message_id"], "rows": [[5, 0, "first part", "sent", 900], [5, 1, "second part", "unconfirmed", null], [5, 2, "third part", "pending", null]]});
     t["engine_flag_returns"] = json!({"columns": ["dedup", "chat_id", "thread_id", "human_id", "text", "phase", "updated_at"], "rows": [["ret:9", 100, 7, 100, "a retained return", "retained", "t"]]});
     b["files"] = json!({"files/aa": {"sha256": "aa", "bytes": 3, "data": "YWJj"}, "voice/w2": {"sha256": "bb", "bytes": 1, "data": "eA=="}});
-    stamp(&mut b);
     b
 }
 
 #[test]
-fn everything_the_contract_names_is_carried_both_ways() {
+fn everything_the_contract_names_is_carried() {
     let base = rich();
     let core_bundle = old_to_core(&base, &target()).unwrap();
     let o = &core_bundle.docs["original"];
@@ -399,130 +295,10 @@ fn everything_the_contract_names_is_carried_both_ways() {
     core.import_conversation(Timestamp(3), &core_bundle)
         .unwrap();
     assert!(core.verify_conversation(&core_bundle).unwrap().is_empty());
-
-    // Back: the new engine answered the web voice original, published the
-    // proven-unsent part, and the retained return was served.
-    let mut docs = core_bundle.docs.clone();
-    docs.get_mut("original")
-        .unwrap()
-        .get_mut("o-web-w2")
-        .unwrap()["phase"] = json!({"phase": "answered"});
-    docs.get_mut("original")
-        .unwrap()
-        .get_mut("o-ret-ret-9")
-        .unwrap()["phase"] = json!({"phase": "answered"});
-    // M5: the instruction carried in the bundle was answered on the new core.
-    docs.get_mut("original")
-        .unwrap()
-        .get_mut("o-instr-in1")
-        .unwrap()["phase"] = json!({"phase": "answered"});
-    let mut answer = docs["delivery"]["d-pub5-2"].clone();
-    answer["id"] = json!("d-answer-in1");
-    answer["kind"] = json!("answer");
-    answer["covers"] = json!(["o-instr-in1"]);
-    answer["text"] = json!("checked: the result holds");
-    docs.get_mut("delivery")
-        .unwrap()
-        .insert("d-answer-in1".into(), answer);
-    docs.get_mut("delivery")
-        .unwrap()
-        .get_mut("d-pub5-2")
-        .unwrap()["state"] = json!({"state": "published", "message": "901", "at": 5});
-    docs.get_mut("consultation")
-        .unwrap()
-        .get_mut("c-r1")
-        .unwrap()["state"] = json!({"state": "returned", "original": "o-x"});
-    let mut web_new = docs["original"]["o-web-w1"].clone();
-    web_new["id"] = json!("o-web-w3");
-    web_new["dedup"] = json!("web:w3");
-    web_new["phase"] = json!({"phase": "queued"});
-    docs.get_mut("original")
-        .unwrap()
-        .insert("o-web-w3".into(), web_new);
-    let changed =
-        daimon_core::engine::ConversationBundle::new(core_bundle.conversation.clone(), docs);
-    let back = core_to_old(&changed, &base, "@20").unwrap();
-    let rows = |t: &str| -> Vec<Value> {
-        back.bundle["tables"][t]["rows"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-    };
-    assert!(
-        rows("conversation_inputs")
-            .iter()
-            .any(|r| r[0] == "w2" && r[4] == "settled")
-    );
-    assert!(
-        rows("conversation_inputs")
-            .iter()
-            .any(|r| r[0] == "w3" && r[4] == "retained")
-    );
-    assert_eq!(back.carry_web.len(), 1);
-    assert!(
-        rows("engine_flag_returns")
-            .iter()
-            .any(|r| r[0] == "ret:9" && r[5] == "submitted")
-    );
-    assert!(
-        rows("topic_publication_parts")
-            .iter()
-            .any(|r| r[1] == 2 && r[3] == "sent" && r[4] == 901)
-    );
-    assert!(
-        rows("topic_publication_parts")
-            .iter()
-            .any(|r| r[1] == 1 && r[3] == "unconfirmed"),
-        "uncertain stays uncertain"
-    );
-    assert!(
-        rows("arbiter_consultations")
-            .iter()
-            .any(|r| r[0] == "r1" && r[12] == 20)
-    );
-    // An instruction the new engine answered is settled in the old store, so
-    // the old engine never runs it a second time.
-    // Each original the new engine answered is a turn of the history (C2):
-    // the web voice original and the instruction, as a Telegram one is.
-    let turns = rows("turns");
-    for (id, prompt) in [
-        ("core:o-web-w2", "the transcript"),
-        ("core:o-instr-in1", "please check the result"),
-    ] {
-        assert!(
-            turns.iter().any(|t| t[0] == id
-                && t[2].as_str().is_some_and(|p| p.ends_with(prompt))
-                && t[4] == "completed"),
-            "{id} missing from {turns:?}"
-        );
-    }
-    // The words as written; the outcome names the history turn the import
-    // binds the instruction to, and its answer returns to the requester.
-    assert!(
-        turns.iter().any(|t| t[0] == "core:o-instr-in1"
-            && t[2] == "please check the result"
-            && t[3] == "checked: the result holds"),
-        "{turns:?}"
-    );
-    // An answer without a declaration is an unconfirmed final under the
-    // native receiver's rule (M5 review r1): the instruction stays open, its
-    // answer kept as evidence in history.
-    assert_eq!(
-        back.bundle["instruction_outcomes"],
-        json!([{"id": "in1", "phase": "uncertain", "turn": "core:o-instr-in1", "author": null}])
-    );
-    // The row is carried as the base had it; its outcome (above) is what the
-    // import applies to the live row, whenever that row was created.
-    let instr = rows("interaction_instructions");
-    assert!(
-        instr.iter().any(|r| r[0] == "in1" && r[4] == "queued"),
-        "{instr:?}"
-    );
 }
 
 #[test]
-fn a_held_original_a_goal_with_spend_and_a_partial_delivery_survive_both_ways_and_unknown_states_stop()
- {
+fn a_held_original_and_a_goal_with_spend_survive_and_unknown_states_stop() {
     let mut base = rich();
     {
         let t = &mut base["tables"];
@@ -562,10 +338,8 @@ fn a_held_original_a_goal_with_spend_and_a_partial_delivery_survive_both_ways_an
             "2026-12-11T12:00:00Z"
         ]]);
     }
-    stamp(&mut base);
     // The topic's stop that held it is current.
     base["tables"]["stop_operations"] = stop_op("stopped");
-    stamp(&mut base);
     let core_bundle = old_to_core(&base, &target()).unwrap();
     let o = &core_bundle.docs["original"]["o-tg4"];
     assert_eq!(o["phase"]["phase"], "queued");
@@ -579,7 +353,6 @@ fn a_held_original_a_goal_with_spend_and_a_partial_delivery_survive_both_ways_an
     // runs (`j_flip_old.py`, released stop).
     let mut released = base.clone();
     released["tables"]["stop_operations"] = stop_op("released");
-    stamp(&mut released);
     let moved = old_to_core(&released, &target()).unwrap();
     assert!(moved.docs["conversation"]["100:7"]["stop"].is_null());
     assert_eq!(
@@ -592,32 +365,12 @@ fn a_held_original_a_goal_with_spend_and_a_partial_delivery_survive_both_ways_an
     assert_eq!(g["accounting"]["tokens"], 900);
     assert_eq!(g["accounting"]["seconds"], 12);
     assert_eq!(g["budget"]["tokens"], 5000);
-    // Back: spend and pause kept, the partial delivery as it was.
-    let back = core_to_old(&core_bundle, &base, "@1").unwrap();
-    let goals = back.bundle["tables"]["gateway_goals"].clone();
-    let cols: Vec<String> = serde_json::from_value(goals["columns"].clone()).unwrap();
-    let row: serde_json::Map<String, Value> = cols
-        .iter()
-        .cloned()
-        .zip(goals["rows"][0].as_array().unwrap().iter().cloned())
-        .collect();
-    assert_eq!(row["status"], "paused");
-    assert_eq!(row["rounds"], 4);
-    let detail: Value = serde_json::from_str(row["detail"].as_str().unwrap()).unwrap();
-    assert_eq!(detail["tokensUsed"], 900);
-    let parts = back.bundle["tables"]["topic_publication_parts"]["rows"]
-        .as_array()
-        .unwrap()
-        .clone();
-    assert!(parts.iter().any(|r| r[1] == 0 && r[3] == "sent"));
-    assert!(parts.iter().any(|r| r[1] == 1 && r[3] == "unconfirmed"));
     // A state the translation does not know stops it.
     let mut odd = base.clone();
     odd["tables"]["incoming_updates"]["rows"]
         .as_array_mut()
         .unwrap()
         .push(json!([5, update(5, "?"), "some_new_state", "i", "t", null]));
-    stamp(&mut odd);
     assert!(matches!(
         old_to_core(&odd, &target()),
         Err(daimon_continuity_bridge::BridgeError::Unrepresented(_))
@@ -638,7 +391,6 @@ fn an_observed_native_goal_is_reconciled_or_stops_the_translation() {
     // With the Gateway's row: the native status and spend win.
     let mut b = m1();
     b["contract"] = json!({"goals": [native("paused", "Keep the report current")]});
-    stamp(&mut b);
     let core = old_to_core(&b, &target()).unwrap();
     let goal = &core.docs["goal"]["100:7"];
     assert_eq!(goal["status"], "paused");
@@ -658,7 +410,6 @@ fn an_observed_native_goal_is_reconciled_or_stops_the_translation() {
     let mut unlimited = native("paused", "Keep the report current");
     unlimited["token_budget"] = Value::Null;
     b["contract"] = json!({"goals": [unlimited.clone()]});
-    stamp(&mut b);
     let core = old_to_core(&b, &target()).unwrap();
     assert!(
         core.docs["goal"]["100:7"]["budget"].is_null(),
@@ -667,21 +418,18 @@ fn an_observed_native_goal_is_reconciled_or_stops_the_translation() {
     );
     unlimited.as_object_mut().unwrap().remove("token_budget");
     b["contract"] = json!({"goals": [unlimited]});
-    stamp(&mut b);
     let core = old_to_core(&b, &target()).unwrap();
     assert_eq!(core.docs["goal"]["100:7"]["budget"]["tokens"], 900);
     // Without a row: only the objective's digest; stops.
     let mut b = m1();
     b["tables"].as_object_mut().unwrap().remove("gateway_goals");
     b["contract"] = json!({"goals": [native("paused", "Keep the report current")]});
-    stamp(&mut b);
     assert!(
         old_to_core(&b, &target()).is_err(),
         "zero goals would be a loss"
     );
     // Cleared on the old engine: there is no goal left to lose, and none moves.
     b["contract"] = json!({"goals": [native("cleared", "Keep the report current")]});
-    stamp(&mut b);
     let core = old_to_core(&b, &target()).unwrap();
     assert!(
         core.docs
@@ -691,267 +439,10 @@ fn an_observed_native_goal_is_reconciled_or_stops_the_translation() {
     // Another objective, or a goal nobody read: stops.
     let mut b = m1();
     b["contract"] = json!({"goals": [native("active", "Something else")]});
-    stamp(&mut b);
     assert!(old_to_core(&b, &target()).is_err());
     let mut b = m1();
     b["contract"] = json!({"goals": [{"kind": "native", "harness": "codex", "native_session": "native-7", "state": "unknown"}]});
-    stamp(&mut b);
     assert!(old_to_core(&b, &target()).is_err());
-}
-
-/// Review r2 point 4 (R3): an original whose result had nothing for its
-/// audience keeps its open obligation on the old engine and is never carried
-/// to run again; nor is one already exposed to the harness.
-#[test]
-fn an_unanswered_or_exposed_original_is_never_carried_to_run_again() {
-    let mut core_bundle = old_to_core(&m1(), &target()).unwrap();
-    let originals = core_bundle.docs.get_mut("original").unwrap();
-    originals.get_mut("o-tg2").unwrap()["phase"] = json!({"phase": "unanswered", "turn": "t-1"});
-    let mut exposed = originals["o-tg2"].clone();
-    exposed["id"] = json!("o-tg9");
-    exposed["dedup"] = json!("tg:9");
-    exposed["envelope"] = envelope(9, "waiting");
-    exposed["phase"] = json!({"phase": "accepted"});
-    originals.insert("o-tg9".into(), exposed);
-    core_bundle = daimon_core::engine::ConversationBundle::new(
-        core_bundle.conversation.clone(),
-        core_bundle.docs.clone(),
-    );
-    let back = core_to_old(&core_bundle, &m1(), "2026-12-11T00:00:00Z").unwrap();
-    assert!(back.carry.is_empty(), "{:?}", back.carry);
-    let rows = &back.bundle["tables"]["incoming_updates"];
-    let cols: Vec<&str> = rows["columns"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|c| c.as_str().unwrap())
-        .collect();
-    let status = |id: i64| {
-        rows["rows"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|r| r[0] == id)
-            .map(|r| r[cols.iter().position(|c| *c == "status").unwrap()].clone())
-    };
-    assert_eq!(status(2), Some(json!("undetermined")));
-    assert_eq!(status(9), Some(json!("undetermined")));
-    // A phase this translation does not know stops it.
-    let originals = core_bundle.docs.get_mut("original").unwrap();
-    originals.get_mut("o-tg2").unwrap()["phase"] = json!({"phase": "invented"});
-    core_bundle = daimon_core::engine::ConversationBundle::new(
-        core_bundle.conversation.clone(),
-        core_bundle.docs.clone(),
-    );
-    assert!(core_to_old(&core_bundle, &m1(), "2026-12-11T00:00:00Z").is_err());
-}
-
-/// Review r3 point 1: web originals follow the same classification as
-/// Telegram ones: exposed ones stay open and are never resubmitted, a stop
-/// holds a queued one, an unknown phase stops the translation.
-#[test]
-fn web_originals_follow_the_same_classification_on_the_way_back() {
-    let mut core_bundle = old_to_core(&m1(), &target()).unwrap();
-    let template = core_bundle.docs["original"]["o-tg2"].clone();
-    let originals = core_bundle.docs.get_mut("original").unwrap();
-    for (n, phase) in [
-        ("1", json!({"phase": "unanswered", "turn": "t-1"})),
-        ("2", json!({"phase": "accepted"})),
-        ("3", json!({"phase": "submitting"})),
-        ("4", json!({"phase": "queued"})),
-    ] {
-        let mut o = template.clone();
-        o["id"] = json!(format!("o-web{n}"));
-        o["dedup"] = json!(format!("web:w{n}"));
-        o["phase"] = phase;
-        originals.insert(format!("o-web{n}"), o);
-    }
-    let rehash = |b: &mut daimon_core::engine::ConversationBundle| {
-        *b = daimon_core::engine::ConversationBundle::new(b.conversation.clone(), b.docs.clone());
-    };
-    rehash(&mut core_bundle);
-    let back = core_to_old(&core_bundle, &m1(), "2026-12-11T00:00:00Z").unwrap();
-    let phases =
-        |back: &daimon_continuity_bridge::Rollback| -> std::collections::BTreeMap<String, Value> {
-            let t = &back.bundle["tables"]["conversation_inputs"];
-            let cols: Vec<&str> = t["columns"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|c| c.as_str().unwrap())
-                .collect();
-            let (id, phase) = (
-                cols.iter().position(|c| *c == "id").unwrap(),
-                cols.iter().position(|c| *c == "phase").unwrap(),
-            );
-            t["rows"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|r| (r[id].as_str().unwrap().to_string(), r[phase].clone()))
-                .collect()
-        };
-    let p = phases(&back);
-    for w in ["w1", "w2", "w3"] {
-        assert_eq!(p[w], json!("uncertain"), "{w}");
-    }
-    assert_eq!(p["w4"], json!("retained"));
-    let ids: Vec<&str> = back
-        .carry_web
-        .iter()
-        .map(|c| c["id"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        ids,
-        vec!["w4"],
-        "only the original proven never sent is resubmitted"
-    );
-    // Stopped on the new engine: the queued web original is held, not sent.
-    core_bundle
-        .docs
-        .get_mut("conversation")
-        .unwrap()
-        .get_mut("100:7")
-        .unwrap()["stop"] =
-        json!({"by": {"kind": "human", "id": "100"}, "at": 1, "confirmed_at": 1});
-    rehash(&mut core_bundle);
-    let back = core_to_old(&core_bundle, &m1(), "2026-12-11T00:00:00Z").unwrap();
-    assert!(back.carry_web.is_empty() && back.carry.is_empty());
-    assert_eq!(phases(&back)["w4"], json!("stop_held"));
-    // An unknown phase stops before anything is importable.
-    core_bundle
-        .docs
-        .get_mut("original")
-        .unwrap()
-        .get_mut("o-web4")
-        .unwrap()["phase"] = json!({"phase": "invented"});
-    rehash(&mut core_bundle);
-    assert!(core_to_old(&core_bundle, &m1(), "2026-12-11T00:00:00Z").is_err());
-}
-
-/// Review r3 point 5: R3 refuses a core bundle of another conversation, or
-/// one whose digest does not match.
-#[test]
-fn r3_refuses_another_conversations_bundle_and_a_wrong_digest() {
-    let core_bundle = old_to_core(&m1(), &target()).unwrap();
-    assert!(core_to_old(&core_bundle, &m1(), "t").is_ok());
-    let mut other = target();
-    other.conversation = "100:8".into();
-    let elsewhere = old_to_core(&m1(), &other).unwrap();
-    assert!(core_to_old(&elsewhere, &m1(), "t").is_err());
-    let mut tampered = core_bundle.clone();
-    tampered.digest = "sha256:0".into();
-    assert!(core_to_old(&tampered, &m1(), "t").is_err());
-}
-
-/// Review r4 point 1: a web original admitted without a client id (no
-/// "web:" key) is translated by its surface and its own id: found answered
-/// on the old engine, never resubmitted.
-#[test]
-fn a_web_original_without_a_client_id_comes_back_by_its_own_id() {
-    let mut core_bundle = old_to_core(&m1(), &target()).unwrap();
-    let mut o = core_bundle.docs["original"]["o-tg2"].clone();
-    o["id"] = json!("o-n0000000014");
-    o["dedup"] = Value::Null;
-    o["return_address"] = json!({"surface": "web", "conversation": "100:7", "message": null});
-    o["phase"] = json!({"phase": "resolved", "action": "settled"});
-    o["text"] = json!("answered without a client id");
-    core_bundle
-        .docs
-        .get_mut("original")
-        .unwrap()
-        .insert("o-n0000000014".into(), o);
-    let core_bundle = daimon_core::engine::ConversationBundle::new(
-        core_bundle.conversation.clone(),
-        core_bundle.docs.clone(),
-    );
-    let back = core_to_old(&core_bundle, &m1(), "2026-12-12T00:00:00Z").unwrap();
-    let t = &back.bundle["tables"]["conversation_inputs"];
-    let cols: Vec<&str> = t["columns"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|c| c.as_str().unwrap())
-        .collect();
-    let row = t["rows"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|r| r[cols.iter().position(|c| *c == "id").unwrap()] == json!("o-n0000000014"))
-        .expect("the web original is in conversation_inputs");
-    assert_eq!(
-        row[cols.iter().position(|c| *c == "phase").unwrap()],
-        json!("settled")
-    );
-    assert!(
-        row[cols.iter().position(|c| *c == "doc").unwrap()]
-            .as_str()
-            .unwrap()
-            .contains("answered without a client id")
-    );
-    assert!(back.carry_web.is_empty());
-}
-
-/// Review r6 point 2: an instruction the new core exposed, left unanswered,
-/// interrupted or a human dismissed comes back in a phase the old engine's
-/// recovery never retries, with no history; still-queued ones stay queued.
-#[test]
-fn instructions_follow_the_same_classification_on_the_way_back() {
-    let core_bundle = old_to_core(&rich(), &target()).unwrap();
-    let base = rich();
-    for (phase, expected) in [
-        (json!({"phase": "uncertain", "since": 1}), Some("uncertain")),
-        (
-            json!({"phase": "unanswered", "turn": "t-1"}),
-            Some("uncertain"),
-        ),
-        (json!({"phase": "submitting"}), Some("uncertain")),
-        (json!({"phase": "interrupted"}), Some("cancelled")),
-        (
-            json!({"phase": "resolved", "action": "dismissed"}),
-            Some("cancelled"),
-        ),
-        (
-            json!({"phase": "resolved", "action": "settled"}),
-            Some("accepted"),
-        ),
-        (json!({"phase": "queued"}), None),
-    ] {
-        let mut docs = core_bundle.docs.clone();
-        docs.get_mut("original")
-            .unwrap()
-            .get_mut("o-instr-in1")
-            .unwrap()["phase"] = phase.clone();
-        let changed =
-            daimon_core::engine::ConversationBundle::new(core_bundle.conversation.clone(), docs);
-        let back = core_to_old(&changed, &base, "@20").unwrap();
-        let outcomes = back.bundle["instruction_outcomes"].clone();
-        match expected {
-            Some(p) => assert_eq!(
-                outcomes,
-                json!([{"id": "in1", "phase": p, "turn": null}]),
-                "{phase}"
-            ),
-            None => assert!(outcomes.is_null(), "{phase}: {outcomes}"),
-        }
-        // No answer was given: no history turn for it.
-        let turns = back.bundle["tables"]["turns"]["rows"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        assert!(
-            !turns.iter().any(|t| t[0] == "core:o-instr-in1"),
-            "{phase}: {turns:?}"
-        );
-    }
-    let mut docs = core_bundle.docs.clone();
-    docs.get_mut("original")
-        .unwrap()
-        .get_mut("o-instr-in1")
-        .unwrap()["phase"] = json!({"phase": "invented"});
-    let changed =
-        daimon_core::engine::ConversationBundle::new(core_bundle.conversation.clone(), docs);
-    assert!(core_to_old(&changed, &base, "@20").is_err());
 }
 
 /// Review r7 point 3: authorship comes from the old store's own records,
@@ -984,7 +475,6 @@ fn authorship_comes_from_the_store_and_a_human_quote_stays_literal() {
         "completed",
         "previous"
     ]));
-    stamp(&mut b);
     let core = old_to_core(&b, &target()).unwrap();
     assert_eq!(
         core.docs["original"]["o-instr-in1"]["author"],
@@ -1007,39 +497,12 @@ fn authorship_comes_from_the_store_and_a_human_quote_stays_literal() {
     assert!(!seed.contains("- human: please check the result"), "{seed}");
 }
 
-/// Review r7 point 2: an instruction still queued in the new core (never
-/// sent to its harness) is handed back to the old engine to run. Crosscheck
-/// 7d: under the human's stop it is handed back too, with the topic's stop:
-/// the old engine holds it unsent under that stop and runs it once the human
-/// lifts it (`j_flip_old.py`, crosscheck 7d).
-#[test]
-fn a_queued_instruction_is_handed_back_to_run_and_held_by_a_stop() {
-    let core_bundle = old_to_core(&rich(), &target()).unwrap();
-    let back = core_to_old(&core_bundle, &rich(), "@20").unwrap();
-    assert_eq!(back.carry_instructions, vec![json!("in1")]);
-    assert!(back.bundle["instruction_outcomes"].is_null());
-    let mut docs = core_bundle.docs.clone();
-    docs.get_mut("conversation")
-        .unwrap()
-        .get_mut("100:7")
-        .unwrap()["stop"] =
-        json!({"by": {"kind": "human", "id": "100"}, "at": 1, "confirmed_at": 1});
-    let stopped =
-        daimon_core::engine::ConversationBundle::new(core_bundle.conversation.clone(), docs);
-    let back = core_to_old(&stopped, &rich(), "@20").unwrap();
-    assert_eq!(back.carry_instructions, vec![json!("in1")]);
-    assert!(back.bundle["instruction_outcomes"].is_null());
-    assert_eq!(rows_of(&back.bundle, "stop_operations").len(), 1);
-}
-
 /// Review r9 point 2, with the real new-core store: a return the old engine
 /// applied for a cross-session event (its input names the event) is carried
 /// by R2 under the event's key, so the core's retry of the same event finds
-/// it (the receipt) instead of adding a second return; R3 hands it back by the
-/// same event id with its execution phase, to be applied by the old engine's
-/// own receiver, and a return the harness never read is carried to run there.
+/// it (the receipt) instead of adding a second return.
 #[test]
-fn a_cross_session_return_keeps_its_event_id_both_ways() {
+fn a_cross_session_return_keeps_its_event_id() {
     let event = "req-1:completed:res-1";
     let mut base = rich();
     let t = &mut base["tables"];
@@ -1058,7 +521,6 @@ fn a_cross_session_return_keeps_its_event_id_both_ways() {
     t["interaction_session_authors"] = json!({"columns": ["input_id", "doc"], "rows": [["sx1", json!({
         "kind": "session_result", "session": {"chat_id": 100, "thread_id": 8},
         "local_request": "req-1", "cross_engine_event": event}).to_string()]]});
-    stamp(&mut base);
     let core_bundle = old_to_core(&base, &target()).unwrap();
     let carried = &core_bundle.docs["original"]["o-instr-x1"];
     assert_eq!(carried["dedup"], format!("event:{event}"));
@@ -1105,134 +567,6 @@ fn a_cross_session_return_keeps_its_event_id_both_ways() {
     };
     let received = core.receive(Timestamp(4), retry).unwrap();
     assert_eq!(received.original.0, "o-instr-x1");
-    // R3 hands it back by the event id, with its phase there.
-    for (phase, back, carried) in [
-        (json!({"phase": "queued"}), "retained_unsent", true),
-        (
-            json!({"phase": "uncertain", "since": 1}),
-            "uncertain",
-            false,
-        ),
-    ] {
-        let mut docs = core_bundle.docs.clone();
-        docs.get_mut("original")
-            .unwrap()
-            .get_mut("o-instr-x1")
-            .unwrap()["phase"] = phase;
-        let changed =
-            daimon_core::engine::ConversationBundle::new(core_bundle.conversation.clone(), docs);
-        let r = core_to_old(&changed, &base, "@20").unwrap();
-        let cross = &r.bundle["cross_returns"][0];
-        assert_eq!(cross["event"], event);
-        assert_eq!(cross["request"], "req-1");
-        assert_eq!(cross["completed"], true);
-        assert_eq!(cross["phase"], back);
-        assert_eq!(cross["executor"], "session_result from 100:8");
-        assert_eq!(
-            r.carry_instructions
-                .contains(&json!(format!("cross:{event}"))),
-            carried
-        );
-        assert!(
-            r.bundle["instruction_outcomes"]
-                .as_array()
-                .is_none_or(|o| o.iter().all(|o| o["id"] != "x1"))
-        );
-    }
-}
-
-/// M5 findings 3 and 4: an instruction the new core answered with a
-/// declaration that defers it stays open in the old engine (`uncertain`,
-/// never run again), one whose declaration completes it is `accepted`; its
-/// history turn carries the answer without the declaration; every time
-/// written back is in the old engine's own format.
-#[test]
-fn a_deferred_answer_leaves_the_instruction_open_and_rows_get_old_engine_times() {
-    let core_bundle = old_to_core(&rich(), &target()).unwrap();
-    // A turns table with the old engine's time columns, as a live store has.
-    let mut base = rich();
-    {
-        let t = &mut base["tables"]["turns"];
-        t["columns"]
-            .as_array_mut()
-            .unwrap()
-            .extend([json!("started_at"), json!("completed_at")]);
-        for r in t["rows"].as_array_mut().unwrap() {
-            r.as_array_mut().unwrap().extend([json!(null), json!(null)]);
-        }
-        // The instruction's retained request id, as the old store keeps it.
-        let i = &mut base["tables"]["interaction_instructions"]["rows"][0];
-        i[5] = json!(json!({"text": "please check the result", "requests": ["s1"]}).to_string());
-    }
-    stamp(&mut base);
-    let template = core_bundle.docs["delivery"]
-        .values()
-        .next()
-        .cloned()
-        .expect("a delivery doc to copy");
-    for (claim, expected) in [
-        (
-            r#"{"requests":["s1"],"covered":["in1"],"completed":[],"deferred":["in1"]}"#,
-            "uncertain",
-        ),
-        (
-            r#"{"requests":["s1"],"covered":["in1"],"completed":["s1"],"deferred":[]}"#,
-            "accepted",
-        ),
-        // M5 review r1 (2): its request completed, but the declaration
-        // covers another instruction: open, never run again.
-        (
-            r#"{"requests":["s1"],"covered":["in2"],"completed":["s1"],"deferred":[]}"#,
-            "uncertain",
-        ),
-    ] {
-        let mut docs = core_bundle.docs.clone();
-        docs.get_mut("original")
-            .unwrap()
-            .get_mut("o-instr-in1")
-            .unwrap()["phase"] = json!({"phase": "answered"});
-        let mut d = template.clone();
-        d["id"] = json!("d-n-answer");
-        d["kind"] = json!("answer");
-        d["covers"] = json!(["o-instr-in1"]);
-        d["text"] = json!(format!(
-            "Not finished yet.\n\n<daimon-result>{claim}</daimon-result>"
-        ));
-        docs.get_mut("delivery")
-            .unwrap()
-            .insert("d-n-answer".into(), d);
-        let changed =
-            daimon_core::engine::ConversationBundle::new(core_bundle.conversation.clone(), docs);
-        let back = core_to_old(&changed, &base, "@1797085806").unwrap();
-        assert!(back.carry_instructions.is_empty(), "never run again");
-        assert_eq!(
-            back.bundle["instruction_outcomes"],
-            json!([{"id": "in1", "phase": expected, "turn": "core:o-instr-in1", "author": null}]),
-            "{claim}"
-        );
-        let t = &back.bundle["tables"]["turns"];
-        let cols: Vec<&str> = t["columns"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|c| c.as_str().unwrap())
-            .collect();
-        let row = t["rows"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|r| r[0] == "core:o-instr-in1")
-            .expect("its history turn");
-        let field = |name: &str| &row[cols.iter().position(|c| *c == name).unwrap()];
-        assert_eq!(field("assistant_text"), "Not finished yet.");
-        assert_eq!(field("started_at"), "2026-12-12T14:30:06.000000000+00:00");
-        assert_eq!(field("completed_at"), "2026-12-12T14:30:06.000000000+00:00");
-    }
-    assert_eq!(
-        daimon_continuity_bridge::old_time("@0"),
-        "1970-01-01T00:00:00.000000000+00:00"
-    );
-    assert_eq!(daimon_continuity_bridge::old_time("x"), "x");
 }
 
 fn core_at(path: &std::path::Path) -> Core {
@@ -1242,10 +576,6 @@ fn core_at(path: &std::path::Path) -> Core {
         Timestamp(1),
     )
     .unwrap()
-}
-
-fn rebuilt(b: &daimon_core::engine::ConversationBundle) -> daimon_core::engine::ConversationBundle {
-    daimon_core::engine::ConversationBundle::new(b.conversation.clone(), b.docs.clone())
 }
 
 /// Crosscheck 7b: an arbiter consultation as the old engine's export carries
@@ -1261,7 +591,6 @@ fn an_exported_consultation_opens_and_expires_at_its_real_times() {
     row[10] = json!(1_797_085_806);
     row[11] = json!(1_797_085_806);
     b["tables"]["gateway_goals"]["rows"][0][8] = json!("2026-12-11T12:02:53.311463824+00:00");
-    stamp(&mut b);
     let core = old_to_core(&b, &target()).unwrap();
     let c = &core.docs["consultation"]["c-r1"];
     assert_eq!(c["opened_at"], json!(1_797_085_806_000_u64));
@@ -1273,12 +602,9 @@ fn an_exported_consultation_opens_and_expires_at_its_real_times() {
 }
 
 /// Crosscheck 7a: a topic stopped with nothing queued stays stopped across
-/// the move and a restart of the receiving engine, both ways, with its
-/// confirmation; resumed on the new engine, a stop of that topic alone is
-/// released on the way back (one of every topic of the human stays the old
-/// engine's).
+/// the move and a restart of the receiving engine, with its confirmation.
 #[test]
-fn an_empty_stopped_topic_stays_stopped_across_the_move_and_a_restart_both_ways() {
+fn an_empty_stopped_topic_stays_stopped_across_the_move_and_a_restart() {
     // Old -> core: stopped on the old engine, nothing queued.
     let op = "0193a2b4-c5d6-7e8f-9a0b-1c2d3e4f5a6b";
     let mut b = m1();
@@ -1289,7 +615,6 @@ fn an_empty_stopped_topic_stays_stopped_across_the_move_and_a_restart_both_ways(
     b["tables"]["stop_operations"] = json!({"columns": ["id", "human", "nonce", "phase", "document"], "rows": [
         [op, 100, "n1", "stopped", json!({"id": op, "human": 100, "phase": "stopped",
             "targets": [{"key": {"chat_id": 100, "thread_id": 7}}]}).to_string()]]});
-    stamp(&mut b);
     let bundle = old_to_core(&b, &target()).unwrap();
     let stop = &bundle.docs["conversation"]["100:7"]["stop"];
     assert_eq!(stop["at"], json!(0x0193_a2b4_c5d6_u64), "{stop}");
@@ -1312,7 +637,7 @@ fn an_empty_stopped_topic_stays_stopped_across_the_move_and_a_restart_both_ways(
         .unwrap();
         core.import_conversation(Timestamp(3), &bundle).unwrap();
     }
-    // The new engine restarts: still stopped, and so on the way back.
+    // The new engine restarts: still stopped.
     let core = core_at(&path);
     let id = ConversationId::new("100:7");
     assert!(
@@ -1321,131 +646,25 @@ fn an_empty_stopped_topic_stays_stopped_across_the_move_and_a_restart_both_ways(
             .iter()
             .any(|c| c.id == id && c.stopped)
     );
-    let exported = core.export_conversation(&id).unwrap();
     drop(core);
     let _ = std::fs::remove_file(&path);
-    let back = core_to_old(&exported, &b, "@20").unwrap();
-    let ops = rows_of(&back.bundle, "stop_operations");
-    assert_eq!(
-        ops.len(),
-        1,
-        "the human's stop of every topic stays as it was"
-    );
-    assert_eq!(ops[0]["phase"], "stopped");
-    // Core -> old: stopped on the new engine with nothing queued.
-    let mut fresh = old_to_core(&m1(), &target()).unwrap();
-    fresh.docs.get_mut("original").unwrap().remove("o-tg2");
-    fresh
-        .docs
-        .get_mut("conversation")
-        .unwrap()
-        .get_mut("100:7")
-        .unwrap()["stop"] =
-        json!({"by": {"kind": "human", "id": "100"}, "at": 1234, "confirmed_at": 1240});
-    let back = core_to_old(&rebuilt(&fresh), &m1(), "@20").unwrap();
-    let ops = rows_of(&back.bundle, "stop_operations");
-    assert_eq!(ops.len(), 1, "{ops:?}");
-    assert_eq!(ops[0]["phase"], "stopped");
-    let doc: Value = serde_json::from_str(ops[0]["document"].as_str().unwrap()).unwrap();
-    assert_eq!(doc["scope"], "topic");
-    assert_eq!(
-        doc["targets"][0]["key"],
-        json!({"chat_id": 100, "thread_id": 7})
-    );
-    assert_eq!(doc["targets"][0]["native"], "native-7");
-    // ... and moved again, it is still stopped (the old engine kept it).
-    let again = old_to_core(&back.bundle, &target()).unwrap();
-    assert!(!again.docs["conversation"]["100:7"]["stop"]["confirmed_at"].is_null());
-    // Resumed on the new engine: the topic's own stop is released back there.
-    let mut resumed = again.clone();
-    resumed
-        .docs
-        .get_mut("conversation")
-        .unwrap()
-        .get_mut("100:7")
-        .unwrap()["stop"] = Value::Null;
-    let back = core_to_old(&rebuilt(&resumed), &back.bundle, "@30").unwrap();
-    assert_eq!(
-        rows_of(&back.bundle, "stop_operations")[0]["phase"],
-        "released"
-    );
-    assert!(
-        old_to_core(&back.bundle, &target()).unwrap().docs["conversation"]["100:7"]["stop"]
-            .is_null()
-    );
 }
 
-/// Crosscheck 7c: a module's return keeps its producer, id, exact phase and
-/// receipts through R3 and the next R2, while the old engine has not moved
-/// it on; once it has, the old engine's phase is the one that counts.
+/// Every phase of the old engine's returns, by name (review round 2): not
+/// yet handed to a turn (the old process is at rest) is pending; possibly
+/// exposed is uncertain, never replayed; an unknown phase stops the move
+/// instead of a guess.
 #[test]
-fn a_module_return_keeps_producer_phase_id_and_receipts_both_ways() {
+fn a_module_return_keeps_its_phase() {
     let base = rich();
-    let mut bundle = old_to_core(&base, &target()).unwrap();
-    let originals = bundle.docs.get_mut("original").unwrap();
-    let mut r = originals["o-ret-ret-9"].clone();
-    r["id"] = json!("o-n5");
-    r["author"] = json!({"kind": "module", "name": "alerts"});
-    r["dedup"] = json!("attention:alert:k1");
-    // It had nowhere to be told yet, and that is still so after both moves.
-    r["phase"] = json!({"phase": "uncertain", "since": 7, "told": false});
-    r["receipts"] = json!({"reception": 5, "incorporation": 6, "publication": null});
-    originals.insert("o-n5".into(), r.clone());
-    let mut told = r.clone();
-    told["id"] = json!("o-n6");
-    told["dedup"] = json!("attention:alert:k2");
-    told["phase"]["told"] = json!(true);
-    originals.insert("o-n6".into(), told.clone());
-    let back = core_to_old(&rebuilt(&bundle), &base, "@20").unwrap();
-    let returns = rows_of(&back.bundle, "engine_flag_returns");
-    let row = returns
-        .iter()
-        .find(|x| x["dedup"] == "attention:alert:k1")
-        .unwrap();
-    assert_eq!(
-        row["phase"], "submitted",
-        "possibly exposed: never handed again"
-    );
-    let again = old_to_core(&back.bundle, &target()).unwrap();
-    let o = &again.docs["original"]["o-n5"];
-    for field in ["author", "phase", "receipts", "dedup", "obligation"] {
-        assert_eq!(o[field], r[field], "{field}");
-    }
-    assert_eq!(again.docs["original"]["o-n6"]["phase"], told["phase"]);
-    // The retained one keeps its own producer and phase too.
-    let kept = &again.docs["original"]["o-ret-ret-9"];
-    assert_eq!(kept["phase"]["phase"], "queued");
-    assert_eq!(
-        kept["author"],
-        bundle.docs["original"]["o-ret-ret-9"]["author"]
-    );
-    // The old engine handed the retained one to a turn: its phase counts.
-    // Handed is not answered (SabioAstra on #1883, finding 3): it may have
-    // reached the turn, so it is uncertain, visible and never replayed.
-    let mut moved = back.bundle.clone();
-    let t = &mut moved["tables"]["engine_flag_returns"];
-    let cols: Vec<String> = serde_json::from_value(t["columns"].clone()).unwrap();
+    let cols: Vec<String> =
+        serde_json::from_value(base["tables"]["engine_flag_returns"]["columns"].clone()).unwrap();
     let (d, p) = (
         cols.iter().position(|c| c == "dedup").unwrap(),
         cols.iter().position(|c| c == "phase").unwrap(),
     );
-    for row in t["rows"].as_array_mut().unwrap() {
-        if row[d] == "ret:9" {
-            row[p] = json!("submitted");
-        }
-    }
-    stamp(&mut moved);
-    let later = old_to_core(&moved, &target()).unwrap();
-    assert_eq!(
-        later.docs["original"]["o-ret-ret-9"]["phase"]["phase"],
-        "uncertain"
-    );
-    // Every phase of the old engine's returns, by name (review round 2):
-    // not yet handed to a turn (the old process is at rest) is pending;
-    // possibly exposed is uncertain, never replayed; an unknown phase stops
-    // the move instead of a guess.
     let at = |left: &str| {
-        let mut m = back.bundle.clone();
+        let mut m = base.clone();
         for row in m["tables"]["engine_flag_returns"]["rows"]
             .as_array_mut()
             .unwrap()
@@ -1454,7 +673,6 @@ fn a_module_return_keeps_producer_phase_id_and_receipts_both_ways() {
                 row[p] = json!(left);
             }
         }
-        stamp(&mut m);
         old_to_core(&m, &target()).map(|o| o.docs["original"]["o-ret-ret-9"]["phase"].clone())
     };
     for (left, phase) in [
@@ -1481,114 +699,6 @@ fn a_module_return_keeps_producer_phase_id_and_receipts_both_ways() {
     ));
 }
 
-/// Crosscheck 7e: an answer that left a session's instruction open still
-/// becomes its history turn, and the outcome names the instruction's author
-/// so the old engine binds the turn to it after checking it (the old
-/// engine's `an_uncertain_answer_keeps_its_delegated_author`).
-#[test]
-fn a_deferred_answer_carries_its_turn_and_delegated_author() {
-    let mut b = rich();
-    b["tables"]["interaction_session_authors"] = json!({"columns": ["input_id", "doc"], "rows": [
-        ["s1", json!({"kind": "session_request", "session": {"chat_id": 100, "thread_id": 8}}).to_string()]]});
-    stamp(&mut b);
-    let bundle = old_to_core(&b, &target()).unwrap();
-    let mut docs = bundle.docs.clone();
-    docs.get_mut("original")
-        .unwrap()
-        .get_mut("o-instr-in1")
-        .unwrap()["phase"] = json!({"phase": "answered"});
-    let mut d = docs["delivery"].values().next().cloned().unwrap();
-    d["id"] = json!("d-n-answer");
-    d["kind"] = json!("answer");
-    d["covers"] = json!(["o-instr-in1"]);
-    d["text"] = json!(
-        "Still working.\n\n<daimon-result>{\"requests\":[\"s1\"],\"covered\":[\"in1\"],\"completed\":[],\"deferred\":[\"in1\"]}</daimon-result>"
-    );
-    docs.get_mut("delivery")
-        .unwrap()
-        .insert("d-n-answer".into(), d);
-    let changed = daimon_core::engine::ConversationBundle::new(bundle.conversation.clone(), docs);
-    let back = core_to_old(&changed, &b, "@20").unwrap();
-    assert_eq!(
-        back.bundle["instruction_outcomes"],
-        json!([{"id": "in1", "phase": "uncertain", "turn": "core:o-instr-in1",
-            "author": "session_request from 100:8"}])
-    );
-}
-
-/// Crosscheck 7f: an original the new engine took from a forum topic, with
-/// a photo and a document, goes back with its chat type and file references
-/// (the envelope kept from ingress), checked against a row the old engine
-/// still has; one whose envelope is missing or differs is reported, by
-/// original and field, before anything is imported.
-#[test]
-fn a_forum_topic_original_with_files_goes_back_whole_and_a_loss_is_reported_first() {
-    let base = m1();
-    let mut bundle = old_to_core(&base, &target()).unwrap();
-    let photo = json!({"update_id": 12, "message": {"message_id": 12, "message_thread_id": 7,
-        "is_topic_message": true, "from": {"id": 100, "is_bot": false},
-        "chat": {"id": 100, "type": "supergroup", "is_forum": true, "title": "Work"},
-        "caption": "the plan", "photo": [{"file_id": "ph-small", "file_unique_id": "u1", "width": 90},
-            {"file_id": "ph-big", "file_unique_id": "u2", "width": 1280, "file_size": 2048}]}});
-    let document = json!({"update_id": 13, "message": {"message_id": 13, "message_thread_id": 7,
-        "is_topic_message": true, "from": {"id": 100, "is_bot": false},
-        "chat": {"id": 100, "type": "supergroup", "is_forum": true},
-        "document": {"file_id": "doc-1", "file_unique_id": "u3", "file_name": "plan.pdf",
-            "mime_type": "application/pdf", "file_size": 4096}}});
-    let originals = bundle.docs.get_mut("original").unwrap();
-    for (n, u) in [(12, &photo), (13, &document)] {
-        let mut o = originals["o-tg2"].clone();
-        o["id"] = json!(format!("o-n{n}"));
-        o["dedup"] = json!(format!("tg:{n}"));
-        o["kind"] = json!({"kind": "file"});
-        o["envelope"] =
-            serde_json::to_value(daimon_core::model::SurfaceEnvelope::telegram(u)).unwrap();
-        originals.insert(format!("o-n{n}"), o);
-    }
-    let back = core_to_old(&rebuilt(&bundle), &base, "@20").unwrap();
-    let rows = rows_of(&back.bundle, "incoming_updates");
-    let payload = |n: i64| -> Value {
-        let r = rows.iter().find(|r| r["update_id"] == n).unwrap();
-        serde_json::from_str(r["payload_json"].as_str().unwrap()).unwrap()
-    };
-    assert_eq!(payload(12), photo);
-    assert_eq!(payload(13), document);
-    assert_eq!(payload(12)["message"]["chat"]["type"], "supergroup");
-    assert_eq!(payload(13)["message"]["document"]["file_id"], "doc-1");
-    assert!(back.carry.contains(&photo) && back.carry.contains(&document));
-    // Missing: reported with what would be lost.
-    let mut missing = bundle.clone();
-    missing
-        .docs
-        .get_mut("original")
-        .unwrap()
-        .get_mut("o-n12")
-        .unwrap()["envelope"] = Value::Null;
-    match core_to_old(&rebuilt(&missing), &base, "@20") {
-        Err(daimon_continuity_bridge::BridgeError::Lost(lost)) => {
-            assert_eq!(
-                lost,
-                vec![("o-n12".to_string(), vec!["envelope", "chat.type", "files"])]
-            );
-        }
-        other => panic!("not reported: {other:?}"),
-    }
-    // Different from the row the old engine still has: reported too.
-    let mut differs = bundle.clone();
-    differs
-        .docs
-        .get_mut("original")
-        .unwrap()
-        .get_mut("o-tg2")
-        .unwrap()["envelope"]["chat_type"] = json!("supergroup");
-    match core_to_old(&rebuilt(&differs), &base, "@20") {
-        Err(daimon_continuity_bridge::BridgeError::Lost(lost)) => {
-            assert_eq!(lost, vec![("o-tg2".to_string(), vec!["chat.type"])]);
-        }
-        other => panic!("not reported: {other:?}"),
-    }
-}
-
 /// Review round 3 (#1580, P1): an export taken while the old engine had
 /// already admitted a retained return as its route's instruction, its row
 /// still `retained`, would carry the return twice: R2 refuses it,
@@ -1598,13 +708,11 @@ fn a_return_caught_mid_hand_off_is_refused_retryably() {
     let mut b = rich();
     b["tables"]["interaction_session_authors"] = json!({"columns": ["input_id", "doc"], "rows": [
         ["s-ret", json!({"kind": "attention_return", "authorized_human": 100, "flag_return": "ret:9"}).to_string()]]});
-    stamp(&mut b);
     assert!(matches!(
         old_to_core(&b, &target()),
         Err(daimon_continuity_bridge::BridgeError::Unsettled(_))
     ));
     b["tables"]["engine_flag_returns"]["rows"][0][5] = json!("submitted");
-    stamp(&mut b);
     old_to_core(&b, &target()).unwrap();
 }
 
@@ -1651,7 +759,6 @@ fn cancelled_and_submitting_instructions_have_a_representation() {
             ]));
         }
     }
-    stamp(&mut base);
     let core_bundle = old_to_core(&base, &target()).unwrap();
     let o = &core_bundle.docs["original"];
     let phase = |id: &str| o[&format!("o-instr-{id}")]["phase"]["phase"].clone();
@@ -1702,7 +809,6 @@ fn a_retained_human_message_is_answered_in_its_topic() {
         100,
         (100, 7, Some(4242)),
     );
-    stamp(&mut base);
     let core_bundle = old_to_core(&base, &target()).unwrap();
     let o = &core_bundle.docs["original"];
     assert_eq!(o["o-instr-in-h"]["return_address"]["surface"], "telegram");
@@ -1766,7 +872,6 @@ mod mapping {
     }
 
     fn phase(b: &mut Value, id: &str) -> String {
-        stamp(b);
         match old_to_core(b, &target()) {
             Err(_) => "refused".into(),
             Ok(core) => core
@@ -1957,7 +1062,6 @@ mod mapping {
             "interaction_instructions",
             json!(["j", "src", 1, 1, state, doc.to_string(), "i"]),
         );
-        stamp(&mut b);
         match old_to_core(&b, &target()) {
             Err(_) => ("refused".into(), None),
             Ok(core) => match core.docs.get("original").and_then(|o| o.get("o-instr-j")) {
@@ -2029,7 +1133,6 @@ mod mapping {
         b["tables"]["late_original_packets"] = json!({"columns": ["id", "human_id", "session_id",
             "instruction", "originals", "mode", "created_at"],
             "rows": [["lp", 100, 1, "p", json!([listed]).to_string(), "m", "t"]]});
-        stamp(&mut b);
         b
     }
 
@@ -2078,37 +1181,10 @@ mod mapping {
         );
     }
 
-    /// Closed by its late packet and untouched in the new core: a move back
-    /// leaves the old store's row as it was, so another move finds the same
-    /// proof.
-    #[test]
-    fn a_packed_original_goes_back_as_it_was() {
-        for (packet, turn) in [
-            ("accepted", Some(1)),
-            ("accepted", Some(2)),
-            ("rejected", None),
-        ] {
-            let b = packed(packet, turn, "h");
-            let core = old_to_core(&b, &target()).unwrap();
-            let back = core_to_old(&core, &b, "@1797085806").unwrap();
-            let outcomes = &back.bundle["instruction_outcomes"];
-            assert!(
-                !outcomes
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|o| o["id"] == "h"),
-                "packet {packet} turn {turn:?}: {outcomes:?}"
-            );
-            assert!(!back.carry_instructions.contains(&json!("h")));
-        }
-    }
-
     /// Accepted with no proof of its answer: uncertain in the new core,
-    /// never replayed there; untouched there, a move back leaves the old
-    /// store's row as it was (no outcome, nothing run again).
+    /// never replayed there.
     #[test]
-    fn an_unproven_accepted_instruction_goes_back_as_it_was() {
+    fn an_unproven_accepted_instruction_is_uncertain() {
         let mut b = base();
         push(
             &mut b,
@@ -2123,23 +1199,11 @@ mod mapping {
                 "i"
             ]),
         );
-        stamp(&mut b);
         let core = old_to_core(&b, &target()).unwrap();
         assert_eq!(
             core.docs["original"]["o-instr-j"]["phase"]["phase"],
             "uncertain"
         );
-        let back = core_to_old(&core, &b, "@1797085806").unwrap();
-        assert!(
-            !back.bundle["instruction_outcomes"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|o| o["id"] == "j"),
-            "{:?}",
-            back.bundle["instruction_outcomes"]
-        );
-        assert!(!back.carry_instructions.contains(&json!("j")));
     }
 
     #[test]
@@ -2214,7 +1278,6 @@ mod mapping {
                 "i"
             ]),
         );
-        stamp(&mut b);
         let core = old_to_core(&b, &target()).unwrap();
         let o = &core.docs["original"]["o-instr-j"];
         assert_eq!(
@@ -2262,7 +1325,6 @@ mod mapping {
                 "i"
             ]),
         );
-        stamp(&mut b);
         let core = old_to_core(&b, &target()).unwrap();
         let o = &core.docs["original"]["o-instr-j"];
         assert_eq!(o["author"]["name"], "session_request from 100:9");
@@ -2314,7 +1376,6 @@ mod mapping {
             "incoming_updates",
             json!([ID, u.to_string(), "settled", "i", "t", 1]),
         );
-        stamp(&mut b);
         let core = old_to_core(&b, &target()).unwrap();
         assert_eq!(
             core.docs["original"][&format!("o-tg{ID}")]["author"]["name"],
@@ -2412,7 +1473,6 @@ mod mapping {
             "interaction_instructions",
             json!(["j", "src", 1, 1, "cancelled", doc.to_string(), "i"]),
         );
-        stamp(&mut b);
         let core_bundle = old_to_core(&b, &target()).unwrap();
         assert!(
             core_bundle
@@ -2527,7 +1587,6 @@ mod mapping {
             "interaction_instructions",
             json!(["j", "src", 1, 1, state, doc.to_string(), "i"]),
         );
-        stamp(&mut b);
         b
     }
 
@@ -2641,7 +1700,6 @@ mod mapping {
             "incoming_updates",
             json!([ID + 9, update(ID + 9, "p"), "handled", "i", "t", 1]),
         );
-        stamp(&mut b);
         let inv = daimon_continuity_bridge::inventory(&b);
         assert!(
             inv.entries.values().all(|e| e.label == Label::Unknown),
@@ -2714,7 +1772,6 @@ mod mapping {
             "turns",
             json!([3, 1, "p", null, "running", "claude"]),
         );
-        stamp(&mut b);
         let named: Vec<String> = daimon_continuity_bridge::pending(&b)
             .iter()
             .map(|p| format!("{}={}", p["table"].as_str().unwrap(), p["key"]))
@@ -2759,7 +1816,6 @@ mod mapping {
             "turns",
             json!([5, 1, "p", null, "queued", "claude"]),
         );
-        stamp(&mut b);
         let states: Vec<String> = daimon_continuity_bridge::pending(&b)
             .iter()
             .map(|p| p["state"].as_str().unwrap().to_string())
@@ -2787,7 +1843,6 @@ mod mapping {
                 "i"
             ]),
         );
-        stamp(&mut b);
         assert!(daimon_continuity_bridge::pending(&b).is_empty());
         let inv = daimon_continuity_bridge::inventory(&b);
         assert_eq!(inv.entries["o-instr-j"].state, "closed");
@@ -2825,7 +1880,6 @@ mod mapping {
             "general_deliveries",
             json!(["g", "alert", "s", "an alert", "delivered", 2, "t"]),
         );
-        stamp(&mut b);
         let census = daimon_continuity_bridge::census(&b);
         let core = old_to_core(&b, &target()).unwrap();
         let originals = &core.docs["original"];
@@ -2879,7 +1933,6 @@ mod mapping {
         wav.resize(44 + 24_000, 0);
         let data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &wav);
         b["files"] = json!({"voice/here": {"sha256": "here", "bytes": wav.len(), "data": data}});
-        stamp(&mut b);
         assert!(daimon_continuity_bridge::pending(&b).is_empty());
         let left = daimon_continuity_bridge::left_behind(&b, true);
         let (list, apart) = left.person.split_once("Aparte").unwrap();
@@ -2970,7 +2023,6 @@ mod mapping {
             "incoming_updates",
             json!([ID + 2, v.to_string(), "closed_by_move", "i", "t", null]),
         );
-        stamp(&mut b);
         assert!(daimon_continuity_bridge::pending(&b).is_empty());
         let left = daimon_continuity_bridge::left_behind(&b, true);
         let lines: Vec<&str> = left.person.lines().collect();
@@ -3091,7 +2143,6 @@ mod mapping {
                 "2026-12-20T10:16:00Z"
             ]),
         );
-        stamp(&mut b);
         let left = daimon_continuity_bridge::left_behind(&b, true);
         assert!(
             left.person
@@ -3232,7 +2283,6 @@ mod mapping {
                 json!([ID + n, v.to_string(), "undetermined", "i", "t", null]),
             );
         }
-        stamp(&mut b);
         let c = daimon_continuity_bridge::closing_message(&b);
         let t = &c.text;
         let first = t
@@ -3340,7 +2390,6 @@ mod mapping {
             );
             b["tables"]["late_original_packets"] = json!({"columns": ["id", "human_id", "session_id",
                 "instruction", "originals", "mode", "created_at"], "rows": packets});
-            stamp(&mut b);
             daimon_continuity_bridge::closing_message(&b)
         };
         let linked =

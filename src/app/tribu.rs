@@ -95,7 +95,7 @@ pub(super) async fn handle_topic_control(
         app.send_status(key.chat_id,Some(key.thread_id),&format!("Tribu: {}. Maximum {} seconds per turn. Queued inputs withdrawn on pause are not replayed. Unknown execution blocks dispatch.\n{}",if state["paused"]==true {"paused"}else{"accepting human requests"},p.deadline_seconds,serde_json::to_string_pretty(&state)?)).await?;
         return Ok(true);
     }
-    if text.starts_with('/') && !matches!(control, "/stop" | "/status" | "/questions" | "/help") {
+    if text.starts_with('/') && !matches!(control, "/stop" | "/status" | "/pending" | "/help") {
         app.send_status(key.chat_id,Some(key.thread_id),"This dedicated Tribu topic keeps one native conversation and its runtime limits. Use /tribu pause, /tribu resume, /tribu status or /stop; session replacement and goal/review commands are disabled here.").await?;
         return Ok(true);
     }
@@ -676,8 +676,6 @@ pub(super) async fn handle_socket(app: &App, request: &Value) -> Result<Value> {
                 stop_resume: None,
                 interaction: None,
                 admission_epoch,
-                nexus: None,
-                merge: None,
             })
             .is_err()
         {

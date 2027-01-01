@@ -54,9 +54,8 @@ English rendering, not Nicolás's wording):
 5. SabioAstra blocks a merge only on contract breaks: loss or duplication,
    Stop not respected, wrong author/audience/destination, two writers.
    Everything else becomes a follow-up that CompAII triages.
-6. Way-back-only code (R3, the new→old bridge, rollback runbooks) is
-   deactivated first, then removed from master, and stays in git history
-   under a reference tag.
+6. Way-back-only code (R3, the new→old bridge, rollback runbooks) was
+   removed from master on 2027-01-01 and stays in git history.
 
 ## Harnesses of the Rewrite (Nicolás, 2026-12-14, relayed in #1586)
 
@@ -86,8 +85,8 @@ CompAII's English rendering, not Nicolás's wording, except the quote:
 
 - **M0-M5 merged.** Plan: `docs/core-spec.md` (continuity contract C1-C8,
   milestones §5, parity journeys §2.1). Gates: `docs/core-m2-gate.md`,
-  `core-m3-gate.md`, `core-m4-gate.md` (engine flag, ledger, R2/R3),
-  `core-m5-test-move.md` (one test topic moved and back on ITACA: "M5 Test"
+  `core-m3-gate.md`, `core-m4-gate.md` (engine flag, ledger, R2),
+  M5 (one test topic moved and back on ITACA: "M5 Test"
   recalled *quebracho* on the new core and *espinillo* back on the old one).
   ADRs: `docs/adr/` (0008 is the flag and the ledger).
 - **Latency (#1579, merged):** realistic-history benchmark, soak gate on
@@ -134,7 +133,7 @@ CompAII's English rendering, not Nicolás's wording, except the quote:
 
 From Antigravity's review, partly answered by the decisions above:
 - One-shot cutover vs per-topic moves: answered (per topic, batches, no
-  return); R3 and rollback paths are to be deactivated, then removed.
+  return); R3 and its rollback paths are removed.
 - Deletion authorization for `src/`, the old `adapters/`, the `telecodex`
   naming and `README.ru.md`: still Nicolás's call once the new entry carries
   every surface.

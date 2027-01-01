@@ -65,7 +65,7 @@ struct Control {
     paused: bool,
     generation: u64,
     changed_at: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lanes::known")]
     lanes: lanes::Controls,
 }
 /// Admission-only fence. Presentation/history remain readable while paused.
@@ -406,10 +406,6 @@ impl Store {
             _ => None,
         };
         if let Some((lane, paused, generation)) = lane_change {
-            anyhow::ensure!(
-                paused || lane.supported(),
-                "This activation lane is not implemented"
-            );
             let c = control.lanes.entry(lane).or_default();
             anyhow::ensure!(
                 generation.is_none_or(|g| g == c.generation),
@@ -574,7 +570,7 @@ pub(in crate::store) fn enable_test_lanes(store: &Store, human: i64, entry: Sess
     store
         .heartbeat_control(human, entry, HeartbeatCommand::Pause)
         .unwrap();
-    for lane in HeartbeatLane::IMPLEMENTED {
+    for lane in HeartbeatLane::ALL {
         let status = store
             .heartbeat_control(human, entry, HeartbeatCommand::Status)
             .unwrap();
@@ -811,7 +807,7 @@ mod tests {
     }
 
     #[test]
-    fn versioned_lane_control_cannot_activate_unsupported_lanes() {
+    fn a_stored_lane_that_no_longer_exists_is_left_out_and_cannot_be_set() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
         let entry = SessionKey::new(100, Some(1));
@@ -824,8 +820,11 @@ mod tests {
         let before = store
             .heartbeat_control(100, entry, HeartbeatCommand::Status)
             .unwrap();
-        let command = serde_json::from_value(json!({"action":"set_lane_paused","lane":"sensory","paused":false,"generation":0,"global_generation":0})).unwrap();
-        assert!(store.heartbeat_control(100, entry, command).is_err());
+        assert!(serde_json::from_value::<HeartbeatCommand>(json!({"action":"set_lane_paused","lane":"sensory","paused":false,"generation":0,"global_generation":0})).is_err());
+        store.conn.lock().unwrap().execute(
+            "INSERT OR REPLACE INTO bot_state(key,value) SELECT 'heartbeat_control:100:'||id,?1 FROM sessions WHERE thread_id=1",
+            [json!({"paused":before["admission_paused"],"generation":before["generation"],"changed_at":before["changed_at"],"lanes":{"sensory":{"paused":true,"generation":1}}}).to_string()],
+        ).unwrap();
         assert_eq!(
             store
                 .heartbeat_control(100, entry, HeartbeatCommand::Status)

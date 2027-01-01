@@ -28,8 +28,8 @@ advertised, it reports the failure without submitting a turn. It sends the real
 Adding the word “plan” to a normal prompt is not a substitute for this contract.
 
 Outstanding native questions and durable human tasks are now described in
-[Visible and recoverable human requests](human-requests.md). `/pending` aliases
-`/questions`; saved records remain discoverable after native completion/restart.
+[Visible and recoverable human requests](human-requests.md). `/pending` lists
+them; saved records remain discoverable after native completion/restart.
 The delivery paragraph above is historical baseline evidence.
 
 ## Answering and reopening questions
@@ -44,7 +44,7 @@ Explicit replies to expired questions remain rejected. Ordinary text otherwise
 continues to steer the active turn. Commands and attachments retain their ordinary handling. `/stop`
 and **Cancel turn** interrupt the native turn; they do not fabricate an answer.
 
-`/questions` lists the requesting human's pending questions in the current topic,
+`/pending` lists the requesting human's pending questions in the current topic,
 similar to reopening the CLI's pending-question interface. Choosing a question
 posts its current step again. Controls on the older copy expire. A request can
 contain up to three questions; choices and text are assembled into one native
@@ -70,7 +70,7 @@ resolution leave its outcome undetermined. Restart does not replay an answer or
 reconstruct an expired response channel. `/status` lists uncertain input only
 for its requesting human, chat and topic; it does not mix other conversations. Quoted replies to old questions are
 rejected without creating turns, including the gap where Telegram displayed a
-question but its receipt had not yet reached the database. `/questions` explains
+question but its receipt had not yet reached the database. `/pending` explains
 when there are no live questions, and `/status` preserves uncertain inputs.
 
 Secret input and unsupported question shapes fail visibly rather than asking

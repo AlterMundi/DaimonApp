@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plain-HTTP to Bot API relay for the M5 test move (docs/core-m5-test-move.md).
+"""Plain-HTTP to Bot API relay for a conversation the new core serves.
 
 The test entry (the new core's host) speaks plain HTTP only. This relay listens
 on loopback, adds the bot token read from a file (it never appears in a

@@ -248,11 +248,7 @@ impl Store {
         OR julianday(n.checked_at)<=julianday('now','-15 minutes')
         ) AND t.native_thread_id IS NOT NULL AND t.execution_harness='codex' AND (
         t.execution_generation IS NULL OR t.execution_generation=(SELECT generation FROM conversation_entry_generations WHERE session_id=t.session_id)) AND s.creator_user_id=t.from_user_id AND u.allowed=1 AND s.codex_thread_id=t.native_thread_id AND s.force_fresh_thread=0
-        AND (NOT ?1 OR (n.first_turn!='' AND NOT EXISTS(
-            SELECT 1 FROM nexus_requests r
-            WHERE r.local_turn=t.id AND r.native_turn IS NOT NULL
-              AND r.phase IN ('accepted','undetermined')
-        ))) ORDER BY n.checked_at,n.local_turn LIMIT 1",[startup],|r|Ok(NativeCollection{local:r.get(0)?,human:r.get(1)?,key:SessionKey::new(r.get(2)?,Some(r.get(3)?)),native:r.get(4)?,anchor:r.get(5)?,stop_before:r.get(6)?,client_id:r.get(7)?,stop_client:r.get(8)?,next_local:r.get(9)?})).optional()?;
+        AND (NOT ?1 OR n.first_turn!='') ORDER BY n.checked_at,n.local_turn LIMIT 1",[startup],|r|Ok(NativeCollection{local:r.get(0)?,human:r.get(1)?,key:SessionKey::new(r.get(2)?,Some(r.get(3)?)),native:r.get(4)?,anchor:r.get(5)?,stop_before:r.get(6)?,client_id:r.get(7)?,stop_client:r.get(8)?,next_local:r.get(9)?})).optional()?;
         if let Some(r) = &row {
             tx.execute(
                 "UPDATE native_collections SET checked_at=?2 WHERE local_turn=?1",

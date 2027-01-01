@@ -260,7 +260,7 @@ generation read after the pause. A restarted entry refuses to start while the
 flag names `old` and no handover is open.
 
 **After the flip** there is no move back: the migration is one-way
-(Nicolás, 2026-12-13) and the entry offers no R3. Recovery is a forward fix
+(Nicolás, 2026-12-13) and the entry offers none. Recovery is a forward fix
 on the new core: stop the conversation (`/stop` in the topic) if it must not
 act, fix the entry, its configuration or the core, restart the entry unit
 (it resumes the same conversation and native session) and `/resume`. The

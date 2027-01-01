@@ -3518,7 +3518,7 @@ pub(crate) fn open_requests_on(
 #[derive(Debug)]
 pub(crate) enum CrossReturn {
     /// The requester's return instruction for the event (new, or the one an
-    /// earlier delivery, a retry or R2/R3 left): the receipt.
+    /// earlier delivery, a retry or R2 left): the receipt.
     Applied(Box<Instruction>, i64),
     /// The native checks refused a return (the request was withdrawn or is
     /// no longer current): the executor's result stays its evidence.
@@ -3530,7 +3530,7 @@ pub(crate) enum CrossReturn {
 const CROSS_SHORTENED: &str = "\n\n[Shortened to fit one delivery. Read the whole result with session_receive for the local request named above.]";
 
 /// The requester's return instruction for a cross-session event, if any:
-/// admitted under `cross:<event>` by the live receiver or R3's import.
+/// admitted under `cross:<event>` by the receiver.
 pub(crate) fn cross_instruction_on(tx: &Connection, event: &str) -> Result<Option<Instruction>> {
     let raw: Option<String> = tx
         .query_row(
@@ -3544,9 +3544,8 @@ pub(crate) fn cross_instruction_on(tx: &Connection, event: &str) -> Result<Optio
 }
 
 /// Core M4 (review r8, r9): an event of a cross-session obligation, applied
-/// to the requesting session in the caller's transaction, by the live
-/// receiver and by R3's import alike. The effect an earlier application left
-/// is found first (a redelivery, a retry after a lost receipt, R2/R3 of an
+/// to the requesting session in the caller's transaction. The effect an earlier application left
+/// is found first (a redelivery, a retry after a lost receipt, R2 of an
 /// applied event: the same instruction, its phase kept). Otherwise the native
 /// path's checks apply (`session_return`): a request the ledger says its
 /// requester withdrew (on either engine), no longer requested here

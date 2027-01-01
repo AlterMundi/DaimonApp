@@ -55,6 +55,10 @@ impl ClientSurface {
 
     /// One short line. Fixed ASCII labels, the same in every language.
     pub fn line(&self) -> String {
+        format!("From: {}", self.label())
+    }
+
+    pub fn label(&self) -> String {
         let surface = match self.surface {
             Surface::Telegram => "Telegram",
             Surface::Daimonapp => "DaimonApp",
@@ -71,9 +75,9 @@ impl ClientSurface {
                     Device::Desktop => "desktop",
                     Device::Headset => "headset",
                 };
-                format!("From: {surface} ({device})")
+                format!("{surface} ({device})")
             }
-            None => format!("From: {surface}"),
+            None => surface.to_owned(),
         }
     }
 

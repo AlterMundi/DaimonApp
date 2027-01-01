@@ -1451,8 +1451,7 @@ expiry, cursors or unknown outcomes.
 
 Implemented lane selectors are `messaging` (selected Matrix inbox and reply
 sources), `workflow_returns`, `reports` (the explicitly selected metadata reports)
-and `session_progress`. `sensory`, `issues`, `tasks` and `bitacora` are explicit
-unsupported/paused options; resume refuses until their mechanisms are implemented.
+and `session_progress`.
 The first receiving activation must select ONLY `messaging`; leave all others off.
 The finite producer source contract still narrows which sources are available.
 A control being enabled does not authorize an unconfigured source or publication.

@@ -60,15 +60,7 @@ impl App {
             Ok(false) => {}
             Err(error) => tracing::warn!("Who serves is not known for the menu: {error:#}"),
         }
-        let mut menu = default_bot_commands();
-        if self.shared.config.nexus.is_some() {
-            menu.push(crate::telegram::BotCommand {
-                command: "nexus".into(),
-                description: "/nexus [connect|disconnect|status|reconcile|recover|open] [table]"
-                    .into(),
-            });
-        }
-        menu
+        default_bot_commands()
     }
 
     pub(super) async fn run_telegram_ingress(
@@ -106,12 +98,10 @@ impl App {
     }
 }
 
-type Capture = tokio::task::JoinHandle<Result<()>>;
-
 pub(super) type Dispatchers = StdMutex<HashMap<SessionKey, mpsc::UnboundedSender<Dispatch>>>;
 
 pub(super) enum Dispatch {
-    Live(Box<Update>, Capture),
+    Live(Box<Update>),
     Release,
 }
 
@@ -219,10 +209,7 @@ pub(super) fn stops(app: &App, update: &Update) -> bool {
 
 async fn dispatch_work(app: &App, key: SessionKey, work: Dispatch) -> Result<()> {
     let update = match work {
-        Dispatch::Live(update, capture) => {
-            capture
-                .await
-                .context("Nexus ingress capture task interrupted")??;
+        Dispatch::Live(update) => {
             if update
                 .message
                 .as_ref()
@@ -338,7 +325,6 @@ pub(super) async fn engine_flag_pass(app: &App) {
         super::new_core::take_renames(app);
         super::stop_all::watch(app).await;
         Box::pin(routing::resend_through_doors(app)).await;
-        release_stop_held_carries(app).await;
         release_waiting_choices(app).await;
         // What this engine reserved and did not confirm (a crash between the
         // reservation and its effect) is applied first, then new items. When
@@ -386,8 +372,7 @@ pub(super) async fn engine_flag_pass(app: &App) {
             // unconfirmed, applied again on the next pass.
             let applied = match item.entry {
                 // This engine owns the conversation and took the item: it
-                // runs here (also an original carried back by R3, which the
-                // driver journals under a carry key).
+                // runs here.
                 EntryPoint::Telegram => match serde_json::from_value::<Update>(item.payload) {
                     Ok(update) => match app.shared.store.take_journaled_update(&update) {
                         Ok(true) => {
@@ -527,54 +512,10 @@ pub(super) async fn engine_flag_pass(app: &App) {
                         }
                     }
                 }
-                // A return from outside this engine (another engine's
-                // session request, or one carried back by R3): it becomes this
-                // engine's own retained return, satisfied once.
-                // An instruction R3 hands back, proven never sent to the other
-                // engine's harness: dispatched here, as this engine's own
-                // reserved item (not admitted again).
-                // Held while its topic's Stop holds it (crosscheck 7d): kept
-                // unsent under that stop, and run once the human lifts it
-                // (`release_stop_held_carries`).
-                _ if item.payload.get("carry_instruction").is_some() => {
-                    let carried = item.payload["carry_instruction"]
-                        .as_str()
-                        .unwrap_or_default();
-                    let id = app
-                        .shared
-                        .store
-                        .engine_flag_instruction_id(carried)
-                        .unwrap_or_else(|_| carried.to_string());
-                    let target = conversation_key(item.conversation.as_str());
-                    let held = match target {
-                        Some(key) => app.shared.store.stop_fenced(key).and_then(|fenced| {
-                            if fenced {
-                                app.shared.store.stop_hold_carry(&id, key)?;
-                            }
-                            Ok(fenced)
-                        }),
-                        None => Ok(false),
-                    };
-                    let done = match held {
-                        Ok(true) => Ok(()),
-                        Ok(false) => run_carried(app, &id, target).await,
-                        Err(error) => Err(error),
-                    };
-                    match done {
-                        Ok(()) => true,
-                        Err(error) => {
-                            tracing::error!(
-                                seq = item.seq,
-                                "Carried instruction not dispatched yet: {error:#}"
-                            );
-                            false
-                        }
-                    }
-                }
                 // An attention producer's alert, inbox or mailbox item the
-                // other engine's entry received is kept the same way: as
-                // this engine's own retained return, confirmed only once
-                // retained, then handed to a turn once.
+                // other engine's entry received: kept as this engine's own
+                // retained return, confirmed only once retained, then handed
+                // to a turn once.
                 _ if item.kind == IngressKind::Return
                     && item.payload.get("instruction").is_none()
                     && item.payload.get("return").is_none()
@@ -1084,61 +1025,6 @@ pub(super) async fn run_journaled_update(app: &App, update: Update) {
     run_update_here(app, update).await;
 }
 
-/// An instruction R3 carried back (proven never sent to the other engine's
-/// harness): dispatched here once, as this engine's own reserved item.
-async fn run_carried(app: &App, id: &str, target: Option<SessionKey>) -> anyhow::Result<()> {
-    match (
-        app.shared.store.engine_flag_instruction_requeue(id)?,
-        app.shared.store.engine_flag_instruction_human(id)?,
-    ) {
-        (true, Some(human)) => {
-            let dispatch = routing::dispatch(app, id, human);
-            match target {
-                Some(key) => Box::pin(crate::engine_flag::applying(key, dispatch)).await,
-                None => Box::pin(dispatch).await,
-            }
-        }
-        // Already past waiting, or unknown: nothing to run.
-        _ => Ok(()),
-    }
-}
-
-/// Crosscheck 7d: each carried instruction its topic's Stop held runs once
-/// the human lifts that stop (resume or release), also after a restart.
-async fn release_stop_held_carries(app: &App) {
-    let Ok(held) = app.shared.store.stop_held_carries() else {
-        return;
-    };
-    for (id, key) in held {
-        if !matches!(app.shared.store.stop_fenced(key), Ok(false)) {
-            continue;
-        }
-        // The direct right held for the whole dispatch (cross-check item 2):
-        // refused while a handover is in progress, released on every path.
-        let route = match app.shared.engine_flag.try_direct(key) {
-            Ok(route @ Route::Here(_)) => route,
-            Ok(Route::Journaled) | Err(_) => continue,
-        };
-        let _direct = app.shared.engine_flag.confirm_on_drop(route);
-        match run_carried(app, &id, Some(key)).await {
-            // Its dispatch was deferred: still held, tried again next pass.
-            Ok(()) if !matches!(app.shared.store.stop_carry_waiting(&id), Ok(false)) => {}
-            Ok(()) => {
-                if let Err(error) = app.shared.store.stop_carry_released(&id) {
-                    tracing::warn!(
-                        instruction = id,
-                        "Released carried instruction still marked: {error:#}"
-                    );
-                }
-            }
-            Err(error) => tracing::warn!(
-                instruction = id,
-                "Carried instruction not dispatched yet: {error:#}"
-            ),
-        }
-    }
-}
-
 /// What was written for a conversation that a Stop or a maintenance held goes
 /// where every message goes once that ends, and is decided there again.
 pub(super) async fn release_waiting_choices(app: &App) {
@@ -1304,8 +1190,6 @@ async fn hand_flag_return(
         general_quota: None,
         general_goal: None,
         goal: None,
-        nexus: None,
-        merge: None,
         stop_resume: None,
         interaction: None,
         admission_epoch: epoch,
@@ -1711,13 +1595,6 @@ impl TelegramGateway {
         if admission != TelegramUpdateAdmission::Dispatch {
             return Ok((admission, next_offset));
         }
-        // Capture independently of per-topic dispatch and further polling.
-        let capture_input = nexus::prepare_ingress(&self.app.shared, &update)?;
-        let capture_shared = self.app.shared.clone();
-        let capture_id = update.update_id;
-        let capture = tokio::spawn(async move {
-            nexus::capture_ingress(&capture_shared, capture_id, capture_input).await
-        });
         let message = update.message.as_ref().or_else(|| {
             update
                 .callback_query
@@ -1734,7 +1611,7 @@ impl TelegramGateway {
                 thread_id: message.message_thread_id.unwrap_or(0),
             },
         );
-        enqueue(&self.app, key, Dispatch::Live(Box::new(update), capture))?;
+        enqueue(&self.app, key, Dispatch::Live(Box::new(update)))?;
         Ok((admission, next_offset))
     }
 }

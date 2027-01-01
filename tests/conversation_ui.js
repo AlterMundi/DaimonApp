@@ -2344,7 +2344,6 @@ function boot(readOnly=false,standalone=false,options={}) {
   }
   for(const [again,said] of [[{offered:false,why_not:"held",asked:0,failure:null},/could not be transcribed\. Transcribing is on hold for now/],
       [{offered:false,why_not:"original_missing",asked:0,failure:{class:"timeout",exit_status:null}},/^This recording was not sent: it has no words\. The transcription took too long\. Its audio is no longer on the server\. To send it, record it again/],
-      [{offered:false,why_not:"live_receipt_missing",asked:0,failure:null},/cannot be transcribed again/],
       [{offered:false,why_not:"a_later_reason",asked:0,failure:{class:"a_later_class"}},/could not be transcribed\. It cannot be transcribed again now/],
       [undefined,/^Recording saved; transcription unconfirmed/]]){
     const page=boot();page.originals.set("clip",wordless(again));await page.ui.refresh();

@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""M4 flip journeys (core-spec §2.1 M4 gate; R2, R3 in §5.1 as amended by
+"""M4 flip journeys (core-spec §2.1 M4 gate; R2 in §5.1 as amended by
 review B1). Two entries share one engine flag store, one fake Bot API and
 one native store: entry A runs as the old engine (it polls Telegram, as the
-old engine does), entry B as the new one. The driver performs R2 and R3 step
+old engine does), entry B as the new one. The driver performs R2 step
 by step: begin (all ingress journaled), hold, rest, external-writer evidence,
 export, journal position, import (held), verify, the conditional flip,
 release; each engine converges on the owner the flag names.
 
-- flip_old_new_old: a conversation with a queued original, an active goal
-  and a retained return flips old -> new -> old. A human message and a late
+- flip_old_new: a conversation with a queued original, an active goal
+  and a retained return flips old -> new. A human message and a late
   return are injected exactly at the owner change; the outgoing process
-  crashes just before the flip and the incoming one just after it, on the
-  way there and on the way back. Outcome: every original kept, at most one
-  execution of each, one writer at every instant, verify clean both ways.
+  crashes just before the flip and the incoming one just after it.
+  Outcome: every original kept, at most one execution of each, one writer at
+  every instant, verify clean.
 - stop_during_flip: a human stop during the handover aborts it and leaves
   the conversation where it was; it stops, and serves again on resume.
 - J16 with a flip at the correction: the correction arrives exactly at the
@@ -94,11 +94,10 @@ class Pair:
                 self.overlaps.append(sorted(live[0] & live[1]))
             time.sleep(0.03)
 
-    def move(self, conv, to, at_flip=None, crash_outgoing_before=False, crash_incoming_after=False):
-        """R2 (to new) or R3 (to old), step by step. Returns the bundle."""
-        out = self.entries['old' if to == 'new' else 'new']
-        inc = self.entries[to]
-        h = self.flag('begin', conv, to, 60000)
+    def move(self, conv, at_flip=None, crash_outgoing_before=False, crash_incoming_after=False):
+        """R2, old to new, step by step. Returns the new owner."""
+        out, inc = self.entries['old'], self.entries['new']
+        h = self.flag('begin', conv, 'new', 60000)
         out.request('POST', '/v1/handover/hold', {'conversation': conv, 'handover': h['id']})
         evidence = quiesce_new_engine(out, conv, h['id'])
         self.flag('at-rest', h['id'])
@@ -116,11 +115,11 @@ class Pair:
         if crash_outgoing_before:
             out.restart()
         owner = self.flag('flip', h['id'])
-        assert owner['engine'] == to and owner['position'] == positioned['position'], owner
+        assert owner['engine'] == 'new' and owner['position'] == positioned['position'], owner
         if crash_incoming_after:
             inc.restart()
         self.flag('release', h['id'])
-        return bundle, owner
+        return owner
 
     def close(self):
         self.watching = False
@@ -136,7 +135,7 @@ def post_return(entry, conv, text, dedup):
     return entry.request('POST', f'/v1/conversations/{conv}/returns', {'text': text, 'dedup': dedup})
 
 
-def flip_old_new_old():
+def flip_old_new():
     p = Pair()
     a, b, bot = p.a, p.b, p.bot
     try:
@@ -159,7 +158,7 @@ def flip_old_new_old():
             post_return(a, KEY, 'Late return at the flip', 'ret:2')
             time.sleep(0.3)   # A's poller journals it before the flip
 
-        there, owner = p.move(KEY, 'new', at_flip=at_flip_there, crash_outgoing_before=True, crash_incoming_after=True)
+        owner = p.move(KEY, at_flip=at_flip_there, crash_outgoing_before=True, crash_incoming_after=True)
         assert owner == {'engine': 'new', 'revision': 1, 'position': owner['position']}
         obs = b.wait('all served on the new engine', lambda o: all(
             (b.telegram_original(o, u) or {}).get('outcome') == 'settled' for u in (u1, u2, *injected))
@@ -168,35 +167,24 @@ def flip_old_new_old():
         u3, _ = bot.send(*TOPIC, 'After the move')
         b.wait_outcome(lambda o: b.telegram_original(o, u3), 'settled')
 
-        def at_flip_back():
-            u, _ = bot.send(*TOPIC, 'Human message exactly at the flip back')
-            injected.append(u)
-            post_return(a, KEY, 'Late return at the flip back', 'ret:3')
-            time.sleep(0.3)
-
-        back, owner = p.move(KEY, 'old', at_flip=at_flip_back, crash_outgoing_before=True, crash_incoming_after=True)
-        assert owner['engine'] == 'old' and owner['revision'] == 2, owner
         humans = (u1, u2, u3, *injected)
-        obs = a.wait('all served back on the old engine', lambda o: all(
-            (a.telegram_original(o, u) or {}).get('outcome') == 'settled' for u in humans)
-            and all(any(x.get('dedup') == d and x['outcome'] == 'settled' for x in o['originals']) for d in ('ret:1', 'ret:2', 'ret:3')), timeout=30)
+        obs = b.observe()
         for u in humans:
-            o = a.telegram_original(obs, u)
+            o = b.telegram_original(obs, u)
             assert o['answers'] == 1, f'update {u} answered {o["answers"]} times'
-            assert a.received(o['id']) <= 1, f'update {u} executed {a.received(o["id"])} times'
+            assert b.received(o['id']) <= 1, f'update {u} executed {b.received(o["id"])} times'
             # The answer is published after the result is recorded: wait for it.
-            a.wait(f'update {u}: answer shown', lambda _, oid=o['id']: any(
+            b.wait(f'update {u}: answer shown', lambda _, oid=o['id']: any(
                 m.get('x_kind') == 'answer' and oid in m.get('x_covers', []) for m in bot.messages(*TOPIC)))
         rets = [x for x in obs['originals'] if (x.get('dedup') or '').startswith('ret:')]
-        assert sorted(x['dedup'] for x in rets) == ['ret:1', 'ret:2', 'ret:3'], rets
-        assert all(a.received(x['id']) <= 1 for x in rets)
-        assert any(g['conversation'] == KEY and g['objective'] == 'Keep the report current' for g in obs['goals'])
+        assert sorted(x['dedup'] for x in rets) == ['ret:1', 'ret:2'], rets
+        assert all(b.received(x['id']) <= 1 for x in rets)
         history = [e['event'] for e in p.flag('history', KEY)]
-        assert history.count('flipped') == 2 and 'aborted' not in history, history
-        # The new engine keeps a dormant copy: held, never running.
-        b.wait('dormant copy', lambda _: b.request('GET', '/v1/handover/rest/' + KEY)['rest']['held'])
+        assert history.count('flipped') == 1 and 'aborted' not in history, history
+        # The old engine keeps its copy: held, never running.
+        a.wait('held copy', lambda _: a.request('GET', '/v1/handover/rest/' + KEY)['rest']['held'])
         journal = {e['dedup'] for e in p.flag('journal', KEY)}
-        assert {f'tg:{u}' for u in injected} <= journal and {'ret:2', 'ret:3'} <= journal, journal
+        assert {f'tg:{u}' for u in injected} <= journal and 'ret:2' in journal, journal
         assert not p.overlaps, f'two writers at once: {p.overlaps[:3]}'
     finally:
         p.close()
@@ -248,7 +236,14 @@ def j16_flip_at_the_correction():
             r = a.request('POST', f'/v1/conversations/{APP}/messages', {'text': 'Correction: the split is 60/40', 'client_id': 'q2'})
             assert r.get('journaled'), r
 
-        p.move(APP, 'new', at_flip=correction)
+        p.move(APP, at_flip=correction)
+        # The old engine carries its arbiter's answer to the asker's new owner.
+        returned = lambda o: [x for x in o['originals'] if x['conversation'] == APP and x['surface'] == 'internal']
+        back = returned(a.wait('the arbiter answered on the old engine', returned))[0]
+        cid = next(c['id'] for c in a.observe()['consultations'])
+        r = a.request('POST', f'/v1/conversations/{APP}/returns',
+                      {'consultation': cid, 'text': back['text'], 'state': 'done', 'dedup': f'return:{cid}'})
+        assert r.get('journaled'), r
         obs = b.wait('answered on the new engine', lambda o: all(
             (b.web_original(o, q) or {}).get('outcome') == 'settled' for q in ('q1', 'q2')), timeout=30)
         q1, q2 = b.web_original(obs, 'q1'), b.web_original(obs, 'q2')
@@ -279,7 +274,7 @@ def crash_between_reservation_and_effect():
     p = Pair()
     a, b, bot = p.a, p.b, p.bot
     try:
-        p.move(KEY, 'new')
+        p.move(KEY)
         marker = p.root / 'new-crashed-after-claim'
         os.environ['DAIMON_TEST_CRASH_AFTER_CLAIM'] = str(marker)
         try:
@@ -318,7 +313,7 @@ def journal_controls_once():
     p = Pair()
     a, b = p.a, p.b
     try:
-        p.move(KEY, 'new')
+        p.move(KEY)
         before = next(c for c in b.observe()['conversations'] if c['id'] == KEY)['session']
         crashed = p.root / 'new-crashed-after-apply'
         failed = p.root / 'new-failed-first-control'
@@ -455,7 +450,7 @@ def alert_between_export_and_flip():
         b.wait('ready', lambda o: True)
         offer = {'conversation': KEY, 'kind': 'alert', 'key': 'disk-1', 'text': 'Disk almost full'}
         answers = []
-        p.move(KEY, 'new', at_flip=lambda: answers.append(a.request('POST', '/v1/attention', offer)))
+        p.move(KEY, at_flip=lambda: answers.append(a.request('POST', '/v1/attention', offer)))
         assert answers and answers[0].get('journaled'), answers
         # The module wraps the producer's text for the session.
         b.wait('the alert on the final owner', lambda o: any('Disk almost full' in x['text'] for x in o['originals']))
@@ -502,7 +497,7 @@ def two_goals_first_fails():
     p = Pair()
     a, b = p.a, p.b
     try:
-        p.move(KEY, 'new')
+        p.move(KEY)
         failed = p.root / 'first-control-failed'
         os.environ['DAIMON_TEST_FAIL_FIRST_CONTROL'] = str(failed)
         try:
@@ -530,7 +525,7 @@ run([
     ('M4 a flag that cannot record is never a received stop (web 503, Telegram offset kept)', flag_failure_is_not_a_received_stop),
     ('M4 journal controls: same implementation as direct, pending after a failure, once after a crash past the effect', journal_controls_once),
     ('M4 a crash between the journal reservation and its effect loses nothing (message, return, stop)', crash_between_reservation_and_effect),
-    ('M4 flip old -> new -> old: queued original, goal, retained return; late message and return at the flip; crash on each side', flip_old_new_old),
+    ('M4 flip old -> new: queued original, goal, retained return; late message and return at the flip; crash on each side', flip_old_new),
     ('M4 a human stop during the flip aborts it and leaves the conversation where it was', stop_during_flip),
     ('J16 with an engine flip at the correction', j16_flip_at_the_correction),
 ])

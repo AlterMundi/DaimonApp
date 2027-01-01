@@ -1217,8 +1217,6 @@ fn a_reset_wait_moves_to_a_running_engine_and_resumes_there_when_due() {
     let t = b.t();
     b.core.import_conversation(t, &bundle).unwrap();
     assert!(b.core.verify_conversation(&bundle).unwrap().is_empty());
-    let t = a.t();
-    a.core.retire_conversation(t, &c("c1"), "moved").unwrap();
     let t = b.t();
     b.core.activate_conversation(t, &c("c1"), "test").unwrap();
     b.drain();

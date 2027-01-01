@@ -511,7 +511,7 @@ def naming(path, word):
     with open(path, 'rb') as f:
         if not os.fstat(f.fileno()).st_size:
             return
-        with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as whole:
+        with mmap.mmap(f.fileno(), 0, flags=mmap.MAP_PRIVATE, prot=mmap.PROT_READ) as whole:
             at = whole.find(word)
             while at >= 0:
                 end = whole.find(b'\n', at)

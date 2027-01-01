@@ -2406,6 +2406,10 @@ struct FailedClip {
 #[cfg(unix)]
 impl FailedClip {
     async fn new(profile: Option<&str>) -> Self {
+        Self::with(profile, &["openai", "openai-live"]).await
+    }
+
+    async fn with(profile: Option<&str>, configured: &[&str]) -> Self {
         use sha2::Digest;
         use std::os::unix::fs::PermissionsExt;
         let (mut app, db, dir, driver) = general_on(Engine::Old);
@@ -2419,18 +2423,26 @@ impl FailedClip {
             at("calls"),
             at("fails")
         );
-        // The reader of a live session's receipt, which comes late.
-        let late = format!("[ -e '{}' ] && {words}", at("receipt"));
+        // The reader of a live session's receipt: none, or one that is wrong.
+        let live = format!(
+            r#"[ -e '{}' ] && {{ {words}; exit; }}
+[ -e '{}' ] && exit 1
+echo '{{"cause":"no_receipt"}}'; exit 1"#,
+            at("receipt"),
+            at("wrong")
+        );
         let shell = |script: &str| json!(["/bin/sh", "-c", script, "voice"]);
         Arc::get_mut(&mut app.shared).unwrap().config.voice = Some(
             serde_json::from_value(json!({"transcription_command": shell(&file),
             "transcriber_label": "fixture", "transcription_profiles": {
                 "openai": {"transcription_command": shell(&file), "transcriber_label": "file"},
-                "openai-live": {"transcription_command": ["/bin/false"],
-                    "transcriber_label": "live",
-                    "completed_transcription_command": shell(&late)}}}))
+                "openai-live": {"transcription_command": shell(&live),
+                    "transcriber_label": "live"}}}))
             .unwrap(),
         );
+        let voice = Arc::get_mut(&mut app.shared).unwrap().config.voice.as_mut();
+        (voice.unwrap().transcription_profiles)
+            .retain(|name, _| configured.contains(&name.as_str()));
         let id = uuid::Uuid::now_v7().to_string();
         let kept = std::path::PathBuf::from(format!("{}.voice", db.path().display()));
         std::fs::create_dir(&kept).unwrap();
@@ -2490,6 +2502,51 @@ impl FailedClip {
         panic!("the preparation did not end");
     }
 
+    /// The notices the conversation has after a pass of the alert loop.
+    fn told(&self) -> Vec<Value> {
+        voice_told::run(&self.app, 100, &mut Default::default()).unwrap();
+        self.notices(A)
+    }
+
+    fn notices(&self, at: SessionKey) -> Vec<Value> {
+        let journal = self.driver.journal(&key(at)).unwrap();
+        (journal.into_iter().filter(|e| e.entry == EntryPoint::Alert))
+            .map(|e| e.payload)
+            .collect()
+    }
+
+    /// The clip with what its capture keeps of a selection of topic B, where the
+    /// new core has both.
+    async fn selecting(source: &str, context_only: bool) -> Self {
+        let mut f = Self::new(None).await;
+        f.move_to_new_core(Arc::new(StdMutex::new(Some(true))));
+        f.driver.assign(&key(B), Engine::New, now()).unwrap();
+        let store = &f.app.shared.store;
+        store
+            .ensure_session(B, 100, &f.app.shared.session_defaults)
+            .unwrap();
+        let session = store.get_session(B).unwrap().unwrap().id;
+        let source = source.replace("B", &session.to_string());
+        let reply = json!({"source": source, "revision": "a".repeat(64),
+            "context_only": context_only});
+        let focus = json!({"target": B, "session": session, "native": null, "requests": []});
+        f.change(&format!(
+            "UPDATE conversation_inputs SET doc=json_set(doc,'$.reply',json('{reply}'),'$.focus',json('{focus}'))"
+        ));
+        f
+    }
+
+    /// How many notices A and B have after a pass.
+    fn told_each(&self) -> (usize, usize) {
+        (self.told().len(), self.notices(B).len())
+    }
+
+    fn change(&self, sql: &str) {
+        let db = rusqlite::Connection::open(self._db.path()).unwrap();
+        db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+        db.execute_batch(sql).unwrap();
+    }
+
     /// How often a file transcriber ran.
     fn calls(&self) -> usize {
         std::fs::read_to_string(self.dir.path().join("calls"))
@@ -2537,6 +2594,134 @@ impl FailedClip {
         .unwrap()
         .into();
     }
+}
+
+/// #2187: the new core's conversation is told once that a clip for it has no
+/// words, as the system, also when it was not told at the failure or when the
+/// person's new attempt fails too.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_daimon_is_told_once_of_a_clip_that_could_not_be_written_down() {
+    let mut f = FailedClip::new(None).await;
+    f.change(
+        r#"UPDATE conversation_inputs SET created_at=strftime('%Y-%m-%dT%H:%M:%f+00:00','now','-2 hours'),
+           doc=json_set(doc,'$.client',json('{"surface":"daimonapp-web","device":"phone"}'))"#,
+    );
+    let woken = f.app.shared.alerts_wakeup.notified();
+    let woken = tokio::time::timeout(std::time::Duration::from_secs(1), woken).await;
+    assert!(woken.is_ok(), "the failure wakes the alert loop");
+    assert!(f.told().is_empty(), "the old engine is left as it was");
+    f.move_to_new_core(Arc::new(StdMutex::new(Some(true))));
+    let told = f.told();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0]["module"], "alerts");
+    assert!(told[0].get("author").is_none());
+    let text = told[0]["text"].as_str().unwrap();
+    for said in [
+        "your human sent you at 20",
+        " UTC from DaimonApp web (phone) could not be written down and did not reach you",
+        "Its sound is kept.",
+        "Transcribe again",
+        "not something your human said",
+    ] {
+        assert!(text.contains(said), "{said}: {text}");
+    }
+    let id = f.request["id"].as_str().unwrap();
+    for private in [id, "network", f.dir.path().to_str().unwrap()] {
+        assert!(!text.contains(private), "{private}: {text}");
+    }
+    std::fs::write(f.dir.path().join("fails"), "").unwrap();
+    f.again(0).await.unwrap();
+    f.settled().await;
+    assert_eq!(f.told(), told, "another failure is not another notice");
+    std::fs::remove_file(f.dir.path().join("fails")).unwrap();
+    f.again(1).await.unwrap();
+    assert_eq!(f.settled().await["phase"], "journaled");
+    assert_eq!(f.told(), told);
+}
+
+/// #2187: with no selection, or one that is only context, it is for the
+/// conversation the person wrote in.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_clip_that_selects_nothing_is_told_where_it_was_said() {
+    let f = FailedClip::selecting("session:B", true).await;
+    assert_eq!(f.told_each(), (1, 0), "only context");
+    f.change("DELETE FROM sessions WHERE thread_id=8");
+    assert_eq!(f.told_each(), (1, 0));
+}
+
+/// SabioAstra on #2192, 1: the answer to another Topic's question is told there,
+/// also once the question is no longer open.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_answer_is_told_to_the_topic_that_asked() {
+    let f = FailedClip::selecting(&format!("request:{}", "b".repeat(32)), false).await;
+    assert_eq!(f.told_each(), (0, 1));
+    assert_eq!(f.told_each(), (0, 1));
+}
+
+/// SabioAstra on #2192, 1: and one on another Topic's result, to that Topic.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_clip_on_a_result_is_told_to_the_topic_of_the_result() {
+    let f = FailedClip::selecting("native:1", false).await;
+    assert_eq!(f.told_each(), (0, 1));
+}
+
+/// SabioAstra on #2192, 1: a selection that is gone is never another place's:
+/// not after its notice, nor before it, which the log says once.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_clip_for_a_topic_that_is_gone_is_told_nowhere_else() {
+    let f = FailedClip::selecting("session:B", false).await;
+    assert_eq!(f.told_each(), (0, 1));
+    f.change("DELETE FROM sessions WHERE thread_id=8");
+    assert_eq!(f.told_each(), (0, 1), "one clip, one notice");
+
+    for gone in [
+        "DELETE FROM sessions WHERE thread_id=8",
+        "UPDATE sessions SET creator_user_id=101 WHERE thread_id=8",
+        "UPDATE conversation_inputs SET doc=json_set(doc,'$.focus.retired',json('true'))",
+    ] {
+        let f = FailedClip::selecting("session:B", false).await;
+        f.change(gone);
+        let mut said = Default::default();
+        for _ in 0..2 {
+            voice_told::run(&f.app, 100, &mut said).unwrap();
+            assert_eq!(said.len(), 1, "{gone}");
+        }
+        assert_eq!(f.told_each(), (0, 0), "{gone}");
+    }
+}
+
+/// #2187: a clip with no sound, one of the Avatar, a canary's and one that
+/// failed long ago give no notice; one whose sound is gone does not offer it.
+#[cfg(unix)]
+#[tokio::test]
+async fn only_a_recent_clip_of_the_person_with_sound_is_told() {
+    let mut f = FailedClip::new(None).await;
+    f.move_to_new_core(Arc::new(StdMutex::new(Some(true))));
+    f.change("CREATE TABLE kept AS SELECT doc,created_at FROM conversation_inputs");
+    for other in [
+        r#"doc=json_set(doc,'$.voice_failure_cause.class','silence')"#,
+        r#"doc=json_set(doc,'$.foreground_dialogue','d')"#,
+        r#"doc=json_set(doc,'$.voice.avatar_interrupt',json('true'))"#,
+        r#"doc=json_set(doc,'$.client',json('{"surface":"deploy-canary"}'))"#,
+        r#"created_at=strftime('%Y-%m-%dT%H:%M:%f+00:00','now','-25 hours')"#,
+    ] {
+        f.change(&format!("UPDATE conversation_inputs SET {other}"));
+        assert!(f.told().is_empty(), "{other}");
+        f.change(
+            "UPDATE conversation_inputs SET (doc,created_at)=(SELECT doc,created_at FROM kept)",
+        );
+    }
+    std::fs::remove_file(&f.clip).unwrap();
+    let told = f.told();
+    assert_eq!(told.len(), 1);
+    let text = told[0]["text"].as_str().unwrap();
+    assert!(text.contains("record it again or write it"), "{text}");
+    assert!(!text.contains("sound is kept") && !text.contains("Transcribe again"));
 }
 
 /// #2045: a clip that failed while this engine had the conversation, and that
@@ -2598,27 +2783,64 @@ async fn one_press_is_one_call_also_when_its_request_comes_again_after_a_failure
     assert!(unnamed.is_err(), "it names no failure");
 }
 
-/// SabioAstra on #2045, 2: nothing but its own session's completed receipt
-/// gives the words of a live clip, also when its provider's file transcriber is
-/// configured.
+/// #2187: a live session that left no transcript is not the end of the clip: its
+/// kept sound goes once to the file transcriber beside it, which the proof
+/// names. If that fails too, the person can ask again, and only they.
 #[cfg(unix)]
 #[tokio::test]
-async fn a_live_clip_is_only_read_from_its_own_receipt() {
+async fn a_live_clip_with_no_receipt_is_transcribed_from_its_sound() {
     let f = FailedClip::new(Some("openai-live")).await;
-    let missing = |asked| {
-        json!({"offered": false, "why_not": "live_receipt_missing", "asked": asked,
-            "failure": {"class": "other", "exit_status": 1}})
-    };
-    assert_eq!(f.settled().await["voice_again"], missing(0));
+    assert_eq!(f.calls(), 1, "one call of the file transcriber");
+    let failed = json!({"offered": true, "why_not": null, "asked": 0,
+        "failure": {"class": "network", "exit_status": 1}});
+    assert_eq!(f.settled().await["voice_again"], failed);
+    // The same upload again, as after a restart, and the reader of completed
+    // transcripts call nobody.
+    let mut request = f.request.clone();
+    request.as_object_mut().unwrap().remove("again");
+    let _ = f.command(format!("voice recover {request}")).await;
+    request["mime"] = json!("audio/wav");
+    request["transcription_profile"] = json!("openai-live");
+    f.command(format!("voice submit {request}")).await.unwrap();
+    assert_eq!(f.settled().await["voice_again"], failed);
+    assert_eq!(f.calls(), 1);
     f.again(0).await.unwrap();
-    assert_eq!(f.settled().await["voice_again"], missing(1));
+    let done = f.settled().await;
+    assert_eq!(done["text"], "lo que dije", "{done}");
+    assert_eq!(done["voice"]["transcription_profile"], "openai-live");
+    let by = &done["voice"]["transcription"]["configured_transcriber"];
+    assert_eq!(by, "file");
+    assert_eq!(f.calls(), 2);
+}
+
+/// #2187: a receipt that came late is read first, and one that is wrong stays a
+/// failure, also when the person asks again.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_live_receipt_is_read_before_any_call_and_a_wrong_one_is_a_failure() {
+    let f = FailedClip::new(Some("openai-live")).await;
+    std::fs::write(f.dir.path().join("wrong"), "").unwrap();
+    f.again(0).await.unwrap();
+    let state = &f.settled().await["voice_again"];
+    assert_eq!(state["failure"]["class"], "other", "{state}");
     std::fs::write(f.dir.path().join("receipt"), "").unwrap();
     f.again(1).await.unwrap();
     let done = f.settled().await;
-    assert_eq!(done["text"], "lo que dije", "{done}");
     let by = &done["voice"]["transcription"]["configured_transcriber"];
-    assert_eq!(by, "live");
-    assert_eq!(f.calls(), 0, "no file transcriber");
+    assert_eq!(by, "live", "{done}");
+    assert_eq!(f.calls(), 1, "only that of the first failure");
+}
+
+/// #2187: with no file transcriber beside it, nothing is offered.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_live_clip_with_no_file_transcriber_beside_it_only_fails() {
+    let f = FailedClip::with(Some("openai-live"), &["openai-live"]).await;
+    let state = &f.settled().await["voice_again"];
+    assert_eq!(state["offered"], false);
+    assert_eq!(state["why_not"], "not_configured");
+    assert_eq!(state["failure"]["class"], "no_receipt");
+    assert_eq!(f.calls(), 0);
 }
 
 /// SabioAstra on #2045, 5: the engine that has the conversation says first
@@ -2854,8 +3076,6 @@ async fn a_queued_heartbeat_return_is_fenced_before_its_supersession_check() {
         stop_resume: None,
         interaction: None,
         admission_epoch: app.shared.store.stop_admission_epoch(A).unwrap(),
-        nexus: None,
-        merge: None,
     };
     let cancel = Arc::new(StdMutex::new(None));
     let steer = Arc::new(StdMutex::new(None));

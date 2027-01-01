@@ -8,7 +8,7 @@ Status: accepted (M4, 2026-12-11). Number 0007 is M2's (the consulted obligation
 ## Context
 
 M4 (core-spec §5) routes every entry point of both engines by one
-per-conversation flag, and R2/R3 (§5.1, as amended by review B1) move a
+per-conversation flag, and R2 (§5.1, as amended by review B1) moves a
 conversation between engines without a moment with no owner or two writers:
 one durable ingress journal during the handover, the journal position
 recorded, owner and revision changed by one conditional write, the external
@@ -82,8 +82,8 @@ owner.
   own disposition), delivered by the requester's owner of the moment with a
   receipt recorded once; no engine's copy of a conversation holds them, so
   moving either side needs no export of them. An event id names the same
-  executable return before and after R2/R3 (review r9): each engine keys
-  the requester's return by it, R2/R3 carry it under that key and apply it
+  executable return before and after R2 (review r9): each engine keys
+  the requester's return by it, R2 carries it under that key and applies it
   with the receiving engine's own receiver, which finds an existing return
   first and otherwise applies the native checks (a withdrawn request takes
   none: the receipt says suppressed). Both engines classify a result with
@@ -98,8 +98,8 @@ owner.
   and the acknowledgement.
 - **The core** gains the engine-side steps (`hold_for_handover`, `rest`,
   `writer_yield`, `export_conversation`, `import_conversation`,
-  `verify_conversation`, `activate_conversation`, `retire_conversation`,
-  `outbound_returns`, `receive_consultation_return`) and `CoreConfig.id_space`,
+  `verify_conversation`, `activate_conversation`,
+  `receive_consultation_return`) and `CoreConfig.id_space`,
   so two cores that exchange conversations never issue the same id.
 
 ## Consequences
@@ -113,9 +113,7 @@ owner.
   engine owns the conversation again and took that journal item itself. An
   item the other engine took stays journaled for good, so it never runs twice.
 - The translation between the engines (`crates/daimon-continuity-bridge`)
-  uses M1's bundle as the interchange in both directions; the old engine
-  imports a bundle into its live store with `continuity import` and reads
-  every carried row back. Updates the old engine journals are recorded as
+  uses M1's bundle as the interchange, old to new only. Updates the old engine journals are recorded as
   `journaled` in its own ingress journal, so a restart never marks them
   uncertain; when the old engine takes one back from the flag journal it
   dispatches it as its own.

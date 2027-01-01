@@ -409,6 +409,7 @@ dependencies = [
  "daimon-core",
  "daimon-engine-flag",
  "daimon-publication",
+ "daimon-stream",
  "daimon-telegram-text",
  "rusqlite",
  "rustix",
@@ -432,6 +433,14 @@ dependencies = [
  "sha2",
  "tempfile",
  "uuid",
+]
+
+[[package]]
+name = "daimon-stream"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
+ "tempfile",
 ]
 
 [[package]]

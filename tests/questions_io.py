@@ -664,7 +664,7 @@ def scenario(binary, mode):
             j.stop(); j.delivery_reply.set(); j.start()
             j.admit('late reply',reply=first[0]['message_id'])
             j.admit(callback=j.button(first, ':0'))
-            j.admit('/questions')
+            j.admit('/pending')
             j.wait(lambda: any(('0 pending for you' in m[1]['text'] or 'No pending questions' in m[1]['text']) for m in j.messages))
             assert not j.answers
             assert sum(m.get('method') == 'turn/start' for m in j.rpc)==1
@@ -702,7 +702,7 @@ def scenario(binary, mode):
             j.admit(callback=j.button(first, ':0'),user=101)
             j.admit(callback=j.button(first, ':0'),topic=8)
             j.admit(callback=(first[0],j.button(first, ':0')[1].replace(':0:0',':9:0')))
-            j.admit('/questions')
+            j.admit('/pending')
             j.wait(lambda: any('Human requests · 1 pending for you' in m[1]['text'] for m in j.messages))
             assert not j.answers
             picker = next(m for m in reversed(j.messages) if 'Human requests · 1 pending for you' in m[1]['text'])
@@ -839,7 +839,7 @@ def scenario(binary, mode):
                                for update_id in (option_id, answer_id)))
             for update_id in (option_id, answer_id):
                 assert j.row('SELECT status FROM incoming_updates WHERE update_id=?',(update_id,))==[('undetermined',)]
-            j.stop(); j.start(); j.admit('late answer',reply=second[0]['message_id']); j.admit('/questions')
+            j.stop(); j.start(); j.admit('late answer',reply=second[0]['message_id']); j.admit('/pending')
             j.wait(lambda: any(('0 pending for you' in m[1]['text'] or 'No pending questions' in m[1]['text']) for m in j.messages))
             assert j.answers == [expected]
             assert sum(m.get('method') == 'turn/start' for m in j.rpc)==1

@@ -147,7 +147,7 @@ High-level flow:
 | `/history` | Browse final assistant messages from the selected Codex session with an interactive pager |
 | `/plan [prompt]` | Select native Plan mode for the topic's next turn; optionally queue a prompt |
 | `/default [prompt]` | Select native Default mode for the next turn; optionally queue a prompt |
-| `/questions` | Reopen your pending native questions in this topic |
+| `/pending` | Reopen your pending native questions and requests in this topic |
 | `/icon` | Choose this topic's icon from Telegram's paginated emoji catalog |
 | `/status` | Show the current Telegram session, selected Codex session, and runtime settings |
 | `/goal [objective\|clear\|edit [objective]\|pause\|resume]` | Manage the selected native goal and its continuation |
@@ -186,7 +186,7 @@ These commands require an active Codex login. If the local Codex CLI is not auth
 
 ### Explicitly unsupported in Telegram
 
-`/theme`, `/vim`, `/statusline`, `/browser`, `/ide`, `/notifications`, `/terminal-setup`
+`/browser`, `/terminal-setup`
 
 ## ⚙️ Requirements
 

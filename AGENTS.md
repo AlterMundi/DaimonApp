@@ -657,8 +657,11 @@ native receiving profile changes. Native work/provider identity is unchanged.
 Live microphone transcription is the sole recognition for that capture. New
 OpenAI and previous-provider captures freeze `openai-live` / `previous-live`;
 these named profiles only read the same live session's completed receipt. They
-have no recognizer, credential or file fallback. Missing completion keeps the
-original held; do not verify/correct it with another ASR. Explicit Avatar
+have no recognizer or credential of their own. Where that session left no
+completed receipt, the Gateway transcribes the kept sound once with the file
+profile beside it, and the proof names that transcriber; never for Avatar or
+foreground clips. A completed receipt is never verified or corrected with
+another ASR. Explicit Avatar
 recovery uses the original's frozen completed-only reader, never the base file
 recognizer to fill a missing live result. File-only Telegram and
 historical originals retain their original profiles and outcomes. Recovery v6

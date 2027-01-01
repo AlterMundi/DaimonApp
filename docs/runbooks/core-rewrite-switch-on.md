@@ -394,6 +394,6 @@ systemctl --user stop daimon-rewrite daimon-rewrite-relay
 The owner record stays `new`: the old engine keeps journaling #Rewrite's
 items and serves nothing there (one writer, nothing lost). Starting the units
 again applies what was held, once. If #Rewrite must be abandoned, say so in
-the topic and create a new one; never `assign` it to `old` or run R3 on it.
+the topic and create a new one; never `assign` it to `old`.
 A Gateway release without `[engine_flag]` must not be deployed while the
 record exists (that release would serve #Rewrite beside the entry).

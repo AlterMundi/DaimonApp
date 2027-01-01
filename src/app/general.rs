@@ -710,8 +710,6 @@ async fn enqueue_inner(
             general_quota,
             general_goal,
             goal: None,
-            nexus: None,
-            merge: None,
             stop_resume: None,
             interaction: None,
             admission_epoch: epoch,
