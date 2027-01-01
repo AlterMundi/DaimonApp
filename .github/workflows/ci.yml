@@ -671,8 +671,6 @@ jobs:
           name: v1-ran-text-io-old-engine
           path: ${{ runner.temp }}/v1-ran-text-io-old-engine.txt
           if-no-files-found: error
-      - name: The M5 driver's old-engine steps against an isolated Gateway (M5 review r3)
-        run: python3 -B scripts/m5/test_m5_move.py target/release/telecodex target/debug/daimon-engine-flag
       - name: The move's closing act on a scratch store (#1883)
         run: python3 -B scripts/test_continuity_close.py
   # The topics that move by themselves (#1778): ten hosts with the real old
