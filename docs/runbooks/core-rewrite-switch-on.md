@@ -39,7 +39,6 @@ PKG=/srv/development/debian/releases/daimon-core/rewrite-$C
 python3 -B $W/scripts/v1_acceptance.py --release HEAD --bin /srv/development/debian/build/rewrite-entry-target/release || exit 1
 mkdir -p $PKG/bin $PKG/scripts $PKG/seed $PKG/adapters/claude-contract
 cp /srv/development/debian/build/rewrite-entry-target/release/{daimon-entry,daimon-claude-adapter,daimon-engine-flag} $PKG/bin/
-cp $W/scripts/m5/telegram_relay.py $PKG/scripts/
 cp $W/docs/rewrite-seed.md $PKG/seed/
 cp $W/adapters/claude-contract/agent-sdk-bridge.mjs $PKG/adapters/claude-contract/
 (cd $W && cp --parents $(cat scripts/topic/release-files.txt) $PKG/)   # v1-acceptance-record.json: fetched before with scripts/v1_acceptance.py

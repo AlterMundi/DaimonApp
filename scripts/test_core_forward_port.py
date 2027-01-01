@@ -69,7 +69,7 @@ class Gate(unittest.TestCase):
             self.assertTrue(gate.is_old_engine(path), path)
         for path in ('crates/daimon-core/src/lib.rs', 'adapters/claude-contract/src/console.rs',
                      'adapters/kit/src/child.rs', 'adapters/reference/src/main.rs', 'modules/attention/src/lib.rs',
-                     'docs/core-forward-port.md', 'scripts/m5/telegram_relay.py', 'tests/attention_io.py', 'Cargo.lock'):
+                     'docs/core-forward-port.md', 'scripts/telegram_relay.py', 'tests/attention_io.py', 'Cargo.lock'):
             self.assertFalse(gate.is_old_engine(path), path)
 
     def test_an_added_row_passes(self):

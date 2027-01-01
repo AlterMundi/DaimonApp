@@ -395,7 +395,6 @@ WantedBy=default.target
                 to.write_text(json.dumps(v1_acceptance.record(COMMIT, (REPO / 'docs/ecosystem-capability-catalog.md').read_text())))
             else:
                 shutil.copy(REPO / line, to)
-        shutil.copy(REPO / 'scripts/m5/telegram_relay.py', self.releases / name / 'scripts')
         self.sums(name)
 
     def sums(self, name):
