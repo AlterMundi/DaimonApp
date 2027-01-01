@@ -797,6 +797,23 @@ class Report(unittest.TestCase):
             r = self.make()
             self.assertEqual((r['settings']['mcp_servers'], r['mcp_servers']['lost'], r['mcp_servers']['elsewhere']), (True, [], {'codex': unread} if ran else {}))
 
+    def test_an_engine_that_never_had_the_harness_gave_nothing(self):
+        """The general of a body that was born on the new core: its Gateway has no worker of Claude, and nobody spoke there."""
+        servers = self.dir / 'mcp.json'
+        servers.write_text(json.dumps({'servers': [{'name': 'dmk'}]}))
+        self.entry.update(conversation={**self.entry['conversation'], 'harness': 'claude'}, adapter={'mcp_servers': str(servers)})
+        self.gateway.write_text('[codex]\n')
+        seen = lambda: (lambda r: (r['mcp_servers']['lost'], r['settings']['mcp_servers']))(self.make())  # noqa: E731
+        self.assertEqual(seen(), ([], True))
+        unread = (['unreadable: the own list of claude'], False)
+        # Chosen for it, or a turn of any harness: then the worker that is missing is one that was there.
+        self.db.execute("INSERT INTO new_topic_harness(session_id, harness) VALUES(1, 'claude')")
+        self.assertEqual(seen(), unread)
+        self.db.execute('DELETE FROM new_topic_harness')
+        self.db.execute("INSERT INTO turns(session_id, execution_harness) VALUES(1, 'claude')")
+        lost, whole = seen()
+        self.assertEqual((unread[0][0] in lost, whole), (True, False))
+
     def test_a_word_is_a_message_the_person_wrote(self):
         mine, theirs = self.say(topic=9, text='x'), self.say(who=7, text='x')
         self.assertEqual(self.make([f'cmd-status={mine}'])['words'], {'cmd-status': f'telegram:{mine}'})

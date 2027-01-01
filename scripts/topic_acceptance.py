@@ -395,6 +395,9 @@ def old_servers(db, gateway, consoles, chat, topic, harness=None):
             out |= antigravity_servers(db, config, chat, topic)
             continue
         worker = config.get('interaction', {}).get(f'{family}_foreground') if family in ('claude', 'muse') and not echo else None
+        if family in ('claude', 'muse') and not echo and not worker and not scopes and not recorded(db, chat, topic):
+            # The old engine has no worker of this one here, and nothing ran or was chosen for the topic: it gave none.
+            continue
         if not worker:
             # Its servers are in the harness's own files, which differ per route.
             out.add(f'{UNKNOWN}the own list of {family}')
