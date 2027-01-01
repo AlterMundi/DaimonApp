@@ -374,7 +374,7 @@ fn what_was_heard_is_journaled_once_and_within_bounds() {
     );
     assert_eq!(
         journal[0].payload,
-        json!({"module": "heard", "kind": "heard", "dedup": "mic:1", "text": "Are you there?",
+        json!({"module": "heard", "kind": "heard", "dedup": "heard:mic:1", "text": "Are you there?",
             "heard": {"place": "kitchen", "microphone": "table", "at": 1_767_225_600_000_u64,
                 "seems": "Ana", "sure": 0.82}})
     );
