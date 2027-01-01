@@ -15,6 +15,7 @@ pub(super) async fn run(app: App) {
         return;
     }
     let mut unopened = None;
+    let mut untold_clips = Default::default();
     let mut interval = tokio::time::interval(config.alert_interval());
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -52,7 +53,7 @@ pub(super) async fn run(app: App) {
                 tracing::warn!("Topic failure alerts to the general remain pending");
             }
             // Each conversation is told of a clip that could not reach it.
-            if let Err(error) = super::voice_told::run(&app, human) {
+            if let Err(error) = super::voice_told::run(&app, human, &mut untold_clips) {
                 tracing::warn!("Failed voice messages are not told yet: {error:#}");
             }
         }
