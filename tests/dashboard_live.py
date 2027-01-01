@@ -107,4 +107,19 @@ class Live(unittest.IsolatedAsyncioTestCase):
             now,newest=look();self.assertNotEqual(now[0],before[0]);self.assertEqual(newest,9)
             db.unlink();self.assertRaises(OSError,look);self.assertIsNone(look.db)
 
+    async def test_another_look_at_the_alerts_is_told_as_such_also_the_first_one(self):
+        from alerts.private import write_json
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);db=root/'conversation.db';db.touch()
+            watched=root/'alerts/view.json';watched.parent.mkdir(mode=0o700)
+            source=changes([db],heartbeat=.3,watched={'alerts':watched})
+            self.assertEqual(await anext(source),{'conversation','alerts'})
+            for state in ('unavailable','available'):
+                write_json(watched,{'state':state})
+                self.assertEqual(await asyncio.wait_for(anext(source),1),{'alerts'})
+            (watched.parent/'person.json').write_text('{}')
+            self.assertEqual(await asyncio.wait_for(anext(source),1),set())
+            db.write_text('more');self.assertEqual(await asyncio.wait_for(anext(source),1),{'conversation'})
+            await source.aclose()
+
 if __name__=='__main__':unittest.main()

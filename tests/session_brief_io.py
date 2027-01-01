@@ -89,7 +89,7 @@ class SessionBriefTest(unittest.TestCase):
             validate(incident, "IncidentInput")
         self.assertEqual(operation_key(incidents[0]["operation_id"]), ("body-a", SESSION))
         notices = load_notices("en")
-        receiver = types.SimpleNamespace(notices=notices, daimon_report=None, scope="scope-a", interval=15, told_of=lambda _: {}, key_of=Receiver.key_of,
+        receiver = types.SimpleNamespace(notices=notices, daimon_report=None, scope="scope-a", receiving="a1", interval=15, told_of=lambda _: {}, key_of=Receiver.key_of,
                                          daimon_report_path=self.root / "report.json",
                                          briefs=Briefs({"body": "body-a",
                                                         "configuration_directories": [str(self.config)]}))

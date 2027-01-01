@@ -179,7 +179,7 @@ class Devices(unittest.TestCase):
         self.pair()
         self.provider.receiver = {'db_path': str(self.fixture.root / 'source.db')}
 
-        async def changes(paths, subscriptions):
+        async def changes(paths, subscriptions, **_):
             yield {'conversation'}
             answer = self.fixture.grants.revoke(self.challenge)
             self.assertTrue(answer['revoked'])
@@ -209,7 +209,7 @@ class Devices(unittest.TestCase):
 
         challenge = self.challenge
 
-        async def changes(paths, subscriptions):
+        async def changes(paths, subscriptions, **_):
             yield {'conversation'}
             yield set()   # an empty heartbeat that finds something: told, with its grant looked at
             yield set()   # the device is removed while this one looks

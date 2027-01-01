@@ -158,7 +158,7 @@ class Door:
         (self.root / 'reception-config.json').write_text(json.dumps({
             'person': str(HUMAN), 'index': str(self.index), 'main': main.key, 'listen': f'127.0.0.1:{self.port}', 'files': str(main.root / 'flag.sqlite'),
             'sounds': {'folder': str(self.root / 'sounds'), 'days': 30, 'most': 1 << 20},
-            'alerts': str(self.root / 'person.json'), 'devices': {'folder': str(self.root / 'grants'), 'settings': str(self.root / 'web.toml')},
+            'alerts': str(self.root / 'person-a1.json'), 'devices': {'folder': str(self.root / 'grants'), 'settings': str(self.root / 'web.toml')},
             'state': str(self.root / 'state')}))
         (self.root / 'state').mkdir(mode=0o700)
         (self.root / 'gateway.toml').write_text(f'startup_admin_ids = [{HUMAN}]\n[session_control]\nhuman_id = {HUMAN}\n')
@@ -594,11 +594,11 @@ def beside_the_messages():
         wait('it is in the list again', lambda: lists() == [{g.topic, other}, set()])
 
         # what is wrong
-        path, now = door.root / 'person.json', time.time()
+        path, now = door.root / 'person-a1.json', time.time()
         assert door.ask('/alerts')[1]['state'] == 'unknown'
         one = {'id': 'a' * 32, 'since': 1, 'needs_you': True, 'title': 'La voz', 'meaning': 'No lee', 'next': 'Nadie'}
         for until, state, count in ((now + 300, 'known', 1), (now - 1, 'unknown', 0)):
-            path.write_text(json.dumps({'observed_at': now, 'valid_until': until, 'language': 'es', 'alerts': {'es': [one]}}))
+            path.write_text(json.dumps({'receiving': 'a1', 'observed_at': now, 'valid_until': until, 'language': 'es', 'alerts': {'es': [one]}}))
             code, said = door.ask('/alerts?language=es-AR')
             assert (code, said['state'], len(said['alerts'])) == (200, state, count), said
 

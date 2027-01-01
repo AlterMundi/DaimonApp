@@ -78,8 +78,9 @@ pub struct Config {
     /// is that of the entries (`flag_store`). Without it, nothing is taken here.
     #[serde(default)]
     pub files: Option<PathBuf>,
-    /// What who watches the alerts writes for the person. Without it, this door
-    /// has none to tell.
+    /// What who watches the alerts writes for the person: the file that it names
+    /// as `person_file` (`docs/alerts.md`), which says whose it is. Without it,
+    /// this door has none to tell.
     #[serde(default)]
     pub alerts: Option<PathBuf>,
     /// Who reads aloud. Without it, nothing is read.

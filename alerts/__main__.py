@@ -17,10 +17,10 @@ HERE = Path(__file__).parent
 sys.path[0] = str(HERE.resolve().parent)  # Of this release, however it was started.
 
 from alerts.being import Being  # noqa: E402
-from alerts.client import AlertsUnavailable  # noqa: E402
+from alerts.client import AlertsUnavailable, Client  # noqa: E402
 from alerts.meter import Meter  # noqa: E402
 from alerts.private import private_directory  # noqa: E402
-from alerts.receiver import Receiver, looked  # noqa: E402
+from alerts.receiver import Receiver, looked, person_file, receiving_of  # noqa: E402
 
 
 def release():
@@ -44,16 +44,18 @@ def watch(config):
     for name in (signal.SIGTERM, signal.SIGINT):
         signal.signal(name, lambda *_: ended.set())
     running = [each for each in (meter, receiver) if each is not None]
-    for each in running:
-        each.start()
-    # A thread that ended by itself leaves what it wrote to grow old. The unit starts it all again, as it does
-    # when another release serves.
-    while release() in (of, None) and not ended.wait(5):
-        if not all(each.thread.is_alive() for each in running):
-            return 1
-    for each in reversed(running):
-        each.close()
-    return 0
+    try:
+        for each in running:
+            each.start()
+        # A thread that ended by itself leaves what it wrote to grow old. The unit starts it all again, as it does
+        # when another release serves.
+        while release() in (of, None) and not ended.wait(5):
+            if not all(each.thread.is_alive() for each in running):
+                return 1
+        return 0
+    finally:
+        for each in reversed(running):
+            each.close()  # What it is doing ends first, however this ends.
 
 
 def main():
@@ -67,12 +69,14 @@ def main():
             raise ValueError('not enabled')
         if not args.state:
             return watch(config)
-        found = looked(config)
+        receiving = receiving_of(Client(config['alerts']), config, Being(config))
+        found = looked(config, receiving)
         serves = HERE.resolve().parent.name
         print(json.dumps({'state': found['state'], 'release': found.get('release'), 'current': serves, 'observed_at': found['observed_at'],
                           'observer_state': found.get('observer_state'), 'error': found.get('error'),
                           'open_incidents': len(found.get('incidents', ())),
-                          'deliveries_behind_since': found.get('deliveries_behind_since')}))
+                          'deliveries_behind_since': found.get('deliveries_behind_since'), 'deliveries_held': found.get('deliveries_held'),
+                          'person_file': str(person_file(config, receiving))}))
         return 0 if found['state'] == 'available' else 1
     except (ValueError, KeyError, OSError, AlertsUnavailable, sqlite3.Error) as error:
         # A network error may carry a credential in its address: only its kind is said.

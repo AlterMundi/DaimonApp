@@ -5,13 +5,14 @@ import os
 import struct
 
 
-async def changes(paths, heartbeat=15, subscriptions=None, settle=1):
+async def changes(paths, heartbeat=15, subscriptions=None, settle=1, watched=None):
     """Watch owned sources, including SQLite WAL and atomic observer replacement.
 
     Notifications only invalidate a view. Canonical cursors remain in the existing
     presentation API; reconnect always requests catch-up and never submits work.
     A write is not yet a visible commit: after the last one the first heartbeat
     comes within settle, for its owner to look at the source once more.
+    What `watched` names, a file for each channel, tells that one when it is replaced.
     """
     libc = ctypes.CDLL(None, use_errno=True)
     fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
@@ -20,9 +21,9 @@ async def changes(paths, heartbeat=15, subscriptions=None, settle=1):
     loop = asyncio.get_running_loop()
     wake = asyncio.Event()
     selected = {}
-    subscriptions = subscriptions or {}
+    subscriptions, watched = subscriptions or {}, watched or {}
     closers = []
-    pending = {'conversation', *subscriptions}
+    pending = {'conversation', *subscriptions, *watched}
     def invalidate(channel):
         pending.add(channel)
         wake.set()
@@ -34,7 +35,9 @@ async def changes(paths, heartbeat=15, subscriptions=None, settle=1):
     try:
         directories = {}
         for path in paths:
-            directories.setdefault(path.parent, set()).update((path.name, path.name+'-wal', path.name+'-journal'))
+            directories.setdefault(path.parent, {}).update(dict.fromkeys((path.name, path.name+'-wal', path.name+'-journal'), 'conversation'))
+        for channel, path in watched.items():
+            directories.setdefault(path.parent, {})[path.name] = channel
         # Writes, not closes: SQLite closes its WAL as a writer even after a
         # read, so a view's own reads would invalidate it without end.
         for directory, names in directories.items():
@@ -52,8 +55,12 @@ async def changes(paths, heartbeat=15, subscriptions=None, settle=1):
                 wd, mask, _, size = struct.unpack_from('iIII', data, offset)
                 name = os.fsdecode(data[offset+16:offset+16+size].split(b'\0', 1)[0])
                 offset += 16 + size
-                if mask & (0x4000 | 0x400 | 0x800) or name in selected.get(wd, ()):
-                    invalidate('conversation')
+                names = selected.get(wd, {})
+                if mask & (0x4000 | 0x400 | 0x800):
+                    for channel in set(names.values()) or {'conversation'}:
+                        invalidate(channel)
+                elif name in names:
+                    invalidate(names[name])
         loop.add_reader(fd, readable)
         for channel, subscribe in subscriptions.items():
             closers.append(subscribe(lambda channel=channel: loop.call_soon_threadsafe(invalidate, channel)))

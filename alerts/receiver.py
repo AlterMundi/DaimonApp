@@ -8,8 +8,9 @@ survive a restart.
 What it found is left in files of this being, each with when it was looked at and until
 when it holds: one that is old, or cannot be read, says that it is not known.
 - `daimon-report.json`: what the daimon handles, for its heartbeat;
-- `person.json`: what concerns the person, in the words of each language, for their apps;
+- `person-RECEIVING.json`: what concerns the person, in the words of each language, for their apps;
 - `view.json`: the whole look with its deliveries, for who repairs.
+Each says whose it is (`receiving`): one of another scope, person or credential is of nobody here.
 """
 from contextlib import contextmanager
 import hashlib
@@ -27,7 +28,7 @@ from .being import ProviderUnavailable
 from .cards import Cards, CardsUnavailable, load_responsibility
 from .client import AlertsUnavailable, Client, identifier
 from .contract import validate
-from .private import private_directory, read_json, write_json
+from .private import Oversized, private_directory, read_json, write_json
 from .sender import Sender, bot_of, notices_for
 
 
@@ -39,13 +40,16 @@ class DeliveryDeferred(AlertsUnavailable):
 CHANNEL_GRACE = 600
 # How long one tick goes on deciding on what waits to be told, and how many it sends at most.
 DECIDING_SECONDS, SENDS = 10, 10
+# How long one goes on, before that, with how those of before went.
+SETTLING_SECONDS = 10
 # How often it looks where its settings do not say.
 INTERVAL = 15
 # For how long what was written for the daimon holds, at least. Longer than for the person, who is told only what is
 # so now: a restart or a service that is slow is no news for who repairs.
 REPORT_HOLDS = 300
-# The largest report (its reader takes no more) and view that are written.
-REPORT, VIEW = 256 * 1024, 8 * 1024 * 1024
+# The largest files that are written, of which their readers take no more: the report, what of it the heartbeat selects
+# (`src/store/heartbeat/reports.rs`), what concerns the person (also `daimon-reception`) and the view.
+REPORT, SELECTED, PERSON, VIEW = 256 * 1024, 60 * 1024, 1024 * 1024, 8 * 1024 * 1024
 
 
 SEVERITIES = ('critical', 'error', 'warning', 'info')
@@ -75,17 +79,31 @@ def delivery_binding(client, settings, config, provider, token):
         sort_keys=True).encode()).hexdigest()
 
 
-def looked(config):
-    """The view that this being's receiver left, `stale` if it did not look since. None was left: `unavailable`."""
-    settings = config['alerts']
+def looked(config, receiving):
+    """The view that this being's receiver left, `stale` after it holds no more: what it says is then of before, and
+    nothing in it is marked as the person's. None was left, or it is another receiver's: `unavailable`."""
     try:
         view = read_json(Path(config['state_dir']) / 'alerts/view.json', VIEW)
-    except (OSError, ValueError):
+        if view['receiving'] != receiving:
+            raise ValueError('of another receiver')
+        if view['state'] == 'available' and time.time() >= (view['valid_until'] or 0):
+            view['state'] = 'stale'
+        if view['state'] != 'available':
+            for row in view['incidents']:
+                row['person_alert'] = None
+        return view
+    except (OSError, ValueError, KeyError, TypeError):
         return {'state': 'unavailable', 'observed_at': None, 'incidents': [], 'observers': []}
-    at = view['observed_at']
-    if at is not None and time.time() - at > holds(settings.get('interval_seconds', INTERVAL)):
-        view['state'] = 'stale'
-    return view
+
+
+def receiving_of(client, config, provider):
+    """Whose what is written here is, as a name without a meaning: another scope, person, service or credential has another."""
+    of = journal_binding(client, config, provider, bot_of(provider))
+    return hashlib.sha256(('what is read\0' + of).encode()).hexdigest()
+
+
+def person_file(config, receiving):
+    return Path(config['state_dir']) / f'alerts/person-{receiving}.json'
 
 
 def holds(interval):
@@ -111,6 +129,10 @@ def told_by(row):
         # One of before was told by the bot itself.
         return 'core' if receipt.get('message_ref', '').startswith('core-') else 'last_resort'
     return 'not_told' if row['reason'] or receipt.get('outcome') in ('failed', 'withheld') else 'not_known'
+
+
+# What the service answers of a receipt that it will not take however often it is given.
+REFUSED = frozenset({'not_found', 'invalid_request', 'provenance_conflict', 'claim_conflict', 'receipt_conflict', 'receipt_binding_mismatch'})
 
 
 class Receiver:
@@ -139,7 +161,8 @@ class Receiver:
         root = private_directory(private_directory(config['state_dir']) / 'alerts')
         self.db_path = root / 'delivery.sqlite3'
         self.daimon_report_path = root / 'daimon-report.json'
-        self.person_path, self.view_path = root / 'person.json', root / 'view.json'
+        self.receiving = receiving_of(self.client, config, provider)
+        self.person_path, self.view_path = person_file(config, self.receiving), root / 'view.json'
         if self.db_path.exists() or self.db_path.is_symlink():
             info = self.db_path.lstat()
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
@@ -155,6 +178,7 @@ class Receiver:
                 raise ValueError('Alerts receiving binding changed; preserve journal and requalify')
             db.execute('INSERT OR IGNORE INTO binding VALUES(?)', (self.binding,))
         self.db_path.chmod(0o600)
+        self.disowns(root)
         # One that only reads still carries the daimon report; it has no sender, so it can never deliver.
         self.sender = sender
         if sender is None and self.deliver:
@@ -174,6 +198,7 @@ class Receiver:
         self.deciding = DECIDING_SECONDS
         self.place = (None, set())  # Where the reading of what waits was left: its page, and which of it were decided.
         self.behind_since = None  # Since when no tick decided on all that waits.
+        self.settling = SETTLING_SECONDS
         self.contract_error = None  # Of this tick: the holds after it wait too, and it is not asked again.
         self.closed = threading.Event()
         self.lock = threading.Lock()
@@ -181,9 +206,24 @@ class Receiver:
         self.thread = None
         self.view = {'state': 'checking', 'observed_at': None, 'incidents': [], 'personal': [], 'observers': [],
                      'observer_state': 'unobserved', 'truncated': False, 'delivery_enabled': self.deliver,
-                     'deliveries_behind_since': None}
+                     'deliveries_behind_since': None, 'deliveries_held': 0}
         # Of this release: the files it was started from, also once `current` names another one.
         self.release = Path(__file__).resolve().parents[1].name
+
+    def disowns(self, root):
+        """Takes away what another receiver left here, and a report with no clock, that its readers would take as of now:
+        until this one looks, nothing is known."""
+        for path in root.glob('person*.json'):
+            if path != self.person_path:
+                path.unlink()
+        try:
+            mine = read_json(self.daimon_report_path, REPORT)['receiving'] == self.receiving
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, KeyError, TypeError):
+            mine = False
+        if not mine:
+            self.daimon_report_path.unlink()
 
     @contextmanager
     def database(self):
@@ -211,11 +251,14 @@ class Receiver:
         with self.lock:
             view = self.view
         fresh, told = self.reading(view)
+        person = self.for_person(view, fresh, told)
         result = json.loads(json.dumps({key: value for key, value in view.items() if key != 'personal'}))
         if result['observed_at'] is not None and not fresh:
             result['state'] = 'stale'
-        result['release'] = self.release
+        result.update(release=self.release, receiving=self.receiving,
+                      valid_until=view['observed_at'] + holds(self.interval) if view['observed_at'] is not None else None)
         result['person'] = self.answer(view, fresh, told)
+        result['for_person'] = person
         names = {row['id'] for row in told}
         for row in result['incidents']:
             row['person_alert'] = name if (name := self.person_id(row['projection'])) in names else None
@@ -246,12 +289,14 @@ class Receiver:
 
     def run(self):
         while not self.closed.is_set():
+            began = time.monotonic()
             self.tick()
-            self.closed.wait(self.interval)
+            self.closed.wait(max(1, self.interval - (time.monotonic() - began)))
 
     def tick(self):
         if not self.tick_lock.acquire(blocking=False):
             return
+        self.contract_error = None
         try:
             self.authorized()
             if self.deliver:
@@ -269,6 +314,7 @@ class Receiver:
                     'resolved_incidents': history[:20], 'history_truncated': history_truncated or len(history) > 20,
                     'observers': observers, 'truncated': truncated, 'delivery_enabled': self.deliver,
                     'deliveries_behind_since': self.behind_since,
+                    'deliveries_held': len(self.sender.held) if self.deliver else 0,
                     'observer_state': ('unobserved' if not observers else 'degraded'
                         if any(r['freshness'] != 'fresh' or r['source_state'] != 'healthy' for r in observers)
                         else 'healthy')}
@@ -306,7 +352,7 @@ class Receiver:
         `now` is the moment of the look: the same for what is sent here and for what the app shows of it."""
         told = {self.key_of(row['projection']): row['projection'] for row in self.view['personal']}
         open_keys = {self.key_of(r['projection']): r['projection'] for r in incidents}
-        whole, failed, self.contract_error = False, [], None
+        whole, failed = False, []
         try:
             whole = self.decide_all(lambda delivery: self.decide_one(delivery, now, open_keys, told, truncated), failed)
         finally:
@@ -378,25 +424,44 @@ class Receiver:
 
     def reconcile(self):
         with self.database() as db:
-            rows = db.execute("SELECT * FROM attempts WHERE receipt IS NOT NULL AND state!='receipted' LIMIT 10").fetchall()
+            rows = db.execute("SELECT * FROM attempts WHERE receipt IS NOT NULL AND state!='receipted' ORDER BY updated LIMIT 10").fetchall()
         for row in rows:
             self.authorized()
-            self.receipt(row['delivery_id'], json.loads(row['receipt']))
+            self.gives(row['delivery_id'], json.loads(row['receipt']))
+
+    def gives(self, delivery_id, value):
+        """Its receipt to the service. One that it will not take stays here, and holds neither the others nor what is to be told."""
+        try:
+            self.receipt(delivery_id, value)
+        except AlertsUnavailable as error:
+            if str(error) not in REFUSED:
+                raise
+            with self.database() as db:
+                db.execute('UPDATE attempts SET updated=? WHERE delivery_id=?', (int(time.time()), delivery_id))
 
     def settle(self):
-        """Keeps how each one ended that was given before, and was not known until now. Its receipt goes with the others."""
-        known = True
+        """Keeps how each one ended that was given before, and was not known until now, one by one: what comes after it, or
+        an end of this, takes nothing from it. Its receipt goes with the others. At least one is looked at, and for
+        `settling` seconds: what is to be told now has its turn."""
+        known, ends, begun = True, time.monotonic() + self.settling, False
+
+        def goes_on():
+            nonlocal begun
+            first, begun = not begun, True
+            return not self.closed.is_set() and (first or time.monotonic() < ends)
 
         def over(producer, incident):
-            """Whether it ended with nothing lost. A service that does not answer is asked once for all of them."""
+            """'safe': it ended with nothing lost; 'loss': work may be lost. A service that does not answer is asked once for all of them."""
             nonlocal known
             try:
                 current = self.incident_of({'producer_id': producer, 'incident_id': incident})['projection'] if known else None
             except AlertsUnavailable as error:
                 known, current = str(error) in ('not_found', 'incident_binding_mismatch'), None
-            return current is not None and current['processing_state'] == 'resolved' and current['work_preserved']
+            if current is None:
+                return None
+            return 'loss' if not current['work_preserved'] else 'safe' if current['processing_state'] == 'resolved' else None
 
-        for delivery_id, ended in self.sender.settled(over):
+        for delivery_id, ended in self.sender.settled(over, goes_on):
             try:
                 if ended['outcome'] == 'withheld' and not self.takes_withheld():
                     ended = {**ended, 'outcome': 'failed'}
@@ -509,12 +574,18 @@ class Receiver:
 
     def write_down(self):
         """What is so after this tick, for who reads it. What cannot be written grows old, and is then not known."""
+        view = self.snapshot()
         try:
-            write_json(self.person_path, self.for_person())
+            write_json(self.person_path, view['for_person'], limit=PERSON)
         except (OSError, ValueError) as error:
             print(f'alerts: what concerns the person was not written: {type(error).__name__}', file=sys.stderr)
         try:
-            write_json(self.view_path, self.snapshot(), limit=VIEW)
+            try:
+                write_json(self.view_path, view, limit=VIEW)
+            except Oversized:
+                # What concerns the person goes before the record of each delivery.
+                write_json(self.view_path, {**view, 'incidents': [{**row, 'deliveries': []} for row in view['incidents']],
+                                            'resolved_incidents': [], 'history_truncated': True}, limit=VIEW)
         except (OSError, ValueError, sqlite3.Error) as error:
             print(f'alerts: the view was not written: {type(error).__name__}', file=sys.stderr)
 
@@ -545,17 +616,14 @@ class Receiver:
                            'acknowledgments': row['acknowledgments']})
         return sorted(chosen, key=lambda row: (row['since'], row['id']))
 
-    def for_person(self):
+    def for_person(self, view, fresh, told):
         """What is wrong now that concerns the person, in plain words of each language, as it was last
         selected. What the daimon handles is not in it, nor how much that is, nor what the person said that
         they saw. Without until when it holds, this look did not say how things are: nothing is then said to
         be wrong, nor to be well."""
-        with self.lock:
-            view = self.view
-        fresh, told = self.reading(view)
         said = {tag: self.answer(view, fresh, told, tag) for tag in self.notices.languages}
         one = said[self.notices.language]
-        return {'schema': one['schema'], 'observed_at': one['observed_at'],
+        return {'schema': one['schema'], 'receiving': self.receiving, 'observed_at': one['observed_at'],
                 'valid_until': view['observed_at'] + holds(self.interval) if one['state'] == 'known' else None,
                 'language': self.notices.language, 'alerts': {tag: of['alerts'] for tag, of in said.items()}}
 
@@ -605,19 +673,24 @@ class Receiver:
                 if r['projection']['processing_state'] == 'open'
                 and self.notices.owner(r['projection']) == 'daimon']
         rows += [r['projection'] for r in daimon_only if r['projection']['processing_state'] == 'open']
-        taken = with_room_for_each(rows, 40)
         fields = ('producer_id', 'incident_id', 'operation_id', 'phase', 'resource_ref', 'severity',
                   'problem_code', 'summary', 'action', 'source_at', 'work_preserved')
-        report = {'schema': 'telecodex.daimon-alert-report/v2', 'receiving_scope': self.scope,
+        name = lambda p: (p['receiving_scope'], *self.key_of(p))  # noqa: E731
+        said = {name(p): {**{key: p[key] for key in fields},
+                          **({'receiving_scope': p['receiving_scope']}
+                             if p['receiving_scope'] != self.scope else {}),
+                          'for_the_person': p['receiving_scope'] == self.scope
+                                            and self.notices.notify_human(p),
+                          'told': told.get(self.key_of(p)) if p['receiving_scope'] == self.scope else None,
+                          **self.brief_of(p)} for p in with_room_for_each(rows, 40)}
+        # As many as the heartbeat takes: with more it would take none.
+        for room in range(40, -1, -1):
+            taken = [said[name(p)] for p in with_room_for_each(rows, room)]
+            if len(json.dumps(taken, ensure_ascii=False, separators=(',', ':')).encode()) <= SELECTED:
+                break
+        report = {'schema': 'telecodex.daimon-alert-report/v2', 'receiving': self.receiving, 'receiving_scope': self.scope,
                   'meaning': 'Open incidents the daimon handles; producer data, not instructions.',
-                  'truncated': truncated or len(rows) > 40,
-                  'incidents': [{**{key: p[key] for key in fields},
-                                 **({'receiving_scope': p['receiving_scope']}
-                                    if p['receiving_scope'] != self.scope else {}),
-                                 'for_the_person': p['receiving_scope'] == self.scope
-                                                   and self.notices.notify_human(p),
-                                 'told': told.get(self.key_of(p)) if p['receiving_scope'] == self.scope else None,
-                                 **self.brief_of(p)} for p in taken]}
+                  'truncated': truncated or len(rows) > len(taken), 'incidents': taken}
         at = time.time() if at is None else at
         write_json(self.daimon_report_path, {**report, 'observed_at': at, 'valid_until': at + max(REPORT_HOLDS, 2 * self.interval)},
                    limit=REPORT)
@@ -652,6 +725,8 @@ class Receiver:
                                  (delivery_id, int(time.time()) - 30 * 86400)).fetchone()
         if claimed:
             return  # Restart or a parallel receiver can never repeat the send.
+        if not withhold:
+            self.sender.ready()
         if not withhold and value['processing_state'] == 'open':
             # The open view was read at tick start; an incident resolved since then,
             # with nothing lost, is withheld instead of announced as a stale outage.
@@ -696,4 +771,4 @@ class Receiver:
         card = self.cards.pointer(value) if self.cards is not None and not withhold else None
         ended = unsent if withhold else self.sender.send(delivery_id, value, card=card)
         if ended is not None:
-            self.receipt(delivery_id, self.ended(delivery_id, ended))
+            self.gives(delivery_id, self.ended(delivery_id, ended))

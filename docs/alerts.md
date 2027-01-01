@@ -16,14 +16,28 @@ availability and tells each one what is theirs.
 
 It reads the service and its own settings, no store of conversations, and leaves what
 it found in `state_dir/alerts/`, private to the being, each file with when it was looked
-at and until when it holds. **Old means unknown for every reader**, so one that died is
-seen by what it stopped writing:
+at, until when it holds and whose it is. **Old means unknown for every reader**, so one that
+died is seen by what it stopped writing:
 
 | File | Who reads it | It holds |
 | --- | --- | --- |
-| `person.json` | the door of the apps (`alert.list`) and the old web: what concerns the person, in the words of each language | two looks, at least 30 s; not at all after a look that failed |
+| `person-RECEIVING.json` | the door of the apps (`alert.list`) and the old web: what concerns the person, in the words of each language | two looks, at least 30 s; not at all after a look that failed |
 | `daimon-report.json` | the heartbeat of the daimon | two looks, at least 300 s |
 | `view.json` | `--state`, and the technical record of the old web | two looks, at least 30 s |
+
+`RECEIVING` names whose they are without saying it: another scope, person, service or
+credential has another. It is in each file too, and each reader looks for its own: what
+another receiver wrote is not known. As it starts, who watches takes away what is of another
+one, and a report with no clock, as the web left it: until the first look there is none.
+`--state` says the name of the file for the person (`person_file`), which the door takes in
+its settings; it changes when any of those does.
+
+None is written longer than its readers take: 1 MiB for the person, and of the daimon's
+report as many incidents as fit in what the heartbeat selects (64 KiB), `truncated` if not all.
+A view that is too long leaves the record of each delivery out.
+
+The page of the old web is told that there was another look when `view.json` is replaced; a
+device, only when what concerns the person changed.
 
 A Questbook card is a task of its person and has no clock: how the cards are is in `view.json`.
 
@@ -39,9 +53,9 @@ where it is and its binding is the same, so nothing is told twice. `launcher_ori
 
 In each home, in this order, by its release:
 
-1. The sign in the button of Telegram ends with the web: with the web as it was,
-   `python -B -m dashboard.operator --config FILE publish-menu` leaves the button plain, and
-   `inspect-menu` shows it.
+1. The sign in the button of Telegram ends with the web: with the web as it was or with this
+   one, `python -B -m dashboard.operator --config FILE publish-menu` leaves the button plain, and
+   `inspect-menu` shows it. `restore-menu` puts back the one that was there.
 2. In one change, the web that has no receiver goes in and this unit starts. The other way
    back is the same change: this unit stops first. Never two at a time; if they were, the
    journal still lets each notice go once.
@@ -62,12 +76,30 @@ An alert may be that this entry is down, so there is one exception, and it stays
   `notice-withdraw`, and only when that says `withdrawn` is it told by the bot. What the
   entry took is never told by the bot, also if the entry ended with it: it is not known
   until the entry is back, and after a day it stays so.
-- **Once.** What may have arrived is not sent again. Telegram that asks to wait is asked
-  once more after that time.
+- **Once.** What may have arrived is not sent again, and only what Telegram says that it put
+  in this Topic, with its number, is told. Telegram that asks to wait is asked once more after
+  that time. The limit that the entries share is waited for, and is no try. Where nobody answers
+  for the bot, nothing was asked of Telegram: it is asked three times more, after one, two and
+  four minutes. Anything else is final.
+- **Where it was first given, and nowhere else.** The store, the conversation, the bot, its
+  address and its credential (as a digest) are kept with each one. With others in the settings
+  it is held: it is told in no other place, goes on if they come back, and is counted in
+  `deliveries_held`. What is new goes by the new ones. To change them, wait until none is given
+  (`deliveries_held` 0 and no `not_known` of today), or accept that those end as not known.
+- **Only to the person.** The conversation is of the person alone, the bot is that of `bot_id`,
+  and where the flag store names the conversation of the being (`receives`) it is that one. Before
+  one is claimed this is asked; if it is not so nothing is claimed.
+- **For a day.** After that nothing more is given, taken back or sent, and what is known of it is
+  its end.
 - **Its text says so** (`last_resort` in the lexicon).
-- **What ended is not told late.** At each look, one that the entry did not take, or that
-  Telegram asked to wait for, is withheld (`already_resolved`) if its incident ended with
-  nothing lost. With the service of Alerts down that is not known, and it goes on.
+- **What ended is not told late.** Before one that nobody took is given again, and before each
+  asking of the bot for one that surely was not sent, its incident is read. If it ended with
+  nothing lost, it is taken back and withheld (`already_resolved`). If work may be lost by then,
+  it is taken back and given again with the words for that, under its name and `-loss`: nobody is
+  told that nothing was lost when it is not known. With the service of Alerts down neither is
+  known, and it goes on.
+- **They take turns.** How those of before went is looked at for ten seconds in each look, one at
+  least, the longest not looked at first, and each end is kept as it is known.
 - **Its limit:** if what fails is the way from the entry to Telegram, the entry took the
   notice and keeps it until that way is back. The bot does not tell it: it would be told
   twice. The apps show it meanwhile.
@@ -284,6 +316,10 @@ Persist the safe outcome before returning it to the service. Lost
 receipt replies are reconciled from that journal, without another send. A crash
 between sending and recording its reply stays uncertain. Preserve those records
 for explicit reconciliation; no automatic replay or paid recovery is provided.
+A cut between the claim and what is given leaves the same `uncertain`, and nobody was told: in
+the journal it has no row in `given` and no receipt (`claim_unconfirmed`), so that is what to look
+at first, and the apps show the incident while it is open. A receipt that the service refuses for
+good (`REFUSED` in `alerts/receiver.py`) stays in the journal and holds nothing else.
 Uncertain/failed local outcomes remain visible even after the service is readable
 again. Terminal service-confirmed journal entries may expire after 30 days;
 unconfirmed entries are retained and a 10,000-entry admission cap fails visibly.

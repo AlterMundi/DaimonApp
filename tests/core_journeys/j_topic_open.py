@@ -97,9 +97,8 @@ import j_rewrite_entry as rw
 from j_rewrite_entry import ADAPTER, ENTRY, FLAG, Rig, cli, report, wait
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO / 'dashboard'))
-sys.path[:0] = [str(REPO / 'scripts/topic'), str(REPO / 'scripts'), str(REPO / 'tests')]
-from alerts_contract import validate  # noqa: E402
+sys.path[:0] = [str(REPO), str(REPO / 'scripts/topic'), str(REPO / 'scripts'), str(REPO / 'tests')]
+from alerts.contract import validate  # noqa: E402
 import host_entry  # noqa: E402
 import v1_acceptance  # noqa: E402
 from owed import owed  # noqa: E402

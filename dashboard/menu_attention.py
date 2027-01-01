@@ -2,11 +2,16 @@
 SYMBOLS = {'clear':'', 'info':'🔵', 'warning':'🟠', 'error':'🔴', 'unknown':'⚪'}
 
 
+def concern(view):
+    """What concerns the person now. Of a look that is old or failed it is not known: what it says is of before."""
+    return [row['projection'] for row in view.get('incidents', []) if row.get('person_alert')] if view.get('state') == 'available' else []
+
+
 def attention(view):
     """Of what concerns the person, which the receiver marked (`person_alert`): what the daimon handles
     has no symbol and no count here."""
     ranks = {'info': 1, 'warning': 2, 'error': 3, 'critical': 3}
-    pending = [row['projection'] for row in view.get('incidents', []) if row.get('person_alert')]
+    pending = concern(view)
     rank = max((ranks.get(p['severity'], 0) for p in pending), default=0)
     # What is known to be wrong is said first; whether the observer is well is for when nothing is.
     if rank:
@@ -26,7 +31,7 @@ def attention_projection(view, notices=None):
         from alerts.notice import load
         notices = load()
     level = attention(view)
-    pending = [r['projection'] for r in view.get('incidents', []) if r.get('person_alert')]
+    pending = concern(view)
     ranks = {'critical':4, 'error':3, 'warning':2, 'info':1}
     pending.sort(key=lambda p: ranks.get(p['severity'], 0), reverse=True)
     return {'schema':'telecodex.alert-attention/v1', 'level':level, 'symbol':SYMBOLS[level],

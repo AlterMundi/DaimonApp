@@ -23,8 +23,11 @@ def send(ask, relay=False):
     that cannot know: it may have arrived, and nobody sends it again. Only what surely was not sent, or was refused, is `False`. `relay`: it goes by the
     relay of an entry, and not to Telegram itself, which has no such word."""
     try:
-        with urllib.request.urlopen(ask, timeout=20):
-            return True, 200, b''
+        with urllib.request.urlopen(ask, timeout=20) as answer:
+            try:
+                return True, 200, answer.read(65537)
+            except (OSError, http.client.HTTPException):
+                return True, 200, b''
     except urllib.error.HTTPError as e:
         try:
             body = e.read()
@@ -37,14 +40,27 @@ def send(ask, relay=False):
         return None, None, b''
 
 
-def say(api, token, key, text, flagged, bot='telegram', leaves=lambda: None):
-    """(how it ended, seconds until it may be tried again) of this text in the Topic `key`, by the bot that `token` is of. It ends 'said', 'gone' (no such
-    Topic any more) or 'unknown': it may have arrived, so it is never sent again, nor counted as said. With none it was not said: seconds when it is only
-    not now, None when Telegram refused it. `flagged` asks the flag store, and `leaves` is called right before it is sent."""
+def message_of(body, chat, thread):
+    """The number of the message that Telegram says it put in this Topic. None: this is not that answer."""
+    try:
+        said = json.loads(body)
+        message = said['result']
+        number = message['message_id']
+        there = said['ok'] is True and message['chat']['id'] == chat and message.get('message_thread_id', thread) == thread
+        return number if there and type(number) is int and number > 0 else None
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return None
+
+
+def attempt(api, token, key, text, flagged, bot='telegram', leaves=lambda: None):
+    """(what came of asking once for this text in the Topic `key`, seconds until it may be asked again, the answer):
+    'held': not asked, the limit of the bot holds every entry; 'limited': Telegram asks to wait; 'unreached': nobody took it;
+    'sent'; 'unknown': it may have arrived; 'gone': no such Topic any more; 'refused'. Only the first three have seconds.
+    `flagged` asks the flag store, and `leaves` is called right before it is sent."""
     chat, thread = map(int, key.split(':'))
     # The writes of the bot are counted together, and a limit of Telegram holds every entry.
     if until := flagged('bot-write', bot):
-        return None, max(1, until / 1000 - time.time())
+        return 'held', max(1, until / 1000 - time.time()), b''
     ask = urllib.request.Request(f'{api}/bot{token}/sendMessage', method='POST',
                                  data=json.dumps({'chat_id': chat, 'message_thread_id': thread, 'text': text}).encode(),
                                  headers={'Content-Type': 'application/json'})
@@ -56,7 +72,17 @@ def say(api, token, key, text, flagged, bot='telegram', leaves=lambda: None):
         except (ValueError, KeyError, TypeError):
             seconds = 60
         flagged('bot-limited', bot, seconds)
-        return None, seconds
+        return 'limited', seconds, body
     if sent is not False:
-        return 'said' if sent else 'unknown', None
-    return (None, 60) if code is None else ('gone' if code == 400 and b'thread not found' in body else None, None)
+        return 'sent' if sent else 'unknown', None, body
+    if code is None:
+        return 'unreached', 60, body
+    return 'gone' if code == 400 and b'thread not found' in body else 'refused', None, body
+
+
+def say(api, token, key, text, flagged, bot='telegram', leaves=lambda: None):
+    """(how it ended, seconds until it may be tried again) of this text in the Topic `key`, by the bot that `token` is of. It ends 'said', 'gone' (no such
+    Topic any more) or 'unknown': it may have arrived, so it is never sent again, nor counted as said. With none it was not said: seconds when it is only
+    not now, None when Telegram refused it."""
+    what, seconds, _ = attempt(api, token, key, text, flagged, bot, leaves)
+    return {'sent': 'said', 'unknown': 'unknown', 'gone': 'gone'}.get(what), seconds

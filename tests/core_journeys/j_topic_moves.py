@@ -1046,7 +1046,7 @@ def gateway_alerts(x):
     """The Gateway's own alerts, as its service takes them: (its configuration, those of Topics that do not open, the file)."""
     took, adapter = x.root / 'gateway-alerts.jsonl', x.root / 'gateway_alerts.py'
     # The service's own check of what it is given: one that it refuses, retained before, does not hold the ones behind it.
-    adapter.write_text(f'import json, sys\nsys.path.append({str(REPO / "dashboard")!r})\nfrom alerts_contract import validate\np = json.loads(sys.stdin.read())\n'
+    adapter.write_text(f'import json, sys\nsys.path.append({str(REPO)!r})\nfrom alerts.contract import validate\np = json.loads(sys.stdin.read())\n'
                        'try:\n    validate(p, "IncidentInput")\nexcept Exception:\n    open(sys.argv[1] + ".refused", "a").write(p["incident_id"] + "\\n")\n    sys.exit(1)\n'
                        'open(sys.argv[1], "a").write(json.dumps(p) + "\\n")\n'
                        'print(json.dumps({"schema": "daimon-alerts/v1", **{k: p[k] for k in ("producer_id", "incident_id", "revision")}, "accepted_at": 1, "idempotent": False}))\n')

@@ -6,7 +6,7 @@ fn one(title: &str) -> serde_json::Value {
 }
 
 fn written() -> serde_json::Value {
-    json!({"observed_at": 100.0, "valid_until": 130.0, "language": "en",
+    json!({"receiving": "a1", "observed_at": 100.0, "valid_until": 130.0, "language": "en",
         "alerts": {"es": [one("Anda mal")], "en": [one("It is wrong")]}})
 }
 
@@ -44,8 +44,29 @@ fn what_is_old_or_not_there_is_not_known() {
         assert_eq!((said.observed_at, said.alerts.len()), (Some(100.0), 0));
     }
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("a.json");
+    let path = dir.path().join("person-a1.json");
     assert_eq!(wrong(&path, None).state, "unknown");
     std::fs::write(&path, "{").unwrap();
     assert_eq!(wrong(&path, None).state, "unknown");
+}
+
+#[test]
+fn what_another_receiver_wrote_is_not_known() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut now = written();
+    now["valid_until"] = json!(9e12);
+    let at = |name: &str, of: serde_json::Value| {
+        let (path, mut it) = (dir.path().join(name), now.clone());
+        it["receiving"] = of;
+        std::fs::write(&path, it.to_string()).unwrap();
+        wrong(&path, None).state
+    };
+    assert_eq!(at("person-a1.json", json!("a1")), "known");
+    for (name, of) in [
+        ("person-a1.json", json!("b2")),
+        ("person-a1.json", json!(null)),
+        ("person.json", json!("a1")),
+    ] {
+        assert_eq!(at(name, of), "unknown");
+    }
 }

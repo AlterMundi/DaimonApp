@@ -510,13 +510,20 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         device = bool(request.headers.getlist('authorization'))
         alert_reads = dict(session).get('scope') is None or dict(session).get('alerts_access') is True
         subscriptions = {'conversation': app.state.native_history.subscribe}
+        watched = getattr(alerts, 'watched', None) if alert_reads else None
         async def stream():
-            checked, commits, newest = time.monotonic(), None, None
+            checked, commits, newest, heard = time.monotonic(), None, None, None
             look = provider.stream_look() if hasattr(provider, 'stream_look') else None
             try:
-                async for changed in changes(paths, subscriptions=subscriptions):
+                async for changed in changes(paths, subscriptions=subscriptions, watched={'alerts': watched} if watched else None):
                     if await request.is_disconnected():
                         break
+                    if device and 'alerts' in changed:
+                        # Each look of the receiver is told to a page. A phone would wake, and read again, every few seconds.
+                        now = await run_in_threadpool(alerts.heard)
+                        if now == heard:
+                            changed.discard('alerts')
+                        heard = now
                     if look:
                         # Only a notice that names the stream has something of it
                         # to follow. A commit can show after the notice of its
