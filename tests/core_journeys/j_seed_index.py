@@ -2,15 +2,15 @@
 """The one pass that gives the new engine the history of the old store (scripts/topic/seed_being_index.py, #1787), beside the production entry: the real
 programs, with the reference adapter and a fake Bot API, and an old store with the real tables. Deleted together with the pass.
 
-S1. an entry opens a core with what the pass moved there: it begins no turn and sends nothing by it, has it in its record, and serves as before. What was
-    sent over Matrix is there under its own name, and the index that it goes on writing has every row of the old store.
-S2. another entry serves meanwhile, and writes the same store, its core and the index: the pass leaves its core alone, says so and ends with 3. Nothing that
+S1. an entry opens a core with what the pass moved there: to it all is as it was, it begins no turn and sends nothing by it, and serves as before. The door of the
+    apps reads every row of the old store, those of before and those that the entry goes on writing.
+S2. another entry serves meanwhile, and writes the same store, its core and the index: the pass leaves that conversation alone, says so and ends with 3. Nothing that
     the entry wrote is lost or changed, and when it is closed another run does the rest.
 S3. (only with the earlier release's programs) the earlier entry, with its own adapter, opens a core with every kind of document that the pass moves: it begins
-    no turn, sends nothing by it and serves. This release goes on after it, and each of those documents is as the pass wrote it.
+    no turn, sends nothing by it, sees none of it and serves. This release goes on after it, and each of those documents is as the pass wrote it.
 
 usage: j_seed_index.py <daimon-entry> <daimon-reference-adapter> [<earlier programs>]
-(daimon-engine-flag and daimon-stream are taken from beside daimon-entry)
+(daimon-engine-flag, daimon-reception and daimon-stream are taken from beside daimon-entry)
 """
 import json
 import os
@@ -80,8 +80,8 @@ class Being:
     def command(self, action='apply'):
         return [sys.executable, '-B', str(REPO / 'scripts/topic/seed_being_index.py'), action, str(self.old), '--state', str(self.at), '--bin', str(BIN)]
 
-    def seeds(self, **how):
-        return subprocess.Popen(self.command(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env={**os.environ, 'PATH': f'{self.at}/bin:{os.environ["PATH"]}'}, **how)
+    def seeds(self, action='apply', **how):
+        return subprocess.Popen(self.command(action), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env={**os.environ, 'PATH': f'{self.at}/bin:{os.environ["PATH"]}'}, **how)
 
     def ended(self, p):
         out, why = p.communicate(timeout=60)
@@ -127,12 +127,26 @@ def answers(x, n):
     kept(x)  # killed before that, it would tell the person that it does not know whether it arrived
 
 
+def past(x):
+    """What the pass put in its core."""
+    with closing(sqlite3.connect(x.root / 'entry/core.sqlite')) as db:
+        return dict(db.execute("SELECT id, body FROM docs WHERE kind IN ('past_original', 'past_delivery')"))
+
+
+def whole(b):
+    """Every row of the old store is read by the door as it is there."""
+    code, said = b.ended(b.seeds('check'))
+    got = said['compared']
+    assert code == 0 and got['rows'] == got['in the index'] + got.get('waits', 0) > 0, said
+
+
 def opens_with_it():
     with Being() as b:
         answers(b.x, 1)
         wait('the index has what was said', lambda: b.index.exists() and b.whole())
         b.history(1)
         b.history(2)
+        seen = record(b.x)
         stops(b.x)
         stops(b.y)
         code, said = b.ended(b.seeds())
@@ -141,22 +155,19 @@ def opens_with_it():
         assert before, b.rows()
         n = len(b.x.bot.sent)
         b.x.start()
-        deliveries, originals = record(b.x)
-        echo = deliveries[f'm-1{SENT[1:]}']
-        assert echo['state']['state'] == 'published' and echo['text'] == 'an old echo 1', echo
-        assert deliveries['d-moved-turns-1-reply']['text'] == 'an old answer 1', deliveries
-        assert originals['o-moved-conversation_inputs-h1-original']['text'] == 'an old ask 1', originals
-        assert not any('2' in d['text'] for d in deliveries.values()), 'of the other conversation'
+        assert record(b.x) == seen, 'to the core all is as it was'
+        assert set(past(b.x)) == {f'm-1{SENT[1:]}', 'd-moved-turns-1-reply', 'o-moved-conversation_inputs-h1-original'}, past(b.x).keys()
         answers(b.x, 2)
         assert [m.get('text') for m in b.x.bot.sent[n:]] == [b.x.texts('Answer 2')[-1]], b.x.bot.sent[n:]
         turns = b.x.observe()['turns']
         assert len(turns) == 2, turns
         wait('the index has what came later', lambda: b.whole() and len(b.whole()) > len(before))
+        whole(b)
         # The same pass again, with the entry closed and with it open, has nothing to do.
         stops(b.x)
         for again in (b.x.start, lambda: None):
             code, said = b.ended(b.seeds())
-            assert (code, said['total']['moved'], said['total']['differs'], said['conversations']) == (0, 0, 0, {'there': 2}), said
+            assert (code, said['total']['moved'], said['total']['sown'], said['conversations']) == (0, 0, 0, {'there': 2}), said
             again()
 
 
@@ -177,20 +188,20 @@ def while_another_serves():
         for code, said in runs:
             assert code == 3 and any(t == f'{b.y.key}: not written, another has its lock' for t in said['troubles']), said['troubles']
         assert runs[0][1]['cores'][b.x.key]['moved'] == 3 and not runs[1][1]['cores'][b.x.key]['moved'], runs
-        deliveries, originals = record(b.y)
-        assert not any('-moved-' in id or id.startswith('m-') for id in {**deliveries, **originals}), 'its core was written'
+        assert not past(b.y), 'its core was written'
         stops(b.y)
         old, new, _ = b.rows()
         assert sum(row[1] == 'core_deliveries' for row in new) >= n - 1, 'the entry did not write meanwhile'
         left = {row[1:] for row in set(old) - set(new)}
-        assert left == {('conversation_inputs', 'h2', 'original'), ('turns', '2', 'reply')}, left  # the entry wrote the row of what was sent, which names no document yet
+        assert left == {('conversation_inputs', 'h2', 'original'), ('turns', '2', 'reply'), ('turns', '2:completed', 'status')}, left  # the entry wrote the row of what was sent, which names no document yet
         code, said = b.ended(b.seeds())
-        assert (code, said['cores'][b.y.key]['moved'], said['total']['differs']) == (0, 3, 0), said
+        assert (code, said['cores'][b.y.key]['moved'], said['total']['waits']) == (0, 3, 0), said
         assert b.whole(), b.rows()
+        whole(b)
         b.y.start()
         deliveries, _ = record(b.y)
         assert sum(f'Answer {i}' == d['text'] for i in range(1, n + 1) for d in deliveries.values()) == n, 'each answer is there once'
-        assert f'm-2{SENT[1:]}' in deliveries and 'd-moved-turns-2-reply' in deliveries, deliveries.keys()
+        assert f'm-2{SENT[1:]}' in past(b.y) and not set(past(b.y)) & set(deliveries), deliveries.keys()
         _, new, documents = b.rows()
         assert [documents.get(row[0]) for row in new if row[2].endswith(SENT[1:])] == [f'm-{i}{SENT[1:]}' for i in (1, 2)], 'the entry left no place, and the pass filled it'
         assert len(set(documents.values())) == len(documents), 'two rows share a document'
@@ -214,10 +225,7 @@ def with_the_earlier():
         code, said = b.ended(b.seeds())
         assert (code, said['total']['moved']) == (0, 10), said
 
-        def moved():
-            with closing(sqlite3.connect(b.x.root / 'entry/core.sqlite')) as db:
-                return dict(db.execute("SELECT id, body FROM docs WHERE kind IN ('original','delivery') AND (id LIKE '%-moved-%' OR id LIKE 'm-%')"))
-        before, config = moved(), b.x.root / 'entry.json'
+        before, config = past(b.x), b.x.root / 'entry.json'
         assert len(before) == 10, before.keys()
         ours = config.read_text()
         theirs = json.loads(ours)
@@ -228,15 +236,15 @@ def with_the_earlier():
             b.x.start(program)
             assert pathlib.Path(f'/proc/{b.x.entry.pid}/exe').resolve() == pathlib.Path(program or BIN / 'daimon-entry').resolve()
             deliveries, originals = record(b.x)
-            assert set(before) <= {*deliveries, *originals}, set(before) - {*deliveries, *originals}
+            assert not set(before) & {*deliveries, *originals}, set(before) & {*deliveries, *originals}
             answers(b.x, n)
             # What it began or sent by itself would be before this answer.
             assert [m.get('text') for m in b.x.bot.sent[sent:]] == [b.x.texts(f'Answer {n}')[-1]], b.x.bot.sent[sent:]
             assert len(b.x.observe()['turns']) == n, b.x.observe()['turns']
             stops(b.x)
-            assert moved() == before, [id for id in before if moved().get(id) != before[id]]
+            assert past(b.x) == before, [id for id in before if past(b.x).get(id) != before[id]]
         code, said = b.ended(b.seeds())
-        assert (code, said['total']['moved'], said['total']['differs'], said['total']['waits']) == (0, 0, 0, 0), said['total']
+        assert (code, said['total']['moved'], said['total']['waits']) == (0, 0, 0), said['total']
 
 
 if __name__ == '__main__':
