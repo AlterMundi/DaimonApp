@@ -30,7 +30,7 @@ Nothing of this needs root but the address, which is in the proxy.
    conversation (its `dir`), `reception.json`: `{"unit": "daimon-reception.service"}`, and
    in the general one `{"unit": "daimon-reception.service", "general": true}`. It is read at
    each submission, so no entry is started again. Without the file nobody gives anything.
-   An earlier release does not read it.
+   An earlier release does not read it. A Topic that opens by itself gets it from its model.
 4. **Conversations that sleep.** Each entry tells the index its own when it starts. Those
    that have not started since are told once, by who has the list:
    `daimon-stream knows INDEX PERSON`, a JSON object on each line: `id`, `session`, `store`,
