@@ -2061,7 +2061,7 @@ fn what_the_person_wrote_in_the_app_is_in_its_stream() {
             .all(|r| r.source != "core_originals")
     );
     // By its own door: no Gateway shows it, on Telegram too.
-    obs.originals = vec![asked("100", Surface::Web, "web:in-1")];
+    obs.originals = vec![asked("100", Surface::Web, "door:in-1")];
     obs.originals[0].answers_at.message = Some("door:in-1".into());
     let mine = seen(&obs, "100", false);
     assert_eq!(kinds(&mine), kinds(&seen(&obs, "100", true)));

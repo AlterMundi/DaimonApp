@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use daimon_core::files::digest_of;
 use daimon_core::model::{Attachment, Audience, Delivery, Original, Turn};
+use daimon_engine_flag::identity;
 use daimon_stream::{Conversation, Words, words};
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, params};
 use serde::de::DeserializeOwned;
@@ -133,9 +134,11 @@ impl Cores {
         serde_json::from_str(&body).map_err(|e| Lacks::Now(format!("{kind} {id}: {e}")))
     }
 
-    /// What came to a conversation with this identity, as its core has it now.
-    /// None: it is not there, which a core that cannot be read does not say.
-    pub fn original(&mut self, of: &Conversation, dedup: &str) -> Result<Option<Original>, String> {
+    /// What a door gave to a conversation under this id of an app, as its core has it
+    /// now. None: it is not there, which a core that cannot be read does not say. An
+    /// earlier release that took it gave it the name of those of the Gateway: where
+    /// its answer goes says that it is of a door.
+    pub fn original(&mut self, of: &Conversation, id: &str) -> Result<Option<Original>, String> {
         let there = of.store.try_exists().map_err(|e| e.to_string())?;
         if !there {
             return Ok(None); // nothing was said in it yet
@@ -143,32 +146,16 @@ impl Cores {
         let find = |conn: &Connection| {
             conn.prepare_cached(
                 "SELECT body FROM docs WHERE kind IN ('original','project_original')
-                   AND json_extract(body,'$.dedup')=?1 ORDER BY kind='original' DESC LIMIT 1",
+                   AND json_extract(body,'$.return_address.message')=?1
+                   AND json_extract(body,'$.dedup') IN (?1,?2) ORDER BY kind='original' DESC LIMIT 1",
             )?
-            .query_row([dedup], |r| r.get::<_, String>(0))
+            .query_row([identity(id), format!("web:{id}")], |r| r.get::<_, String>(0))
             .optional()
         };
         let conn = self.store(&of.store).map_err(|e| format!("{e:?}"))?;
         let body = find(conn).map_err(|e| format!("{}: {e}", of.id))?;
         let read = |b: String| serde_json::from_str(&b).map_err(|e| format!("{}: {e}", of.id));
         body.map(read).transpose()
-    }
-
-    /// Whether anything that came to a conversation names this identity of an app, as
-    /// what it is or as what it answers.
-    pub fn names(&mut self, of: &Conversation, id: &str) -> Result<bool, String> {
-        if !of.store.try_exists().map_err(|e| e.to_string())? {
-            return Ok(false); // nothing was said in it yet
-        }
-        let conn = self.store(&of.store).map_err(|e| format!("{e:?}"))?;
-        let find = || {
-            conn.prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM docs
-                   WHERE kind IN ('original','project_original') AND instr(body,?1)>0)",
-            )?
-            .query_row([id], |r| r.get(0))
-        };
-        find().map_err(|e| format!("{}: {e}", of.id))
     }
 
     /// The turn that an attempt was made for.

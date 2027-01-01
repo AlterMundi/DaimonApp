@@ -356,12 +356,11 @@ fn what_a_person_types_goes_where_it_says_as_the_gateway_has_it() {
                 }
             }
         };
-        // the general one has this as its text, and its entry reads it
-        if !is.starts_with("/goal") {
-            assert_eq!(row["as"], is, "{row}");
-        }
+        // The Gateway gives some of them to the general one as its text.
+        let wants = row.get("door").unwrap_or(&row["as"]);
+        assert_eq!(*wants, is, "{row}");
         // an order is told without the name of who it is for
-        if row["as"] != "words" {
+        if *wants != "words" {
             let first = said.as_str().unwrap().chars().next();
             assert!(first != Some('#'), "{row}: {said}");
         }
@@ -418,76 +417,103 @@ fn a_name_that_cannot_be_looked_for_is_of_nobody() {
     }
 }
 
-/// Said again it is where it went, whatever it would choose now, and nothing is
-/// asked of anybody. Another thing with its identity is not.
+/// Said again it is where it went, and nothing of now is looked at: not the name that
+/// its words say, nor the one that they chose, nor which one is the general. Another
+/// thing with its identity is not.
 #[test]
 fn one_that_was_given_is_there_when_it_comes_again() {
-    use daimon_engine_flag::{Giving, Way};
-    let of = Typed::new();
-    let row = json!({"text": "#Bee hola"});
-    let first = of.asks(&row, &phone()).unwrap();
-    assert!(!first.again);
-    let said = &first.says["submit"];
-    let gave = Gave {
-        person: "100",
-        to: "100:8",
-        chosen: false,
-        text: "hola",
-        typed: said["typed"].as_str(),
-        recording: None,
-        files: &[],
-    };
-    let (dedup, item) = (format!("web:{ID}"), json!({"text": "hola", "author": 100}));
-    let it = Giving {
-        dedup: &dedup,
-        gave,
-        way: Way::Words,
-        item: &item,
-        refused: None,
-    };
-    let mut flag = FlagStore::open(&of.store).unwrap();
-    flag.give(it, 1).unwrap();
-    flag.register_conversation(&ConversationKey::new("100:8"), "Moved", 2)
-        .unwrap();
-    let again = of.asks(&row, &phone()).unwrap();
-    assert!(again.again && again.to() == "100:8");
-    assert_eq!(give(&again), Ok(()));
-    let other = of.asks(&json!({"text": "#Bee adios"}), &phone());
-    assert!(matches!(other, Err(Not::Given(_))), "{other:?}");
+    use daimon_engine_flag::{Giving, Way, identity};
+    for row in [
+        json!({"text": "#Bee hola"}),
+        json!({"text": "hola", "chosen": "8"}),
+    ] {
+        let mut of = Typed::new();
+        let first = of.asks(&row, &phone()).unwrap();
+        assert!(!first.again);
+        let said = &first.says["submit"];
+        let gave = Gave {
+            person: "100",
+            to: said["to"].as_str().unwrap(),
+            chosen: said["chosen"].as_str(),
+            text: "hola",
+            typed: said["typed"].as_str(),
+            recording: None,
+            files: &[],
+        };
+        let (dedup, item) = (identity(ID), json!({"text": "hola", "author": 100}));
+        let it = Giving {
+            dedup: &dedup,
+            gave,
+            way: Way::Words,
+            item: &item,
+            refused: None,
+        };
+        let mut flag = FlagStore::open(&of.store).unwrap();
+        flag.give(it, 1).unwrap();
+        flag.register_conversation(&ConversationKey::new("100:8"), "Moved", 2)
+            .unwrap();
+        let again = |of: &Typed| {
+            let again = of.asks(&row, &phone()).unwrap();
+            assert!(again.again && again.to() == "100:8", "{row}");
+            assert_eq!(give(&again), Ok(()));
+        };
+        again(&of);
+        let mut other = row.clone();
+        other["text"] = json!(row["text"].as_str().unwrap().replace("hola", "adios"));
+        let other = of.asks(&other, &phone());
+        assert!(matches!(other, Err(Not::Given(_))), "{other:?}");
+        let elsewhere = of.asks(&json!({"text": "hola", "chosen": "9"}), &phone());
+        assert!(matches!(elsewhere, Err(Not::Given(_))), "{elsewhere:?}");
+        // the journal forgot it
+        let raw = rusqlite::Connection::open(&of.store).unwrap();
+        raw.execute("DELETE FROM journal", []).unwrap();
+        again(&of);
+        // that Topic is of another conversation now
+        for c in of.all.iter_mut().filter(|c| c.id == "100:8") {
+            c.id = "100:88".into();
+        }
+        if row["chosen"].is_null() {
+            again(&of);
+        } else {
+            let mut it = original(json!({}));
+            it.binding = binding(&of.config);
+            it.text = "hola".into();
+            it.more
+                .insert("reply".into(), json!(destination(&known("100:8"))));
+            let device = phone();
+            let it = message(&of.config, &of.store, &of.all, &device, &it, None, 0).unwrap();
+            assert!(it.again && it.to() == "100:8");
+        }
+    }
 }
 
-/// What came by another way may be this one: it is not told as arrived, nor as
-/// refused, and it is not given. Its row says it, or the core that has it.
+/// An order goes as what it is, whether they chose a conversation or not. The one that
+/// takes back what waits in the Gateway is not done here, and that is said.
 #[test]
-fn one_that_came_by_another_way_is_neither_told_nor_given() {
-    use daimon_engine_flag::{EntryPoint, IngressKind};
-    let mut of = Typed::new();
-    let bee = of.store.with_file_name("bee.sqlite");
-    for c in of.all.iter_mut().filter(|c| c.id == "100:8") {
-        c.store.clone_from(&bee);
+fn each_order_is_told_as_one_and_what_is_not_done_here_is_refused() {
+    let of = Typed::new();
+    for chosen in [Value::Null, json!("8"), json!("7")] {
+        for (text, name, args) in [
+            ("/goal go on", "/goal", "go on"),
+            ("/renew", "/renew", ""),
+            ("/topic Bees", "/topic", "Bees"),
+            ("/new-topic Bees", "/new-topic", "Bees"),
+            ("/icon x", "/icon", "x"),
+            ("/resume later", "/resume", "later"),
+            ("/stop it", "/stop", "it"),
+            ("/Nothing of ours", "/nothing", "of ours"),
+        ] {
+            let it = of.asks(&json!({"text": text, "chosen": chosen}), &phone());
+            let is = &it.unwrap().says["submit"]["is"];
+            let want = json!({"command": {"name": name, "args": args}});
+            assert_eq!(*is, want, "{text} {chosen}");
+        }
+        for text in ["/cancel", "#Bee /cancel", "/CANCEL all"] {
+            let it = of.asks(&json!({"text": text, "chosen": chosen}), &phone());
+            let Err(Not::Given(why)) = it else {
+                panic!("{text} {chosen}: {it:?}")
+            };
+            assert!(why.contains("Nothing was withdrawn"), "{why}");
+        }
     }
-    let row = json!({"text": "#Bee hola"});
-    let unsure = |at: &str| {
-        let it = of.asks(&row, &phone());
-        assert!(matches!(it, Err(Not::Sure(_))), "{at}: {it:?}");
-    };
-    let key = ConversationKey::new("100:8");
-    let item = json!({"text": "hola", "author": 100, "return": {"message": ID}});
-    let raw = rusqlite::Connection::open(&of.store).unwrap();
-    for dedup in [format!("web:{ID}"), "instruction:another".into()] {
-        let mut flag = FlagStore::open(&of.store).unwrap();
-        let (by, kind) = (EntryPoint::Web, IngressKind::Human);
-        flag.journal_for_owner(&key, by, kind, &dedup, &item, 1)
-            .unwrap();
-        unsure("in the journal");
-        raw.execute("DELETE FROM journal", []).unwrap();
-        assert!(!of.asks(&row, &phone()).unwrap().again);
-    }
-    // only the core has it
-    drop(daimon_core::store::Store::open(&bee).unwrap());
-    let core = rusqlite::Connection::open(&bee).unwrap();
-    let there = json!({"dedup": "instruction:another", "return_address": {"message": ID}});
-    let sql = "INSERT INTO docs(kind,id,body) VALUES('original','o-1',?1)";
-    core.execute(sql, [there.to_string()]).unwrap();
-    unsure("in the core");
 }

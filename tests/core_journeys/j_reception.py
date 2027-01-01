@@ -24,7 +24,9 @@ R5. (only with the earlier release's programs) the earlier entry starts and
     given to it, and that is said. This release goes on after it. A recording
     that was not written down yet when it came back is given by it as a file.
 R6. beside the messages: where each one stands, for who gave it and never
-    "it did not arrive" when it is not known; a conversation that the person
+    "it did not arrive" when it is not known; what the Gateway has under the same
+    id of the app, which changes nothing of what the door says, and the other way;
+    the same message again, where it went first, whatever that is called now; a conversation that the person
     puts away, the same with another version of the door, comes back by itself
     with what they say there; what is wrong, until what was written is old; what
     the person may not do any more, which their device does not either.
@@ -34,7 +36,8 @@ R7. what was said aloud keeps its place: what is written after it waits until it
 R8. an order is none of its words: what the Gateway makes of each thing that a
     person types (crates/daimon-engine-flag/tests/what-a-person-types.json), the
     door makes too, in the conversation that it says or in none. A stop phrase
-    stops what works there. The same recording many times at once is one.
+    stops what works there. Each order is done or answered by who serves it, and
+    no model reads it. The same recording many times at once is one.
 
 usage: j_reception.py <daimon-entry> <daimon-reference-adapter> <telecodex (release)> [<earlier programs>]
 (daimon-engine-flag, daimon-reception and daimon-stream are taken from beside daimon-entry)
@@ -430,8 +433,9 @@ def asleep():
 
 
 def by_the_gateway(door, x, y, other):
-    """What the Gateway gave before the app came to this door: while its row is there, when its person was told
-    of it, and when only the core has it. This door does not know whether it arrived, and gives nothing again."""
+    """The Gateway has something under the same id of the app: waiting, told to its person, or only in the core. Each way
+    has its own, and what the door says is the same whatever the other one has. An app changes of way with nothing in doubt,
+    so this is what would be if one did not."""
     store, files = x.root / 'flag.sqlite', x.root / 'flag.sqlite.files'
     spoken, at = sound(7), {x.key: None, y.key: other}
     files.mkdir(0o700, exist_ok=True)
@@ -441,36 +445,88 @@ def by_the_gateway(door, x, y, other):
     for rig_, dedup, entry, kind, more in (
             (y, 'instruction:{}', 'session_request', 'return', {}),
             (x, 'web:{}', 'web', 'human', {}),
-            (x, 'web:{}', 'web', 'human', {'voice': True, 'files': [beside]})):
-        id, text = str(uuid.uuid4()), f'By the Gateway {uuid.uuid4().hex} [fixture:reply=Por el Gateway]'
-        own = str(uuid.uuid4()) if entry == 'session_request' else id
+            (x, 'web:{}', 'web', 'human', {'files': [beside]})):
+        id, text = str(uuid.uuid4()), f'By both {uuid.uuid4().hex} [fixture:reply=Por los dos]'
+        own, first = str(uuid.uuid4()) if entry == 'session_request' else id, bool(more)
         item = {'text': text, 'author': HUMAN, 'client': {'surface': 'daimonapp'}, 'return': {'surface': 'web', 'conversation': x.key, 'message': id},
                 **({'instruction': own, 'dedup': dedup.format(own)} if own != id else {'client_id': id}), **more}
+
+        def there(text=text, rig_=rig_):
+            return [o for o in rig_.observe()['originals'] if text in o['text']]
+
+        def by_the_door(when):
+            _, code, said = door.give(text, id, to=at[rig_.key])
+            assert (code, said.get('phase')) == (200, 'journaled'), (when, said)
+            _, code, said = door.give('Another thing', id, to=at[rig_.key])
+            assert code == 409 and 'identity' in said['detail'], (when, said)
+            code, said = door.ask(f'/originals/{id}')
+            assert (code, said['conversation'], said['sha256']) == (200, rig_.key, sha(text)), (when, said)
+        if first:  # By the door before the Gateway has one with a file, which is none of it.
+            by_the_door('alone')
+            wait('its conversation has it', lambda: len(there()) == 1)
         with closing(sqlite3.connect(store, timeout=10)) as flag, flag:
             flag.execute('INSERT INTO journal(conversation,entry,kind,dedup,payload,at) VALUES(?,?,?,?,?,?)',
                          (rig_.key, entry, kind, dedup.format(own), json.dumps(item), int(time.time() * 1000)))
-        def there(text=text, rig_=rig_):
-            return [o for o in rig_.observe()['originals'] if text in o['text']]
-        wait('its conversation has it', there)
-
-        def not_known(when):
+        wait('its conversation has that of the Gateway', lambda: len(there()) == 1 + first)
+        if not first:
             code, said = door.ask(f'/originals/{id}')
-            assert (code, said['code']) == (409, 'original_not_known'), (when, said)
-            tries = [door.give(text, id, to=at[rig_.key])[1:], door.give('Another thing', id, to=at[rig_.key])[1:]]
-            if more:
-                tries.append(door.speaks(spoken, id))  # The file that went with it is not what was said.
-            for code, said in tries:
-                assert code == 503 and 'not known' in said['detail'], (when, code, said)
-            assert len(there()) == 1, when
-        not_known('its row is there')
+            assert (code, said['code']) == (409, 'original_not_known'), said
+        by_the_door('its row is there')
+        wait('its conversation has both', lambda: len(there()) == 2)
+        assert {(o['dedup'], bool(o.get('attachments'))) for o in there()} == {
+            (f'door:{id}', False), (dedup.format(own), bool(more))} or not more, there()
         wait('it was applied', lambda: flagged(store, 'SELECT 1 FROM journal WHERE dedup=? AND applied=1', dedup.format(own)))
         with closing(sqlite3.connect(store, timeout=10)) as flag, flag:
             flag.execute("INSERT INTO told SELECT seq,conversation,entry,kind,dedup,payload,at,'x',at FROM journal WHERE dedup=?", (dedup.format(own),))
             flag.execute('DELETE FROM journal WHERE dedup=?', (dedup.format(own),))
-        not_known('its person was told')
+        by_the_door('its person was told')
         with closing(sqlite3.connect(store, timeout=10)) as flag, flag:
             flag.execute('DELETE FROM told WHERE dedup=?', (dedup.format(own),))
-        not_known('only the core has it')
+        by_the_door('only the core has it')
+        time.sleep(.5)
+        assert len(there()) == 2, there()
+
+
+def where_it_went(door, x, y, other):
+    """It is where it went first: the journal forgot it, and that conversation is called, or named by the app, in another way."""
+    store = x.root / 'flag.sqlite'
+    for chosen in (False, True):
+        text = f'To where it went {uuid.uuid4().hex} [fixture:reply=Aca estoy]'
+        text = text if chosen else f'#{NAMED} {text}'
+        body = {'binding': door.ask('/originals')[1]['binding'], 'id': str(uuid.uuid4()), 'text': text, 'given_ago_ms': 5,
+                **({'reply': door.places()[other]} if chosen else {})}
+        code, said = door.ask('/originals', body)
+        assert code == 200, said
+        words = text.removeprefix(f'#{NAMED} ')
+        wait('it is there', lambda: len(originals(y, words)) == 1)
+        wait('it was applied', lambda: flagged(store, 'SELECT 1 FROM journal WHERE dedup=? AND applied=1', f"door:{body['id']}"))
+        answered(door, y, body['id'], 'Aca estoy')  # its entry writes the index again at each change
+        with closing(sqlite3.connect(store, timeout=10)) as flag, flag:
+            flag.execute('DELETE FROM journal WHERE dedup=?', (f"door:{body['id']}",))
+            if not chosen:
+                flag.execute("UPDATE conversations SET name='Moved' WHERE id=?", (y.key,))
+                assert flag.execute('SELECT changes()').fetchone() == (1,)
+        if chosen:
+            with closing(sqlite3.connect(door.index, timeout=10)) as index, index:
+                index.execute('UPDATE conversations SET topic=? WHERE id=?', ('f' * 32, y.key))
+                assert index.execute('SELECT changes()').fetchone() == (1,)
+        try:
+            code, said = door.ask('/originals', body)
+            assert (code, said.get('phase')) == (200, 'journaled'), said
+            code, said = door.ask('/originals', {**body, 'text': text + ' more'})
+            assert code == 409 and 'identity' in said['detail'], said
+            code, said = door.ask(f"/originals/{body['id']}")
+            assert (code, said['conversation'], said['sha256']) == (200, y.key, sha(words)), said
+            # as another one it goes nowhere that it does not name
+            code, said = door.ask('/originals', {**body, 'id': str(uuid.uuid4())})
+            assert (code == 409) if chosen else (code == 200), said
+        finally:
+            with closing(sqlite3.connect(store, timeout=10)) as flag, flag:
+                flag.execute('UPDATE conversations SET name=? WHERE id=?', (NAMED, y.key))
+            with closing(sqlite3.connect(door.index, timeout=10)) as index, index:
+                index.execute('UPDATE conversations SET topic=? WHERE id=?', (other, y.key))
+        time.sleep(.5)
+        assert len(originals(y, words)) == 1 and not originals(x, words), 'it was given twice'
 
 
 def flagged(store, sql, *of):
@@ -495,6 +551,7 @@ def beside_the_messages():
         code, said = door.ask(f'/originals/{uuid.uuid4()}')
         assert (code, said['code']) == (409, 'original_not_known'), said
         by_the_gateway(door, x, y, other)
+        where_it_went(door, x, y, other)
         # without its journal it is not known, and not said to be lost
         store, hidden = x.root / 'flag.sqlite', x.root / 'flag.hidden'
         store.rename(hidden)
@@ -622,7 +679,7 @@ def orders():
             """What was written of it, wherever: the conversation, and what it is."""
             with closing(sqlite3.connect(store)) as flag:
                 rows = [row for table in ('journal', 'commands') for row in flag.execute(
-                    f'SELECT conversation, kind, payload FROM {table} WHERE dedup = ?', (f'web:{id}',))]
+                    f'SELECT conversation, kind, payload FROM {table} WHERE dedup = ?', (f'door:{id}',))]
             found = []
             for where, kind, it in rows:
                 it = json.loads(it)
@@ -664,8 +721,25 @@ def orders():
             if row.get('chosen'):
                 more['reply'] = places[ids[row['chosen']][1]] if row['chosen'] in ids else gone
             id, code, said = door.give(text, ago=row.get('ago', 5), **more)
-            want = [(ids[row['to']][0], row['as'])] if 'to' in row else []
+            want = [(ids[row['to']][0], row.get('door', row['as']))] if 'to' in row else []
             assert (code == 200, came(id)) == (bool(want), want), (row, text, code, said, came(id))
+
+        # an order is done or answered by who serves it, and no model has it: also one that it does not have
+        def told(rig_, id):
+            return [b for (b,) in core_sql(rig_, "SELECT body FROM docs WHERE kind='delivery'") if f'door:{id}' in b]
+        for chosen in (None, other):
+            rig_ = y if chosen else x
+            for text in ('/goal', '/goal pause', '/renew later', '/icon', '/resume later', '/stop it', '/nothing of ours', '/status'):
+                id, code, said = door.give(text, to=chosen)
+                assert code == 200, (text, said)
+                # Telegram is asked for its icons, when its turn comes: until then it is owed
+                owed = lambda: text == '/icon' and any(id in f.read_text() for f in rig_.root.rglob('settings.json'))  # noqa: E731
+                wait(f'{text} is answered', lambda: told(rig_, id) or owed())
+                assert not [b for (b,) in core_sql(rig_, "SELECT body FROM docs WHERE kind='original'") if id in b], f'the model has {text}'
+            for text in ('/cancel', '/cancel all'):
+                id, code, said = door.give(text, to=chosen)
+                assert (code, said['code']) == (409, 'not_submitted') and 'Nothing was withdrawn' in said['detail'], (text, said)
+                assert not came(id) and not [b for (b,) in core_sql(rig_, "SELECT body FROM docs WHERE kind='original'") if id in b], text
 
         # one that the app says again before it hears the answer, and others with the same sound
         same, many = str(uuid.uuid4()), sound(3)
@@ -718,6 +792,8 @@ def with_the_earlier():
         x.start(earlier)
         wait('the earlier one gives it as a file', lambda: [
             b for (b,) in core_sql(x, "SELECT body FROM docs WHERE kind='original'") if said in b and 'voice.wav' in b])
+        code, here = door.ask(f'/originals/{said}')
+        assert code == 200 and here['phase'] != 'journaled', here
         x.entry.kill()
         x.entry.wait(10)
         x.start()

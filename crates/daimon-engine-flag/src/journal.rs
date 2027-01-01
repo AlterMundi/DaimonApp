@@ -151,7 +151,8 @@ impl JournalEntry {
             (_, IngressKind::Control) => p["op"] == "stop",
             // Typed in the app, and journaled as a message by an older Gateway.
             (EntryPoint::Web, IngressKind::Human) => {
-                p["files"].as_array().is_none_or(Vec::is_empty)
+                !self.was_read()
+                    && p["files"].as_array().is_none_or(Vec::is_empty)
                     && p["voice"] != true
                     && p["text"]
                         .as_str()
@@ -161,6 +162,19 @@ impl JournalEntry {
             _ => false,
         }
     }
+
+    /// Whether a door read what the person typed, and wrote it as what it is
+    /// ([`crate::Is`]): nobody looks for an order in its words again.
+    #[must_use]
+    pub fn was_read(&self) -> bool {
+        was_read(&self.payload)
+    }
+}
+
+/// [`JournalEntry::was_read`], of what the item says.
+#[must_use]
+pub fn was_read(payload: &serde_json::Value) -> bool {
+    payload["door"].is_object()
 }
 
 /// A text typed in the app read as the Gateway reads every command

@@ -85,7 +85,7 @@ fn what_the_person_wrote_is_one_original_of_theirs_that_says_how_it_came() {
     };
     assert!(matches!(&it.author, daimon_core::model::Author::Human { id } if id.0 == "100"));
     assert_eq!((it.text.as_str(), it.kind), ("Hello", InputKind::Text));
-    assert_eq!(it.dedup.as_deref(), Some(format!("web:{ID}").as_str()));
+    assert_eq!(it.dedup.as_deref(), Some(format!("door:{ID}").as_str()));
     assert!(asked_here(&it.return_address));
     // the app shows what is answered there, in the conversation itself and in any
     assert!(it.return_address.shows("100:8") && it.return_address.shows("100:9"));
@@ -173,9 +173,10 @@ fn an_order_is_written_as_what_it_is_and_not_as_words() {
     gives(json!({"text": "pará"}));
     gives(json!({"text": "/resume", "typed": "#A /resume"}));
     gives(json!({"text": "/status"}));
-    gives(json!({"text": "/goal go on", "named": true}));
-    // the general one has this as its text, where they chose none
+    gives(json!({"text": "/goal go on", "chosen": "session:a"}));
+    // and also where they chose none
     gives(json!({"text": "/goal go on"}));
+    gives(json!({"text": "/nothing of ours"}));
     let all: Vec<_> = (here.journal().iter())
         .map(|e| (e.kind, e.payload["op"].clone(), e.payload["typed"].clone()))
         .collect();
@@ -185,7 +186,6 @@ fn an_order_is_written_as_what_it_is_and_not_as_words() {
         [
             (control, json!("stop"), json!("pará")),
             (control, json!("resume"), json!("#A /resume")),
-            (IngressKind::Human, Value::Null, Value::Null),
         ]
     );
     assert!(here.journal().iter().all(|e| e.payload["author"] == 100));
@@ -197,17 +197,35 @@ fn an_order_is_written_as_what_it_is_and_not_as_words() {
         commands,
         [
             (json!("/status"), json!("")),
-            (json!("/goal"), json!("go on"))
+            (json!("/goal"), json!("go on")),
+            (json!("/goal"), json!("go on")),
+            (json!("/nothing"), json!("of ours")),
         ]
     );
+    // no model reads any of them: one that it does not have is answered
+    let all = here.flag.with(|s| s.commands(&key)).unwrap().unwrap();
+    let items: Vec<_> = (all.iter())
+        .map(|e| ingress::item(&here.config, e))
+        .collect();
+    assert!(matches!(
+        items[..],
+        [
+            Item::Status { .. },
+            Item::Goal { .. },
+            Item::Goal { .. },
+            Item::Tell(..)
+        ]
+    ));
     let stop = &here.journal()[0];
     assert!(matches!(ingress::item(&here.config, stop), Item::Control(op) if op == "stop"));
     // what it is, is what the door read, whatever its words look like
     let other = "3b1f0c2e-0000-4000-8000-000000000020";
-    let it = json!({"id": other, "text": "stop", "named": true, "is": "words"});
+    let it = json!({"id": other, "text": "/stop", "chosen": "session:a", "is": "words"});
     here.gives(&it).unwrap();
     let last = here.journal().pop().unwrap();
     assert_eq!((last.kind, last.is_stop()), (IngressKind::Human, false));
+    let item = ingress::item(&here.config, &last);
+    assert!(matches!(item, Item::Original(it) if it.text == "/stop"));
     let file = json!({"name": "a", "media_type": "text/plain", "sha256": "a".repeat(64)});
     for no in [
         json!({"text": "x", "is": {"control": "other"}}),
@@ -230,8 +248,8 @@ fn another_thing_under_the_same_identity_is_refused_wherever_it_goes() {
     let text = json!({});
     let sound = json!({"text": "", "recording": one});
     let other = json!({"text": "", "recording": two});
-    let there = json!({"to": "100:9", "named": true});
-    let here_named = json!({"named": true});
+    let there = json!({"to": "100:9", "chosen": "session:b"});
+    let here_named = json!({"chosen": "session:a"});
     for (first, second) in [
         (&text, &sound),
         (&sound, &text),

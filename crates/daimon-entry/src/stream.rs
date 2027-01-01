@@ -284,7 +284,7 @@ pub(crate) fn stamp(ms: u64) -> String {
 }
 
 /// What the app calls a message that `human` wrote in it, and the field that
-/// says it: the app's own id, or that of the instruction the Gateway made of it
+/// says it: the app's own id, by the Gateway or by a door, or that of the instruction the Gateway made of it
 /// for the Topic that was selected. None for what anybody else wrote.
 fn asked_in_app<'a>(
     o: &'a daimon_core::observe::OriginalView,
@@ -295,7 +295,7 @@ fn asked_in_app<'a>(
     }
     let (door, id) = o.dedup.as_deref()?.split_once(':')?;
     match door {
-        "web" => Some(("event_id", id)),
+        "web" | "door" => Some(("event_id", id)),
         "instruction" => Some(("instruction", id)),
         _ => None,
     }

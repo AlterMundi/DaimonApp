@@ -55,14 +55,14 @@ impl Being {
         let gave = Gave {
             person,
             to,
-            chosen: false,
+            chosen: None,
             text: "Hello",
             typed: None,
             recording: None,
             files: &[],
         };
         let it = Giving {
-            dedup: &format!("web:{ID}"),
+            dedup: &identity(ID),
             gave,
             way: Way::Words,
             item: &item,
@@ -107,11 +107,11 @@ impl Being {
 fn original(person: &str, phase: &str, attempts: &Value) -> Value {
     json!({"id": "o-1", "conversation": "1:8", "author": {"kind": "human", "id": person},
         "surface": "web", "kind": {"kind": "text"}, "text": "Hello", "attachments": [],
-        "return_address": {"surface": "web", "conversation": "app", "message": "door:1"},
+        "return_address": {"surface": "web", "conversation": "app", "message": identity(ID)},
         "audience": {"kind": "everyone"}, "obligation": null, "refers_to": null,
         "receipts": {"reception": 1, "incorporation": null, "publication": null},
         "consultation": null, "phase": {"phase": phase}, "attempts": attempts,
-        "dedup": format!("web:{ID}")})
+        "dedup": identity(ID)})
 }
 
 fn turn(state: &Value) -> Value {
@@ -172,12 +172,21 @@ fn it_is_where_it_was_given_when_the_journal_has_it_no_more() {
     being.gives("1:9", "100");
     let raw = Connection::open(being.dir.path().join("flag.sqlite")).unwrap();
     raw.execute("DELETE FROM journal", []).unwrap();
-    being.keeps(1, "original", &original("100", "answered", &json!(["a-1"])));
+    let mut there = original("100", "answered", &json!(["a-1"]));
+    being.keeps(1, "original", &there);
     let said = being.here();
     assert_eq!(
         (&said["phase"], &said["topic"], &said["turn"]),
         (&json!("answered"), &json!("topic-1:9"), &json!(null))
     );
+    // the release before that took it calls it as one of the Gateway
+    there["dedup"] = json!(format!("web:{ID}"));
+    being.keeps(1, "original", &there);
+    assert_eq!(being.here(), said);
+    // and one of the Gateway under the same id is not it
+    there["return_address"]["message"] = json!(ID);
+    being.keeps(1, "original", &there);
+    assert_eq!(being.here()["phase"], json!("journaled"));
 }
 
 /// Nobody acts on a message of another person, and who cannot look does not say
@@ -230,13 +239,13 @@ fn an_order_that_a_door_gave_is_here_after_it_was_applied() {
     let mut gives = |person: &str, n: u8| {
         let text = "#One /stop";
         let (dedup, item) = (
-            format!("web:{}{n}", &ID[..35]),
+            identity(&format!("{}{n}", &ID[..35])),
             json!({"op": "stop", "typed": text, "author": 100}),
         );
         let gave = Gave {
             person,
             to: "1:9",
-            chosen: false,
+            chosen: None,
             text: "/stop",
             typed: Some(text),
             recording: None,

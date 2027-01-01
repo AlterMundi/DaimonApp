@@ -43,7 +43,9 @@ Nothing of this needs root but the address, which is in the proxy.
    `/deny` in Telegram is of who writes to the Gateway, and does not cut an app.
 
    An order (`/stop`, a stop phrase, `/resume`, another command) is for who serves the
-   conversation, as by the Gateway: what the text names (`#Topic`) and what was chosen in the
+   conversation, and no model reads it, also where no conversation was chosen; one that the
+   conversation does not have is answered so, as in Telegram. `/cancel` is not done here, and that is
+   said: it takes back what waits in the store of the Gateway. What the text names (`#Topic`) and what was chosen in the
    app are one and the same and there, or nothing is done and the person is told. What is of
    all the conversations at once (`/stop all`) is not taken here.
 
@@ -82,8 +84,10 @@ Then the same with one that sleeps, a file, and a recording.
 
 ## Use it
 
-The door says "arrived" only of what it gave, so what an app sent by the web has to be asked
-of the web. Only the app knows what it has in doubt, so it is the app that changes, one by one:
+The door and the web do not know what was given by the other one: each has its own name for what
+an app sends under an id (`door:ID`, `web:ID`), so the same message given by both is there
+twice. What keeps that from happening is the app, which changes, in either way, with nothing
+on its way or in doubt. Only the app knows what it has in doubt, so it is the app that changes, one by one:
 
 1. An app that knows of the door is installed first. At each connection, with nothing on its
    way or in doubt, it looks for the door at `/app`, beside `/interaction`, and goes over to it
@@ -96,14 +100,18 @@ of the web. Only the app knows what it has in doubt, so it is the app that chang
    `/app/api/gateway/v1/alerts` to the web, before the line of the rest: it knows the same
    devices, and the app asks for it as it does now. Nothing tells the app that one changed: it
    reads them again, while the person looks at it, before what it has is past its time.
-3. No device is asked again. Who still goes by the web:
+3. No device is asked again. Who came by the door, about:
 
        bin/daimon-reception devices ~/.config/daimon-reception/door.json
 
    One line for each device that has access, with its name, its kind, `by` (`door` or `web`)
-   and when it was used. One that is not used any more is there until its access ends, 30 days
-   after the last time.
-4. With all the devices in use seen at the door, and not before, the proxy sends here also
+   and when it was used. `door` is that it asked the door for something that it may do, and was
+   not used by the web since, within some hours: the use is written once a day for both. So
+   one that went back to the web may not be seen, and a device that nobody uses stays in
+   the list, since the access of an app does not end by itself: who does not use it takes it back at
+   the Home. Nothing here says what an app has in doubt. It says whom to ask.
+4. With all the devices in use seen at the door, and not before, and the person of each one
+   saying that it works and has nothing waiting to be sent, the proxy sends here also
    `/interaction/api/gateway/v1*`, `/interaction/pair*`, `/interaction/assets/pair*` and
    `/interaction/api/interaction/access`, and the web may be turned off. New devices ask there.
 

@@ -1,8 +1,12 @@
 //! Which devices came by this door, and so which ones still go by the web.
 //!
 //! The web and this door share the grants, where it is written that a device was
-//! used and not by where. Here it is written that it came by this one: an empty
-//! file for each device, whose time is when.
+//! used and not by where. Here it is written that it asked this one for something
+//! that it may do: an empty file for each device, whose time is when.
+//!
+//! It is about: both are written now and then, so one that went back to the web is
+//! not seen at once, and what an app has in doubt is not said at all. It says whom to
+//! ask, and is no proof that the web is not needed.
 
 use std::fs::File;
 use std::path::{Path, PathBuf};

@@ -65,12 +65,12 @@ pub use gateway::{
     GatewayDelivery, GatewayFile, JournalOutcome, gateway_files, read_gateway_file,
     stage_gateway_file,
 };
-pub use given::{Gave, Given, Giving, Known, Way};
+pub use given::{Gave, Given, Giving, Known, Way, identity};
 pub use handover::{Handover, Step, StopOutcome, WriterEvidence};
 pub use holds::{HoldRow, HoldSaid};
 pub use intent::WithdrawalIntent;
 pub use journal::{
-    Admission, EntryPoint, IngressKind, JournalEntry, explicit_selector, typed_command,
+    Admission, EntryPoint, IngressKind, JournalEntry, explicit_selector, typed_command, was_read,
 };
 pub use obligation::{
     Asked, EffectAdmission, OPENER, OVER_MATRIX, Obligation, ObligationEvent, Request, SWEPT,

@@ -39,14 +39,15 @@ use std::time::Duration;
 
 use daimon_core::model::{ReturnAddress, Surface};
 use daimon_engine_flag::{
-    ConversationKey, Gave, Given as Came, Giving, Is, OWN_COMMANDS, Way, canonical_key, of_all,
+    ConversationKey, Gave, Given as Came, Giving, Is, Way, canonical_key, identity, of_all,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{Config, Flag, now};
 
-/// Where the journal item, and the envelope of its original, say how it came.
+/// Where the journal item, and the envelope of its original, say how it came
+/// (`daimon_engine_flag::was_read`).
 pub(crate) const DOOR: &str = "door";
 /// The most that a person writes at once, in bytes.
 const WORDS: usize = 32 * 1024;
@@ -56,8 +57,6 @@ const FILES: usize = 8;
 /// them could be read as an order, and one about what ran then would stop what
 /// runs now. What comes with a file, or is a recording, is content.
 const ORDERS: u64 = 30_000;
-/// How the message begins that an answer to it is addressed to.
-const ASKED: &str = "door:";
 /// Where that is: in the app, the one place of all the conversations. An answer
 /// at the address of the conversation itself is one that the app does not show
 /// (`ReturnAddress::shows`).
@@ -98,10 +97,10 @@ pub(crate) struct Submission {
     id: String,
     /// The person, as the door authenticated them.
     person: String,
-    /// Whether the person named it. Otherwise it went to the general one, or to
-    /// the one that its words chose.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    named: bool,
+    /// How the app named it, if the person chose one. Otherwise it went to the
+    /// general one, or to the one that its words chose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chosen: Option<String>,
     /// The words, for that conversation.
     text: String,
     /// What they are, as the door read them.
@@ -144,7 +143,7 @@ impl Submission {
         Gave {
             person: &self.person,
             to: &self.to,
-            chosen: self.named,
+            chosen: self.chosen.as_deref(),
             text: &self.text,
             typed: self.typed.as_deref(),
             recording,
@@ -155,21 +154,14 @@ impl Submission {
     /// What it asks of who serves the conversation, if it is an order, and how it
     /// is taken.
     fn order(&self) -> Option<(Way, Value)> {
-        let (name, args) = match &self.is {
-            Is::Words => return None,
-            Is::Control(op) => return Some((Way::Control, json!({ "op": op }))),
-            Is::Command { name, args } => (name, args),
-        };
-        // Where they chose no conversation, the general one has some of them as
-        // its text, and its entry reads them there.
-        let chosen = self.named || self.typed.is_some();
-        let its = chosen || OWN_COMMANDS.contains(&name.as_str());
-        its.then(|| {
-            (
+        match &self.is {
+            Is::Words => None,
+            Is::Control(op) => Some((Way::Control, json!({ "op": op }))),
+            Is::Command { name, args } => Some((
                 Way::Command,
                 json!({"op": "command", "command": name, "args": args}),
-            )
-        })
+            )),
+        }
     }
 
     /// Why it is not taken now, if it is not there already.
@@ -237,7 +229,7 @@ impl Submission {
             .map_or(json!(self.person), |n| json!(n));
         let mut item = json!({
             "client_id": self.id, "author": author, "typed": self.typed,
-            "return": {"surface": "web", "conversation": PLACE, "message": format!("{ASKED}{}", self.id)},
+            "return": {"surface": "web", "conversation": PLACE, "message": identity(&self.id)},
             DOOR: {
                 "channel": "app", "door": door, "received_by": by, "grant": self.grant, "content": gave.content(),
                 "taken_at": now, "given_at": self.given_ago_ms.map(|ago| now.saturating_sub(ago)),
@@ -262,7 +254,7 @@ impl Submission {
 /// is all that there is to do: no Gateway knows the message.
 pub(crate) fn asked_here(answer: &ReturnAddress) -> bool {
     let to = answer.message.as_deref();
-    answer.surface == Surface::Web && to.is_some_and(|m| m.starts_with(ASKED))
+    answer.surface == Surface::Web && to.is_some_and(|m| m.starts_with(&identity("")))
 }
 
 /// The process at the other end, held while it is looked at.
@@ -340,7 +332,7 @@ fn keep(
     said.check(config)?;
     let here = config.conversation.id.as_str();
     let key = ConversationKey::new(&said.to);
-    let dedup = format!("web:{}", said.id);
+    let dedup = identity(&said.id);
     let (recording, files) = (said.recording.as_ref().map(|f| json!(f)), json!(said.files));
     let files = files.as_array().map_or(&[][..], Vec::as_slice);
     let gave = said.gave(recording.as_ref(), files);
@@ -373,7 +365,6 @@ fn keep(
         Some(Ok(Came::Taken | Came::Again)) => Ok(json!({ "submitted": said.id })),
         Some(Ok(Came::Other)) => Err("another one has this identity".into()),
         Some(Ok(Came::Refused(why))) => Err(why.into()),
-        Some(Ok(Came::Unsure)) => Ok(json!({ "unsure": true })),
         None => Err("the journal cannot be written now".into()),
         // It may be there: the door does not say that it was not given.
         Some(Err(e)) => {

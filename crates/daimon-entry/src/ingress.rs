@@ -932,7 +932,7 @@ fn who_asked(config: &Config, e: &JournalEntry) -> Option<(ReturnAddress, String
         EntryPoint::Telegram => &p["x_control"]["command"],
         _ => &p["command"],
     };
-    let typed = p["text"].as_str().and_then(typed_command);
+    let typed = (p["text"].as_str().filter(|_| !e.was_read())).and_then(typed_command);
     let name = command
         .as_str()
         .map(str::to_owned)
@@ -1734,8 +1734,10 @@ pub(crate) fn web(config: &Config, p: &Value) -> Item {
     let text = p["text"].as_str().unwrap_or_default();
     let no_files = p["files"].as_array().is_none_or(Vec::is_empty);
     // A typed control journaled as a message by an older Gateway is still
-    // the conversation's control (SabioAstra r4 #1797-1).
-    if no_files && p["voice"] != true {
+    // the conversation's control (SabioAstra r4 #1797-1). What a door gave was read
+    // there: here it is words.
+    let by_door = daimon_engine_flag::was_read(p);
+    if no_files && p["voice"] != true && !by_door {
         let id = p["client_id"].as_str().filter(|id| !id.is_empty());
         if let Some((name, args)) = typed_command(text)
             && let Some(item) = app_command(config, p, &name, args, id)
@@ -1770,7 +1772,11 @@ pub(crate) fn web(config: &Config, p: &Value) -> Item {
             Surface::Web,
             &text,
             address,
-            format!("web:{id}"),
+            if by_door {
+                daimon_engine_flag::identity(id)
+            } else {
+                format!("web:{id}")
+            },
         ),
         evidence,
         p,

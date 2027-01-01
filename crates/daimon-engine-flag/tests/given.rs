@@ -5,7 +5,7 @@
 use std::sync::{Arc, Barrier};
 
 use daimon_engine_flag::{
-    ConversationKey, Engine, EntryPoint, FlagStore, Gave, Given, Giving, IngressKind, Way,
+    ConversationKey, Engine, EntryPoint, FlagStore, Gave, Given, Giving, IngressKind, Way, identity,
 };
 use serde_json::{Value, json};
 
@@ -26,7 +26,7 @@ fn gave<'a>(to: &'a str, text: &'a str) -> Gave<'a> {
     Gave {
         person: "100",
         to,
-        chosen: false,
+        chosen: None,
         text,
         typed: None,
         recording: None,
@@ -156,47 +156,40 @@ fn came(s: &mut FlagStore, to: i64, dedup: &str, item: &Value) {
     s.journal_for_owner(&key, by, kind, dedup, item, 1).unwrap();
 }
 
-/// Also where all that it says is the same: only what was given here is told.
+/// The Gateway names the same thing of an app in another way, and neither looks for
+/// what the other has: what it wrote changes nothing of what is given here.
 #[test]
-fn what_came_by_another_way_is_not_known_and_is_not_taken_as_new() {
-    let sent_on = json!({"text": "a", "author": 100, "return": {"surface": "web", "message": "1"}});
-    let sound = json!({"name": "a", "media_type": "audio/wav", "sha256": "a".repeat(64)});
-    // the Gateway keeps the words of a voice, and the file that went with it
-    let voice = json!({"text": "a", "author": 100, "voice": true, "files": [sound]});
-    let spoken = Gave {
-        text: "",
-        recording: Some(&sound),
-        ..gave("100:1", "")
+fn what_the_gateway_has_under_the_same_id_is_another_ones() {
+    let id = "3b1f0c2e-0000-4000-8000-000000000001";
+    let (ours, web) = (identity(id), format!("web:{id}"));
+    let (_dir, path) = store();
+    let mut s = FlagStore::open(&path).unwrap();
+    let sent_on = json!({"text": "a", "author": 100, "return": {"surface": "web", "message": id}});
+    came(&mut s, 1, &web, &item("a"));
+    came(&mut s, 2, "instruction:x", &sent_on);
+    let it = item("a");
+    let gives = |s: &mut FlagStore, text| {
+        let it = words(&ours, gave("100:1", text), &it);
+        s.give(it, 5).unwrap()
     };
-    for (dedup, there) in [
-        ("web:1", item("a")),
-        ("web:1", voice),
-        ("instruction:x", sent_on),
-    ] {
-        let (_dir, path) = store();
-        let mut s = FlagStore::open(&path).unwrap();
-        came(&mut s, 1, dedup, &there);
-        let raw = rusqlite::Connection::open(&path).unwrap();
-        let mut unsure = |at: &str| {
-            for (to, text, late) in [(1, "a", None), (2, "a", None), (1, "b", Some("late"))] {
-                assert_eq!(gives(&mut s, to, text, late), Given::Unsure, "{dedup} {at}");
-            }
-            let it = words("web:1", spoken, &there);
-            assert_eq!(s.give(it, 5).unwrap(), Given::Unsure, "{dedup} {at}");
-            assert!(s.has_identity("web:1").unwrap() && !s.has_identity("web:2").unwrap());
-            assert_eq!(s.known("web:1").unwrap(), None);
-        };
-        unsure("it waits");
-        // its person was told that nobody takes it
-        raw.execute_batch(
-            "INSERT INTO told SELECT seq, conversation, entry, kind, dedup, payload, at, 'x', 1 FROM journal;
-             DELETE FROM journal",
-        )
-        .unwrap();
-        unsure("told");
-        let left = raw.query_row("SELECT count(*) FROM journal", [], |r| r.get::<_, i64>(0));
-        assert_eq!(left.unwrap(), 0, "nothing was written");
+    assert_eq!(s.known(&ours).unwrap(), None);
+    assert_eq!(gives(&mut s, "a"), Given::Taken);
+    for gone in ["nothing", "DELETE FROM journal"] {
+        if gone != "nothing" {
+            let raw = rusqlite::Connection::open(&path).unwrap();
+            raw.execute_batch(gone).unwrap();
+        }
+        assert_eq!(gives(&mut s, "a"), Given::Again, "{gone}");
+        assert_eq!(gives(&mut s, "b"), Given::Other, "{gone}");
     }
+    // and the Gateway finds none of a door as its own
+    let (_dir, path) = store();
+    let mut s = FlagStore::open(&path).unwrap();
+    assert_eq!(gives(&mut s, "a"), Given::Taken);
+    assert_eq!(s.admitted(&web).unwrap(), None);
+    came(&mut s, 1, &web, &item("with a file"));
+    let all = s.journal(&ConversationKey::topic(100, 1)).unwrap();
+    assert_eq!(all.len(), 2);
 }
 
 /// An order is for who serves the conversation: a control as the Gateway writes

@@ -13,8 +13,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{explicit_selector, is_stop_order, typed_command};
 
-/// Those commands that the general conversation takes as such also where the
-/// person chose none. The others travel as its text, which its entry reads.
+/// Those commands that the Gateway gives to the general conversation as such also
+/// where the person chose none. The others travel as its text, which its entry reads.
+/// A door gives each one as what it is.
 pub const OWN_COMMANDS: [&str; 8] = [
     "/status", "/pending", "/model", "/effort", "/think", "/rename", "/new", "/clear",
 ];

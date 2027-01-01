@@ -346,13 +346,7 @@ async fn device(of: &Serves, headers: &HeaderMap) -> Result<Device, No> {
     let one = one.and_then(|one| one.to_str().ok());
     let one = one.ok_or(Unknown::Nobody)?.to_owned();
     let of = of.clone();
-    let known = tokio::task::spawn_blocking(move || {
-        let device = of.grants.device(of.person, &one)?;
-        if let Some(seen) = &of.seen {
-            seen.came(&device.id);
-        }
-        Ok::<_, Unknown>(device)
-    });
+    let known = tokio::task::spawn_blocking(move || of.grants.device(of.person, &one));
     Ok(known.await.map_err(|_| LOST)??)
 }
 
@@ -365,6 +359,11 @@ async fn allowed(of: &Serves, headers: &HeaderMap, act: Act) -> Result<Device, N
         return Err(No::Told(StatusCode::FORBIDDEN, "Action token missing"));
     }
     if device.authority.may(act) {
+        if let Some(seen) = of.seen.clone() {
+            let id = device.id.clone();
+            // It is written once an hour, and nobody waits for it.
+            tokio::task::spawn_blocking(move || seen.came(&id));
+        }
         Ok(device)
     } else {
         let why = "Companion access is limited to the integrating conversation";

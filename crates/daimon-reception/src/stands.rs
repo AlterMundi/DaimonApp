@@ -10,7 +10,7 @@ use std::path::Path;
 
 use daimon_client::v1::{OriginalId, OriginalReceipt};
 use daimon_core::model::{Author, Original, Turn, TurnResult, TurnState};
-use daimon_engine_flag::{FlagError, FlagStore};
+use daimon_engine_flag::{FlagError, FlagStore, identity};
 use daimon_stream::{Conversation, words};
 use serde_json::{Map, Value, json};
 
@@ -54,7 +54,7 @@ pub(crate) fn stands(
         return Err(Refusal::Invalid);
     }
     let unknown = |e: String| Refusal::Unavailable(format!("where a message stands: {e}"));
-    let dedup = format!("web:{}", id.0);
+    let dedup = identity(&id.0);
     // Without its file it would be read as an empty one.
     if !journal.exists() {
         return Err(unknown("there is no journal".into()));
@@ -72,7 +72,7 @@ pub(crate) fn stands(
     }
     let of = all.iter().find(|c| c.id == given.conversation);
     if let Some(of) = of
-        && let Some(original) = cores.original(of, &dedup).map_err(unknown)?
+        && let Some(original) = cores.original(of, &id.0).map_err(unknown)?
     {
         return here(config, of, cores, &original);
     }

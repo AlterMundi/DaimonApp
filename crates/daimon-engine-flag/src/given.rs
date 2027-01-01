@@ -7,16 +7,17 @@
 //! one is written with what it was, in the same transaction as its item: under it
 //! nothing else is taken, in that conversation or in another.
 //!
-//! Only what was given here is told, as taken or as another thing. What came by
-//! another way under the same identity is not looked into: whether it is this is
-//! not known, and it is not taken as new either.
+//! It is a family of its own ([`identity`]), and nothing else is looked at: an app
+//! may have given the same thing by the web before, under the same id, and neither
+//! way knows the other's (#2197). That it is not given twice is of the app, which
+//! changes of way with nothing in doubt.
 
 use rusqlite::{Connection, OptionalExtension as _, params};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use crate::commands::admit_command_in;
-use crate::store::{FlagStore, has_identity, i, journal_in, stop_first_in};
+use crate::store::{FlagStore, i, journal_in, stop_first_in};
 use crate::{Admission, CommandAdmission, ConversationKey, EntryPoint, FlagError, IngressKind};
 
 /// The table, created with the store.
@@ -30,6 +31,13 @@ pub(crate) const GIVEN: &str = "CREATE TABLE IF NOT EXISTS given(
 /// answer asks again within days.
 const KNOWN: u64 = 90 * 24 * 3600 * 1000;
 
+/// What a door calls the thing that an app gave it under `id`, in every store
+/// and as the message that its answer goes to.
+#[must_use]
+pub fn identity(id: &str) -> String {
+    format!("door:{id}")
+}
+
 /// What a person gives: all that makes the same identity the same thing, and
 /// nothing of when or from where it came again.
 #[derive(Debug, Clone, Copy)]
@@ -38,10 +46,10 @@ pub struct Gave<'a> {
     pub person: &'a str,
     /// The conversation that it is for.
     pub to: &'a str,
-    /// Whether they chose it in the app. Otherwise it went to the general one, or
-    /// to the one that their words chose: said again after a name changed, the
-    /// same words could choose another one, and they are the same thing.
-    pub chosen: bool,
+    /// The one that they chose in the app, as the app names it. It is part of what
+    /// they gave, and where that went is not: said again after a conversation moved
+    /// or changed its name, it is the same thing and it is where it was.
+    pub chosen: Option<&'a str>,
     /// The words, for that conversation.
     pub text: &'a str,
     /// All that they wrote, where its beginning chose the conversation.
@@ -61,8 +69,13 @@ impl Gave<'_> {
     /// The digest of it all.
     #[must_use]
     pub fn content(&self) -> String {
-        let to = self.chosen.then_some(self.to);
-        let it = json!([to, self.person, self.wrote(), self.recording, self.files]);
+        let it = json!([
+            self.chosen,
+            self.person,
+            self.wrote(),
+            self.recording,
+            self.files
+        ]);
         format!("sha256:{:x}", Sha256::digest(it.to_string().as_bytes()))
     }
 }
@@ -102,9 +115,6 @@ pub enum Given {
     Again,
     /// Another thing has its identity, here or in another conversation.
     Other,
-    /// Something came under its identity by another way: whether it is this is not
-    /// known.
-    Unsure,
     /// It is not there, and it is not taken.
     Refused(&'static str),
 }
@@ -156,9 +166,6 @@ impl FlagStore {
             } else {
                 Given::Other
             });
-        }
-        if has_identity(&tx, it.dedup)? {
-            return Ok(Given::Unsure);
         }
         if let Some(why) = it.refused {
             return Ok(Given::Refused(why));

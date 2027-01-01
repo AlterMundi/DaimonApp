@@ -115,3 +115,49 @@ async fn what_a_person_types_in_an_app_goes_where_it_says() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// What a door for the apps gave under an id is not of this Gateway: one with a file
+/// that comes here under the same id is taken with its file (SabioAstra on #2197).
+#[tokio::test]
+async fn what_a_door_has_under_the_same_id_is_not_taken_for_this_one() {
+    let (app, _db, dir, mut driver) = with_conversations(&[(A.thread_id, "Home")]);
+    let id = uuid::Uuid::now_v7().to_string();
+    let (to, item) = (
+        key(A),
+        json!({"text": "hola", "author": 100, "client_id": id}),
+    );
+    let gave = daimon_engine_flag::Giving {
+        dedup: &daimon_engine_flag::identity(&id),
+        gave: daimon_engine_flag::Gave {
+            person: "100",
+            to: to.as_str(),
+            chosen: None,
+            text: "hola",
+            typed: None,
+            recording: None,
+            files: &[],
+        },
+        way: daimon_engine_flag::Way::Words,
+        item: &item,
+        refused: None,
+    };
+    driver.give(gave, now()).unwrap();
+    let path = dir.path().join("different.txt");
+    std::fs::write(&path, "different").unwrap();
+    let file = crate::models::LocalAttachment {
+        path,
+        file_name: "different.txt".into(),
+        mime_type: Some("text/plain".into()),
+        kind: crate::models::AttachmentKind::Document,
+        transcript: None,
+    };
+    let kept = crate::files::retain_downloads(&app.shared.config.db_path, &[file]).unwrap();
+    let request =
+        json!({"binding": page_binding(&app), "text": "hola", "id": id, "files": [kept[0]]});
+    let said = conversation_inputs::command_input(&app, 100, &format!("submit {request}")).await;
+    said.unwrap();
+    let all = driver.journal(&to).unwrap();
+    assert_eq!(all.len(), 2, "{all:?}");
+    assert!(all[0].payload["files"].is_null());
+    assert_eq!(all[1].payload["files"][0]["name"], "different.txt");
+}

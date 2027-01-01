@@ -449,11 +449,11 @@ async fn an_app_of_today_writes_and_is_told_what_came_of_it() {
     assert!(client.receipt(&named).await.is_err());
     let item = json!({"text": "Hola", "author": "100"});
     let it = daimon_engine_flag::Giving {
-        dedup: &format!("web:{id}"),
+        dedup: &daimon_engine_flag::identity(id),
         gave: daimon_engine_flag::Gave {
             person: "100",
             to: "1:1",
-            chosen: false,
+            chosen: None,
             text: "Hola",
             typed: None,
             recording: None,
