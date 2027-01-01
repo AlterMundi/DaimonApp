@@ -2802,7 +2802,8 @@ impl Store {
                  FROM turns t
                  JOIN sessions s ON s.id = t.session_id
                  WHERE t.id = ?1 AND s.chat_id = ?2 AND s.thread_id = ?3
-                   AND t.execution_harness='codex'",
+                   AND t.execution_harness='codex'
+                   AND NOT EXISTS(SELECT 1 FROM merge_legs m WHERE m.local_turn = t.id)",
                 params![turn_id, session_key.chat_id, session_key.thread_id],
                 |row| {
                     Ok((
@@ -4415,6 +4416,42 @@ mod tests {
         assert_eq!(retry.prompt, "hello");
         assert!(retry.attachments.is_empty());
         assert_eq!(retry.review_mode.unwrap().base.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn a_turn_that_carried_a_retired_merge_is_not_retryable() {
+        let tmp = NamedTempFile::new().unwrap();
+        let store = Store::open(tmp.path(), &[100], &defaults()).unwrap();
+        let session = store
+            .ensure_session(SessionKey::new(1, Some(10)), 100, &defaults())
+            .unwrap();
+        for status in ["failed", "cancelled"] {
+            // Its packet never admitted, admitted, and no packet at all.
+            for leg in [Some("rejected"), Some("accepted"), None] {
+                let request = TurnRequest {
+                    session_key: session.key,
+                    from_user_id: 100,
+                    prompt: "hello".to_string(),
+                    runtime_instructions: None,
+                    attachments: vec![],
+                    review_mode: None,
+                    override_search_mode: None,
+                };
+                let turn = store.record_turn_started(session.id, &request).unwrap();
+                store.record_turn_finished(turn, status, None).unwrap();
+                if let Some(phase) = leg {
+                    store.conn.lock().unwrap().execute_batch(&format!(
+                        "INSERT INTO merge_operations VALUES('op-{turn}',{session},100,{turn},'{{}}','ready','older','2026-10-12T00:00:00Z');
+                         INSERT INTO merge_legs(id,operation,target,packet,phase,local_turn,instance_id) VALUES('leg-{turn}','op-{turn}','{{}}','packet','{phase}',{turn},'older');",
+                        session = session.id
+                    )).unwrap();
+                }
+                let retry = store
+                    .retry_request_for_turn(turn, session.key, 100)
+                    .unwrap();
+                assert_eq!(retry.is_some(), leg.is_none(), "{status} {leg:?}");
+            }
+        }
     }
 
     #[test]

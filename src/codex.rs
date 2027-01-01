@@ -1641,8 +1641,12 @@ impl CodexRunner {
                     let mut texts=Vec::new();
                     for item in turn["items"].as_array().into_iter().flatten() {
                         if let Some((role,text))=native_handoff_text(item) {
-                            text_truncated |= text.chars().count()>4000;
-                            let text=text.chars().take(4000).collect::<String>();
+                            let packet=text.starts_with("[Context integration /merge ");
+                            text_truncated |= packet || text.chars().count()>4000;
+                            // A packet of the retired /merge keeps its provenance marker; its text is not circulated again.
+                            let text=if packet {
+                                text.lines().next().unwrap_or_default().to_string()+" [Previously received context; consult original provenance, not a new firsthand contribution.]"
+                            } else {text.chars().take(4000).collect::<String>()};
                             texts.push(format!("{role}: {text}"));
                         }
                     }

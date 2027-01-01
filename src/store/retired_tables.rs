@@ -1,6 +1,16 @@
 //! Tables of functions this engine no longer has: the Nexus route, `/merge`
-//! and the team board. Nothing here reads or writes them. An older store keeps
-//! its rows, and a continuity bundle that carries them is restored whole.
+//! and the team board. Nothing writes them. An older store keeps its rows, and
+//! they still decide three things, each read here or named here:
+//!
+//! - `nexus_bindings`: a topic that was bound to one native thread on purpose
+//!   never takes another one of its directory ([`Store::retired_binding`]).
+//! - `nexus_input_context`: an input written for one thread, and sent late,
+//!   goes only to that thread ([`Store::retired_input_target`]).
+//! - `merge_legs`: a turn that carried a context packet is not sent again by
+//!   `/retry` (`Store::retry_request_for_turn`).
+//!
+//! `src/continuity.rs` carries the rows of a topic in its bundle and restores
+//! them whole, and `scripts/topic_acceptance.py` counts `team_tasks`.
 
 use super::*;
 
@@ -23,6 +33,44 @@ impl Store {
              CREATE TABLE IF NOT EXISTS team_task_marks(human_id INTEGER NOT NULL,chat_id INTEGER NOT NULL,
                high INTEGER NOT NULL,PRIMARY KEY(human_id,chat_id));",
         )?;
+        Ok(())
+    }
+
+    /// A topic somebody bound to its native thread on purpose.
+    pub(crate) fn retired_binding(&self, key: SessionKey) -> Result<bool> {
+        Ok(self.conn.lock().expect("store mutex poisoned").query_row(
+            "SELECT EXISTS(SELECT 1 FROM nexus_bindings
+                 WHERE json_extract(doc,'$.target.chat_id')=?1
+                   AND json_extract(doc,'$.target.topic_id')=?2)",
+            params![key.chat_id, key.thread_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Refuses an input that was written for another topic, person or native
+    /// thread than the ones it would reach now.
+    pub(crate) fn retired_input_target(
+        &self,
+        update: Option<i64>,
+        key: SessionKey,
+        human: i64,
+    ) -> Result<()> {
+        let moved: bool = self.conn.lock().expect("store mutex poisoned").query_row(
+            "SELECT EXISTS(SELECT 1 FROM nexus_input_context c WHERE c.update_id=?1
+               AND NOT EXISTS(SELECT 1 FROM sessions s
+                 WHERE s.chat_id=?2 AND s.thread_id=?3 AND s.creator_user_id=?4
+                   AND s.force_fresh_thread=0
+                   AND s.chat_id=json_extract(c.target,'$.chat_id')
+                   AND s.thread_id=json_extract(c.target,'$.topic_id')
+                   AND s.creator_user_id=json_extract(c.target,'$.human_user_id')
+                   AND s.codex_thread_id=json_extract(c.target,'$.native_thread_id')))",
+            params![update, key.chat_id, key.thread_id, human],
+            |r| r.get(0),
+        )?;
+        anyhow::ensure!(
+            !moved,
+            "The conversation this input was written for changed; it was not sent"
+        );
         Ok(())
     }
 }

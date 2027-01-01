@@ -3669,6 +3669,41 @@ fn workspace_cwd_change_keeps_the_topic_native_codex_thread() {
 }
 
 #[test]
+fn a_retired_nexus_binding_never_falls_back_to_latest_cwd_history() {
+    let _lock = codex_home_test_lock().lock().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let _guard = CodexHomeGuard::set(home.path());
+    std::fs::create_dir_all(home.path().join("sessions")).unwrap();
+    std::fs::write(
+        home.path().join("sessions/rollout-other.jsonl"),
+        serde_json::json!({"type":"session_meta","payload":{"id":"unrelated-latest-thread","cwd":sample_workspace(),"timestamp":"2026-10-12T00:00:00Z","source":"exec"}}).to_string(),
+    )
+    .unwrap();
+    let (app, db) = sample_app();
+    let store = &app.shared.store;
+    // Topic 7 was bound on purpose by the retired route; topic 8 never was.
+    rusqlite::Connection::open(db.path())
+        .unwrap()
+        .execute(
+            "INSERT INTO nexus_bindings VALUES('table','human:test',?1)",
+            [serde_json::json!({"target":{"listener_id":"listener","bot_id":123,"human_user_id":100,"chat_id":100,"topic_id":7,"native_thread_id":"unavailable-7"}}).to_string()],
+        )
+        .unwrap();
+    for (topic, expected) in [(7, "unavailable-7"), (8, "unrelated-latest-thread")] {
+        let key = SessionKey::new(100, Some(topic));
+        store.ensure_session(key, 100, &sample_defaults()).unwrap();
+        store
+            .set_session_codex_thread(key, &format!("unavailable-{topic}"))
+            .unwrap();
+        let session = store.get_session(key).unwrap().unwrap();
+        let resolved = resolve_session_codex_binding_from_history(&app.shared, session).unwrap();
+        assert_eq!(resolved.codex_thread_id.as_deref(), Some(expected));
+        let stored = store.get_session(key).unwrap().unwrap();
+        assert_eq!(stored.codex_thread_id.as_deref(), Some(expected));
+    }
+}
+
+#[test]
 fn keeps_truly_archived_session_unbound_when_no_active_replacement_exists() {
     let _lock = codex_home_test_lock().lock().unwrap();
     let codex_home = tempfile::tempdir().unwrap();

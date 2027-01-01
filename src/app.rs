@@ -3808,6 +3808,9 @@ impl App {
             session_key,
             from_user_id,
         )?;
+        self.shared
+            .store
+            .retired_input_target(update_id, session_key, from_user_id)?;
         let mut contextual_text = text.to_string();
         if !attachments.is_empty() {
             contextual_text.push_str(&format!(

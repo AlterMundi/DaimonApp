@@ -219,6 +219,8 @@ def real_old_engine_flip():
         for u in (u2, u3):
             o = next(x for x in obs['originals'] if x['dedup'] == f'tg:{u}')
             assert o['answers'] == 1 and new.received(o['id']) == 1, o
+        o = next(x for x in obs['originals'] if x['dedup'] == f'tg:{u1}')
+        assert new.received(o['id']) == 0, 'the message the old engine served ran again'
 
         assert f.other_turns() == other_before, 'another conversation changed'
         history = [e['event'] for e in f.flag('history', KEY)]

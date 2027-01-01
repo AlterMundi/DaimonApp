@@ -430,6 +430,11 @@ pub(super) async fn process_turn(
     } else {
         resolve_session_codex_binding_from_history(&shared, session)?
     };
+    shared.store.retired_input_target(
+        queued.update_id,
+        session.key,
+        queued.request.from_user_id,
+    )?;
     let bounded = shared
         .config
         .tribu
@@ -1402,6 +1407,7 @@ pub(super) async fn process_turn(
                                     if !super::routing::dispatch_admission_allowed(&shared,&instruction,true)? {bail!("Interaction admission retired before native submission; input retained");}
                                     let source=shared.store.interaction_source(id,requester_user_id)?;
                                     if let Some(external)=source.tribu_source.as_ref(){super::tribu::validate_integrated_source(&shared,external).await?;}
+                                    shared.store.retired_input_target(source.update_id,session_key,requester_user_id)?;
                                     shared.store.interaction_transport(id,requester_user_id,turn_id,crate::interaction::TransportPhase::Submitting,None)?;
                                     shared.store.heartbeat_claim_workflow_delegate(turn_id,requester_user_id,session_key,id)?;
                                 }
@@ -3259,6 +3265,9 @@ pub(super) fn resolve_session_codex_binding_from_history(
         .is_some_and(|p| p.mode == crate::config::TribuMode::Bounded && p.key() == session.key)
     {
         shared.store.tribu_check_thread(&session)?;
+        return Ok(session);
+    }
+    if shared.store.retired_binding(session.key)? {
         return Ok(session);
     }
     if session.force_fresh_thread || !shared.config.codex.auto_attach_latest_history {

@@ -4,6 +4,7 @@ No real model, Telegram or other being is contacted.
 """
 import json
 import pathlib
+import sqlite3
 import sys
 import threading
 import urllib.request
@@ -446,6 +447,55 @@ def oversized_active_source(binary):
         j.close()
 
 
+def retired_merge(binary):
+    j = Observer(binary)
+    try:
+        j.prepare()
+        # An old packet in the native history keeps only its marker.
+        marker = '[Context integration /merge old-operation; policy merge-research/v1]'
+        j.histories['native-topic-7'].append({'id': 'old-merge', 'status': 'completed', 'items': [
+            {'type': 'userMessage', 'content': [{'type': 'text', 'text': marker+'\nA sentence of another conversation.'}]},
+            {'type': 'agentMessage', 'text': 'Incorporated.'}]})
+        j.admit('/interaction observe #Alpha', topic=1)
+        j.wait(lambda: j.card() is not None)
+        source = j.row('SELECT source_doc FROM interaction_observer_attempts ORDER BY rowid DESC LIMIT 1')[0][0]
+        assert marker+' [Previously received context;' in source and json.loads(source)['text_truncated']
+        assert 'A sentence of another conversation' not in source
+        # A history whose pages repeat is not read as a whole one.
+        handle, summaries = j.handle_extra_rpc, j.summaries
+        def repeated(request, send):
+            paged = request.get('method') == 'thread/turns/list' and request['params'].get('itemsView') == 'full'
+            return handle(request, (lambda v: send({**v, 'result': {**v['result'], 'nextCursor': 'repeated'}})) if paged else send)
+        j.handle_extra_rpc = repeated
+        j.histories['native-topic-8'].append({'id': 'later', 'status': 'completed', 'items': [{'type': 'agentMessage', 'text': 'Later.'}]})
+        j.admit('/interaction observe #Beta', topic=1)
+        j.wait(lambda: j.has('Observer refresh could not be confirmed', 1))
+        assert j.summaries == summaries
+        j.handle_extra_rpc = handle
+        # /retry sends an ordinary failed turn again, never one that carried a packet.
+        session = j.row('SELECT id FROM sessions WHERE thread_id=7')[0][0]
+        ids = []
+        with sqlite3.connect(j.root/'state.sqlite') as db:
+            for status, phase in (('failed', 'rejected'), ('cancelled', 'accepted'), ('failed', None)):
+                turn = db.execute('INSERT INTO turns(session_id,from_user_id,prompt,status,started_at) VALUES(?,100,?,?,?)',
+                                  (session, f'{status} {phase}', status, '2026-10-12T00:00:00Z')).lastrowid
+                ids.append(turn)
+                if phase:
+                    db.execute("INSERT INTO merge_operations VALUES(?,?,100,?,'{}','ready','older','t')", (f'op-{turn}', session, turn))
+                    db.execute("INSERT INTO merge_legs(id,operation,target,packet,phase,local_turn,instance_id) VALUES(?,?,'{}','packet',?,?,'older')",
+                               (f'leg-{turn}', f'op-{turn}', phase, turn))
+        turns = j.row('SELECT count(*) FROM turns')[0][0]
+        for turn in ids[:2]:
+            j.handled(j.admit(f'/retry {turn}'))
+        j.idle()
+        assert j.row('SELECT count(*) FROM turns')[0][0] == turns
+        j.admit(f'/retry {ids[2]}')
+        j.wait(lambda: j.row('SELECT status FROM turns WHERE prompt=? AND id>?', ('failed None', ids[2])) == [('completed',)])
+        print('PASS rows of the retired merge: only its marker is observed, a repeated history page is refused, /retry never sends its packet again and still sends an ordinary turn')
+    finally:
+        j.close()
+
+
 def owner_observer_commands(binary):
     import signal
     import subprocess
@@ -544,3 +594,4 @@ if __name__ == '__main__':
     failed_synthesis_diagnostic(binary)
     owner_observer_commands(binary)
     oversized_active_source(binary)
+    retired_merge(binary)
