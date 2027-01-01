@@ -58,6 +58,7 @@ import sys
 SCHEMAS = ('hmk.deep-recall.binding/v1', 'dmk.deep-recall.binding/v1')  # DMK v3's and v4's
 SHELVES = ('identity', 'library', 'episodes')
 TYPES = ('episodic', 'semantic', 'procedural')
+PLACE = ('place', 'country', 'timezone')
 MODES = ('observed', 'reported', 'inferred', 'generated')
 VERSION = 'daimonapp-dmk-curate-mcp/1'
 MAX_TEXT = 32 * 1024
@@ -259,6 +260,11 @@ def common(args, argv):
     event = integer(args, 'event_ts', 0)
     if event is not None:
         argv += ['--event-ts', str(event)]
+    place = args.get('place')
+    if place is not None:  # DMK checks what it says, and its time zone
+        if not isinstance(place, dict) or set(place) - set(PLACE) or 'place' not in place:
+            raise ValueError(f'place is an object with {", ".join(PLACE)}; its own place is needed')
+        argv += ['--location-json', json.dumps(place, ensure_ascii=False)]
     return argv
 
 
@@ -285,6 +291,7 @@ class Curator:
         self.memoryctl = memoryctl
         self.binding = binding
         self.capable = None
+        self.places = True
 
     def env(self):
         # `memoryctl.py` is whichever `current` selects: DMK v3 reads the first name, v4 the second.
@@ -300,6 +307,7 @@ class Curator:
                                       stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
                 if done.returncode != 0 or flag not in done.stdout:
                     missing.append(f'{command} {flag}')
+                self.places = self.places and '--location-json' in done.stdout
             self.capable = not missing
             self.missing = missing
         if not self.capable:
@@ -308,6 +316,9 @@ class Curator:
 
     def run(self, argv):
         self.require_native_conditions()
+        if '--location-json' in argv and not self.places:
+            raise ValueError('this DMK runtime cannot keep a place (it needs v3.36.0): nothing was written; '
+                             'say the place in the text and leave `place` out')
         done = subprocess.run([sys.executable, '-B', self.memoryctl, *argv], env=self.env(), stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, timeout=TIMEOUT)
         if done.returncode != 0:
@@ -376,7 +387,7 @@ class Curator:
                 argv += [flag, value]
         argv = common(args, argv)
         if len(argv) == 5:
-            raise ValueError('nothing to correct: give text, title, summary, tags, importance, type, actor or event_ts')
+            raise ValueError('nothing to correct: give text, title, summary, tags, importance, type, actor, event_ts or place')
         try:
             kept = json.loads(rows[0]['source_metadata_json'] or '{}')
         except ValueError:
@@ -395,7 +406,8 @@ PROVENANCE = {
     'mode': {'type': 'string', 'enum': list(MODES),
              'description': 'observed, reported (by a human or source), inferred or generated.'},
     'reported_at': {'type': 'integer', 'description': 'When it was reported (Unix seconds), if known.'},
-    'date_precision': {'type': 'string', 'description': 'Precision of event_ts as stated (year, month, day...).'},
+    'date_precision': {'type': 'string', 'description': 'Precision of event_ts as stated: minute, day, month, year... '
+                                                        'With day, its hour means nothing.'},
     'evidence': {'type': 'array', 'items': {'type': 'string'},
                  'description': 'Attributed references (message, document, commit) supporting it.'},
     'correction_of': {'type': 'string', 'description': 'The record_uid of an earlier belief this corrects; '
@@ -406,14 +418,23 @@ FIELDS = {
     'tags': {'type': 'array', 'items': {'type': 'string'}, 'description': 'The actual subject/project labels.'},
     'importance': {'type': 'number', 'minimum': 0, 'maximum': 1},
     'type': {'type': 'string', 'enum': list(TYPES)},
-    'event_ts': {'type': 'integer', 'description': 'When the event happened (Unix seconds), only if known.'},
+    'event_ts': {'type': 'integer', 'description': 'When the event happened (Unix seconds), only if known: the time of the '
+                                                   'fact, not of when it was told (reported_at). Its day and hour are those of '
+                                                   'where the person was. If only the day is known, noon of that day there and '
+                                                   'date_precision day; never midnight in UTC, which is the day before in America.'},
+    'place': {'type': 'object', 'required': ['place'], 'additionalProperties': False,
+              'description': 'Where it happened, when the person was not at home: travelling, or living somewhere else for a '
+                             'time. Only as exact as what is known. Leave it out for what happened at home.',
+              'properties': {'place': {'type': 'string', 'description': 'The town or region, as the person names it.'},
+                             'country': {'type': 'string'},
+                             'timezone': {'type': 'string', 'description': 'Of that place, as Europe/Madrid.'}}},
     'actor': {'type': 'string', 'description': 'Who acted or said it, when that matters.'},
     **PROVENANCE,
 }
 GUIDE = ('Write durable DMK memory of this being, attributed to this body. Search with dmk_recall first. '
          'Keep biographical memory, one record per real project with its milestones, lasting decisions and '
          'transferable lessons; leave current branch/CI/deploy state and next actions to the project record. '
-         'Record the human or source, event and report dates, uncertainty, and human decisions apart from '
+         'Record the human or source, event and report dates, the place if it was not at home, uncertainty, and human decisions apart from '
          'assistant proposals. No secrets or credentials.')
 
 
