@@ -130,11 +130,11 @@ def journal_binding(client, config, provider, token):
 
 
 def told_by(row):
-    """How the person was told of one: by the `core`, by the `last_resort`, `not_told`, or `not_known`. The one answer, for every reader."""
+    """How the person was told of one: by the `core`, by the `bot`, `not_told`, or `not_known`. The one answer, for every reader."""
     receipt = json.loads(row['receipt']) if row['receipt'] else {}
     if receipt.get('outcome') == 'delivered':
-        # One of before was told by the bot itself.
-        return 'core' if receipt.get('message_ref', '').startswith('core-') else 'last_resort'
+        # Those of before the core told them went by the bot itself.
+        return 'core' if receipt.get('message_ref', '').startswith('core-') else 'bot'
     return 'not_told' if row['reason'] or receipt.get('outcome') in ('failed', 'withheld') else 'not_known'
 
 
@@ -212,7 +212,7 @@ class Receiver:
         self.thread = None
         self.view = {'state': 'checking', 'observed_at': None, 'incidents': [], 'personal': [], 'observers': [],
                      'observer_state': 'unobserved', 'truncated': False, 'delivery_enabled': self.deliver,
-                     'deliveries_behind_since': None, 'deliveries_held': 0}
+                     'deliveries_behind_since': None, 'deliveries_held': 0, 'outage': None}
         # Of this release: the files it was started from, also once `current` names another one.
         self.release = Path(__file__).resolve().parents[1].name
 
@@ -221,10 +221,6 @@ class Receiver:
         for path in (*root.glob('person*.json'), *root.glob('daimon-report*.json')):
             if path not in (self.person_path, self.daimon_report_path):
                 path.unlink()
-
-    def moved(self):
-        """Whether what it was started with is not what its settings lead to any more: it ends and is started again."""
-        return self.deliver and self.sender.moved()
 
     @contextmanager
     def database(self):
@@ -269,7 +265,7 @@ class Receiver:
                     LEFT JOIN withheld w USING(delivery_id) ORDER BY a.updated DESC LIMIT 20'''):
                 # A withheld notice was deliberately not sent; it is not a failed or uncertain send.
                 result['local_deliveries'].append({'delivery_id': row['delivery_id'],
-                    'state': row['state'], 'updated': row['updated'],
+                    'state': row['state'], 'updated': int(row['updated']),
                     'outcome': 'withheld' if row['reason'] else
                         json.loads(row['receipt'])['outcome'] if row['receipt'] else None,
                     'told': told_by(row),
@@ -301,7 +297,9 @@ class Receiver:
         try:
             self.authorized()
             if self.deliver:
-                self.settle()  # Also with no service: what the entry does not take may be told by now.
+                self.settle()  # Also with no service: what the entry took may be told by now, and that none arrives is told.
+                if self.sender.outage is not None:
+                    self.sender.outage.look()
             status = self.client.call('GET', '/v1/status', 'Status')
             records, truncated = self.client.collection('/v1/incidents', 'IncidentPage', processing_state='open')
             incidents = [r for r in records if r['projection']['receiving_scope'] == self.scope]
@@ -315,7 +313,6 @@ class Receiver:
                     'resolved_incidents': history[:20], 'history_truncated': history_truncated or len(history) > 20,
                     'observers': observers, 'truncated': truncated, 'delivery_enabled': self.deliver,
                     'deliveries_behind_since': self.behind_since,
-                    'deliveries_held': len(self.sender.held) if self.deliver else 0,
                     'observer_state': ('unobserved' if not observers else 'degraded'
                         if any(r['freshness'] != 'fresh' or r['source_state'] != 'healthy' for r in observers)
                         else 'healthy')}
@@ -344,6 +341,10 @@ class Receiver:
             with self.lock:
                 self.view = {**self.view, 'state': 'unavailable', 'error': code}
         finally:
+            if self.deliver:  # Also of a look that failed: it may be the same that holds them.
+                with self.lock:
+                    self.view = {**self.view, 'deliveries_held': len(self.sender.held),
+                                 'outage': self.sender.outage.state() if self.sender.outage is not None else None}
             self.write_down()
             self.tick_lock.release()
 
@@ -407,8 +408,8 @@ class Receiver:
                 or result['adapter_id'] != self.adapter or result['receipt'] != value):
             raise AlertsUnavailable('receipt_binding_mismatch')
         with self.database() as db:
-            db.execute('UPDATE attempts SET state=?,updated=? WHERE delivery_id=?',
-                       ('receipted', int(time.time()), delivery_id))
+            # `updated` stays when it ended.
+            db.execute('UPDATE attempts SET state=? WHERE delivery_id=?', ('receipted', delivery_id))
 
     def takes_withheld(self):
         """Whether the service's contract offers `withheld`. One before revision 1.1 has no
@@ -438,37 +439,42 @@ class Receiver:
             if str(error) not in REFUSED:
                 raise
             with self.database() as db:  # Not given again: neither what it says nor what it is of changes.
-                db.execute("UPDATE attempts SET state='refused',updated=? WHERE delivery_id=?", (int(time.time()), delivery_id))
+                db.execute("UPDATE attempts SET state='refused' WHERE delivery_id=?", (delivery_id,))
 
     def settle(self):
         """Keeps how each one ended that was given before, and was not known until now, one by one: what comes after it, or
         an end of this, takes nothing from it. Its receipt goes with the others. At least one is looked at, and for
         `settling` seconds: what is to be told now has its turn."""
-        known, ends, begun = True, time.monotonic() + self.settling, False
+        ends, begun = time.monotonic() + self.settling, False
 
         def goes_on():
             nonlocal begun
             first, begun = not begun, True
             return not self.closed.is_set() and (first or time.monotonic() < ends)
 
+        for delivery_id, ended in self.sender.settled(self.latest(), goes_on):
+            self.ended(delivery_id, ended)
+
+    def latest(self):
+        """Who says an incident as it is now, or None where that is not known. A service that does not answer is asked once."""
+        known = True
+
         def latest(producer, incident):
-            """The incident as it is now. None: it is not known. A service that does not answer is asked once for all of them."""
             nonlocal known
             try:
                 return self.incident_of({'producer_id': producer, 'incident_id': incident})['projection'] if known else None
             except AlertsUnavailable as error:
                 known = str(error) in ('not_found', 'incident_binding_mismatch')
                 return None
-
-        for delivery_id, ended in self.sender.settled(latest, goes_on):
-            try:
-                if ended['outcome'] == 'withheld' and not self.takes_withheld():
-                    ended = {**ended, 'outcome': 'failed'}
-            except DeliveryDeferred:
-                continue  # It was taken back, and that stays: the next look withholds it.
-            self.ended(delivery_id, ended)
+        return latest
 
     def ended(self, delivery_id, outcome):
+        """Its receipt, kept. None: the service did not say if it takes that it was withheld, and the next look says it again."""
+        try:
+            if outcome['outcome'] == 'withheld' and not self.takes_withheld():
+                outcome = {**outcome, 'outcome': 'failed'}
+        except DeliveryDeferred:
+            return None
         reason = outcome.get('withheld_reason')
         if outcome['outcome'] == 'failed':
             outcome = {'outcome': 'failed'}
@@ -478,7 +484,7 @@ class Receiver:
             result = {'request_id': db.execute('SELECT request_id FROM attempts WHERE delivery_id=?', (delivery_id,)).fetchone()[0], **outcome}
             validate(result, 'ReceiptInput')
             db.execute('UPDATE attempts SET state=?,receipt=?,updated=? WHERE delivery_id=?',
-                       (result['outcome'], json.dumps(result), int(time.time()), delivery_id))
+                       (result['outcome'], json.dumps(result), time.time(), delivery_id))
             self.sender.forget(db, delivery_id)
         return result
 
@@ -697,7 +703,7 @@ class Receiver:
     def told_of(self, incidents):
         """How the person was told of each one (`told_by`), by what its notices came to: that it was told goes
         before that it is not known, and that before that it was not. None where no notice was given yet."""
-        order, found = ('not_told', 'not_known', 'last_resort', 'core'), {}
+        order, found = ('not_told', 'not_known', 'bot', 'core'), {}
         with self.database() as db:
             for incident in incidents:
                 names = [d['delivery_id'] for d in incident.get('deliveries', ()) if d['adapter_id'] == self.adapter]
@@ -724,8 +730,6 @@ class Receiver:
                                  (delivery_id, int(time.time()) - 30 * 86400)).fetchone()
         if claimed:
             return  # Restart or a parallel receiver can never repeat the send.
-        if not withhold:
-            self.sender.ready()
         if not withhold and value['processing_state'] == 'open':
             # The open view was read at tick start; an incident resolved since then,
             # with nothing lost, is withheld instead of announced as a stale outage.
@@ -734,7 +738,7 @@ class Receiver:
             current = self.reread(value)['projection']
             if current['processing_state'] == 'resolved' and current['work_preserved']:
                 withhold = 'already_resolved'
-            value = {**current, 'processing_state': 'open'}  # What is told is said of it as it is now.
+            value = {**current, 'processing_state': 'open'}
         # Asked before any local or service claim, so a failure here strands nothing.
         unsent = {'outcome': 'failed'}
         if withhold and self.takes_withheld():
@@ -766,6 +770,7 @@ class Receiver:
         # A withheld notice is never sent: it is a final `withheld` with its reason, or where the
         # service does not offer that, `failed`. The journal keeps the reason either way.
         card = self.cards.pointer(value) if self.cards is not None and not withhold else None
-        ended = unsent if withhold else self.sender.send(delivery_id, value, card=card)
-        if ended is not None:
-            self.gives(delivery_id, self.ended(delivery_id, ended))
+        ended = unsent if withhold else self.sender.send(delivery_id, value, self.latest(), card=card)
+        result = ended and self.ended(delivery_id, ended)
+        if result:
+            self.gives(delivery_id, result)

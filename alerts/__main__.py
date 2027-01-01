@@ -52,8 +52,6 @@ def watch(config):
         while release() in (of, None) and not ended.wait(5):
             if not all(each.thread.is_alive() for each in running):
                 return 1
-            if receiver.moved():
-                return 0
         return 0
     finally:
         for each in reversed(running):
@@ -77,7 +75,7 @@ def main():
         print(json.dumps({'state': found['state'], 'release': found.get('release'), 'current': serves, 'observed_at': found['observed_at'],
                           'observer_state': found.get('observer_state'), 'error': found.get('error'),
                           'open_incidents': len(found.get('incidents', ())),
-                          'deliveries_behind_since': found.get('deliveries_behind_since'), 'deliveries_held': found.get('deliveries_held'),
+                          'deliveries_behind_since': found.get('deliveries_behind_since'), 'deliveries_held': found.get('deliveries_held'), 'outage': found.get('outage'),
                           'person_file': str(person_file(config, receiving)), 'daimon_file': str(daimon_file(config, receiving))}))
         return 0 if found['state'] == 'available' else 1
     except (ValueError, KeyError, OSError, AlertsUnavailable, sqlite3.Error) as error:

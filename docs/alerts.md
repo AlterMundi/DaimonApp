@@ -69,64 +69,68 @@ In each home, in this order, by its release:
 3. `python3 -I RELEASE/alerts --config FILE --state` says `available`, and one real notice was
    seen delivered or withheld. Only then is the web turned off there.
 
-## Who tells the person, and the last resort
+## Who tells the person, and who says that alerts do not arrive
 
 Who decides is this; who talks to the person is the core. `alerts/sender.py` gives each
 notice to the entry of the conversation with `daimon-engine-flag STORE notice`, which says
 it there as any notice of its own, for every client, and begins no turn. How it went is read
 at each look, also after a restart.
 
-An alert may be that this entry is down, so there is one exception, and it stays:
+**A notice never changes its way.** It goes by the core, or it waits for it. What the bot
+says is another thing, and the only one that it says:
 
-- **One way for each notice, and which one is a fact of the flag store.** One that the
-  entry did not take in 120 seconds (`WAIT`, the one place) is taken back with
-  `notice-withdraw`, and only when that says `withdrawn` is it told by the bot. What the
-  entry took is never told by the bot, also if the entry ended with it: it is not known
-  until the entry is back, and after a day it stays so.
-- **Once.** What may have arrived is not sent again, and only what Telegram says that it put
-  in this Topic, with its number, is told. Telegram that asks to wait is asked once more after
-  that time. The limit that the entries share is waited for, and is no try. Where nobody answers
-  for the bot, nothing was asked of Telegram: it is asked three times more, after one, two and
-  four minutes. Anything else is final.
-- **Where it was first given, and nowhere else.** The store and which file it is, the conversation,
-  the bot, its address and its credential (as a digest) are kept with each one, and are looked at
-  right before each thing that is done with it, by any way. With others it is held, also when the
-  store is replaced as this runs (it then ends and is started again, as with another release): it
-  is told in no other place, goes on if they come back, and is counted in
-  `deliveries_held`. What is new goes by the new ones. To change them, wait until none is given
-  (`deliveries_held` 0 and no `not_known` of today), or accept that those end as not known.
-- **Only to the person.** The conversation is of the person alone, the bot is that of `bot_id`
-  (with a last resort it has to be said),
-  and where the flag store names the conversation of the being (`receives`) it is that one. Before
-  one is claimed this is asked; if it is not so nothing is claimed.
-- **For a day.** It is looked at in the same place, so one whose day ends halfway ends there. After that nothing more is given, taken back or sent, and what is known of it is
-  its end.
-- **Its text says so** (`last_resort` in the lexicon).
-- **What ended is not told late.** Before one that nobody took is given again, and before each
-  asking of the bot for one that surely was not sent, its incident is read. If it ended with
-  nothing lost, it is taken back and withheld (`already_resolved`). The words are made as they
-  are offered, in one place: that nothing was lost is said only if it is known then, open or not,
-  so not with the service of Alerts down. If work may be lost by now and it said that it was
-  not, it is taken back and given again with other words, under its name and `-loss`. Its limit:
-  what the entry took already stays as it was said, and only a later notice of that incident
-  says more.
+- **That alerts are not arriving.** An alert may be that this entry is down, and then it cannot
+  say so. When a notice has waited for 120 seconds (`WAIT`, the one place), also one that the entry took
+  and did not tell, the bot says that alerts do not reach the conversation, how many wait and where
+  they are seen (`outage` in the lexicon). It says it again only if since then the core told a
+  notice, or a day passed. Its limit: during an outage Telegram says that alerts wait, not what each
+  one is. The apps show them.
+- **Once.** The attempt is written and then it is sent. What may have arrived is not sent again, and
+  only what Telegram says that it put in this Topic, with its number, is `told`. Telegram that asks
+  to wait is asked once more after that time. The limit that the entries share is waited for, and is no
+  try; where the store cannot be asked, that one message goes without it. Where nobody answers for the
+  bot, it is asked three times more, after one, two and four minutes. Anything else is final.
+- **Nothing depends on it.** The credential is read as it is used, and only the bot of `bot_id` is
+  asked. Without it, or with another one, the alerts go on by the core, and `outage.ready` of
+  `view.json` is false. A being with no bot has no `[alerts.core.last_resort]`: its notices wait.
+- The sending itself is `scripts/topic/bot_message.py`, the one piece of this host for a
+  message by the bot without an entry.
+
+Of each notice:
+
+- **Its words are of the moment in which it is offered.** The store is asked first where it is. Only where
+  it is not there is it offered: its incident is read then, and then its words are made. That nothing was
+  lost is said only if it is known then. If its incident ended with nothing lost before anybody
+  took it, it is taken back and withheld (`already_resolved`). If work may be lost by now and it
+  said that it was not, it is taken back and given again with other words, under its name and
+  `-loss`. Its limit: what the entry took already stays as it was said, and only a later notice of
+  that incident says more.
+- **It goes where it was first given, and nowhere else.** Each flag store has an identity of its own,
+  random and made with it (`daimon-engine-flag STORE identity`). It is kept with the notice before the
+  first offer, and each command names it (`of IDENTITY`): the store compares it in the same transaction
+  in which it does what is asked. With another store in that place, also in the same file, the notice is
+  held: it goes on if its store comes back, in that place or in another that the settings name. None
+  is made by asking. Its limit: a copy of a store is the same one, as it was when it was copied.
+- **For a day.** After that nothing more is given or taken back, and what is known of it is its end.
+- **What fails of one is of that one.** It is counted in `deliveries_held`, and the others, the report
+  for the heartbeat and the new alerts go on. Only the journal of the receiver or its own authority
+  ends a look.
 - **They take turns.** How those of before went is looked at for ten seconds in each look, one at
   least, the longest not looked at first, and each end is kept as it is known.
-- **Its limit:** if what fails is the way from the entry to Telegram, the entry took the
-  notice and keeps it until that way is back. The bot does not tell it: it would be told
-  twice. The apps show it meanwhile.
-- The sending itself is `scripts/topic/bot_message.py`, the one piece of this host for a
-  message by the bot without an entry, and it counts in the same limit of the bot.
-- A being with no bot has none: its notice stays written, and the entry tells it when it
-  is back.
 
-`local_deliveries` of `view.json` has one answer for every reader, `told`: `core`,
-`last_resort`, `not_told` or `not_known`.
+**Which conversation is the general one** is what the `[interaction]` of `receiver_config` names
+(`chat_id`, `topic_id`), and it has to be of the person alone. It is no setting of the alerts. What microphones
+hear may go to another one (`receives` of the flag store), and that says nothing of this. When the
+settings of the old Gateway go away, this moves with those of the door of the apps
+(`docs/runbooks/door-of-the-apps.md`), which reads the same file.
+
+`local_deliveries` of `view.json` has one answer for every reader, `told`: `core`, `bot` (those of
+before the core told them), `not_told` or `not_known`. `outage` has when the bot last said that they do
+not arrive (`at`) and what came of it (`told`, `not_told`, `not_known` or `not_yet`).
 
 ```toml
 [alerts.core]
 flag_store = "/home/USER/.local/state/daimon-engine-flag/FLAG.sqlite"
-conversation = "CHAT:THREAD"   # the general one
 
 [alerts.core.last_resort]      # only with Telegram
 token_file = "/home/USER/.config/BEING/bot.token"
@@ -163,7 +167,7 @@ python3 -I RELEASE/alerts --config FILE --state
 ```
 
 Set `deliver = true` after grants and `[alerts.core]` are there. A notice goes only to
-the conversation that it names, of the control human. Credential rotation
+the general conversation, of the control human. Credential rotation
 or receiving-authority changes require requalification; old journal history is
 preserved. No token, private error or endpoint enters frontend data or logs.
 

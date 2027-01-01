@@ -14,7 +14,7 @@ import re
 LEXICON_PATH = Path(__file__).with_name('lexicon.json')
 LANGUAGE_KEYS = {'subjects', 'open', 'headline', 'resolved', 'consequences', 'human_next',
                  'daimon_next', 'work_preserved', 'work_unconfirmed',
-                 'card_title', 'card_pointer', 'card_pointer_other', 'channel_consequence', 'channel_next', 'last_resort'}
+                 'card_title', 'card_pointer', 'card_pointer_other', 'channel_consequence', 'channel_next', 'outage'}
 
 
 class Notices:
@@ -100,9 +100,9 @@ class Notices:
         return {'title': words['headline'].format(**self.names(projection)),
                 'meaning': f'{consequence} {preserved}', 'next': self.following(projection)}
 
-    def last_resort(self):
-        """What a notice says that did not come by the conversation (sender.py)."""
-        return self.languages[self.language]['last_resort']
+    def outage(self, waiting):
+        """That the alerts do not arrive by the conversation (sender.py), how many wait, and where they are seen."""
+        return self.languages[self.language]['outage'].format(waiting=waiting)
 
     def consequence(self, projection):
         """By phase before code: Alerts takes a closed list of codes, and a phase can say more than one of them."""

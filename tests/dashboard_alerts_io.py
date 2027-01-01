@@ -44,6 +44,7 @@ SAID = 200, {'ok': True, 'result': {'message_id': 17, 'message_thread_id': 7, 'c
 
 class NativeProvider:
     human = 100
+    receiver = {'interaction': {'chat_id': 100, 'topic_id': 7}}
     binding_bytes = b'fictional receiving authority'
     allowed = True
     def assert_binding(self): pass
@@ -58,11 +59,10 @@ class NoticeSender:
         self.calls = []
         self.outcome = {'outcome': 'delivered', 'message_ref': 'message-17', 'destination_ref': 'human-100'}
     def assert_binding(self): pass
-    held = ()
-    def ready(self): pass
-    def settled(self, over, goes_on): return []
+    held, outage = (), None
+    def settled(self, latest, goes_on): return []
     def forget(self, db, name): pass
-    def send(self, name, projection, card=None):
+    def send(self, name, projection, latest, card=None):
         self.calls.append(projection)
         return dict(self.outcome)
 
@@ -349,10 +349,11 @@ class Receiving(unittest.TestCase):
         with closing(sqlite3.connect(db_path)) as db, db:
             db.executescript('CREATE TABLE users(tg_user_id int, allowed int); INSERT INTO users VALUES(100,1);')
         owner = f'[session_control]\nsocket_path="{socket_path}"\nhuman_id=100\n'
+        general = '[interaction]\nchat_id=100\ntopic_id=7\n'
         state = f'db_path="{db_path}"\n'
         before_config = f'[telegram]\napi_base="http://127.0.0.1:8081"\nbot_token_file="{token}"\n'
-        old_profile = profile('embedded.toml', state + owner + before_config)
-        gateway_profile = profile('gateway.toml', state + owner + '[telegram]\nexternal_polling=true\n')
+        old_profile = profile('embedded.toml', state + owner + general + before_config)
+        gateway_profile = profile('gateway.toml', state + owner + general + '[telegram]\nexternal_polling=true\n')
         adapter_profile = profile('adapter.toml', owner + before_config + 'external_polling=true\n')
         meter = profile('meter.toml', f'port=8081\ntoken_file="{token}"\nstate_dir="{root}/meter"\n')
         journal = Journal(root / 'meter')
@@ -360,7 +361,7 @@ class Receiving(unittest.TestCase):
         journal.bind_bot(private_token(token).hex())
         grants = root / 'grants'
         config = {**self.config, 'bot_username': 'FixtureBot', 'receiver_config': str(old_profile),
-                  'alerts': {**self.config['alerts'], 'core': {'flag_store': '/fictional', 'conversation': '100:7'}},
+                  'alerts': {**self.config['alerts'], 'core': {'flag_store': '/fictional'}},
                   'state_dir': str(root / 'sessions'), 'traffic': {'enabled': True, 'meter_config': str(meter)},
                   'companion': {'enabled': True, 'grants_dir': str(grants)}}
         legacy = Provider(config)
@@ -412,23 +413,38 @@ class Receiving(unittest.TestCase):
         self.assertEqual(self.receiver.snapshot()['error'], 'credential_binding_changed')
 
     def core(self, **last_resort):
-        """A receiver that tells by the core: its `daimon-engine-flag` is a file that says what each one answers."""
+        """A receiver that tells by the core: its `daimon-engine-flag` is a file that keeps notices as that one does, for the
+        store whose identity is what the file of the store says. `says` has it answer something else."""
         self.answers = self.root / 'answers.json'
-        self.answers.write_text(json.dumps({'notice': {'state': 'written'}, 'notice-withdraw': {'state': 'withdrawn'},
-                                            'bot-write': None, 'bot-limited': None, 'receives': None}))
+        self.answers.write_text('{}')
         flag = self.root / 'flag'
         flag.write_text(f'''#!/usr/bin/python3
-import json, sys
-with open({str(self.root / 'asked')!r}, 'a') as asked: asked.write(json.dumps(sys.argv[1:]) + chr(10))
-said = json.load(open({str(self.answers)!r}))
-said = said[sys.argv[2] if sys.argv[2] in said else 'notice']  # Where it stands, also as `notice-state`.
-sys.exit(1) if said == 'down' else print(json.dumps(said))
+import json, pathlib, sys
+root = pathlib.Path({str(self.root)!r})
+store, args = pathlib.Path(sys.argv[1]), sys.argv[2:]
+with open(root / 'asked', 'a') as asked: asked.write(json.dumps(args) + chr(10))
+said = json.loads((root / 'answers.json').read_text())
+if said.get('all') == 'down' or not store.exists(): sys.exit(1)
+if args == ['identity']: print(json.dumps(store.read_text() or None)); sys.exit()
+of, identity, command, *rest = args
+assert of == 'of'
+if identity != store.read_text(): print(json.dumps(dict(state='another_store'))); sys.exit()
+if said.get(command) == 'down': sys.exit(1)
+if command in said: print(json.dumps(said[command])); sys.exit()
+if command.startswith('bot-'): print('null'); sys.exit()
+kept = root / ('notices-' + identity)
+notices = json.loads(kept.read_text()) if kept.exists() else dict()
+one = notices.get(rest[1])
+if command == 'notice' and one is None: one = notices[rest[1]] = dict(text=rest[2], state='written')
+if command == 'notice': assert one['text'] == rest[2]
+if command == 'notice-withdraw' and one and one['state'] == 'written': one['state'] = 'withdrawn'
+kept.write_text(json.dumps(notices))
+print(json.dumps(dict(state=one['state'] if one else 'none')))
 ''')
         flag.chmod(0o700)
-        for name in ('flag.sqlite', 'other.sqlite'):
-            (self.root / name).touch()
-        self.config['alerts']['core'] = {'flag_store': str(self.root / 'flag.sqlite'), 'conversation': '100:7',
-                                         **({'last_resort': last_resort} if last_resort else {})}
+        self.store = self.root / 'flag.sqlite'
+        self.store.write_text('first')
+        self.config['alerts']['core'] = {'flag_store': str(self.store), **({'last_resort': last_resort} if last_resort else {})}
         patched = patch('alerts.sender.FLAG', flag)
         patched.start()
         self.addCleanup(patched.stop)
@@ -436,11 +452,18 @@ sys.exit(1) if said == 'down' else print(json.dumps(said))
         return self.make_receiver()
 
     def says(self, **answers):
-        self.answers.write_text(json.dumps({**json.loads(self.answers.read_text()), **{k.replace('_', '-'): v for k, v in answers.items()}}))
+        """What the flag answers from now on to each command, or to `all`. None: what it keeps."""
+        self.answers.write_text(json.dumps({k.replace('_', '-'): v for k, v in answers.items()}))
+
+    def stands(self, state, of='first'):
+        """The entry did this with all that were written."""
+        kept = self.root / f'notices-{of}'
+        kept.write_text(json.dumps({name: {**one, 'state': state if one['state'] != 'withdrawn' else 'withdrawn'}
+                                    for name, one in json.loads(kept.read_text()).items()}))
 
     def asked(self, command):
-        rows = [json.loads(line) for line in (self.root / 'asked').read_text().splitlines()]
-        return [row[2:] for row in rows if row[1] == command]
+        rows = [json.loads(line) for line in (self.root / 'asked').read_text().splitlines()] if (self.root / 'asked').exists() else []
+        return [row[3:] for row in rows if row[0] == 'of' and row[2] == command]
 
     def bot(self, *replies):
         """A Telegram that answers these in order: (code, body), or None, which breaks the answer."""
@@ -472,7 +495,22 @@ sys.exit(1) if said == 'down' else print(json.dumps(said))
 
     def older(self, receiver, seconds):
         with receiver.database() as db:
-            db.execute('UPDATE given SET at=at-?, again=max(0, again-?)', (seconds, seconds))
+            db.execute('UPDATE given SET at=at-?, waits=waits-?', (seconds, seconds))
+            db.execute('UPDATE outage SET at=at-?, again=max(0, again-?)', (seconds, seconds))
+            db.execute('UPDATE attempts SET updated=updated-?', (seconds,))
+
+    def given(self, receiver):
+        with receiver.database() as db:
+            return [dict(row) for row in db.execute('SELECT * FROM given ORDER BY at, delivery_id')]
+
+    def reasons(self, receiver):
+        return [d.get('withheld_reason') for d in receiver.snapshot()['local_deliveries']]
+
+    def outage(self, receiver):
+        return receiver.snapshot()['outage']['told']
+
+    def unknown(self, receiver):
+        return patch.object(receiver, 'incident_of', side_effect=AlertsUnavailable('service_unavailable'))
 
     def test_the_core_tells_it_once_and_how_it_went_is_read_later(self):
         receiver = self.core()
@@ -482,123 +520,466 @@ sys.exit(1) if said == 'down' else print(json.dumps(said))
         self.assertEqual(key, '100:7')
         for diagnostic in (self.projection['summary'], self.projection['action'], 'fixture', 'payment_required'):
             self.assertNotIn(diagnostic, text)
-        # With no bot to tell it by it stays written, for when the entry is back: also after a restart, and with no answer.
+        # It waits for the entry for as long as its day lasts, also after a restart and with no answer. It is offered once.
         receiver = self.make_receiver()
         self.older(receiver, sender.WAIT)
-        for answer in ({'state': 'written'}, 'down', {'state': 'taken'}, {'state': 'pending'}):
-            self.says(notice=answer)
+        for state in ('written', 'down', 'taken', 'pending'):
+            self.says(**({'all': 'down'} if state == 'down' else {}))
+            if state != 'down':
+                self.stands(state)
             receiver.tick()
-            self.assertEqual(self.state(receiver), ('uncertain', 'not_known'), answer)
-        self.assertEqual(self.asked('notice-withdraw'), [])
-        self.says(notice={'state': 'delivered'})
+            self.assertEqual(self.state(receiver), ('uncertain', 'not_known'), state)
+        self.stands('delivered')
+        receiver.tick()
         receiver.tick()
         self.assertEqual(self.state(receiver), ('delivered', 'core'))
-        count = len(self.asked('notice'))
-        self.assertEqual({tuple(row) for row in self.asked('notice')}, {(key, name, text)})
-        receiver.tick()
-        self.assertEqual(len(self.asked('notice')), count)
+        self.assertEqual((len(self.asked('notice')), self.asked('notice-withdraw'), self.given(receiver)), (1, [], []))
 
-    def test_what_the_entry_does_not_take_is_taken_back_and_then_told_by_the_bot(self):
-        calls, bot = self.bot(SAID)
-        receiver = self.core(**bot)
-        receiver.tick()
-        self.older(receiver, sender.WAIT - 30)
-        receiver.tick()
-        self.assertEqual((calls, self.asked('notice-withdraw')), ([], []))
-        self.older(receiver, 30)
-        # Also with the service of the alerts down: its receipt goes when it is back.
-        call, self.client.call = self.client.call, lambda *_: (_ for _ in ()).throw(AlertsUnavailable('service_unavailable'))
-        receiver.tick()
-        self.client.call = call
-        [sent] = calls
-        self.assertEqual((sent['chat_id'], sent['message_thread_id']), (100, 7))
-        self.assertTrue(sent['text'].endswith(receiver.notices.last_resort()))
-        for _ in range(2):
-            receiver.tick()
-        self.assertEqual((self.state(receiver), len(calls)), (('delivered', 'last_resort'), 1))
-
-    def test_what_the_entry_took_is_never_told_by_the_bot(self):
-        calls, bot = self.bot()
-        receiver = self.core(**bot)
-        receiver.tick()
-        self.older(receiver, sender.WAIT)
-        # It takes it between the look and the taking back; and then it ends, and nobody knows.
-        self.says(notice_withdraw={'state': 'taken'})
-        receiver.tick()
-        self.says(notice='down')
-        receiver.tick()
-        self.assertEqual((self.state(receiver), calls), (('uncertain', 'not_known'), []))
-        self.older(receiver, sender.ASKED)
-        receiver.tick()
-        self.assertEqual((self.state(receiver), calls), (('uncertain', 'not_known'), []))
-        with receiver.database() as db:
-            self.assertEqual(db.execute('SELECT count(*) FROM given').fetchone()[0], 0)
+    # What is said of it, at each cut between reading, claiming, offering and answering.
 
     def resolve(self, **changes):
         self.publish({**self.projection, 'revision': 2, 'processing_state': 'resolved', 'updated_at': self.projection['updated_at'] + 1, **changes})
 
-    def ends_before_it_is_taken(self, **bot):
-        receiver = self.core(**bot)
+    def said(self, receiver):
+        """For each one offered, whether its words say that nothing was lost, that it is not known, or neither."""
+        words = receiver.notices.languages[receiver.notices.language]
+        return ['safe' if words['work_preserved'] in text else 'doubt' if words['work_unconfirmed'] in text else '' for _, _, text in self.asked('notice')]
+
+    def test_what_is_offered_is_said_as_it_is_then(self):
+        loss, safe = {'work_preserved': False}, {}
+        for changes, then in ((None, 'safe'), ('unknown', 'doubt'), (loss, 'doubt'), (safe, None)):
+            for cut in ('claimed', 'not written'):
+                with self.subTest(changes=changes, cut=cut):
+                    self.tearDown()
+                    self.setUp()
+                    receiver = self.core()
+                    def happens():
+                        if isinstance(changes, dict):
+                            self.resolve(**changes)
+                    if cut == 'claimed':
+                        # It changes as it is claimed, after it was read for that.
+                        call = self.client.call
+                        def claims(method, route, *rest):
+                            said = call(method, route, *rest)
+                            if route.endswith('/claim'):
+                                happens()
+                                if changes == 'unknown':
+                                    self.client.call = lambda *_: (_ for _ in ()).throw(AlertsUnavailable('service_unavailable'))
+                            return said
+                        self.client.call = claims
+                        receiver.tick()
+                        self.client.call = call
+                    else:
+                        # The first offer does not get there: its words are of then, and are not kept for later.
+                        self.says(notice='down')
+                        receiver.tick()
+                        (self.root / 'asked').unlink()
+                        self.says()
+                        happens()
+                        receiver = self.make_receiver()
+                        if changes == 'unknown':
+                            with self.unknown(receiver):
+                                receiver.settle()
+                        else:
+                            receiver.settle()
+                    self.assertEqual(self.said(receiver), [then] if then else [])
+                    if then is None:
+                        receiver.tick()
+                        self.assertIn('already_resolved', self.reasons(receiver))
+                        self.assertEqual((self.incident()['deliveries'][0]['state'], self.given(receiver)), (self.held, []))
+
+    def test_one_that_is_there_is_not_offered_again_and_changes_only_if_what_it_says_is_not_so(self):
+        receiver = self.core()
+        receiver.tick()
+        name = self.asked('notice')[0][1]
+        with self.unknown(receiver):
+            receiver.settle()
+        self.assertEqual((self.said(receiver), self.asked('notice-withdraw')), (['safe'], []))
+        self.resolve(work_preserved=False)
+        receiver.settle()
+        self.assertEqual([row[1] for row in self.asked('notice')], [name, name + '-loss'])
+        self.assertEqual((self.said(receiver), len(self.asked('notice-withdraw'))), (['safe', 'doubt'], 1))
+        receiver.settle()
+        self.stands('delivered')
+        receiver.tick()
+        self.assertEqual((self.state_of('credit-1'), len(self.asked('notice')), self.given(receiver)), ('delivered', 2, []))
+
+    def test_what_the_entry_took_stays_as_it_was_said(self):
+        for changes in ({}, {'work_preserved': False}):
+            with self.subTest(changes=changes):
+                self.tearDown()
+                self.setUp()
+                receiver = self.core()
+                receiver.tick()
+                self.resolve(**changes)
+                self.says(**{'notice_withdraw': {'state': 'taken'}})  # As it is taken back.
+                receiver.settle()
+                self.says()
+                self.assertEqual(self.waits_for(receiver), {'taken'})
+                self.stands('delivered')
+                receiver.settle()
+                self.assertEqual((len(self.asked('notice')), self.given(receiver)), (1, []))
+                self.assertIn('core', {d['told'] for d in receiver.snapshot()['local_deliveries']})
+
+    def test_what_ended_before_it_was_taken_is_withheld(self):
+        receiver = self.core()
         receiver.tick()
         self.resolve()
-        # It is known, but the service does not say yet if it takes that: taken back, it is not told by the bot.
+        # It is known, but the service does not say yet if it takes that.
         call = self.client.call
         self.client.call = lambda method, route, *rest: call(method, route, *rest) if route != '/v1/contract' else (
             _ for _ in ()).throw(AlertsUnavailable('service_unavailable'))
-        self.older(receiver, sender.WAIT)
         receiver.tick()
-        self.assertEqual(len(self.asked('notice-withdraw')), 1)
-        self.client.call = lambda *_: (_ for _ in ()).throw(AlertsUnavailable('service_unavailable'))
-        self.says(notice={'state': 'withdrawn'})
-        receiver.tick()
+        self.assertEqual(self.waits_for(receiver), {'over'})
         self.client.call = call
         for _ in range(2):
             receiver.tick()
         [local] = [d for d in receiver.snapshot()['local_deliveries'] if d.get('withheld_reason') == 'already_resolved']
-        self.assertEqual((local['outcome'], local['told']), ('withheld', 'not_told'))
+        self.assertEqual((local['outcome'], local['told'], self.given(receiver)), ('withheld', 'not_told', []))
         self.assertEqual(self.incident()['deliveries'][0]['state'], self.held)
-        with receiver.database() as db:
-            self.assertEqual(db.execute('SELECT count(*) FROM given').fetchone()[0], 0)
 
-    def test_what_ended_before_it_was_taken_is_withheld(self):
-        self.ends_before_it_is_taken(**self.bot()[1])
+    def test_after_its_day_nothing_more_is_given_or_taken_back(self):
+        for way, state, ended in (('core', 'written', ('uncertain', 'not_known')), ('core', 'delivered', ('delivered', 'core')),
+                                  ('core', 'withdrawn', ('failed', 'not_told')), ('over', 'withdrawn', ('withheld', 'not_told')),
+                                  ('taken', 'pending', ('uncertain', 'not_known')), ('core', 'down', ('uncertain', 'not_known'))):
+            with self.subTest(way=way, state=state):
+                self.tearDown()
+                self.setUp()
+                receiver = self.core()
+                receiver.tick()
+                self.older(receiver, sender.ASKED + 5)
+                with receiver.database() as db:
+                    db.execute('UPDATE given SET way=?', (way,))
+                self.says(**({'all': 'down'} if state == 'down' else {}))
+                if state != 'down':
+                    self.stands(state)
+                receiver.settle()
+                [local] = receiver.snapshot()['local_deliveries']
+                self.assertEqual((local['outcome'] if local['outcome'] != 'failed' or ended[0] != 'withheld' else 'withheld', local['told']), ended)
+                self.assertEqual((len(self.asked('notice')), self.asked('notice-withdraw'), self.given(receiver)), (1, [], []))
 
-    def test_what_ended_before_it_was_taken_is_withheld_also_with_no_bot(self):
-        self.ends_before_it_is_taken()
+    def test_a_day_that_ends_while_its_incident_is_read_ends_it(self):
+        for changes, kept in (({}, True), ({'work_preserved': False}, True), (None, False)):
+            with self.subTest(changes=changes, kept=kept):
+                self.tearDown()
+                self.setUp()
+                receiver = self.core()
+                self.says(**({} if kept else {'notice': 'down'}))
+                receiver.tick()
+                self.says()
+                if changes is not None:
+                    self.resolve(**changes)
+                clock, whole, before = Mock(wraps=time), receiver.incident_of, len(self.asked('notice'))
+                def ages(*args):
+                    clock.time = lambda: time.time() + sender.ASKED + 1
+                    return whole(*args)
+                receiver.incident_of = ages
+                with patch.object(sender, 'time', clock):
+                    receiver.settle()
+                self.assertEqual((len(self.asked('notice')), self.asked('notice-withdraw'), self.given(receiver)), (before, [], []))
 
-    def test_what_ended_is_told_if_work_may_be_lost_and_what_was_taken_stays_so(self):
-        calls, bot = self.bot(SAID)
-        receiver = self.core(**bot)
-        receiver.tick()
-        self.resolve(work_preserved=False)
-        self.older(receiver, sender.WAIT)
-        receiver.tick()
-        self.assertEqual(len(calls), 1)
+    # Where it goes: the store, by its own identity, and the general conversation.
 
-    def test_what_the_entry_took_as_it_ended_is_told_by_the_entry(self):
+    def test_what_was_given_to_one_store_is_asked_of_no_other(self):
         receiver = self.core()
         receiver.tick()
-        self.resolve()
-        self.says(notice_withdraw={'state': 'pending'})
+        away, before = self.root / 'away', len(self.asked('notice'))
+        self.resolve(work_preserved=False)
+        for restarts in (False, True):
+            # Another one in its place, in the same file too: that it has none says nothing of the one that was there.
+            self.store.write_text('second')
+            receiver = self.make_receiver() if restarts else receiver
+            receiver.settle()
+            self.assertEqual((len(self.asked('notice')), len(self.asked('notice-withdraw'))), (before, 0))
+            receiver.tick()
+            self.assertEqual((receiver.snapshot()['deliveries_held'], self.state_of('credit-1')), (1, 'uncertain'))
+            self.store.rename(away)  # None is there: it is not known, and none is made.
+            receiver.settle()
+            self.assertFalse(self.store.exists())
+            self.store.write_text('second')
+        # What is new goes to the one that is there.
+        self.publish({**self.projection, 'incident_id': 'new'})
         receiver.tick()
-        self.says(notice={'state': 'delivered'})
-        receiver.tick()
-        self.assertEqual({d['told'] for d in receiver.snapshot()['local_deliveries']} - {'not_told'}, {'core'})
+        self.assertEqual(json.loads((self.root / 'notices-second').read_text()).keys(), {self.incident_of('new')['deliveries'][0]['delivery_id']})
+        # The first one comes back, also in another place.
+        moved = self.root / 'moved'
+        moved.write_text('first')
+        self.config['alerts']['core']['flag_store'] = str(moved)
+        receiver = self.make_receiver()
+        receiver.settle()
+        self.assertEqual(self.asked('notice')[-1][1][-5:], '-loss')
+        self.assertIn('-loss', (self.root / 'notices-first').read_text())
 
-    def test_what_ended_while_telegram_asked_to_wait_is_withheld(self):
-        calls, bot = self.bot(self.LIMIT)
+    def incident_of(self, incident):
+        return self.client.call('GET', f'/v1/incidents/fixture/{incident}', 'Incident')
+
+    def state_of(self, incident):
+        return self.incident_of(incident)['deliveries'][0]['state']
+
+    def test_one_with_no_store_to_give_it_to_waits_for_one_and_is_then_of_that(self):
+        receiver = self.core()
+        for there in ('', None):
+            self.store.unlink() if there is None else self.store.write_text(there)  # No release that gives it an identity opened it.
+            receiver.tick()
+            self.assertEqual((self.asked('notice'), [row['store'] for row in self.given(receiver)]), ([], ['']))
+            self.assertEqual((receiver.snapshot()['state'], receiver.snapshot()['deliveries_held']), ('available', 1))
+        self.store.write_text('first')
+        receiver.tick()
+        self.assertEqual(([row['store'] for row in self.given(receiver)], len(self.asked('notice'))), (['first'], 1))
+
+    def test_the_general_conversation_is_the_one_of_the_gateway_whoever_the_microphones_are_of(self):
+        receiver = self.core()
+        for named in (None, {}, {'chat_id': 100}, {'chat_id': -200, 'topic_id': 7}, {'chat_id': 101, 'topic_id': 7}):
+            with patch.object(self.provider, 'receiver', {'interaction': named}), self.assertRaises(ValueError):
+                self.make_receiver()
+        receiver.tick()
+        self.assertEqual([row[0] for row in self.asked('notice')], ['100:7'])
+        # With another one it is another way: what was given is not asked there.
+        with patch.object(self.provider, 'receiver', {'interaction': {'chat_id': 100, 'topic_id': 8}}):
+            receiver = self.make_receiver()
+            receiver.settle()
+            self.publish({**self.projection, 'incident_id': 'new'})
+            receiver.tick()
+        self.assertEqual([row[0] for row in self.asked('notice')], ['100:7', '100:8'])
+        self.assertEqual(receiver.snapshot()['deliveries_held'], 1)
+
+    @unittest.skipUnless(os.environ.get('ENGINE_FLAG'), 'needs the program of the flag store')
+    def test_with_the_real_flag_store(self):
+        receiver = self.core()
+        flag = Path(os.environ['ENGINE_FLAG']).resolve()
+        ask = lambda *args: json.loads(subprocess.run([flag, self.store, *args], capture_output=True, text=True, check=True).stdout)  # noqa: E731
+        with patch.object(sender, 'FLAG', flag):
+            # None is made by who tells.
+            self.store.unlink()
+            receiver.tick()
+            self.assertEqual((self.store.exists(), receiver.snapshot()['deliveries_held']), (False, 1))
+            ask('owners')
+            receiver.tick()
+            [row] = self.given(receiver)
+            stands = lambda name, *of: ask(*of, 'notice-state', '100:7', name)['state']  # noqa: E731
+            self.assertEqual((row['store'], stands(row['dedup'])), (ask('identity'), 'written'))
+            # Another one in the same place, made in the same file: nothing is done with what the first one has.
+            self.resolve(work_preserved=False)
+            away = {path: path.read_bytes() for path in self.root.glob('flag.sqlite*')}
+            for path in away:
+                path.unlink()
+            ask('owners')
+            self.assertNotEqual(ask('identity'), row['store'])
+            for again in (receiver, self.make_receiver()):
+                again.settle()
+                self.assertEqual(([each['store'] for each in self.given(again)], again.sender.held), ([row['store']], {row['delivery_id']}))
+                self.assertEqual([stands(row['dedup'] + end) for end in ('', '-loss')], ['none', 'none'])
+            for path in self.root.glob('flag.sqlite*'):
+                path.unlink()
+            for path, whole in away.items():
+                path.write_bytes(whole)
+            receiver.settle()
+            self.assertEqual([stands(row['dedup'] + end) for end in ('', '-loss')], ['withdrawn', 'written'])
+            self.resolve(work_preserved=True, revision=3)
+            receiver.settle()
+            self.assertEqual((stands(row['dedup'] + '-loss'), self.given(receiver)), ('withdrawn', []))
+
+    # What fails of one holds that one.
+
+    def test_what_fails_of_one_holds_neither_the_others_nor_the_rest_of_the_look(self):
+        receiver = self.core()
+        receiver.tick()
+        old, whole = self.given(receiver)[0]['delivery_id'], receiver.sender.look
+        for error in (AlertsUnavailable('core_unavailable'), OSError('no such file'), ValueError('not read'), ProviderUnavailable('no')):
+            with self.subTest(error=error):
+                def look(name, *rest):
+                    if name == old:
+                        raise error
+                    return whole(name, *rest)
+                receiver.sender.look = look
+                new = type(error).__name__.lower()
+                self.publish({**self.projection, 'incident_id': new})
+                receiver.daimon_report_path.unlink()
+                receiver.tick()
+                view = receiver.snapshot()
+                self.assertEqual((view['state'], view['deliveries_held'], receiver.daimon_report_path.exists()), ('available', 1, True))
+                self.assertIn(self.incident_of(new)['deliveries'][0]['delivery_id'], [row[1] for row in self.asked('notice')])
+
+    # That the alerts do not arrive is told once, by the bot, and is another thing than each of them.
+
+    def waits(self, *replies):
+        """A receiver with one that waits for too long, and its bot."""
+        calls, bot = self.bot(*replies)
         receiver = self.core(**bot)
+        receiver.tick()
+        self.assertEqual((calls, self.outage(receiver)), ([], None))
+        self.older(receiver, sender.WAIT)
+        return receiver, calls
+
+    def test_an_outage_is_told_once_and_no_notice_changes_its_way(self):
+        receiver, calls = self.waits(SAID)
+        # Also with the service of the alerts down.
+        call, self.client.call = self.client.call, lambda *_: (_ for _ in ()).throw(AlertsUnavailable('service_unavailable'))
+        receiver.tick()
+        self.client.call = call
+        [sent] = calls
+        self.assertEqual((sent['chat_id'], sent['message_thread_id'], sent['text']), (100, 7, receiver.notices.outage(1)))
+        self.assertEqual(self.outage(receiver), 'told')
+        # A second alert in the same outage, and a restart.
+        self.publish({**self.projection, 'incident_id': 'second'})
+        receiver.tick()
+        self.older(receiver, sender.WAIT)
+        receiver = self.make_receiver()
+        for _ in range(2):
+            receiver.tick()
+        self.assertEqual((len(calls), self.asked('notice-withdraw'), len(self.asked('notice'))), (1, [], 2))
+        self.assertEqual([self.state_of(one) for one in ('credit-1', 'second')], ['uncertain', 'uncertain'])
+
+    def another(self, receiver, name):
+        """Another alert waits for too long."""
+        self.publish({**self.projection, 'incident_id': name})
         receiver.tick()
         self.older(receiver, sender.WAIT)
         receiver.tick()
-        self.assertEqual(len(calls), 1)
+
+    def test_two_outages_of_a_day_with_one_told_between_them_are_both_told(self):
+        receiver, calls = self.waits(SAID, SAID)
+        receiver.tick()
+        self.stands('delivered')
+        receiver.tick()
+        self.assertEqual((self.state(receiver), len(calls)), (('delivered', 'core'), 1))
+        self.another(receiver, 'second')
+        self.assertEqual((len(calls), self.outage(receiver)), (2, 'told'))
+        self.another(receiver, 'third')
+        self.assertEqual(len(calls), 2)
+
+    def test_one_that_was_told_before_it_was_said_does_not_say_it_again(self):
+        receiver = self.core(**self.bot()[1])
+        self.says(notice={'state': 'delivered'})
+        with patch.object(receiver, 'gives'):  # Its receipt goes to the service later than the bot.
+            receiver.tick()
+        self.says()
+        calls, bot = self.bot(SAID)
+        self.config['alerts']['core']['last_resort'] = bot
+        receiver = self.make_receiver()
+        with patch.object(receiver, 'gives'):
+            self.another(receiver, 'second')
+        for _ in range(2):
+            receiver.tick()
+        self.assertEqual((self.state_of('credit-1'), len(calls)), ('delivered', 1))
+
+    def test_an_outage_longer_than_a_day_is_told_each_day(self):
+        receiver, calls = self.waits(SAID, SAID)
+        receiver.tick()
+        self.older(receiver, sender.ASKED - 60)
+        self.another(receiver, 'second')
+        self.assertEqual(len(calls), 1 + (sender.WAIT > 60))
+        receiver.tick()
+        self.assertEqual(len(calls), 2)
+
+    def test_an_outage_in_which_all_ended_by_themselves_hides_no_later_one(self):
+        receiver, calls = self.waits(SAID, SAID)
+        receiver.tick()
         self.resolve()
-        self.says(notice={'state': 'withdrawn'})
         receiver.tick()
-        self.older(receiver, 60)
-        receiver.tick()
+        self.assertEqual((self.given(receiver), len(calls)), ([], 1))
+        self.another(receiver, 'soon')  # The same outage, as far as anybody knows.
         self.assertEqual(len(calls), 1)
-        self.assertIn('already_resolved', [d.get('withheld_reason') for d in receiver.snapshot()['local_deliveries']])
+        self.older(receiver, 30 * 86400)
+        receiver.tick()
+        self.another(receiver, 'later')
+        self.assertEqual((len(calls), self.outage(receiver)), (2, 'told'))
+
+    def test_one_that_the_entry_took_and_did_not_tell_waits_too(self):
+        receiver, calls = self.waits(SAID)
+        self.stands('pending')
+        receiver.tick()
+        self.assertEqual((self.waits_for(receiver), len(calls)), ({'taken'}, 1))
+
+    def test_an_outage_is_told_also_with_the_store_down(self):
+        receiver, calls = self.waits(SAID)
+        self.says(all='down')
+        receiver.tick()
+        self.assertEqual((len(calls), self.outage(receiver)), (1, 'told'))
+
+    def test_one_that_is_told_in_time_or_is_over_begins_no_outage(self):
+        receiver, calls = self.waits()
+        self.resolve()
+        receiver.tick()
+        self.assertEqual((calls, self.outage(receiver), self.given(receiver)), ([], None, []))
+
+    def asked_more(self, told, *replies):
+        """The bot answers each time as in `replies`; asked no more than that, it is `told`."""
+        receiver, calls = self.waits(*replies)
+        for _ in range(2):
+            receiver.tick()
+        self.assertEqual(len(calls), 1)
+        receiver = self.make_receiver()
+        self.older(receiver, 60)
+        for _ in range(2):
+            receiver.tick()
+        self.assertEqual((len(calls), self.outage(receiver), self.state(receiver)), (len(replies), told, ('uncertain', 'not_known')))
+
+    LIMIT = 429, {'ok': False, 'parameters': {'retry_after': 40}}
+
+    def test_the_bot_is_asked_once_more_after_the_time_that_telegram_says(self):
+        self.asked_more('told', self.LIMIT, SAID)
+
+    def test_the_bot_is_asked_no_third_time(self):
+        self.asked_more('not_told', self.LIMIT, self.LIMIT)
+
+    def test_what_may_have_arrived_by_the_bot_is_not_sent_again(self):
+        self.asked_more('not_known', None)
+
+    def test_what_telegram_refuses_was_not_told(self):
+        self.asked_more('not_told', (400, {}))
+
+    def test_an_answer_without_its_evidence_is_not_known(self):
+        self.asked_more('not_known', (200, {'ok': False}))
+
+    def test_one_that_was_cut_as_it_was_sent_is_not_sent_again(self):
+        receiver, calls = self.waits()
+        with patch('scripts.topic.bot_message.send', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            receiver.tick()
+        receiver = self.make_receiver()
+        receiver.tick()
+        self.assertEqual((self.outage(receiver), calls), ('not_known', []))
+
+    def test_a_bot_that_may_not_write_now_is_asked_later_and_that_is_no_try(self):
+        receiver, calls = self.waits(SAID)
+        self.says(bot_write=(time.time() + 50) * 1000)
+        receiver.tick()
+        self.assertEqual((calls, self.outage(receiver)), ([], 'not_yet'))
+        self.older(receiver, 60)
+        self.says()
+        receiver.tick()
+        self.assertEqual((self.outage(receiver), len(calls)), ('told', 1))
+
+    def test_a_bot_that_cannot_be_asked_holds_no_alert_and_is_asked_once_it_can(self):
+        receiver, calls = self.waits(SAID)
+        token = Path(self.config['alerts']['core']['last_resort']['token_file'])
+        whole = token.read_text()
+        for n, breaks in enumerate((lambda: token.unlink(), lambda: token.write_text('124:fictional'), lambda: token.write_text(''))):
+            breaks()
+            if token.exists():
+                token.chmod(0o600)
+            # Also as it starts.
+            for again in (receiver, self.make_receiver()):
+                self.publish({**self.projection, 'incident_id': f'beside-{n}-{again is receiver}'.lower()})
+                before = len(self.asked('notice'))
+                again.tick()
+                view = again.snapshot()
+                self.assertEqual((view['state'], view['deliveries_held'], view['outage']['ready'], view['outage']['told']), ('available', 0, False, 'not_yet'))
+                self.assertEqual((len(self.asked('notice')), calls), (before + 1, []))
+        token.write_text(whole)
+        token.chmod(0o600)
+        receiver.tick()
+        self.assertEqual((len(calls), self.outage(receiver)), (1, 'told'))
+
+    def test_its_bot_is_the_one_of_this_being(self):
+        _, bot = self.bot()
+        self.core(**bot)
+        named = self.config.pop('bot_id')
+        with self.assertRaises(ValueError): self.make_receiver()
+        self.config['bot_id'] = named
+        for wrong in ({'api_base': 'http://example.test'}, {'api_base': bot['api_base'], 'token_file': bot['token_file'], 'more': 1}):
+            self.config['alerts']['core']['last_resort'] = wrong
+            with self.assertRaises(ValueError): self.make_receiver()
 
     def test_the_report_says_how_the_person_was_told_and_not_only_that_it_is_for_them(self):
         receiver = self.core()
@@ -610,320 +991,13 @@ sys.exit(1) if said == 'down' else print(json.dumps(said))
 
         self.assertEqual(reported(), {'grave-1': (True, None)})
         self.assertEqual(reported(), {'grave-1': (True, 'not_known')})
-        self.says(notice={'state': 'delivered'})
+        self.stands('delivered')
         self.assertEqual(reported(), {'grave-1': (True, 'core')})
-
-    def asked_more(self, ended, *replies):
-        """The bot answers each time as in `replies`; asked no more than that, it ended so."""
-        calls, bot = self.bot(*replies)
-        receiver = self.core(**bot)
-        receiver.tick()
-        self.older(receiver, sender.WAIT)
-        for _ in range(2):
-            receiver.tick()
-        self.assertEqual(len(calls), 1)
-        receiver = self.make_receiver()
-        self.older(receiver, 60)
-        for _ in range(2):
-            receiver.tick()
-        self.assertEqual((len(calls), self.state(receiver)), (len(replies), ended))
-
-    LIMIT = 429, {'ok': False, 'parameters': {'retry_after': 40}}
-
-    def test_the_bot_is_asked_once_more_after_the_time_that_telegram_says(self):
-        self.asked_more(('delivered', 'last_resort'), self.LIMIT, SAID)
-
-    def test_the_bot_is_asked_no_third_time(self):
-        self.asked_more(('failed', 'not_told'), self.LIMIT, self.LIMIT)
-
-    def test_what_may_have_arrived_by_the_bot_is_not_sent_again(self):
-        self.asked_more(('uncertain', 'not_known'), None)
-
-    def test_what_telegram_refuses_was_not_told(self):
-        self.asked_more(('failed', 'not_told'), (400, {}))
-
-    def test_one_that_was_cut_as_it_was_sent_is_not_sent_again(self):
-        calls, bot = self.bot()
-        receiver = self.core(**bot)
-        receiver.tick()
-        self.older(receiver, sender.WAIT)
-        with patch('scripts.topic.bot_message.send', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
-            receiver.tick()
-        receiver = self.make_receiver()
-        receiver.tick()
-        self.assertEqual((self.state(receiver), calls), (('uncertain', 'not_known'), []))
-
-    def test_a_bot_that_may_not_write_now_is_asked_later_and_that_is_no_try(self):
-        calls, bot = self.bot(SAID)
-        receiver = self.core(**bot)
-        receiver.tick()
-        self.older(receiver, sender.WAIT)
-        self.says(bot_write=(time.time() + 50) * 1000)
-        receiver.tick()
-        self.assertEqual(calls, [])
-        self.older(receiver, 60)
-        self.says(bot_write=None)
-        receiver.tick()
-        self.assertEqual((self.state(receiver), len(calls)), (('delivered', 'last_resort'), 1))
 
     def waits_for(self, receiver):
         """What is kept of the one that was given and did not end."""
         with receiver.database() as db:
             return {row['way'] for row in db.execute('SELECT way FROM given')}
-
-    def test_one_that_was_given_goes_nowhere_else_when_the_settings_change(self):
-        calls, bot = self.bot(SAID)
-        receiver = self.core(**bot)
-        receiver.tick()
-        core = self.config['alerts']['core']
-        others = ({**core, 'conversation': '100:8'}, {**core, 'flag_store': str(self.root / 'other.sqlite')})
-        for other in others:
-            self.config['alerts']['core'] = other
-            receiver = self.make_receiver()
-            self.older(receiver, sender.WAIT)
-            count = len(self.asked('notice'))
-            receiver.tick()
-            self.assertEqual((calls, self.asked('notice-withdraw'), len(self.asked('notice'))), ([], [], count), other)
-            self.assertEqual((self.state(receiver), receiver.snapshot()['deliveries_held']), (('uncertain', 'not_known'), 1))
-        # With another credential of the bot, or none, the entry may still take it, and the bot does not tell it.
-        token = Path(bot['token_file'])
-        for other, changes in ((core, lambda: token.write_text('123:another')), ({k: v for k, v in core.items() if k != 'last_resort'}, lambda: None)):
-            changes()
-            self.config['alerts']['core'] = other
-            receiver = self.make_receiver()
-            receiver.tick()
-            self.assertEqual((calls, self.asked('notice-withdraw')), ([], []))
-        # As it was given, it goes on.
-        token.write_text('123:fictional')
-        self.config['alerts']['core'] = core
-        receiver = self.make_receiver()
-        receiver.tick()
-        self.assertEqual((self.state(receiver), len(calls)), (('delivered', 'last_resort'), 1))
-
-    def test_one_that_the_bot_tells_again_goes_nowhere_else(self):
-        calls, bot = self.bot(self.LIMIT, SAID)
-        receiver = self.core(**bot)
-        receiver.tick()
-        self.older(receiver, sender.WAIT)
-        receiver.tick()
-        self.older(receiver, 60)
-        core, store = self.config['alerts']['core'], self.root / 'flag.sqlite'
-        before = len(self.asked('bot-write'))
-        for other in ({**core, 'conversation': '100:8'}, {**core, 'flag_store': str(self.root / 'other.sqlite')}):
-            self.config['alerts']['core'] = other
-            receiver = self.make_receiver()
-            receiver.tick()
-            self.assertEqual((len(calls), receiver.snapshot()['deliveries_held'], len(self.asked('bot-write'))), (1, 1, before), other)
-        # Another file in its place is another store, also before this starts again.
-        self.config['alerts']['core'] = core
-        receiver = self.make_receiver()
-        store.rename(self.root / 'away')
-        store.touch()
-        receiver.tick()
-        self.assertEqual((len(calls), receiver.snapshot()['deliveries_held']), (1, 1))
-        (self.root / 'away').replace(store)
-        receiver.tick()
-        self.assertEqual((self.state(receiver), [sent['message_thread_id'] for sent in calls]), (('delivered', 'last_resort'), [7, 7]))
-
-    def test_a_store_that_moves_while_this_runs_is_told_nothing_of_the_one_before(self):
-        receiver = self.core()
-        link = self.root / 'store'
-        link.symlink_to('flag.sqlite')
-        self.config['alerts']['core']['flag_store'] = str(link)
-        receiver = self.make_receiver()
-        receiver.tick()
-        self.assertEqual(len(self.asked('notice')), 1)
-        self.assertFalse(receiver.moved())
-        link.unlink()
-        self.assertFalse(receiver.moved(), 'What is not there is no other one')
-        link.symlink_to('other.sqlite')
-        self.assertTrue(receiver.moved())
-        self.resolve(work_preserved=False)
-        self.says(notice_withdraw={'state': 'none'})
-        for again in range(2):
-            receiver.tick()
-            self.assertEqual((len(self.asked('notice')), self.asked('notice-withdraw')), (1, []))
-            self.assertEqual(receiver.snapshot()['deliveries_held'], 1)
-            receiver = self.make_receiver() if not again else receiver
-        link.unlink()
-        link.symlink_to('flag.sqlite')
-        receiver = self.make_receiver()
-        self.says(notice_withdraw={'state': 'withdrawn'})
-        receiver.tick()
-        self.assertEqual([name.endswith('-loss') for _, name, _ in self.asked('notice')], [False, True])
-
-    def test_a_day_that_ends_while_it_is_looked_at_ends_it_too(self):
-        for at, way in (('incident_of', 'core'), ('incident_of', 'last_resort'), ('bot-write', 'last_resort')):
-            with self.subTest(at=at, way=way):
-                calls, bot = self.bot(SAID)
-                receiver = self.core(**bot)
-                self.config['state_dir'] = str(self.root / f'by-the-core-{at}-{way}')
-                receiver = self.make_receiver()
-                self.publish({**self.projection, 'incident_id': f'{at}-{way}'.replace('_', '-')})
-                receiver.tick()
-                with receiver.database() as db:
-                    db.execute("DELETE FROM given WHERE incident_id != ?", (f'{at}-{way}'.replace('_', '-'),))
-                    db.execute('UPDATE given SET way=?, at=at-?', (way, sender.WAIT + 1))
-                count = {command: len(self.asked(command)) for command in ('notice', 'notice-withdraw')}
-
-                clock = Mock(wraps=time)
-
-                def ages(whole, when=lambda *_: True):
-                    def does(*args):
-                        said = whole(*args)
-                        if when(*args):
-                            clock.time = lambda: time.time() + sender.ASKED
-                        return said
-                    return does
-                if at == 'incident_of':
-                    receiver.incident_of = ages(receiver.incident_of)
-                else:
-                    patch_at = patch.object(sender, 'asked', ages(sender.asked, lambda store, file, command, *_: command == 'bot-write'))
-                    patch_at.start()
-                    self.addCleanup(patch_at.stop)
-                with patch.object(sender, 'time', clock):
-                    receiver.settle()
-                self.assertEqual((calls, {command: len(self.asked(command)) for command in count}), ([], count))
-                self.assertEqual(self.waits_for(receiver), set())
-
-    def test_one_that_waits_for_the_bot_is_held_without_it_and_with_another_credential(self):
-        calls, bot = self.bot(self.LIMIT, SAID)
-        receiver = self.core(**bot)
-        receiver.tick()
-        self.older(receiver, sender.WAIT)
-        receiver.tick()
-        self.older(receiver, 60)
-        # Also as it runs: the credential is looked at as it is used.
-        self.assertFalse(receiver.moved())
-        Path(bot['token_file']).write_text('123:another')
-        self.assertTrue(receiver.moved())
-        receiver.tick()
-        receiver.tick()
-        self.assertEqual((len(calls), receiver.snapshot()['deliveries_held']), (1, 1))
-        del self.config['alerts']['core']['last_resort']
-        receiver = self.make_receiver()
-        receiver.tick()
-        self.assertEqual((len(calls), self.waits_for(receiver), receiver.snapshot()['state']), (1, {'last_resort'}, 'available'))
-        self.older(receiver, sender.ASKED)
-        receiver.tick()
-        self.assertEqual((len(calls), self.state(receiver)), (1, ('failed', 'not_told')))
-
-    def test_it_tells_the_person_alone_in_the_conversation_of_the_being_by_its_own_bot(self):
-        calls, bot = self.bot()
-        self.core(**bot)
-        self.config['alerts']['core']['conversation'] = '-200:7'
-        with self.assertRaises(ValueError): self.make_receiver()
-        self.config['alerts']['core']['conversation'] = '100:7'
-        Path(bot['token_file']).write_text('124:fictional')
-        with self.assertRaises(ValueError): self.make_receiver()
-        named = self.config.pop('bot_id')
-        with self.assertRaises(ValueError): self.make_receiver()
-        self.config['bot_id'] = named
-        Path(bot['token_file']).write_text('123:fictional')
-        receiver = self.make_receiver()
-        # Nothing is claimed while another conversation is the one of the being, nor while the store does not answer.
-        for named in ({'conversation': '100:8', 'hour': 1, 'day': 1}, 'down'):
-            self.says(receives=named)
-            receiver.tick()
-            self.assertEqual(self.incident()['deliveries'][0]['state'], 'pending')
-        self.says(receives={'conversation': '100:7', 'hour': 1, 'day': 1})
-        receiver.tick()
-        self.assertEqual(len(self.asked('notice')), 1)
-
-    def test_what_ended_before_it_was_ever_written_is_not_written(self):
-        receiver = self.core()
-        self.says(notice='down')
-        receiver.tick()
-        self.assertEqual(len(self.asked('notice')), 1)
-        self.resolve()
-        self.says(notice={'state': 'written'}, notice_withdraw={'state': 'none'})
-        receiver.tick()
-        self.assertEqual(len(self.asked('notice')), 1)
-        self.assertIn('already_resolved', [d.get('withheld_reason') for d in receiver.snapshot()['local_deliveries']])
-
-    def test_what_ended_after_a_cut_before_the_bot_was_asked_is_not_sent(self):
-        calls, bot = self.bot()
-        receiver = self.core(**bot)
-        receiver.tick()
-        self.older(receiver, sender.WAIT)
-        with patch.object(sender.Sender, 'by_the_bot', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
-            receiver.tick()
-        self.assertEqual(self.waits_for(receiver), {'last_resort'})
-        self.resolve()
-        receiver = self.make_receiver()
-        receiver.tick()
-        self.assertEqual(calls, [])
-        self.assertIn('already_resolved', [d.get('withheld_reason') for d in receiver.snapshot()['local_deliveries']])
-
-    def test_work_that_may_be_lost_is_said_so_in_each_way(self):
-        calls, bot = self.bot(SAID)
-        receiver = self.core(**bot)
-        receiver.tick()
-        [[_, name, text]] = self.asked('notice')
-        words = receiver.notices.languages[receiver.notices.language]
-        self.assertIn(words['work_preserved'], text)
-        self.resolve(work_preserved=False)
-        # One that is taken back is given again under another name; what the entry already took is not.
-        self.says(notice_withdraw={'state': 'taken'})
-        receiver.tick()
-        self.assertEqual((len(self.asked('notice')), self.waits_for(receiver)), (1, {'taken'}))
-        with receiver.database() as db:
-            db.execute("UPDATE given SET way='core'")
-        self.says(notice_withdraw={'state': 'withdrawn'})
-        receiver.tick()
-        [_, again, loss] = self.asked('notice')[-1]
-        self.assertEqual(again, name + '-loss')
-        self.assertIn(words['work_unconfirmed'], loss)
-        self.assertNotIn(words['work_preserved'], loss)
-        self.older(receiver, sender.WAIT)
-        receiver.tick()
-        [sent] = calls
-        self.assertEqual(sent['text'], loss + '\n' + receiver.notices.last_resort())
-
-    def test_work_that_may_be_lost_while_the_bot_waits_is_said_by_the_bot(self):
-        calls, bot = self.bot(self.LIMIT, SAID)
-        receiver = self.core(**bot)
-        receiver.tick()
-        self.older(receiver, sender.WAIT)
-        receiver.tick()
-        self.resolve(work_preserved=False)
-        self.older(receiver, 60)
-        receiver.tick()
-        words = receiver.notices.languages[receiver.notices.language]
-        self.assertEqual([words['work_preserved'] in sent['text'] for sent in calls], [True, False])
-        self.assertIn(words['work_unconfirmed'], calls[1]['text'])
-
-    def test_that_nothing_was_lost_is_said_only_while_it_is_known(self):
-        calls, bot = self.bot(SAID)
-        receiver = self.core(**bot)
-        receiver.tick()
-        words = receiver.notices.languages[receiver.notices.language]
-        self.older(receiver, sender.WAIT)
-        with patch.object(receiver, 'incident_of', side_effect=AlertsUnavailable('service_unavailable')):
-            receiver.settle()
-        [sent] = calls
-        self.assertNotIn(words['work_preserved'], sent['text'])
-        self.assertIn(words['work_unconfirmed'], sent['text'])
-
-    def test_after_its_day_nothing_more_is_given_taken_back_or_sent(self):
-        calls, bot = self.bot()
-        receiver = self.core(**bot)
-        receiver.tick()
-        before = {command: len(self.asked(command)) for command in ('notice', 'notice-withdraw')}
-        for way, stands, ended in (('core', 'written', ('uncertain', 'not_known')), ('core', 'delivered', ('delivered', 'core')),
-                                   ('core', 'withdrawn', ('failed', 'not_told')), ('last_resort', 'withdrawn', ('failed', 'not_told'))):
-            with self.subTest(way=way, stands=stands):
-                with receiver.database() as db:
-                    row = dict(db.execute('SELECT * FROM given').fetchone())
-                    db.execute('UPDATE given SET at=at-?, way=?', (sender.ASKED + 5, way))
-                self.says(notice={'state': stands})
-                with patch.object(receiver, 'reconcile'):
-                    receiver.tick()
-                [local] = receiver.snapshot()['local_deliveries']
-                self.assertEqual((local['outcome'], local['told']), ended)
-                with receiver.database() as db:
-                    db.execute(f"INSERT INTO given({','.join(row)}) VALUES({','.join('?' * len(row))})", tuple(row.values()))
-        self.assertEqual((calls, {command: len(self.asked(command)) for command in before}), ([], before))
 
     def test_only_what_telegram_says_it_put_there_is_told(self):
         number = SAID[1]['result']
@@ -935,39 +1009,29 @@ sys.exit(1) if said == 'down' else print(json.dumps(said))
         alone = json.dumps({'ok': True, 'result': {k: v for k, v in number.items() if k != 'message_thread_id'}}).encode()
         self.assertEqual([bot_message.message_of(alone, 100, thread) for thread in (7, 0)], [None, 17])
         self.assertIsNone(bot_message.message_of(json.dumps(SAID[1]).encode(), 100, 0))
-        self.asked_more(('uncertain', 'not_known'), (200, {'ok': False}))
 
     def test_a_bot_that_nobody_answers_for_is_asked_a_few_times_ever_later_and_telegram_once(self):
-        calls, bot = self.bot(SAID)
-        receiver = self.core(**bot)
-        receiver.tick()
-        self.older(receiver, sender.WAIT)
+        receiver, calls = self.waits(SAID)
         waits, refused = [], urllib.error.URLError(ConnectionRefusedError())
         with patch.object(bot_message.urllib.request, 'urlopen', side_effect=refused):
             for _ in range(sender.REACH):
                 receiver.tick()
-                with receiver.database() as db:
-                    row = db.execute('SELECT again, tried FROM given').fetchone()
+                row = receiver.sender.outage.last()
                 waits.append(round((row['again'] - time.time()) / 60))
                 self.assertEqual(row['tried'], 0)
                 self.older(receiver, 60 * waits[-1] + 1)
         self.assertEqual(waits, [1, 2, 4])
-        with receiver.database() as db:
-            kept = dict(db.execute('SELECT * FROM given').fetchone())
         receiver.tick()
-        self.assertEqual((self.state(receiver), len(calls), kept['unreached']), (('delivered', 'last_resort'), 1, sender.REACH))
+        self.assertEqual((self.outage(receiver), len(calls)), ('told', 1))
 
     def test_a_bot_that_nobody_answers_for_to_the_end_did_not_tell_it(self):
-        _, bot = self.bot()
-        receiver = self.core(**bot)
-        receiver.tick()
-        self.older(receiver, sender.WAIT)
+        receiver, _ = self.waits()
         refused = urllib.error.URLError(ConnectionRefusedError())
         with patch.object(bot_message.urllib.request, 'urlopen', side_effect=refused):
             for _ in range(sender.REACH + 1):
                 receiver.tick()
                 self.older(receiver, 600)
-        self.assertEqual(self.state(receiver), ('failed', 'not_told'))
+        self.assertEqual(self.outage(receiver), 'not_told')
 
     def several_given(self, count):
         receiver = self.core()
@@ -981,10 +1045,9 @@ sys.exit(1) if said == 'down' else print(json.dumps(said))
     def test_those_that_wait_leave_time_to_what_is_new_and_all_have_their_turn(self):
         receiver = self.several_given(3)
         looked, whole, receiver.settling = [], receiver.sender.look, 0
-        def look(name, *over):
-            if over:
-                looked.append(name)
-            return whole(name, *over)
+        def look(name, latest):
+            looked.append(name)
+            return whole(name, latest)
         receiver.sender.look = look
         self.publish({**self.projection, 'incident_id': 'new'})
         for _ in range(4):
@@ -993,7 +1056,7 @@ sys.exit(1) if said == 'down' else print(json.dumps(said))
 
     def test_what_ended_is_kept_at_once_also_if_this_is_asked_to_end(self):
         receiver = self.several_given(3)
-        self.says(notice={'state': 'delivered'})
+        self.stands('delivered')
         whole = receiver.ended
         def ended(*args):
             receiver.closed.set()

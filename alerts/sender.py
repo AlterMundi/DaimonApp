@@ -4,35 +4,30 @@ Who decides what concerns the person is the receiver, and the one that talks to 
 the core (#1787): the notice is given to the entry with `daimon-engine-flag notice`, which
 says it in the conversation as any notice of its own. How it went is read at each look.
 
-**Each one is told in one way.** An alert may be that the entry is down, and then it
-cannot be the one that tells it. So one that the entry did not take in `WAIT` seconds is
-taken back, and only after that is it told by the bot, which says so in its text. Which of
-the two it is, is one fact of the flag store, which this reads and never guesses: what the
-entry took cannot be taken back, is not told here, and is not known until the entry says
-how it went. What may have arrived is never sent again. A being with no bot has no last
-resort: its notice stays written, and the entry tells it when it comes back.
+**A notice never changes its way.** It goes by the core, or it waits for it. What it waits
+for may be that the entry is down, and then the entry cannot say so: when a notice has
+waited more than `WAIT` seconds, one thing is told by the bot, that the alerts are not
+arriving, how many wait and where they are seen. It is a message of its own (`Outage`), and
+is said again only if since then the core told one, or a day passed. None of those that wait is taken
+back for it, nor sent by the bot.
 
-**What is said is so as it is said.** The words are made in one place, as they are offered,
-of the incident as it is then: that nothing was lost is said only where it is known. Before
-one that nobody took is given again, and before the bot is asked, its incident is read. If
-it ended with nothing lost, it is taken back and withheld. If work may be lost and it says
-that it is not, it is taken back and given again with other words, under another name. What
-the entry took already stays as it was said: only a later notice of that incident says more.
+**What is said is so as it is said.** The store is asked first where the notice is. Only
+where it is not there is it offered, and then its incident is read and its words are made:
+that nothing was lost is said only where it is known. The words are not kept to be offered
+again. If its incident ended with nothing lost before anybody took it, it is taken back and
+withheld. If work may be lost and it says that it is not, it is taken back and given again
+with other words, under another name. What the entry took already stays as it was said: only
+a later notice of that incident says more.
 
-**Each one goes where it was first given**, and that is written with it: which store, and
-which file it is, the conversation, the bot and its credential. It is read from there and
-never again from the settings. With any other it is held, and told nowhere else: it goes on
-if they come back, and after a day it ends as what is known of it.
+**Each one goes where it was first given**: the store, by the identity that it has of its
+own, and the conversation. Both are kept with it before it is offered, and the store looks at
+its identity in the same step in which it does what it is asked. With any other it is
+held: nothing is done with it until they come back, and after a day it ends as what is
+known of it.
 
-**What is done with one is done by its `Way`**, and there is no other way to do it: right
-before each thing it looks that it is still that one, and that its day is not over.
-
-What was given is kept in the journal of deliveries, before it is given: a cut is no reason
-to lose it nor to tell it twice.
+What fails of one is of that one: it holds neither the others nor the rest of a look.
 """
-import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import subprocess
@@ -40,21 +35,26 @@ import time
 import urllib.parse
 
 from scripts.topic import bot_message
+from .being import ProviderUnavailable
 from .client import AlertsUnavailable, private_token
 from .notice import load as load_notices
 
-# After how many seconds one that the entry did not take is told by the bot: the one place that says it.
+# After how many seconds one that the person was not told is said to wait: the one place that says it.
 WAIT = 120
-# For how many seconds one is given, sent and asked about. After that nothing more is done for it, and what is not known stays so.
+# For how many seconds one is given and asked about. After that nothing more is done for it, and what is not known stays so.
 ASKED = 24 * 3600
 FLAG = Path(__file__).resolve().parents[1] / 'bin/daimon-engine-flag'
 
 # How many times more it is asked of a bot that nobody answers for, each after twice the time of the one before.
 REACH = 3
-TABLE = '''CREATE TABLE IF NOT EXISTS given(delivery_id TEXT PRIMARY KEY, dedup TEXT NOT NULL, about TEXT NOT NULL, card TEXT,
-    text TEXT NOT NULL DEFAULT '', sure INTEGER NOT NULL DEFAULT 0, producer_id TEXT NOT NULL, incident_id TEXT NOT NULL,
-    store TEXT NOT NULL, file INTEGER NOT NULL, conversation TEXT NOT NULL, bot TEXT NOT NULL, at INTEGER NOT NULL, way TEXT NOT NULL DEFAULT 'core',
-    again REAL NOT NULL DEFAULT 0, tried INTEGER NOT NULL DEFAULT 0, unreached INTEGER NOT NULL DEFAULT 0, looked REAL NOT NULL DEFAULT 0)'''
+# `store`: which one, empty until it was offered to one. `waits`: since when it waits to be told.
+# `outage`: when it was last said that they do not arrive. `tried`: how many times that may have reached Telegram; `said`: what came of it.
+TABLES = '''CREATE TABLE IF NOT EXISTS given(delivery_id TEXT PRIMARY KEY, dedup TEXT NOT NULL, about TEXT NOT NULL, card TEXT,
+    sure INTEGER NOT NULL DEFAULT 0, producer_id TEXT NOT NULL, incident_id TEXT NOT NULL, store TEXT NOT NULL DEFAULT '',
+    conversation TEXT NOT NULL, at INTEGER NOT NULL, way TEXT NOT NULL DEFAULT 'core', waits REAL NOT NULL, looked REAL NOT NULL DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS outage(at REAL NOT NULL, tried INTEGER NOT NULL DEFAULT 0, unreached INTEGER NOT NULL DEFAULT 0,
+    again REAL NOT NULL DEFAULT 0, said TEXT);'''
+WITHHELD = {'outcome': 'withheld', 'withheld_reason': 'already_resolved'}
 
 
 class Held(AlertsUnavailable):
@@ -65,29 +65,27 @@ class Over(Exception):
     """Its day ended: nothing more is done with it."""
 
 
-def file_of(store):
-    """Which file is there. None: none."""
-    try:
-        return os.stat(store).st_ino
-    except OSError:
-        return None
-
-
-def asked(store, file, *args):
-    """What this flag store, and no other in its place, answers. It cannot be asked now: nothing is known, and nothing is done."""
-    def same():
-        if os.path.realpath(store) != store or file_of(store) != file:
-            raise Held('delivery_route_changed')
-    same()
+def asked(store, *args):
+    """What this flag store answers. It cannot be asked now: nothing is known, and nothing is done."""
     try:
         done = subprocess.run([str(FLAG), store, *map(str, args)], capture_output=True, text=True, timeout=10)
         said = json.loads(done.stdout) if done.returncode == 0 else Held
     except (OSError, ValueError, subprocess.SubprocessError):
         said = Held
-    same()
     if said is Held:
         raise AlertsUnavailable('core_unavailable')
+    if said == {'state': 'another_store'}:
+        raise Held('delivery_route_changed')
     return said
+
+
+def general_of(provider):
+    """The general conversation of this being, as its Gateway's settings name it. What microphones hear may go to another one."""
+    named = getattr(provider, 'receiver', {}).get('interaction')
+    chat, topic = (named.get('chat_id'), named.get('topic_id')) if isinstance(named, dict) else (None, None)
+    if type(chat) is not int or type(topic) is not int or chat != provider.human or topic < 0:
+        raise ValueError('The general conversation of the person is not named')
+    return f'{chat}:{topic}'
 
 
 def notices_for(config, provider):
@@ -110,159 +108,57 @@ def bot_of(provider):
     return private_token(telegram['bot_token_file'])
 
 
-def credential_of(path):
-    """(the credential of a bot, its digest)."""
-    token = private_token(path)
-    return token, hashlib.sha256(token.encode()).hexdigest()
-
-
-class Way:
-    """How one notice is told: where it was first given. All that is done with it is done by this."""
-    def __init__(self, row, settings):
-        self.row, self.store, self.file, self.key = row, row['store'], row['file'], row['conversation']
-        self.bot, self.settings = json.loads(row['bot'] or 'null'), settings
-
-    def checked(self, bot=False):
-        """Right before each thing. With `bot`, the credential to ask it with."""
-        if time.time() - self.row['at'] > ASKED:
-            raise Over
-        now = self.settings()
-        if (self.store, self.file, self.key) != now[:3] or file_of(self.store) != self.file:
-            raise Held('delivery_route_changed')
-        if bot:
-            token, digest = credential_of(self.bot['token_file']) if self.bot and self.row['bot'] == now[3] else (None, None)
-            if token is None or digest != self.bot['credential']:
-                raise Held('delivery_route_changed')
-            return token
-
-    def asked(self, command, *args):
-        return asked(self.store, self.file, command, *args)
-
-    def give(self, dedup, text):
-        self.checked()
-        return self.asked('notice', self.key, dedup, text)['state']
-
-    def take_back(self, dedup, for_bot=False):
-        self.checked(bot=for_bot)
-        return self.asked('notice-withdraw', self.key, dedup)['state']
-
-    def stands(self, dedup):
-        """It only reads: nobody is told that it was asked."""
-        return self.asked('notice-state', self.key, dedup)['state']
-
-    def told(self, body):
-        """What is kept of one that Telegram says it put there. None: it does not say that."""
-        number = bot_message.message_of(body, *map(int, self.key.split(':')))
-        return number and {'outcome': 'delivered', 'message_ref': f'telegram-{number}', 'destination_ref': 'telegram-' + self.key.replace(':', '-')}
-
-    def post(self, text, leaves):
-        """(what came of it, for how many seconds it waits, the answer) of asking the bot once. `leaves`: right before it is sent."""
-        def counts(command, *args):
-            if command == 'bot-write':
-                self.checked(bot=True)
-            try:
-                return self.asked(command, *args)
-            except AlertsUnavailable:
-                # That the limit was not written down does not say that what was refused arrived.
-                if command != 'bot-limited':
-                    raise
-
-        def going():
-            self.checked(bot=True)
-            leaves()
-        return bot_message.attempt(self.bot['api_base'], self.checked(bot=True), self.key, text, counts, self.bot['bot'], going)
-
-
 class Sender:
     def __init__(self, config, provider, database, notices):
         self.provider, self.database, self.notices = provider, database, notices
         core = config['alerts']['core']
-        if (not isinstance(core, dict) or not {'flag_store', 'conversation'} <= set(core) <= {'flag_store', 'conversation', 'last_resort'}
-                or not Path(core['flag_store']).is_absolute() or not re.fullmatch(r'-?[0-9]+:[0-9]+', core['conversation'])):
+        if (not isinstance(core, dict) or not {'flag_store'} <= set(core) <= {'flag_store', 'last_resort'}
+                or not Path(core['flag_store']).is_absolute()):
             raise ValueError('Invalid Alerts core settings')
-        self.named, self.key = core['flag_store'], core['conversation']
-        if int(self.key.split(':')[0]) != provider.human:
-            raise ValueError('Alerts are told in a conversation of their person alone')
-        # Once: with another one in its place this ends and starts again (`moved`).
-        self.store = os.path.realpath(self.named)
-        self.file, self.bot = file_of(self.store), ''
-        bot = core.get('last_resort')
-        if bot is not None:
-            if not isinstance(bot, dict) or not {'token_file', 'api_base'} <= set(bot) <= {'token_file', 'api_base', 'bot'}:
-                raise ValueError('Invalid Alerts last resort')
-            bot = {'bot': 'telegram', **bot, 'api_base': bot['api_base'].rstrip('/')}
-            parts = urllib.parse.urlsplit(bot['api_base'])
-            if (parts.scheme not in ('http', 'https') or not parts.hostname or parts.username or parts.password or parts.query
-                    or parts.fragment or (parts.scheme == 'http' and parts.hostname not in ('127.0.0.1', '::1'))):
-                raise AlertsUnavailable('unsafe_telegram_endpoint')
-            token, credential = credential_of(bot['token_file'])
-            if config.get('bot_id') is None or token.split(':')[0] != str(config['bot_id']):
-                raise ValueError('The last resort is another bot')
-            self.bot = json.dumps({**bot, 'credential': credential}, sort_keys=True)
+        self.at, self.key = core['flag_store'], general_of(provider)
+        self.outage = Outage(self, config.get('bot_id'), core['last_resort']) if 'last_resort' in core else None
         self.token = bot_of(provider)
-        self.held = set()  # Those of another way, as they were looked at.
+        self.held = set()  # Those with which nothing could be done, as they were looked at.
         with database() as db:
-            db.execute(TABLE)
-
-    def settings(self):
-        """What a way is compared with: what this started with, where that is still what the settings lead to."""
-        return (self.store if os.path.realpath(self.named) == self.store else None), self.file, self.key, self.bot
-
-    def moved(self):
-        """Whether another store, or another credential, is where the one that this started with was. What is not there is no other one."""
-        now = file_of(self.named)
-        if now is not None and (now != self.file or os.path.realpath(self.named) != self.store):
-            return True
-        try:
-            return bool(self.bot) and credential_of(json.loads(self.bot)['token_file'])[1] != json.loads(self.bot)['credential']
-        except (AlertsUnavailable, OSError, ValueError):
-            return False
+            db.executescript(TABLES)
 
     def assert_binding(self):
         self.provider.assert_binding()
         if bot_of(self.provider) != self.token:
             raise AlertsUnavailable('bot_binding_changed')
 
-    def ready(self):
-        """Before one is claimed: the store answers, and where it names the conversation of the being it is this one."""
-        if self.file is None or self.settings()[0] is None:
-            raise AlertsUnavailable('core_unavailable')
-        named = asked(self.store, self.file, 'receives')
-        if named is not None and named.get('conversation') != self.key:
-            raise AlertsUnavailable('not_the_conversation_of_the_being')
-
-    def send(self, name, projection, card=None):
-        """How it ended, or None while that is not known: `settled` says it at a later look. `projection`: the incident as it is now."""
+    def send(self, name, projection, latest, card=None):
+        """How it ended, or None while that is not known: `settled` says it at a later look. `projection`: what it is of."""
+        now = time.time()
         with self.database() as db:
-            db.execute("""INSERT OR IGNORE INTO given(delivery_id,dedup,about,card,producer_id,incident_id,store,file,conversation,bot,at)
-                          VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+            db.execute("""INSERT OR IGNORE INTO given(delivery_id,dedup,about,card,producer_id,incident_id,conversation,at,waits)
+                          VALUES(?,?,?,?,?,?,?,?,?)""",
                        (name, name, json.dumps(projection), card, projection['producer_id'], projection['incident_id'],
-                        self.store, self.file, self.key, self.bot, int(time.time())))
-        try:
-            return self.look(name, lambda *_: projection)
-        except AlertsUnavailable:
-            return None
+                        self.key, int(now), now))
+        return self.looked(name, latest)
 
     def settled(self, latest, goes_on):
         """Each (name, how it ended) of those given before that ended now, as it is known, the longest not looked at
-        first. It stops where `goes_on()` says so, and the next time it goes on from there. One that cannot be asked
-        holds no other. `latest(producer, incident)`: the incident as it is now, or None where that is not known."""
+        first. It stops where `goes_on()` says so, and the next time it goes on from there.
+        `latest(producer, incident)`: the incident as it is now, or None where that is not known."""
         with self.database() as db:
             names = [row['delivery_id'] for row in db.execute('SELECT delivery_id FROM given ORDER BY looked, at, delivery_id')]
         for name in names:
             if not goes_on():
                 return
-            self.keep(name, looked=time.time())
-            self.held.discard(name)
-            try:
-                ended = self.look(name, latest)
-            except Held:
-                self.held.add(name)
-            except AlertsUnavailable:
-                pass
-            else:
-                if ended is not None:
-                    yield name, ended
+            ended = self.looked(name, latest)
+            if ended is not None:
+                yield name, ended
+
+    def looked(self, name, latest):
+        """`look`, where what fails of this one holds this one alone."""
+        self.keep(name, looked=time.time())
+        self.held.discard(name)
+        try:
+            return self.look(name, latest)
+        except (AlertsUnavailable, ProviderUnavailable, OSError, ValueError):
+            self.held.add(name)
+            return None
 
     def forget(self, db, name):
         """In the same step in which its receipt is kept."""
@@ -284,98 +180,178 @@ class Sender:
         text, doubt = (self.notices.render({**about, 'work_preserved': of}, card=row['card']) for of in (sure, False))
         return text, text != doubt
 
+    def of(self, row, command, *args):
+        """What the store that it was given to answers. `notice-state` only reads, and nobody is told that it was asked."""
+        return asked(self.at, 'of', row['store'], command, self.key, row['dedup'], *args)['state']
+
     def look(self, name, latest):
         row = self.row(name)
-        way = Way(row, self.settings)
+        if row['conversation'] != self.key:
+            raise Held('delivery_route_changed')
+        if not row['store']:
+            # It was offered to none yet: to the one that is there, and from now on to no other.
+            if time.time() - row['at'] > ASKED:
+                return {'outcome': 'failed'}
+            store = asked(self.at, 'identity')
+            if not isinstance(store, str) or not store:
+                raise AlertsUnavailable('core_unavailable')
+            self.keep(name, store=store)
+            row = self.row(name)
         try:
-            return self.goes_on(row, way, latest)
+            return self.goes_on(row, latest)
         except Over:
-            return self.expired(row, way)
+            return self.expired(row)
 
-    def goes_on(self, row, way, latest):
-        name, by, dedup = row['delivery_id'], row['way'], row['dedup']
-        if by == 'last_resort':
-            return self.by_the_bot(row, way, latest)
-        way.checked()  # Before its incident is asked about: one that is held asks for nothing.
-        text = row['text']
-        if by == 'core':
+    def does(self, row, command, *args):
+        """Each thing that changes something: not after its day."""
+        if time.time() - row['at'] > ASKED:
+            raise Over
+        return self.of(row, command, *args)
+
+    def goes_on(self, row, latest):
+        name, way = row['delivery_id'], row['way']
+        if time.time() - row['at'] > ASKED:
+            raise Over
+        state = self.of(row, 'notice-state')
+        if way == 'core' and state in ('none', 'written'):
             now = latest(row['producer_id'], row['incident_id'])
-            # Kept first: a cut after it is taken back does not tell it.
-            if now is not None and now['processing_state'] == 'resolved' and now['work_preserved']:
-                by = self.goes(name, 'over')
-            elif now is not None and not now['work_preserved'] and row['sure']:
-                by = self.goes(name, 'loss')
-            elif not text:
+            over = now is not None and now['processing_state'] == 'resolved' and now['work_preserved']
+            if state == 'none':
+                if over:
+                    return dict(WITHHELD)
                 text, sure = self.words(row, now)
-                self.keep(name, text=text, sure=sure)
-        # The same one given again is nothing, and says where it stands. One that is taken back says it too, whoever came first.
-        state = way.give(dedup, text) if by == 'core' else way.stands(dedup) if by == 'taken' else way.take_back(dedup)
-        if by == 'core' and state == 'written' and row['bot'] and row['bot'] == self.bot and time.time() - row['at'] >= WAIT:
-            state = way.take_back(dedup, for_bot=True)
-        # Nobody has it: it was taken back, or it never was written.
-        nobody = state == 'withdrawn' or (state == 'none' and by in ('over', 'loss'))
-        if nobody and by == 'over':
-            return {'outcome': 'withheld', 'withheld_reason': 'already_resolved'}
-        if nobody and by == 'loss':
-            self.keep(name, way='core', text='', sure=0, dedup=dedup + '-loss')
-            return self.look(name, latest)
-        if nobody:
-            way.checked(bot=True)
-            self.goes(name, 'last_resort')
-            return self.look(name, latest)
-        if by != 'taken' and state not in ('written', 'none'):
+                self.keep(name, sure=sure)  # What it says, if it gets there: a cut after it is given does not lose that.
+                state = self.does(row, 'notice', text)
+                self.keep(name, waits=time.time())
+            # Kept first: a cut after it is taken back does not lose why.
+            elif over:
+                way = self.goes(name, 'over')
+            elif now is not None and not now['work_preserved'] and row['sure']:
+                way = self.goes(name, 'loss')
+        if way in ('over', 'loss'):
+            state = self.does(row, 'notice-withdraw')  # It says where it stands, whoever came first.
+            if state in ('withdrawn', 'none'):
+                if way == 'over':
+                    return dict(WITHHELD)
+                self.keep(name, way='core', sure=0, dedup=row['dedup'] + '-loss')
+                return self.look(name, latest)
+        if way != 'taken' and state not in ('written', 'none'):
             self.goes(name, 'taken')
         return self.went(row, state)
 
     def went(self, row, state):
-        """How it ended, as the entry says it."""
+        """How it ended, as the entry says it. One that was taken back by nobody here is told by nobody."""
         if state == 'delivered':
             return {'outcome': 'delivered', 'message_ref': f"core-{row['delivery_id']}"[:128],
                     'destination_ref': 'conversation-' + row['conversation'].replace(':', '-')}
-        return {'outcome': 'uncertain'} if state in ('in_doubt', 'dropped') else None
+        return {'in_doubt': {'outcome': 'uncertain'}, 'dropped': {'outcome': 'uncertain'}, 'withdrawn': {'outcome': 'failed'}}.get(state)
 
-    def expired(self, row, way):
-        """Nothing more is given, taken back or sent: only what is known of it is said."""
-        if row['way'] == 'last_resort':
-            return {'outcome': 'failed'}
+    def expired(self, row):
+        """Nothing more is given or taken back: only what is known of it is said."""
         try:
-            state = way.stands(row['dedup'])
+            state = self.of(row, 'notice-state')
         except AlertsUnavailable:
             return {'outcome': 'uncertain'}
         if state == 'withdrawn' or (state == 'none' and row['way'] != 'taken'):  # Nobody has it, nor had.
-            return {'outcome': 'withheld', 'withheld_reason': 'already_resolved'} if row['way'] == 'over' else {'outcome': 'failed'}
+            return dict(WITHHELD) if row['way'] == 'over' else {'outcome': 'failed'}
         return self.went(row, state) or {'outcome': 'uncertain'}
 
     def goes(self, name, way):
         self.keep(name, way=way)
         return way
 
-    def by_the_bot(self, row, way, latest):
-        """Once, and once more after the time that Telegram asks for. Where nobody answers for it nothing was asked of Telegram."""
-        name = row['delivery_id']
-        if row['tried'] and not row['again']:
-            return {'outcome': 'uncertain'}  # It was cut as it was sent: it may have arrived.
-        way.checked(bot=True)
-        if row['again'] > time.time():
-            return None
-        now = latest(row['producer_id'], row['incident_id'])
-        if now is not None and now['processing_state'] == 'resolved' and now['work_preserved']:
-            self.goes(name, 'over')
-            return {'outcome': 'withheld', 'withheld_reason': 'already_resolved'}
-        if not self.provider.authorized(self.provider.human):
-            raise AlertsUnavailable('receiving_grant_unavailable')
-        came, seconds, body = way.post(self.words(row, now)[0] + '\n' + self.notices.last_resort(),
-                                       lambda: self.keep(name, tried=row['tried'] + 1, again=0))
-        if came in ('sent', 'unknown'):
-            return (came == 'sent' and way.told(body)) or {'outcome': 'uncertain'}
-        if came == 'unreached':
+    def waiting(self):
+        """How many of those that the person is to be told wait for more than `WAIT`, as they were looked at."""
+        with self.database() as db:
+            return db.execute("SELECT count(*) FROM given WHERE way!='over' AND looked-waits>=?", (WAIT,)).fetchone()[0]
+
+
+class Outage:
+    """That the alerts do not arrive: the one thing that is told by the bot, which needs no entry. It is said
+    when one waited too long, and again only if since it was said the core told one or a day passed. It says nothing of
+    what each of them is. Nothing else is done by the bot, and nothing of a notice depends on it."""
+    def __init__(self, sender, bot_id, settings):
+        if not isinstance(settings, dict) or not {'token_file', 'api_base'} <= set(settings) <= {'token_file', 'api_base', 'bot'} or bot_id is None:
+            raise ValueError('Invalid Alerts last resort')
+        self.sender, self.bot_id, self.database = sender, str(bot_id), sender.database
+        self.file, self.api, self.bot = settings['token_file'], settings['api_base'].rstrip('/'), settings.get('bot', 'telegram')
+        parts = urllib.parse.urlsplit(self.api)
+        if (parts.scheme not in ('http', 'https') or not parts.hostname or parts.username or parts.password or parts.query
+                or parts.fragment or (parts.scheme == 'http' and parts.hostname not in ('127.0.0.1', '::1'))):
+            raise AlertsUnavailable('unsafe_telegram_endpoint')
+
+    def credential(self):
+        """Read as it is used. Only of the bot of this being."""
+        token = private_token(self.file)
+        if token.split(':')[0] != self.bot_id:
+            raise AlertsUnavailable('another_bot')
+        return token
+
+    def last(self):
+        """The last time that it was said, or is being said. None: never."""
+        with self.database() as db:
+            return db.execute('SELECT rowid, * FROM outage').fetchone()
+
+    def came(self, row):
+        """`told`, `not_told`, `not_known`, or `not_yet`: it is asked for later."""
+        return row['said'] or ('not_known' if row['tried'] and not row['again'] else 'not_yet')
+
+    def state(self):
+        """For who repairs: when it was last said, and what came of it. `ready`: whether its bot may be asked at all."""
+        try:
+            ready = bool(self.credential())
+        except (AlertsUnavailable, OSError, ValueError):
+            ready = False
+        row = self.last()
+        return {'ready': ready, 'at': row and row['at'], 'told': row and self.came(row)}
+
+    def look(self):
+        """Says it, where it has to be said. What fails here is tried at the next look."""
+        waiting, row = self.sender.waiting(), self.last()
+        if not waiting:
+            return
+        if row is None or (self.came(row) != 'not_yet' and self.again(row)):
+            with self.database() as db:
+                db.execute('DELETE FROM outage')
+                db.execute('INSERT INTO outage(at) VALUES(?)', (time.time(),))
+            row = self.last()
+        if self.came(row) != 'not_yet' or row['again'] > time.time():
+            return
+        try:
+            self.tell(row, self.credential(), waiting)
+        except (AlertsUnavailable, OSError, ValueError):
+            pass  # `state` says that its bot cannot be asked.
+
+    def again(self, row):
+        """Whether, since it was said, the core told one or a day passed."""
+        if time.time() - row['at'] > ASKED:
+            return True
+        with self.database() as db:
+            return db.execute("""SELECT 1 FROM attempts WHERE updated>? AND json_extract(receipt,'$.outcome')='delivered'
+                                 AND json_extract(receipt,'$.message_ref') LIKE 'core-%'""", (row['at'],)).fetchone() is not None
+
+    def tell(self, row, token, waiting):
+        def counts(command, *args):
+            try:
+                return asked(self.sender.at, 'of', asked(self.sender.at, 'identity'), command, *args)
+            except AlertsUnavailable:
+                return None  # The store may be what fails: its count of the bot holds no word of that.
+
+        came, seconds, body = bot_message.attempt(self.api, token, self.sender.key, self.sender.notices.outage(waiting), counts, self.bot,
+                                                  lambda: self.keep(row, at=time.time(), tried=row['tried'] + 1, again=0))
+        if came == 'sent':
+            # What does not say which message it is of this conversation does not say that it arrived.
+            there = bot_message.message_of(body, *map(int, self.sender.key.split(':')))
+            return self.keep(row, said='told' if there else 'not_known')
+        if came == 'unknown':
+            return self.keep(row, said='not_known')
+        if came == 'unreached':  # Nobody took it: nothing was asked of Telegram.
             more = {'tried': row['tried'], 'unreached': row['unreached'] + 1}
-            seconds *= 2 ** row['unreached']
-            lasts = row['unreached'] < REACH
+            seconds, lasts = seconds * 2 ** row['unreached'], row['unreached'] < REACH
         else:
             more, lasts = {}, came == 'held' or (came == 'limited' and not row['tried'])
-        again = time.time() + seconds + 1 if lasts else 0  # From when it was answered.
-        if not lasts or again - row['at'] > ASKED:
-            return {'outcome': 'failed'}
-        self.keep(name, again=again, **more)
-        return None
+        self.keep(row, **more, **({'again': time.time() + seconds + 1} if lasts else {'again': 0, 'said': 'not_told'}))
+
+    def keep(self, row, **values):
+        with self.database() as db:
+            db.execute(f"UPDATE outage SET {','.join(f'{key}=?' for key in values)} WHERE rowid=?", (*values.values(), row['rowid']))
