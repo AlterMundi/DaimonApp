@@ -3443,6 +3443,12 @@ impl Core {
         self.state.turns.get(turn).is_some_and(Turn::is_live)
     }
 
+    /// The messages a turn took, in order.
+    #[must_use]
+    pub fn taken_by(&self, turn: &TurnId) -> &[OriginalId] {
+        (self.state.turns.get(turn)).map_or(&[], |t| &t.originals)
+    }
+
     /// The notices of the core's own (no turn wrote them) made since then for
     /// a conversation's own place on a surface, newest first.
     #[must_use]

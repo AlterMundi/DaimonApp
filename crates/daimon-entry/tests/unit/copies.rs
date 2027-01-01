@@ -16,7 +16,7 @@ fn config(dir: &Path) -> Config {
 }
 
 fn owed(id: &str, since: u64) -> Owed {
-    Owed::new(id.into(), since)
+    Owed::new((id.into(), false), since)
 }
 
 fn ready(dir: &Path, pid: u32) {
@@ -161,7 +161,7 @@ fn only_what_is_for_everyone_and_of_the_paired_person_is_copied() {
         .unwrap();
     }
     let first = core.originals().find(|o| o.text == "message 0").unwrap();
-    assert_eq!(found(&core, &kept).0, std::slice::from_ref(&first.id.0));
+    assert_eq!(found(&core, &kept).0, [(first.id.0.clone(), false)]);
     let delivery = |audience: &Audience, more: Value| {
         let mut d = json!({
             "id": "d-0000000099", "conversation": "100:8", "turn": null, "covers": [],
@@ -183,7 +183,17 @@ fn only_what_is_for_everyone_and_of_the_paired_person_is_copied() {
     assert!(!copied(&all, json!({"speaks_to": "unknown"})));
     assert!(!copied(&all, json!({})), "of an earlier release");
     let late = json!({"speaks_to": "paired", "late": "l1"});
-    assert!(!copied(&all, late), "after its turn");
+    assert!(copied(&all, late), "after its turn");
+    for whom in [json!("another"), json!("unknown"), Value::Null] {
+        let late = json!({"speaks_to": whom, "late": "l1"});
+        assert!(!copied(&all, late), "after the turn of somebody else");
+    }
+    // What the app has of it says nothing of Telegram.
+    for state in ["pending", "sending"] {
+        let late = json!({"speaks_to": "paired", "late": "l1",
+            "state": {"state": state, "attempt": "a", "since": 0}});
+        assert!(copied(&all, late), "{state} in the app");
+    }
     let pending = json!({"speaks_to": "paired", "state": {"state": "pending"}});
     assert!(matches!(
         verdict(&core, &delivery(&all, pending)),
@@ -244,7 +254,10 @@ fn what_the_person_wrote_is_there_once_and_whole() {
             panic!("no original");
         };
         core.receive(Timestamp::now(), *o).unwrap();
-        let mut o = Owed::new(core.originals().next().unwrap().id.0.clone(), now());
+        let mut o = Owed::new(
+            (core.originals().next().unwrap().id.0.clone(), false),
+            now(),
+        );
         let mut read = String::new();
         for who in ["Person", "PersonChanged", "P", "A longer name than any"] {
             let Some((copy, left)) = next(&core, &o, &kept, who) else {

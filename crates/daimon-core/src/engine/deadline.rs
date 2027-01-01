@@ -406,7 +406,9 @@ impl Core {
             address: &address,
             audience: &audience,
             covers: &[],
+            // Of a turn that goes on nobody can say yet all that it takes.
             whom: (turn.and_then(|t| self.state.turns.get(t)))
+                .filter(|t| !t.is_live())
                 .map_or(SpeaksTo::Unknown, |t| self.turn_speaks_to(t)),
         };
         let late = Late {
@@ -548,7 +550,8 @@ impl Core {
 
     /// A late text waits while its conversation is stopped or paused by the
     /// loop brake. A handover does not lift that: it waits for it too.
-    pub(crate) fn late_text_waits(&self, d: &Delivery) -> bool {
+    #[must_use]
+    pub fn late_text_waits(&self, d: &Delivery) -> bool {
         d.late.is_some()
             && d.conversation
                 .as_ref()

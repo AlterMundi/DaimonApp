@@ -147,17 +147,22 @@ fn what_a_client_had_in_hand_when_it_ended_is_uncertain_and_never_given_again() 
     s.out_client("telegram", RUN, &["message", "stage"], 4)?;
     assert_eq!(s.out_state(&topic(1), "a")?, Some(OutState::Taken));
     s.out_client("telegram", "run-2", &["message", "stage"], 5)?;
+    assert_eq!(s.out_state(&topic(2), "t1")?, None, "it was not owed");
+    // That run said no goodbye: for a moment it still can.
+    assert_eq!(s.out_state(&topic(1), "a")?, Some(OutState::Taken));
+    let given = s.next_out("telegram", "run-2", &[], 6)?.map(|i| i.id);
+    assert_eq!(given.as_deref(), Some("waits"), "it holds no other topic");
+    assert_eq!(s.next_out("telegram", "run-2", &all(), 10_004)?, None);
+    assert_eq!(s.out_state(&topic(1), "a")?, Some(OutState::Taken));
+    assert_eq!(s.next_out("telegram", "run-2", &all(), 10_005)?, None);
     assert!(matches!(
         s.out_state(&topic(1), "a")?,
         Some(OutState::Settled(Outcome::Uncertain { .. }))
     ));
-    assert_eq!(s.out_state(&topic(2), "t1")?, None, "it was not owed");
     assert!(!shown(&mut s, 1, "a")?, "the late word of the earlier run");
     assert_eq!(next(&mut s, 6)?, None, "the earlier run takes nothing more");
-    let given = s.next_out("telegram", "run-2", &[], 6)?.map(|i| i.id);
-    assert_eq!(given.as_deref(), Some("waits"));
-    s.put_out(&owed(1, "a"), 7)?;
-    assert_eq!(s.next_out("telegram", "run-2", &all(), 8)?, None);
+    s.put_out(&owed(1, "a"), 10_007)?;
+    assert_eq!(s.next_out("telegram", "run-2", &all(), 10_008)?, None);
     Ok(())
 }
 
@@ -258,5 +263,52 @@ fn a_run_that_closes_leaves_uncertain_only_what_it_says_it_has() -> Done {
     s.out_client("telegram", "run-2", &["message"], 5)?;
     let given = s.next_out("telegram", "run-2", &[], 6)?;
     assert_eq!(given.map(|i| i.conversation), Some(topic(2)));
+    Ok(())
+}
+
+/// The next run opens before the goodbye of the one before is handled.
+#[test]
+fn a_goodbye_that_comes_after_the_next_run_still_counts() -> Done {
+    let mut s = store()?;
+    for n in [1, 2, 3] {
+        s.put_out(&owed(n, "a"), 2)?;
+        assert_eq!(next(&mut s, 3)?.as_deref(), Some("a"));
+    }
+    s.out_client("telegram", "run-2", &["message"], 4)?;
+    assert_eq!(s.next_out("telegram", "run-2", &[], 5)?, None);
+    assert!(shown(&mut s, 1, "a")?, "it says what it showed");
+    // It had the third one; the second never reached it.
+    s.out_close("telegram", RUN, &[(topic(3), "a".into())])?;
+    let given = s.next_out("telegram", "run-2", &[], 6)?;
+    assert_eq!(given.map(|i| i.conversation), Some(topic(2)));
+    assert!(s.out_holds("telegram", "run-2")?);
+    // The new run says again who it is: that waits for the other no longer.
+    s.out_client("telegram", "run-2", &["message"], 9_000)?;
+    let has = [(topic(2), "a".to_owned())];
+    assert_eq!(s.next_out("telegram", "run-2", &has, 10_004)?, None);
+    assert!(matches!(
+        s.out_state(&topic(3), "a")?,
+        Some(OutState::Settled(Outcome::Uncertain { .. }))
+    ));
+    assert_eq!(s.out_state(&topic(2), "a")?, Some(OutState::Taken));
+    Ok(())
+}
+
+#[test]
+fn one_given_up_keeps_why_and_is_given_to_nobody() -> Done {
+    let mut s = store()?;
+    s.put_out(&owed(1, "a"), 2)?;
+    s.put_out(&owed(1, "b"), 2)?;
+    assert_eq!(next(&mut s, 3)?.as_deref(), Some("a"));
+    assert!(!s.out_given_up(&topic(1), "a", "a day", 4)?, "it has it");
+    assert!(s.out_given_up(&topic(1), "b", "a day", 4)?);
+    assert!(shown(&mut s, 1, "a")?);
+    assert_eq!(next(&mut s, 5)?, None);
+    let Some(OutState::Settled(Outcome::Failed { reason, .. })) = s.out_state(&topic(1), "b")?
+    else {
+        panic!("its reason is not kept");
+    };
+    assert_eq!(reason, "a day");
+    assert!(s.out_given_up(&topic(1), "never put", "a day", 4)?);
     Ok(())
 }

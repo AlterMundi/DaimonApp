@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 daimon-core = { path = "../daimon-core" }
+daimon-client = { path = "../daimon-client" }
 daimon-engine-flag = { path = "../daimon-engine-flag" }
 # R2 into this core: the old engine's bundle translated in place (held start).
 daimon-continuity-bridge = { path = "../daimon-continuity-bridge" }

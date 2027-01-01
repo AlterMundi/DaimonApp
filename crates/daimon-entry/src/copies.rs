@@ -11,7 +11,7 @@
 //!   wrote it and from which client, as the door recorded it; and what went to
 //!   the app for everyone and speaks to them ([`Delivery::speaks_to`], decided
 //!   when it was made; what does not say is not copied): the final
-//!   answer, its files, and the core's own notices about either or about the
+//!   answer, its files, a text that comes after its turn ([`Delivery::late`]), and the core's own notices about either or about the
 //!   conversation (its goal). The rule for an answer is where it went, not
 //!   what its turn began with: one that a worker's end opened goes to where
 //!   the person wrote last. Never a text written on the way to an answer, an
@@ -20,14 +20,20 @@
 //!   app, or may have: no proof that a device has it.
 //! - **Nothing that is known later.** What a turn gives is not copied where its
 //!   harness had not said, as it ended, whether it took a message sent into it
-//!   ([`daimon_core::model::Turn::took_unsaid`]); nor is a text that comes after
-//!   its turn ([`Delivery::late`]).
+//!   ([`daimon_core::model::Turn::took_unsaid`]); nor is a text that came for a
+//!   turn that still went on.
 //! - **To the topic of this conversation**, whichever window of the app it was
 //!   written in or shown in.
 //! - **By the way an answer goes** (`telegram.rs`): the same writes, format,
 //!   pacing, budget and rate limit. Without a sound. When deliveries go
-//!   through the shared outbox (#2151), copies go with them, and this file's
+//!   through the shared outbox (#1787), copies go with them, and this file's
 //!   receipts end.
+//! - **A text that came after its turn, by the outbox, and never by the relay**
+//!   ([`Copies::give`]): `TeleDaimon` shows it and says what became of it. What
+//!   the app has of it is not asked: each client has its own receipt. It goes
+//!   after what its turn answered, a part at a time, each once the one before
+//!   is known, and holds nothing else back. An earlier release drops it from
+//!   here, and what is in the outbox by then is still shown once.
 //! - **At most once.** The place in it that the write ends at is on the disk
 //!   before the write. A start that finds it goes on from there, and so does
 //!   one whose answer was lost: under the heading the first message had, so
@@ -50,7 +56,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
+use daimon_client::delivery::{Failed, Message, Outcome, Part, Said};
 use daimon_core::Core;
 use daimon_core::files::MAX_FILE_BYTES;
 use daimon_core::host::HostHandle;
@@ -60,18 +68,22 @@ use daimon_core::model::{
     ReturnAddress, SpeaksTo, Surface, TurnFile,
 };
 use daimon_core::segment::{self, Cut};
+use daimon_engine_flag::{ConversationKey, FlagError, OutItem, OutState};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::stream::number;
 use crate::telegram::Wording;
-use crate::{Config, call, now};
+use crate::{Config, Flag, call, now};
 
 /// How long a copy that could not be sent stays owed: as long as what the
 /// person attached is kept.
 const OWED_FOR: u64 = 24 * 60 * 60 * 1_000;
 /// The most copies owed, and the most messages whose answers may name them.
 const MOST: usize = 256;
+
+/// Who shows what is in the outbox for a topic.
+const CLIENT: &str = "telegram";
 
 /// One thing to copy, by its id in the core.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,17 +99,55 @@ struct Owed {
     to: Option<usize>,
     /// The heading its first message had.
     heading: Option<String>,
+    /// It came after its turn: it goes by the outbox, which knows what became
+    /// of each part, so `to` is never set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    late: bool,
+    /// It was let go, before its first part: a Stop after that does not leave
+    /// it half written. Only this text, and not what its turn says next.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    goes: bool,
+    /// How many times its next part went again.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    tries: u32,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// A part that Telegram did not take for now.
+struct Again {
+    /// Its id in the outbox.
+    item: String,
+    /// When it goes again. `None`: it was put, and its result is waited for.
+    at: Option<Instant>,
+}
+
+/// The pause before a part goes again, each twice the one before: some
+/// seventeen of them in a day.
+fn pause(tries: u32) -> Duration {
+    Duration::from_secs(1) * 2_u32.pow(tries.min(17))
 }
 
 impl Owed {
-    fn new(id: String, since: u64) -> Self {
+    fn new((id, late): (String, bool), since: u64) -> Self {
         Self {
             id,
             since,
             at: 0,
             to: None,
             heading: None,
+            late,
+            goes: false,
+            tries: 0,
         }
+    }
+
+    /// The part that is next, in the outbox.
+    fn item(&self) -> String {
+        format!("late:{}:{}", self.id, self.at)
     }
 
     /// What was on its way may be there: never written again.
@@ -154,6 +204,9 @@ pub(crate) struct Copies {
     after: Option<u64>,
     /// The record could not be written, which is told once.
     unwritten: bool,
+    again: Option<Again>,
+    /// Since when a part is in the outbox, with no result seen.
+    given: Option<(String, Instant)>,
 }
 
 /// One message of a copy, as the send loop writes any other. The delivery is
@@ -195,6 +248,8 @@ impl Copies {
             kept,
             after: None,
             unwritten: false,
+            again: None,
+            given: None,
         };
         copies.save();
         copies
@@ -239,7 +294,7 @@ impl Copies {
             self.after = Some(at);
             self.kept.seen = sequence;
             self.kept.waits = waits;
-            let owed = owed.into_iter().map(|id| Owed::new(id, since));
+            let owed = owed.into_iter().map(|one| Owed::new(one, since));
             self.kept.owed.extend(owed);
         }
         let me = u64::from(std::process::id());
@@ -248,7 +303,8 @@ impl Copies {
         }
         let old = now().saturating_sub(OWED_FOR);
         let before = self.kept.owed.len();
-        self.kept.owed.retain(|o| o.since >= old);
+        // One in the outbox is taken back from there first ([`Self::give`]).
+        self.kept.owed.retain(|o| o.since >= old || o.late);
         let many = self.kept.owed.len().saturating_sub(MOST);
         self.kept.owed.drain(..many);
         let left = before - self.kept.owed.len();
@@ -282,7 +338,7 @@ impl Copies {
         let who = crate::body::name_of_human(config);
         let (over, next) = call(handle, move |core, _| {
             let mut over = Vec::new();
-            for owed in &kept.owed {
+            for owed in kept.owed.iter().filter(|o| !o.late) {
                 match message(core, owed, &kept, who.as_deref()) {
                     Next::Over => over.push(owed.id.clone()),
                     Next::Held => {}
@@ -308,6 +364,192 @@ impl Copies {
             *owed = was;
         }
         None
+    }
+
+    /// The next part of a text that came after its turn, by the outbox. `may`:
+    /// takes a turn of the pacing and a place of the bot's budget. It gives
+    /// how soon to look again, if that is sooner than usual, and for how long
+    /// Telegram asked for no writes.
+    pub(crate) fn give(
+        &mut self,
+        handle: &HostHandle,
+        flag: &Flag,
+        may: impl FnOnce() -> bool,
+    ) -> (Option<Duration>, Option<u64>) {
+        const SOON: Duration = Duration::from_millis(100);
+        const NOTHING: (Option<Duration>, Option<u64>) = (None, None);
+        let here = ConversationKey::new(&self.kept.of);
+        let Some(first) = self.kept.owed.iter().position(|o| o.late) else {
+            return NOTHING;
+        };
+        let owed = self.kept.owed[first].clone();
+        let item = owed.item();
+        let back = || flag.with(|s| s.take_out_back(&here, &item));
+        // While a Stop holds it, no day goes by for it.
+        let id = owed.id.clone();
+        let Some(stopped) = call(handle, move |core, _| {
+            let one = core.deliveries().find(|d| d.id.0 == id);
+            one.is_some_and(|d| core.late_text_waits(d))
+        }) else {
+            return NOTHING;
+        };
+        if !stopped && owed.since < now().saturating_sub(OWED_FOR) {
+            let why = match flag.with(|s| s.out_state(&here, &item)) {
+                Some(Ok(Some(OutState::Settled(Outcome::Failed { reason, .. })))) => reason,
+                _ => "no client took it".to_owned(),
+            };
+            let why = format!("not shown in a day, {} tries again: {why}", owed.tries);
+            if let Some(Ok(true)) = flag.with(|s| s.out_given_up(&here, &item, &why, now())) {
+                eprintln!("daimon-entry: {item}: {why}");
+                self.kept.owed.remove(first);
+                self.save();
+            }
+            return NOTHING;
+        }
+        // What was said before it goes before it.
+        if first > 0 {
+            return NOTHING;
+        }
+        let kept = self.kept.clone();
+        let of = owed.clone();
+        let Some(next) = call(handle, move |core, _| message(core, &of, &kept, None)) else {
+            return NOTHING;
+        };
+        // A Stop, with nothing of it shown: it did not begin.
+        if stopped && owed.goes && owed.at == 0 {
+            let Some(Ok(taken_back)) = back() else {
+                return NOTHING;
+            };
+            let unshown = taken_back
+                || matches!(
+                    flag.with(|s| s.out_state(&here, &item)),
+                    Some(Ok(None
+                        | Some(OutState::Settled(Outcome::Failed {
+                            failure: Failed::Later,
+                            ..
+                        }))))
+                );
+            if unshown {
+                self.held(first);
+                return NOTHING;
+            }
+        }
+        let (copy, end) = match next {
+            Next::Is(copy, marked) => (copy, marked.to.unwrap_or(owed.at)),
+            Next::Held => {
+                self.held(first);
+                return NOTHING;
+            }
+            Next::Over => {
+                if let Some(Ok(_)) = back() {
+                    self.kept.owed.remove(first);
+                    self.save();
+                }
+                return NOTHING;
+            }
+        };
+        let Some(Ok(state)) = flag.with(|s| s.out_state(&here, &item)) else {
+            return NOTHING;
+        };
+        let mut limited = None;
+        match state {
+            Some(OutState::Waiting | OutState::Taken) => {
+                let since = match &self.given {
+                    Some((of, at)) if *of == item => *at,
+                    _ => self.given.insert((item, Instant::now())).1,
+                };
+                let soon = since.elapsed() < Duration::from_secs(5);
+                return (soon.then_some(SOON), None);
+            }
+            Some(OutState::Settled(Outcome::Failed {
+                failure: Failed::Later,
+                retry_after_ms,
+                ..
+            })) => {
+                let again = match &mut self.again {
+                    Some(again) if again.item == item => again,
+                    other => other.insert(Again {
+                        item: item.clone(),
+                        at: None,
+                    }),
+                };
+                let at = *again.at.get_or_insert_with(|| {
+                    limited = retry_after_ms;
+                    // The wait it asked for; where it asked for none, a longer
+                    // one each time.
+                    let asked = retry_after_ms.map(Duration::from_millis);
+                    Instant::now() + asked.unwrap_or_else(|| pause(owed.tries))
+                });
+                if Instant::now() < at {
+                    return (None, limited);
+                }
+            }
+            Some(OutState::Settled(outcome)) => {
+                if !matches!(outcome, Outcome::Published { .. }) {
+                    eprintln!(
+                        "daimon-entry: {item} is not known to be in Telegram; it is not sent again: {outcome:?}"
+                    );
+                }
+                self.passed(first, end, copy.last);
+                return (Some(SOON), None);
+            }
+            None => {}
+        }
+        let shows = flag.with(|s| s.out_kinds(CLIENT));
+        if !matches!(shows, Some(Ok(Some(kinds))) if kinds.contains("message")) || !may() {
+            return NOTHING;
+        }
+        if !owed.goes {
+            self.kept.owed[first].goes = true;
+            if !self.save() {
+                self.kept.owed[first].goes = false;
+                return NOTHING;
+            }
+        }
+        let put = said(&copy, &here, &item).map(|o| flag.with(|s| s.put_out(&o, now())));
+        match put {
+            Some(Some(Ok(()))) => {
+                if let Some(again) = self.again.as_mut().filter(|a| a.item == item) {
+                    again.at = None;
+                    self.kept.owed[first].tries += 1;
+                    self.save();
+                }
+                self.given = Some((item, Instant::now()));
+                (Some(SOON), None)
+            }
+            Some(Some(Err(FlagError::DeliveryConflict(..)))) => {
+                eprintln!("daimon-entry: {item} is another text in the outbox; it goes no more");
+                self.passed(first, end, copy.last);
+                NOTHING
+            }
+            failed => {
+                eprintln!("daimon-entry: {item} is not in the outbox: {failed:?}");
+                NOTHING
+            }
+        }
+    }
+
+    /// A Stop came before it began: it is as one that was never let go, and is
+    /// found again once the person resumes.
+    fn held(&mut self, which: usize) {
+        self.again = None;
+        self.given = None;
+        let owed = self.kept.owed.remove(which);
+        self.kept.waits.insert(owed.id);
+        self.save();
+    }
+
+    /// What became of a part is known, and it goes no more.
+    fn passed(&mut self, which: usize, end: usize, last: bool) {
+        self.again = None;
+        self.given = None;
+        if last {
+            self.kept.owed.remove(which);
+        } else {
+            self.kept.owed[which].at = end;
+            self.kept.owed[which].tries = 0;
+        }
+        self.save();
     }
 
     fn on_its_way(&mut self) -> Option<&mut Owed> {
@@ -365,7 +607,6 @@ fn verdict(core: &Core, d: &Delivery) -> Verdict {
     };
     if d.destination.surface != Surface::Web
         || d.audience != Audience::Everyone
-        || d.late.is_some()
         || d.state == dismissed
     {
         return Verdict::No;
@@ -386,6 +627,12 @@ fn verdict(core: &Core, d: &Delivery) -> Verdict {
     };
     if !copied || d.speaks_to != Some(SpeaksTo::Paired) {
         Verdict::No
+    } else if d.late.is_some() {
+        if core.late_text_waits(d) {
+            Verdict::Wait
+        } else {
+            Verdict::Copy
+        }
     } else if matches!(
         d.state,
         DeliveryState::Pending | DeliveryState::Sending { .. }
@@ -412,18 +659,31 @@ fn on_the_way(core: &Core, d: &Delivery) -> bool {
         })
 }
 
-/// What is new to copy, in order, and what is not known yet.
-fn found(core: &Core, kept: &Kept) -> (Vec<String>, BTreeSet<String>) {
+/// What is new to copy, in order, with whether it came after its turn; and
+/// what is not known yet.
+fn found(core: &Core, kept: &Kept) -> (Vec<(String, bool)>, BTreeSet<String>) {
     let new = |id: &str| {
         number(id).filter(|n| *n > kept.seen && *n >= kept.first || kept.waits.contains(id))
     };
     let mut waits = BTreeSet::new();
     let mut copied = Vec::new();
+    // What a turn answered goes before a text that came after it.
+    let answering: BTreeSet<_> = core
+        .deliveries()
+        .filter(|d| d.late.is_none() && new(&d.id.0).is_some())
+        .filter(|d| matches!(verdict(core, d), Verdict::Wait))
+        .filter_map(|d| d.turn.as_ref())
+        .collect();
     // An answer goes after everything recorded before its last part.
     let mut last: BTreeMap<_, u64> = BTreeMap::new();
     for (n, d) in core.deliveries().filter_map(|d| Some((new(&d.id.0)?, d))) {
         match verdict(core, d) {
             Verdict::No => {}
+            Verdict::Copy
+                if d.late.is_some() && d.turn.as_ref().is_some_and(|t| answering.contains(t)) =>
+            {
+                waits.insert(d.id.0.clone());
+            }
             Verdict::Wait => {
                 waits.insert(d.id.0.clone());
             }
@@ -446,16 +706,49 @@ fn found(core: &Core, kept: &Kept) -> (Vec<String>, BTreeSet<String>) {
         .into_iter()
         .map(|(n, d)| {
             let at = last.get(&(d.turn.clone(), d.late.clone())).copied();
-            ((at.unwrap_or(n), rank(d.kind), d.part, n), d.id.0.clone())
+            (
+                (at.unwrap_or(n), rank(d.kind), d.part, n),
+                (d.id.0.clone(), d.late.is_some()),
+            )
         })
         .collect();
     line.extend(
         core.originals()
             .filter(|o| written(core, o, &kept.of))
-            .filter_map(|o| Some(((new(&o.id.0)?, 0, 0, 0), o.id.0.clone()))),
+            .filter_map(|o| Some(((new(&o.id.0)?, 0, 0, 0), (o.id.0.clone(), false)))),
     );
     line.sort();
-    (line.into_iter().map(|(_, id)| id).collect(), waits)
+    (line.into_iter().map(|(_, one)| one).collect(), waits)
+}
+
+/// A message as the outbox has it. `None`: it is not a text.
+fn said(copy: &Copy, here: &ConversationKey, item: &str) -> Option<OutItem> {
+    let Wording::Markdown(made_of) = &copy.wording else {
+        return None;
+    };
+    let cut = made_of.first().and_then(|(_, cut)| cut.clone());
+    let said = Said::Message(Message {
+        text: copy.delivery.text.clone(),
+        markdown: cut.map(|cut| Part {
+            block: cut.block,
+            closes: cut.closes,
+            begun: cut.begun,
+            goes_on: cut.goes_on,
+        }),
+        answers: copy.delivery.destination.message.clone(),
+        quiet: true,
+        choices: Vec::new(),
+    });
+    Some(OutItem {
+        conversation: here.clone(),
+        id: item.to_owned(),
+        client: CLIENT.into(),
+        kind: said.kind().into(),
+        place: here.as_str().to_owned(),
+        slot: None,
+        expires_at: None,
+        document: serde_json::to_value(said).ok()?,
+    })
 }
 
 /// Who wrote it, and from which client, in the words the app shows
@@ -531,6 +824,7 @@ fn message(core: &Core, owed: &Owed, kept: &Kept, who: Option<&str>) -> Next {
         };
         match verdict(core, d) {
             Verdict::Copy => {}
+            Verdict::Wait if owed.goes => {}
             Verdict::Wait => return Next::Held,
             Verdict::No => return Next::Over,
         }
@@ -539,7 +833,13 @@ fn message(core: &Core, owed: &Owed, kept: &Kept, who: Option<&str>) -> Next {
         let files: Vec<TurnFile> = d.file.iter().cloned().collect();
         let empty = !files.is_empty() || d.text.trim().is_empty();
         let text = if empty { String::new() } else { d.text.clone() };
-        (text, files, d.covers.iter().find_map(|o| of(&o.0)))
+        // One that came after its turn covers nothing: it is under what its
+        // turn took.
+        let about = match &d.turn {
+            Some(turn) if d.late.is_some() => core.taken_by(turn),
+            _ => &d.covers,
+        };
+        (text, files, about.iter().find_map(|o| of(&o.0)))
     };
     let all = text.len() + files.len();
     let (end, (part, cut), file) = if let Some(rest) = text.get(owed.at..).filter(|t| !t.is_empty())

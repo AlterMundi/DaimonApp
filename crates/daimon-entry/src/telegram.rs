@@ -639,6 +639,17 @@ pub(crate) fn run(
                 Copied::Nothing => false,
             };
         }
+        // What came after its turn, which TeleDaimon shows: it holds nothing.
+        let mut soon = None;
+        if !replies_owed && !held {
+            let limited;
+            (soon, limited) = copies.give(handle, flag, || {
+                account.held().is_none() && pace.reply() && account.write(false)
+            });
+            if let Some(ms) = limited {
+                account.rate_limited(ms.div_ceil(1_000));
+            }
+        }
         // A created topic whose owner is not recorded yet: only the record
         // is retried (nothing is written to Telegram).
         for t in call(handle, |core, _| {
@@ -789,7 +800,7 @@ pub(crate) fn run(
         } else {
             Duration::from_secs(1)
         };
-        seen = wake.wait(seen, timeout);
+        seen = wake.wait(seen, soon.map_or(timeout, |s| s.min(timeout)));
     }
 }
 

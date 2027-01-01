@@ -2690,13 +2690,15 @@ under that message.
   Stop), which the core says only where a person wrote last. An answer is copied
   by where it went, so one that a worker's end opened is too. Not a text written on the way to an
   answer, nothing for one person alone and no answer to a command. A text that
-  comes after its turn is only in the client where the turn was answered. Of a
+  comes after its turn (the report of work that went on behind it) is an answer
+  like any other: after what the turn answered, under the same message. Of a
   recording, its words.
 - **Whose.** A message is the paired person's by the identifier they have on its
   client, and `Core::wrote_paired` is the one that says so: the same identifier
   on another client may be somebody else. Whom an answer speaks to is decided
   where it is made and written with it (`speaks_to` of the delivery): `paired`,
-  `another` or `unknown`. It is of the messages it answers; of a goal's step,
+  `another` or `unknown`. It is of the messages it answers; of a text that comes
+  after its turn, that of the turn, and `unknown` while that one still goes on; of a goal's step,
   fixed as the step begins, that of the turn before it; and of a notice about the conversation, or a message of the core to it,
   that of the message which gives it its place. Only `paired` is copied. A record
   of an earlier release does not say it, so it is not copied; an earlier release
@@ -2724,14 +2726,31 @@ under that message.
   and marks before each write how far in it the write goes, with the heading it
   has. A restart, or an answer that was lost, counts as sent and goes on from
   there. Only what is proven not sent is owed, for a day.
+- **What comes after its turn goes by the outbox** that the entry and the
+  Gateway share (#1787, step 3), and never by the relay: `Copies::give` puts a
+  part, TeleDaimon takes it (`delivery.next`), shows it and says what became of
+  it, and then the next part is put. What the app has of it is not asked, for
+  each client has its own receipt. Whether a Stop holds it is read
+  once for the whole text, before its first part, and kept with it: a Stop takes
+  that part back while nobody has it, and a text that began is finished. Uncertain is never repeated; what Telegram did not take for now goes
+  again after the time it asked for, or after a pause twice the last one, for a
+  day; then the outbox keeps how many times it went and why not. A part costs
+  three writes in the shared store (put, taken, answered) and one of
+  `copies.json`; its words leave the store with the answer, and the result after
+  thirty days. This lasts until the whole Topic crosses to the outbox, when its
+  relay goes. It
+  waits for what was said before it, and nothing waits for it. Where no
+  TeleDaimon said that it shows messages, it is only in the app. An earlier
+  release drops it from `copies.json`; what was in the outbox by then is still
+  shown, once.
 - **From here on.** The first start copies no history. After a release that knows
   nothing of this served, it begins again from there: what was copied is not sent
   again, and what was missed is not told late. An earlier release does not read
   the file, so a way back needs nothing.
 - **Kept.** Ids only, 256 at most. The bytes of a file stay where they were.
 
-When Telegram deliveries go through the shared outbox (#2151), these go with
-them: they are one more thing for that change to take over.
+When all Telegram deliveries go through the outbox, the rest of these go with
+them.
 
 Journeys: `tests/core_journeys/j_copies.py`, X of `j_rewrite_entry.py`, and J22
 of `tests/core_routes/journeys.py`.

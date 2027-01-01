@@ -50,10 +50,14 @@ impl Silence {
         if self.0 == 0 {
             tracing::warn!("The Gateway gives no deliveries now: {error:#}");
         }
-        let pause = AGAIN * 2_u32.saturating_pow(self.0.min(5));
+        sleep(pause(self.0)).await;
         self.0 += 1;
-        sleep(pause.min(AGAIN_AT_MOST)).await;
     }
+}
+
+/// The pause after so many failures in a row.
+fn pause(times: u32) -> Duration {
+    (AGAIN * 2_u32.saturating_pow(times.min(5))).min(AGAIN_AT_MOST)
 }
 
 impl std::fmt::Display for Refused {
@@ -240,7 +244,8 @@ async fn ask(socket: &Path, operation: &str, body: &impl serde::Serialize) -> Re
 }
 
 /// Says what became of an item until the Gateway has it: it is in this hand
-/// meanwhile.
+/// meanwhile. A Gateway of an earlier release refuses the word; the next one
+/// takes it, and never gives again what was shown.
 async fn answer(
     socket: &Path,
     run: String,
@@ -254,6 +259,7 @@ async fn answer(
         id,
         outcome,
     };
+    let mut times = 0_u32;
     loop {
         match ask(socket, operation::RECEIPT, &receipt).await {
             Ok(answer) => {
@@ -262,11 +268,13 @@ async fn answer(
                 }
                 return;
             }
-            Err(error) if error.is::<Refused>() => {
-                tracing::error!(id = %receipt.id, "The answer for a delivery was not taken: {error:#}");
-                return;
+            Err(error) => {
+                if times == 0 {
+                    tracing::warn!(id = %receipt.id, "The answer for a delivery waits: {error:#}");
+                }
+                sleep(pause(times)).await;
+                times += 1;
             }
-            Err(_) => sleep(AGAIN).await,
         }
     }
 }
@@ -438,8 +446,44 @@ async fn send(client: &TelegramClient, at: Value, message: &Message) -> Result<S
             .collect();
         body["reply_markup"] = json!({"inline_keyboard": rows});
     }
-    let sent = post(client, "sendMessage", &body).await?;
+    if let Some(part) = &message.markdown {
+        let part = daimon_telegram_text::Part {
+            block: part.block.as_deref(),
+            closes: part.closes,
+            begun: part.begun,
+            goes_on: part.goes_on,
+        };
+        body["text"] = json!(daimon_telegram_text::render_part(&message.text, &part));
+        body["parse_mode"] = json!("HTML");
+    }
+    let sent = match post(client, "sendMessage", &body).await {
+        // A refused format proves that nothing was shown: the words go bare.
+        Err(error) if message.markdown.is_some() && misread(&error) => {
+            tracing::warn!("A text goes with no format: {error:#}");
+            body["text"] = json!(message.text);
+            if let Some(body) = body.as_object_mut() {
+                body.remove("parse_mode");
+            }
+            post(client, "sendMessage", &body).await?
+        }
+        sent => sent?,
+    };
     named(&sent["message_id"])
+}
+
+/// Whether Telegram refused how a text was written, and not the text.
+fn misread(error: &anyhow::Error) -> bool {
+    let Some(said) = error.downcast_ref::<TelegramError>() else {
+        return false;
+    };
+    let why = said.description.to_lowercase();
+    let of_the_format = [
+        "parse entities",
+        "too long",
+        "text is empty",
+        "text must be non-empty",
+    ];
+    said.status == reqwest::StatusCode::BAD_REQUEST && of_the_format.iter().any(|w| why.contains(w))
 }
 
 /// How a file is shown in the chat: a picture, a video and a sound open and

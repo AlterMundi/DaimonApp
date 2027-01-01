@@ -24,8 +24,10 @@ E7. the first start copies no history; after a release that knows nothing of
 E8. what the core says of a copied message (no quota) is in the topic too; an
     answer to a command of the app is not.
 E9. the person answers a copy in Telegram: the words of that one are told.
-E10. a text that comes after its turn is only in the app, whoever asked, also
-    after a Stop held it and over a restart; what comes next is copied.
+E10. a text that comes after its turn, of work that went on behind it, is there
+    once and whole, by the outbox alone: after what the turn answered and under
+    the same message. One that a Stop holds waits for the person, in the outbox
+    too, also over a restart.
 E11. an answer that Telegram refused for now is there once, over a Stop.
 E12. a copy that cannot be marked holds no answer of the topic and takes no
     place of the bot's writes; it is there once it can.
@@ -50,6 +52,13 @@ E19. a step of a goal takes in one message more, from another window than the
 E20. the same for the turn of a message, whichever of the two began it.
 E21. and where nobody ever says it: it holds nothing that comes after.
 E22. and where the entry is killed between the answer and that word.
+E23. a text that comes after a turn speaks to whom that turn did, whoever wrote
+    meanwhile: of somebody else's message or step it is only in the app, and of
+    a turn that nobody knows whole as well.
+E24. by the outbox nothing is there twice or lost: with the entry killed while
+    TeleDaimon has a part, with TeleDaimon away, with a limit of Telegram, with
+    a part that nobody knows about, and after another release served. What the
+    app has is not asked. A text that began before a Stop is finished.
 
 usage: j_copies.py <daimon-entry> <daimon-reference-adapter>
 (daimon-engine-flag is taken from beside daimon-entry)
@@ -57,8 +66,11 @@ usage: j_copies.py <daimon-entry> <daimon-reference-adapter>
 import contextlib
 import hashlib
 import json
+import os
 import sqlite3
+import threading
 import time
+import urllib.request
 
 import j_files
 from harness import run
@@ -382,31 +394,277 @@ def answered_in_telegram():
         assert o['surface'] == 'telegram' and len(x.humans()) == 2, x.humans()
 
 
-def only_in_the_app_after_its_turn():
-    for author in ('200', '100'):
-        with Rig() as x:
-            x.app('Work [fixture:reply=On it,late=300:The report]', author=author)
-            wait('the late text in the app', lambda: any('The report' in t for _, t in x.in_app()))
-            time.sleep(1.5)
-            x.app('Next [fixture:reply=Final]')
-            wait('what comes next', lambda: 'Final' in x.chat())
-            time.sleep(1.5)
-            assert 'The report' not in x.chat() and ('On it' in x.chat()) == (author == '100'), (author, x.chat())
+class Shows:
+    """TeleDaimon's place at the store (`src/tele_daimon/delivery.rs` is tried
+    with the Gateway in `src/app/delivery_tests.rs`): it takes what is in the
+    outbox, shows it with the bot and says what became of it."""
+
+    def __init__(self, x):
+        self.x, self.taken, self.hold, self.fate = x, [], threading.Event(), []
+        self.hold.set()
+        self.away = threading.Event()
+        wait('the store', lambda: self.ask("SELECT name FROM sqlite_master WHERE name = 'outbox'"))
+        self.ask("INSERT OR REPLACE INTO outbox_clients VALUES('telegram', 'run', '[\"message\"]', 0)")
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def ask(self, sql, *args):
+        # Never made by this: the journey ends, and its directory with it.
+        with contextlib.closing(sqlite3.connect(f"file:{self.x.root / 'flag.sqlite'}?mode=rw", uri=True, timeout=10)) as db, db:
+            return db.execute(sql, args).fetchall()
+
+    def run(self):
+        while self.x.root.exists():
+            time.sleep(0.05)
+            with contextlib.suppress(sqlite3.OperationalError):
+                if not self.away.is_set():
+                    self.one()
+
+    def one(self):
+        for seq, item, document in self.ask("SELECT seq, id, document FROM outbox WHERE state = 'waiting' ORDER BY seq LIMIT 1"):
+            if not self.ask("UPDATE outbox SET state = 'taken', holder = 'run' WHERE seq = ? AND state = 'waiting' RETURNING seq", seq):
+                return
+            said = json.loads(document)
+            assert said['kind'] == 'message', said
+            self.taken.append((item, said))
+            self.hold.wait(60)
+            outcome = self.fate.pop(0) if self.fate else None
+            if outcome is None or outcome['state'] == 'uncertain':
+                body = {'chat_id': CHAT, 'message_thread_id': self.x.thread, 'text': said['text'], 'disable_notification': said['quiet']}
+                if said.get('answers'):
+                    body['reply_parameters'] = {'message_id': int(said['answers'])}
+                url = f'{self.x.bot.api}/sendMessage'
+                with urllib.request.urlopen(urllib.request.Request(url, json.dumps(body).encode(), {'Content-Type': 'application/json'}), timeout=10) as r:
+                    shown = json.loads(r.read())['result']['message_id']
+                outcome = outcome or {'state': 'published', 'receipt': str(shown)}
+            while True:
+                with contextlib.suppress(sqlite3.OperationalError):
+                    self.ask("UPDATE outbox SET state = 'settled', result = ?, settled_at = ?, document = NULL WHERE seq = ?",
+                             json.dumps(outcome), int(time.time() * 1000), seq)
+                    return
+                time.sleep(0.05)
+
+    def outbox(self):
+        return self.ask('SELECT id, state FROM outbox ORDER BY seq')
+
+
+def late_ones(x):
+    return [d for d in x.observe()['deliveries'] if d.get('late') and 'The report' in d['text']]
+
+
+def said_by_it(x, *but):
+    """What the topic shows that the person did not write: a long message of
+    theirs goes in parts too, the first under its heading, the last to its `]`."""
+    return [t for t in x.chat() if not t.startswith('Person') and not t.endswith(']') and t not in but]
+
+
+def owed(x):
+    return json.loads((x.root / 'entry' / 'copies.json').read_text())['owed']
+
+
+def after_its_turn():
+    """Work that went on behind the turn, and what it says when it ends."""
+    report = 'The report ' + 'a' * 5000 + ' and its end'
     with Rig() as x:
-        x.app('Work [fixture:reply=On it,late=2500:The report]')
-        wait('the answer', lambda: 'On it' in x.chat())
-        x.app('/stop', chosen=False)
-        late = lambda: [d for d in x.observe()['deliveries'] if d['text'] == 'The report']
-        wait('the late text', late)
-        x.restart()
-        time.sleep(1.5)
-        assert 'The report' not in x.chat() and late()[0]['state']['state'] == 'pending', (x.chat(), late())
-        x.app('/resume', chosen=False)
-        wait('the app has it', lambda: any('The report' in t for _, t in x.in_app()))
+        shows = Shows(x)
+        x.app(f'Work [fixture:reply=On it,background=1200,late=1500:{report}]')
+        wait('the turn is answered', lambda: 'On it' in x.chat())
+        assert not late_ones(x), x.chat()
+        wait('the whole of it', lambda: x.chat()[-1].endswith('and its end'))
         x.app('Next [fixture:reply=Final]')
         wait('what comes next', lambda: 'Final' in x.chat())
+        x.restart()
         time.sleep(1.5)
-        assert 'The report' not in x.chat(), x.chat()
+        kept(x)
+        got = x.chat()
+        at = got.index('On it')
+        assert ''.join(got[at + 1:-2]) == report and got[-1] == 'Final' and got.count('On it') == 1, got
+        assert [said['text'] for _, said in shows.taken] == got[at + 1:-2], 'not only by the outbox'
+        assert all(said['quiet'] and 'markdown' in said for _, said in shows.taken), shows.taken
+        with x.bot.lock:
+            sent = list(x.bot.sent)
+        under = {(m.get('reply_parameters') or {}).get('message_id') for m in sent[at:-2]}
+        assert len(under) == 1 and None not in under, sent
+        assert {d['speaks_to'] for d in late_ones(x)} == {'paired'}, late_ones(x)
+        assert owed(x) == [], owed(x)
+    # A Stop holds it, before and after it is in the outbox.
+    for first in (True, False):
+        with Rig() as x:
+            shows = Shows(x)
+            shows.away.set()
+            x.app(f'Work [fixture:reply=On it,late={2500 if first else 300}:The report]')
+            wait('the answer', lambda: 'On it' in x.chat())
+            if not first:
+                wait('it is in the outbox', shows.outbox)
+            x.app('/stop', chosen=False)
+            wait('the late text', lambda: late_ones(x))
+            wait('it is in no outbox', lambda: shows.outbox() == [] or None)
+            shows.away.clear()
+            x.restart()
+            time.sleep(1.5)
+            assert 'The report' not in x.chat() and shows.outbox() == [], (x.chat(), shows.outbox())
+            x.app('/resume', chosen=False)
+            wait('the topic has it', lambda: 'The report' in x.chat())
+            x.restart()
+            time.sleep(1.5)
+            kept(x)
+            assert x.chat().count('The report') == 1, x.chat()
+            assert [t for _, t in x.in_app()].count('The report') == 1, x.in_app()
+
+
+def begun_before_a_stop():
+    """Its first part is in TeleDaimon's hand at the Stop: that text is finished,
+    and another one of the same conversation waits for the person."""
+    text = 'The report ' + 'd' * 5000 + ' and its end'
+    with Rig() as x:
+        shows = Shows(x)
+        shows.hold.clear()
+        x.app(f'Work [fixture:reply=On it,late=300:{text}]')
+        wait('a part is in its hand', lambda: shows.taken)
+        x.app('More [fixture:reply=Again,late=2000:Another report]')
+        wait('its answer', lambda: 'Again' in x.chat())
+        x.app('/stop', chosen=False)
+        wait('the other text', lambda: [d for d in x.observe()['deliveries'] if d['text'] == 'Another report'])
+        x.restart()
+        shows.hold.set()
+        wait('the whole of it', lambda: any(t.endswith('and its end') for t in x.chat()))
+        time.sleep(1.5)
+        got = ''.join(t for t in said_by_it(x, 'On it', 'Again') if not t.startswith('Stopped.'))
+        assert got == text, got
+        x.app('/resume', chosen=False)
+        wait('the other one', lambda: 'Another report' in x.chat())
+        time.sleep(1)
+        assert x.chat().count('Another report') == 1 and owed(x) == [], x.chat()
+
+
+def neither_twice_nor_lost():
+    text = 'The report ' + 'b' * 5000 + ' and its end'
+    work = f'Work [fixture:reply=On it,late=300:{text}]'
+    later = {'state': 'failed', 'failure': 'later', 'reason': 'Too Many Requests', 'retry_after_ms': 1500}
+    unknown = {'state': 'uncertain', 'reason': 'Telegram did not say'}
+
+    def ends(x, *extra):
+        # Sent into a turn that goes on, it would be answered there.
+        wait('its turn is over', lambda: 'On it' in x.chat())
+        x.app('Next [fixture:reply=Final]')
+        wait('what comes next', lambda: 'Final' in x.chat(), 40)
+        # Before it is there nothing is owed either.
+        wait('the whole of it', lambda: any(t.endswith('and its end') for t in said_by_it(x)), 40)
+        wait('nothing is owed', lambda: owed(x) == [] or None, 40)
+        time.sleep(1)
+        got = said_by_it(x, 'On it', 'Final', *extra)
+        assert ''.join(got) == text, got
+
+    # The entry is killed while TeleDaimon has the first part.
+    with Rig() as x:
+        shows = Shows(x)
+        shows.hold.clear()
+        x.app(work)
+        wait('a part is in its hand', lambda: shows.taken)
+        x.entry.kill()
+        x.entry.wait(10)
+        shows.hold.set()
+        wait('it is shown with no entry', lambda: said_by_it(x, 'On it'))
+        x.start()
+        ends(x)
+    # It is away: what comes next goes, and this once it is back.
+    with Rig() as x:
+        shows = Shows(x)
+        shows.away.set()
+        x.app(work)
+        wait('a part waits', shows.outbox)
+        x.app('More [fixture:reply=Meanwhile]')
+        wait('nothing waits for it', lambda: 'Meanwhile' in x.chat())
+        x.restart()
+        assert len(shows.outbox()) == 1, shows.outbox()
+        shows.away.clear()
+        ends(x, 'Meanwhile')
+    # Telegram takes no more for a while; and then it does not say of one.
+    for fate in ([later], [later, None, unknown], [unknown]):
+        with Rig() as x:
+            shows = Shows(x)
+            shows.fate = list(fate)
+            x.app(work)
+            ends(x)
+            assert len(shows.taken) == 2 + fate.count(later), [i for i, _ in shows.taken]
+    # Nobody shows anything: the app has it, and it waits for who does.
+    with Rig() as x:
+        x.app(work)
+        wait('the app has it', lambda: any('and its end' in t for _, t in x.in_app()))
+        wait('it is owed', lambda: owed(x))
+        time.sleep(1)
+        assert said_by_it(x) == ['On it'] and Shows(x), x.chat()
+        ends(x)
+
+
+def another_release_in_between():
+    """What is in the outbox as the entry goes back is shown, once; what is not
+    there yet is only in the app. `DAIMON_ENTRY_BEFORE` names an entry with no
+    outbox; without it, one that knows nothing of this record."""
+    before = os.environ.get('DAIMON_ENTRY_BEFORE')
+    text = 'The report ' + 'c' * 5000 + ' and its end'
+    with Rig() as x:
+        shows = Shows(x)
+        shows.away.set()
+        x.app(f'Work [fixture:reply=On it,late=300:{text}]')
+        wait('a part waits', shows.outbox)
+        x.entry.kill()
+        x.entry.wait(10)
+        if not before:
+            (x.root / 'entry' / 'copies.json').unlink()
+        x.start(before)
+        x.app('Back [fixture:reply=Earlier]')
+        wait('its answer', lambda: 'Earlier' in x.chat(), 40)
+        shows.away.clear()
+        wait('what was in the outbox', lambda: any('The report' in t for t in said_by_it(x)))
+        x.entry.kill()
+        x.entry.wait(10)
+        x.start()
+        x.app('Next [fixture:reply=Final]')
+        wait('what comes next', lambda: 'Final' in x.chat(), 40)
+        time.sleep(2)
+        assert said_by_it(x, 'On it', 'Earlier', 'Final') == [said['text'] for _, said in shows.taken] and len(shows.taken) == 1, x.chat()
+        assert x.chat().count('Earlier') == 1 and owed(x) == [], (x.chat(), owed(x))
+
+
+def after_the_turn_of(x, said, copied, case):
+    """The app has the late text; the topic only if it is the paired person's,
+    whatever comes next."""
+    # A step of a goal says its objective, which names it too.
+    wait('the late text in the app', lambda: 'The report' in [t for _, t in x.in_app()], 40)
+    x.app('Last [fixture:reply=Final]', author=MAIL)
+    wait('what comes next', lambda: 'Final' in x.chat(), 40)
+    time.sleep(1.5)
+    kept(x)
+    assert x.chat().count('The report') == int(copied), (case, x.chat())
+    assert {d['speaks_to'] for d in late_ones(x)} == {said}, (case, late_ones(x))
+
+
+def whose_turn_it_was():
+    late = 'late=2500:The report'
+    # Of one message; the other writes before the late text is there.
+    for author, other in ((MAIL, '200'), ('200', MAIL)):
+        with Rig(who=with_mail) as x:
+            Shows(x)
+            x.app(f'Work [fixture:reply=On it,{late}]', author=author)
+            wait('it is answered', lambda: any('On it' in t for _, t in x.in_app()))
+            x.app('Meanwhile [fixture:reply=Another]', author=other, chosen=False)
+            after_the_turn_of(x, 'paired' if author == MAIL else 'another', author == MAIL, author)
+    # Of a goal's step, which goes on for whom it began.
+    alone = {'program': str(j_files.pathlib.Path(j_files.ADAPTER).resolve()), 'profile': 'stop-hook-declines', 'args': []}
+    for author, other in ((MAIL, '200'), ('200', MAIL)):
+        with Rig(who=with_mail, adapter=alone) as x:
+            Shows(x)
+            begin_a_step(x, author, f'[fixture:slow=1500,{late}]')
+            wait('the step', lambda: running(x, step=True), 40)
+            x.say('/goal', control={'command': '/goal', 'args': 'pause'})
+            x.app('Meanwhile [fixture:reply=Another]', author=other, chosen=True)
+            after_the_turn_of(x, 'paired' if author == MAIL else 'another', author == MAIL, ('step', author))
+    # Of a turn that took a message nobody confirmed as it ended.
+    for first, second in ((MAIL, '200'), ('200', MAIL)):
+        with Rig(who=with_mail) as x:
+            Shows(x)
+            one_more(x, first, second, f'steer_silent,{late},')
+            after_the_turn_of(x, 'unknown', False, ('unsaid', first))
 
 
 def refused_for_now_over_a_stop():
@@ -659,7 +917,7 @@ if __name__ == '__main__':
          ('E7 no history is copied, nor what another release left behind', from_here_on),
          ('E8 what the core says of a copied message is there, and no answer to a command', notices),
          ('E9 a copy is answered in Telegram as any other message', answered_in_telegram),
-         ('E10 a text that comes after its turn is only in the app', only_in_the_app_after_its_turn),
+         ('E10 a text that comes after its turn is there once, after its answer', after_its_turn),
          ('E11 an answer refused for now is there once, over a Stop', refused_for_now_over_a_stop),
          ('E12 a copy that cannot be marked holds nothing', unmarkable),
          ('E13 what the person wrote is there with every mark', with_every_mark),
@@ -671,4 +929,8 @@ if __name__ == '__main__':
          ('E19 a step that took one more message is copied only if that was said in time', a_step_that_took_one_more),
          ('E20 so is the turn of a message, whoever began it', a_turn_that_took_one_more),
          ('E21 what nobody ever says holds nothing', nobody_can_say),
-         ('E22 nor does a restart before it is said copy it', killed_before_it_is_said)])
+         ('E22 nor does a restart before it is said copy it', killed_before_it_is_said),
+         ('E23 a text that comes after a turn speaks to whom that turn did', whose_turn_it_was),
+         ('E24 what goes by the outbox is there neither twice nor lost', neither_twice_nor_lost),
+         ('E24a a text that began before a Stop is finished', begun_before_a_stop),
+         ('E24b nor with another release in between', another_release_in_between)])

@@ -439,3 +439,69 @@ async fn an_order_is_answered_while_deliveries_are_waited_for() {
         _ = waiting => panic!("the order waited for the deliveries"),
     }
 }
+
+/// A Gateway of an earlier release refuses the word of what was shown. The
+/// next one is told, and gives nothing again.
+#[tokio::test]
+async fn what_was_shown_is_said_to_the_gateway_that_takes_it() {
+    let (dir, socket, mut store, _db) = served().await;
+    let sent = json!({"ok": true, "result": {"message_id": 41, "date": 0,
+        "chat": {"id": 100, "type": "private"}, "message_thread_id": 7}});
+    let refused = json!({"ok": false, "error_code": 400,
+        "description": "Bad Request: can't parse entities"});
+    let (api, telegram) = serve_api(vec![(400, refused), (200, sent)]);
+    // The word of what was shown goes back and forth by another socket, which
+    // passes everything on, and refuses the first two times it is said.
+    let door = private();
+    let front = door.path().join("owner.sock");
+    let listener = crate::control_client::bind_owner(&front).await.unwrap();
+    let words = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let said = words.clone();
+    let passes = tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        while let Ok((stream, _)) = listener.accept().await {
+            let (socket, said) = (socket.clone(), said.clone());
+            tokio::spawn(async move {
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                let word = request["gateway_client"]["operation"] == operation::RECEIPT;
+                let times = std::sync::atomic::Ordering::SeqCst;
+                let answer = if word && said.fetch_add(1, times) < 2 {
+                    json!({"schema": GATEWAY_CLIENT_API, "ok": false,
+                        "reason": "unsupported_operation"})
+                } else {
+                    crate::control_client::request(&socket, request)
+                        .await
+                        .unwrap()
+                };
+                let _ = stream.write_all(format!("{answer}\n").as_bytes()).await;
+            });
+        }
+    });
+    let client = TelegramClient::new("token".into(), api);
+    let mut receiver = Receiver::new(&front, &client);
+    let running = tokio::spawn(async move {
+        let _ = tokio::time::timeout(Duration::from_secs(60), receiver.run()).await;
+    });
+    let message = Message {
+        text: "**bold** <i>".into(),
+        markdown: Some(daimon_client::delivery::Part::default()),
+        ..Message::default()
+    };
+    store
+        .put_out(&says("m", &Said::Message(message)), now())
+        .unwrap();
+    assert_eq!(became(&store, "m").await, published("41"));
+    assert_eq!(words.load(std::sync::atomic::Ordering::SeqCst), 3);
+    running.abort();
+    passes.abort();
+    let asked = telegram.join().unwrap();
+    assert_eq!(asked.len(), 2, "shown once");
+    assert_eq!(asked[0].1["parse_mode"], "HTML");
+    assert_eq!(asked[0].1["text"], "<b>bold</b> &lt;i&gt;");
+    assert_eq!(asked[1].1["text"], "**bold** <i>", "its format was refused");
+    assert!(asked[1].1.get("parse_mode").is_none());
+    drop(dir);
+}

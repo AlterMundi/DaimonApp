@@ -5,7 +5,8 @@
 //! An item says what is shown, never how. It names nothing by the client's own
 //! names except what the client itself gave: a `receipt`, an original, a place.
 //!
-//! Not in use yet (#1787): no conversation puts items, so nobody is given any.
+//! In use for one thing so far (#1787): what a conversation says after its turn
+//! ended, for Telegram. Anything else goes there by another way.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -101,6 +102,10 @@ impl Said {
 pub struct Message {
     /// Its words, as they are: no markup of any client.
     pub text: String,
+    /// The words are a daimon's markdown, and which part of a longer text they
+    /// are. `None`: they are shown as they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub markdown: Option<Part>,
     /// The client's name for the message it answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answers: Option<String>,
@@ -110,6 +115,25 @@ pub struct Message {
     /// What it offers to choose, in rows.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub choices: Vec<Vec<Choice>>,
+}
+
+/// What a part of a longer text cannot say of itself, of its marks. The
+/// default is a whole text.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "saidPart")]
+pub struct Part {
+    /// The line that opened the block of code it begins in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block: Option<String>,
+    /// The backticks of the longest line after it that may close a block.
+    #[serde(default)]
+    pub closes: usize,
+    /// Its first line began in the part before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub begun: bool,
+    /// Its last line goes on in the part after.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub goes_on: bool,
 }
 
 /// One thing the person can choose.
@@ -198,8 +222,8 @@ pub enum Failed {
     Refused,
 }
 
-/// Body of `delivery.open`. No `delivery.*` operation is in use yet: no
-/// conversation puts items for a client (#1787).
+/// Body of `delivery.open`. So far a conversation puts only what it says after
+/// its turn ended (#1787).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[schemars(rename = "deliveryOpen")]
 pub struct Open {

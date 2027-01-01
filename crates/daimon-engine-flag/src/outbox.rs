@@ -39,6 +39,16 @@ pub(crate) const OUTBOX: &str = "CREATE TABLE IF NOT EXISTS outbox(
 const OWED_KEPT_MS: u64 = 30 * 24 * 3_600_000;
 const LATEST_KEPT_MS: u64 = 3_600_000;
 
+/// How long a run that ended without a word is waited for, once another has its
+/// place: its goodbye may still be on its way, and says what never reached it.
+const GOODBYE_MS: u64 = 10_000;
+
+/// What an earlier run has, when its goodbye is waited for no more. A clock
+/// that went back waits for nothing.
+const LEFT: &str = "client = ?1 AND state = 'taken' AND holder <> ?2 AND EXISTS(
+    SELECT 1 FROM outbox_clients c WHERE c.client = ?1 AND c.holder = ?2
+      AND (c.at <= ?3 - ?4 OR c.at > ?3))";
+
 /// What a run was given and does not have: its answer was lost on the way.
 const LOST: &str = "client = ?1 AND holder = ?2 AND state = 'taken' AND NOT EXISTS(
     SELECT 1 FROM json_each(?3) h WHERE json_extract(h.value, '$[0]') = outbox.conversation
@@ -111,10 +121,30 @@ fn give_back(
     Ok(())
 }
 
+/// What an earlier run of the client still has is nobody's now: it may be
+/// shown, and nobody will say.
+fn settle(
+    conn: &rusqlite::Connection,
+    client: &str,
+    holder: &str,
+    now: u64,
+) -> Result<(), FlagError> {
+    let lost = Outcome::Uncertain {
+        reason: "the client ended before it said".into(),
+    };
+    conn.execute(
+        "UPDATE outbox SET state = 'settled', result = ?3, settled_at = ?4, document = NULL
+         WHERE client = ?1 AND state = 'taken' AND holder <> ?2",
+        params![client, holder, serde_json::to_string(&lost)?, i(now)],
+    )?;
+    Ok(())
+}
+
 impl FlagStore {
     /// A client says who it is and what it shows, as it starts. Items another
     /// run of it had in hand are nobody's now: an owed one is uncertain, any
-    /// other one is gone.
+    /// other one is gone. Where that run said no goodbye, it is waited for a
+    /// moment: one of them may never have reached it ([`Self::next_out`]).
     pub fn out_client(
         &mut self,
         client: &str,
@@ -123,23 +153,28 @@ impl FlagStore {
         now: u64,
     ) -> Result<(), FlagError> {
         let tx = self.tx()?;
-        let lost = Outcome::Uncertain {
-            reason: "the client ended before it said".into(),
-        };
+        let before: Option<String> = tx
+            .query_row(
+                "SELECT holder FROM outbox_clients WHERE client = ?1",
+                [client],
+                |r| r.get(0),
+            )
+            .optional()?;
         tx.execute(
             "DELETE FROM outbox WHERE client = ?1 AND state = 'taken' AND holder <> ?2
              AND slot IS NOT NULL",
             [client, holder],
         )?;
-        tx.execute(
-            "UPDATE outbox SET state = 'settled', result = ?3, settled_at = ?4, document = NULL
-             WHERE client = ?1 AND state = 'taken' AND holder <> ?2",
-            params![client, holder, serde_json::to_string(&lost)?, i(now)],
-        )?;
+        // The one before said goodbye: what it kept is known.
+        if before.is_some_and(|b| b.is_empty()) {
+            settle(&tx, client, holder, now)?;
+        }
         tx.execute(
             "INSERT INTO outbox_clients(client, holder, kinds, at) VALUES(?1, ?2, ?3, ?4)
              ON CONFLICT(client) DO UPDATE SET
-               holder = excluded.holder, kinds = excluded.kinds, at = excluded.at",
+               kinds = excluded.kinds,
+               at = CASE holder WHEN excluded.holder THEN at ELSE excluded.at END,
+               holder = excluded.holder",
             params![client, holder, serde_json::to_string(kinds)?, i(now)],
         )?;
         tx.commit()?;
@@ -289,6 +324,14 @@ impl FlagStore {
         now: u64,
     ) -> Result<Option<OutItem>, FlagError> {
         give_back(&self.conn, client, holder, in_hand)?;
+        let left: bool = self.conn.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM outbox WHERE {LEFT})"),
+            params![client, holder, i(now), i(GOODBYE_MS)],
+            |r| r.get(0),
+        )?;
+        if left {
+            settle(&self.conn, client, holder, now)?;
+        }
         // Asked often and almost always empty: only a read then.
         let waits = |conn: &rusqlite::Connection| {
             conn.query_row(
@@ -392,6 +435,41 @@ impl FlagStore {
             "DELETE FROM outbox WHERE conversation = ?1 AND id = ?2 AND state = 'waiting'",
             [conversation.as_str(), id],
         )? == 1)
+    }
+
+    /// Whoever put an item tries it no more: this is what became of it, and
+    /// the reason is kept as any other result. False: a client has it.
+    pub fn out_given_up(
+        &mut self,
+        conversation: &ConversationKey,
+        id: &str,
+        reason: &str,
+        now: u64,
+    ) -> Result<bool, FlagError> {
+        let result = Outcome::Failed {
+            failure: Failed::Refused,
+            reason: reason.into(),
+            retry_after_ms: None,
+        };
+        let tx = self.tx()?;
+        tx.execute(
+            "UPDATE outbox SET state = 'settled', result = ?3, settled_at = ?4, document = NULL
+             WHERE conversation = ?1 AND id = ?2 AND state <> 'taken'",
+            params![
+                conversation.as_str(),
+                id,
+                serde_json::to_string(&result)?,
+                i(now)
+            ],
+        )?;
+        let taken = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM outbox WHERE conversation = ?1 AND id = ?2
+               AND state = 'taken')",
+            [conversation.as_str(), id],
+            |r| r.get::<_, bool>(0),
+        )?;
+        tx.commit()?;
+        Ok(!taken)
     }
 
     /// Where an item is. `None`: it was never put, or it was not owed and a

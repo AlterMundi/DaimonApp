@@ -261,7 +261,7 @@
       "type": "object"
     },
     "deliveryOpen": {
-      "description": "Body of `delivery.open`. No `delivery.*` operation is in use yet: no\nconversation puts items for a client (#1787).",
+      "description": "Body of `delivery.open`. So far a conversation puts only what it says after\nits turn ended (#1787).",
       "properties": {
         "client": {
           "description": "The client (`telegram`).",
@@ -1377,6 +1377,17 @@
           },
           "type": "array"
         },
+        "markdown": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/saidPart"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The words are a daimon's markdown, and which part of a longer text they\nare. `None`: they are shown as they are."
+        },
         "quiet": {
           "description": "It is shown and does not call the person.",
           "type": "boolean"
@@ -1388,6 +1399,37 @@
       },
       "required": [
         "text"
+      ],
+      "type": "object"
+    },
+    "saidPart": {
+      "description": "What a part of a longer text cannot say of itself, of its marks. The\ndefault is a whole text.",
+      "properties": {
+        "begun": {
+          "description": "Its first line began in the part before.",
+          "type": "boolean"
+        },
+        "block": {
+          "description": "The line that opened the block of code it begins in.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "closes": {
+          "default": 0,
+          "description": "The backticks of the longest line after it that may close a block.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "goes_on": {
+          "description": "Its last line goes on in the part after.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "closes"
       ],
       "type": "object"
     },
