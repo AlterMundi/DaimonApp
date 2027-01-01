@@ -5,6 +5,7 @@ Durable send intents and confirmed receipts survive sidecar restarts.
 """
 from contextlib import contextmanager
 import hashlib
+import itertools
 import json
 import os
 from pathlib import Path
@@ -54,6 +55,8 @@ def private_token(path):
 
 # A broken path by which the daimon hears of incidents is told once it has lasted this many seconds.
 CHANNEL_GRACE = 600
+# How long one tick goes on deciding on what waits to be told, and how many it sends at most.
+DECIDING_SECONDS, SENDS = 10, 10
 
 
 def notices_for(config, provider):
@@ -119,24 +122,30 @@ class Client:
         except (OSError, ValueError, RecursionError):
             raise AlertsUnavailable('service_unavailable') from None
 
-    def collection(self, route, shape, **filters):
-        items, seen, cursor = [], set(), None
-        # Bounded full pagination; a truncated view is explicitly labelled.
-        for _ in range(2):
+    def pages(self, route, shape, cursor=None, **filters):
+        """Each page, from a cursor of the service, with the cursor of the next one: None after the last."""
+        seen = set()
+        while True:
             query = {**filters, 'limit': 100}
             if cursor is not None:
                 query['cursor'] = cursor
             page = self.call('GET', route + '?' + urllib.parse.urlencode(query), shape)
             if len(page['items']) > 100:
                 raise AlertsUnavailable('invalid_response')
-            items.extend(page['items'])
             cursor = page['next_cursor']
-            if cursor is None:
-                return items, False
-            if not re.fullmatch(r'[1-9][0-9]{0,19}', cursor) or cursor in seen:
+            if cursor is not None and (not re.fullmatch(r'[1-9][0-9]{0,19}', cursor) or cursor in seen):
                 raise AlertsUnavailable('invalid_cursor')
+            yield page['items'], cursor
+            if cursor is None:
+                return
             seen.add(cursor)
-        return items, True
+
+    def collection(self, route, shape, **filters):
+        items, cursor = [], None
+        # Bounded full pagination; a truncated view is explicitly labelled.
+        for page, cursor in itertools.islice(self.pages(route, shape, **filters), 2):
+            items.extend(page)
+        return items, cursor is not None
 
 
 class Sender:
@@ -357,6 +366,9 @@ class Receiver:
         self.cards = (Cards(self.database, load_responsibility(questbook['responsibility_file']),
                             self.scope, self.grace, self.notices)
                       if questbook is not None else None)
+        self.deciding = DECIDING_SECONDS
+        self.place = (None, set())  # Where the reading of what waits was left: its page, and which of it were decided.
+        self.behind_since = None  # Since when no tick decided on all that waits.
         self.contract_error = None  # Of this tick: the holds after it wait too, and it is not asked again.
         self.closed = threading.Event()
         self.lock = threading.Lock()
@@ -368,7 +380,8 @@ class Receiver:
         self.person_read = set()  # What devices were answered since the last time they were woken.
         self.accepted = {}  # Acknowledged here: (when, receipt), until a look at the service that began after it.
         self.view = {'state': 'checking', 'observed_at': None, 'incidents': [], 'personal': [], 'observers': [],
-                     'observer_state': 'unobserved', 'truncated': False, 'delivery_enabled': self.deliver}
+                     'observer_state': 'unobserved', 'truncated': False, 'delivery_enabled': self.deliver,
+                     'deliveries_behind_since': None}
 
     @contextmanager
     def database(self):
@@ -485,6 +498,7 @@ class Receiver:
             view = {'state': 'available', 'observed_at': time.time(), 'incidents': incidents,
                     'resolved_incidents': history[:20], 'history_truncated': history_truncated or len(history) > 20,
                     'observers': observers, 'truncated': truncated, 'delivery_enabled': self.deliver,
+                    'deliveries_behind_since': self.behind_since,
                     'observer_state': ('unobserved' if not observers else 'degraded'
                         if any(r['freshness'] != 'fresh' or r['source_state'] != 'healthy' for r in observers)
                         else 'healthy')}
@@ -511,33 +525,7 @@ class Receiver:
                     return
                 if getattr(self.sender, 'split', None) is None:
                     self.sender.verify()
-                told = {self.key_of(row['projection']): row['projection'] for row in self.view['personal']}
-                deliveries, _ = self.client.collection('/v1/deliveries', 'DeliveryPage',
-                    adapter_id=self.adapter, state='pending')
-                # The same moment for what is sent here and for what the person's app shows of this look.
-                handled, now, failed, self.contract_error = 0, view['observed_at'], None, None
-                open_keys = {(r['projection']['producer_id'], r['projection']['incident_id']): r['projection']
-                             for r in incidents}
-                for delivery in deliveries:
-                    if self.closed.is_set() or handled >= 10:
-                        break
-                    if delivery['receiving_scope'] == self.scope and delivery['adapter_id'] == self.adapter:
-                        try:
-                            decision = self.triage(delivery, now, open_keys, told, truncated)
-                            if decision == 'wait':
-                                continue
-                            self.dispatch(delivery, withhold=None if decision == 'send' else decision)
-                        except DeliveryDeferred as error:
-                            # Only a failed read before any claim is isolated (its incident, or for a
-                            # hold the contract), also when the service did not answer it: the
-                            # delivery stays pending, retries next tick and takes no slot from the
-                            # others. Any other failure, and any at or after the local claim, stops
-                            # the tick, so no later delivery is claimed into a dead service.
-                            failed = failed or error
-                            continue
-                        handled += 1
-                if failed is not None:
-                    raise failed
+                self.decide(incidents, truncated, view['observed_at'])
         except (AlertsUnavailable, ProviderUnavailable, OSError, ValueError, KeyError, sqlite3.Error) as error:
             code = str(error) if isinstance(error, AlertsUnavailable) else 'receiving_unavailable'
             with self.lock:
@@ -552,6 +540,60 @@ class Receiver:
                     self.view['menu_attention_state'] = state
             self.tick_lock.release()
             self.notify_views()
+
+    def decide(self, incidents, truncated, now):
+        """Decides on each notice that waits, to the last one. If its time ends before, the next tick goes on
+        from there and then begins again, and until one decides on all of them it is said since when.
+        `now` is the moment of the look: the same for what is sent here and for what the app shows of it."""
+        told = {self.key_of(row['projection']): row['projection'] for row in self.view['personal']}
+        open_keys = {self.key_of(r['projection']): r['projection'] for r in incidents}
+        whole, failed, self.contract_error = False, [], None
+        try:
+            whole = self.decide_all(lambda delivery: self.decide_one(delivery, now, open_keys, told, truncated), failed)
+        finally:
+            self.behind_since = None if whole else self.behind_since or now
+            with self.lock:
+                self.view = {**self.view, 'deliveries_behind_since': self.behind_since}
+        if failed:
+            raise failed[0]
+
+    def decide_all(self, decide, failed):
+        """Each page is read when it is reached: what leaves the queue meanwhile moves no other out of it.
+        True if it went from the first to the last; what could not be read now is in `failed`."""
+        ends, begun, sent = time.monotonic() + self.deciding, False, 0
+        while True:
+            start, resumed = self.place[0], bool(self.place[1])
+            for page, following in self.client.pages('/v1/deliveries', 'DeliveryPage', start,
+                                                     adapter_id=self.adapter, state='pending'):
+                for delivery in page:
+                    if delivery['delivery_id'] in self.place[1]:
+                        continue
+                    # One at least in each tick: also what takes long is passed.
+                    if self.closed.is_set() or sent >= SENDS or (begun and time.monotonic() >= ends):
+                        return False
+                    begun = True
+                    try:
+                        sent += decide(delivery)
+                    except DeliveryDeferred as error:
+                        # Only a failed read before any claim is isolated (its incident, or for a
+                        # hold the contract), also when the service did not answer it: the
+                        # delivery stays pending, retries next tick and takes no slot from the
+                        # others. Any other failure, and any at or after the local claim, stops
+                        # the tick, so no later delivery is claimed into a dead service.
+                        failed.append(error)
+                    self.place[1].add(delivery['delivery_id'])
+                self.place = (following, set())
+            if start is None and not resumed:
+                return True
+
+    def decide_one(self, delivery, now, open_keys, told, truncated):
+        """Whether it was one to send."""
+        if delivery['receiving_scope'] != self.scope or delivery['adapter_id'] != self.adapter:
+            return False
+        decision = self.triage(delivery, now, open_keys, told, truncated)
+        if decision != 'wait':
+            self.dispatch(delivery, withhold=None if decision == 'send' else decision)
+        return decision == 'send'
 
     def receipt(self, delivery_id, value):
         result = self.client.call('PUT', f'/v1/deliveries/{identifier(delivery_id)}/receipt', 'Delivery', value)
