@@ -20,7 +20,8 @@ N1. what a module tells the person (`notice`), written before the earlier releas
     that is taken back is told by nobody, and the others once, here again.
 
 usage: heard_crossing.py <daimon-test-entry> <daimon-reference-adapter> OLD_BIN
-OLD_BIN is the `bin` of a release, or its programs, from before `heard`.
+OLD_BIN is the `bin` of a release, or its programs, from before `heard`; of one from
+before `notice` that knows `heard`, only N1 is run.
 """
 import json
 import pathlib
@@ -232,9 +233,10 @@ def told_by_a_module():
 
 if __name__ == '__main__':
     own_manager.own()
-    assert b'journal_aside' not in (OLD / 'daimon-entry').read_bytes(), 'the earlier release knows what is heard, and what a module tells: this shows nothing'
-    run([('H1 what waits past the limit, of an hour or of a day, is not of the earlier release, and is held here again', both_limits),
+    what_is_heard = [('H1 what waits past the limit, of an hour or of a day, is not of the earlier release, and is held here again', both_limits),
          ('H2 what waits in the journal of a Topic that is down is not taken by a cold start of the earlier release', in_the_journal),
          ('H3 what a turn has is ended here first, also after a kill, and is not done again', both_ways_under_way),
-         ('H4 what does not end, where this release does not start: a person closes it, and the earlier one serves', closed_by_a_person),
+         ('H4 what does not end, where this release does not start: a person closes it, and the earlier one serves', closed_by_a_person)]
+    # One that knows what is heard shows only the other.
+    run([*([] if b'journal_aside' in (OLD / 'daimon-entry').read_bytes() else what_is_heard),
          ('N1 what a module tells begins no turn in the earlier release, and is told once by this one or by who took it back', told_by_a_module)])
