@@ -1,5 +1,5 @@
 """Real published Alerts HTTP/SQLite boundaries; Telegram receipt is fictional."""
-from contextlib import closing
+from contextlib import closing, nullcontext
 import concurrent.futures
 import hashlib
 import http.server
@@ -23,7 +23,7 @@ import jsonschema
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from alerts.client import AlertsUnavailable, Client
-from alerts.receiver import Receiver
+from alerts.receiver import Receiver, settle
 from alerts import sender
 from alerts.private import read_json, write_json
 from scripts.topic import bot_message
@@ -243,15 +243,16 @@ class Receiving(unittest.TestCase):
         self.assertEqual(self.receiver.snapshot()['resolved_incidents'][0]['projection']['processing_state'], 'resolved')
 
     def test_parallel_receivers_and_ambiguous_send_do_not_repeat(self):
+        self.receiver = self.core()
         other = self.make_receiver()
-        self.sender.outcome = {'outcome': 'uncertain'}
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             list(pool.map(lambda receiver: receiver.tick(), [self.receiver, other]))
-        self.assertEqual(len(self.sender.calls), 1)
+        self.assertEqual(len(self.asked('notice')), 1)
         self.assertEqual(self.incident()['deliveries'][0]['state'], 'uncertain')
+        self.stands('in_doubt')
         self.receiver = self.make_receiver()
         self.receiver.tick()
-        self.assertEqual(len(self.sender.calls), 1)
+        self.assertEqual(len(self.asked('notice')), 1)
         self.assertEqual(self.receiver.snapshot()['local_deliveries'][0]['outcome'], 'uncertain')
 
     def test_lost_claim_reply_and_revocation_before_send(self):
@@ -266,7 +267,10 @@ class Receiving(unittest.TestCase):
         self.assertEqual(self.incident()['deliveries'][0]['state'], 'uncertain')
         self.client.call = original
         self.make_receiver().tick()
-        self.assertEqual(self.sender.calls, [])
+        # The service has it as claimed by this attempt, of which nothing was offered: it is told, once.
+        self.assertEqual(len(self.sender.calls), 1)
+        self.make_receiver().tick()
+        self.assertEqual(len(self.sender.calls), 1)
         # A new recurrence receives a new incident, preserving the operation.
         self.publish(dict(self.projection, incident_id='credit-2'))
         def revoke(method, path, shape, value=None):
@@ -275,8 +279,16 @@ class Receiving(unittest.TestCase):
             return result
         self.client.call = revoke
         self.receiver.tick()
-        self.assertEqual(self.sender.calls, [])
+        self.assertEqual(len(self.sender.calls), 1)
         self.assertEqual(self.receiver.snapshot()['state'], 'unavailable')
+        # It is told once the person is let in again, and not before.
+        self.client.call = original
+        self.receiver.tick()
+        self.assertEqual(len(self.sender.calls), 1)
+        self.provider.allowed = True
+        self.receiver.tick()
+        self.receiver.tick()
+        self.assertEqual([p['incident_id'] for p in self.sender.calls], ['credit-1', 'credit-2'])
 
     def test_lost_receipt_reply_reconciles_without_telegram_replay(self):
         original = self.client.call
@@ -587,6 +599,120 @@ print(json.dumps(dict(state=one['state'] if one else 'none')))
                         receiver.tick()
                         self.assertIn('already_resolved', self.reasons(receiver))
                         self.assertEqual((self.incident()['deliveries'][0]['state'], self.given(receiver)), (self.held, []))
+
+    def cut(self, receiver, where):
+        """This process ends: before the service has its claim, once it has it and nobody read the answer, or once it was
+        read and nothing was offered."""
+        class End(BaseException): pass
+        call = self.client.call
+        def ends(method, route, *rest):
+            if where == 'before' and route.endswith('/claim'):
+                raise End
+            said = call(method, route, *rest)
+            if where == 'answer' and route.endswith('/claim'):
+                raise End
+            return said
+        self.client.call = ends
+        finish = patch.object(receiver, 'finish', side_effect=End) if where == 'offer' else nullcontext()
+        try:
+            with finish, self.assertRaises(End):
+                receiver.tick()
+        finally:
+            self.client.call = call
+        self.assertEqual(self.asked('notice'), [])
+
+    def test_one_that_was_cut_before_it_was_offered_is_told_once(self):
+        loss, safe = {'work_preserved': False}, {}
+        for where in ('before', 'answer', 'offer'):
+            for changes, then in ((None, 'safe'), (loss, 'doubt'), (safe, None)):
+                with self.subTest(where=where, changes=changes):
+                    self.tearDown()
+                    self.setUp()
+                    receiver = self.core()
+                    self.cut(receiver, where)
+                    self.assertEqual(self.incident()['deliveries'][0]['state'], 'pending' if where == 'before' else 'uncertain')
+                    if changes is not None:
+                        self.resolve(**changes)
+                    receiver = self.make_receiver()
+                    self.older(receiver, 180)
+                    receiver.tick()
+                    self.assertEqual(self.said(receiver), [then] if then else [])
+                    # Its answer is lost too, and it starts again: nothing of it is said twice.
+                    self.stands('delivered') if then else None
+                    receipt = patch.object(receiver, 'receipt', side_effect=AlertsUnavailable('service_unavailable'))
+                    with receipt:
+                        receiver.tick()
+                    receiver = self.make_receiver()
+                    receiver.tick()
+                    receiver.tick()
+                    self.assertEqual(len(self.asked('notice')), 1 if then else 0)
+                    ended = next(d for d in self.incident()['deliveries'] if d['projection']['processing_state'] == 'open')
+                    self.assertEqual(ended['state'], 'delivered' if then else self.held)
+                    self.assertEqual((receiver.snapshot()['deliveries_unknown'], self.given(receiver)), ([], []))
+
+    def test_one_that_was_to_be_withheld_ends_so_after_a_cut(self):
+        for where in ('before', 'answer', 'offer'):
+            with self.subTest(where=where):
+                self.tearDown()
+                self.setUp()
+                self.resolve()
+                receiver = self.core()
+                self.cut(receiver, where)
+                receiver = self.make_receiver()
+                receiver.tick()
+                receiver.tick()
+                self.assertEqual(self.asked('notice'), [])
+                self.assertEqual({d['state'] for d in self.incident()['deliveries']}, {self.held})
+
+    def test_one_that_is_of_another_or_that_was_replaced_is_left(self):
+        receiver = self.core()
+        self.cut(receiver, 'before')
+        name = self.incident()['deliveries'][0]['delivery_id']
+        # Another receiver claimed it meanwhile.
+        self.client.call('POST', f'/v1/deliveries/{name}/claim', 'Claim', {'request_id': 'another'})
+        receiver = self.make_receiver()
+        receiver.tick()
+        self.older(receiver, 3600)
+        receiver.tick()
+        self.assertEqual((self.asked('notice'), receiver.snapshot()['deliveries_unknown']), ([], []))
+        self.tearDown()
+        self.setUp()
+        receiver = self.core()
+        self.cut(receiver, 'before')
+        # A graver one of its incident takes its place: that one is told, and this one waits for nobody.
+        self.publish({**self.projection, 'revision': 2, 'severity': 'critical'})
+        receiver = self.make_receiver()
+        self.older(receiver, 3600)
+        receiver.tick()
+        receiver.tick()
+        self.assertEqual((len(self.asked('notice')), receiver.snapshot()['deliveries_unknown']), (1, []))
+
+    def test_what_nobody_can_prove_is_seen_until_somebody_settles_it_and_is_never_told_again(self):
+        receiver = self.core()
+        self.cut(receiver, 'answer')
+        receiver = self.make_receiver()
+        name = self.incident()['deliveries'][0]['delivery_id']
+        with receiver.database() as db:
+            db.execute("UPDATE attempts SET state='claim_unconfirmed'")  # Of a release that told them without `given`.
+        self.resolve(work_preserved=False)
+        receiver.tick()
+        self.assertEqual(receiver.snapshot()['deliveries_unknown'], [])
+        self.assertFalse(settle(self.config, name, 'failed'), 'it is not known yet that no look settles it')
+        self.older(receiver, 3600)
+        for _ in range(2):
+            receiver = self.make_receiver()
+            receiver.tick()
+            self.assertEqual(receiver.snapshot()['deliveries_unknown'], [name])
+            [said] = json.loads(receiver.daimon_report_path.read_text())['incidents']
+            self.assertEqual((said['incident_id'], said['problem_code'], said['work_preserved']), (name, 'notification_unavailable', False))
+        with self.assertRaises(ValueError):
+            settle(self.config, name, 'delivered')
+        self.assertTrue(settle(self.config, name, 'failed'))
+        receiver.tick()
+        receiver.tick()
+        self.assertEqual((receiver.snapshot()['deliveries_unknown'], json.loads(receiver.daimon_report_path.read_text())['incidents']), ([], []))
+        ended = next(d for d in self.incident()['deliveries'] if d['delivery_id'] == name)
+        self.assertEqual((ended['state'], self.asked('notice')), ('failed', []))
 
     def test_one_that_is_there_is_not_offered_again_and_changes_only_if_what_it_says_is_not_so(self):
         receiver = self.core()
@@ -1892,9 +2018,9 @@ print(json.dumps(dict(state=one['state'] if one else 'none')))
                   if d['delivery_id'] not in local]
         self.assertEqual(len(others), 2)
         self.assertEqual({d['state'] for d in others}, {'pending'})
-        # They are still delivered once the service is back.
+        # All are delivered once the service is back: of the first one nothing was offered either.
         self.receiver.tick()
-        self.assertEqual(len(self.sender.calls), 2)
+        self.assertEqual(len(self.sender.calls), 3)
 
     def test_failing_rereads_take_no_slot_from_other_deliveries(self):
         failing = [f'attention-gone-{n}' for n in range(10)]

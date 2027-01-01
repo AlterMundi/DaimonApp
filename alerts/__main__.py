@@ -1,6 +1,8 @@
 """Watches the alerts of a being: `python3 -I RELEASE/alerts --config FILE`, one process for each being.
 
-With `--state` it says how the one that runs is, by what it wrote at its last look.
+With `--state` it says how the one that runs is, by what it wrote at its last look. With `--settle DELIVERY OUTCOME`
+somebody who looked says what came of a notice of `deliveries_unknown`: `failed`, nobody was told, or `uncertain`, it
+cannot be known. The one that runs gives it to the service, and it is not told again.
 """
 import argparse
 import fcntl
@@ -20,7 +22,7 @@ from alerts.being import Being  # noqa: E402
 from alerts.client import AlertsUnavailable, Client  # noqa: E402
 from alerts.meter import Meter  # noqa: E402
 from alerts.private import private_directory  # noqa: E402
-from alerts.receiver import Receiver, daimon_file, looked, person_file, receiving_of  # noqa: E402
+from alerts.receiver import Receiver, daimon_file, looked, person_file, receiving_of, settle  # noqa: E402
 
 
 def release():
@@ -62,11 +64,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--config', required=True)
     parser.add_argument('--state', action='store_true')
+    parser.add_argument('--settle', nargs=2, metavar=('DELIVERY', 'OUTCOME'))
     args = parser.parse_args()
     try:
         config = tomllib.loads(Path(args.config).read_text())
         if config['alerts'].get('enabled') is not True:
             raise ValueError('not enabled')
+        if args.settle:
+            settled = settle(config, *args.settle)
+            print(json.dumps({'state': 'settled' if settled else 'not_unknown'}))
+            return 0 if settled else 1
         if not args.state:
             return watch(config)
         receiving = receiving_of(Client(config['alerts']), config, Being(config))
@@ -76,6 +83,7 @@ def main():
                           'observer_state': found.get('observer_state'), 'error': found.get('error'),
                           'open_incidents': len(found.get('incidents', ())),
                           'deliveries_behind_since': found.get('deliveries_behind_since'), 'deliveries_held': found.get('deliveries_held'), 'outage': found.get('outage'),
+                          'deliveries_unknown': found.get('deliveries_unknown'),
                           'person_file': str(person_file(config, receiving)), 'daimon_file': str(daimon_file(config, receiving))}))
         return 0 if found['state'] == 'available' else 1
     except (ValueError, KeyError, OSError, AlertsUnavailable, sqlite3.Error) as error:

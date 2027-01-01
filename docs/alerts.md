@@ -63,10 +63,16 @@ In each home, in this order, by its release:
 1. The sign in the button of Telegram ends with the web: with the web as it was or with this
    one, `python -B -m dashboard.operator --config FILE publish-menu` leaves the button plain, and
    `inspect-menu` shows it. `restore-menu` puts back the one that was there.
-2. In one change, the web that has no receiver goes in and this unit starts. The other way
-   back is the same change: this unit stops first. Never two at a time; if they were, the
-   journal still lets each notice go once.
-3. `python3 -I RELEASE/alerts --config FILE --state` says `available`, and one real notice was
+2. Who reads goes before who writes. The heartbeat that refuses a report past its time
+   (`valid_until`) is in use before, or at the same change in which, it is given `daimon_file`: an
+   earlier one takes an old file for what is so now. The old path may say meanwhile that it is not
+   available.
+3. In one change, the web that has no receiver goes in and this unit starts, with the same
+   journal and the same credentials. The other way back is the same change: this unit stops
+   first. Never two at a time; if they were, the journal still lets each notice go once. Where the
+   meter of the bot names who sends (`[sources]` in docs/bot-traffic.md), it names this unit.
+4. The door is given `person_file`, and the heartbeat `daimon_file`, once this unit wrote them.
+5. `python3 -I RELEASE/alerts --config FILE --state` says `available`, and one real notice was
    seen delivered or withheld. Only then is the web turned off there.
 
 ## Who tells the person, and who says that alerts do not arrive
@@ -90,9 +96,11 @@ says is another thing, and the only one that it says:
   to wait is asked once more after that time. The limit that the entries share is waited for, and is no
   try; where the store cannot be asked, that one message goes without it. Where nobody answers for the
   bot, it is asked three times more, after one, two and four minutes. Anything else is final.
-- **Nothing depends on it.** The credential is read as it is used, and only the bot of `bot_id` is
-  asked. Without it, or with another one, the alerts go on by the core, and `outage.ready` of
-  `view.json` is false. A being with no bot has no `[alerts.core.last_resort]`: its notices wait.
+- **Nothing depends on it.** The credential of `[alerts.core.last_resort]` is read as it is used, and
+  only the bot of `bot_id` is asked. Without it, or with another one, the alerts go on by the core,
+  and `outage.ready` of `view.json` is false. `telegram.bot_token_file` of `receiver_config` is another
+  thing, also where it is the same file: with no split it is part of what the journal of deliveries is
+  bound to, so without it, or with another one in its place, nothing is given until it is back. A being with no bot has no `[alerts.core.last_resort]`: its notices wait.
 - The sending itself is `scripts/topic/bot_message.py`, the one piece of this host for a
   message by the bot without an entry.
 
@@ -332,9 +340,16 @@ Persist the safe outcome before returning it to the service. Lost
 receipt replies are reconciled from that journal, without another send. A crash
 between sending and recording its reply stays uncertain. Preserve those records
 for explicit reconciliation; no automatic replay or paid recovery is provided.
-A cut between the claim and what is given leaves the same `uncertain`, and nobody was told: in
-the journal it has no row in `given` and no receipt (`claim_unconfirmed`), so that is what to look
-at first, and the apps show the incident while it is open. A receipt that the service refuses for
+A cut between the claim and what is given is gone on with. Who offers a notice writes it first in
+`given`, so an attempt that is `claiming` and is not there was offered to nobody. One that still
+waits in the service is claimed again with the same request, which the service gives to one alone.
+One that the service says was claimed with this same request is of this attempt: its first and only
+offer is made now, as the incident is now, also where it ended with work that may be lost. One that
+was claimed with another request is of another. What nobody can prove (`claim_unconfirmed`, of a
+release before this one, or a service that does not have it) is never told again by itself. After
+ten minutes it is in `deliveries_unknown` of `view.json` and in what the daimon is reported, also
+once its incident ended, until somebody who looked says what came of it: `--settle DELIVERY failed`
+(nobody was told) or `uncertain` (it cannot be known). A receipt that the service refuses for
 good (`REFUSED` in `alerts/receiver.py`) stays in the journal and holds nothing else.
 Uncertain/failed local outcomes remain visible even after the service is readable
 again. Terminal service-confirmed journal entries may expire after 30 days;

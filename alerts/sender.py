@@ -128,14 +128,15 @@ class Sender:
             raise AlertsUnavailable('bot_binding_changed')
 
     def send(self, name, projection, latest, card=None):
-        """How it ended, or None while that is not known: `settled` says it at a later look. `projection`: what it is of."""
+        """How it ended, or None while that is not known: `settled` says it at a later look. `projection`: what it is of.
+        Who writes it is who offers it, and nobody else does."""
         now = time.time()
         with self.database() as db:
-            db.execute("""INSERT OR IGNORE INTO given(delivery_id,dedup,about,card,producer_id,incident_id,conversation,at,waits)
+            fresh = db.execute("""INSERT OR IGNORE INTO given(delivery_id,dedup,about,card,producer_id,incident_id,conversation,at,waits)
                           VALUES(?,?,?,?,?,?,?,?,?)""",
                        (name, name, json.dumps(projection), card, projection['producer_id'], projection['incident_id'],
-                        self.key, int(now), now))
-        return self.looked(name, latest)
+                        self.key, int(now), now)).rowcount == 1
+        return self.looked(name, latest) if fresh else None
 
     def settled(self, latest, goes_on):
         """Each (name, how it ended) of those given before that ended now, as it is known, the longest not looked at
