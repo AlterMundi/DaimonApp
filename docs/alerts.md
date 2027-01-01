@@ -226,7 +226,8 @@ words of the lexicon. None of them counts what the daimon handles. The Conversat
 that. In Sessions, the incidents as their producers wrote them are in a closed "Technical
 record", with their open, acknowledgment and delivery state and without a count. An
 acknowledgment takes the notice away from all of these places after confirmed acceptance; it
-does not resolve the incident. When the last look is old or failed they say that it is not
+does not resolve the incident, and it withholds no first notice in Telegram: one acknowledged within
+its grace is still told there once. Only a look that began after it can say else. When the last look is old or failed they say that it is not
 known, and repeat nothing.
 
 Refreshing reads the service's durable acknowledgment state.
