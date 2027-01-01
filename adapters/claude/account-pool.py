@@ -998,7 +998,7 @@ def latest_session_owner(path):
         with open(path, "rb") as stream:
             if os.fstat(stream.fileno()).st_size == 0:
                 return None
-            with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as text:
+            with mmap.mmap(stream.fileno(), 0, flags=mmap.MAP_PRIVATE, prot=mmap.PROT_READ) as text:
                 end = len(text)
                 while (found := text.rfind(OWNER_RECORD, 0, end)) >= 0:
                     start = text.rfind(b"\n", 0, found) + 1

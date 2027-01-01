@@ -79,6 +79,15 @@ class Report(unittest.TestCase):
         logs.start()
         self.addCleanup(logs.stop)
 
+    def test_a_transcript_on_a_shared_folder_of_the_host_is_read(self):
+        """virtiofs refuses a shared map (ENODEV) and takes a private one."""
+        real = report.mmap.mmap
+        refuses = lambda *a, flags=report.mmap.MAP_SHARED, **k: real(*a, flags=flags, **k) if flags & report.mmap.MAP_PRIVATE else (_ for _ in ()).throw(OSError(19, 'No such device'))  # noqa: E731
+        with tempfile.NamedTemporaryFile() as f, unittest.mock.patch.object(report.mmap, 'mmap', refuses):
+            f.write(b'one\nhas the word\nthree\n')
+            f.flush()
+            self.assertEqual(list(report.naming(f.name, b'word')), [b'has the word'])
+
     def test_a_staged_entry_is_read_with_the_list_staged_beside_it(self):
         listing = lambda name: {'servers': [{'name': name}]}  # noqa: E731
         final, at = self.dir / 'mcp-servers.json', self.dir / 'entry.json.next'

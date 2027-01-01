@@ -2204,6 +2204,15 @@ class AccountOwnerTest(unittest.TestCase):
                     {"type": "assistant", "uuid": "a", "note": "session-owner"}]
             private_write(path, "".join(json.dumps(row) + "\n" for row in rows).encode())
             self.assertEqual(pooler.latest_session_owner(path), {"accountUuid": "second", "organizationUuid": "o"})
+            # A folder that the host shares (virtiofs) refuses a shared map and takes a private one.
+            real = pooler.mmap.mmap
+
+            def refuses(*args, flags=pooler.mmap.MAP_SHARED, **rest):
+                if not flags & pooler.mmap.MAP_PRIVATE:
+                    raise OSError(19, "No such device")
+                return real(*args, flags=flags, **rest)
+            with unittest.mock.patch.object(pooler.mmap, "mmap", refuses):
+                self.assertEqual(pooler.latest_session_owner(path), {"accountUuid": "second", "organizationUuid": "o"})
             private_write(path, b'{"type":"user","uuid":"u"}\n')
             self.assertIsNone(pooler.latest_session_owner(path))
 
