@@ -1865,7 +1865,11 @@ fn switch_off(app: &mut App, dir: &TempDir) {
 /// session of this engine, and the native server is not asked.
 #[tokio::test]
 async fn the_heartbeat_is_ready_for_a_new_core_general_without_a_native_session() {
-    let (mut app, _db, dir, _driver) = general_on(Engine::New);
+    let (mut app, db, dir, _driver) = general_on(Engine::New);
+    // Born on the new core: no native session was ever bound to it here.
+    let conn = rusqlite::Connection::open(db.path()).unwrap();
+    conn.execute("UPDATE sessions SET codex_thread_id = NULL", [])
+        .unwrap();
     switch_off(&mut app, &dir);
     let pending = tokio::spawn(std::future::pending::<()>());
     *app.shared.heartbeat_loop.lock().unwrap() = Some(pending.abort_handle());
@@ -1885,12 +1889,28 @@ async fn the_heartbeat_is_ready_for_a_new_core_general_without_a_native_session(
     };
     let told = async |entry| {
         let mut value = status();
+        let store = &app.shared.store;
+        let fenced =
+            super::heartbeat::fence::status(&app.shared.engine_flag, store, 100, entry).unwrap();
+        for field in ["fence", "migration_hold"] {
+            value[field] = fenced[field].clone();
+        }
         super::heartbeat::annotate_readiness(&app, 100, entry, &mut value).await;
         value["operational_evidence"]["reason"].clone()
     };
     assert_eq!(told(A).await, "ready");
     // One that nobody serves takes no batch.
     assert_eq!(told(B).await, "native_support_unavailable");
+    // While its producer is held nothing is offered, and it does not say that it is.
+    let store = &app.shared.store;
+    store
+        .set_heartbeat_migration_hold(100, A, Some("moving"), now)
+        .unwrap();
+    assert_eq!(told(A).await, "migration_hold");
+    store
+        .set_heartbeat_migration_hold(100, A, None, now)
+        .unwrap();
+    assert_eq!(told(A).await, "ready");
 }
 
 /// The goal of a topic of the new core is that core's: reading it here says

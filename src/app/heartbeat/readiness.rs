@@ -118,13 +118,13 @@ pub(in crate::app) async fn annotate(app: &App, human: i64, entry: SessionKey, v
     let result = async {
         anyhow::ensure!(loop_alive(app), "loop_unavailable");
         eligible(value, Utc::now().timestamp_millis(), start).map_err(anyhow::Error::msg)?;
+        // What the fence says of this entry, read just before (`execute`).
+        let fence = &value["fence"];
+        anyhow::ensure!(value["migration_hold"].is_null(), "migration_hold");
+        anyhow::ensure!(fence["producing"] == true, "native_admission_unavailable");
         // The new core takes a batch in its journal whatever it does now: its
         // general has no session of this engine to look at.
-        if super::super::new_core::owned_by_new(app, entry) {
-            anyhow::ensure!(
-                !app.shared.engine_flag.handover_in_progress(entry)?,
-                "native_admission_unavailable"
-            );
+        if fence["bridge"] == true {
             return Ok(());
         }
         anyhow::ensure!(
@@ -185,7 +185,8 @@ pub(in crate::app) async fn annotate(app: &App, human: i64, entry: SessionKey, v
                 | "attention_pending"
                 | "native_observation_unavailable"
                 | "controls_changed"
-                | "native_binding_changed" => text,
+                | "native_binding_changed"
+                | "migration_hold" => text,
                 _ => "readiness_unavailable".to_string(),
             }
         }
@@ -196,7 +197,7 @@ pub(in crate::app) async fn annotate(app: &App, human: i64, entry: SessionKey, v
         "generation":value["generation"],"observed_at_unix_ms":Utc::now().timestamp_millis(),
         "valid_for_seconds":15,"operational":operational,"reason":reason,
         "lanes":{"messaging":{"generation":value["lanes"]["messaging"]["generation"],"operational":operational}},
-        "meaning":"Live loop, fresh successful source check, finite remaining resources and current native support/profile/idle admission observation; not a promise of provider success or delivered work"});
+        "meaning":"Live loop, fresh successful source check, remaining resources and nothing that holds the producer; of a conversation of the new core its journal takes the batch and no native session is looked at, of another one its native session was seen idle; not a promise of provider success or delivered work"});
 }
 
 #[cfg(test)]
