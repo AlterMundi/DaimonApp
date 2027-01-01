@@ -624,6 +624,18 @@ elif args[:2] == ["input", "submit"]:
     assert body["text"].startswith("#Canary ")
     routing = None if mode == "unrouted" else {"instruction": "i-1", "label": "Canary", "phase": "queued"}
     result = {"id": body["id"], "phase": "routed" if routing else "retained_unsent", "routing": routing}
+elif args[:2] == ["input", "stream"]:
+    if mode != "noticed":
+        # A release before `newest`.
+        print(json.dumps({"error": "Expected input stream AFTER", "ok": False}))
+        sys.exit(1)
+    items = []
+    if args[2] != "newest":
+        # The stream has the original too, and a notice that is not the answer: the answer comes on the second page.
+        items = [{"kind": "human", "text": "#Canary " + data["nonce"], "doc": {}},
+                 {"kind": "reply", "text": "Your message is saved.", "doc": {"notice": True}}] if args[2] == "7" else \
+            [{"kind": "reply", "text": "Canary reply " + data["nonce"], "doc": {"notice": True}}]
+    result = {"items": items, "after": 7 if args[2] == "newest" else 9, "more": args[2] == "7"}
 elif args[:2] == ["input", "delivery"]:
     result = {"incorporation": {"state": "cancelled" if mode.startswith("new_core") else "verified"}, "next_action": "publish_pending_reply",
               "publication": {"state": "published" if mode == "published" else "pending"}}
@@ -676,6 +688,14 @@ class Canary(unittest.TestCase):
                 result = dd.canary(binary, profile, {"target": "Canary", "timeout_seconds": 6, **more},
                                    clock=clock, sleep=sleep)
                 self.assertEqual(result["state"], "failed", result)
+
+    def test_an_answer_that_a_general_born_on_the_new_core_shows_as_a_notice_is_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary, profile = self.fake(tmp, "noticed")
+            clock, sleep = self.clock()
+            result = dd.canary(binary, profile, {"target": "Canary"}, clock=clock, sleep=sleep)
+            self.assertEqual((result["state"], result["served_by"]), ("verified", "new_core"), result)
+            self.assertNotIn("control_retries", result)
 
     def test_the_original_is_marked_as_the_deploy_canary_and_an_older_release_still_verifies(self):
         with tempfile.TemporaryDirectory() as tmp:

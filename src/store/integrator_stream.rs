@@ -1202,6 +1202,15 @@ impl Store {
         Ok(())
     }
 
+    /// Where the paired human's integrator stream ends now.
+    pub fn integrator_stream_newest(&self, human: i64) -> Result<i64> {
+        Ok(self.conn.lock().expect("store mutex poisoned").query_row(
+            "SELECT COALESCE(MAX(seq),0) FROM integrator_stream WHERE human_id=?1",
+            [human],
+            |r| r.get(0),
+        )?)
+    }
+
     /// One page of the paired human's integrator stream after a sequence.
     pub fn integrator_stream_page(&self, human: i64, after: i64, limit: i64) -> Result<Value> {
         let conn = self.conn.lock().expect("store mutex poisoned");

@@ -1062,10 +1062,12 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
     if let Some(after) = args.strip_prefix("stream ") {
         // The paired human's integrator stream: every original, reply and
         // status recorded at ingest, in capture order (read-only).
-        let after: i64 = after
-            .trim()
-            .parse()
-            .context("Expected input stream AFTER")?;
+        let after = match after.trim() {
+            "newest" => app.shared.store.integrator_stream_newest(human)?,
+            after => after
+                .parse()
+                .context("Expected input stream AFTER or newest")?,
+        };
         return app.shared.store.integrator_stream_page(
             human,
             after,
