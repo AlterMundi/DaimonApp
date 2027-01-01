@@ -633,9 +633,11 @@ class Receiver:
         # own grace; what of the open list concerns them was selected once, for here and everywhere else.
         decision = self.concerns_human(current, delivery['created_at'], now)
         if decision == 'daimon_handles' and key in open_keys:
-            # It is final, and what this look saw may have got worse since: then the next one selects it.
+            # It is final, and what this look saw may have got worse since, also if it ended by then with work
+            # that may be lost: the next one decides.
             latest = self.reread(value)['projection']
-            if latest['processing_state'] == 'open' and self.notices.notify_human(latest):
+            if ((latest['processing_state'] == 'open' or not latest['work_preserved'])
+                    and self.notices.notify_human(latest)):
                 return 'wait'
         if decision != 'send' or key in told:
             return decision
