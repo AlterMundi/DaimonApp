@@ -621,7 +621,11 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
                 (100, 'original', 'core_originals', '100/100:7/o-1', 'Asked', {'role': 'human'}, None),
                 (101, 'reply', 'core_deliveries', '101/100:8/d-1', 'Of another person', {'kind': 'answer'}, None),
                 (100, 'reply', 'core_deliveries', '100/100:7/d-3', 'x' * 4000, {'kind': 'answer', 'cut': True, 'chars': 5000}, None),
-                (100, 'reply', 'core_deliveries', '100/100:/d-4', 'Without a topic', {'kind': 'progress'}, None)]
+                (100, 'reply', 'core_deliveries', '100/100:/d-4', 'Without a topic', {'kind': 'progress'}, None),
+                # What the general answers to an app, as the Gateway writes it, and the status of that turn.
+                (100, 'reply', 'turns', '41', whole[:4000], {'local_turn': 41, 'cut': True, 'chars': len(whole)}, whole),
+                (100, 'status', 'turns', '41:completed', 'Completed', {'local_turn': 41, 'status': 'completed'}, None),
+                (101, 'reply', 'turns', '42', 'Of another person', {'local_turn': 42}, None)]
         with closing(sqlite3.connect(self.db)) as db, db:
             db.executescript('''CREATE TABLE integrator_stream(seq INTEGER PRIMARY KEY AUTOINCREMENT,human_id INTEGER,
                 session_id INTEGER,kind TEXT,source TEXT,source_key TEXT,at TEXT,text TEXT,doc TEXT,whole TEXT);
@@ -632,20 +636,23 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
             return hashlib.sha256(text.encode()).hexdigest()
         def part(seq, revision, offset=0, who=self.owner):
             return self.client.get('/api/interaction/part', params={'source': f'stream:{seq}', 'revision': revision, 'offset': offset}, headers=who)
-        visible, said, offset = long.rstrip(), [], 0
-        while offset is not None:
-            got = part(1, digest(visible), offset)
-            self.assertEqual(got.status_code, 200)
-            value = got.json()
-            self.assertEqual((value['kind'], value['offset'], value['entry_binding'][1]), ('session_message', offset, {'chat_id': 100, 'thread_id': 7}))
-            self.assertLessEqual(len(value['text']), 1600)
-            said.append(value['text'])
-            offset = value['next_offset']
-        self.assertEqual(''.join(said), visible, 'All of it, and only what is shown')
+        visible = long.rstrip()
+        for seq in (1, 7):
+            said, offset = [], 0
+            while offset is not None:
+                got = part(seq, digest(visible), offset)
+                self.assertEqual(got.status_code, 200, seq)
+                value = got.json()
+                self.assertEqual((value['kind'], value['offset'], value['entry_binding'][1]), ('session_message', offset, {'chat_id': 100, 'thread_id': 7}))
+                self.assertLessEqual(len(value['text']), 1600)
+                said.append(value['text'])
+                offset = value['next_offset']
+            self.assertEqual(''.join(said), visible, 'All of it, and only what is shown')
         self.assertEqual(part(6, digest('Without a topic')).json()['text'], 'Without a topic')
         # Another text, past its end, not something said, another person's, and one not kept whole.
         for seq, text, at in ((1, whole[:4000], 0), (1, visible, len(visible)), (2, 'A notice', 0), (3, 'Asked', 0),
-                              (4, 'Of another person', 0), (5, 'x' * 4000, 0), (99, '', 0)):
+                              (4, 'Of another person', 0), (5, 'x' * 4000, 0), (8, 'Completed', 0),
+                              (9, 'Of another person', 0), (99, '', 0)):
             self.assertEqual(part(seq, digest(text), at).status_code, 409, seq)
         self.assertEqual(part(0, digest('')).status_code, 409)
         self.assertEqual(part(1, digest(visible), who=self.device()).status_code, 403, 'As the Topic itself')

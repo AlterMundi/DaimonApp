@@ -1273,19 +1273,26 @@ class Provider:
                 row, doc = self.stream_event(seq, db)
             # Where the general has no native thread, what the new core says is a notice of the Gateway.
             noticed = row['source'] == 'audit_log' and doc.get('kind') == 'original_notice'
-            if row['kind'] != 'reply' or not noticed and (row['source'] != 'core_deliveries' or doc.get('kind') not in ('answer', 'progress')):
+            # The general answers what was written in an app in a turn of the Gateway, whose row names no Topic.
+            of_turn = row['source'] == 'turns'
+            if row['kind'] != 'reply' or not (noticed or of_turn) and (row['source'] != 'core_deliveries' or doc.get('kind') not in ('answer', 'progress')):
                 raise ProviderUnavailable('Selected reply has nothing to hear')
             text = _conversation_answer(self.stream_text(seq)['text'])
         except (LookupError, sqlite3.Error):
             raise ProviderUnavailable('Selected reply is unavailable') from None
         if hashlib.sha256(text.encode()).hexdigest() != revision or offset >= len(text):
             raise ProviderUnavailable('Selected reply changed')
+        rows = self.bindings()
         if noticed:
             chat, thread = doc['origin']['chat_id'], doc['origin']['thread_id']
+        elif of_turn:
+            chat, thread = next(((r['chat_id'], r['thread_id']) for r in rows if r['id'] == row['session_id']), (None, None))
+            if chat is None:
+                raise ProviderUnavailable('Selected reply is unavailable')
         else:
             chat, _, thread = row['source_key'].split('/')[1].rpartition(':')
             chat, thread = int(chat), int(thread) if thread else None
-        title = next((r['session_title'] for r in self.bindings() if (r['chat_id'], r['thread_id']) == (chat, thread)), None)
+        title = next((r['session_title'] for r in rows if (r['chat_id'], r['thread_id']) == (chat, thread)), None)
         said = text[offset:offset + 1600]
         end = offset + len(said)
         return {'schema': 'telecodex.presentation-part/v1', 'id': source, 'revision': revision,
