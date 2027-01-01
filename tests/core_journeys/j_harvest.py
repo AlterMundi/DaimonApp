@@ -18,8 +18,9 @@ H3. the memory is locked while the answer is written: DMK says that it stays
     pending, nothing is written by halves, and the next time writes it once.
 H4. the first sleep comes three days after the last word: the conversation is
     asked about its first day, and that is recalled.
-H5. a later sleep brings a lesson that the memory has already: it is not written
-    twice.
+H5. the model answers with something that the memory has already, beside
+    something new: the new one is written, and the other is held, named in the
+    report of the next sleep, and never written a second time.
 A conversation that moved with its history is in j_harvest_move.py.
 
 usage: j_harvest.py <daimon-test-entry> <daimon-reference-adapter> <daimon-memory-kit checkout>
@@ -143,19 +144,29 @@ def first_night():
 
 
 def known():
+    lesson = ('The well in August', 'The well runs dry in August unless it is two metres deeper.')
+    new = ('The neighbours', 'The neighbours drink from the well while it holds.')
     with Sleep() as x:
-        x.exchange('The well ran dry in August', 'We dug two metres more')
-        x.remembers(('The well in August', 'The well runs dry in August unless it is two metres deeper.'))
+        x.dmk('memoryctl.py', 'add-text', '--shelf', 'library', '--title', lesson[0], '--raw', lesson[1],
+              HMK_DB_PATH=str(x.pool), HMK_AGENT_MEMORY_BASE=str(x.pool.parent))
+        x.exchange('August again, and the well holds', 'The neighbours drank from it')
+        x.remembers(lesson, new)
         x.later(3)
-        x.keep(x.sleep()[1]['requests'][0])
-        # The same lesson comes out of another day.
-        x.exchange('August again, and the well holds')
+        [request] = x.sleep()[1]['requests']
+        x.keep(request)
+
+        def written():
+            return [sum(text in raw for raw, _ in x.records()) for _, text in (lesson, new)]
+        assert written() == [1, 1], x.records()
+        # The next sleep names it, and whoever looks at it drops it.
+        x.exchange('Nobody was thirsty this summer')
         x.later(6)
         x.dmk('sueno_watch.py', 'check', '--config', x.sueno)
-        _, night = x.sleep()
-        [request] = night['requests']
-        x.keep(request)
-        assert len(x.asked()) == 2 and len(x.records()) == 1, x.records()
+        x.sleep()
+        assert f'possible duplicate {request}#1 of ' in x.report() and lesson[1] not in x.report(), x.report()[-900:]
+        x.dmk('session_harvest.py', 'consolidate', '--profile', x.profile, '--apply', '--sueno-config', x.sueno, '--drop', f'{request}#1')
+        assert x.dmk('session_harvest.py', 'consolidate', '--profile', x.profile, '--apply', '--sueno-config', x.sueno) == {}
+        assert written() == [1, 1], x.records()
 
 
 if __name__ == '__main__':
