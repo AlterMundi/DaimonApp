@@ -880,6 +880,7 @@ def tick(host):
         looked.touch()
         host.unused()
         host.common()
+        releases.drop_copies(time.time())
 
 
 def ticks(conf):
