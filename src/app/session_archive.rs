@@ -841,6 +841,33 @@ mod tests {
             .await
             .is_err()
         );
+
+        // What a topic left in this engine before it moved is closed the same way.
+        let moved = off("moved.sqlite");
+        daimon_engine_flag::FlagStore::open(&dir.path().join("moved.sqlite"))
+            .unwrap()
+            .assign(
+                &daimon_engine_flag::ConversationKey::topic(100, 7),
+                daimon_engine_flag::Engine::New,
+                1,
+            )
+            .unwrap();
+        set(&mut app, moved);
+        side.execute(
+            "UPDATE interaction_instructions SET phase='retained_unsent'",
+            [],
+        )
+        .unwrap();
+        let done = run(&app, &format!("--request-id moved {close}"))
+            .await
+            .unwrap();
+        let receipt = &done["receipts"][0];
+        assert_eq!(receipt["outcome"], "archived");
+        assert_eq!(
+            receipt["closed_unsettled"]["phases_before"]["retained_unsent"][0],
+            "left"
+        );
+        assert!(app.shared.store.session_archived(topic).unwrap());
     }
 
     #[tokio::test]

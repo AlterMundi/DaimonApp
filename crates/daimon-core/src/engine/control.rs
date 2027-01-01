@@ -2392,7 +2392,8 @@ impl Core {
                     project: to.1,
                     handed: None,
                 };
-                self.send_consult(&conv, live.as_ref(), named, ask)
+                let reply = self.send_consult(&conv, live.as_ref(), named, ask);
+                self.with_hold(reply)
             }
             ControllerOp::HandOver {
                 to,
@@ -2412,7 +2413,8 @@ impl Core {
                     visibility,
                     project: to.1,
                 };
-                self.hand_over(&conv, live.as_ref(), named, hand)
+                let reply = self.hand_over(&conv, live.as_ref(), named, hand);
+                self.with_hold(reply)
             }
             ControllerOp::Worker {
                 label,

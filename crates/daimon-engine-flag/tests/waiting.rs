@@ -132,8 +132,16 @@ fn something_is_done_while_a_conversation_sleeps_and_nothing_comes_in_meanwhile(
     let other = rusqlite::Connection::open(&path).unwrap();
     other.busy_timeout(std::time::Duration::ZERO).unwrap();
     let writes = || other.execute_batch("BEGIN IMMEDIATE; ROLLBACK").is_ok();
-    let [quiet, said, stopped, taken, moving, asked, asked_before] =
-        [7, 8, 9, 10, 11, 12, 13].map(|t| ConversationKey::topic(100, t));
+    let [
+        quiet,
+        said,
+        stopped,
+        taken,
+        moving,
+        asked,
+        asked_before,
+        taken_said,
+    ] = [7, 8, 9, 10, 11, 12, 13, 14].map(|t| ConversationKey::topic(100, t));
     assert!(writes());
     assert_eq!(s.while_it_sleeps(&quiet, 100, writes).unwrap(), Some(false));
     assert!(writes(), "and after it they come in again");
@@ -157,7 +165,19 @@ fn something_is_done_while_a_conversation_sleeps_and_nothing_comes_in_meanwhile(
     );
     let held = s.held(100).unwrap();
     assert!(!held.iter().any(|h| h.conversation == stopped));
-    s.assign(&taken, Engine::New, 3).unwrap();
+    for (moved, dedup) in [(&taken, "tg:3"), (&taken_said, "tg:4")] {
+        s.assign(moved, Engine::New, 3).unwrap();
+        let hello = json!({"text": "hello", "author": 100});
+        s.journal_for_owner(
+            moved,
+            EntryPoint::Telegram,
+            IngressKind::Human,
+            dedup,
+            &hello,
+            3,
+        )
+        .unwrap();
+    }
     s.begin(&moving, Engine::New, 3, 60_000).unwrap();
     // One that was asked before its asker moved has no number: it opens nothing,
     // and is still waited for.
@@ -181,10 +201,29 @@ fn something_is_done_while_a_conversation_sleeps_and_nothing_comes_in_meanwhile(
     }
     let held = s.held(100).unwrap();
     assert!(!held.iter().any(|h| h.conversation == asked_before));
-    for one in [&said, &stopped, &taken, &moving, &asked, &asked_before] {
+    for one in [
+        &said,
+        &stopped,
+        &taken,
+        &taken_said,
+        &moving,
+        &asked,
+        &asked_before,
+    ] {
         let done = s.while_it_sleeps(one, 100, || panic!("{}", one.as_str()));
         assert!(done.unwrap().is_none());
     }
+    // What the new engine keeps and nothing waits for: the old one ends nothing
+    // of it any more.
+    for e in s.claim_conversation(Engine::New, &taken, 4, 10).unwrap() {
+        s.ack(Engine::New, e.seq).unwrap();
+    }
+    assert!(s.while_it_sleeps(&taken, 100, || ()).unwrap().is_some());
+    assert!(
+        s.while_it_sleeps(&taken_said, 100, || ())
+            .unwrap()
+            .is_none()
+    );
     // Once the engine that keeps it took and applied the Stop, it waits no more.
     s.old_engine_off(false).unwrap();
     for e in s.claim_conversation(Engine::Old, &stopped, 4, 10).unwrap() {

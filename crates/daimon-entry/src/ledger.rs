@@ -604,7 +604,7 @@ fn executor_of(c: &Consultation, flag: &Flag) -> Result<Option<String>, ()> {
 }
 
 /// The conversation that took a question, by its key; `None` while nobody did.
-fn taker(c: &Consultation, flag: &Flag) -> Result<Option<ConversationKey>, ()> {
+pub(crate) fn taker(c: &Consultation, flag: &Flag) -> Result<Option<ConversationKey>, ()> {
     for state in ["open", "returned"] {
         let Some(Ok(all)) = flag.with(|s| s.obligations_in(state)) else {
             return Err(());

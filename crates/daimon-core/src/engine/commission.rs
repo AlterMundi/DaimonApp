@@ -323,8 +323,17 @@ impl Core {
         )
     }
 
-    /// The last sign of work of a commission, for whoever asked.
+    /// The last sign of work of a commission, and what holds whom it was asked
+    /// to, for whoever asked.
     fn last_word(&self, c: &Consultation) -> String {
+        let sign = self.last_sign(c);
+        match self.held_there(&c.to, Some(c), "Requests that wait there") {
+            Some(held) => format!("{sign} {held}"),
+            None => sign,
+        }
+    }
+
+    fn last_sign(&self, c: &Consultation) -> String {
         let given = c
             .last_return()
             .and_then(|r| self.state.originals.get(r))
