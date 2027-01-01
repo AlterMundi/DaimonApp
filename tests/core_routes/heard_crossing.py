@@ -205,7 +205,7 @@ def closed_by_a_person():
         x.topic.kill()
         x.goes('earlier', by='later', seconds=0)
         log = x.topic.at / 'entry.log'
-        wait('it says what holds it, and the way out', lambda: 'which a microphone heard, is under way' in log.read_text()
+        wait('it says what holds it, and the way out', lambda: 'which a microphone heard or was asked on it, is under way' in log.read_text()
              and 'close-projects' in log.read_text(), 60)
         assert x.topic.health().get('running') != 'earlier' and x.turns() == 1
         done = x.topic.act('later', 'close-projects', 'judge', 'the new one does not start')

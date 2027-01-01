@@ -326,6 +326,7 @@ fn what_was_heard_is_journaled_once_and_within_bounds() {
         &mut FlagStore::open(&path).unwrap(),
         &ConversationKey::new("100:9"),
     );
+    may_serve(dir.path(), &[("core-b", "6")], "None -> core-b");
     let given = |more: serde_json::Value| {
         let mut all = json!({"text": "Are you there?", "place": "kitchen", "microphone": "table",
             "at": 1_798_000_000_000_u64});
@@ -336,6 +337,7 @@ fn what_was_heard_is_journaled_once_and_within_bounds() {
     };
     let heard = |id: &str, given: &serde_json::Value| {
         std::process::Command::new(env!("CARGO_BIN_EXE_daimon-engine-flag"))
+            .env("DAIMON_CORE_RELEASES", dir.path().join("releases"))
             .arg(&path)
             .args(["heard", "100:9", id, &given.to_string()])
             .status()
@@ -446,17 +448,21 @@ fn what_is_heard_for_the_being_goes_where_it_was_written_and_is_counted_there() 
 fn what_was_heard_comes_in_only_where_it_is_counted() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("flag.sqlite");
-    let run = |args: &[&str]| {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_daimon-engine-flag"))
-            .arg(&path)
-            .args(args)
-            .output()
-            .unwrap();
+    may_serve(dir.path(), &[("core-b", "6")], "None -> core-b");
+    let run_of = |releases: Option<&str>, args: &[&str]| {
+        let mut flag = std::process::Command::new(env!("CARGO_BIN_EXE_daimon-engine-flag"));
+        flag.env_remove("DAIMON_CORE_RELEASES");
+        let releases = releases.map(|of| ("DAIMON_CORE_RELEASES", dir.path().join(of)));
+        let out = flag.envs(releases).arg(&path).args(args).output().unwrap();
         (out.status.code(), String::from_utf8(out.stdout).unwrap())
     };
     let given = json!({"text": "Are you there?", "place": "kitchen", "microphone": "table",
         "at": 1_767_225_600_000_u64})
     .to_string();
+    let run = |args: &[&str]| run_of(Some("releases"), args);
+    let (code, said) = run_of(None, &["heard", "mic:1", &given]);
+    assert_eq!(code, Some(1));
+    assert!(said.contains("is of no release"), "{said}");
     let (code, said) = run(&["heard", "mic:1", &given]);
     assert_eq!(code, Some(1));
     assert!(
@@ -471,16 +477,6 @@ fn what_was_heard_comes_in_only_where_it_is_counted() {
     assert_eq!(code, Some(1));
     assert!(said.contains("nothing was written"), "{said}");
     knows_heard(&mut FlagStore::open(&path).unwrap(), &key());
-    let (code, said) = run(&["heard", "mic:1", &given]);
-    assert_eq!(code, Some(1), "of no release: {said}");
-    assert!(said.contains("is of no release"), "{said}");
-    may_serve(dir.path(), &[("core-b", "6")], "None -> core-b");
-    let run = |args: &[&str]| {
-        let mut flag = std::process::Command::new(env!("CARGO_BIN_EXE_daimon-engine-flag"));
-        flag.env("DAIMON_CORE_RELEASES", dir.path().join("releases"));
-        let out = flag.arg(&path).args(args).output().unwrap();
-        (out.status.code(), String::from_utf8(out.stdout).unwrap())
-    };
     let (code, said) = run(&["heard", "mic:1", &given]);
     let said: serde_json::Value = serde_json::from_str(&said).unwrap();
     assert_eq!(code, Some(0));
