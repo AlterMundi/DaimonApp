@@ -133,7 +133,7 @@ def taken_by_the_earlier():
             down(beta)
             releases.install(f'core-{n}', old)
             no = hears(flag, f'mic:{n}', call)
-            assert no and no.split('. Give')[0].endswith(f'retired from {releases.at}: core-{n}'), no
+            assert no and no.split('. Give')[0].endswith(f'retired (`daimon-release retire REL`) from {releases.at}: core-{n}'), no
             releases.retire(f'core-{n}')
             assert hears(flag, f'mic:{n}', call) is None, 'one that is closed holds nothing, nor one that is gone'
             taken.append(f'heard:mic:{n}')
@@ -149,6 +149,9 @@ def gone_back_meanwhile(first):
         assert hears(flag, first, 'Turn off the lights [fixture:consult=Beta]', alpha) is None
         assert back(beta) == [], 'nothing was asked yet'
         beta.start(OLD / 'daimon-entry')
+        alpha.root.chmod(0o700)  # a door is opened in no other, and an answer is asked for there
+        entry = alpha.root / 'entry.json'
+        entry.write_text(json.dumps({**json.loads(entry.read_text()), 'door': str(alpha.root / 'door.sock')}))
         alpha.start()
         [told] = wait('Alpha is told', lambda: [o for o in alpha.observe()['originals'] if 'Not asked' in o['text']], 40)
         assert beta.key in told['text'] and 'nothing was written' in told['text'], told

@@ -163,7 +163,7 @@ def past_its_limit(hour, day):
         assert x.answer('mic:2', 300) == (3, {'state': 'not_yet', 'as': 'held'}) and x.turns() == 2
         # Nothing more is taken while the earlier one is installed.
         code, said = x.hear('mic:3', 'Third call', installed=True)
-        assert code == 1 and f'retired from {x.topic.found}: earlier.' in said['error'], said
+        assert code == 1 and f'retired (`daimon-release retire REL`) from {x.topic.found}: earlier.' in said['error'], said
         assert x.hear('mic:3', 'Third call')[1]['held']
         x.person('It is me', 'Good.')
         # What waited together is one turn, and the first has its answer.
