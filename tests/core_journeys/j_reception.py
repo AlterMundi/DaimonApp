@@ -1,0 +1,448 @@
+#!/usr/bin/env python3
+"""The door of a being for the apps of its person (`daimon-reception`), with the
+entries that take what it gives (#1787): the real programs, each as it runs, the
+reference adapter and a fake Bot API. The door is a unit of a manager of this
+test alone (tests/own_manager.py).
+
+R1. what the person writes in the app is answered in its conversation, and the
+    app reads both by the door. It is one original of the person, and says by
+    which channel it came, whose unit gave it and with which permission. The
+    same id again is nothing new; with other words it is refused.
+R2. nobody but the main process of that unit gives it: not another process of
+    the same user, nor one inside the group of the unit, nor when systemd does
+    not say which one it is. Each refusal says why, and leaves nothing.
+R3. the door ends and another one comes, as a new version does: the app goes on
+    with the same device, and what was given is given once. When another release
+    is in use it ends by itself.
+R4. a conversation that sleeps: the general one leaves the words in its journal
+    and has nothing of them, not in its core, its stream nor its turns. They are
+    answered there, and say who received them.
+R5. (only with the earlier release's programs) the earlier entry starts and
+    serves with the file that names the door, which it does not know; nothing is
+    given to it, and that is said. This release goes on after it.
+R6. beside the messages: where each one stands, for who gave it and never
+    "it did not arrive" when it is not known; a conversation that the person
+    puts away, the same with another version of the door, comes back by itself
+    with what they say there; what is wrong, until what was written is old.
+
+usage: j_reception.py <daimon-entry> <daimon-reference-adapter> <telecodex (release)> [<earlier programs>]
+(daimon-engine-flag, daimon-reception and daimon-stream are taken from beside daimon-entry)
+"""
+import hashlib
+import io
+import json
+import pathlib
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+import uuid
+import wave
+from contextlib import closing
+
+sys.path.insert(1, str(pathlib.Path(__file__).resolve().parents[1]))
+import own_manager
+
+if __name__ == '__main__':
+    own_manager.own()
+
+from harness import run
+from j_app_stream import HUMAN, Gateway, core_sql
+from j_files import BIN, THREAD, Rig, wait
+
+SECRET = 'A' * 43
+ORIGIN = 'https://h.example'
+PROGRAM = 'daimon-reception'
+
+
+def listens(root):
+    return str(root / 'entry.sock')
+
+
+def rig(g):
+    return Rig(app_stream={'store': str(g.db)}, door=listens)
+
+
+def systemctl(*args):
+    return subprocess.run(['systemctl', '--user', *args], capture_output=True, text=True, timeout=30)
+
+
+def sha(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+class Beside(Rig):
+    """Another conversation of the same being: its entry has the flag store of the first."""
+
+    def __init__(self, first, **config):
+        self.first = first
+        super().__init__(thread=THREAD + 1, flag_store=str(first.root / 'flag.sqlite'), **config)
+
+    def flag(self, *args):
+        if args[0] == 'assign':
+            super().flag(*args)  # its relay looks at the store beside it
+        return self.first.flag(*args)
+
+
+class Door:
+    """The door as its unit runs it, and a device of the person that asks it."""
+
+    def __init__(self, g, main, *others):
+        self.g, self.main, self.root = g, main, main.root / 'door'
+        self.unit = f'daimon-reception-{uuid.uuid4().hex[:8]}'
+        self.root.mkdir()
+        (self.root / 'grants').mkdir()
+        authority = sha(json.dumps(['app', ORIGIN, 'b', 'human:1', HUMAN], separators=(',', ':')))
+        grant = self.root / 'grants' / f'{sha(SECRET)}.json'
+        grant.write_text(json.dumps({'schema': 'telecodex.companion-grant/v1', 'kind': 'app', 'scope': 'interaction_only', 'label': 'A phone',
+                                     'device': 'phone', 'human': HUMAN, 'authority': authority, 'made': 1, 'expires': 1, 'csrf': SECRET}))
+        grant.chmod(0o600)
+        with closing(socket.socket()) as s:
+            s.bind(('127.0.0.1', 0))
+            self.port = s.getsockname()[1]
+        self.index = g.db.with_name('being-stream.sqlite3')
+        wait('the index', self.index.is_file)
+        sessions = [g.moved, g.other]
+        told = '\n'.join(json.dumps({'id': x.key, 'session': s, 'store': str(x.root / 'entry/core.sqlite'), 'name': x.key,
+                                     'status': x.status.removeprefix('http://')}) for x, s in zip((main, *others), sessions))
+        p = subprocess.run([str(BIN / 'daimon-stream'), 'knows', str(self.index), str(HUMAN)], input=told, capture_output=True, text=True, timeout=20)
+        assert p.returncode == 0, p.stderr
+        (self.root / 'reception-config.json').write_text(json.dumps({
+            'person': str(HUMAN), 'index': str(self.index), 'main': main.key, 'listen': f'127.0.0.1:{self.port}', 'files': str(main.root / 'flag.sqlite'),
+            'hears': {'command': ['sh', '-c', 'echo \'{"text": "Hablado [fixture:reply=Oido]"}\'', 'sh']},
+            'sounds': {'folder': str(self.root / 'sounds'), 'days': 30, 'most': 1 << 20},
+            'alerts': str(self.root / 'person.json'), 'devices': {'folder': str(self.root / 'grants'), 'origin': ORIGIN, 'binding': 'b', 'human_ref': 'human:1'}}))
+        for x in (main, *others):
+            self.names(x, general=x is main)
+
+    def names(self, x, **more):
+        (x.root / 'entry/reception.json').write_text(json.dumps({'unit': f'{self.unit}.service', **more}))
+
+    def __enter__(self):
+        self.version('first')
+        return self
+
+    def __exit__(self, *_):
+        systemctl('kill', '--kill-whom=all', '--signal=KILL', self.unit)
+        systemctl('stop', self.unit)
+
+    def version(self, name):
+        """The door, from a release of that name that `current` points to."""
+        if not (self.root / 'current').is_symlink():
+            own_manager.guard()  # before the first one: later the door itself is a unit there
+        systemctl('stop', self.unit)
+        release, current = self.root / name, self.root / 'current'
+        release.mkdir(exist_ok=True)
+        if not (release / PROGRAM).exists():
+            (release / PROGRAM).hardlink_to(BIN / PROGRAM) if (BIN / PROGRAM).stat().st_dev == release.stat().st_dev else shutil.copy2(
+                BIN / PROGRAM, release / PROGRAM)
+        new = self.root / 'next'
+        new.symlink_to(name)
+        new.replace(current)
+        p = subprocess.run(['systemd-run', '--user', f'--unit={self.unit}', '--collect', str(current / PROGRAM), 'serve', str(self.root / 'reception-config.json')],
+                           capture_output=True, text=True, timeout=30)
+        assert p.returncode == 0, p.stderr
+        wait('the door', lambda: self.ask('/v1/health', prefix='')[0] == 200)
+
+    def ask(self, path, body=None, prefix='/api/gateway/v1'):
+        headers = {'authorization': f'Companion {SECRET}', 'x-dashboard-csrf': SECRET, 'content-type': 'application/json'}
+        data = None if body is None else json.dumps(body).encode()
+        try:
+            with urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{self.port}{prefix}{path}', data, headers), timeout=40) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+        except urllib.error.URLError:
+            return 0, None
+
+    def speak(self, sound):
+        """A recording, to the general conversation."""
+        id = str(uuid.uuid4())
+        headers = {'authorization': f'Companion {SECRET}', 'x-dashboard-csrf': SECRET, 'content-type': 'audio/wav', 'x-input-id': id,
+                   'x-input-binding': self.ask('/originals')[1]['binding'], 'x-audio-sha256': hashlib.sha256(sound).hexdigest()}
+        with urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{self.port}/api/gateway/v1/voice', sound, headers), timeout=40) as r:
+            assert r.status == 200
+        return id
+
+    def give(self, text, id=None, to=None, ago=10):
+        """What the app sends, to the general conversation or to another."""
+        id = id or str(uuid.uuid4())
+        code, page = self.ask('/originals')
+        assert code == 200, page
+        body = {'binding': page['binding'], 'id': id, 'text': text, 'client': {'surface': 'daimonapp', 'device': 'phone'}, 'given_ago_ms': ago}
+        if to is not None:
+            code, topics = self.ask('/topics')
+            assert code == 200, topics
+            [body['reply']] = [t['destination'] for t in topics['sessions'] if t['id'] == to]
+        return id, *self.ask('/originals', body)
+
+    def stream(self):
+        code, page = self.ask('/stream?before=0')
+        assert code == 200, page
+        return page['items']
+
+
+def originals(x, text):
+    return [o for o in x.observe()['originals'] if o['text'].startswith(text)]
+
+
+# One that connects, gives a line and tells the answer. Its group is the one that it is given.
+GIVES = """import socket,sys,pathlib
+if sys.argv[3]: pathlib.Path(sys.argv[3]).write_text('0')
+s=socket.socket(socket.AF_UNIX); s.settimeout(30); s.connect(sys.argv[1]); s.sendall(sys.argv[2].encode()+b'\\n')
+print(s.makefile().readline())"""
+
+
+def gives(x, text, group=''):
+    said = {'submit': {'to': x.key, 'id': str(uuid.uuid4()), 'person': str(HUMAN), 'text': text, 'grant': 'none', 'given_ago_ms': 1}}
+    p = subprocess.run([sys.executable, '-c', GIVES, str(x.root / 'entry.sock'), json.dumps(said), group], capture_output=True, text=True, timeout=40)
+    assert p.returncode == 0, p.stderr
+    return json.loads(p.stdout)
+
+
+def answered(door, x, id, reply):
+    def there():
+        events = door.stream()
+        mine = [e for e in events if (e['doc'] or {}).get('event_id') == id]
+        says = [e for e in events if e['kind'] == 'reply' and reply in (e['text'] or '')]
+        done = any((e['doc'] or {}).get('phase') == 'answered' for e in mine)
+        return (mine, says) if done and says else None
+    try:
+        return wait(f'the answer {reply} by the door', there, 25)
+    except AssertionError as e:
+        had = [(i['kind'], i['source'], i['text'], i['doc']) for i in door.stream()]
+        raise AssertionError(f"{e}: the door has {had}; the core has {x.observe()['originals']}; {(x.root / 'entry.log').read_text()[-1500:]}") from e
+
+
+def from_the_app():
+    with Gateway() as g, rig(g) as x, Door(g, x) as door:
+        text = 'Hola desde la app [fixture:reply=Hola a la app]'
+        id, code, said = door.give(text)
+        assert (code, said['phase'], said['id']) == (200, 'journaled', id), said
+        mine, says = answered(door, x, id, 'Hola a la app')
+        [original] = [e for e in mine if e['kind'] == 'original']
+        assert original['text'] == text and original['doc']['role'] == 'human' and original['doc']['channel'] == 'conversation', original
+        assert original['topic'] == g.topic == says[0]['topic'], (original, says)
+        [o] = originals(x, 'Hola desde la app')
+        assert o['author'] == {'kind': 'human', 'id': str(HUMAN)}, o
+        kept = core_sql(x, "SELECT body FROM docs WHERE kind='original'")
+        [proof] = [b for (b,) in kept if text in b]
+        for part in ('"channel":"app"', f'{door.unit}.service', PROGRAM, sha(SECRET)):
+            assert part in proof.replace('\\"', '"').replace('": "', '":"'), (part, proof)
+        assert SECRET not in proof.replace(sha(SECRET), ''), proof
+        # again, and with other words
+        _, code, said = door.give(text, id)
+        assert (code, said.get('phase')) == (200, 'journaled'), said
+        _, code, said = door.give('Otra cosa', id)
+        assert (code, said['code']) == (409, 'not_submitted') and 'identity' in said['detail'], said
+        time.sleep(2)
+        assert len(originals(x, 'Hola desde la app')) == 1 and not originals(x, 'Otra cosa'), x.observe()['originals']
+        # the Topic of the person in Telegram shows what they wrote, with its client, and the answer
+        told = x.texts('Hola a la app')
+        assert told.count('Hola a la app') == 1 and len(told) == 2 and told[0].endswith(text) and told[0] != text, told
+        # a late order is none
+        _, code, said = door.give('/stop', ago=60_000)
+        assert code == 409 and 'too late' in said['detail'], said
+
+
+def only_the_door():
+    with Gateway() as g, rig(g) as x, Door(g, x) as door:
+        group = systemctl('show', door.unit, '-p', 'ControlGroup', '--value').stdout.strip()
+        inside = f'/sys/fs/cgroup{group}/cgroup.procs'
+        assert pathlib.Path(inside).exists(), inside
+        for where in ('', inside):
+            answer = gives(x, 'I am not the door', where)
+            assert 'does not come from the door' in answer.get('refused', ''), answer
+        # systemd does not say it
+        (x.root / 'bin').mkdir(exist_ok=True)
+        fake = x.root / 'bin/systemctl'
+        fake.write_text('#!/bin/sh\necho "no manager" >&2\nexit 1\n')
+        fake.chmod(0o755)
+        _, code, said = door.give('Nobody knows who gives this')
+        assert code == 409 and said['reason'], said
+        fake.unlink()
+        # one that names no door takes nothing
+        (x.root / 'entry/reception.json').rename(x.root / 'away.json')
+        _, code, said = door.give('There is no door')
+        assert code == 409 and 'no door for apps' in said['detail'], said
+        (x.root / 'away.json').rename(x.root / 'entry/reception.json')
+        id, code, said = door.give('The door [fixture:reply=Abierta]')
+        assert code == 200, said
+        answered(door, x, id, 'Abierta')
+        assert [o['text'] for o in x.observe()['originals']] == ['The door [fixture:reply=Abierta]'], x.observe()['originals']
+
+
+def another_version():
+    with Gateway() as g, rig(g) as x, Door(g, x) as door:
+        main = systemctl('show', door.unit, '-p', 'MainPID', '--value').stdout.strip()
+        id, code, _ = door.give('One [fixture:reply=Uno]')
+        assert code == 200
+        answered(door, x, id, 'Uno')
+        for n, (version, reply) in enumerate((('second', 'Dos'), ('first', 'Tres')), 2):
+            door.version(version)
+            now = systemctl('show', door.unit, '-p', 'MainPID', '--value').stdout.strip()
+            assert now != main, now
+            main = now
+            _, code, _ = door.give('One [fixture:reply=Uno]', id)
+            assert code == 200
+            other, code, _ = door.give(f'Number {n} [fixture:reply={reply}]')
+            assert code == 200
+            answered(door, x, other, reply)
+        # killed, and nobody is there
+        systemctl('stop', door.unit)
+        assert door.ask('/stream?before=0')[0] == 0
+        door.version('first')
+        assert len(originals(x, 'One')) == 1 and len(x.observe()['originals']) == 3
+        # the entry ends in between, and is not taken for another
+        x.entry.kill()
+        x.entry.wait(10)
+        lost, code, said = door.give('Is somebody there? [fixture:reply=Cuatro]')
+        assert code == 409 and 'nobody is there' in said['detail'], said
+        x.start()
+        _, code, _ = door.give('Is somebody there? [fixture:reply=Cuatro]', lost)
+        assert code == 200
+        answered(door, x, lost, 'Cuatro')
+        # another release is in use: it ends by itself, for its unit to start that one
+        (door.root / 'third').mkdir()
+        shutil.copy2(BIN / PROGRAM, door.root / 'third' / PROGRAM)
+        (door.root / 'next').symlink_to('third')
+        (door.root / 'next').replace(door.root / 'current')
+        wait('the door of the release before ends', lambda: door.ask('/v1/health', prefix='')[0] == 0)
+
+
+def asleep():
+    with Gateway() as g, rig(g) as x, Beside(x, app_stream={'store': str(g.db)}, door=listens) as y, Door(g, x, y) as door:
+        other = g.topics[g.other]
+        id, code, said = door.give('Awake [fixture:reply=Despierta]', to=other)
+        assert code == 200, said
+        answered(door, y, id, 'Despierta')
+        y.entry.kill()
+        y.entry.wait(10)
+        word = 'palabras-de-la-que-duerme'
+        id, code, said = door.give(f'{word} [fixture:reply=Buen dia]', to=other)
+        assert (code, said.get('phase')) == (200, 'journaled'), said
+        _, code, _ = door.give(f'{word} [fixture:reply=Buen dia]', id, to=other)
+        assert code == 200
+        # the general one goes on, and has nothing of it
+        mine, code, _ = door.give('Mine [fixture:reply=Lo mio]')
+        assert code == 200
+        answered(door, x, mine, 'Lo mio')
+        assert word not in json.dumps(x.observe()), 'the general conversation has words of another'
+        kept = [row for (table,) in core_sql(x, "SELECT name FROM sqlite_schema WHERE type='table'") for row in core_sql(x, f'SELECT * FROM "{table}"')]
+        assert word not in str(kept), 'the core of the general conversation has words of another'
+        assert not [e for e in door.stream() if word in (e['text'] or '')]
+        y.start()
+        mine, _ = answered(door, y, id, 'Buen dia')
+        assert {e['topic'] for e in mine} == {other}, mine
+        [o] = originals(y, word)
+        [proof] = [b for (b,) in core_sql(y, "SELECT body FROM docs WHERE kind='original'") if word in b]
+        assert x.key in proof, proof
+        assert len(x.observe()['originals']) == 1 and not x.texts('Buen dia')
+
+
+def beside_the_messages():
+    with Gateway() as g, rig(g) as x, Beside(x, app_stream={'store': str(g.db)}, door=listens) as y, Door(g, x, y) as door:
+        other = g.topics[g.other]
+        text = 'Awake [fixture:reply=Despierta]'
+        id, code, said = door.give(text, to=other)
+        assert code == 200, said
+        answered(door, y, id, 'Despierta')
+        code, here = door.ask(f'/originals/{id}')
+        assert (code, here['id'], here['conversation'], here['topic'], here['sha256']) == (200, id, y.key, other, sha(text)), here
+        assert here['turn']['state'] == 'completed', here
+        code, said = door.ask(f'/originals/{uuid.uuid4()}')
+        assert (code, said['code']) == (404, 'original_unknown'), said
+        # without its journal it is not known, and not said to be lost
+        store, hidden = x.root / 'flag.sqlite', x.root / 'flag.hidden'
+        store.rename(hidden)
+        code, said = door.ask(f'/originals/{id}')
+        hidden.rename(store)
+        assert code == 503 and 'code' not in said, said
+
+        # what was said aloud is there as words, and its sound is kept for some time
+        with io.BytesIO() as out:
+            with wave.open(out, 'wb') as to:
+                to.setparams((1, 2, 16000, 0, 'NONE', None))
+                to.writeframes(b'\x00\x20\x00\xe0' * 8000)
+            sound = out.getvalue()
+        said_id = door.speak(sound)
+        answered(door, x, said_id, 'Oido')
+        [receipt] = wait('the receipt of the recording', lambda: list((door.root / 'sounds').glob('*.json')))
+        kept = json.loads(receipt.read_text())
+        assert kept['source'] == {'id': said_id, 'conversation': x.key}, kept
+        assert (door.root / 'sounds' / kept['audio_sha256']).read_bytes() == sound
+
+        # put away, and brought back
+        def lists():
+            both = door.ask('/topics'), door.ask('/topics?archived=true')
+            assert [code for code, _ in both] == [200, 200], both
+            return [{t['id'] for t in page['sessions']} for _, page in both]
+        to = [t for t in door.ask('/topics')[1]['sessions'] if t['id'] == other][0]['destination']
+        assert lists() == [{g.topic, other}, set()], lists()
+        assert door.ask(f'/topics/{g.topic}/archive', {'archived': True})[0] == 409
+        assert door.ask(f'/topics/{other}/archive', {'archived': True}) == (200, {'archived': True})
+        assert lists() == [{g.topic}, {other}], lists()
+        door.version('second')
+        assert lists() == [{g.topic}, {other}], lists()
+        # what the person says there brings it back, also with where it was known from before
+        late = {'binding': door.ask('/originals')[1]['binding'], 'id': str(uuid.uuid4()), 'text': 'Late [fixture:reply=Tarde]', 'reply': to}
+        code, said = door.ask('/originals', late)
+        assert code == 200, said
+        answered(door, y, late['id'], 'Tarde')
+        wait('it is in the list again', lambda: lists() == [{g.topic, other}, set()])
+        # and so does what they say by another way
+        assert door.ask(f'/topics/{other}/archive', {'archived': True}) == (200, {'archived': True})
+        assert lists() == [{g.topic}, {other}], lists()
+        y.say('From Telegram [fixture:reply=Sigue]')
+        wait('it is in the list again', lambda: lists() == [{g.topic, other}, set()])
+
+        # what is wrong
+        path, now = door.root / 'person.json', time.time()
+        assert door.ask('/alerts')[1]['state'] == 'unknown'
+        one = {'id': 'a' * 32, 'since': 1, 'needs_you': True, 'title': 'La voz', 'meaning': 'No lee', 'next': 'Nadie'}
+        for until, state, count in ((now + 300, 'known', 1), (now - 1, 'unknown', 0)):
+            path.write_text(json.dumps({'observed_at': now, 'valid_until': until, 'language': 'es', 'alerts': {'es': [one]}}))
+            code, said = door.ask('/alerts?language=es-AR')
+            assert (code, said['state'], len(said['alerts'])) == (200, state, count), said
+
+
+def with_the_earlier():
+    earlier = pathlib.Path(sys.argv[4]) / 'daimon-entry'
+    with Gateway() as g, rig(g) as x, Door(g, x) as door:
+        id, code, _ = door.give('Before [fixture:reply=Antes]')
+        assert code == 200
+        answered(door, x, id, 'Antes')
+        x.entry.kill()
+        x.entry.wait(10)
+        # it does not know what was put away, and goes on beside it
+        with sqlite3.connect(x.root / 'flag.sqlite') as flag:
+            flag.execute("INSERT INTO put_away VALUES('1:2',1,1,'phone')")
+        x.start(earlier)
+        x.say('With the earlier [fixture:reply=Con la anterior]')
+        wait('the earlier one answers', lambda: x.texts('Con la anterior'))
+        lost, code, said = door.give('Given to the earlier [fixture:reply=Despues]')
+        assert code in (409, 503), said
+        assert not originals(x, 'Given to the earlier')
+        x.entry.kill()
+        x.entry.wait(10)
+        x.start()
+        _, code, _ = door.give('Given to the earlier [fixture:reply=Despues]', lost)
+        assert code == 200
+        answered(door, x, lost, 'Despues')
+        _, code, _ = door.give('Before [fixture:reply=Antes]', id)
+        assert code == 200
+        time.sleep(1)
+        assert [o['text'].split(' [')[0] for o in x.observe()['originals']] == ['Before', 'With the earlier', 'Given to the earlier'], x.observe()['originals']
+
+
+if __name__ == '__main__':
+    run([('R5 the earlier release serves beside the file that names the door, and this one goes on', with_the_earlier)] if len(sys.argv) > 4 else [
+        ('R1 what the person writes in the app is answered, once, and says how it came', from_the_app),
+        ('R2 only the main process of the unit of the door gives it', only_the_door),
+        ('R3 another version of the door, and back: the same device, and nothing twice', another_version),
+        ('R4 a conversation that sleeps gets its words, and the general one has none of them', asleep),
+        ('R6 where a message stands, a conversation that is put away, and what is wrong', beside_the_messages)])

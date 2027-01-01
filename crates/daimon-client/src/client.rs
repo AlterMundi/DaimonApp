@@ -236,6 +236,30 @@ impl Client {
         answered(request).await.map_err(unread)
     }
 
+    /// The same, of those that the person put away.
+    pub async fn archived(&self) -> Result<v1::Conversations, Error> {
+        let request = self
+            .to(Method::GET, format!("{}/topics", self.base))
+            .query(&[("archived", "true")])
+            .timeout(LIST_DEADLINE);
+        answered(request).await.map_err(unread)
+    }
+
+    /// `topic.archive`: puts a conversation away, or brings it back. Asked again,
+    /// it is the same.
+    pub async fn archive(&self, topic: &v1::Topic, archived: bool) -> Result<(), Error> {
+        let said = v1::Archived { archived };
+        let request = self
+            .act(&format!("/topics/{}/archive", topic.0))
+            .json(&said);
+        let now: v1::Archived = answered(request).await.map_err(unread)?;
+        if now == said {
+            Ok(())
+        } else {
+            Err(Error::Unavailable("it is not as it was asked".into()))
+        }
+    }
+
     /// `alert.list`: what is wrong now that concerns the person, in the words of `language`.
     pub async fn alerts(&self, language: &str) -> Result<v1::Alerts, Error> {
         self.read("/alerts", &[("language", language.to_owned())])
