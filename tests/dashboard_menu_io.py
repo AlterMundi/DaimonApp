@@ -35,6 +35,10 @@ class MenuTests(unittest.TestCase):
         self.assertEqual(attention_projection(v)['count'], 0)
         self.assertEqual(attention(dict(view(), state='unavailable')), 'unknown')
         self.assertEqual(attention(dict(view(), truncated=True)), 'unknown')
+        # What is known to be wrong is said, however the observer is; only without any is it not known.
+        for state in ('degraded', 'unobserved'):
+            self.assertEqual(attention(dict(view('warning'), observer_state=state)), 'warning')
+            self.assertEqual(attention(dict(view(), observer_state=state)), 'unknown')
 
     def test_menu_target_preservation_throttle_rollback_and_external_change(self):
         with tempfile.TemporaryDirectory() as tmp:

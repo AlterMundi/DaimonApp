@@ -337,9 +337,13 @@ const hung = (options) => new Promise((resolve, reject) => {
   incident.person_alert = forPerson.id;
   const operations = {state:"available",observer_state:"unobserved",incidents:[incident],csrf:"alerts-csrf",
     person:{state:"known",alerts:[forPerson]},attention:{symbol:"🔴"}};
+  const answers = (value) => () => Promise.resolve({ok:true,json:async () => value});
+  const acknowledged = {...operations,attention:{symbol:""},person:{state:"known",alerts:[]},
+    incidents:[{...incident,acknowledgments:[{request_id:"one"}],person_alert:null}]};
+  let answer = answers(operations);
   const independent = boot((route) => route === "api/session" ? ok()
     : route === "api/alerts/acknowledge" ? Promise.resolve({ok:true,json:async () => ({request_id:"one"})})
-    : unavailable(), () => Promise.resolve({ok:true,json:async () => operations}));
+    : unavailable(), () => answer());
   await settle();
   assert.equal(independent.nodes.get("#overview").textContent,"State unavailable");
   assert.equal(independent.nodes.get("#operations").hidden,false);
@@ -374,6 +378,7 @@ const hung = (options) => new Promise((resolve, reject) => {
   vm.runInContext('alerts('+JSON.stringify(operations)+')',independent.context);
   assert.equal(article.dataset.acknowledgment,"unacknowledged");
   const acknowledge = activeArticle().children.at(-1);
+  answer = answers(acknowledged);
   await acknowledge.handlers.click();
   assert.equal(acknowledge.textContent,"Acknowledged");
   assert.equal(independent.nodes.get("#operations").dataset.attention,"false");
@@ -384,6 +389,22 @@ const hung = (options) => new Promise((resolve, reject) => {
   assert.equal(independent.nodes.get("#operations").dataset.attention,"false");
   vm.runInContext('alerts('+JSON.stringify({...operations,attention:{symbol:"⚪"},person:{state:"unknown",alerts:[]}})+')',independent.context);
   assert.equal(independent.nodes.get("#operations-summary").textContent,"⚪ Alerts · not known now");
+  // What came while it was being acknowledged is newer: an older answer never takes its place.
+  const other = {...operations,attention:{symbol:"🟠"},person:{state:"known",alerts:[{...forPerson,id:"c".repeat(32),title:"Another one."}]}};
+  vm.runInContext('alerts('+JSON.stringify(operations)+')',independent.context);
+  let finishOlder; answer = () => new Promise((resolve) => { finishOlder = resolve; });
+  const older = activeArticle().children.at(-1).handlers.click(); await settle();
+  answer = answers(other); await vm.runInContext("sessionAlerts()",independent.context);
+  finishOlder({ok:true,json:async () => acknowledged}); await older;
+  assert.equal(independent.nodes.get("#operations-summary").textContent,"🟠 Alerts · 1 for you");
+  assert(texts(independent.nodes.get("#incidents")).includes("Another one."));
+  // What cannot be read is not known: nothing of before stays as if it were now.
+  answer = () => Promise.resolve({ok:false,status:503,json:async () => ({})});
+  await vm.runInContext("sessionAlerts()",independent.context);
+  assert.equal(independent.nodes.get("#operations-summary").textContent,"⚪ Alerts · not known now");
+  assert.equal(independent.nodes.get("#operations").dataset.attention,"false");
+  assert(!texts(independent.nodes.get("#incidents")).includes("Another one."));
+  answer = answers(acknowledged);
   const sent = independent.requests.find((r) => r.route === "api/alerts/acknowledge");
   assert.equal(sent.options.headers["X-Dashboard-CSRF"],"alerts-csrf");
   const original = JSON.parse(sent.options.body).request_id;

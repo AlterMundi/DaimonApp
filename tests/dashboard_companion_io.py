@@ -461,7 +461,8 @@ class Companion(unittest.TestCase):
                                    'processing_state':'open','summary':'Safe operational summary'},
                      'acknowledgments':[],'person_alert':'a'*32}], 'resolved_incidents':[],'person':self.for_person()}
             def for_person(self,language=None):
-                return {'schema':'daimon.gateway-alerts/v1','state':'known','observed_at':1.0,'alerts':[]}
+                return {'schema':'daimon.gateway-alerts/v1','state':'known','observed_at':1.0,'alerts':[
+                    {'id':'a'*32,'since':1,'needs_you':True,'title':'A service has a problem.','meaning':'A task waits.','next':'Renew it.'}]}
         alerts=Alerts()
         self.config['shared_auth']={'enabled':True,'home_origin':'https://home.example.test'}
         self.config['additional_origins']=['https://home.example.test']
@@ -484,7 +485,7 @@ class Companion(unittest.TestCase):
             self.assertEqual(response.json()['attention']['count'],1)
             self.assertIs(response.json()['read_only'],True)
             self.assertNotIn('Safe operational summary',response.text,'The record of a producer is not of the conversation')
-            self.assertEqual(self.client.get('/api/gateway/v1/alerts',headers=headers).json()['alerts'],[])
+            self.assertEqual(self.client.get('/api/gateway/v1/alerts',headers=headers).json(),response.json()['person'])
             for path in ('/api/alerts','/api/state','/api/traffic'):
                 self.assertEqual(self.client.get(path,headers=headers).status_code,403,path)
             self.assertEqual(self.client.post('/api/alerts/acknowledge',json={},headers=headers).status_code,403)

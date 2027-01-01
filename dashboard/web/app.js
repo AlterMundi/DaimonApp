@@ -485,14 +485,11 @@ function alerts(data) {
         const requestId = acknowledgmentRequests.get(requestKey); button.disabled = true;
         const modeGeneration = conversationAlertsGeneration;
         try {
-          const acknowledgment = await api("alerts/acknowledge", {producer_id:p.producer_id, incident_id:p.incident_id, request_id:requestId});
+          await api("alerts/acknowledge", {producer_id:p.producer_id, incident_id:p.incident_id, request_id:requestId});
           if (conversationMode || modeGeneration !== conversationAlertsGeneration) return;
           button.textContent = "Acknowledged";
-          // Reflect confirmed acceptance immediately; polling supplies durable state.
-          const accepted = (items) => (items || []).map((i) => i === incident
-            ? {...i, acknowledgments:[acknowledgment]} : i);
-          alerts({...data, incidents:accepted(data.incidents), attention:undefined,
-            person:{...person, alerts:mine.filter((a) => a.id !== incident.person_alert)}});
+          // The receiver already counts it. What is here may be older than what came meanwhile.
+          await sessionAlerts();
         } catch (e) {
           if (conversationMode || modeGeneration !== conversationAlertsGeneration) return;
           $("#alerts-state").textContent = e.message; button.disabled = false;
@@ -507,6 +504,23 @@ function alerts(data) {
   const uncertain = (data.local_deliveries || []).filter((d) =>
     ["uncertain", "failed"].includes(d.outcome) || d.state === "claim_unconfirmed").length;
   if (uncertain) target.append(el("p", `${uncertain} recent delivery attempt(s) failed or unconfirmed. No automatic resend.`, "note"));
+}
+// What was wrong and cannot be read now is not known: no card, number or symbol of before stays.
+const unknownAlerts = (before) => ({...before, state:"unavailable", person:{state:"unknown", alerts:[]},
+  attention:{symbol:"⚪"}});
+let alertsAsked = 0, lastAlerts;
+/** The alerts of Sessions. Only the last one that was asked for is shown, whichever comes first. */
+function sessionAlerts() {
+  const asked = ++alertsAsked;
+  const current = () => asked === alertsAsked && !conversationMode;
+  return api("alerts").then((data) => {
+    if (!current()) return;
+    csrf = data.csrf; lastAlerts = data;
+    alerts(data);
+  }).catch(() => {
+    if (!current()) return;
+    alerts(unknownAlerts(lastAlerts));
+  });
 }
 function closeConversationAlerts() {
   const section=$("#operations");section.open=false;
@@ -542,7 +556,7 @@ async function refreshConversationAlerts() {
     // A failed optional read does not stop speech or lose the conversation draft.
     const button=$("#conversation-alerts-toggle");button.hidden=false;button.dataset.level="unknown";button.textContent="⚪";
     button.title="Alerts unavailable";button.setAttribute("aria-label","Open alerts · unavailable");
-    alerts({...lastConversationAlerts,state:"unavailable",person:{state:"unknown",alerts:[]},read_only:true});
+    alerts({...unknownAlerts(lastConversationAlerts),read_only:true});
     $("#conversation-alerts-close").hidden=false;
   }).finally(()=>{
     if(conversationAlertsRead!==operation)return;
@@ -637,15 +651,7 @@ async function refresh(force = false, readAlerts = true) {
   if (!snapshot) $("#overview").textContent = "Reading native state…";
   else if (isStale()) offerStop();
   // This request remains independent of native Codex availability.
-  const operations = api("alerts").then((data) => {
-    csrf = data.csrf;
-    alerts(data);
-  }).catch(() => {
-    $("#operations").hidden = false;
-    $("#operations-summary").textContent = "Operational alerts · unavailable";
-    $("#alerts-state").textContent = "Alert observation unavailable. Processing and delivery cannot be confirmed.";
-    for (const button of document.querySelectorAll("#incidents button")) button.disabled = true;
-  });
+  const operations = sessionAlerts();
   const trafficRead = api("traffic").then(traffic).catch(() => traffic({state:"unavailable"}));
   try {
     snapshot = await api("state");

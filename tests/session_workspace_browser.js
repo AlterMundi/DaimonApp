@@ -151,7 +151,9 @@ const server=http.createServer(async(req,res)=>{
   if(route==='interaction/part')return json({text:sources.find(v=>v.id===url.searchParams.get('source'))?.preview||'Synthetic text',next_offset:null});
   if(route==='interaction/audio')return json({detail:'Synthetic read-aloud unavailable; no provider called'},503);
   if(route==='interaction/sonic')return json({configured:false,connected:true,sources:[]});
-  if(route==='interaction/alerts')return json({state:'available',producers:[],incidents:[],csrf:'fixture-csrf'});
+  if(route==='interaction/alerts')return json({state:'available',observer_state:'healthy',incidents:[],csrf:'fixture-csrf',read_only:true,
+    attention:{schema:'telecodex.alert-attention/v1',level:'error',symbol:'🔴',count:1,observed_at:1,summaries:[]},
+    person:{schema:'daimon.gateway-alerts/v1',state:'known',observed_at:1,alerts:[{id:'a'.repeat(32),since:1792000000,needs_you:true,title:'A service has a problem.',meaning:'A task waits.',next:'Renew it when you can.'}]}});
   if(route==='interaction/events'){res.writeHead(200,{'content-type':'text/event-stream'});res.write(': synthetic fixture\n\n');return;}
   if(route.startsWith('interaction/inputs/')||route.startsWith('gateway/v1/originals/'))return json({schema:'telecodex.conversation-trace/v1',routes:[],text:'Exact synthetic input',read_only:true});
   return json({...base(),schema:route==='interaction/telegram-inputs'?'telecodex.telegram-input-list/v1':undefined});
@@ -597,6 +599,7 @@ server.on('connection',socket=>{sockets.add(socket);socket.on('close',()=>socket
     await page.getByRole('button',{name:/^Open alerts/}).click();
     const alerts=await page.locator('#operations').boundingBox();
     assert(alerts&&alerts.x>=0&&alerts.x+alerts.width<=width&&alerts.y+alerts.height<=height,'Alerts panel fits the phone');
+    assert(await page.locator('#incidents').getByText('Renew it when you can.').isVisible(),'What concerns the person is read there');
     await page.screenshot({path:path.join(output,'hud-alerts.png')});await page.locator('#conversation-alerts-close').click();
    }
    layouts.push({width,height});

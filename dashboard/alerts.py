@@ -365,6 +365,8 @@ class Receiver:
         self.listeners = set()
         self.person_listeners = set()  # Devices: only what concerns the person, and only when it changed.
         self.person_told = None
+        self.person_read = set()  # What devices were answered since the last time they were woken.
+        self.accepted = {}  # Acknowledged here, until a look at the service brings it.
         self.view = {'state': 'checking', 'observed_at': None, 'incidents': [], 'observers': [],
                      'observer_state': 'unobserved', 'truncated': False, 'delivery_enabled': self.deliver}
 
@@ -392,10 +394,11 @@ class Receiver:
 
     def snapshot(self):
         with self.lock:
-            result = json.loads(json.dumps(self.view))
+            view = self.view
+        result = json.loads(json.dumps(view))
         if result['observed_at'] is not None and time.time() - result['observed_at'] > max(30, self.interval * 2):
             result['state'] = 'stale'
-        result['person'] = self.for_person()
+        result['person'] = self.person_of(view)  # Of this same look, as all that is derived from it.
         told = {row['id'] for row in result['person']['alerts']}
         for row in result['incidents']:
             row['person_alert'] = name if (name := self.person_id(row['projection'])) in told else None
@@ -428,7 +431,7 @@ class Receiver:
         return unsubscribe
 
     def subscribe_person(self, listener):
-        """As `subscribe`, for a device: it is woken only when `for_person` says something else."""
+        """As `subscribe`, for a device: it is woken only when what it may have read is not so any more."""
         with self.lock:
             self.person_listeners.add(listener)
         def unsubscribe():
@@ -437,12 +440,13 @@ class Receiver:
         return unsubscribe
 
     def notify_views(self):
-        told = {key: value for key, value in self.for_person().items() if key != 'observed_at'}
         with self.lock:
+            told = self.person_mark(self.view)
             listeners = tuple(self.listeners)
-            if told != self.person_told:
-                self.person_told = told
+            # Also what was answered in between: a look that failed after it, or one that was old by then.
+            if self.person_read | {self.person_told} != {told}:
                 listeners += tuple(self.person_listeners)
+            self.person_told, self.person_read = told, set()
         for listener in listeners:
             try:
                 listener()
@@ -481,7 +485,7 @@ class Receiver:
                         if any(r['freshness'] != 'fresh' or r['source_state'] != 'healthy' for r in observers)
                         else 'healthy')}
             with self.lock:
-                self.view = view
+                self.view = {**view, 'incidents': self.with_accepted(incidents)}
             try:
                 self.report_to_daimon(incidents, truncated, daimon_only)
             except (OSError, ValueError):
@@ -506,7 +510,8 @@ class Receiver:
                     self.sender.verify()
                 deliveries, _ = self.client.collection('/v1/deliveries', 'DeliveryPage',
                     adapter_id=self.adapter, state='pending')
-                handled, now, failed, self.contract_error = 0, time.time(), None, None
+                # The same moment for what is sent here and for what the person's app shows of this look.
+                handled, now, failed, self.contract_error = 0, view['observed_at'], None, None
                 open_keys = {(r['projection']['producer_id'], r['projection']['incident_id']): r['projection']
                              for r in incidents}
                 for delivery in deliveries:
@@ -628,11 +633,13 @@ class Receiver:
         """Told only because what the daimon hears of incidents by is broken."""
         return self.notices.channel(projection) and projection['severity'] not in self.notices.human_severities
 
+    def grace_of(self, projection):
+        """What repairs itself within it is not told; a broken channel of the daimon's gets longer for it."""
+        return max(self.grace, self.channel_grace) if self.by_channel(projection) else self.grace
+
     def concerns_human(self, projection, opened, now):
         """send, wait or daimon_handles: the one rule of what reaches the person, in Telegram and in their app."""
-        # What repairs itself within the bound is not told; a broken channel of the daimon's gets longer for it.
-        grace = max(self.grace, self.channel_grace) if self.by_channel(projection) else self.grace
-        if projection['processing_state'] == 'open' and now - opened < grace:
+        if projection['processing_state'] == 'open' and now - opened < self.grace_of(projection):
             return 'wait'
         return 'send' if self.notices.notify_human(projection) else 'daimon_handles'
 
@@ -643,26 +650,40 @@ class Receiver:
         nothing is then said to be wrong, nor to be well."""
         with self.lock:
             view = self.view
-        now, notices, told, channel = time.time(), self.notices.in_language(language), [], False
-        known = view['state'] == 'available' and now - view['observed_at'] <= max(30, self.interval * 2)
-        for row in sorted(view['incidents'], key=self.opened) if known else ():
-            since, projection = self.opened(row), row['projection']
-            if self.concerns_human(projection, since, now) != 'send':
+            self.person_read.add(self.person_mark(view))
+        return self.person_of(view, language)
+
+    def personal(self, view):
+        """Whether it is known, and what of this look concerns the person, the oldest first. Only how old
+        the look is changes without another look: the rest is as of its moment."""
+        at, told, channel = view['observed_at'], [], False
+        known = view['state'] == 'available' and time.time() - at <= max(30, self.interval * 2)
+        rows = [(self.opened(row), row) for row in view['incidents']] if known else []
+        # In the order in which each one is told: one stall is told once, by the one that is told first.
+        # A notice of the same channel that is told by itself, for how severe it is, counts as that one.
+        for since, row in sorted(rows, key=lambda r: r[0] + self.grace_of(r[1]['projection'])):
+            projection = row['projection']
+            if self.concerns_human(projection, since, at) != 'send':
                 continue
-            seen = bool(row['acknowledgments'])
-            if self.by_channel(projection):
-                if channel:
-                    continue  # One stall is told once: by the one that began first.
-                channel = True
-            if seen:
-                continue
-            told.append({'id': self.person_id(projection), 'since': since,
-                         'needs_you': notices.owner(projection) == 'human', **notices.told(projection)})
+            held = channel and self.by_channel(projection)
+            channel = channel or bool(self.notices.channel(projection))
+            if not held and not row['acknowledgments']:
+                told.append((since, projection))
         # An open list that was cut may hold one of the person's: none found is not none.
-        if known and view['truncated'] and not told:
-            known = False
+        return known and not (view['truncated'] and not told), sorted(told, key=lambda t: t[0])
+
+    def person_of(self, view, language=None):
+        known, told = self.personal(view)
+        notices = self.notices.in_language(language)
         return {'schema': 'daimon.gateway-alerts/v1', 'state': 'known' if known else 'unknown',
-                'observed_at': view['observed_at'], 'alerts': told}
+                'observed_at': view['observed_at'],
+                'alerts': [{'id': self.person_id(p), 'since': since, 'needs_you': notices.owner(p) == 'human',
+                            **notices.told(p)} for since, p in told]}
+
+    def person_mark(self, view):
+        """The same while the person is told the same, in whatever language."""
+        answer = self.person_of(view)
+        return json.dumps([answer['state'], answer['alerts']], sort_keys=True)
 
     def person_id(self, projection):
         """The same each time for the same incident, without a meaning."""
@@ -788,7 +809,26 @@ class Receiver:
         if value['receiving_scope'] != self.scope or value['producer_id'] != producer or value['incident_id'] != incident:
             raise AlertsUnavailable('incident_binding_mismatch')
         self.authorized()
-        return self.client.call('PUT', route + '/acknowledgments/' + identifier(request_id), 'Acknowledgment', {})
+        receipt = self.client.call('PUT', route + '/acknowledgments/' + identifier(request_id), 'Acknowledgment', {})
+        # It counts at once, wherever it is shown, and not from the next look at the service.
+        with self.lock:
+            self.accepted[producer, incident] = (value['revision'], receipt)
+            self.view = {**self.view, 'incidents': self.with_accepted(self.view['incidents'])}
+        self.notify_views()
+        return receipt
+
+    def with_accepted(self, incidents):
+        """These, with what was acknowledged here and a look that began before it does not bring yet."""
+        rows, still = [], {}
+        for row in incidents:
+            projection = row['projection']
+            key = projection['producer_id'], projection['incident_id']
+            revision, receipt = self.accepted.get(key, (None, None))
+            if receipt is not None and not row['acknowledgments'] and projection['revision'] == revision:
+                row, still[key] = {**row, 'acknowledgments': [receipt]}, (revision, receipt)
+            rows.append(row)
+        self.accepted = still
+        return rows
 
 
 def main():

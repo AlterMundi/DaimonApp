@@ -18,11 +18,12 @@ def attention(view):
     ranks = {'info': 1, 'warning': 2, 'error': 3, 'critical': 3}
     pending = [row['projection'] for row in view.get('incidents', []) if row.get('person_alert')]
     rank = max((ranks.get(p['severity'], 0) for p in pending), default=0)
-    if rank >= 3:
-        return 'error'
+    # What is known to be wrong is said first; whether the observer is well is for when nothing is.
+    if rank:
+        return {1:'info', 2:'warning', 3:'error'}[rank]
     if view.get('state') != 'available' or view.get('observer_state') != 'healthy' or view.get('truncated'):
         return 'unknown'
-    return {0:'clear', 1:'info', 2:'warning'}[rank]
+    return 'clear'
 
 
 def attention_projection(view, notices=None):
