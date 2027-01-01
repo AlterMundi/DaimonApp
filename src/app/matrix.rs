@@ -10,9 +10,11 @@ use serde_json::{Value, json};
 pub(super) mod commission;
 mod foreground;
 mod members;
+mod old_turn;
 mod publication;
-pub(super) use foreground::{authenticate_foreground_body, foreground_turn_body};
+pub(super) use foreground::authenticate_foreground_body;
 pub(super) use members::historical_name;
+pub(super) use old_turn::foreground_turn_body;
 
 pub(super) async fn capabilities(
     shared: &AppShared,
@@ -221,7 +223,7 @@ pub(super) async fn tool(
                 _=app.shared.shutdown.cancelled()=>bail!("Inbox read shutdown; retained cursor unchanged"),
                 result=read_inbox(app,human,key,&source)=>result?,
             };
-            super::observer::tool_owner(&app.shared, key, human, native)?;
+            super::support::tool_owner(&app.shared, key, human, native)?;
             anyhow::ensure!(
                 !closed.is_cancelled(),
                 "Inbox closed before canonical retention"
@@ -288,7 +290,7 @@ pub(super) async fn tool(
                 };
                 // The SDK wait must not let a retired native execution finish
                 // its read after the integrating entry changes owner.
-                super::observer::tool_owner(&app.shared, key, human, native)?;
+                super::support::tool_owner(&app.shared, key, human, native)?;
                 if closed.is_cancelled() {
                     bail!("Selected Matrix inspection closed before canonical retention");
                 }
@@ -549,7 +551,7 @@ pub(super) async fn submit_claude_original(
         return Ok(());
     }
     let worker =
-        foreground::run_selected(app, cfg, ForegroundEngine::Claude, selected, Some(input)).await?;
+        old_turn::run_selected(app, cfg, ForegroundEngine::Claude, selected, Some(input)).await?;
     if worker["phase"] != "delivered" || worker["thread_id"] != selection.thread_id {
         return Ok(());
     }
@@ -944,7 +946,7 @@ async fn host_command_mode(
         .kill_on_drop(true);
     let mut child = command.spawn().context(InboxFailure::AdapterUnavailable)?;
     let group =
-        super::foreground::OwnedProcessGroup(child.id().context("Missing Matrix host process")?);
+        super::support::OwnedProcessGroup(child.id().context("Missing Matrix host process")?);
     let mut stdin = child.stdin.take().context("Missing Matrix host input")?;
     let mut stdout = child
         .stdout

@@ -537,7 +537,7 @@ const OPENING_SAID_MS: u64 = 10 * 60 * 1_000;
 /// of their conversations. It names none. `engine`: the old engine serves, and
 /// could not go on here.
 pub(super) fn stays_text(shared: &AppShared, stop: bool, engine: bool) -> &'static str {
-    match (super::silence::spanish(shared), stop, engine) {
+    match (super::support::spanish(shared), stop, engine) {
         (true, _, true) => {
             "Tu mensaje quedó guardado, pero esta conversación no pudo seguir: su sesión anterior no está disponible. No es seguro que se pueda recuperar. Lo que se habló acá se puede seguir leyendo. Para seguir ahora, escribí en otra de tus conversaciones."
         }
@@ -628,7 +628,7 @@ pub(super) fn asleep_text(
 ) -> Option<&'static str> {
     let shared = &app.shared;
     let flag = &shared.engine_flag;
-    let spanish = super::silence::spanish(shared);
+    let spanish = super::support::spanish(shared);
     let theirs = k.thread_id > 0
         && shared
             .config
@@ -740,7 +740,7 @@ fn tells_in_app(app: &App, k: SessionKey, human: i64, client: &str) -> Result<bo
 /// to withdraw it: something holds it for now, or (`known` false) something that
 /// its delivery needs could not be read yet.
 pub(super) fn say_waits(app: &App, k: SessionKey, client: &str, at: SessionKey, known: bool) {
-    let text = match (super::silence::spanish(&app.shared), known) {
+    let text = match (super::support::spanish(&app.shared), known) {
         (true, true) => {
             "Tu mensaje está guardado y espera: esta conversación está frenada por ahora. Sale solo cuando se libere. No hace falta reenviarlo. Si ya no querés que salga, escribí /cancel acá."
         }
@@ -784,7 +784,7 @@ pub(super) fn withdraw_waiting(
         .shared
         .store
         .conversation_choices_withdrawn(human, only)?;
-    let spanish = super::silence::spanish(&app.shared);
+    let spanish = super::support::spanish(&app.shared);
     let mut text = match (spanish, withdrawn.is_empty(), only) {
         (true, true, None) => "No hay ningún mensaje tuyo esperando para salir.",
         (true, true, Some(_)) => {

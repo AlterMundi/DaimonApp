@@ -205,7 +205,7 @@ async fn playback_context(
     };
     // Native question inspection may wait for its live responder lock. An old
     // execution must not finish a read after the entry has changed owner.
-    super::observer::tool_owner(&app.shared, key, human, native)?;
+    super::support::tool_owner(&app.shared, key, human, native)?;
     if closed.is_cancelled() {
         bail!("Playback inspection closed before its source was read");
     }
@@ -781,7 +781,7 @@ pub(super) fn tool_call(
                 return super::presentation::companion_hint(&app,key,human,&bound,request.arguments.clone(),&closed).await;
             }
             if request.tool=="interaction_heartbeat_control" {
-                super::observer::tool_owner(shared,key,human,&bound.native_session)?;
+                super::support::tool_owner(shared,key,human,&bound.native_session)?;
                 return super::heartbeat::execute(&app,human,key,serde_json::from_value(request.arguments)?).await;
             }
             if request.tool=="interaction_workflow" {

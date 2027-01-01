@@ -463,7 +463,7 @@ async fn late(
 }
 
 fn later(app: &App) -> &'static str {
-    match super::super::silence::spanish(&app.shared) {
+    match super::super::support::spanish(&app.shared) {
         true => "Respuesta posterior a lo que pediste en este hilo:",
         false => "A later answer to what you asked in this thread:",
     }
@@ -511,7 +511,7 @@ async fn progress(
     e: &ObligationEvent,
 ) -> Told {
     let (body, text) = (&c.engine, said(e));
-    let said = match (&c.input, super::super::silence::spanish(&app.shared)) {
+    let said = match (&c.input, super::super::support::spanish(&app.shared)) {
         (Some(_), _) => text.to_owned(),
         (None, true) => {
             format!("El cuerpo {body} sigue con lo que le pediste. Dice:\n\n{text}")
@@ -755,7 +755,7 @@ async fn tell(
 
 fn notice(app: &App, c: &WeCommission, why: &Unsigned, text: &str) -> String {
     let body = &c.engine;
-    let spanish = super::super::silence::spanish(&app.shared);
+    let spanish = super::super::support::spanish(&app.shared);
     let notice = match (why, spanish) {
         (Unsigned::Body(why), true) => {
             format!("El cuerpo {body} hoy no puede firmar: {why}. Su respuesta, sin firma:")
@@ -915,7 +915,7 @@ pub(in crate::app) fn not_taken(app: &App, input: &ConversationInput, why: &anyh
         .store
         .conversation_input_read(input.human, input.entry, &input.id)
         .is_ok_and(|now| now.phase != "retained");
-    let text = match (sent, super::super::silence::spanish(&app.shared)) {
+    let text = match (sent, super::super::support::spanish(&app.shared)) {
         (false, true) => format!("No se envió nada: {why}."),
         (false, false) => format!("Nothing was sent: {why}."),
         (true, true) => format!("Tu mensaje se envió, pero ese cuerpo no lo tomó: {why}."),

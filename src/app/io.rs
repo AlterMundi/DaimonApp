@@ -2,7 +2,6 @@ use super::presentation::quick_reply_keyboard;
 use super::support::{
     is_message_not_modified, is_message_thread_not_found, should_drop_telegram_rate_limited_send,
 };
-use super::turns::{classify_document_kind, sanitize_file_name};
 use super::*;
 
 impl App {
@@ -609,6 +608,43 @@ fn attachment_failure_notice(error: &anyhow::Error) -> &'static str {
     } else {
         "The attachment reached Telegram, but Telecodex could not download it. No analysis turn was started for this message. Please resend the attachment after the download problem is resolved. The input is journaled and will not be replayed automatically."
     }
+}
+
+fn classify_document_kind(mime_type: Option<&str>, file_name: Option<&str>) -> AttachmentKind {
+    let mime_type = mime_type.unwrap_or_default().to_ascii_lowercase();
+    if mime_type.starts_with("image/") {
+        return AttachmentKind::Image;
+    }
+    if mime_type.starts_with("text/")
+        || matches!(
+            file_name
+                .and_then(|name| Path::new(name).extension())
+                .and_then(|value| value.to_str())
+                .map(|value| value.to_ascii_lowercase())
+                .as_deref(),
+            Some("txt" | "md" | "json" | "yaml" | "yml" | "toml" | "csv" | "tsv" | "log")
+        )
+    {
+        return AttachmentKind::Text;
+    }
+    AttachmentKind::Document
+}
+
+fn sanitize_file_name(file_name: &str, fallback_extension: &str) -> String {
+    let mut cleaned = file_name
+        .chars()
+        .map(|ch| match ch {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '.' | '_' | '-' => ch,
+            _ => '_',
+        })
+        .collect::<String>();
+    if cleaned.is_empty() {
+        cleaned = format!("file.{fallback_extension}");
+    } else if Path::new(&cleaned).extension().is_none() && !fallback_extension.is_empty() {
+        cleaned.push('.');
+        cleaned.push_str(fallback_extension);
+    }
+    cleaned
 }
 
 #[cfg(test)]

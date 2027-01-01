@@ -116,7 +116,7 @@ pub(super) async fn run(
         {
             continue;
         }
-        let text = if super::silence::spanish(shared) {
+        let text = if super::support::spanish(shared) {
             "Todavía no pude abrir este Topic: lo que lo abre en el motor nuevo dejó de funcionar. Tu mensaje está guardado y se atiende cuando vuelva. No hace falta reenviarlo."
         } else {
             "I could not open this Topic yet: what opens it on the new engine stopped working. Your message is kept and is handled when that works again. You need not send it again."

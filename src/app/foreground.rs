@@ -7,7 +7,7 @@ pub(in crate::app) use general_delivery::{
     tribu_packet,
 };
 
-use super::AppShared;
+use super::{AppShared, support::OwnedProcessGroup};
 #[cfg(target_os = "linux")]
 use crate::store::ResidentControllerClaim;
 use crate::store::{ClaudeContinuation, valid_claude_scope};
@@ -522,18 +522,6 @@ pub(in crate::app) struct WorkerController<'a> {
     human: i64,
     local_turn: i64,
     routed: bool,
-}
-
-#[cfg(unix)]
-pub(super) struct OwnedProcessGroup(pub(super) u32);
-#[cfg(unix)]
-impl Drop for OwnedProcessGroup {
-    fn drop(&mut self) {
-        // Only the process group created for this configured child.
-        unsafe {
-            libc::kill(-(self.0 as i32), libc::SIGKILL);
-        }
-    }
 }
 
 #[cfg(unix)]
