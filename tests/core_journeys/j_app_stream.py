@@ -97,9 +97,12 @@ S29. words said on the way to a message of the app, the last of which are its
 S26. (only with the earlier release's programs) a store where that column is:
      the earlier entry and the Gateway write and read on, the Gateway exports a
      topic, and this release goes on after them.
+S30. (the same) the order of the being has every row of a conversation of the
+     core, with its number and the document of its words, also of a time when
+     the earlier entry, which does not know it, served in between.
 
 usage: j_app_stream.py <daimon-entry> <daimon-reference-adapter> <telecodex (release)> [<earlier programs>]
-With the earlier programs, only S26.
+With the earlier programs, only S26 and S30.
 (daimon-engine-flag is taken from beside daimon-entry)
 """
 import hashlib
@@ -582,6 +585,62 @@ def beside_the_earlier_release():
         assert whole(g, app) == app_text and 'cut' not in app['doc'], app
         # It only says that it finds the cut rows other than it writes them.
         assert conflicts() == told == 2, (x.root / 'entry.log').read_text()
+
+
+def the_order_of_the_being_beside_the_earlier():
+    """Each row of a conversation of the core is in the order of the being, with the number that it has in the app's table and the
+    document that has its words, also those of a time when the earlier release served."""
+    with Gateway() as g, rig(g) as x:
+        index = g.db.with_name('being-stream.sqlite3')
+
+        def ready():
+            """Whether the entry made it: who looks neither makes it nor changes it."""
+            if not index.is_file():
+                return False
+            with closing(sqlite3.connect(f'file:{index}?mode=ro', uri=True, timeout=20)) as db:
+                return bool(db.execute("SELECT 1 FROM sqlite_schema WHERE name='being'").fetchone())
+
+        def orders():
+            with closing(sqlite3.connect(g.db, timeout=20)) as db:
+                table = db.execute("SELECT seq, kind, source_key, at, doc FROM integrator_stream WHERE source LIKE 'core_%' ORDER BY seq").fetchall()
+            with closing(sqlite3.connect(f'file:{index}?mode=ro', uri=True, timeout=20)) as db:
+                mine = db.execute('SELECT seq, kind, key, at, links FROM stream ORDER BY seq').fetchall()
+                words = db.execute('SELECT seq, shown, core, doc, id, part FROM stream ORDER BY seq').fetchall()
+            return table, mine, words
+
+        def asks(n):
+            x.say(f'Ask {n} [fixture:reply=Answer {n}]')
+            g.until(f'answer {n}', done(n))
+
+        def whole_again(what):
+            wait(what, lambda: ready() and (found := orders())[0] == found[1], 20)
+            _, mine, words = orders()
+            there = set(core_sql(x, "SELECT kind, id FROM docs WHERE kind IN ('original', 'delivery')"))
+            kinds = {'original': 'original', 'reply': 'delivery'}
+            for (seq, kind, key, _, _), (its, shown, *its_words) in zip(mine, words, strict=True):
+                one = (kinds.get(kind), key.rsplit('/', 1)[1])
+                assert (seq, shown) == (its, x.key), (seq, its, shown)
+                if kind == 'status':
+                    assert its_words == [None] * 4, (key, its_words)
+                else:
+                    assert one in there and its_words == [x.key, *one, None], (key, its_words)
+            return mine
+
+        asks(1)
+        first = whole_again('the order of the being has the rows of the app')
+        x.entry.kill()
+        x.entry.wait(10)
+        x.start(EARLIER / 'daimon-entry')
+        asks(2)
+        table, mine, _ = orders()
+        assert mine == first and len(table) > len(mine), 'the earlier release knows the order of the being: another has to be named'
+        x.restart()
+        second = whole_again('what the earlier release wrote is in the order of the being, with nothing new')
+        assert second[:len(first)] == first and len(second) >= len(table)
+        asks(3)
+        third = whole_again('and it goes on')
+        assert third[:len(second)] == second and len(third) > len(second)
+        assert 'being-stream' not in (x.root / 'entry.log').read_text(), (x.root / 'entry.log').read_text()
 
 
 def quota_retry():
@@ -1113,7 +1172,8 @@ if __name__ == '__main__':
     assert OLD, 'usage: j_app_stream.py <daimon-entry> <daimon-reference-adapter> <telecodex (release)>'
     if len(sys.argv) > 4:
         EARLIER = pathlib.Path(sys.argv[4]).resolve()
-        run([('S26 the earlier entry and the Gateway go on where the whole text is', beside_the_earlier_release)])
+        run([('S26 the earlier entry and the Gateway go on where the whole text is', beside_the_earlier_release),
+             ('S30 the order of the being has the rows of a time of the earlier release', the_order_of_the_being_beside_the_earlier)])
         sys.exit()
     run([("S1 a moved topic's message and answer reach the Mini App", answered),
          ("S2 a Stop's interrupted turn reaches the stream", stopped),

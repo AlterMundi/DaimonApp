@@ -90,6 +90,8 @@
 //!   app shows it in that order, so a history written late would be its
 //!   newest rows, before every other topic's recent ones. What was settled
 //!   before the switch is never written (`stream_point.rs`).
+//! - **In the order of the being too** (`order.rs`, #1787): each row goes also,
+//!   apart, to the one index that the being has of all its conversations.
 //! - **Never the old engine's sources.** Only the read model is written: no
 //!   table the Gateway acts on (its Telegram outbox, its turns) is touched.
 //!
@@ -102,6 +104,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::order::{Order, Place};
 use daimon_core::Core;
 use daimon_core::files::MAX_FILE_BYTES;
 use daimon_core::host::HostHandle;
@@ -151,6 +154,9 @@ pub(crate) struct Row {
     pub doc: Value,
     /// Keys of this source and kind that decide whether it is written.
     pub only: Only,
+    /// Of a message of Matrix, the original of this core that has it: the order
+    /// of the being says it, and the row does not.
+    pub batch: Option<String>,
 }
 
 /// When a row is written, by what the app already has.
@@ -347,6 +353,7 @@ fn peer(id: &str, author: &Value, said: &Value, at: u64, home: &str) -> Option<R
         whole,
         doc,
         only: Only::Always,
+        batch: None,
     })
 }
 
@@ -368,7 +375,9 @@ fn peers(o: &OriginalView, home: &str) -> Vec<Row> {
             let id = (key.strip_prefix("matrix-inbox:")).or_else(|| key.strip_prefix("matrix:"))?;
             let source = &offer["source"];
             let at = o.receipts.reception.0;
-            peer(id, &source["author"], &source["text"], at, home)
+            let row = peer(id, &source["author"], &source["text"], at, home)?;
+            let batch = Some(o.id.0.clone());
+            Some(Row { batch, ..row })
         })
         .collect()
 }
@@ -642,6 +651,7 @@ pub(crate) fn rows(
                 whole,
                 doc,
                 only,
+                batch: None,
             });
         }
         seen_turns.extend(o.attempts.iter().map(|a| a.turn.clone()));
@@ -659,6 +669,7 @@ pub(crate) fn rows(
                 whole: None,
                 doc: of(json!({"input_id": o.id.0, "native_accepted": true, "local_turn": turn})),
                 only: Only::Always,
+                batch: None,
             });
         }
         let name = phase(&o.outcome);
@@ -686,6 +697,7 @@ pub(crate) fn rows(
                 whole: None,
                 doc,
                 only: Only::Always,
+                batch: None,
             });
             continue;
         }
@@ -708,6 +720,7 @@ pub(crate) fn rows(
                 json!({"input_id": o.id.0, "phase": name, "local_turn": turn})
             }),
             only: Only::Always,
+            batch: None,
         });
     }
     let mut answered = std::collections::HashMap::new();
@@ -782,6 +795,7 @@ pub(crate) fn rows(
             } else {
                 Only::Always
             },
+            batch: None,
         });
         if kind == "answer" && !twice && is_last(&obs.deliveries, d) {
             let it = d.id.0.clone();
@@ -799,6 +813,7 @@ pub(crate) fn rows(
                 whole: None,
                 doc,
                 only: Only::Proves(it),
+                batch: None,
             });
         }
     }
@@ -851,6 +866,7 @@ pub(crate) fn rows(
                     doc: json!({"local_turn": t.id.0, "status": "running", "compacting": now,
                         "continuation": t.continuation, "conversation": home, "engine": "new"}),
                     only: Only::Always,
+                    batch: None,
                 });
             }
         }
@@ -869,6 +885,7 @@ pub(crate) fn rows(
                 } else {
                     Only::With(format!("{}:running", t.id.0))
                 },
+                batch: None,
             });
         }
     }
@@ -898,6 +915,7 @@ pub(crate) fn sent(echo: &Echo, home: &str) -> Row {
         whole,
         doc,
         only: Only::Always,
+        batch: None,
     }
 }
 
@@ -924,6 +942,8 @@ pub(crate) struct Writer {
     shown: Vec<bool>,
     /// The session the rows would go under, if it is not there: why.
     lacks: Option<String>,
+    /// Who gives the order of the being what the table has.
+    order: Option<Order>,
 }
 
 /// A stored row as the writer compares it: human, session, text and doc.
@@ -975,7 +995,20 @@ impl Writer {
             conflicts: HashSet::new(),
             shown: Vec::new(),
             lacks: None,
+            order: None,
         })
+    }
+
+    /// The order of the being follows from now on what the table has of this
+    /// conversation, apart.
+    pub(crate) fn followed(mut self, home: &str) -> Self {
+        self.order = Some(Order::follow(Place {
+            store: self.path.clone(),
+            human: self.human.to_string(),
+            scope: self.scope.clone(),
+            home: home.to_owned(),
+        }));
+        self
     }
 
     /// Whose rows it writes: what every key of them starts with.
@@ -1202,6 +1235,18 @@ impl Writer {
             }
         }
         tx.commit().map_err(failed)?;
+        if let Some(order) = &self.order {
+            let there = known.iter().map(|(_, key, _)| key.as_str());
+            let there: HashSet<&str> = there.collect();
+            let batches = fresh.iter().filter_map(|(r, key)| {
+                let batch = r
+                    .batch
+                    .as_ref()
+                    .filter(|_| there.contains(r.key.as_str()))?;
+                Some((key.clone(), batch.clone()))
+            });
+            order.more(batches);
+        }
         self.lacks = None;
         self.shown = shown;
         self.written.extend(known);

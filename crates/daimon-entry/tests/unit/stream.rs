@@ -52,6 +52,7 @@ fn row(kind: &'static str, key: &str, at: u64) -> Row {
         whole: None,
         doc: json!({"input_id": key}),
         only: Only::Always,
+        batch: None,
     }
 }
 
@@ -204,6 +205,154 @@ fn two_conversations_with_the_same_local_ids_each_keep_their_rows() {
             (5, "100/-1001:8/o-e0000000001".to_string())
         ]
     );
+}
+
+/// The number, the kind, the local key and where the words are, of each row of
+/// the being's order; and the same of the old table, which has no words' place.
+type Order = Vec<(i64, String, String, Option<String>)>;
+
+fn orders(path: &Path) -> (Order, Order) {
+    let read = |path: &Path, sql: &str| {
+        let conn = ok(Connection::open(path));
+        let mut all = ok(conn.prepare(sql));
+        let all = ok(all.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))));
+        all.map(ok).collect()
+    };
+    let index = path.with_file_name(daimon_stream::FILE);
+    // The index first: the table may get more in between, and never less.
+    (
+        read(
+            &index,
+            "SELECT seq, kind, key, core || '|' || doc || '|' || id || '|' || ifnull(part,'') FROM stream ORDER BY seq",
+        ),
+        read(
+            path,
+            "SELECT seq, kind, source_key, NULL FROM integrator_stream WHERE source LIKE 'core%' ORDER BY seq",
+        ),
+    )
+}
+
+/// Whether the order of the being is made. Who looks neither makes it nor waits for it.
+fn made(path: &Path) -> bool {
+    let read = OpenFlags::SQLITE_OPEN_READ_ONLY;
+    Connection::open_with_flags(path.with_file_name(daimon_stream::FILE), read).is_ok_and(|c| {
+        let sql = "SELECT count(*) FROM sqlite_schema WHERE name='being'";
+        c.query_row(sql, [], |r| r.get(0)) == Ok(1)
+    })
+}
+
+/// Waits until the order of the being has the rows of the table, no more and no
+/// less, and gives the place of the words of each.
+fn in_order(path: &Path) -> Vec<(i64, Option<String>)> {
+    let bare = |all: &Order| -> Vec<_> {
+        let bare = all.iter().map(|r| (r.0, r.1.clone(), r.2.clone()));
+        bare.collect()
+    };
+    let end = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if made(path) {
+            let (index, table) = orders(path);
+            if bare(&index) == bare(&table) {
+                return index.into_iter().map(|r| (r.0, r.3)).collect();
+            }
+            assert!(std::time::Instant::now() < end, "{index:?} {table:?}");
+        }
+        assert!(std::time::Instant::now() < end, "there is none");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The order of the being has each row with the number it has in the table, and
+/// where its words are in their place. What was written while it could not be,
+/// or by a release that does not know it, comes as soon as it can, with nothing
+/// new to write; and meanwhile nobody waits for it.
+#[test]
+fn the_order_of_the_being_follows_the_table() {
+    let dir = ok(tempfile::tempdir());
+    let path = store(dir.path(), true);
+    let index = path.with_file_name(daimon_stream::FILE);
+    let gateways = |key: &str| {
+        let conn = ok(Connection::open(&path));
+        let sql = "INSERT INTO integrator_stream(human_id,kind,source,source_key,at,doc) VALUES(100,'original','conversation_inputs',?1,'t','{}')";
+        ok(conn.execute(sql, [key]));
+    };
+    let writer = || ok(Writer::new(&path, "100", "-1001:8"));
+    let mut mail = row("original", "matrix:m1", 10);
+    mail.batch = Some("o-e0000000001".into());
+    let mut said = row("reply", "d-e0000000001", 12);
+    said.source = "core_deliveries";
+    let mut echo = row("reply", "matrix:p1", 12);
+    echo.source = "core_deliveries";
+    let state = row("status", "o-e0000000001:accepted:-", 11);
+
+    gateways("web-1"); // a hole: it is not of this entry
+    let mut w = writer().followed("-1001:8");
+    ok(w.write(&[mail.clone(), state]));
+    let its = "-1001:8|original|o-e0000000001|m1";
+    assert_eq!(in_order(&path), [(2, Some(its.into())), (3, None)]);
+
+    // somebody holds it: the app has the rows at once, and when it is let go it
+    // has them too, though nothing else comes
+    let holds = ok(Connection::open(&index));
+    ok(holds.execute_batch("BEGIN IMMEDIATE"));
+    let start = std::time::Instant::now();
+    for one in [&said, &echo] {
+        let done = ok(w.write(std::slice::from_ref(one)));
+        assert_eq!(done.map(|d| d.new), Some(1));
+    }
+    assert!(start.elapsed() < Duration::from_secs(2));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(orders(&path).0.len(), 2);
+    ok(holds.execute_batch("COMMIT"));
+    let place = "-1001:8|delivery|d-e0000000001|";
+    assert_eq!(in_order(&path)[2..], [(4, Some(place.into())), (5, None)]);
+    drop(w);
+
+    // a release that does not know it wrote, and the next has nothing to write
+    gateways("web-2");
+    ok(writer().write(&[row("original", "o-e0000000002", 13)]));
+    assert_eq!(orders(&path).0.len(), 4);
+    let w = writer().followed("-1001:8");
+    let place = "-1001:8|original|o-e0000000002|";
+    assert_eq!(in_order(&path)[4..], [(7, Some(place.into()))]);
+    drop(w);
+
+    // it is lost: another one is made, whole with what the history tells again
+    std::thread::sleep(Duration::from_millis(200));
+    for end in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{end}", index.display()));
+    }
+    let mut w = writer().followed("-1001:8");
+    ok(w.write(&[mail]));
+    assert_eq!(in_order(&path).len(), 5);
+}
+
+/// A conversation has in the order only its own rows, and all of them, also
+/// where they are more than what is read at once.
+#[test]
+fn the_order_of_the_being_has_a_long_conversation_whole() {
+    let dir = ok(tempfile::tempdir());
+    let path = store(dir.path(), true);
+    let all: Vec<_> = (0..1203)
+        .map(|n| row("original", &format!("o-e{n:010}"), n))
+        .collect();
+    let mut w = ok(Writer::new(&path, "100", "-1001:8"));
+    ok(w.write(&all));
+    // its name starts as the other's
+    let conn = ok(Connection::open(&path));
+    let sql = "INSERT INTO sessions(id,chat_id,thread_id,creator_user_id) VALUES(6,-1001,80,100)";
+    ok(conn.execute(sql, []));
+    let mut other = ok(Writer::new(&path, "100", "-1001:80"));
+    ok(other.write(&all[..3]));
+    let w = w.followed("-1001:8");
+    let end = std::time::Instant::now() + Duration::from_secs(30);
+    while !made(&path) || orders(&path).0.len() < 1203 {
+        assert!(std::time::Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _other = other.followed("-1001:80");
+    assert_eq!(in_order(&path).len(), 1206);
+    drop(w);
 }
 
 /// A key holding other content is a conflict: told, not taken as written,
