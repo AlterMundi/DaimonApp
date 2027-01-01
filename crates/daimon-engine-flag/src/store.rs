@@ -36,6 +36,11 @@ const SCHEMA_VERSION: &str = "3";
 /// longer than its longest one.
 const OPENER_MS: u64 = 60 * 60 * 1_000;
 
+/// How long it may take to look again before whoever waits is told
+/// ([`FlagStore::opener_missed`]): one opening, whose start alone may take 20
+/// minutes, and its report.
+const MISSED_MS: u64 = 30 * 60 * 1_000;
+
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS owners(conversation TEXT PRIMARY KEY, engine TEXT NOT NULL,
         revision INTEGER NOT NULL, position INTEGER NOT NULL, changed_at INTEGER NOT NULL);
      CREATE TABLE IF NOT EXISTS journal(seq INTEGER PRIMARY KEY AUTOINCREMENT, conversation TEXT NOT NULL,
@@ -271,6 +276,10 @@ pub(crate) fn off_in(conn: &Connection) -> Result<bool, FlagError> {
 
 /// [`FlagStore::opener_works`], also within a write.
 fn opener_works_in(conn: &Connection, now: u64) -> Result<bool, FlagError> {
+    Ok(opener_worked_in(conn)?.is_some_and(|at| now < at.saturating_add(OPENER_MS)))
+}
+
+fn opener_worked_in(conn: &Connection) -> Result<Option<u64>, FlagError> {
     let at: Option<String> = conn
         .query_row(
             "SELECT value FROM meta WHERE key = 'opener_worked_at'",
@@ -278,9 +287,7 @@ fn opener_works_in(conn: &Connection, now: u64) -> Result<bool, FlagError> {
             |r| r.get(0),
         )
         .optional()?;
-    Ok(at
-        .and_then(|at| at.parse::<u64>().ok())
-        .is_some_and(|at| now < at.saturating_add(OPENER_MS)))
+    Ok(at.and_then(|at| at.parse().ok()))
 }
 
 /// [`FlagStore::common_topic_accepted`], also within a write.
@@ -453,18 +460,30 @@ impl Held {
     }
 }
 
-/// [`FlagStore::held`], also within a write.
-fn held_in(conn: &Connection, human: i64) -> Result<Vec<Held>, FlagError> {
+/// What the person wrote that waits in each conversation that `engine` has:
+/// by conversation, and those that they stopped and did not resume since.
+#[allow(clippy::type_complexity)]
+fn written_in(
+    conn: &Connection,
+    human: i64,
+    engine: Engine,
+) -> Result<
+    (
+        std::collections::BTreeMap<String, Held>,
+        std::collections::BTreeSet<String>,
+    ),
+    FlagError,
+> {
     let waiting = entries(
             conn,
             &format!(
                 "SELECT {ENTRY_COLUMNS} FROM journal j
-                 WHERE COALESCE((SELECT engine FROM owners o WHERE o.conversation = j.conversation), 'old') = 'old'
+                 WHERE COALESCE((SELECT engine FROM owners o WHERE o.conversation = j.conversation), 'old') = ?1
                    AND j.applied = 0
-                   AND j.seq > COALESCE((SELECT position FROM cursors c WHERE c.conversation = j.conversation AND c.engine = 'old'), 0)
+                   AND j.seq > COALESCE((SELECT position FROM cursors c WHERE c.conversation = j.conversation AND c.engine = ?1), 0)
                  ORDER BY j.seq"
             ),
-            &[],
+            &[&engine.as_str()],
         )?;
     let mut out: std::collections::BTreeMap<String, Held> = std::collections::BTreeMap::new();
     let mut stopped = std::collections::BTreeSet::new();
@@ -494,6 +513,12 @@ fn held_in(conn: &Connection, human: i64) -> Result<Vec<Held>, FlagError> {
             out.insert(held.conversation.as_str().to_owned(), held);
         }
     }
+    Ok((out, stopped))
+}
+
+/// [`FlagStore::held`], also within a write.
+fn held_in(conn: &Connection, human: i64) -> Result<Vec<Held>, FlagError> {
+    let (mut out, stopped) = written_in(conn, human, Engine::Old)?;
     let mut asked = std::collections::BTreeMap::<_, Vec<_>>::new();
     for one in asked_in(conn, None)? {
         if owner_in(conn, &one.executor)?.kept_by() == Engine::Old {
@@ -993,6 +1018,13 @@ impl FlagStore {
     /// the last hour. Without it a topic with no entry is served by nobody.
     pub fn opener_works(&self, now: u64) -> Result<bool, FlagError> {
         opener_works_in(&self.conn, now)
+    }
+
+    /// Since when whoever opens those entries is missed: it did not begin to
+    /// look for as long as the longest look takes. 0: it never worked here.
+    pub fn opener_missed(&self, now: u64) -> Result<Option<u64>, FlagError> {
+        let since = opener_worked_in(&self.conn)?.map_or(0, |at| at.saturating_add(MISSED_MS));
+        Ok((now >= since).then_some(since))
     }
 
     /// What the old engine runs with, its `new_topic_door`: it says so as it
@@ -2140,6 +2172,18 @@ impl FlagStore {
     /// result, or what another being asks, which are no commissions of theirs.
     pub fn held(&self, human: i64) -> Result<Vec<Held>, FlagError> {
         held_in(&self.conn, human)
+    }
+
+    /// What this person wrote to conversations of the new engine and no entry
+    /// took, the oldest first. An entry that runs takes what comes at once:
+    /// these have none, and wait for whoever opens them.
+    pub fn unopened(&self, human: i64) -> Result<Vec<Held>, FlagError> {
+        let mut out: Vec<_> = written_in(&self.conn, human, Engine::New)?
+            .0
+            .into_values()
+            .collect();
+        out.sort_by_key(|held| held.since);
+        Ok(out)
     }
 
     /// Does `work` if nothing waits for the conversation, and says `None` if

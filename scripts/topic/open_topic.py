@@ -509,13 +509,15 @@ class Host:
             record['alert'] = raised(self.entry.get('alerts'), record['alert'], f'topic-not-open-{at.name.removeprefix("daimon-t")}', code,
                                      f'The new Topic {at.name.removeprefix("daimon-")} {how.format(**(why or {}))}. What came to it is kept, and {told}.',
                                      action, 'topic_opening')
-            # Whoever commissioned something to one that slept, and has no word of it yet, is told as the person is.
-            if record.get('moved') and cause != 'full' and record.get('asked_told') != (once := f'{cause}:{record["since"]}'):
-                try:
-                    self.flagged('tell-asked', record['conversation'], once, 'blocked', move_topic.ASKED[0].format(
-                        name=record['name'], how='moved to the new engine and does not answer there', why=how.format(**(why or {})), next=move_topic.ASKED[1]))
-                    record['asked_told'] = once
-                except Broken as e:
+            # Whoever commissioned something to it, and has no word of it yet, reads it too, also of what came after it was said. What a bound holds opens by itself.
+            if cause != 'full':
+                once = f'{cause}:{record["since"]}'
+                try:  # nor does this hold its person's sentence or the alert
+                    [[last]] = self.read(self.flag[1], "SELECT max(rowid) FROM obligations WHERE executor = ? AND state = 'open'", record['conversation'])
+                    if last and record.get('asked_told') != (mark := f'{once}:{last}'):
+                        self.flagged('tell-asked', record['conversation'], once, 'blocked', f'[Gateway] #{record["name"]} cannot do it now: it {how.format(**(why or {}))}. {move_topic.ASKED[1]}')
+                        record['asked_told'] = mark
+                except (Broken, sqlite3.Error) as e:
                     self.troubles.append(f'who asked something of {at.name} could not be told: {e}'[:300])
             # A Topic that moved has no way back: whoever repairs is woken, a list is not enough.
             woke = f'{at.name}:{record["since"]}:{cause}'

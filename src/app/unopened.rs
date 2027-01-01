@@ -7,6 +7,9 @@
 //! A topic that its person opened while the new core took none waits the same
 //! way. Where nobody moves topics, the Gateway gives it to the core itself once
 //! that takes new ones again, with all that waits in it.
+//!
+//! Nor is one of the new core that closed for want of use opened again while
+//! that one is stopped: what its person writes there is told of too.
 use super::*;
 
 /// How long nobody has to look, seen from here, before it is told: after a
@@ -79,40 +82,45 @@ pub(super) async fn run(
     if let Err(error) = born_late(shared, human, &shared.engine_flag.held(human)?) {
         tracing::warn!("The topics that the new core did not take wait: {error:#}");
     }
-    // What a Stop holds waits for its person, not for the new core.
+    // Since when nobody opens each one that waits, whether its person is to be
+    // told, and what waits. What a Stop holds waits for its person, not for the
+    // new core.
     let waits = || -> Result<Vec<_>> {
-        let mut held = shared.engine_flag.held(human)?;
-        held.retain(|held| !held.stopped);
-        Ok(held)
+        let sleeps = shared.engine_flag.held(human)?.into_iter();
+        // To one that sleeps, what came later was answered with the truth when it came.
+        let sleeps = sleeps.map(|held| (since, held.person && held.at < since, held));
+        let (stopped, closed) = shared.engine_flag.unopened(human)?;
+        let closed = closed.into_iter().map(|held| (stopped, true, held));
+        Ok(sleeps.chain(closed).filter(|one| !one.2.stopped).collect())
     };
     let held = waits()?;
     let first = *seen.get_or_insert_with(tokio::time::Instant::now);
-    let Some(oldest) = held.iter().map(|held| held.since).min() else {
+    // Where nobody ever moved topics, or once nothing waited any more, it
+    // began with what waits.
+    let began = held.iter().map(|(since, _, held)| held.since.max(*since));
+    let Some(began) = began.min() else {
         return shared.store.unopened_observe(None, alerts, now);
     };
     if first.elapsed() < SEEN {
         return Ok(());
     }
-    // Where nobody ever moved topics, or once nothing waited any more, it
-    // began with what waits.
-    let began = Some(since.max(oldest));
-    shared.store.unopened_observe(began, alerts, now)?;
-    // What came later was answered with the truth when it came.
-    for held in held.iter().filter(|held| held.person && held.at < since) {
+    shared.store.unopened_observe(Some(began), alerts, now)?;
+    for (since, _, held) in held.iter().filter(|one| one.1) {
         let id = held.conversation.as_str();
         let Some(key) = super::telegram_ingress::conversation_key(id) else {
             continue;
         };
         // Another one was told meanwhile: this one may have opened, or been stopped.
-        let still =
-            |now: &daimon_engine_flag::Held| now.person && now.conversation == held.conversation;
+        let still = |now: &(u64, bool, daimon_engine_flag::Held)| {
+            now.2.person && now.2.conversation == held.conversation
+        };
         if !waits()?.iter().any(still) {
             continue;
         }
         let said = format!("unopened-{since}");
         let in_app = !shared.config.telegram.enabled;
         if in_app && super::new_core::said_in_app(app, key, &said)?
-            || !in_app && !shared.store.unopened_tells(since, id)?
+            || !in_app && !shared.store.unopened_tells(*since, id)?
         {
             continue;
         }
@@ -123,7 +131,7 @@ pub(super) async fn run(
         };
         if let Err(error) = super::new_core::say_where_they_are(app, key, &said, text).await {
             if !in_app {
-                shared.store.unopened_not_told(since, id)?;
+                shared.store.unopened_not_told(*since, id)?;
             }
             tracing::warn!("Could not say that nobody opens a topic: {error:#}");
         }

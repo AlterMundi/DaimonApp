@@ -779,6 +779,22 @@ impl EngineFlag {
         Ok(self.with(|s| s.held(human))?.unwrap_or_default())
     }
 
+    /// What this person wrote to topics of the new engine that no entry took,
+    /// once whoever opens them stopped, and since when that is. While it works
+    /// it says itself why one does not open.
+    pub(crate) fn unopened(&self, human: i64) -> Result<(u64, Vec<daimon_engine_flag::Held>)> {
+        if !self.off || !self.waits_for_new_topics() {
+            return Ok(Default::default());
+        }
+        let waits = |s: &mut FlagStore| {
+            Ok(match s.opener_missed(now())? {
+                Some(since) => (since, s.unopened(human)?),
+                None => Default::default(),
+            })
+        };
+        Ok(self.with(waits)?.unwrap_or_default())
+    }
+
     /// Does `work` on a conversation that moved or sleeps with this engine switched
     /// off, while nothing can come in for it ([`FlagStore::while_it_sleeps`]). It
     /// refuses one that something may still wake. Whoever calls it may have the

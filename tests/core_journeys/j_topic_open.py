@@ -73,6 +73,23 @@ O14. the person types /new_topic in a Topic of the new core, and a daimon
     its own entry, native session and folder. Nobody names a harness: both are
     served by the one that the owner gives new Topics in the Gateway. Anyone else's /new_topic makes nothing.
 
+With the old engine switched off, and nothing of it left:
+O15. whoever opens the Topics stops, and a person writes in one that was closed
+    for want of use: the Gateway says so there, once, and raises one alert, also
+    started again. When that works again it opens, answers and the alert ends. A
+    second time that it stops is said again.
+O16. as O15, and one of the two that wait was stopped by its person: it is
+    neither told nor alerted. The alert ends once both are stopped, and is back
+    when one resumes.
+O17. as O15, and one that its person stops while another is told is not told.
+O18. a commission opens a closed Topic, and its opening fails: whoever asked
+    reads once that it is blocked, and why, also with the Gateway started again.
+    Repaired and tried again it is done, once. One that was withdrawn before
+    opens nothing.
+O19. a new Topic that the gate of its birth refuses: its person is told once,
+    there is an alert, and what is commissioned to it then, by its name, is
+    blocked with why. Repaired, both are done once.
+
 usage: j_topic_open.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag>
 """
 import concurrent.futures
@@ -86,6 +103,7 @@ import pathlib
 import re
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -1132,6 +1150,290 @@ def o14():
         report('O14 /new_topic and a daimon each create one Topic, with its own session and folder, on the harness the owner gives', counts)
 
 
+def sql_read(path, text):
+    with contextlib.closing(sqlite3.connect(path, timeout=10)) as db:
+        return db.execute(text).fetchall()
+
+
+def sleeps(x, off=True, more=''):
+    """The old engine is switched off: its Topics sleep. Or on again."""
+    lines = ['cross_engine = true\n', 'cross_engine = true\nold_engine_off = true\n']
+    x.j.stop()
+    text = x.j.config.read_text()
+    assert text.count(lines[not off]) == 1
+    x.j.config.write_text(text.replace(*lines[::1 if off else -1]) + more)
+    x.j.start()
+    x.j.wait_control_socket(x.j.socket)
+    with x.j.lock:
+        return len(x.j.rpc)
+
+
+def turns(x, since):
+    """The turns that the old engine started since."""
+    with x.j.lock:
+        return sum(r.get('method') in ('turn/start', 'turn/startBoundedIfIdle', 'turn/steer', 'review/start') for r in x.j.rpc[since:])
+
+
+def gateway(x, thread, words):
+    """What the old engine's Gateway said there."""
+    return [m['text'] for m, _ in list(x.j.messages) if m.get('message_thread_id') == thread and words in m.get('text', '')]
+
+
+def sql_write(path, text):
+    with contextlib.closing(sqlite3.connect(path, timeout=20)) as db, db:
+        return db.execute(text).rowcount
+
+
+def untaken(x, thread):
+    return [d for d, in sql_read(x.store, f"SELECT dedup FROM journal WHERE conversation='{x.chat}:{thread}' AND taken_by IS NULL")]
+
+
+def gateway_alerts(x):
+    """The Gateway's own alerts, as its service takes them: (its configuration, those of Topics that do not open, the file)."""
+    took, adapter = x.root / 'gateway-alerts.jsonl', x.root / 'gateway_alerts.py'
+    # The service's own check of what it is given: one that it refuses, retained before, does not hold the ones behind it.
+    adapter.write_text(f'import json, sys\nsys.path.append({str(REPO / "dashboard")!r})\nfrom alerts_contract import validate\np = json.loads(sys.stdin.read())\n'
+                       'try:\n    validate(p, "IncidentInput")\nexcept Exception:\n    open(sys.argv[1] + ".refused", "a").write(p["incident_id"] + "\\n")\n    sys.exit(1)\n'
+                       'open(sys.argv[1], "a").write(json.dumps(p) + "\\n")\n'
+                       'print(json.dumps({"schema": "daimon-alerts/v1", **{k: p[k] for k in ("producer_id", "incident_id", "revision")}, "accepted_at": 1, "idempotent": False}))\n')
+
+    def alerts():
+        out = [json.loads(line) for line in took.read_text().splitlines()] if took.exists() else []
+        for value in out:
+            validate(value, 'IncidentInput')
+        return [(v['revision'], v['processing_state']) for v in out if v['phase'] == 'topics_not_opened']
+    more = (f'\n[goal_recovery]\ninterval_seconds = 5\n[goal_recovery.alerts]\ncommand = {json.dumps([sys.executable, "-I", str(adapter), str(took)])}\n'
+            'human_id = 100\nproducer_id = "gateway-journey"\nreceiving_scope = "fictional-human"\nresource_ref = "fictional-topics"\n')
+    return more, alerts, took
+
+
+def commissions(x, h, *asked):
+    """#Rewrite commissions something to each (its name, the word of the commission), one after the other: what its core calls each one."""
+    does, out = h.home / 'does', []
+    for to, word in asked:
+        (h.home / f'does-{word}').write_text(f'[fixture:reply=the {word} is done,declare=complete]')
+        wait('#Rewrite is at rest', lambda: not any(t['state'] in ('preparing', 'running', 'recovering') for t in x.observe()['turns']), 60)
+        # In a file that goes once it is read: a result comes back with what the person wrote since, and that would commission again.
+        once = h.home / f'asks-{word}'
+        once.write_text(f'[fixture:consult={to},consulted_script={does}-{word}]')
+        x.say(f'See to the {word} [fixture:script={once}]')
+        try:
+            out.append(wait('it is commissioned', lambda: [c['id'] for c in x.observe()['consultations'] if f'See to the {word}' in c['question']], 60)[0])
+        except AssertionError:
+            print([i['text'][-600:] for r in x.native_records() for i in r['history'][-3:]], posts(x, 8)[-3:], file=sys.stderr)
+            raise
+        once.unlink()
+    wait('the Gateway has them', lambda: all(obligation(x, c) for c in out), 60)
+    return out
+
+
+def obligation(x, commission):
+    return sql_read(x.store, f"SELECT id, state FROM obligations WHERE json_extract(author, '$.consultation') = '{commission}'")
+
+
+def events_of(x, commission):
+    """All that was told of it, as it came: [(event, body)]."""
+    [(id, _)] = obligation(x, commission)
+    return [(e, json.loads(b)) for e, b in sql_read(x.store, f"SELECT event_id, body FROM obligation_events WHERE obligation = '{id}' ORDER BY emitted_at")]
+
+
+def told(x, commission):
+    """What whoever opens the Topics told of it: [(blocked, text)]."""
+    return [(b.get('report') == {'state': 'blocked'}, b['text']) for e, b in events_of(x, commission) if ':opener:' in e]
+
+
+def stands(x, commission):
+    """Its state; a commission that nobody reported on yet has none written, and is asked."""
+    return next((c.get('commission') or {'state': 'asked'})['state'] for c in x.observe()['consultations'] if c['id'] == commission)
+
+
+def ran(h, thread, word):
+    """How many times the Topic had it."""
+    return len(notice(h, thread, f'See to the {word}'))
+
+
+def notice(h, thread, needle='what you had asked of yourself'):
+    return [t for t, in sql_read(h.state / f'daimon-t{thread}/core/core.sqlite', "SELECT json_extract(body, '$.text') FROM docs WHERE kind = 'original'") if needle in t]
+
+
+def again(x):
+    x.j.stop()
+    x.j.start()
+    x.j.wait_control_socket(x.j.socket)
+
+
+def idle(x, h, *topics):
+    """Topics of the new core, used and then closed as those that nobody uses; and the old engine is off."""
+    more, alerts, _ = gateway_alerts(x)
+    since = sleeps(x, more=more)
+    for thread, name in topics:
+        person_opens(x, thread, name)
+        ask(x, h, thread, f'the word of {name} is tamarind')
+    for thread, _ in topics:
+        wait('it is closed', lambda t=thread: h.do('close', f't{t}').returncode == 0, 200)
+        assert h.record(f't{thread}')['state'] == 'closed' and not h.running(f't{thread}')
+    return since, alerts
+
+
+def opener_stops(x, h):
+    """Whoever opens the Topics looked an hour ago for the last time."""
+    h.over.set()
+    h.timer.join()
+    assert sql_write(x.store, "UPDATE meta SET value = value - 3700000 WHERE key = 'opener_worked_at'") == 1
+
+
+def opener_works(h):
+    h.over.clear()
+    h.start_timer()
+
+
+def not_opened(x, thread):
+    return len(gateway(x, thread, 'I could not open this Topic yet'))
+
+
+def o15():
+    with host() as (x, h):
+        since, alerts = idle(x, h, (60, 'Garden'))
+        opener_stops(x, h)
+        x.j.admit('Which word? [fixture:reply=it was tamarind]', topic=60)
+        wait('the Gateway says that nobody opens it', lambda: not_opened(x, 60), 150)
+        wait('and raises an alert', alerts, 30)
+        # Without its receipt, a restart sends the same one again.
+        accepted = "SELECT 1 FROM goal_recovery_alert_outbox WHERE receipt IS NOT NULL AND json_extract(payload, '$.phase') = 'topics_not_opened'"
+        wait('and keeps its receipt', lambda: sql_read(x.j.root / 'state.sqlite', accepted), 30)
+        again(x)
+        time.sleep(110)
+        silent = {'told': not_opened(x, 60), 'alerts': alerts(), 'kept': len(untaken(x, 60))}
+        assert silent == {'told': 1, 'alerts': [(1, 'open')], 'kept': 1}, silent
+        opener_works(h)
+        wait('it opens and answers', lambda: posts(x, 60, 'it was tamarind'), 300)
+        wait('and the alert ends', lambda: alerts() == [(1, 'open'), (2, 'resolved')], 30)
+        wait('it is closed', lambda: h.do('close', 't60').returncode == 0, 200)
+        opener_stops(x, h)
+        x.j.admit('And now? [fixture:reply=still here]', topic=60)
+        wait('a second time it is said again', lambda: not_opened(x, 60) == 2, 150)
+        opener_works(h)
+        wait('and it answers', lambda: posts(x, 60, 'still here'), 300)
+        wait('with its alert ended', lambda: [s for _, s in alerts()] == ['open', 'resolved'] * 2, 30)
+        counts = {**silent, 'told': not_opened(x, 60), 'answers': [len(posts(x, 60, t)) for t in ('it was tamarind', 'still here')], 'old_turns': turns(x, since)}
+        assert counts == {**silent, 'told': 2, 'answers': [1, 1], 'old_turns': 0}, counts
+        report('O15 whoever opens the Topics stops: where its person waits the Gateway says it once, raises one alert, and it opens when that works again', counts)
+
+
+def o16():
+    with host() as (x, h):
+        since, alerts = idle(x, h, (60, 'Garden'), (61, 'Orchard'))
+        opener_stops(x, h)
+        x.j.admit('Which word?', topic=60)
+        x.j.admit('/stop', topic=60)
+        x.j.admit('And what else?', topic=60)
+        x.j.admit('Which word?', topic=61)
+        wait('the other one is told', lambda: not_opened(x, 61), 150)
+        wait('there is an alert', alerts, 30)
+        time.sleep(15)
+        one = {'told': [not_opened(x, 60), not_opened(x, 61)], 'alerts': alerts()}
+        assert one == {'told': [0, 1], 'alerts': [(1, 'open')]}, one
+        x.j.admit('/stop', topic=61)
+        wait('both stopped, it ends', lambda: alerts()[1:] == [(2, 'resolved')], 60)
+        time.sleep(15)
+        ended_ = alerts()
+        x.j.admit('/resume', topic=60)
+        wait('one of them waits again, and so does the alert', lambda: len(alerts()) == 3, 150)
+        time.sleep(8)
+        counts = {'ended': ended_, 'alerts': [s for _, s in alerts()], 'told': [not_opened(x, 60), not_opened(x, 61)], 'old_turns': turns(x, since)}
+        assert counts == {'ended': [(1, 'open'), (2, 'resolved')], 'alerts': ['open', 'resolved', 'open'], 'told': [1, 1], 'old_turns': 0}, counts
+        report('O16 with nobody who opens them, one that its person stopped is neither told nor alerted until they resume', counts)
+
+
+def o17():
+    with host() as (x, h):
+        threads = (60, 61, 62)
+        since, _ = idle(x, h, *zip(threads, ('Garden', 'Orchard', 'Meadow')))
+        opener_stops(x, h)
+        told_, stopped = [], []
+        stops = lambda t: sql_read(x.store, f"SELECT 1 FROM journal WHERE conversation = '{x.chat}:{t}' AND json_extract(payload, '$.x_control') IS NOT NULL")  # noqa: E731
+
+        def reply(payload):
+            if 'I could not open this Topic yet' in payload['text']:
+                told_.append(payload['message_thread_id'])
+                if len(told_) == 1:  # while the first is said, the next one is stopped by its person
+                    stopped.append(next(t for t in threads if t != told_[0]))
+                    x.j.admit('/stop', topic=stopped[0])
+                    wait('the Stop is kept', lambda: stops(stopped[0]), 30)
+        x.j.before_send_message_reply = reply
+        for thread in threads:
+            x.j.admit('Which word?', topic=thread)
+        wait('they wait', lambda: all(untaken(x, t) for t in threads), 30)
+        wait('two are told', lambda: len(told_) >= 2, 200)
+        time.sleep(20)
+        [last] = {*threads} - {told_[0], stopped[0]}
+        counts = {'told': sorted(told_) == sorted([told_[0], last]), 'stopped': not_opened(x, stopped[0]), 'old_turns': turns(x, since)}
+        assert counts == {'told': True, 'stopped': 0, 'old_turns': 0}, (counts, told_, stopped)
+        report('O17 one that its person stops while another is told that nobody opens it is not told', counts)
+
+
+def o18():
+    with host() as (x, h):
+        since, _ = idle(x, h, (60, 'Garden'), (61, 'Orchard'))
+        h.over.set()
+        h.timer.join()
+        relay = h.releases / 'core-one/scripts/telegram_relay.py'
+        whole = relay.read_text()
+        relay.unlink()
+        relay.write_text('raise SystemExit(1)\n')
+        roses, pears = commissions(x, h, ('Garden', 'roses'), ('Orchard', 'pears'))
+        x.say(f'No need of commission {pears}, which is still open [fixture:report=declined:not needed]')
+        wait('it is withdrawn', lambda: obligation(x, pears)[0][1] == 'withdrawn', 60)
+        opener_works(h)
+        wait('whoever asked is told', lambda: told(x, roses), 300)
+        wait('it is blocked', lambda: stands(x, roses) == 'blocked', 60)
+        again(x)
+        time.sleep(15)
+        held = {'told': [(blocked, 'did not open twice' in text, 'Your commission is kept' in text) for blocked, text in told(x, roses)], 'person': len(posts(x, 60, 'no pudo abrirse')),
+                'alerts': h.told(), 'opened': [len(h.record(t)['opened']) for t in ('t60', 't61')]}
+        assert held == {'told': [(True, True, True)], 'person': 1, 'alerts': [('service_unavailable', 1, 'open')], 'opened': [1, 1]}, held
+        relay.unlink()
+        relay.write_text(whole)
+        assert h.do('retry', 't60').returncode == 0, h.said[-1]
+        wait('repaired, it is done', lambda: x.harness_read('the roses is done'), 300)
+        wait('the alert ends', lambda: len(h.told()) == 2, 60)
+        time.sleep(5)
+        heard = ''.join(i['text'] for p in (h.state / 'daimon-t60/core/adapter').glob('native-*.json') for i in json.loads(p.read_text())['history'])
+        counts = {**held, 'told': len(told(x, roses)), 'state': stands(x, roses), 'ran': ran(h, 60, 'roses'), 'history': 'the word of Garden' in heard, 'opened': [len(h.record(t)['opened']) for t in ('t60', 't61')],
+                  'withdrawn': [h.record('t61')['state'], h.record('t61')['alert']], 'alerts': [s for *_, s in h.told()], 'old_turns': turns(x, since)}
+        assert counts == {**held, 'told': 1, 'state': 'done', 'ran': 1, 'history': True, 'opened': [2, 1], 'withdrawn': ['closed', None], 'alerts': ['open', 'resolved'], 'old_turns': 0}, counts
+        report('O18 a commission opens a closed Topic and that fails: whoever asked reads why, once, and repaired it is done once, with what was lived there', counts)
+
+
+def o19():
+    with host() as (x, h):
+        since = sleeps(x)
+        whole = h.entry
+        h.entry = {k: v for k, v in whole.items() if k != 'app_stream'}  # after the report of the class, which stays valid
+        h.model()
+        person_opens(x, 62, 'Meadow')
+        x.j.admit('Hello [fixture:reply=the meadow is here]', topic=62)
+        shut = lambda: posts(x, 62, 'no pudo abrirse')  # noqa: E731
+        wait('its person is told', shut, 300)
+        [grass] = commissions(x, h, ('Meadow', 'grass'))
+        wait('whoever asked reads that it is blocked', lambda: stands(x, grass) == 'blocked', 120)
+        again(x)
+        time.sleep(15)
+        held = {'told': len(shut()), 'kept': len(untaken(x, 62)), 'alerts': h.told(), 'gate': json.loads((h.state / 'daimon-t62/acceptance.verdict').read_text())['passed'],
+                'opened': len(h.record('t62')['opened']), 'asker': [(blocked, 'did not open twice' in text) for blocked, text in told(x, grass)]}
+        assert held == {'told': 1, 'kept': 1, 'alerts': [('service_unavailable', 1, 'open')], 'gate': False, 'opened': 0, 'asker': [(True, True)]}, held
+        h.entry = whole
+        h.model()
+        assert h.do('retry', 't62').returncode == 0, h.said[-1]
+        wait('repaired, it opens and answers', lambda: posts(x, 62, 'the meadow is here'), 300)
+        wait('the commission is done', lambda: x.harness_read('the grass is done'), 300)
+        wait('the alert ends', lambda: len(h.told()) == 2, 60)
+        time.sleep(5)
+        counts = {**held, 'told': len(shut()), 'answers': len(posts(x, 62, 'the meadow is here')), 'ran': ran(h, 62, 'grass'), 'state': stands(x, grass), 'asker': len(told(x, grass)), 'old_turns': turns(x, since)}
+        assert counts == {**held, 'answers': 1, 'ran': 1, 'state': 'done', 'asker': 1, 'old_turns': 0}, counts
+        report('O19 a new Topic that the gate refuses: its person is told and what is commissioned to it is blocked with why; repaired, it answers and does it once', counts)
+
+
 def run_cases(cases, at_once):
     """Those that are asked for, or all, some at once: each has a host of its own, and most of its time is waiting."""
     os.environ['FIXTURE_SESSIONS'] = f'{os.getpid()}-'  # each case is a process that comes here
@@ -1146,7 +1448,7 @@ def run_cases(cases, at_once):
             sys.exit(any(list(pool.map(alone, cases))))
 
 
-CASES = {'O1': o1, 'O2': o2, 'O3': o3, 'O4': o4, 'O5': o5, 'O6': o6, 'O7': o7, 'O8': o8, 'O9': o9, 'O10': o10, 'O11': o11, 'O12': o12, 'O13': o13, 'O14': o14}
+CASES = {'O1': o1, 'O2': o2, 'O3': o3, 'O4': o4, 'O5': o5, 'O6': o6, 'O7': o7, 'O8': o8, 'O9': o9, 'O10': o10, 'O11': o11, 'O12': o12, 'O13': o13, 'O14': o14, 'O15': o15, 'O16': o16, 'O17': o17, 'O18': o18, 'O19': o19}
 
 if __name__ == '__main__':
     run_cases(CASES, 3)
