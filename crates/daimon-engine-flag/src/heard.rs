@@ -1,9 +1,32 @@
 //! What a microphone heard that calls the daimon (#2189), as the module that
 //! listens gives it to the conversation it is configured for. Only what calls
 //! the daimon comes this way, never all that is heard.
+//!
+//! The being has one conversation that receives what comes for it and names
+//! none ([`Receives`]), made to speak with it. What is heard there does not
+//! count as an automatic turn of the core: it is counted here, where it comes
+//! in, by the hour and by the day, so that no module leaves the count by the
+//! name it gives to what it brings.
 
-use serde::Deserialize;
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use rusqlite::{Connection, OptionalExtension as _, params};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+use crate::store::{FlagStore, i, journal_in};
+use crate::{Admission, ConversationKey, EntryPoint, FlagError, IngressKind};
+
+/// The module that brings it.
+pub const MODULE: &str = "heard";
+
+const HOUR: u64 = 3_600_000;
+
+/// The longest that its answer is waited for.
+pub const LONGEST_WAIT_MS: u64 = 60_000;
 
 /// The longest text, and the longest name, in characters.
 const TEXT: usize = 4_000;
@@ -61,8 +84,164 @@ pub fn payload(dedup: &str, given: &str, now: u64) -> Result<Value, String> {
             heard["sure"] = sure.into();
         }
         return Ok(
-            json!({"module": "heard", "kind": "heard", "dedup": dedup, "text": text, "heard": heard}),
+            json!({"module": MODULE, "kind": "heard", "dedup": dedup, "text": text, "heard": heard}),
         );
     };
     Err(wrong)
+}
+
+/// The conversation that receives what comes for the being and names none, and
+/// how much may be heard there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Receives {
+    /// The conversation.
+    pub conversation: ConversationKey,
+    /// How many in an hour.
+    pub hour: u64,
+    /// How many in a day.
+    pub day: u64,
+}
+
+/// How something heard came in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Taken {
+    /// Where it is.
+    #[serde(flatten)]
+    pub admission: Admission,
+    /// The conversation it came to.
+    pub conversation: ConversationKey,
+    /// It came past the cap: it is kept there, with no answer yet.
+    pub held: bool,
+}
+
+fn receives_in(conn: &Connection) -> Result<Option<Receives>, FlagError> {
+    let sql = "SELECT value FROM meta WHERE key = 'receives'";
+    let kept: Option<String> = conn.query_row(sql, [], |r| r.get(0)).optional()?;
+    Ok(kept.map(|kept| serde_json::from_str(&kept)).transpose()?)
+}
+
+/// What was heard there after `since`, without what was past the cap: that got
+/// no turn, and who speaks on would never have room again.
+fn heard_since(conn: &Connection, to: &ConversationKey, since: u64) -> Result<u64, FlagError> {
+    let sql = "SELECT COUNT(*) FROM journal WHERE conversation = ?1 AND at > ?2
+        AND entry = 'alert' AND json_extract(payload, '$.heard.cap.past') = 0";
+    let n: i64 = conn.query_row(sql, params![to.as_str(), i(since)], |r| r.get(0))?;
+    Ok(n.unsigned_abs())
+}
+
+impl FlagStore {
+    /// The conversation that receives what comes for the being and names none.
+    pub fn receives(&self) -> Result<Option<Receives>, FlagError> {
+        receives_in(&self.conn)
+    }
+
+    /// Writes it.
+    pub fn set_receives(&mut self, receives: &Receives) -> Result<(), FlagError> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES('receives', ?1)",
+            [serde_json::to_string(receives)?],
+        )?;
+        Ok(())
+    }
+
+    /// Where the entry that serves a conversation has its local door: it says so
+    /// as it starts.
+    pub fn say_door(&self, key: &ConversationKey, door: &Path) -> Result<(), FlagError> {
+        self.keep(&door_of(key), &json!(door))
+    }
+
+    /// That door. `None`: no entry with one ever served it.
+    pub fn door(&self, key: &ConversationKey) -> Result<Option<PathBuf>, FlagError> {
+        let door = self.kept(&door_of(key))?;
+        Ok(door.and_then(|d| d.as_str().map(PathBuf::from)))
+    }
+
+    /// Gives something heard ([`payload`]) to a conversation, or to the one
+    /// that receives what names none, once for its id. `None`: none is named and
+    /// none receives it, and nothing is written.
+    pub fn journal_heard(
+        &mut self,
+        to: Option<ConversationKey>,
+        mut payload: Value,
+        now: u64,
+    ) -> Result<Option<Taken>, FlagError> {
+        let tx = self.tx()?;
+        let receives = receives_in(&tx)?;
+        let Some(to) = to.or_else(|| receives.as_ref().map(|r| r.conversation.clone())) else {
+            return Ok(None);
+        };
+        if let Some(Receives { hour, day, .. }) = receives.filter(|r| r.conversation == to) {
+            let full = |most, since| Ok::<_, FlagError>(heard_since(&tx, &to, since)? >= most);
+            let past =
+                full(hour, now.saturating_sub(HOUR))? || full(day, now.saturating_sub(24 * HOUR))?;
+            payload["heard"]["cap"] = json!({"hour": hour, "day": day, "past": past});
+        }
+        let dedup = payload["dedup"].as_str().unwrap_or_default().to_owned();
+        let (door, kind) = (EntryPoint::Alert, IngressKind::Return);
+        let admission = journal_in(&tx, &to, door, kind, &dedup, &payload, now)?;
+        // Of the same one given again, how it came in the first time.
+        let held = tx.query_row(
+            "SELECT json_extract(payload, '$.heard.cap.past') = 1 FROM journal
+             WHERE conversation = ?1 AND dedup = ?2",
+            params![to.as_str(), dedup],
+            |r| r.get::<_, Option<bool>>(0),
+        );
+        let held = held.optional()?.flatten().unwrap_or_default();
+        tx.commit()?;
+        Ok(Some(Taken {
+            admission,
+            conversation: to,
+            held,
+        }))
+    }
+}
+
+fn door_of(key: &ConversationKey) -> String {
+    format!("door:{key}")
+}
+
+/// Says one line at an entry's local door, and reads its answer.
+fn say_at(door: &Path, said: &Value, wait: Duration) -> std::io::Result<Value> {
+    let mut stream = UnixStream::connect(door)?;
+    stream.set_write_timeout(Some(wait))?;
+    stream.set_read_timeout(Some(wait))?;
+    stream.write_all(format!("{said}\n").as_bytes())?;
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line)?;
+    Ok(serde_json::from_str(&line)?)
+}
+
+/// Rings the bell of the entry at this door, which then reads its journal at
+/// once. Nothing depends on it: it looks by itself a moment later, and whoever
+/// rings waits for it no more than that.
+pub fn ring(door: PathBuf, key: &ConversationKey) {
+    const AT_MOST: Duration = Duration::from_millis(100);
+    let (done, rung) = std::sync::mpsc::channel();
+    let said = json!({ "rings": key });
+    std::thread::spawn(move || {
+        let _ = say_at(&door, &said, AT_MOST);
+        let _ = done.send(());
+    });
+    let _ = rung.recv_timeout(AT_MOST);
+}
+
+/// Asks the entry at this door for what follows the piece `after` of the answer
+/// to what was heard as `dedup`, and waits for it up to `wait_ms`.
+///
+/// # Errors
+/// No entry answers there, or it refuses.
+pub fn answer(
+    door: &Path,
+    key: &ConversationKey,
+    (dedup, after): (&str, u64),
+    wait_ms: u64,
+) -> Result<Value, String> {
+    let asked = json!({"dedup": dedup, "after": after, "wait_ms": wait_ms});
+    let said = json!({"heard_answer": {"of": key, "asked": asked}});
+    let wait = Duration::from_millis(wait_ms) + Duration::from_secs(5);
+    let answer = say_at(door, &said, wait).map_err(|e| format!("{key} is not served now: {e}"))?;
+    match answer["refused"].as_str() {
+        Some(why) => Err(why.into()),
+        None => Ok(answer),
+    }
 }

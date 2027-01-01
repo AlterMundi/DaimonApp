@@ -164,10 +164,11 @@
   function from(doc) {
     if (doc.role !== "peer") return undefined;
     if (doc.heard) {
-      const { place, microphone, at, seems, sure } = doc.heard;
+      const { place, microphone, at, seems, sure, cap } = doc.heard;
       const time = new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
       const who = seems ? ` · seems ${seems}${Number.isFinite(sure) ? ` (${Math.round(sure * 100)}%)` : ""}` : "";
-      return `Heard in ${place} (${microphone}) · ${time}${who}`;
+      const kept = cap?.past ? ` · kept: past the limit of ${cap.hour} an hour and ${cap.day} a day` : "";
+      return `Heard in ${place} (${microphone}) · ${time}${who}${kept}`;
     }
     const ref = typeof doc.author === "string" && doc.author.startsWith("dm:being:") ? doc.author.split(":").pop() : "";
     return ref ? `A peer · ${ref.slice(0, 8)}` : "A member of the tribe";

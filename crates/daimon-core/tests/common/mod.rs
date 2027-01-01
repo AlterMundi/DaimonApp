@@ -536,10 +536,20 @@ impl Sim {
 
     /// What a microphone heard, as the entry receives it (#2189).
     pub fn hear(&mut self, conv: &str, text: &str) -> OriginalId {
+        self.heard(conv, text, &serde_json::Value::Null)
+    }
+
+    /// The same, where its door counts it, and past its cap or not.
+    pub fn hear_counted(&mut self, conv: &str, text: &str, past: bool) -> OriginalId {
+        let cap = serde_json::json!({"hour": 30, "day": 200, "past": past});
+        self.heard(conv, text, &cap)
+    }
+
+    fn heard(&mut self, conv: &str, text: &str, cap: &serde_json::Value) -> OriginalId {
         self.seq += 1;
         let t = self.t();
         let heard = serde_json::json!({"chat_type": null, "raw": null, "heard": {"place": "kitchen",
-            "microphone": "table", "at": 1_798_000_000_000_u64, "seems": "Ana", "sure": 0.82}});
+            "microphone": "table", "at": 1_798_000_000_000_u64, "seems": "Ana", "sure": 0.82, "cap": cap}});
         let received = self.core.receive(
             t,
             Incoming {

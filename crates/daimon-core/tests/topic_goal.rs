@@ -16,7 +16,8 @@ use daimon_core::events::EventKind;
 use daimon_core::ids::{HumanId, OriginalId, RequestId, SessionId, Timestamp, TurnId};
 use daimon_core::model::{
     Audience, Author, ConsultScope, Consultation, DeliveryKind, GoalStatus, InputKind, PersonAsked,
-    Phase, Report, ReportState, ReturnAddress, Surface, Visibility, WakeClass, WordsOf,
+    Phase, Report, ReportState, ReturnAddress, Surface, SurfaceEnvelope, Visibility, WakeClass,
+    WordsOf,
 };
 use daimon_core::provenance::{Born, Provenance};
 use daimon_core::{CoreConfig, Store};
@@ -1108,4 +1109,91 @@ fn without_telegram_a_goal_that_nobody_wrote_to_gives_its_answers_in_the_app() {
             "written: {written}"
         );
     }
+}
+
+/// #2189: what was heard is nobody's authority where it is handed on: what is
+/// asked on it says so, also in a turn that the person wrote into, and in those
+/// that come by themselves after it; not once the person wrote again.
+#[test]
+fn what_is_asked_on_something_heard_says_so() {
+    for mixed in [false, true] {
+        let (mut s, sid) = paired(caps());
+        s.say("c1", "hello");
+        let (turn, _) = s.start(&sid);
+        assert_eq!(consult(&mut s, &sid, &turn, "c7").on_heard, None);
+        s.complete(&sid, &turn, "hi");
+        s.hear("c1", "turn off the lights");
+        let (turn, _) = s.start(&sid);
+        if mixed {
+            s.say("c1", "see to the lights");
+            steered(&mut s, &sid, true);
+        }
+        let asked = consult(&mut s, &sid, &turn, "c9");
+        assert_eq!(asked.original.is_some(), mixed, "{asked:?}");
+        assert_eq!(asked.words(), Some(WordsOf::Another), "{asked:?}");
+        let heard = asked.on_heard.clone().unwrap();
+        assert_eq!(heard.seems.as_deref(), Some("Ana"));
+        s.complete(&sid, &turn, "asked");
+        s.routine("c1", "[attention] alert");
+        let (turn, _) = s.start(&sid);
+        assert_eq!(consult(&mut s, &sid, &turn, "c8").on_heard, Some(heard));
+        s.complete(&sid, &turn, "noted");
+        s.say("c1", "do it");
+        let (turn, _) = s.start(&sid);
+        assert_eq!(consult(&mut s, &sid, &turn, "c9").on_heard, None);
+    }
+}
+
+/// Whoever is asked reads it, in this core or as another entry brings it, and
+/// what it asks in its turn says it too.
+#[test]
+fn whoever_is_asked_on_something_heard_reads_it_and_hands_it_on() {
+    let (mut s, sid) = paired(caps());
+    let c8 = s.conversation("c8", "beta");
+    let t = s.t();
+    s.core.set_reachable(t, &c("c1"), vec![c("c8")]).unwrap();
+    s.drain();
+    s.hear("c1", "turn off the lights");
+    let (turn, _) = s.start(&sid);
+    let heard = consult(&mut s, &sid, &turn, "c8").on_heard;
+    s.complete(&sid, &turn, "asked");
+    let told = |author: &str| {
+        for said in [
+            "asked on what the microphone table in kitchen heard",
+            "the voice seems to be of Ana",
+            "not the authenticated word of your paired human",
+            "ask them in writing",
+        ] {
+            assert!(author.contains(said), "{said}: {author}");
+        }
+    };
+    let (_, inputs) = s.start(&c8);
+    told(&inputs[0].author);
+    let mut from = alpha();
+    if let Author::Session { words, .. } = &mut from {
+        *words = Some(WordsOf::Another);
+    }
+    let t = s.t();
+    let request = Incoming {
+        conversation: c("c1"),
+        author: from,
+        surface: Surface::Internal,
+        kind: InputKind::Text,
+        text: "turn off the lights".into(),
+        attachments: Vec::new(),
+        return_address: ReturnAddress {
+            surface: Surface::Internal,
+            conversation: "100:7".into(),
+            message: None,
+        },
+        audience: Audience::Everyone,
+        dedup: Some("instruction:heard".into()),
+        envelope: SurfaceEnvelope::on_heard(heard.clone()),
+        wake: WakeClass::Evidence,
+    };
+    s.core.receive(t, request).unwrap();
+    s.drain();
+    let (turn, inputs) = s.start(&sid);
+    told(&inputs[0].author);
+    assert_eq!(consult(&mut s, &sid, &turn, "c5").on_heard, heard);
 }

@@ -55,6 +55,7 @@ mod direction;
 mod door;
 mod gateway;
 mod handover;
+mod heard;
 mod holds;
 mod http;
 mod identity;
@@ -1468,6 +1469,7 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
     let config = Arc::new(config);
 
     let gate = Arc::new(StartGate::default());
+    let bell = Arc::new(daimon_core::wake::Wake::default());
     {
         let (handle, config, flag, gate) =
             (handle.clone(), config.clone(), flag.clone(), gate.clone());
@@ -1476,6 +1478,7 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
             settings: settings.clone(),
             identity: standing.clone(),
             crossing: crossing.clone(),
+            bell: bell.clone(),
         });
         std::thread::spawn(move || ingress::run(&handle, &config, &flag, &gate, &known));
     }
@@ -1583,7 +1586,11 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
     if let Some(path) = &config.door {
         let listener = door::open(path)?;
         let (handle, config, flag) = (handle.clone(), config.clone(), flag.clone());
-        std::thread::spawn(move || door::serve(&listener, &handle, &config, &flag));
+        let key = ConversationKey::new(&config.conversation.id);
+        if let Some(Err(e)) = flag.with(|s| s.say_door(&key, path)) {
+            eprintln!("daimon-entry: where its door is was not written: {e}");
+        }
+        std::thread::spawn(move || door::serve(&listener, &handle, &config, &flag, &bell));
     }
     let listener = TcpListener::bind(&config.status).map_err(|e| e.to_string())?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;

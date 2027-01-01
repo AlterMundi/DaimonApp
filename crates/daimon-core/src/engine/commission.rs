@@ -34,8 +34,8 @@ use crate::model::{
     Attachment, AttemptState, AttemptVia, Audience, Author, Commission, CommissionState,
     ConsultScope, Consultation, ConsultationState, Conversation, InputKind, Obligation,
     ObligationState, Original, Phase, ProjectMark, Receipts, Report, ReportState, ResultPart,
-    ReturnAddress, Surface, TakenOff, TaskEnd, Turn, TurnKind, TurnResult, TurnState, Visibility,
-    Wait, WaitBy, WakeClass, WakeOn, short_time,
+    ReturnAddress, Surface, SurfaceEnvelope, TakenOff, TaskEnd, Turn, TurnKind, TurnResult,
+    TurnState, Visibility, Wait, WaitBy, WakeClass, WakeOn, short_time,
 };
 use crate::provenance::{Born, Provenance, Told};
 
@@ -894,7 +894,7 @@ impl Core {
         o.attempts = Vec::new();
         o.wake = WakeClass::Routine;
         o.dedup = Some(format!("{REMINDER}{id}:{n}"));
-        o.envelope = None;
+        o.envelope = SurfaceEnvelope::on_heard(o.asked_on().cloned());
         o.commission = None;
         self.emit(EventKind::OriginalReceived {
             original: o.id.clone(),
@@ -1303,6 +1303,7 @@ impl Core {
             shared_turn: Vec::new(),
             handed: None,
             answered_for: None,
+            on_heard: None,
         });
         self.emit(EventKind::ConsultationOpened {
             consultation: cid.clone(),

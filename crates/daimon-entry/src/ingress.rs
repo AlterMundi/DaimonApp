@@ -19,7 +19,7 @@ use daimon_core::host::HostHandle;
 use daimon_core::ids::{ConversationId, HumanId, Order};
 use daimon_core::model::{
     Audience, Author, AuthorEvidence, InputKind, ON_ANOTHERS_WORDS, PEER_MESSAGES, ReturnAddress,
-    Surface, WakeClass,
+    Surface, SurfaceEnvelope, WakeClass,
 };
 use daimon_engine_flag::{
     ConversationKey, Engine, EntryPoint, FlagError, FlagStore, IngressKind, JournalEntry,
@@ -134,6 +134,8 @@ pub(crate) struct Known {
     pub identity: Option<Arc<crate::identity::Identity>>,
     /// The crossing to and from other releases.
     pub crossing: Option<Arc<crate::crossing::Crossing>>,
+    /// Rung when something waits in the journal (door.rs).
+    pub bell: Arc<daimon_core::wake::Wake>,
 }
 
 impl Known {
@@ -177,6 +179,8 @@ pub(crate) fn run(
     let mut paused = pause::Seen::default();
     let mut held = None;
     loop {
+        // Before the journal is read: what comes during the pass is not missed.
+        let rung = known.bell.seen();
         // Before any item: none begins work the person paused.
         pause::pass(handle, config, flag, &mut paused);
         holds::pass(handle, config, flag, &mut held);
@@ -328,7 +332,7 @@ pub(crate) fn run(
         }
         ledger::pass(handle, config, flag, known, &mut read);
         restart_for_settings(handle, config, &known.settings);
-        std::thread::sleep(Duration::from_millis(100));
+        known.bell.wait(rung, Duration::from_millis(100));
     }
 }
 
@@ -953,7 +957,7 @@ pub(crate) fn receive_request(
             Err(unknown) => return Some(ledger::unknown_project(flag, config, request, &unknown)),
         },
     };
-    let incoming = original(
+    let mut incoming = original(
         config,
         author(request),
         Surface::Internal,
@@ -961,6 +965,8 @@ pub(crate) fn receive_request(
         None,
         format!("instruction:{}", request.instruction),
     );
+    // As its sender's core read it: whoever works on it is told.
+    incoming.envelope = SurfaceEnvelope::on_heard(request.on_heard.clone());
     // Its core changes the goal and shows it; the harness is asked nothing.
     if let Some(change) = request.goal.clone() {
         let person = request.person_asked.clone();
@@ -1863,7 +1869,7 @@ fn heard(config: &Config, p: &Value, text: &str, dedup: String) -> Item {
     let mut said = incoming(config, author, Surface::Internal, text, place, dedup);
     said.kind = InputKind::VoiceTranscript;
     said.wake = WakeClass::Routine;
-    said.envelope = Some(daimon_core::model::SurfaceEnvelope {
+    said.envelope = Some(SurfaceEnvelope {
         heard: Some(heard),
         ..Default::default()
     });

@@ -694,3 +694,19 @@ fn a_correction_acknowledged_unread_after_the_end_is_not_answered() {
     assert_eq!(s.original(&b).answers, 0);
     assert_ne!(s.outcome_of(&b), "settled");
 }
+
+/// #2189: whoever speaks to a microphone waits for the words as they come too:
+/// each text is the conversation's as the harness completes it, once.
+#[test]
+fn what_is_heard_is_told_as_it_is_written() {
+    let mut s = sim();
+    let sid = s.conversation("c1", "alpha");
+    s.hear("c1", "are you there?");
+    let (turn, _) = s.start(&sid);
+    message(&mut s, &sid, &turn, 0, "I am here.");
+    assert_eq!(seen(&mut s), ["I am here."]);
+    message(&mut s, &sid, &turn, 1, "It is noon.");
+    assert_eq!(seen(&mut s), ["It is noon."]);
+    s.outcome(&sid, &turn, completed(&["I am here.", "It is noon."]));
+    assert!(seen(&mut s).is_empty());
+}

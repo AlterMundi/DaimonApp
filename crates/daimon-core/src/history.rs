@@ -838,6 +838,9 @@ impl Fragment {
         } else {
             written_by(&o.author, o.surface, human, evidence)
         };
+        if let Some(heard) = o.asked_on() {
+            let _ = write!(who, ", {}", heard.behind());
+        }
         if let Some(by) = o.forwarded() {
             let _ = write!(
                 who,

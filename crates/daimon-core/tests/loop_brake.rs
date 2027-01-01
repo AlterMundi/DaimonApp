@@ -2465,3 +2465,46 @@ fn what_is_heard_is_never_mute_under_another_pause() {
     assert_eq!(notices(&s), 2);
     assert!(paused(&s).unwrap().contains("microphone"));
 }
+
+/// #2189: in the conversation made to speak with the being the door counts what
+/// is heard, by the hour and the day: it spends nothing here. What comes past
+/// that is kept, which is said once, until a person writes or there is room.
+#[test]
+fn what_its_door_counted_spends_no_turn_and_waits_only_past_its_cap() {
+    let mut s = sim(caps());
+    let sid = s.conversation("c1", "alpha");
+    for n in 0..3 * LIMIT {
+        s.hear_counted("c1", &format!("call {n}"), false);
+        s.serve(&sid, "here");
+    }
+    assert_eq!((paused(&s), notices(&s)), (None, 0));
+    let said = |s: &Sim| {
+        let told = s.obs().deliveries.into_iter().map(|d| d.text);
+        told.filter(|t| t.starts_with("Kept: what the microphones hear"))
+            .count()
+    };
+    for (release, person) in [("there is room", false), ("it is me", true)] {
+        let told = said(&s);
+        let kept = s.hear_counted("c1", "past it", true);
+        s.hear_counted("c1", "past it too", true);
+        s.advance(60_000);
+        assert!(s.take_prepare(&sid).is_none(), "it went on");
+        assert_eq!((paused(&s), said(&s)), (None, told + 1), "said once");
+        assert_eq!(s.outcome_of(&kept), "queued");
+        // What its own work brings goes on, and frees nothing.
+        s.module("c1", "CI finished: green");
+        s.serve(&sid, "ok");
+        assert_eq!(s.outcome_of(&kept), "queued");
+        if person {
+            s.say("c1", release);
+        } else {
+            s.hear_counted("c1", release, false);
+        }
+        for _ in 0..2 {
+            if s.outcome_of(&kept) != "settled" {
+                s.serve(&sid, "yes");
+            }
+        }
+        assert_eq!(s.outcome_of(&kept), "settled", "{release}");
+    }
+}

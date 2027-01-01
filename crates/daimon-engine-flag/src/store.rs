@@ -102,6 +102,12 @@ fn waiting_on(
     Ok(found)
 }
 
+/// Whether a handover of any conversation is in progress, or was left so.
+fn any_handover(conn: &Connection) -> Result<bool, FlagError> {
+    let sql = "SELECT EXISTS(SELECT 1 FROM handovers)";
+    Ok(conn.query_row(sql, [], |r| r.get(0))?)
+}
+
 /// The flag store.
 pub struct FlagStore {
     pub(crate) conn: Connection,
@@ -1066,11 +1072,11 @@ impl FlagStore {
     }
 
     /// What is kept under `key`, which only this version writes.
-    fn kept(&self, key: &str) -> Result<Option<Value>, FlagError> {
+    pub(crate) fn kept(&self, key: &str) -> Result<Option<Value>, FlagError> {
         kept_in(&self.conn, key)
     }
 
-    fn keep(&self, key: &str, value: &Value) -> Result<(), FlagError> {
+    pub(crate) fn keep(&self, key: &str, value: &Value) -> Result<(), FlagError> {
         self.conn.execute(
             "INSERT INTO meta(key, value) VALUES(?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -1506,9 +1512,7 @@ impl FlagStore {
         now: u64,
     ) -> Result<Admission, FlagError> {
         let tx = self.tx()?;
-        expire_in(&tx, now)?;
-        let receiving = owner_in(&tx, key)?.kept_by().other();
-        let admission = admit_in(&tx, key, receiving, entry, kind, dedup, payload, now)?;
+        let admission = journal_in(&tx, key, entry, kind, dedup, payload, now)?;
         tx.commit()?;
         Ok(admission)
     }
@@ -1660,6 +1664,21 @@ pub fn canonical_key(selector: &str) -> Option<String> {
     explicit_key(selector).map(|(chat, thread)| format!("{chat}:{thread}"))
 }
 
+/// [`FlagStore::journal_for_owner`], within a write.
+pub(crate) fn journal_in(
+    tx: &Transaction<'_>,
+    key: &ConversationKey,
+    entry: EntryPoint,
+    kind: IngressKind,
+    dedup: &str,
+    payload: &Value,
+    now: u64,
+) -> Result<Admission, FlagError> {
+    expire_in(tx, now)?;
+    let receiving = owner_in(tx, key)?.kept_by().other();
+    admit_in(tx, key, receiving, entry, kind, dedup, payload, now)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn admit_in(
     tx: &Transaction<'_>,
@@ -1787,6 +1806,15 @@ impl FlagStore {
         now: u64,
         limit: usize,
     ) -> Result<Vec<JournalEntry>, FlagError> {
+        // Every entry of the host asks this several times a second, and nearly
+        // always there is nothing: then none takes the one writer's turn of the
+        // store, which whoever has something to write would wait for.
+        if let Some(key) = only.map(ConversationKey::new)
+            && waiting_on(&self.conn, engine, &key)?.is_empty()
+            && !any_handover(&self.conn)?
+        {
+            return Ok(Vec::new());
+        }
         let tx = self.tx()?;
         expire_in(&tx, now)?;
         let unrecorded = if off_in(&tx)? {

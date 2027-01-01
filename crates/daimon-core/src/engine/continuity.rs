@@ -815,7 +815,10 @@ fn who(o: &Original) -> String {
             Some(by) => format!("human:{id}, forwarding a message of {by}"),
             None => format!("human:{id}"),
         },
-        other => format!("{other:?}"),
+        other => match o.asked_on() {
+            Some(heard) => format!("{other:?}, {}", heard.behind()),
+            None => format!("{other:?}"),
+        },
     }
 }
 

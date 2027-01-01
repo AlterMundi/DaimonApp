@@ -407,7 +407,10 @@ readers are not switched yet.
   it was said, in milliseconds; the event's own `at` is when it was received)
   and, only if the module that listens says so, `seems` (a name) and `sure` (0
   to 1). `seems` is a guess that nothing authenticated: show it as "seems", with
-  `sure` if it is there. `author` and `name` are not there. Its answer is a
+  `sure` if it is there. In the conversation that receives what comes for the
+  being, `heard` also has `cap`, with `hour` and `day` (how many may be heard
+  there) and `past`: with `past: true` it came past that, and is kept with no
+  answer yet; its statuses say when it has one. `author` and `name` are not there. Its answer is a
   `reply` like any other, with no `asked_by`.
   What a turn says while it runs is a `reply` with `kind: "progress"`. The answer
   of the turn is its last text, which may be in pieces, and it is said in one of

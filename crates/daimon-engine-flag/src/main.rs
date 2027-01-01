@@ -47,7 +47,9 @@
 //! daimon-engine-flag STORE stop KEY
 //! daimon-engine-flag STORE admit KEY old|new ENTRY human|return|control DEDUP PAYLOAD_JSON
 //! daimon-engine-flag STORE alert KEY DEDUP TEXT
-//! daimon-engine-flag STORE heard KEY DEDUP JSON
+//! daimon-engine-flag STORE receives [KEY HOUR DAY]
+//! daimon-engine-flag STORE heard [KEY] DEDUP JSON
+//! daimon-engine-flag STORE heard-answer KEY DEDUP AFTER WAIT_MS
 //! daimon-engine-flag STORE say-in-app KEY HOME ID TEXT
 //! daimon-engine-flag STORE recover
 //! ```
@@ -74,7 +76,17 @@
 //!
 //! `heard` gives it, by the same door, what a microphone heard that calls the
 //! daimon ([`daimon_engine_flag::heard`]): it is shown in the conversation as a
-//! message that comes in, and so is its answer.
+//! message that comes in, and so is its answer. With no KEY it goes to the one
+//! that `receives` names.
+//!
+//! `receives` says which conversation receives what comes for the being and
+//! names none, or writes it, with how much may be heard there in an HOUR and in
+//! a DAY. Nothing is guessed: until it is written there is none.
+//!
+//! `heard-answer` gives what follows the piece AFTER (0: the first) of the
+//! answer to what was heard as DEDUP, as the conversation shows it: a piece as
+//! it is written, or that it finished. It waits for it once, up to `WAIT_MS`, and
+//! then says that it is not there yet, with the exit status 3.
 
 #![forbid(unsafe_code)]
 
@@ -337,6 +349,9 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
                 _ => daimon_engine_flag::IngressKind::Control,
             };
             let payload: Value = serde_json::from_str(arg(args, 6)?).map_err(|e| e.to_string())?;
+            if payload["module"] == heard::MODULE {
+                return Err("what was heard comes in by `heard`, which counts it".into());
+            }
             value(store.admit(&key()?, receiving, entry, kind, arg(args, 5)?, &payload, t))
         }
         "alert" => value(store.journal_for_owner(
@@ -348,15 +363,39 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
             t,
         )),
         "heard" => {
-            let payload = heard::payload(arg(args, 2)?, arg(args, 3)?, t)?;
-            value(store.journal_for_owner(
-                &key()?,
-                daimon_engine_flag::EntryPoint::Alert,
-                daimon_engine_flag::IngressKind::Return,
-                arg(args, 2)?,
-                &payload,
-                t,
-            ))
+            // With or without the conversation.
+            let (to, n) = match args.len() {
+                3 => (None, 1),
+                _ => (Some(key()?), 2),
+            };
+            let payload = heard::payload(arg(args, n)?, arg(args, n + 1)?, t)?;
+            let taken = store.journal_heard(to, payload, t).map_err(|e| e.to_string())?;
+            let taken = taken.ok_or("no conversation is named, and none receives what comes for the being: name it, or write it with `receives KEY HOUR DAY`")?;
+            if let Ok(Some(door)) = store.door(&taken.conversation) {
+                heard::ring(door, &taken.conversation);
+            }
+            value(Ok(taken))
+        }
+        "heard-answer" => {
+            let (key, wait) = (key()?, num(args, 4)?);
+            if wait > heard::LONGEST_WAIT_MS {
+                return Err(format!("WAIT_MS is {} at most", heard::LONGEST_WAIT_MS));
+            }
+            let door = store.door(&key).map_err(|e| e.to_string())?;
+            let door = door.ok_or_else(|| format!("no entry serves {key}"))?;
+            heard::answer(&door, &key, (arg(args, 2)?, num(args, 3)?), wait)
+        }
+        "receives" => {
+            if args.len() > 1 {
+                let per = |n| num(args, n).and_then(|n| if n > 0 { Ok(n) } else { Err("HOUR and DAY are 1 or more".into()) });
+                let receives = heard::Receives {
+                    conversation: key()?,
+                    hour: per(2)?,
+                    day: per(3)?,
+                };
+                store.set_receives(&receives).map_err(|e| e.to_string())?;
+            }
+            value(store.receives())
         }
         // Of a being with no Telegram, by who opens and starts its Topics:
         // one sentence of a conversation, which the Gateway shows in the app
@@ -400,7 +439,12 @@ fn main() {
             .and_then(|mut store| command(&mut store, &args[1..]))
     };
     match result {
-        Ok(v) => println!("{v}"),
+        Ok(v) => {
+            println!("{v}");
+            if v["state"] == "not_yet" {
+                std::process::exit(3);
+            }
+        }
         Err(e) => {
             println!("{}", json!({ "error": e }));
             std::process::exit(1);

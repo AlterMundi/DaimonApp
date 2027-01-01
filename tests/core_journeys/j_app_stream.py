@@ -99,6 +99,12 @@ S30. what a microphone heard (#2189) comes in with its origin, in the app and in
      is a module. The same id again, also after a restart, is nothing. Past the
      limit of turns in a row the next one waits, the conversation says so, and
      a person's message lets it go on.
+S31. what is heard and names no conversation goes to the one that receives it,
+     and is refused while none does. Whoever gave it reads its answer a text at
+     a time, each while the turn still runs, and then its end, or that it is not
+     there yet. It spends none of the automatic turns; past the limit of an hour
+     one is kept, shown as kept and said, also after a restart, until a person
+     writes.
 S26. (only with the earlier release's programs) a store where that column is:
      the earlier entry and the Gateway write and read on, the Gateway exports a
      topic, and this release goes on after them.
@@ -1227,6 +1233,49 @@ def heard_aloud():
         assert len(x.observe()['turns']) == 5, x.observe()['turns']
 
 
+
+def heard_for_the_being():
+    """What names no conversation goes to the one that receives it, and its
+    answer is read there piece by piece, as it is written."""
+    words = {'program': str(pathlib.Path(sys.argv[2]).resolve()), 'profile': 'words', 'args': []}
+    with Gateway() as g, rig(g, adapter=words, core={'automatic_limit': 1}, door=lambda root: str(root / 'door.sock')) as x:
+        cli = [str(BIN / 'daimon-engine-flag'), str(x.root / 'flag.sqlite')]
+
+        def hear(key, text, code=0):
+            given = {'text': text, 'place': 'kitchen', 'microphone': 'table', 'at': int(time.time() * 1000), 'seems': 'Ana', 'sure': 0.82}
+            p = subprocess.run([*cli, 'heard', key, json.dumps(given)], capture_output=True, text=True, timeout=20)
+            assert p.returncode == code, p.stdout + p.stderr
+            return json.loads(p.stdout)
+
+        def answer(key, after, wait_ms=20000):
+            p = subprocess.run([*cli, 'heard-answer', x.key, key, str(after), str(wait_ms)], capture_output=True, text=True, timeout=40)
+            return p.returncode, json.loads(p.stdout)
+        assert 'none receives' in hear('mic:0', 'Hello?', code=1)['error']
+        x.flag('receives', x.key, '2', '9')
+        assert answer('mic:1', 0, 200) == (3, {'state': 'not_yet', 'as': 'not_here'})
+        came = hear('mic:1', 'Are you there? [fixture:texts=I am here.+It is noon.,every=1500,linger=1500]')
+        assert (came['conversation'], came['held']) == (x.key, False), came
+        assert answer('mic:1', 0) == (0, {'state': 'piece', 'piece': 1, 'kind': 'text', 'text': 'I am here.'})
+        assert [t['state'] for t in x.observe()['turns']] == ['running'], 'it waited for the end of the turn'
+        code, late = answer('mic:1', 1, 100)
+        assert (code, late) == (3, {'state': 'not_yet', 'as': 'working'}), late
+        assert answer('mic:1', 1)[1]['text'] == 'It is noon.'
+        assert answer('mic:1', 2) == (0, {'state': 'finished', 'as': 'answered', 'pieces': 2})
+        # What the chat shows is the same.
+        wait('the answer on Telegram', lambda: x.texts('It is noon.'))
+        # The limit of automatic turns is of one: what is heard here is no such turn.
+        hear('mic:2', 'And now? [fixture:texts=Still here.]')
+        assert answer('mic:2', 0)[1]['text'] == 'Still here.'
+        assert hear('mic:3', 'Once more? [fixture:texts=Yes.]')['held']
+        wait('the limit told', lambda: x.texts('Kept: what the microphones hear'))
+        wait('it is shown as kept', lambda: [m for m in x.texts('Once more?') if 'retenido' in m])
+        assert answer('mic:3', 0, 500) == (3, {'state': 'not_yet', 'as': 'held'}) and len(x.observe()['turns']) == 2
+        x.restart()
+        assert answer('mic:3', 0, 500)[0] == 3 and len(x.texts('Kept: ')) == 1
+        x.say('It is me [fixture:texts=Good.]')
+        assert answer('mic:3', 0)[1]['text'] == 'Yes.'
+
+
 if __name__ == '__main__':
     assert OLD, 'usage: j_app_stream.py <daimon-entry> <daimon-reference-adapter> <telecodex (release)>'
     if len(sys.argv) > 4:
@@ -1262,4 +1311,5 @@ if __name__ == '__main__':
          ('S27 one asked in the app too, exactly, before the Gateway shows it', cut_answer_in_the_app),
          ('S28 what the being sends over Matrix is there once, whole', sent_to_others),
          ('S29 the last words said to the app are its answer, once', named_in_its_place),
-         ('S30 what a microphone heard comes in with its origin, and is answered once in the conversation', heard_aloud)])
+         ('S30 what a microphone heard comes in with its origin, and is answered once in the conversation', heard_aloud),
+         ('S31 what is heard for the being goes where it was written, is read as it is answered, and waits past its limit', heard_for_the_being)])

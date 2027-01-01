@@ -485,6 +485,12 @@ fn heard_at(heard: &Heard) -> String {
             said = format!("{said} ({sure} %)");
         }
     }
+    if let Some(cap) = heard.past() {
+        said = format!(
+            "{said} · retenido: pasó el tope de {} por hora y {} por día",
+            cap.hour, cap.day
+        );
+    }
     said
 }
 

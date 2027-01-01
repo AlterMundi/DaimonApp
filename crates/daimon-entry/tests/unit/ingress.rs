@@ -2215,6 +2215,7 @@ fn known(config: &Config, settings: Settings) -> Arc<Known> {
     let launcher = crate::EntryLauncher::of(config, &Arc::default());
     let reports = launcher.unwrap_or_else(|e| panic!("{e}")).reports();
     Arc::new(Known {
+        bell: Arc::default(),
         reports: Arc::new(reports),
         settings: Arc::new(settings),
         identity: None,

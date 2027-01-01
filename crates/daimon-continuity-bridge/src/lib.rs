@@ -1302,6 +1302,7 @@ fn carry_more(
             also_for: None,
             set_off_by: None,
             answered_for: None,
+            on_heard: None,
             opened_at: opened,
             id: ConsultationId::new(format!("c-{id}")),
             from: ConversationId::new(key("caller_chat", "caller_topic")),

@@ -24,7 +24,7 @@ use crate::model::{
     FenceReason, Goal, GoalStatus, Hold, HoldScope, InputKind, InterruptCause, InterruptReason,
     Obligation, ObligationState, Original, Phase, ProgressText, ProjectMark, Receipts,
     RefusalReason, ResolveAction, ReturnAddress, Session, SessionState, Spend, StopRecord, Surface,
-    Turn, TurnClock, TurnKind, TurnResult, TurnState, WakeClass,
+    SurfaceEnvelope, Turn, TurnClock, TurnKind, TurnResult, TurnState, WakeClass,
 };
 
 /// What a goal waits for, from its stored turns (#1823, design §10.1).
@@ -2685,7 +2685,7 @@ impl Core {
             declined_by: Vec::new(),
             wake: crate::model::WakeClass::Evidence,
             dedup: None,
-            envelope: None,
+            envelope: SurfaceEnvelope::on_heard(c.on_heard.clone()),
             commission: None,
             again: None,
             speaks_to: None,
@@ -2761,6 +2761,7 @@ impl Core {
             shared_turn: Vec::new(),
             handed: None,
             answered_for: None,
+            on_heard: self.heard_before(&conv.id, live),
         };
         // Outside this core (#1728) the request is the other engine's to keep.
         if self.state.conversations.contains_key(&c.to) {
