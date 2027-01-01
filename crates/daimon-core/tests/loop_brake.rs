@@ -2444,6 +2444,34 @@ fn what_is_heard_is_answered_up_to_the_bound_and_the_conversation_says_so() {
     s.complete(&sid, &turn, "here");
 }
 
+/// #2189: what joins the turn that answers another counts as one with its own:
+/// a loudspeaker heard by its microphone does not go on for ever in one turn.
+#[test]
+fn what_is_heard_and_joins_a_turn_counts_too() {
+    let mut s = sim(caps());
+    let sid = s.conversation("c1", "alpha");
+    s.hear("c1", "a call");
+    let (turn, _) = s.start(&sid);
+    let steer = |s: &mut Sim| s.take_request(&sid, |r| matches!(r, Request::Steer { .. }));
+    for _ in 1..LIMIT {
+        s.hear("c1", "its echo");
+        let Some(Request::Steer { input, .. }) = steer(&mut s) else {
+            panic!("it does not join");
+        };
+        let event = AdapterEvent::Steered {
+            attempt: input.attempt,
+            ack: SteerAck::Incorporated,
+            unread: false,
+        };
+        s.event(&sid, event);
+    }
+    let waits = s.hear("c1", "its echo");
+    assert!(steer(&mut s).is_none(), "it went on");
+    s.complete(&sid, &turn, "here");
+    assert!(s.take_prepare(&sid).is_none(), "it went on");
+    assert_eq!(s.outcome_of(&waits), "queued");
+}
+
 /// A goal paused by the brake leaves what is heard answered, as an alert is;
 /// when that reaches its own bound the conversation says that too.
 #[test]
@@ -2478,18 +2506,22 @@ fn what_its_door_counted_spends_no_turn_and_waits_only_past_its_cap() {
         s.serve(&sid, "here");
     }
     assert_eq!((paused(&s), notices(&s)), (None, 0));
-    let said = |s: &Sim| {
+    let kept_notices = |s: &Sim| {
         let told = s.obs().deliveries.into_iter().map(|d| d.text);
         told.filter(|t| t.starts_with("Kept: what the microphones hear"))
             .count()
     };
     for (release, person) in [("there is room", false), ("it is me", true)] {
-        let told = said(&s);
+        let told = kept_notices(&s);
         let kept = s.hear_counted("c1", "past it", true);
         s.hear_counted("c1", "past it too", true);
         s.advance(60_000);
         assert!(s.take_prepare(&sid).is_none(), "it went on");
-        assert_eq!((paused(&s), said(&s)), (None, told + 1), "said once");
+        assert_eq!(
+            (paused(&s), kept_notices(&s)),
+            (None, told + 1),
+            "said once"
+        );
         assert_eq!(s.outcome_of(&kept), "queued");
         // What its own work brings goes on, and frees nothing.
         s.module("c1", "CI finished: green");

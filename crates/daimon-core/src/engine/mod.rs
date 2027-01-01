@@ -11,6 +11,7 @@
 //! An operation that fails leaves the state as it was committed: the core
 //! reloads from the store and drops the pending effects.
 
+mod aloud;
 mod arbiter;
 mod back;
 mod brake;

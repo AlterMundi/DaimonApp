@@ -640,6 +640,7 @@ fn message(core: &Core, owed: &Owed, kept: &Kept, who: Option<&str>) -> Next {
             quiet: true,
             speaks_to: None,
             cut: None,
+            aloud: None,
         },
     };
     let marked = Owed {

@@ -13,7 +13,7 @@
 //!
 //! It is also the entry's bell: `{"rings": CHAT:THREAD}` says that something
 //! waits in its journal, which it then reads at once. What gives something heard
-//! rings it, and asks here for the answer (heard.rs).
+//! rings it, asks here for the answer, and says what was heard of it (heard.rs).
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
@@ -189,7 +189,9 @@ fn exchange(
         return Ok(json!({ "takes_work": takes }));
     }
     if let Ok(asked) = serde_json::from_str::<Beside>(&line) {
-        let (Beside::Rings(to) | Beside::HeardAnswer { of: to, .. }) = &asked;
+        let (Beside::Rings(to)
+        | Beside::HeardAnswer { of: to, .. }
+        | Beside::HeardReceipt { of: to, .. }) = &asked;
         if *to != config.conversation.id {
             return Err("this is not that conversation".into());
         }
@@ -199,6 +201,7 @@ fn exchange(
                 Ok(json!({ "rung": true }))
             }
             Beside::HeardAnswer { of, asked } => heard::answer(handle, &of, &asked),
+            Beside::HeardReceipt { of, said } => heard::receipt(handle, &of, said),
         };
     }
     let request = read(&line)?;
@@ -211,6 +214,7 @@ fn exchange(
 enum Beside {
     Rings(String),
     HeardAnswer { of: String, asked: heard::Asked },
+    HeardReceipt { of: String, said: heard::Receipt },
 }
 
 /// The old engine asks, before it pays for something this conversation would

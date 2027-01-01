@@ -1390,6 +1390,7 @@ fn carry_more(
                 quiet: false,
                 speaks_to: None,
                 cut: None,
+                aloud: None,
             };
             put(docs, "delivery", &d.id.0.clone(), &d)?;
         }
@@ -1439,6 +1440,7 @@ fn carry_more(
                 quiet: false,
                 speaks_to: None,
                 cut: None,
+                aloud: None,
             };
             put(docs, "delivery", &x.id.0.clone(), &x)?;
         }

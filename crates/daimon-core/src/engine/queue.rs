@@ -938,6 +938,11 @@ impl Core {
         {
             last.text.push_str(&note);
         }
+        if let Some(first) = inputs.first_mut()
+            && let Some(note) = self.aloud_note(conv, &turn_id, None)
+        {
+            first.text = format!("{note}\n\n{}", first.text);
+        }
         self.put_turn(Turn {
             id: turn_id.clone(),
             session: sid.clone(),
@@ -1068,12 +1073,13 @@ impl Core {
             let (surface, conversation) = destination(o);
             (surface, conversation.to_owned())
         });
+        let heard = self.only_heard(turn);
         let mut candidates: Vec<Original> = self
             .queued_of(conv)
             .filter(|o| {
                 &o.conversation == conv
                     && o.phase == Phase::Queued
-                    && first_class(o)
+                    && (first_class(o) || heard && o.heard().is_some())
                     && self.gate(o) == Gate::Goes
                     && !self.waits_for_input(o)
                     && !self.waits_on_failures(o)
@@ -1102,6 +1108,10 @@ impl Core {
             });
         }
         for mut o in candidates {
+            // A person's message that was just offered comes before it.
+            if !first_class(&o) && !self.only_heard(turn) {
+                continue;
+            }
             let aid = AttemptId::new(self.next_id("a"));
             self.put_attempt(Attempt {
                 id: aid.clone(),
@@ -1122,6 +1132,9 @@ impl Core {
             if let Some(note) = self.given_before(&o, sid, &[]) {
                 input.text.push_str(&note);
             }
+            if let Some(note) = self.aloud_note(conv, &turn.id, Some(&aid)) {
+                input.text = format!("{note}\n\n{}", input.text);
+            }
             o.attempts.push(aid);
             let oid = o.id.clone();
             self.put_original(o);
@@ -1134,6 +1147,19 @@ impl Core {
                 },
             );
         }
+    }
+
+    /// Whether all that a turn has, and was offered, is what microphones heard.
+    /// What is heard while it runs joins it: two that hear the same call, or
+    /// somebody who goes on speaking, get one answer. Into any other turn it
+    /// does not go: there it waits for its own.
+    fn only_heard(&self, turn: &Turn) -> bool {
+        let heard =
+            |o: &OriginalId| (self.state.originals.get(o)).is_some_and(|o| o.heard().is_some());
+        let mut offered = self.state.attempts.values().filter(|a| a.turn == turn.id);
+        !turn.originals.is_empty()
+            && turn.originals.iter().all(heard)
+            && offered.all(|a| heard(&a.original))
     }
 
     /// Whether a turn gives a person's message again, only for them to resume

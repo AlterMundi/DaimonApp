@@ -105,6 +105,10 @@ S31. what is heard and names no conversation goes to the one that receives it,
      there yet. It spends none of the automatic turns; past the limit of an hour
      one is kept, shown as kept and said, also after a restart, until a person
      writes.
+S32. the same call heard by two microphones, the second while the first is being
+     answered, is one turn and one answer, which only the first id gives. What
+     was heard of it aloud opens no turn; the app has it, and the model reads it
+     at the beginning of what comes next.
 S26. (only with the earlier release's programs) a store where that column is:
      the earlier entry and the Gateway write and read on, the Gateway exports a
      topic, and this release goes on after them.
@@ -1276,6 +1280,54 @@ def heard_for_the_being():
         assert answer('mic:3', 0)[1]['text'] == 'Yes.'
 
 
+def heard_together():
+    """Two microphones hear the same call: one turn and one answer. What was
+    heard of it begins what the model reads next, and the app has it."""
+    words = {'program': str(pathlib.Path(sys.argv[2]).resolve()), 'profile': 'words', 'args': []}
+    with Gateway() as g, rig(g, adapter=words, door=lambda root: str(root / 'door.sock')) as x:
+        def cli(*args, code=0):
+            p = subprocess.run([str(BIN / 'daimon-engine-flag'), str(x.root / 'flag.sqlite'), *args], capture_output=True, text=True, timeout=40)
+            assert p.returncode == code, p.stdout + p.stderr
+            return json.loads(p.stdout)
+
+        def hear(key, place, text):
+            cli('heard', key, json.dumps({'text': text, 'place': place, 'microphone': 'table', 'at': int(time.time() * 1000)}))
+
+        def answer(key, after):
+            return cli('heard-answer', x.key, key, str(after), '20000')
+        cli('receives', x.key, '9', '9')
+        call = 'What time is it? [fixture:texts=I look.+It is noon.,every=2000,linger=2000]'
+        hear('mic:1', 'the laboratory', call)
+        assert answer('mic:1', 0)['text'] == 'I look.'
+        hear('mic:2', 'the living room', call)
+        assert answer('mic:2', 0) == {'state': 'joined', 'with': 'mic:1'}
+        after, said = 1, []
+        while (piece := answer('mic:1', after))['state'] == 'piece':
+            said.append(piece['text'])
+            after += 1
+        assert piece == {'state': 'finished', 'as': 'answered', 'pieces': after} and 'It is noon.' in said[0], (said, piece)
+        assert len(x.observe()['turns']) == 1, x.observe()['turns']
+        assert 'mic:1' in cli('heard-receipt', x.key, 'mic:2', '1', 'spoken', code=1)['error']
+        cli('heard-receipt', x.key, 'mic:1', '1', 'cut', 'noon', code=1)
+        for state in ('recorded', 'already'):
+            assert cli('heard-receipt', x.key, 'mic:1', '1', 'cut', 'I lo') == {'state': state}
+        cli('heard-receipt', x.key, 'mic:1', '1', 'spoken', code=1)
+        assert len(x.observe()['turns']) == 1, 'a receipt opened a turn'
+
+        def aloud(events):
+            return [e['doc'] for e in events if e['kind'] == 'status' and 'aloud' in e['doc']]
+        events = g.until('what was heard, in the app', aloud)
+        [doc] = aloud(events)
+        assert (doc['aloud']['outcome'], doc['aloud']['text'], doc['aloud']['approximate']) == ('cut', 'I lo', True), doc
+        [reply] = [e for e in events if e['kind'] == 'reply' and e['doc']['delivery'] == doc['delivery']]
+        assert reply['text'] == 'I look.', reply
+        x.say('And the day? [fixture:reply=Friday]')
+        wait('the next answer', lambda: x.texts('Friday'))
+        [record] = [json.loads(p.read_text()) for p in (x.root / 'entry' / 'adapter').glob('native-*.json')]
+        [read] = [h['text'] for h in record['history'] if 'And the day?' in h['text']]
+        assert '"I look.": cut, approximately after "I lo"' in read.split('And the day?')[0], read
+
+
 if __name__ == '__main__':
     assert OLD, 'usage: j_app_stream.py <daimon-entry> <daimon-reference-adapter> <telecodex (release)>'
     if len(sys.argv) > 4:
@@ -1312,4 +1364,5 @@ if __name__ == '__main__':
          ('S28 what the being sends over Matrix is there once, whole', sent_to_others),
          ('S29 the last words said to the app are its answer, once', named_in_its_place),
          ('S30 what a microphone heard comes in with its origin, and is answered once in the conversation', heard_aloud),
-         ('S31 what is heard for the being goes where it was written, is read as it is answered, and waits past its limit', heard_for_the_being)])
+         ('S31 what is heard for the being goes where it was written, is read as it is answered, and waits past its limit', heard_for_the_being),
+         ('S32 what two microphones hear at once is answered once, and the model and the app know what was heard of it', heard_together)])

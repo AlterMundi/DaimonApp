@@ -50,6 +50,8 @@
 //! daimon-engine-flag STORE receives [KEY HOUR DAY]
 //! daimon-engine-flag STORE heard [KEY] DEDUP JSON
 //! daimon-engine-flag STORE heard-answer KEY DEDUP AFTER WAIT_MS
+//! daimon-engine-flag STORE heard-receipt KEY DEDUP PIECE spoken|not_spoken
+//! daimon-engine-flag STORE heard-receipt KEY DEDUP PIECE cut TEXT
 //! daimon-engine-flag STORE say-in-app KEY HOME ID TEXT
 //! daimon-engine-flag STORE recover
 //! ```
@@ -86,7 +88,15 @@
 //! `heard-answer` gives what follows the piece AFTER (0: the first) of the
 //! answer to what was heard as DEDUP, as the conversation shows it: a piece as
 //! it is written, or that it finished. It waits for it once, up to `WAIT_MS`, and
-//! then says that it is not there yet, with the exit status 3.
+//! then says that it is not there yet, with the exit status 3. What was heard
+//! while another was being answered may share its turn: it then says which DEDUP
+//! has the one answer of both (`with`), and gives no pieces.
+//!
+//! `heard-receipt` says what was heard of a PIECE of that answer as it was read
+//! aloud: all of it, nothing, or until it was cut, with the TEXT heard until
+//! then, which is its beginning. It is no message and begins no turn: the model
+//! reads it with the next thing that it reads there. Said again it is nothing;
+//! another outcome for the same piece is refused.
 
 #![forbid(unsafe_code)]
 
@@ -103,6 +113,12 @@ fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// The local door of the entry that serves a conversation.
+fn door(store: &FlagStore, key: &ConversationKey) -> Result<std::path::PathBuf, String> {
+    let door = store.door(key).map_err(|e| e.to_string())?;
+    door.ok_or_else(|| format!("no entry serves {key}"))
 }
 
 fn arg(args: &[String], n: usize) -> Result<&str, String> {
@@ -381,9 +397,12 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
             if wait > heard::LONGEST_WAIT_MS {
                 return Err(format!("WAIT_MS is {} at most", heard::LONGEST_WAIT_MS));
             }
-            let door = store.door(&key).map_err(|e| e.to_string())?;
-            let door = door.ok_or_else(|| format!("no entry serves {key}"))?;
-            heard::answer(&door, &key, (arg(args, 2)?, num(args, 3)?), wait)
+            heard::answer(&door(store, &key)?, &key, (arg(args, 2)?, num(args, 3)?), wait)
+        }
+        "heard-receipt" => {
+            let (key, piece) = (key()?, (arg(args, 2)?, num(args, 3)?));
+            let cut = args.get(5).map(String::as_str);
+            heard::receipt(&door(store, &key)?, &key, piece, arg(args, 4)?, cut)
         }
         "receives" => {
             if args.len() > 1 {

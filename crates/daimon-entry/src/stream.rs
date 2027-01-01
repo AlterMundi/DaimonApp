@@ -114,8 +114,8 @@ use daimon_core::files::MAX_FILE_BYTES;
 use daimon_core::host::HostHandle;
 use daimon_core::ids::{OriginalId, Timestamp, TurnId};
 use daimon_core::model::{
-    Audience, Author, ConsultationState, Delivery, DeliveryKind, DeliveryState, PEER_MESSAGES,
-    ResolveAction, Surface, TRIBE_MEMBER, TurnResult, anothers, whose_turn,
+    AloudOutcome, Audience, Author, ConsultationState, Delivery, DeliveryKind, DeliveryState,
+    PEER_MESSAGES, ResolveAction, Surface, TRIBE_MEMBER, TurnResult, anothers, whose_turn,
 };
 use daimon_core::observe::{Observation, OriginalView, TurnView};
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, params};
@@ -746,6 +746,26 @@ pub(crate) fn rows(
                 .iter()
                 .any(|x| x.id == *t && x.finished_at.is_none())
         };
+        // What was heard of it aloud: known later, and its reply stays as it was.
+        let seen = seen_at(d).filter(|_| shown(d));
+        if let Some((aloud, seen)) = d.aloud.as_ref().zip(seen) {
+            let mut how = json!(aloud.outcome);
+            how["at"] = json!(aloud.at);
+            if matches!(aloud.outcome, AloudOutcome::Cut { .. }) {
+                how["approximate"] = true.into();
+            }
+            out.push(Row {
+                kind: "status",
+                source: "core_deliveries",
+                key: format!("{}:aloud", d.id.0),
+                at: aloud.at.0.max(seen),
+                text: None,
+                whole: None,
+                doc: json!({"conversation": home, "engine": "new", "delivery": d.id.0,
+                    "aloud": how}),
+                only: Only::Always,
+            });
+        }
         let (kind, answers) = match d.kind {
             DeliveryKind::Answer => ("answer", true),
             DeliveryKind::File => ("file", true),

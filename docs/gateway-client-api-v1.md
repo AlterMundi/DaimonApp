@@ -412,6 +412,11 @@ readers are not switched yet.
   there) and `past`: with `past: true` it came past that, and is kept with no
   answer yet; its statuses say when it has one. `author` and `name` are not there. Its answer is a
   `reply` like any other, with no `asked_by`.
+  What was heard of a `reply` that was read aloud comes later, as a `status` of
+  `core_deliveries` with that reply's `doc.delivery` in `delivery`, and in `aloud`
+  its `outcome` (`spoken`, `not_spoken` or `cut`) and `at`. A `cut` has the `text`
+  that was heard, with `approximate: true`: it is estimated by time, and shown as
+  such. A reply that no such `status` names is not known to have been heard.
   What a turn says while it runs is a `reply` with `kind: "progress"`. The answer
   of the turn is its last text, which may be in pieces, and it is said in one of
   two ways. Where that text is the same delivery that was said on the way, its

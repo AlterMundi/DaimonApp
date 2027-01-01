@@ -687,6 +687,20 @@ impl Core {
         ended
     }
 
+    /// Whether a turn told its model nothing of what the core added to it, as
+    /// far as is known.
+    pub(super) fn told_nothing(&self, turn: &TurnId) -> bool {
+        self.state.turns.get(turn).is_some_and(|t| match &t.state {
+            TurnState::Withdrawn => true,
+            TurnState::Finished { result, .. } => match result {
+                TurnResult::RefusedBeforeWork { .. } | TurnResult::Uncertain => true,
+                TurnResult::Interrupted { .. } => !self.heard(t),
+                TurnResult::Completed { .. } => false,
+            },
+            _ => false,
+        })
+    }
+
     /// What the person took off their list since this conversation's last
     /// turn, for the turn that starts now. A turn that never did its work, or
     /// whose end is not known, told nothing; one that was cut told it only if
@@ -696,17 +710,7 @@ impl Core {
         conv: &ConversationId,
         turn: &TurnId,
     ) -> Option<String> {
-        let unheard = |t: &TurnId| {
-            self.state.turns.get(t).is_some_and(|t| match &t.state {
-                TurnState::Withdrawn => true,
-                TurnState::Finished { result, .. } => match result {
-                    TurnResult::RefusedBeforeWork { .. } | TurnResult::Uncertain => true,
-                    TurnResult::Interrupted { .. } => !self.heard(t),
-                    TurnResult::Completed { .. } => false,
-                },
-                _ => false,
-            })
-        };
+        let unheard = |t: &TurnId| self.told_nothing(t);
         let mut news: Vec<Consultation> = self
             .state
             .consultations

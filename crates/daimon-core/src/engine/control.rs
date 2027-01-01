@@ -1587,10 +1587,15 @@ impl Core {
                 self.continuity_prepared(sid, &turn);
                 // An older adapter would drop it: the next prepared turn says it.
                 let reads = self.link(sid).descriptor;
-                let note = reads
-                    .is_some_and(|d| d.contract.reads_notes())
-                    .then(|| self.taken_off_note(&session.conversation, &turn))
-                    .flatten();
+                let note = if reads.is_some_and(|d| d.contract.reads_notes()) {
+                    let aloud = self.aloud_note(&session.conversation, &turn, None);
+                    let off = self.taken_off_note(&session.conversation, &turn);
+                    let aloud = aloud.map(|note| format!("\n{note}"));
+                    let notes: Vec<String> = aloud.into_iter().chain(off).collect();
+                    (!notes.is_empty()).then(|| notes.concat())
+                } else {
+                    None
+                };
                 ContinuationDecision::Continue {
                     turn,
                     continuity,
@@ -2019,6 +2024,9 @@ impl Core {
         }
         if let Some(note) = self.taken_off_note(conversation, &turn) {
             input.text.push_str(&note);
+        }
+        if let Some(note) = self.aloud_note(conversation, &turn, None) {
+            input.text = format!("{note}\n\n{}", input.text);
         }
         let trial = self.trial_starts(conversation);
         let speaks_to = self.goes_on_for(conversation);
@@ -3432,6 +3440,26 @@ impl Core {
     /// Every original, as recorded.
     pub fn originals(&self) -> impl Iterator<Item = &Original> {
         self.state.originals.values()
+    }
+
+    /// Something heard whose turn has others, heard before it: the first of
+    /// them, which has the one answer of them all. None: it is the first
+    /// itself, or its model has not read it yet.
+    #[must_use]
+    pub fn answered_with(&self, o: &Original) -> Option<&Original> {
+        if matches!(
+            o.phase,
+            Phase::Queued | Phase::Submitting | Phase::RetainedUnsent { .. }
+        ) {
+            return None;
+        }
+        let turn = (self.state.turns.values())
+            .filter(|t| t.originals.contains(&o.id) && !t.unread.contains(&o.id))
+            .max_by_key(|t| (t.started_at, &t.id))?;
+        let mut originals = turn.originals.iter();
+        originals
+            .find_map(|id| self.state.originals.get(id).filter(|o| o.heard().is_some()))
+            .filter(|first| first.id != o.id)
     }
 
     /// Every delivery, as recorded.

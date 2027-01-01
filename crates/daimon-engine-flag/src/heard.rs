@@ -238,8 +238,39 @@ pub fn answer(
 ) -> Result<Value, String> {
     let asked = json!({"dedup": dedup, "after": after, "wait_ms": wait_ms});
     let said = json!({"heard_answer": {"of": key, "asked": asked}});
+    ask(door, key, &said, wait_ms)
+}
+
+/// Says what was heard of a piece of the answer to what was heard as `dedup`,
+/// as it was read aloud: `spoken`, `not_spoken`, or `cut` after a text. When it
+/// returns the entry has it, so what is given next comes after it.
+///
+/// # Errors
+/// No entry answers there, or it refuses.
+pub fn receipt(
+    door: &Path,
+    key: &ConversationKey,
+    (dedup, piece): (&str, u64),
+    outcome: &str,
+    cut: Option<&str>,
+) -> Result<Value, String> {
+    let how = match (outcome, cut) {
+        ("spoken" | "not_spoken", None) => json!({"outcome": outcome}),
+        ("cut", Some(text)) => json!({"outcome": outcome, "text": text}),
+        _ => return Err("it is spoken, not_spoken, or cut and the TEXT that was heard".into()),
+    };
+    let said = json!({"dedup": dedup, "piece": piece, "how": how});
+    ask(
+        door,
+        key,
+        &json!({"heard_receipt": {"of": key, "said": said}}),
+        0,
+    )
+}
+
+fn ask(door: &Path, key: &ConversationKey, said: &Value, wait_ms: u64) -> Result<Value, String> {
     let wait = Duration::from_millis(wait_ms) + Duration::from_secs(5);
-    let answer = say_at(door, &said, wait).map_err(|e| format!("{key} is not served now: {e}"))?;
+    let answer = say_at(door, said, wait).map_err(|e| format!("{key} is not served now: {e}"))?;
     match answer["refused"].as_str() {
         Some(why) => Err(why.into()),
         None => Ok(answer),

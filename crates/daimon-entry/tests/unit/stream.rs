@@ -492,6 +492,7 @@ fn answer(
         quiet: false,
         speaks_to: None,
         cut: None,
+        aloud: None,
     }
 }
 
@@ -540,6 +541,42 @@ fn an_answer_whose_coverage_grows_is_replayed_not_a_conflict() {
         })
     );
     assert_eq!(keys(&path).len(), 1);
+}
+
+/// #2189: what was heard of an answer that was read aloud comes later than its
+/// reply, which stays as it was: a status names it, and says that a cut is
+/// approximate.
+#[test]
+fn what_was_heard_of_an_answer_is_a_status_that_names_it() {
+    use daimon_core::model::{Aloud, AloudOutcome};
+    let mut d = answer(&["o-e0000000001"], published());
+    let seen = |d: &Delivery| {
+        let all = observed(vec![d.clone()]);
+        rows(&all, "-1001:8", "e", "100", Timestamp(30))
+    };
+    let before = seen(&d);
+    let text = "Wor".into();
+    d.aloud = Some(Aloud {
+        outcome: AloudOutcome::Cut { text },
+        at: Timestamp(20),
+        told: None,
+    });
+    let (said, rest): (Vec<Row>, Vec<Row>) =
+        (seen(&d).into_iter()).partition(|r| r.key.ends_with(":aloud"));
+    assert_eq!(rest, before);
+    let [said] = said.as_slice() else {
+        panic!("{said:?}");
+    };
+    assert_eq!(
+        (said.kind, said.source, said.at),
+        ("status", "core_deliveries", 20)
+    );
+    assert_eq!(said.doc["delivery"], "d-e0000000006");
+    let cut = json!({"outcome": "cut", "text": "Wor", "approximate": true, "at": 20});
+    assert_eq!(said.doc["aloud"], cut);
+    // Nobody saw it yet: nothing is said of it either.
+    d.state = DeliveryState::Pending;
+    assert!(seen(&d).is_empty());
 }
 
 fn turn(

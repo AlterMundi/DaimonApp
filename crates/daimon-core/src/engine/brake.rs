@@ -636,7 +636,8 @@ impl Core {
             || self.heard_spent(conv).is_some()
     }
 
-    /// Counts a turn on what was heard.
+    /// Counts a turn on what was heard, or what was heard that joins one: its
+    /// answer is said aloud all the same.
     pub(crate) fn count_heard(&mut self, conversation: &ConversationId, batch: &[OriginalId]) {
         let originals = batch.iter().filter_map(|o| self.state.originals.get(o));
         if originals.filter(|o| counts(o)).count() > 0

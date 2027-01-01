@@ -1556,6 +1556,40 @@ pub struct Delivery {
     /// Absent, that is not known, except where it is the only part.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cut: Option<Cut>,
+    /// What became of it where it was read aloud, as who read it says. Absent,
+    /// that is not known: never that it was heard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aloud: Option<Aloud>,
+}
+
+/// What was heard of a text of an answer that was read aloud (#2189).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Aloud {
+    /// How it went.
+    #[serde(flatten)]
+    pub outcome: AloudOutcome,
+    /// When it was said so.
+    pub at: Timestamp,
+    /// What carried it to the model: a turn, and the message that joined it
+    /// where it did not begin with it. One that was not read did not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub told: Option<(TurnId, Option<AttemptId>)>,
+}
+
+/// How the reading of a text went.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum AloudOutcome {
+    /// It was said whole.
+    Spoken,
+    /// Nothing of it was said.
+    NotSpoken,
+    /// It was stopped on the way.
+    Cut {
+        /// What of it was heard, from its beginning: an estimate by the time it
+        /// took, never a transcription.
+        text: String,
+    },
 }
 
 impl Delivery {
