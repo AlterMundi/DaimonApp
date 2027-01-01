@@ -123,6 +123,7 @@ mod tribu;
 mod turns;
 mod unopened;
 mod voice;
+mod voice_told;
 mod workflows;
 mod workspace_migration;
 

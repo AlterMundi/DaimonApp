@@ -2490,6 +2490,21 @@ impl FailedClip {
         panic!("the preparation did not end");
     }
 
+    /// The notices the conversation has after a pass of the alert loop.
+    fn told(&self) -> Vec<Value> {
+        voice_told::run(&self.app, 100).unwrap();
+        let journal = self.driver.journal(&key(A)).unwrap();
+        (journal.into_iter().filter(|e| e.entry == EntryPoint::Alert))
+            .map(|e| e.payload)
+            .collect()
+    }
+
+    fn change(&self, sql: &str) {
+        let db = rusqlite::Connection::open(self._db.path()).unwrap();
+        db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+        db.execute_batch(sql).unwrap();
+    }
+
     /// How often a file transcriber ran.
     fn calls(&self) -> usize {
         std::fs::read_to_string(self.dir.path().join("calls"))
@@ -2537,6 +2552,79 @@ impl FailedClip {
         .unwrap()
         .into();
     }
+}
+
+/// #2187: the new core's conversation is told once that a clip for it has no
+/// words, as the system, also when it was not told at the failure or when the
+/// person's new attempt fails too.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_daimon_is_told_once_of_a_clip_that_could_not_be_written_down() {
+    let mut f = FailedClip::new(None).await;
+    f.change(
+        r#"UPDATE conversation_inputs SET created_at=strftime('%Y-%m-%dT%H:%M:%f+00:00','now','-2 hours'),
+           doc=json_set(doc,'$.client',json('{"surface":"daimonapp-web","device":"phone"}'))"#,
+    );
+    let woken = f.app.shared.alerts_wakeup.notified();
+    let woken = tokio::time::timeout(std::time::Duration::from_secs(1), woken).await;
+    assert!(woken.is_ok(), "the failure wakes the alert loop");
+    assert!(f.told().is_empty(), "the old engine is left as it was");
+    f.move_to_new_core(Arc::new(StdMutex::new(Some(true))));
+    let told = f.told();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0]["module"], "alerts");
+    assert!(told[0].get("author").is_none());
+    let text = told[0]["text"].as_str().unwrap();
+    for said in [
+        "your human sent you at 20",
+        " UTC from DaimonApp web (phone) could not be written down and did not reach you",
+        "Its sound is kept.",
+        "Transcribe again",
+        "not something your human said",
+    ] {
+        assert!(text.contains(said), "{said}: {text}");
+    }
+    let id = f.request["id"].as_str().unwrap();
+    for private in [id, "network", f.dir.path().to_str().unwrap()] {
+        assert!(!text.contains(private), "{private}: {text}");
+    }
+    std::fs::write(f.dir.path().join("fails"), "").unwrap();
+    f.again(0).await.unwrap();
+    f.settled().await;
+    assert_eq!(f.told(), told, "another failure is not another notice");
+    std::fs::remove_file(f.dir.path().join("fails")).unwrap();
+    f.again(1).await.unwrap();
+    assert_eq!(f.settled().await["phase"], "journaled");
+    assert_eq!(f.told(), told);
+}
+
+/// #2187: a clip with no sound, one of the Avatar, a canary's and one that
+/// failed long ago give no notice; one whose sound is gone does not offer it.
+#[cfg(unix)]
+#[tokio::test]
+async fn only_a_recent_clip_of_the_person_with_sound_is_told() {
+    let mut f = FailedClip::new(None).await;
+    f.move_to_new_core(Arc::new(StdMutex::new(Some(true))));
+    f.change("CREATE TABLE kept AS SELECT doc,created_at FROM conversation_inputs");
+    for other in [
+        r#"doc=json_set(doc,'$.voice_failure_cause.class','silence')"#,
+        r#"doc=json_set(doc,'$.foreground_dialogue','d')"#,
+        r#"doc=json_set(doc,'$.voice.avatar_interrupt',json('true'))"#,
+        r#"doc=json_set(doc,'$.client',json('{"surface":"deploy-canary"}'))"#,
+        r#"created_at=strftime('%Y-%m-%dT%H:%M:%f+00:00','now','-25 hours')"#,
+    ] {
+        f.change(&format!("UPDATE conversation_inputs SET {other}"));
+        assert!(f.told().is_empty(), "{other}");
+        f.change(
+            "UPDATE conversation_inputs SET (doc,created_at)=(SELECT doc,created_at FROM kept)",
+        );
+    }
+    std::fs::remove_file(&f.clip).unwrap();
+    let told = f.told();
+    assert_eq!(told.len(), 1);
+    let text = told[0]["text"].as_str().unwrap();
+    assert!(text.contains("record it again or write it"), "{text}");
+    assert!(!text.contains("sound is kept") && !text.contains("Transcribe again"));
 }
 
 /// #2045: a clip that failed while this engine had the conversation, and that

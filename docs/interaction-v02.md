@@ -301,6 +301,19 @@ checks the source, route, helper and completed result digest without probing or
 calling a provider. Missing or uncertain results remain unconfirmed. Normal
 upload retries continue to observe existing captures without restarting ASR.
 
+#### The daimon is told
+
+A conversation of the new core gets one notice of a clip for it that could not
+be written down (`src/app/voice_told.rs`, #2187): who sent it, when, from which
+client, whether its sound is kept and what the person can do. It is an `alert` of
+its journal, a turn by the alerts module and never the person's words; a Stop or
+a held conversation treats it as any other alert. Its key is
+`alert:voice_failure:ID`, so a restart or another failed attempt gives no second
+one. What is owed is read again from the failed clips of the last 24 hours in
+each pass of the alert loop; older ones, as all that failed before this existed,
+are never told. None is given for a clip with no sound, of the Avatar or of the
+deploy canary, nor to a conversation of the old engine.
+
 #### Transcribe again
 
 A clip whose words could not be written down (`preparation_unconfirmed`) keeps

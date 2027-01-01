@@ -205,7 +205,7 @@ fn decorate_recovery(
 /// A clip whose words are not written down: whether the person can ask for a
 /// new transcription, why not, and the bounded reason of the last failure.
 /// Nothing here starts one.
-fn decorate_voice(
+pub(super) fn decorate_voice(
     app: &App,
     input: &ConversationInput,
     asked: &std::collections::HashMap<String, u32>,
@@ -253,7 +253,7 @@ fn decorate_voice(
     Ok(())
 }
 /// Where the client's upload keeps an original until its words are committed.
-fn voice_original(app: &App, id: &str) -> std::path::PathBuf {
+pub(super) fn voice_original(app: &App, id: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(format!("{}.voice", app.shared.config.db_path.display())).join(id)
 }
 fn choices(app: &App) -> Result<Value> {
@@ -3214,6 +3214,8 @@ async fn voice_submit(
                 {
                     tracing::warn!("Voice failure diagnostic could not be retained");
                 }
+                // The daimon is told too (`voice_told`).
+                worker.shared.alerts_wakeup.notify_one();
                 tracing::warn!(stage=?diagnostic.stage, interrupted=diagnostic.interrupted,
                     class=?cause.map(|c| c.class), exit_status=?cause.and_then(|c| c.exit_status),
                     "Committed conversation voice preparation unconfirmed; no automatic retry");

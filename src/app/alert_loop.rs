@@ -51,6 +51,10 @@ pub(super) async fn run(app: App) {
             if super::topic_failure_alerts::run(&app, human).await.is_err() {
                 tracing::warn!("Topic failure alerts to the general remain pending");
             }
+            // Each conversation is told of a clip that could not reach it.
+            if let Err(error) = super::voice_told::run(&app, human) {
+                tracing::warn!("Failed voice messages are not told yet: {error:#}");
+            }
         }
         if let Some(service) = service
             && publish_alerts(&app, service, goals).await.is_err()
