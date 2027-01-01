@@ -14,6 +14,9 @@ import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
 SESSION = '11111111-2222-3333-4444-555555555555'
+# What an entry's process does here: it may start another, and is ready once it did.
+STARTS = ('import os, subprocess, sys; child = os.environ.get("starts") and subprocess.Popen([os.environ["starts"], "60"]); '
+          'print(flush=True); sys.stdin.read(); child and child.kill()')
 END = {'type': 'assistant', 'message': {'stop_reason': 'end_turn'}}
 
 
@@ -40,7 +43,7 @@ class Case(unittest.TestCase):
             with contextlib.closing(sqlite3.connect(at / 'core/core.sqlite')) as db, db:
                 db.execute('CREATE TABLE docs(kind TEXT, id TEXT, body TEXT)')
                 db.executemany("INSERT INTO docs VALUES(?, 'x', '{}')", [(k,) for k in kinds])
-        process = subprocess.Popen([sys.executable, '-I', '-c', 'import sys; print(flush=True); sys.stdin.read()', at / 'entry.json'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env={**os.environ, **given})
+        process = subprocess.Popen([sys.executable, '-I', '-c', STARTS, at / 'entry.json'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env={**os.environ, **given})
         self.addCleanup(process.communicate)
         process.stdout.readline()  # it runs: its command line is there to read
         return process.pid
@@ -76,6 +79,14 @@ class Case(unittest.TestCase):
         self.assertEqual(self.asked('claude', SESSION, 0), '1')
         self.transcript(f'{SESSION}.jsonl', 5, END)
         self.assertEqual(self.asked('claude', SESSION, 0), '2', 'it ended just now')
+
+    def test_a_codex_session_that_never_had_a_turn_has_nothing_to_finish(self):
+        shutil.copy(shutil.which('sleep'), self.root / 'codex')  # its name is what tells an app-server
+        for kinds, said in ((('conversation',), '0'), (('conversation', 'turn'), '99')):
+            with self.subTest(kinds):
+                shutil.rmtree(self.root / 'daimon-t60', ignore_errors=True)
+                main = self.entry(*kinds, starts=str(self.root / 'codex'))
+                self.assertEqual(self.asked('codex', SESSION, main), said)
 
     def test_a_session_outside_the_rotation_of_accounts_is_read_where_its_unit_keeps_it(self):
         own = self.home / '.claude-[body]'  # a name is a name, never a pattern
