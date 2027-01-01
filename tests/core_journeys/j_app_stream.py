@@ -112,12 +112,12 @@ S32. the same call heard by two microphones, the second while the first is being
 S26. (only with the earlier release's programs) a store where that column is:
      the earlier entry and the Gateway write and read on, the Gateway exports a
      topic, and this release goes on after them.
-S30. (the same) the order of the being has every row of a conversation of the
+S33. the order of the being has every row of a conversation of the
      core, with its number and the document of its words, also of a time when
      the earlier entry, which does not know it, served in between.
 
 usage: j_app_stream.py <daimon-entry> <daimon-reference-adapter> <telecodex (release)> [<earlier programs>]
-With the earlier programs, only S26 and S30.
+With the earlier programs, only S26 and S33.
 (daimon-engine-flag is taken from beside daimon-entry)
 """
 import hashlib
@@ -1110,6 +1110,11 @@ def sent_to_others():
         commit(*tribe)
         all_of_them = [''.join(direct), ''.join(tribe)]
         wait('both echoes', lambda: echoes() == all_of_them)
+        # The core has the words of each, published, and the row says which they are.
+        named = [e['doc']['delivery'] for e in g.mine() if (e['doc'] or {}).get('sent') == 'matrix']
+        kept = {d['id']: d for d in x.observe()['deliveries']}
+        assert [(kept[d]['text'], kept[d]['state']['state'], kept[d].get('turn')) for d in named] == [
+            (text, 'published', None) for text in all_of_them], (named, kept)
         items = g.thread()
         assert [i['text'] for i in items if i.get('sent')] == all_of_them, items
         assert not any(i.get('spoken') or i.get('turn') for i in items if i.get('sent')), items
@@ -1181,6 +1186,48 @@ def sent_to_others():
         commit('A last 6')
         wait('the last', lambda: echoes()[-1] == 'A last 6' and owed() == ['5'])
         assert not stream() and 'Another 5' not in echoes(), (echoes(), health(x))
+
+
+def sent_to_others_beside_the_earlier():
+    """The earlier release opens a conversation that has what the being sent as documents of the core: it shows each once, gives
+    none of them to Telegram, and what goes out meanwhile is there once too."""
+    with Gateway() as g, rig(g, matrix_publication=publication.setup,
+                             publication_socket=lambda root: str(root / 'owner' / 'publication.sock')) as x:
+        publication.serving(x)
+
+        def commit(text):
+            echo = publication.request(0, text, 1, text.encode(), 0)
+            receipt = publication.ok(x, 'matrix publication commit ' + publication.canonical(echo))
+            publication.ok(x, f"matrix publication confirm {echo['publication_id']} {receipt['request_sha256']}")
+
+        def echoes():
+            return [e['text'] for e in g.mine() if (e['doc'] or {}).get('sent') == 'matrix']
+
+        def kept():
+            return [json.loads(body) for [body] in core_sql(x, "SELECT body FROM docs WHERE kind='delivery' AND id LIKE 'm-%'")]
+        x.say('Hello [fixture:reply=Hi]')
+        g.until('the answer', lambda m: any(e['text'] == 'Hi' for e in m))
+        commit('The tide is at nine')
+        g.until('the echo', lambda _: echoes() == ['The tide is at nine'])
+        [one] = kept()
+        assert (one['text'], one['destination']['surface'], one['state']['state']) == ('The tide is at nine', 'matrix', 'published'), one
+        x.entry.kill()
+        x.entry.wait(10)
+        x.start(EARLIER / 'daimon-entry')
+        publication.serving(x)
+        commit('And again at ten')
+        x.say('Still there? [fixture:reply=Here]')
+        g.until('the answer', lambda m: any(e['text'] == 'Here' for e in m))
+        both = ['The tide is at nine', 'And again at ten']
+        g.until('both echoes', lambda _: echoes() == both)
+        x.restart()
+        publication.serving(x)
+        commit('Good night')
+        g.until('the last', lambda _: echoes() == [*both, 'Good night'])
+        assert sorted(d['text'] for d in kept()) == ['Good night', 'The tide is at nine'], kept()
+        assert [e['text'] for e in g.mine()].count('The tide is at nine') == 1, g.mine()
+        assert not x.texts('tide') and not x.texts('Good night'), 'Matrix words went to Telegram'
+        assert health(x)['app_stream']['ok'], health(x)
 
 
 def heard_aloud():
@@ -1333,7 +1380,8 @@ if __name__ == '__main__':
     if len(sys.argv) > 4:
         EARLIER = pathlib.Path(sys.argv[4]).resolve()
         run([('S26 the earlier entry and the Gateway go on where the whole text is', beside_the_earlier_release),
-             ('S30 the order of the being has the rows of a time of the earlier release', the_order_of_the_being_beside_the_earlier)])
+             ('S33 the order of the being has the rows of a time of the earlier release', the_order_of_the_being_beside_the_earlier),
+             ('S34 what the being sent over Matrix is there once across a time of the earlier release', sent_to_others_beside_the_earlier)])
         sys.exit()
     run([("S1 a moved topic's message and answer reach the Mini App", answered),
          ("S2 a Stop's interrupted turn reaches the stream", stopped),

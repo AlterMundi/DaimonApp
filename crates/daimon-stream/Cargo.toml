@@ -11,7 +11,10 @@ publish = false
 workspace = true
 
 [dependencies]
+daimon-core = { path = "../daimon-core" }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.157"
 
 [dev-dependencies]
 tempfile = "3.23.0"

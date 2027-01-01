@@ -3356,6 +3356,53 @@ impl Core {
         })
     }
 
+    /// Keeps what the being sent over Matrix with its own hand (`obligation`
+    /// names it, #1829) in the conversation that sent it: a notice already
+    /// published there, of no turn, that answers nothing and waits for nothing.
+    /// The same one again changes nothing. Gives its id.
+    pub fn sent_over_matrix(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+        obligation: &str,
+        (text, at): (&str, Timestamp),
+    ) -> Result<DeliveryId, CoreError> {
+        let id = DeliveryId::over_matrix(obligation);
+        if self.state.deliveries.contains_key(&id) {
+            return Ok(id);
+        }
+        self.run(now, |core| {
+            core.put_delivery(Delivery {
+                id: id.clone(),
+                conversation: Some(conversation.clone()),
+                turn: None,
+                covers: Vec::new(),
+                destination: ReturnAddress {
+                    surface: Surface::Matrix,
+                    conversation: conversation.0.clone(),
+                    message: None,
+                },
+                audience: crate::model::Audience::Everyone,
+                part: 0,
+                parts: 1,
+                kind: DeliveryKind::Notice,
+                text: text.to_owned(),
+                file: None,
+                state: DeliveryState::Published { message: None, at },
+                created_at: at,
+                late: None,
+                said: None,
+                progress: None,
+                quiet: true,
+                speaks_to: Some(crate::model::SpeaksTo::Another),
+                cut: None,
+                aloud: None,
+            });
+            Ok(())
+        })?;
+        Ok(id)
+    }
+
     /// The state of `topic` that was told last, if any was.
     pub fn told_state(&self, topic: &str) -> Result<Option<String>, CoreError> {
         self.store.meta(&format!("told:{topic}"))
