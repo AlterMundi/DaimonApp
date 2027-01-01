@@ -312,3 +312,72 @@ fn what_is_not_asked_as_the_contract_says_is_refused() {
     let standing = door.answer(&serde_json::from_value(ask).unwrap());
     assert!(matches!(standing, Ok(Answer::Standing(s)) if s.instructions.0.is_empty()));
 }
+
+/// The old Gateway sent a long answer in parts, and its row names the first.
+#[test]
+fn what_went_out_in_parts_is_read_whole_and_a_part_with_its_own_row_alone() {
+    let mut being = Being::new();
+    let everyone = json!({"kind": "everyone"});
+    let part = |id: &str, n: u32, audience: &Value, text: &str| {
+        let mut it = said(id, audience, text);
+        (it["part"], it["parts"]) = (n.into(), 3.into());
+        being.keeps("delivery", &it);
+    };
+    for (n, text) in ["One\n", "two", " three"].into_iter().enumerate() {
+        let n = u32::try_from(n).unwrap();
+        part(&format!("d-pub7-{n}"), n, &everyone, text);
+        part(&format!("d-int-x-{n}"), n, &everyone, text);
+        part(&format!("d-e000000000{n}-0"), n, &everyone, text);
+    }
+    // one that is not for this person adds nothing, and one that is gone neither
+    part("d-pub8-0", 0, &everyone, "Mine");
+    part("d-pub8-1", 1, &json!({"kind": "human", "id": "7"}), " not");
+    for (seq, id) in [
+        (1, "d-pub7-0"),
+        (2, "d-int-x-0"),
+        (3, "d-e0000000000-0"),
+        (4, "d-pub8-0"),
+    ] {
+        let answer = json!({"kind": "answer"});
+        being.linked(seq, "reply", "1:8", Some(("delivery", id)), None, &answer);
+    }
+    let mut door = being.door();
+    let ask = json!({"operation": "stream.events", "before": 0});
+    let all = page(&mut door, &ask).items;
+    let texts: Vec<_> = all.iter().map(|i| i.text.as_deref().unwrap()).collect();
+    assert_eq!(texts, ["One\ntwo three", "One\ntwo three", "One\n", "Mine"]);
+    assert_eq!(door.text(1).unwrap().text, "One\ntwo three");
+    assert_eq!(door.aloud(1).unwrap(), "One\ntwo three");
+}
+
+/// One of before, with no core: who made the index again says where it would be.
+#[tokio::test]
+async fn a_conversation_with_no_store_is_in_the_list_and_its_page_is_empty() {
+    let mut being = Being::new();
+    being.keeps("original", &wrote("o-1", &human(), "Hola", &json!([])));
+    being.row(1, "original", "1:8", Some(("original", "o-1")));
+    let store = being.dir.path().join("history-as-text/1_9.sqlite");
+    let old = Conversation {
+        id: "1:9".into(),
+        topic: Some("topic-9".into()),
+        session: Some(9),
+        store: store.clone(),
+        name: "Of before".into(),
+        status: None,
+    };
+    being.index.know_all(&[old]).unwrap();
+    let mut door = being.door();
+    let all = list(None, true, false, door.topics(false).unwrap()).await;
+    let [_, it] = &all.sessions[..] else {
+        panic!("{:?}", all.sessions)
+    };
+    assert_eq!((&*it.id.0, &*it.title), ("topic-9", "Of before"));
+    assert_eq!((&*it.execution, it.last_activity_at), ("unknown", None));
+    let ask = json!({"operation": "stream.events", "before": 0, "topic": "topic-9"});
+    let its = page(&mut door, &ask);
+    assert!(its.items.is_empty() && its.earlier == Some(false));
+    // nor does it hold the others
+    let ask = json!({"operation": "stream.events", "after": 0});
+    assert_eq!(page(&mut door, &ask).items.len(), 1);
+    assert!(!store.exists() && !store.parent().unwrap().exists());
+}

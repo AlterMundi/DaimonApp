@@ -51,8 +51,29 @@ impl Cores {
             let original: Original = self.document(&of.store, "original", &at.id)?;
             words::of_original(&original, at.part.as_deref()).ok_or(Lacks::Gone)
         } else {
-            Ok(self.delivery(of, &at.id)?.text)
+            self.said(of, &at.id)
         }
+    }
+
+    /// What was said, whole. The old Gateway sent a long one in parts, with one
+    /// row for all of them, which names the first: the rest are beside it
+    /// (`d-pubN-P` and `d-int-N-P` of `crates/daimon-continuity-bridge`). Each
+    /// part that a core made has a row of its own.
+    fn said(&mut self, of: &Conversation, id: &str) -> Result<String, Lacks> {
+        let first = self.delivery(of, id)?;
+        let mut all = first.text;
+        let old = id.starts_with("d-pub") || id.starts_with("d-int-");
+        let Some(name) = id.strip_suffix("-0").filter(|_| old) else {
+            return Ok(all);
+        };
+        for part in 1..first.parts {
+            match self.delivery(of, &format!("{name}-{part}")) {
+                Ok(next) => all.push_str(&next.text),
+                Err(Lacks::Gone) => {}
+                Err(now) => return Err(now),
+            }
+        }
+        Ok(all)
     }
 
     /// The bytes of a file that the document of a row names, by their digest
