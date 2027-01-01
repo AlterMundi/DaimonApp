@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""The Gateway goes back to the release before, and comes here again, on the same
+store and with the same configuration file: the host of j_topic_open.py, which
+says what of it is not real, where only the Gateway's own program changes.
+
+G1. the release before serves, then this one, then that one again, and this one:
+    each answers a person in a Topic opened before and opens one that they create
+    meanwhile, and each shows the same of a conversation that stays as text.
+    Nobody writes in the configuration file, which has settings that this release
+    does not read any more; no table goes and no turn that was there.
+
+usage: gateway_rollback.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> OLD_TELECODEX
+OLD_TELECODEX is the `telecodex` of the release before.
+"""
+import pathlib
+import sys
+
+OLD = pathlib.Path(sys.argv.pop(5)).resolve()
+sys.path[1:1] = [str(pathlib.Path(__file__).resolve().parents[n]) + d for n, d in ((1, '/core_journeys'), (1, ''), (2, ''))]
+from dashboard.provider import control  # noqa: E402
+from j_topic_open import ask, gateway_alerts, host, person_opens, posts, report, sleeps, sql_read, wait  # noqa: E402
+
+# What installed files have and a later release does not read: here, or in the
+# section that `gateway_alerts` writes.
+RETIRED = 'handoff_acknowledgement_topics = [7]\n'
+
+
+def g1():
+    with host() as (x, h):
+        store, new = x.j.root / 'state.sqlite', x.j.binary
+        tables = lambda: {name for name, in sql_read(store, "SELECT name FROM sqlite_master WHERE type = 'table'")}  # noqa: E731
+        def text():
+            """What the app is given of the conversation that stays as text, and the turns that it had."""
+            page = control(str(x.j.socket), command='input stream 0')
+            [session] = sql_read(store, 'SELECT id FROM sessions WHERE thread_id = 7')[0]
+            return [(i['kind'], i['text']) for i in page['items'] if i.get('thread_id', i.get('topic')) in (7, '7', 't7', '100:7')], sql_read(store, f'SELECT id, status FROM turns WHERE session_id = {session} ORDER BY id')
+        more, _, _ = gateway_alerts(x)
+        x.j.config.write_text(x.j.config.read_text().replace('[interaction]\n', f'[interaction]\n{RETIRED}'))
+        x.j.binary = OLD
+        sleeps(x, more=more)
+        installed, had, lived = x.j.config.read_bytes(), tables(), text()
+        assert RETIRED.encode() in installed and lived[0], lived
+        person_opens(x, 60, 'Garden')
+        ask(x, h, 60, 'the garden is open')
+        seen = {}
+        for n, (name, program) in enumerate((('this one', new), ('the one before', OLD), ('this one again', new)), 1):
+            x.j.stop()
+            x.j.binary = program
+            x.j.start()
+            x.j.wait_control_socket(x.j.socket)
+            x.j.admit(f'And now? [fixture:reply=served by number {n}]', topic=60)
+            wait(f'{name} gives it to the Topic opened before', lambda n=n: posts(x, 60, f'served by number {n}'), 90)
+            person_opens(x, 60 + n, f'Room {n}')
+            ask(x, h, 60 + n, f'room {n} is open')
+            seen[name] = {'file': x.j.config.read_bytes() == installed, 'tables': sorted(had - tables()), 'text': text() == lived, 'answers': len(posts(x, 60, f'served by number {n}')), 'alerts': h.told()}
+            had |= tables()
+        assert all(one == {'file': True, 'tables': [], 'text': True, 'answers': 1, 'alerts': []} for one in seen.values()), seen
+        report('G1 the Gateway goes back to the release before on the same store and the same file, and serves, and comes here again', seen)
+
+
+if __name__ == '__main__':
+    g1()

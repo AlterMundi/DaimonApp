@@ -1499,21 +1499,21 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: earlier-release/bin
-          key: ${{ runner.os }}-${{ runner.arch }}-earlier-release-rust195-${{ env.EARLIER_RELEASE }}
+          key: ${{ runner.os }}-${{ runner.arch }}-earlier-release-gateway-rust195-${{ env.EARLIER_RELEASE }}
       - name: Build the programs of the release before
         if: matrix.part == 'rollback' && steps.earlier-release.outputs.cache-hit != 'true'
         run: |
           git fetch --quiet --depth=1 origin "$EARLIER_RELEASE"
           git worktree add --quiet --detach "$RUNNER_TEMP/earlier" "$EARLIER_RELEASE"
-          (cd "$RUNNER_TEMP/earlier" && CARGO_TARGET_DIR="$RUNNER_TEMP/earlier-target" cargo build --locked -p daimon-entry -p daimon-engine-flag -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-reference)
+          (cd "$RUNNER_TEMP/earlier" && CARGO_TARGET_DIR="$RUNNER_TEMP/earlier-target" cargo build --locked -p daimon-entry -p daimon-engine-flag -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-reference -p telecodex)
           mkdir -p earlier-release/bin
-          find "$RUNNER_TEMP/earlier-target/debug" -maxdepth 1 -type f -name 'daimon-*' -executable -exec cp -t earlier-release/bin {} +
+          find "$RUNNER_TEMP/earlier-target/debug" -maxdepth 1 -type f \( -name 'daimon-*' -o -name telecodex \) -executable -exec cp -t earlier-release/bin {} +
       - name: Save the programs of the release before
         if: matrix.part == 'rollback' && steps.earlier-release.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: earlier-release/bin
-          key: ${{ runner.os }}-${{ runner.arch }}-earlier-release-rust195-${{ env.EARLIER_RELEASE }}
+          key: ${{ runner.os }}-${{ runner.arch }}-earlier-release-gateway-rust195-${{ env.EARLIER_RELEASE }}
       - name: The way back to the release before and again to this one (#1784, #1831, #1914)
         if: matrix.part == 'rollback'
         run: |
@@ -1536,6 +1536,11 @@ jobs:
           [ -f earlier-release/scripts/telegram_relay.py ] || cp earlier-release/scripts/m5/telegram_relay.py earlier-release/scripts/
           cargo build --locked -p telecodex
           python3 -B tests/core_routes/pause_crossing.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/debug/telecodex target/debug/daimon-engine-flag earlier-release 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" pause_crossing
+      - name: The Gateway goes back to the release before on the same store and the same file
+        if: matrix.part == 'rollback'
+        run: |
+          set -o pipefail
+          python3 -B tests/core_routes/gateway_rollback.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/debug/telecodex target/debug/daimon-engine-flag earlier-release/bin/telecodex 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" gateway_rollback
       - name: The app's stream, whole texts included, is written and read by the release before too
         if: matrix.part == 'rollback'
         run: |
