@@ -1266,8 +1266,11 @@ its harness's subagents, what it asks and what it registers are of that one.
   that was served here, which only that release reads, and gives the parent the
   requests that no turn had. Nothing else writes them, a core with them there
   dispatches nothing, and `Core::serves_again` takes them away.
+  The same for what a microphone heard (#2189): `Core::set_heard_aside` takes
+  what waits out of what an earlier release reads, with the origin of the rest,
+  and `Core::serves_again` puts it back; one that a turn has refuses it.
   `Core::close_projects` closes, by a person's order
-  and with no harness, all that was begun, with its reason to whoever asked.
+  and with no harness, all that was begun, something heard among it, with its reason to whoever asked.
 
 - The host asks the configured source (`CoreConfig.projects`) for the guide:
   before the turn (`Effect::Look`) and when its result comes back. A result

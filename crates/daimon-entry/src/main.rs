@@ -1447,6 +1447,11 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
         }
         return Err(e);
     }
+    // So is what was heard and waited in the journal; from here on its producers
+    // give more (`prepare` did the same in the core).
+    flag.with(|s| s.put_back(&key, rollback::STATE))
+        .ok_or("engine flag store poisoned")?
+        .map_err(|e| e.to_string())?;
     let harnesses = launcher.harnesses();
     bound_harness_served(&core, &config, &harnesses)?;
     let reports = Arc::new(launcher.reports());

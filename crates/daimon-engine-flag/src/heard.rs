@@ -158,7 +158,8 @@ impl FlagStore {
 
     /// Gives something heard ([`payload`]) to a conversation, or to the one
     /// that receives what names none, once for its id. `None`: none is named and
-    /// none receives it, and nothing is written.
+    /// none receives it, and nothing is written. Nor is it where the release
+    /// that serves that one does not know it ([`FlagError::NotRead`]).
     pub fn journal_heard(
         &mut self,
         to: Option<ConversationKey>,
@@ -170,6 +171,7 @@ impl FlagStore {
         let Some(to) = to.or_else(|| receives.as_ref().map(|r| r.conversation.clone())) else {
             return Ok(None);
         };
+        crate::aside::reads(&tx, &to, MODULE)?;
         if let Some(Receives { hour, day, .. }) = receives.filter(|r| r.conversation == to) {
             let full = |most, since| Ok::<_, FlagError>(heard_since(&tx, &to, since)? >= most);
             let past =

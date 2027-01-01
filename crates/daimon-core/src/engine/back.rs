@@ -98,6 +98,7 @@ impl Core {
     /// The store's.
     pub fn serves_again(&mut self, now: Timestamp) -> Result<(), CoreError> {
         self.run(now, |core| {
+            core.put_heard_back();
             core.stand_ins(false);
             for (id, left) in std::mem::take(&mut core.state.left_there) {
                 core.dirty.insert(("left_there", id.0.clone()));
@@ -163,7 +164,9 @@ impl Core {
 
     /// Whether the queue is an earlier release's now.
     pub(super) fn lent(&self) -> bool {
-        self.state.given_back || !self.state.left_there.is_empty()
+        self.state.given_back
+            || !self.state.left_there.is_empty()
+            || self.state.heard_aside.is_some()
     }
 
     /// Writes what stands in an earlier release for each request that the
@@ -191,14 +194,17 @@ impl Core {
     /// ([`Core::leave_for_earlier`]).
     #[must_use]
     pub fn owes_earlier(&self) -> bool {
-        !self.lent() && !self.requests_kept().is_empty()
+        !self.state.given_back
+            && self.state.left_there.is_empty()
+            && !self.requests_kept().is_empty()
     }
 
     /// Closes what is open in the conversations kept for projects, by the
     /// order of a person, so that an earlier release can serve: what a
     /// turn began is cut where it is, whoever asked reads why in the report
-    /// that closes their request, and what nobody began stays. For a core whose
-    /// harnesses are gone.
+    /// that closes their request, and what nobody began stays. So is what a
+    /// turn has of what a microphone heard ([`Core::heard_begun`]). For a core
+    /// whose harnesses are gone.
     ///
     /// # Errors
     /// Something of it did not close (nothing is changed then), or the store's.
@@ -208,11 +214,18 @@ impl Core {
         why: &str,
     ) -> Result<Vec<(ConversationId, Vec<String>)>, CoreError> {
         self.run(now, |core| {
-            let begun = core.projects_begun();
+            let mut begun = core.projects_begun();
             for (id, _) in &begun {
                 core.close_project(id, why);
             }
             core.nothing_begun()?;
+            for (id, heard) in core.heard_begun() {
+                let Ok(o) = core.original(&heard) else {
+                    continue;
+                };
+                core.cut(&id, vec![o]);
+                begun.push((id, vec![format!("{heard}, which a microphone heard")]));
+            }
             Ok(begun)
         })
     }
@@ -248,6 +261,12 @@ impl Core {
         for c in &asked {
             self.settle(c, ReportState::Declined, &text);
         }
+        self.cut(id, originals);
+    }
+
+    /// Ends what runs in a conversation whose harness is gone, and these of its
+    /// originals with it.
+    fn cut(&mut self, id: &ConversationId, originals: Vec<Original>) {
         let session = self.state.conversations.get(id);
         if let Some(sid) = session.and_then(|c| c.session.clone()) {
             while let Some(turn) = self.live_turn_of(id).map(|t| t.id.clone()) {

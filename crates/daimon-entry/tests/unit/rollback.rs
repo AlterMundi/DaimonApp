@@ -394,7 +394,7 @@ fn a_binding_of_dmk_v4_is_found_and_no_other() {
         refused(&list(json!([server(&v3), server(&wrong)])), &wrong);
     }
 
-    // One that serves projects is asked this and nothing else.
+    // One that serves projects is asked this.
     list(json!([server(&v4)]));
     let entry = file(
         "entry.json",
@@ -470,4 +470,89 @@ fn an_order_the_core_never_saw_holds_the_earlier_release_too() {
     flag.decide_pause((now, 4), &PauseAsk::End, now + 1)
         .unwrap();
     assert_eq!(paused(&path, 1), Ok(None));
+}
+
+/// What a microphone heard waits in the core and in the journal: who only looks
+/// changes nothing, the earlier entry finds none of it, and this one has it all.
+#[test]
+fn what_was_heard_is_set_aside_in_the_core_and_in_the_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("flag.sqlite");
+    let path = dir.path().join("entry.json");
+    let config = json!({
+        "dir": dir.path().join("entry"), "adapter": {"program": "a", "profile": "p"},
+        "conversation": {"id": "100:8", "name": "n", "harness": "h"},
+        "flag_store": store, "telegram": "http://127.0.0.1:1/bot", "status": "127.0.0.1:0",
+        "ready_file": dir.path().join("r"), "human": "100", "being": "b", "embodiment": "e"
+    });
+    std::fs::write(&path, config.to_string()).unwrap();
+    let config: Config = serde_json::from_value(config).unwrap();
+    std::fs::create_dir_all(&config.dir).unwrap();
+    let (key, now) = (ConversationKey::new("100:8"), Timestamp::now());
+    let mut flag = FlagStore::open(&store).unwrap();
+    flag.assign(&key, Engine::New, now.0).unwrap();
+    flag.put_back(&key, STATE).unwrap();
+    let hear = |flag: &mut FlagStore, id: &str| {
+        let payload = json!({"module": "heard", "kind": "heard", "dedup": id, "text": "Hello?",
+            "heard": {"place": "kitchen", "microphone": "table", "at": 1}});
+        flag.journal_heard(Some(key.clone()), payload, now.0)
+    };
+    hear(&mut flag, "mic:1").unwrap();
+    let open = || {
+        let store = Store::open(&config.dir.join("core.sqlite")).unwrap();
+        Core::open(store, crate::core_config(&config), now).unwrap()
+    };
+    let waiting = |core: &Core| {
+        let heard = |o: &&daimon_core::observe::OriginalView| o.heard.is_some();
+        core.observe().originals.iter().filter(heard).count()
+    };
+    let mut core = open();
+    crate::prepare(&mut core, &config, None).unwrap();
+    let envelope = json!({"chat_type": null, "raw": null,
+        "heard": {"place": "kitchen", "microphone": "table", "at": 1}});
+    core.receive(
+        now,
+        daimon_core::engine::Incoming {
+            conversation: ConversationId::new("100:8"),
+            author: daimon_core::model::Author::Module {
+                name: "heard".into(),
+            },
+            surface: daimon_core::model::Surface::Internal,
+            kind: daimon_core::model::InputKind::VoiceTranscript,
+            text: "And now?".into(),
+            attachments: Vec::new(),
+            return_address: daimon_core::model::ReturnAddress {
+                surface: daimon_core::model::Surface::Telegram,
+                conversation: "100:8".into(),
+                message: None,
+            },
+            audience: daimon_core::model::Audience::Everyone,
+            wake: daimon_core::model::WakeClass::Routine,
+            dedup: Some("journal:9".into()),
+            envelope: Some(serde_json::from_value(envelope).unwrap()),
+        },
+    )
+    .unwrap();
+    drop(core);
+    let waits = |flag: &FlagStore| flag.waiting_conversation(Engine::New, &key).unwrap().len();
+    assert_eq!(check(&path, APP_HOME, true), Ok(Found::default()));
+    assert_eq!(
+        (waiting(&open()), waits(&flag)),
+        (1, 1),
+        "it was only asked"
+    );
+    // Nobody leaves it with an entry that runs.
+    let runs = crate::writer_lock(&store, &key, Duration::ZERO).unwrap();
+    assert!(check(&path, APP_HOME, false).is_err());
+    drop(runs);
+    for _ in 0..2 {
+        assert_eq!(check(&path, APP_HOME, false), Ok(Found::default()));
+        assert_eq!((waiting(&open()), waits(&flag)), (0, 0));
+    }
+    assert!(hear(&mut flag, "mic:2").is_err(), "it would take it");
+    let mut core = open();
+    crate::prepare(&mut core, &config, None).unwrap();
+    flag.put_back(&key, STATE).unwrap();
+    assert_eq!((waiting(&core), waits(&flag)), (1, 1));
+    hear(&mut flag, "mic:2").unwrap();
 }

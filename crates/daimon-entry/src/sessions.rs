@@ -20,10 +20,10 @@
 //!   SESSION --reason TEXT [--session ID]`, `daimon-entry cd CONFIG PATH
 //!   [--session ID]`: the same requests to the running entry of a config,
 //!   found by its `ready_file`.
-//! - `daimon-entry close-projects CONFIG --reason TEXT`: closes what is open in
-//!   the conversations kept for projects ([`daimon_core::Core::close_projects`]),
-//!   by a person's order, for an earlier release that is to serve. It works on
-//!   the store, holding the place of the entry, which must not run: nothing is
+//! - `daimon-entry close-projects CONFIG --reason TEXT`: closes what a turn has of
+//!   something heard, and what is open in the conversations kept for projects
+//!   ([`daimon_core::Core::close_projects`]), by a person's order, for an
+//!   earlier release that is to serve. It works on the store, holding the place of the entry, which must not run: nothing is
 //!   asked of one that may not answer. Sent again it closes and says what is
 //!   left. `scripts/topic/daimon-release close-projects` stops the entry first
 //!   and starts it again.

@@ -32,6 +32,7 @@ NOT_THERE = {
     'loginctl enable-linger': '', 'systemctl --user show': '',   # what prepares the ones below
     'tests/core_journeys/j_unit.py': MANAGER, 'scripts/topic/quiet_stop_test.py': MANAGER, 'scripts/topic/stop_matrix_test.py': MANAGER,
     'tests/core_routes/unit_leases.py': MANAGER, 'tests/core_routes/project_crossing.py': MANAGER,
+    'tests/core_routes/heard_crossing.py': MANAGER,
 }
 LOCK = threading.Lock()
 
