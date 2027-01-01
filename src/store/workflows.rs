@@ -4806,7 +4806,7 @@ mod tests {
         } else {
             super::heartbeat::HeartbeatLane::Reports
         };
-        for lane in super::heartbeat::HeartbeatLane::IMPLEMENTED {
+        for lane in super::heartbeat::HeartbeatLane::ALL {
             if lane != selected_lane {
                 s.heartbeat_control(100, entry.key, H::PauseLane { lane })
                     .unwrap();

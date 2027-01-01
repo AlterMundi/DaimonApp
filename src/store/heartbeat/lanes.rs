@@ -9,31 +9,14 @@ pub enum HeartbeatLane {
     WorkflowReturns,
     Reports,
     SessionProgress,
-    Sensory,
-    Issues,
-    Tasks,
-    Bitacora,
 }
 impl HeartbeatLane {
-    pub(super) const ALL: [Self; 8] = [
-        Self::Messaging,
-        Self::WorkflowReturns,
-        Self::Reports,
-        Self::SessionProgress,
-        Self::Sensory,
-        Self::Issues,
-        Self::Tasks,
-        Self::Bitacora,
-    ];
-    pub(in crate::store) const IMPLEMENTED: [Self; 4] = [
+    pub(in crate::store) const ALL: [Self; 4] = [
         Self::Messaging,
         Self::WorkflowReturns,
         Self::Reports,
         Self::SessionProgress,
     ];
-    pub(super) fn supported(self) -> bool {
-        Self::IMPLEMENTED.contains(&self)
-    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,11 +40,20 @@ impl Default for LaneControl {
 }
 pub(super) type Controls = BTreeMap<HeartbeatLane, LaneControl>;
 
+/// A store may keep the pause of a lane that no longer exists: it is left out.
+pub(super) fn known<'de, D: serde::Deserializer<'de>>(stored: D) -> Result<Controls, D::Error> {
+    let stored = BTreeMap::<String, LaneControl>::deserialize(stored)?;
+    Ok(stored
+        .into_iter()
+        .filter_map(|(lane, control)| Some((serde_json::from_value(json!(lane)).ok()?, control)))
+        .collect())
+}
+
 pub(super) fn selected(control: &Control, lane: HeartbeatLane) -> Option<Activation> {
     control
         .lanes
         .get(&lane)
-        .filter(|c| !c.paused && lane.supported())
+        .filter(|c| !c.paused)
         .map(|c| Activation {
             lane,
             generation: c.generation,
@@ -92,7 +84,7 @@ pub(super) fn status(control: &Control) -> Value {
         let c = control.lanes.get(&lane).unwrap_or(&missing);
         value.insert(
             serde_json::to_value(lane).unwrap().as_str().unwrap().into(),
-            json!({"paused":c.paused,"generation":c.generation,"supported":lane.supported()}),
+            json!({"paused":c.paused,"generation":c.generation,"supported":true}),
         );
     }
     Value::Object(value)
@@ -177,18 +169,6 @@ mod tests {
                     entry,
                     HeartbeatCommand::ResumeLane {
                         lane: HeartbeatLane::Messaging,
-                        generation: 0
-                    }
-                )
-                .is_err()
-        );
-        assert!(
-            store
-                .heartbeat_control(
-                    100,
-                    entry,
-                    HeartbeatCommand::ResumeLane {
-                        lane: HeartbeatLane::Sensory,
                         generation: 0
                     }
                 )
