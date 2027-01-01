@@ -270,6 +270,33 @@ fn a_document_kept_apart_is_read_unless_an_earlier_release_wrote_it_since() {
 }
 
 #[test]
+fn the_past_is_read_unless_the_core_has_that_document() {
+    let mut being = Being::new();
+    let path = being.dir.path().join("beside.bin");
+    std::fs::write(&path, b"beside").unwrap();
+    let digest = digest_of(b"beside".as_slice()).unwrap().0;
+    let file = json!([{"name": "b", "media_type": "text/plain", "bytes": 6,
+        "digest": digest, "kept_at": path}]);
+    being.keeps("past_original", &wrote("o-1", &human(), "", &file));
+    being.keeps("past_delivery", &said("d-1", &human(), "old"));
+    let sha = digest.trim_start_matches("sha256:");
+    let links = json!({"files": [{"name": "b", "media_type": "text/plain", "bytes": 6,
+        "sha256": sha}]});
+    let at = Some(("original", "o-1"));
+    being.linked(1, "original", "1:8", at, None, &links);
+    being.row(2, "reply", "1:8", Some(("delivery", "d-1")));
+    let mut door = being.door();
+    assert_eq!(door.file(1, sha).unwrap().1, b"beside");
+    let text = |door: &mut Door| match door.answer(&Ask::Text { seq: 2 }) {
+        Ok(Answer::Text(t)) => t.text,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(text(&mut door), "old");
+    being.keeps("delivery", &said("d-1", &human(), "its own"));
+    assert_eq!(text(&mut door), "its own");
+}
+
+#[test]
 fn a_file_is_the_one_that_its_event_names() {
     let mut being = Being::new();
     let of = |body: &[u8]| digest_of(body).unwrap().0;

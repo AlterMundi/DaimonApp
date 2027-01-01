@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use daimon_core::files::digest_of;
+use daimon_core::history::PAST;
 use daimon_core::model::{Attachment, Audience, Delivery, Original, Turn};
 use daimon_engine_flag::identity;
 use daimon_stream::{Conversation, Words, words};
@@ -116,7 +117,8 @@ impl Cores {
     }
 
     /// A document. What an earlier release wrote of a project's conversation
-    /// stands over what this one keeps apart (`daimon_core::engine`).
+    /// stands over what this one keeps apart (`daimon_core::engine`), and both
+    /// over what the old Gateway had (`daimon_core::history::PAST`).
     fn document<T: DeserializeOwned>(
         &mut self,
         store: &Path,
@@ -126,9 +128,13 @@ impl Cores {
         let conn = self.store(store)?;
         let body: Option<String> = conn
             .prepare_cached(
-                "SELECT body FROM docs WHERE kind IN (?1,?2) AND id=?3 ORDER BY kind=?1 DESC LIMIT 1",
+                "SELECT body FROM docs WHERE kind IN (?1,?2,?3) AND id=?4
+                 ORDER BY kind=?1 DESC, kind=?2 DESC LIMIT 1",
             )?
-            .query_row(params![kind, format!("project_{kind}"), id], |r| r.get(0))
+            .query_row(
+                params![kind, format!("project_{kind}"), format!("{PAST}{kind}"), id],
+                |r| r.get(0),
+            )
             .optional()?;
         let body = body.ok_or(Lacks::Gone)?;
         serde_json::from_str(&body).map_err(|e| Lacks::Now(format!("{kind} {id}: {e}")))

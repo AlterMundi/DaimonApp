@@ -29,6 +29,11 @@ use crate::model::{
     TurnState,
 };
 
+/// What the kind of a document begins with that the old Gateway had, and that
+/// was brought here for its words alone (`scripts/topic/seed_being_index.py`).
+/// It is read here and by the door of the apps: no rule of the core loads it, so
+/// nothing that is old is taken for something that came.
+pub const PAST: &str = "past_";
 /// The most one answer has of the record, in bytes.
 pub const PAGE_BYTES: usize = 12 * 1024;
 /// What a search gives at once.
@@ -295,8 +300,9 @@ impl<'a> Record<'a> {
     ) -> Result<(), rusqlite::Error> {
         let mut all = self
             .conn
-            .prepare("SELECT body FROM docs WHERE kind IN (?1, ?2) AND id NOT LIKE '%' || ?3 ORDER BY id DESC")?;
-        let mut rows = all.query(params![kind, self.apart(kind), STANDS])?;
+            .prepare("SELECT body FROM docs WHERE kind IN (?1, ?2, ?3) AND id NOT LIKE '%' || ?4 ORDER BY id DESC")?;
+        let past = format!("{PAST}{kind}");
+        let mut rows = all.query(params![kind, self.apart(kind), past, STANDS])?;
         while let Some(row) = rows.next()? {
             if Instant::now() >= self.until {
                 self.cut = true;
