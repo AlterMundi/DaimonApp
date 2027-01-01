@@ -395,6 +395,10 @@ class Receiver:
             result = json.loads(json.dumps(self.view))
         if result['observed_at'] is not None and time.time() - result['observed_at'] > max(30, self.interval * 2):
             result['state'] = 'stale'
+        result['person'] = self.for_person()
+        told = {row['id'] for row in result['person']['alerts']}
+        for row in result['incidents']:
+            row['person_alert'] = name if (name := self.person_id(row['projection'])) in told else None
         with self.database() as db:
             result['local_deliveries'] = []
             for row in db.execute('''SELECT a.delivery_id,a.state,a.updated,a.receipt,w.reason FROM attempts a
@@ -633,29 +637,37 @@ class Receiver:
         return 'send' if self.notices.notify_human(projection) else 'daimon_handles'
 
     def for_person(self, language=None):
-        """What is wrong now that concerns the person, in plain words. What the daimon handles is not in
-        it, nor how much that is. It is `unknown` when the last look is old or failed: nothing is then
-        said to be wrong, nor to be well."""
+        """What is wrong now that concerns the person, in plain words: the one answer that the web, the
+        menu, the launcher and the app show. What the daimon handles is not in it, nor how much that is,
+        nor what the person said that they saw. It is `unknown` when the last look is old or failed:
+        nothing is then said to be wrong, nor to be well."""
         with self.lock:
             view = self.view
         now, notices, told, channel = time.time(), self.notices.in_language(language), [], False
         known = view['state'] == 'available' and now - view['observed_at'] <= max(30, self.interval * 2)
-        for since, projection in sorted(((self.opened(row), row['projection']) for row in view['incidents']),
-                                        key=lambda row: row[0]) if known else ():
+        for row in sorted(view['incidents'], key=self.opened) if known else ():
+            since, projection = self.opened(row), row['projection']
             if self.concerns_human(projection, since, now) != 'send':
                 continue
+            seen = bool(row['acknowledgments'])
             if self.by_channel(projection):
                 if channel:
                     continue  # One stall is told once: by the one that began first.
                 channel = True
-            name = '\0'.join((self.scope, projection['producer_id'], projection['incident_id']))
-            told.append({'id': hashlib.sha256(name.encode()).hexdigest()[:32], 'since': since,
+            if seen:
+                continue
+            told.append({'id': self.person_id(projection), 'since': since,
                          'needs_you': notices.owner(projection) == 'human', **notices.told(projection)})
         # An open list that was cut may hold one of the person's: none found is not none.
         if known and view['truncated'] and not told:
             known = False
         return {'schema': 'daimon.gateway-alerts/v1', 'state': 'known' if known else 'unknown',
                 'observed_at': view['observed_at'], 'alerts': told}
+
+    def person_id(self, projection):
+        """The same each time for the same incident, without a meaning."""
+        name = '\0'.join((self.scope, projection['producer_id'], projection['incident_id']))
+        return hashlib.sha256(name.encode()).hexdigest()[:32]
 
     @staticmethod
     def opened(incident):

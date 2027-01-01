@@ -1870,7 +1870,9 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         except (OSError, sqlite3.Error, ValueError):
             raise HTTPException(503, 'Alerts receiving state unavailable') from None
         authorize(request)
-        return {**result, 'attention':attention_projection(result, getattr(alerts, 'notices', None)), 'read_only':True}
+        # The conversation has what concerns the person; the technical record is of the Sessions page.
+        return {**{key: result[key] for key in ('state', 'observed_at', 'observer_state', 'person') if key in result},
+                'attention':attention_projection(result, getattr(alerts, 'notices', None)), 'read_only':True}
 
     @app.get('/api/gateway/v1/alerts')
     def alerts_of_the_person(request: Request, language: str | None = Query(None, max_length=35)):

@@ -24,6 +24,7 @@ from dashboard.alerts import Client, Receiver, Sender, AlertsUnavailable
 from dashboard.alerts_contract import validate
 from dashboard.alert_notice import LEXICON_PATH, Notices, load as load_notices
 from dashboard.app import create_app
+from dashboard.menu_attention import attention_projection
 from dashboard.provider import ProviderUnavailable
 from fastapi.testclient import TestClient
 
@@ -504,6 +505,12 @@ class Receiving(unittest.TestCase):
         self.assertNotEqual(read('?language=en')['alerts'][0]['title'], value['alerts'][0]['title'])
         for private in ('fixture', 'credit-1', 'payment_required', self.projection['summary'], 'quiet'):
             self.assertNotIn(private, json.dumps(value))
+        # The web shows the same, and marks which ones those are.
+        shown = self.receiver.snapshot()
+        self.assertEqual(shown['person']['alerts'], read()['alerts'])
+        self.assertEqual({r['projection']['incident_id'] for r in shown['incidents'] if r['person_alert']},
+                         {'credit-1', 'critical-1'})
+        self.assertEqual(attention_projection(shown)['count'], 2)
         # It is not there any more once it ends.
         self.publish({**self.projection, 'revision': 2, 'processing_state': 'resolved'})
         self.receiver.tick()
@@ -533,7 +540,7 @@ class Receiving(unittest.TestCase):
         self.receiver.notices = load_notices('es', channel)
         def incident(name, ago, **changes):
             projection = {**self.attention_incident(name, severity='error'), 'source_at': int(now - ago), **changes}
-            return {'projection': projection, 'deliveries': []}
+            return {'projection': projection, 'deliveries': [], 'acknowledgments': []}
         def told(*incidents, truncated=False):
             with self.receiver.lock:
                 self.receiver.view = {**self.receiver.view, 'state': 'available', 'observed_at': time.time(),
