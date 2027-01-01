@@ -351,6 +351,7 @@ def app_submission(x):
     wait('the answer is shown in the app', shown, 60)
     receipts = wait('the Gateway receipt', lambda: [r for r in x.flag_rows(
         'SELECT id, destination, message, receipt FROM gateway_answers WHERE text LIKE ?', (f'%{answer}%',)) if r[3]])
+    wait('both in Telegram', lambda: len(x.posts(answer)) >= 2, 90)  # a copy waits for room in the bot's budget
     time.sleep(2)
     web = x.originals(lambda o: (o.get('dedup') or '') == f'web:{body["id"]}')
     counts = {'journal_items': len([e for e in x.journal('web') if e['dedup'] == f'web:{body["id"]}']),
@@ -366,7 +367,7 @@ def app_submission(x):
               'old_native_turns': x.native_starts() - x.old_starts}
     assert counts == {'journal_items': 1, 'new_core_originals': 1,
                       'surface': 'web', 'author': {'kind': 'human', 'id': '100'}, 'destination': [x.general, body['id']],
-                      'gateway_deliveries': 1, 'receipt_native': True, 'shown_in_app': 1, 'telegram_posts': 0,
+                      'gateway_deliveries': 1, 'receipt_native': True, 'shown_in_app': 1, 'telegram_posts': 2,  # what was asked and its answer: j_copies.py
                       'harness_read': 1, 'old_native_turns': 0}, counts
     report('W DaimonApp submission answered in the app through the Gateway', counts)
 
@@ -544,6 +545,7 @@ def voice(x):
         page = j.read('presentation', 'list', '0', '0')['result']
         return [i for i in page['items'] if i['kind'] == 'integrator_answer' and answer in i.get('preview', '')]
     wait('the voice answer is shown in the app', shown, 90)
+    wait('both in Telegram', lambda: len(x.posts(answer)) >= 2, 90)  # a copy waits for room in the bot's budget
     time.sleep(2)
     items = [e for e in x.journal('web') if e['dedup'] == f'web:{ident}']
     originals = x.originals(lambda o: (o.get('dedup') or '') == f'web:{ident}')
@@ -558,7 +560,7 @@ def voice(x):
               'telegram_posts': len(x.posts(answer)),
               'old_native_turns': x.native_starts() - x.old_starts}
     assert counts == {'journal_items': 1, 'voice': True, 'transcript_journaled': True, 'new_core_originals': 1,
-                      'surface': 'web', 'author': {'kind': 'human', 'id': '100'}, 'old_phase': 'journaled', 'shown_in_app': 1, 'telegram_posts': 0,
+                      'surface': 'web', 'author': {'kind': 'human', 'id': '100'}, 'old_phase': 'journaled', 'shown_in_app': 1, 'telegram_posts': 2,
                       'old_native_turns': 0}, counts
     report('V voice capture transcribed, journaled once and answered in the app', counts)
 

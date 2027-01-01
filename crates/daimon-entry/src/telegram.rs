@@ -32,6 +32,11 @@
 //! knows whether it arrived. Where the relay or Telegram takes no edit, the
 //! next texts begin a new message, silent too.
 //!
+//! Every text goes as Telegram's HTML, rendered from the markdown the core
+//! keeps with the old engine's own renderer (`daimon_telegram_text`), at the
+//! moment it is sent ([`Format`]). A format Telegram refuses proves that
+//! nothing was published: the same text is owed again, and goes as it is.
+//!
 //! One loop owns the bot's writes for this chat (F15, J13). Replies go first:
 //! a reaction or "typing" is written only in a pass that leaves no reply
 //! owed, only on a chat idle for two pacing intervals (every write, reply or
@@ -47,7 +52,7 @@ use std::io::Write as _;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use daimon_core::engine::progress::ProgressRemoval;
+use daimon_core::engine::progress::{MadeOf, ProgressRemoval};
 use daimon_core::engine::status_line::{StatusEnd, StatusWrite};
 use daimon_core::host::HostHandle;
 use daimon_core::ids::{DeliveryId, OriginalId, Timestamp, TopicCreationId};
@@ -60,6 +65,7 @@ use daimon_core::{Core, CoreError};
 use daimon_engine_flag::{BotBudget, ConversationKey, Engine, FlagStore};
 use serde_json::{Value, json};
 
+use crate::copies::Copies;
 use crate::http::{self, Sent};
 use crate::settings::{Icon, Outcome, Rename, Settings};
 use crate::{Config, Flag, call, now, record};
@@ -110,6 +116,11 @@ struct Pace {
 impl Pace {
     fn new(every: Duration) -> Self {
         Self { every, last: None }
+    }
+
+    /// Whether a reply may go now; it takes no turn.
+    fn ready(&self) -> bool {
+        self.last.is_none_or(|at| at.elapsed() >= self.every)
     }
 
     fn take(&mut self, idle: Duration) -> bool {
@@ -183,9 +194,13 @@ impl Account {
         }
     }
 
-    /// Until when no write of the bot may go, if any.
+    /// Until when no write of the bot may go, if any: a rate limit, or no
+    /// place left. It takes none.
     fn held(&mut self) -> Option<Instant> {
-        match self.with(|s, bot, now| Ok(s.bot_hold(bot, now)?.map(|t| t - now))) {
+        match self.with(|s, bot, now| {
+            let until = s.bot_busy(bot, now, false, Self::BUDGET)?;
+            Ok(until.map(|t| t.saturating_sub(now)))
+        }) {
             Some(left) => left.map(|ms| Instant::now() + Duration::from_millis(ms)),
             None => Some(Instant::now() + Self::UNREADABLE),
         }
@@ -200,6 +215,120 @@ impl Account {
     /// holds its writes for `secs`.
     fn rate_limited(&mut self, secs: u64) {
         let _ = self.with(|s, bot, now| s.bot_rate_limited(bot, now + secs * 1_000));
+    }
+}
+
+/// What a text is, for how it is shown.
+pub(crate) enum Wording {
+    /// Of a message that is read back by its words when a person answers it.
+    AsItIs,
+    /// The daimon's markdown: the texts it is made of.
+    Markdown(MadeOf),
+    /// What a person wrote, as they wrote it, under a heading of so many bytes.
+    Theirs { heading: usize },
+}
+
+/// Each text by its own marks; as it is where nobody knows how it was cut.
+fn markdown(text: &str, made_of: &MadeOf) -> String {
+    let mut html = String::new();
+    let mut from = 0;
+    for (end, cut) in made_of {
+        let piece = text.get(from..*end).unwrap_or_default();
+        from = *end;
+        if piece.is_empty() {
+            continue;
+        }
+        html.push_str(&match cut {
+            Some(cut) => {
+                let part = daimon_telegram_text::Part {
+                    block: cut.block.as_deref(),
+                    closes: cut.closes,
+                    begun: cut.begun,
+                    goes_on: cut.goes_on,
+                };
+                daimon_telegram_text::render_part(piece, &part)
+            }
+            None => daimon_telegram_text::render_said("", piece),
+        });
+    }
+    html
+}
+
+/// How the texts go: as Telegram's HTML, or as they are where Telegram or an
+/// earlier relay refused that. Only this process knows of a refusal: after a
+/// start the text is refused once more, which publishes nothing either.
+#[derive(Default)]
+struct Format {
+    /// Texts whose format was refused.
+    refused: BTreeSet<String>,
+    /// The last edit that the relay refused.
+    by_relay: Option<String>,
+    /// The relay of an earlier release lets no edit through that says how its
+    /// text is to be read.
+    bare_edits: bool,
+}
+
+impl Format {
+    /// How many refused texts are kept: each is sent again at once.
+    const KEPT: usize = 64;
+
+    /// Writes `text` in `body`.
+    fn put(&self, body: &mut Value, wording: &Wording, text: &str) {
+        let edit = body.get("message_id").is_some();
+        let bare = self.refused.contains(text) || edit && self.bare_edits;
+        let html = match wording {
+            _ if bare => None,
+            Wording::AsItIs => None,
+            Wording::Markdown(made_of) => Some(markdown(text, made_of)),
+            Wording::Theirs { heading } => {
+                let (heading, words) = text.split_at_checked(*heading).unwrap_or((text, ""));
+                Some(daimon_telegram_text::render_said(heading, words))
+            }
+        };
+        body["text"] = json!(html.as_deref().unwrap_or(text));
+        if html.is_some() {
+            body["parse_mode"] = json!("HTML");
+        }
+    }
+
+    /// Whether this answer refuses the format `text` was sent in, which
+    /// proves it unpublished: it is owed again, as it is.
+    fn is_refused(&mut self, body: &Value, text: &str, sent: &Sent) -> bool {
+        let formatted = body.get("parse_mode").is_some();
+        let edit = body.get("message_id").is_some();
+        let Sent::Answered { status, body } = sent else {
+            return false;
+        };
+        if !formatted {
+            // The same edit passes without it: this relay takes no format.
+            self.bare_edits |= edit && *status == 200 && self.by_relay.as_deref() == Some(text);
+            return false;
+        }
+        let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        let why = v["description"].as_str().unwrap_or("").to_lowercase();
+        let refused = match status {
+            400 => [
+                "parse entities",
+                "too long",
+                "text is empty",
+                "text must be non-empty",
+            ]
+            .iter()
+            .any(|w| why.contains(w)),
+            403 => edit && why.starts_with("relay:"),
+            _ => false,
+        };
+        if refused {
+            eprintln!("daimon-entry: a text goes with no format: {why}");
+            if self.refused.len() >= Self::KEPT {
+                self.refused.clear();
+            }
+            self.refused.insert(text.to_string());
+            if *status == 403 {
+                self.by_relay = Some(text.to_string());
+            }
+        }
+        refused
     }
 }
 
@@ -319,7 +448,13 @@ fn shown_operation(id: &OriginalId) -> String {
 
 /// The send loop: woken by every core change.
 #[allow(clippy::too_many_lines)]
-pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, settings: &Settings) {
+pub(crate) fn run(
+    handle: &HostHandle,
+    config: &Config,
+    flag: &Flag,
+    settings: &Settings,
+    mut copies: Copies,
+) {
     let Some((wake, cursor, owed)) = call(handle, |core, _| {
         (
             core.wake(),
@@ -342,12 +477,13 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, settings: &
     // Pictures, videos and sounds refused as such, owed again as documents.
     let mut as_document: BTreeSet<DeliveryId> = BTreeSet::new();
     let mut edits = Edits::default();
+    let mut format = Format::default();
     let mut icons_at: Option<Instant> = None;
     let mut reports: PendingReports<Known> = PendingReports::new();
     let mut seen = wake.seen();
     let mut opening: Option<Opening> = None;
     loop {
-        opened(&mut opening, &mut account, &mut reports);
+        opened(&mut opening, &mut account, &mut format, &mut reports);
         // A result Telegram gave and the core has not recorded comes first:
         // only its record is retried, and nothing new is written before it.
         match record(handle, &mut reports) {
@@ -358,6 +494,28 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, settings: &
             }
             None => return,
         }
+        if !copies.look(handle) {
+            return;
+        }
+        // What the person wrote in the app, before any answer.
+        let wait = loop {
+            match copy(
+                handle,
+                config,
+                &mut copies,
+                true,
+                &mut Sender {
+                    pace: &mut pace,
+                    account: &mut account,
+                    format: &mut format,
+                    as_document: &mut as_document,
+                },
+            ) {
+                Copied::Sent => {}
+                Copied::Later => break true,
+                Copied::Nothing => break false,
+            }
+        };
         // A text that may still prove to be the answer waits for that, and one
         // whose message is on its way for its id.
         let (early, pending): (Vec<_>, Vec<_>) = call(handle, |core, now| {
@@ -367,7 +525,7 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, settings: &
         .unwrap_or_default();
         let mut pending = pending;
         pending.retain(|d| !opening.as_ref().is_some_and(|o| o.holds(d)));
-        let mut held = false;
+        let mut held = wait;
         let mut together: BTreeSet<DeliveryId> = BTreeSet::new();
         let replies_owed = (pending.iter()).any(|d| d.progress.is_none() || !edits.wait());
         for d in pending {
@@ -386,6 +544,7 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, settings: &
                     &d.id,
                     &mut edits,
                     &mut account,
+                    &mut format,
                     &mut reports,
                 ) {
                     Some(Ok(ids)) => together.extend(ids),
@@ -409,47 +568,36 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, settings: &
                 }
                 None => return,
             }
-            let sent = if let Some(file) = &d.file {
-                let document = as_document.contains(&d.id);
-                let Some(sent) = send_file(handle, config, &d, file, document) else {
-                    // Refused as what it is, which proves it unpublished: owed
-                    // again, first, as a document; that POST asks the
-                    // pacing and the bot's budget like any other (review of
-                    // #1777, round 2).
-                    // Held until recorded (review of #1777, round 4): a
-                    // failed record is retried alone, the file is not
-                    // posted again for it.
-                    as_document.insert(d.id.clone());
-                    reports.hold(Known::Unsent(d.id.clone()));
-                    if record(handle, &mut reports).is_none() {
-                        return;
-                    }
-                    held = true;
-                    break;
-                };
-                sent
-            } else {
-                let mut body = address(&d);
-                body["text"] = json!(d.text);
-                if d.quiet {
-                    body["disable_notification"] = json!(true);
+            let Some((sent, misread)) = write(
+                handle,
+                config,
+                &d,
+                &wording(handle, &d),
+                &mut format,
+                as_document.contains(&d.id),
+            ) else {
+                // Refused as what it is, which proves it unpublished: owed
+                // again, first, as a document; that POST asks the
+                // pacing and the bot's budget like any other (review of
+                // #1777, round 2).
+                // Held until recorded (review of #1777, round 4): a
+                // failed record is retried alone, the file is not
+                // posted again for it.
+                as_document.insert(d.id.clone());
+                reports.hold(Known::Unsent(d.id.clone()));
+                if record(handle, &mut reports).is_none() {
+                    return;
                 }
-                if let Some(buttons) = buttons(handle, config, &d) {
-                    body["reply_markup"] = buttons;
-                }
-                post(
-                    config,
-                    "sendMessage",
-                    "application/json",
-                    body.to_string().as_bytes(),
-                    TEXT_WAIT,
-                )
+                held = true;
+                break;
             };
             limit(&mut account, &sent);
             as_document.remove(&d.id);
             let id = d.id.clone();
-            // Known not written: no connection, or a refusal for the rate limit.
-            let unsent = matches!(sent, Sent::Refused | Sent::Answered { status: 429, .. });
+            // Known not written: no connection, or a refusal for the rate limit
+            // or for the format.
+            let unsent =
+                misread || matches!(sent, Sent::Refused | Sent::Answered { status: 429, .. });
             reports.hold(match sent {
                 Sent::Answered { status: 200, body } => {
                     let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
@@ -470,6 +618,26 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, settings: &
                 held = true;
                 break;
             }
+        }
+        // The rest of the app's: one at a time, so an answer of this topic
+        // that comes meanwhile goes before it.
+        if !replies_owed && !held {
+            held = match copy(
+                handle,
+                config,
+                &mut copies,
+                false,
+                &mut Sender {
+                    pace: &mut pace,
+                    account: &mut account,
+                    format: &mut format,
+                    as_document: &mut as_document,
+                },
+            ) {
+                Copied::Sent => copies.owes(),
+                Copied::Later => true,
+                Copied::Nothing => false,
+            };
         }
         // A created topic whose owner is not recorded yet: only the record
         // is retried (nothing is written to Telegram).
@@ -534,7 +702,7 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, settings: &
                     held = true;
                     break;
                 }
-                if !take_out(config, &r, &mut edits, &mut account) {
+                if !take_out(config, &r, &mut edits, &mut account, &mut format) {
                     held = true;
                     break;
                 }
@@ -566,7 +734,7 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, settings: &
                 if w.message.is_none() {
                     let shown = w.clone();
                     match call(handle, move |core, now| core.status_writing(now, &shown)) {
-                        Some(Ok(())) => opening = Some(Opening::send(config, w)),
+                        Some(Ok(())) => opening = Some(Opening::send(config, w, &format)),
                         Some(Err(e)) => {
                             eprintln!("daimon-entry: a status line not marked: {e}");
                             held = true;
@@ -576,7 +744,15 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, settings: &
                     }
                     continue;
                 }
-                match line(handle, config, w, &mut edits, &mut account, &mut reports) {
+                match line(
+                    handle,
+                    config,
+                    w,
+                    &mut edits,
+                    &mut account,
+                    &mut format,
+                    &mut reports,
+                ) {
                     Some(true) => {}
                     Some(false) => {
                         held = true;
@@ -653,27 +829,27 @@ const OPENING_WAIT: Duration = Duration::from_secs(25);
 /// turn wait to go into it, and nothing else does.
 struct Opening {
     w: StatusWrite,
+    body: Value,
     answer: mpsc::Receiver<Sent>,
 }
 
 impl Opening {
-    fn send(config: &Config, w: StatusWrite) -> Self {
+    fn send(config: &Config, w: StatusWrite, format: &Format) -> Self {
         let mut body = place(&w.to);
-        body["text"] = json!(w.text);
+        format.put(&mut body, &Wording::Markdown(w.made_of.clone()), &w.text);
         body["disable_notification"] = json!(true);
         let (tx, answer) = mpsc::channel();
-        let config = config.clone();
+        let (config, bytes) = (config.clone(), body.to_string());
         std::thread::spawn(move || {
-            let body = body.to_string();
             let _ = tx.send(post(
                 &config,
                 "sendMessage",
                 "application/json",
-                body.as_bytes(),
+                bytes.as_bytes(),
                 OPENING_WAIT,
             ));
         });
-        Self { w, answer }
+        Self { w, body, answer }
     }
 
     fn holds(&self, d: &Delivery) -> bool {
@@ -685,6 +861,7 @@ impl Opening {
 fn opened(
     opening: &mut Option<Opening>,
     account: &mut Account,
+    format: &mut Format,
     reports: &mut PendingReports<Known>,
 ) {
     let sent = match opening.as_ref().map(|o| o.answer.try_recv()) {
@@ -696,7 +873,9 @@ fn opened(
         return;
     };
     limit(account, &sent);
+    let misread = format.is_refused(&o.body, &o.w.text, &sent);
     let end = match (edited(&sent), new_message(&sent)) {
+        _ if misread => StatusEnd::Unsent,
         (Edited::Done, Some(message)) => StatusEnd::Sent(message),
         (Edited::Later | Edited::Refused(_), _) => StatusEnd::Unsent,
         // Perhaps there, and nobody can say which it is: no other is sent.
@@ -766,6 +945,7 @@ fn progress(
     id: &DeliveryId,
     edits: &mut Edits,
     account: &mut Account,
+    format: &mut Format,
     reports: &mut PendingReports<Known>,
 ) -> Option<Result<Vec<DeliveryId>, ()>> {
     let id = id.clone();
@@ -790,7 +970,7 @@ fn progress(
         .message
         .as_ref()
         .map_or_else(|| place(&write.to), |m| standing(&write.to, m));
-    body["text"] = json!(write.text);
+    format.put(&mut body, &Wording::Markdown(write.made_of), &write.text);
     let method = if write.message.is_some() {
         "editMessageText"
     } else {
@@ -806,8 +986,13 @@ fn progress(
         TEXT_WAIT,
     );
     limit(account, &sent);
+    let misread = format.is_refused(&body, &write.text, &sent);
     let known = if let Some(message) = write.message {
-        let answer = edited(&sent);
+        let answer = if misread {
+            Edited::Later
+        } else {
+            edited(&sent)
+        };
         edits.answered(&answer);
         match answer {
             Edited::Done => Known::Progress(ids.clone(), Some(message)),
@@ -820,6 +1005,7 @@ fn progress(
         }
     } else {
         match sent {
+            _ if misread => Known::ProgressUnsent(ids.clone()),
             Sent::Answered { status: 200, .. } => Known::Progress(ids.clone(), new_message(&sent)),
             Sent::Refused | Sent::Answered { status: 429, .. } => {
                 Known::ProgressUnsent(ids.clone())
@@ -847,10 +1033,11 @@ fn take_out(
     r: &ProgressRemoval,
     edits: &mut Edits,
     account: &mut Account,
+    format: &mut Format,
 ) -> bool {
     let mut body = standing(&r.to, &r.message);
     let method = if let Some(text) = &r.text {
-        body["text"] = json!(text);
+        format.put(&mut body, &Wording::Markdown(r.made_of.clone()), text);
         "editMessageText"
     } else {
         "deleteMessage"
@@ -864,7 +1051,12 @@ fn take_out(
         PROJECTION_WAIT,
     );
     limit(account, &sent);
-    let answer = edited(&sent);
+    let misread = (r.text.as_ref()).is_some_and(|text| format.is_refused(&body, text, &sent));
+    let answer = if misread {
+        Edited::Later
+    } else {
+        edited(&sent)
+    };
     edits.answered(&answer);
     match answer {
         Edited::Done | Edited::Gone => true,
@@ -887,6 +1079,7 @@ fn line(
     w: StatusWrite,
     edits: &mut Edits,
     account: &mut Account,
+    format: &mut Format,
     reports: &mut PendingReports<Known>,
 ) -> Option<bool> {
     if w.shows {
@@ -901,7 +1094,7 @@ fn line(
     let method = if w.text.is_empty() {
         "deleteMessage"
     } else {
-        body["text"] = json!(w.text);
+        format.put(&mut body, &Wording::Markdown(w.made_of.clone()), &w.text);
         "editMessageText"
     };
     let bytes = body.to_string();
@@ -913,7 +1106,12 @@ fn line(
         PROJECTION_WAIT,
     );
     limit(account, &sent);
-    let answer = edited(&sent);
+    let misread = format.is_refused(&body, &w.text, &sent);
+    let answer = if misread {
+        Edited::Later
+    } else {
+        edited(&sent)
+    };
     edits.answered(&answer);
     let end = match answer {
         Edited::Done => StatusEnd::Done,
@@ -1598,9 +1796,120 @@ fn buttons(handle: &HostHandle, config: &Config, d: &Delivery) -> Option<Value> 
     })?
 }
 
+/// What a write of the loop needs beside the text.
+struct Sender<'a> {
+    pace: &'a mut Pace,
+    account: &'a mut Account,
+    format: &'a mut Format,
+    as_document: &'a mut BTreeSet<DeliveryId>,
+}
+
+/// One POST of a delivery, its text or its file. With it, whether its format was refused; `None` where
+/// the file is refused as what it is.
+fn write(
+    handle: &HostHandle,
+    config: &Config,
+    d: &Delivery,
+    wording: &Wording,
+    format: &mut Format,
+    document: bool,
+) -> Option<(Sent, bool)> {
+    if let Some(file) = &d.file {
+        return send_file(handle, config, d, file, document).map(|sent| (sent, false));
+    }
+    let mut body = address(d);
+    format.put(&mut body, wording, &d.text);
+    if let Some(buttons) = buttons(handle, config, d) {
+        body["reply_markup"] = buttons;
+    }
+    let bytes = body.to_string();
+    let sent = post(
+        config,
+        "sendMessage",
+        "application/json",
+        bytes.as_bytes(),
+        TEXT_WAIT,
+    );
+    let misread = format.is_refused(&body, &d.text, &sent);
+    Some((sent, misread))
+}
+
+/// What became of asking for the next copy.
+enum Copied {
+    Sent,
+    /// It waits: for the pacing, the budget, or to be tried again.
+    Later,
+    /// There is none that can go, and nothing waits for one.
+    Nothing,
+}
+
+/// Writes the next message of what is copied from the app, as any reply is
+/// written ([`crate::copies`]). It is marked before it takes a turn of the
+/// pacing or a place of the budget: one that cannot be takes neither.
+fn copy(
+    handle: &HostHandle,
+    config: &Config,
+    copies: &mut Copies,
+    words: bool,
+    by: &mut Sender<'_>,
+) -> Copied {
+    if !copies.owes() {
+        return Copied::Nothing;
+    }
+    if !by.pace.ready() || by.account.held().is_some() {
+        return Copied::Later;
+    }
+    let Some(next) = copies.next(handle, config, words) else {
+        return Copied::Nothing;
+    };
+    if !by.pace.reply() || !by.account.write(false) {
+        copies.unsent();
+        return Copied::Later;
+    }
+    let d = next.delivery;
+    let document = by.as_document.contains(&d.id);
+    let Some((sent, misread)) = write(handle, config, &d, &next.wording, by.format, document)
+    else {
+        by.as_document.insert(d.id);
+        copies.unsent();
+        return Copied::Later;
+    };
+    limit(by.account, &sent);
+    if misread || matches!(sent, Sent::Refused | Sent::Answered { status: 429, .. }) {
+        copies.unsent();
+        return Copied::Later;
+    }
+    if !matches!(sent, Sent::Answered { status: 200, .. }) {
+        eprintln!(
+            "daimon-entry: {} is not known to be in Telegram; it is not sent again",
+            d.id.0
+        );
+    }
+    by.as_document.remove(&d.id);
+    copies.sent(new_message(&sent), next.last);
+    Copied::Sent
+}
+
+/// How the text of a delivery is shown: the daimon's markdown, except what is
+/// read back by its words when a person answers it (`/pending`, `/status`).
+fn wording(handle: &HostHandle, d: &Delivery) -> Wording {
+    let d = d.clone();
+    call(handle, move |core, _| {
+        if crate::pending::view(core.notice_begins(&d)).is_some() {
+            return Wording::AsItIs;
+        }
+        Wording::Markdown(vec![(d.text.len(), d.cut())])
+    })
+    .unwrap_or(Wording::AsItIs)
+}
+
 /// Where a delivery goes, as the Bot API names it.
 fn address(d: &Delivery) -> Value {
-    place(&d.destination)
+    let mut body = place(&d.destination);
+    if d.quiet {
+        body["disable_notification"] = json!(true);
+    }
+    body
 }
 
 fn place(to: &ReturnAddress) -> Value {
@@ -1641,8 +1950,7 @@ fn send_file(
     file: &TurnFile,
     document: bool,
 ) -> Option<Sent> {
-    let digest = file.digest.clone();
-    let Some(Ok(Some(bytes))) = call(handle, move |core, _| core.file(&digest)) else {
+    let Some(bytes) = crate::copies::bytes(handle, config, &file.digest) else {
         eprintln!("daimon-entry: the bytes of {} are not here", d.id.0);
         return Some(Sent::Unacknowledged);
     };
@@ -1700,6 +2008,140 @@ fn form(address: &Value, field: &str, file: &TurnFile, bytes: &[u8]) -> (String,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn shown(piece: &daimon_core::segment::Piece) -> String {
+        markdown(&piece.0, &vec![(piece.0.len(), Some(piece.1.clone()))])
+    }
+
+    /// Review of #2158, case 4: the parts the core makes of a text, each by
+    /// itself, show together what the whole shows, whatever the text is and
+    /// wherever it is cut; a line that a cut goes through, as it was written.
+    #[test]
+    fn the_parts_of_a_text_show_what_the_whole_does() {
+        use daimon_telegram_text::{plain, render_markdown_to_html};
+        let bits = [
+            "**",
+            "*",
+            "`",
+            "```",
+            "````",
+            "\n",
+            "\n",
+            "\n",
+            "\n```\n",
+            "\n```rs\n",
+            "\n````\n",
+            " ",
+            "a",
+            "b2",
+            "(2)**(3)**(4)",
+            "**ñ**",
+            "🐆",
+            "[a](https://b)",
+            "``` 30.",
+            "\r\n",
+            "**a b**\n",
+            "- `x` _y_\n",
+        ];
+        let mut seed = 11u64;
+        let mut next = |n: usize| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            usize::try_from(seed >> 33).unwrap_or(0) % n
+        };
+        let bare = |s: &str| s.replace(['\n', '\r'], "");
+        let (mut whole_lines, mut in_code) = (0, 0);
+        for _ in 0..60_000 {
+            let text: String = (0..next(24)).map(|_| bits[next(bits.len())]).collect();
+            let parts = daimon_core::segment::pieces(&text, 4 + next(40));
+            assert_eq!(parts.iter().map(|p| p.0.as_str()).collect::<String>(), text);
+            let cut_lines = parts.iter().any(|(_, c)| c.begun || c.goes_on);
+            // The lines that a cut goes through, and what each part has of them.
+            let mut at = 0;
+            for (n, piece) in parts.iter().enumerate() {
+                let html = shown(piece);
+                let (part, cut) = piece;
+                assert_eq!(cut.begun, at > 0 && !text[..at].ends_with('\n'), "{text:?}");
+                assert_eq!(cut.goes_on, parts.get(n + 1).is_some_and(|p| p.1.begun));
+                at += part.len();
+                if (cut.begun || cut.goes_on) && !part.trim_end_matches('\n').contains('\n') {
+                    let literal = cut.begun && !part.ends_with('\n') || cut.goes_on;
+                    if literal || cut.begun {
+                        assert_eq!(bare(&plain(&html)), bare(part), "{text:?} {piece:?}");
+                    }
+                }
+            }
+            if cut_lines || parts.len() < 2 {
+                continue;
+            }
+            // A part of only marks is shown as it is: nothing would be read.
+            let says = |l: &str| !l.trim().starts_with("```") && l.contains(char::is_alphanumeric);
+            if !parts.iter().all(|p| p.0.lines().any(says)) {
+                continue;
+            }
+            whole_lines += 1;
+            in_code += usize::from(parts.iter().any(|p| p.1.block.is_some()));
+            // A block in two parts is two, one right after the other.
+            let one = |html: &str| {
+                let html = bare(html);
+                let mut blocks = html.split("</code></pre><pre><code");
+                let mut all = blocks.next().unwrap_or_default().to_owned();
+                all.extend(blocks.filter_map(|b| Some(b.split_once('>')?.1)));
+                all
+            };
+            let all = one(&parts.iter().map(shown).collect::<String>());
+            let whole = one(&render_markdown_to_html(&text));
+            assert_eq!(all, whole, "{text:?} {parts:?}");
+        }
+        assert!(
+            whole_lines > 1_000 && in_code > 300,
+            "{whole_lines} {in_code}"
+        );
+    }
+
+    /// The two texts of the review, in both directions, and what nobody knows
+    /// how it was cut.
+    #[test]
+    fn a_long_block_of_code_loses_no_operator() {
+        let line = "answer = (2)**(3)**(4) # ";
+        for (first, second) in [
+            ("ñ".repeat(1_700), "x".repeat(2_450)),
+            ("x".repeat(2_450), "ñ".repeat(1_700)),
+        ] {
+            let text = format!("```python\n{line}{first}\n{line}{second}\n```\n**end**");
+            let parts = daimon_core::segment::pieces(&text, 4_096);
+            assert_eq!(parts.len(), 2);
+            let mut read = String::new();
+            for piece in &parts {
+                let html = shown(piece);
+                assert!(
+                    html.starts_with("<pre><code class=\"language-python\">"),
+                    "{piece:?}"
+                );
+                read.push_str(&daimon_telegram_text::plain(&html));
+            }
+            assert_eq!(read, format!("{line}{first}\n{line}{second}\nend"));
+            assert!(shown(&parts[1]).ends_with("</code></pre>\n<b>end</b>"));
+            let unknown = markdown(&parts[0].0, &vec![(parts[0].0.len(), None)]);
+            assert_eq!(daimon_telegram_text::plain(&unknown), parts[0].0);
+        }
+    }
+
+    /// One of the texts of a progress message has no mark of another's.
+    #[test]
+    fn the_texts_of_one_message_have_each_their_marks() {
+        let (a, b) = ("```\nnot ended **x", "y** and\n```\n**so**");
+        let text = format!("{a}\n\n{b}");
+        let whole = Some(daimon_core::segment::Cut::default());
+        let made_of = vec![
+            (a.len(), whole.clone()),
+            (a.len() + 2, None),
+            (text.len(), whole),
+        ];
+        let html = markdown(&text, &made_of);
+        assert_eq!(html, "```\nnot ended **x\n\ny** and\n```\n<b>so</b>");
+    }
 
     /// the `BrainStorm` conversation, 2026-12-20: Telegram refused every `sendDocument` with a
     /// bare 400, so the document was left uncertain. The boundary was 71
@@ -1893,6 +2335,7 @@ pub(crate) mod writer_tests {
                 .unwrap_or_else(|e| panic!("{e}"));
             crate::prepare(&mut core, &config, None).unwrap_or_else(|e| panic!("{e}"));
             setup(&mut core);
+            let copies = crate::copies::Copies::open(&config, core.sequence());
             let stop = Arc::new(AtomicBool::new(false));
             let (tx, rx) = std::sync::mpsc::channel();
             {
@@ -1926,7 +2369,7 @@ pub(crate) mod writer_tests {
                 std::thread::Builder::new()
                     .name(name.into())
                     .spawn(move || match config.telegram {
-                        Some(_) => super::run(&handle, &config, &flag, &settings),
+                        Some(_) => super::run(&handle, &config, &flag, &settings, copies),
                         None => crate::app_home::run(&handle, &config, &flag, &settings),
                     })
                     .unwrap_or_else(|e| panic!("{e}"));

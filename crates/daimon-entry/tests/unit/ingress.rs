@@ -2129,6 +2129,63 @@ impl Drop for Started {
     }
 }
 
+/// The one report of the day: through the owner socket alone, a notice where
+/// there is nothing to judge, or a routine turn answered in the conversation.
+#[test]
+fn a_daily_report_is_a_notice_or_a_turn_that_its_topic_sees() {
+    let c = config();
+    let report = |from, wake: Value| {
+        let mut p = json!({"module": "daily_report", "text": "The day", "dedup": "daily_report:b:2026-12-31"});
+        if !wake.is_null() {
+            p["wake"] = wake;
+        }
+        item(&c, &entry(from, IngressKind::Return, p))
+    };
+    let told = report(EntryPoint::OwnerSocket, json!(false));
+    assert_eq!(told, Item::Tell(home(&c, None), "The day".into()));
+    let Item::Original(o) = report(EntryPoint::OwnerSocket, json!(true)) else {
+        panic!("not an original")
+    };
+    let name = "daily_report".into();
+    assert_eq!(o.author, Author::Module { name });
+    assert_eq!((o.wake, o.surface), (WakeClass::Routine, Surface::Internal));
+    assert_eq!(o.return_address, home(&c, None));
+    assert_eq!(o.dedup.as_deref(), Some("daily_report:b:2026-12-31"));
+    // Whether it wakes is said, never supposed.
+    for unsaid in [Value::Null, json!("true"), json!(1)] {
+        let got = report(EntryPoint::OwnerSocket, unsaid);
+        assert!(matches!(got, Item::Refused(_)), "{got:?}");
+    }
+    // From anywhere else it is an ordinary return, with nobody to show it to.
+    for other in [EntryPoint::Alert, EntryPoint::Heartbeat, EntryPoint::Web] {
+        for wake in [true, false] {
+            let Item::Original(o) = report(other, json!(wake)) else {
+                panic!("not an original")
+            };
+            let name = "return, on somebody else's words".into();
+            assert_eq!(o.author, Author::Module { name }, "{other:?}");
+            assert_eq!(o.return_address.surface, Surface::Internal, "{other:?}");
+        }
+    }
+}
+
+/// The notice is written once wherever the entry is lost between its writes.
+#[test]
+fn a_daily_report_is_told_once_after_a_crash() {
+    for cut in 0..3 {
+        let c = kept_config("report-cut");
+        let known = known(&c, Settings::default());
+        let p = json!({"module": "daily_report", "wake": false, "text": "The day", "dedup": "r"});
+        let e = entry(EntryPoint::OwnerSocket, IngressKind::Return, p);
+        let (next, _) = cut_and_recovered(&c, Started::new(&c), &known, &e, cut);
+        let checked = commands::Checked::Needless;
+        assert!(apply(&next.handle, &c, &known, &e, item(&c, &e), checked));
+        assert_eq!(next.told(), ["The day"], "cut {cut}");
+        drop(next);
+        let _ = std::fs::remove_dir_all(&c.dir);
+    }
+}
+
 /// Applies `what` in an entry whose storage fails after `cut` more commits,
 /// loses that entry there, and delivers the item again to the next one until
 /// it is settled. Returns that one, and whether the first had settled it.

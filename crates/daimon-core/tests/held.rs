@@ -3,6 +3,8 @@
 
 mod common;
 
+use std::sync::atomic::AtomicBool;
+
 use common::{Sim, c, caps, config, human};
 use daimon_core::contract::{
     AdapterEvent, ControllerOp, ControllerRefusal, ControllerReply, HoldCondition, Request,
@@ -192,6 +194,40 @@ fn it_is_sent_once_when_all_of_its_conditions_hold_with_no_turn_of_the_asker() {
     assert!(inputs[0].text.contains("reviewed"), "{inputs:?}");
     s.advance(2 * HOUR);
     assert_eq!((asked_c2(&s), told(&s).len()), (1, 0));
+}
+
+/// Asked for after its mark was made, a request goes at the first real look at
+/// the file: an old one, and an empty one made just now, which is a mark whole
+/// and not a worker's exit code still to be written. With ten seconds to wait
+/// there is no second look.
+#[test]
+fn a_mark_that_is_there_before_the_call_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, old) in [("old", true), ("fresh", false)] {
+        let path = dir.path().join(name);
+        let file = std::fs::File::create(&path).unwrap();
+        if old {
+            let day = std::time::Duration::from_secs(86_400);
+            file.set_modified(std::time::SystemTime::now() - day)
+                .unwrap();
+        }
+        let (mut s, one, _, turn) = sim(Store::memory().unwrap());
+        let path = path.display().to_string();
+        let mut op = held("c2", vec![HoldCondition::File { path }]);
+        if let ControllerOp::HeldConsult { until_ms, .. } = &mut op {
+            *until_ms = 10_000;
+        }
+        let reply = call(&mut s, &one, &turn, op);
+        assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+        s.advance(0);
+        let (conversation, check, watch) = s.watches.pop().expect("the mark is looked at");
+        let found = daimon_core::engine::look(&watch, &AtomicBool::new(false));
+        let t = s.t();
+        s.core.watched(t, &conversation, check, found).unwrap();
+        s.drain();
+        s.advance(11_000);
+        assert_eq!((asked_c2(&s), told(&s).len()), (1, 0), "{name}");
+    }
 }
 
 #[test]

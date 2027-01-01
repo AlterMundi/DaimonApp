@@ -111,7 +111,18 @@ def who_and_with_what():
                 ('Said aloud', 'Ada (your paired human, through DaimonApp web with Holodeck on a headset, authenticated by the gateway) (voice transcript)'),
                 ('A report changed', 'module:heartbeat')]:
             assert line(x, needle).startswith(frame), (needle, line(x, needle))
-        assert not x.texts('Here in the app') and x.texts('Seen the report'), 'answered on another surface'
+        # What was written in the app, and its answer, is in Telegram too, once
+        # each. A copy has the words of its answer in it, so each is told apart.
+        said = {'Here in the app': ('Ada · DaimonApp web (teléfono)', 'From the app'),
+                'Here for the voice': ('Ada · Holodeck (visor) · voz', 'Said aloud')}
+
+        def shown():
+            posts = x.texts('')
+            return {reply: ([t.startswith(reply) for t in posts].count(True),
+                            [t.split('\n')[0] == head and text in t for t in posts].count(True))
+                    for reply, (head, text) in said.items()}
+        wait('the answers of the app in the topic', lambda: all(answers for answers, _ in shown().values()), 60)
+        assert shown() == dict.fromkeys(said, (1, 1)), shown()
 
 
 def the_general_on_claude():

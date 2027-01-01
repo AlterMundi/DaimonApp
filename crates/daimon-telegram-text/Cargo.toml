@@ -1,0 +1,15 @@
+[package]
+name = "daimon-telegram-text"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+description = "A daimon's markdown as Telegram's HTML: the one renderer of both engines"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+# Already in the lock file through the old engine.
+html-escape = "0.2.13"

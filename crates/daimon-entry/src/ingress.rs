@@ -1626,16 +1626,16 @@ const MAX_WEB_FILE: u64 = 20 * 1024 * 1024;
 /// Gateway beside the flag store, kept here under their digest, as a
 /// Telegram file is. The text says which point the person marked on a
 /// picture, and which file could not be taken: never silently dropped.
-fn web_files(config: &Config, p: &Value) -> (Vec<daimon_core::model::Attachment>, Vec<String>) {
+fn web_files(config: &Config, p: &Value) -> WebFiles {
     let mut kept = Vec::new();
-    let mut said = Vec::new();
+    let (mut marked, mut said) = (Vec::new(), Vec::new());
     for f in p["files"].as_array().into_iter().flatten() {
         let name = f["name"].as_str().unwrap_or("file").to_owned();
         let at = |field: &str| f["point"][field].as_u64();
         if let (Some(x), Some(y), Some(width), Some(height)) =
             (at("x"), at("y"), at("width"), at("height"))
         {
-            said.push(format!(
+            marked.push(format!(
                 "[The person marked a point on {name}: x={x}, y={y} of its {width} by {height} pixels, from the top-left corner. A mark drawn in the picture itself is part of the picture.]"
             ));
         }
@@ -1671,22 +1671,44 @@ fn web_files(config: &Config, p: &Value) -> (Vec<daimon_core::model::Attachment>
             )),
         }
     }
-    (kept, said)
+    let lines = |of: &[String]| of.iter().fold(String::new(), |all, l| all + l + "\n");
+    WebFiles {
+        kept,
+        marked: lines(&marked),
+        said: lines(&said),
+    }
 }
 
-/// The text of an app message with what is said of its files before it.
-fn with_files(said: &[String], text: &str) -> String {
-    let text = if said.is_empty() {
-        text.to_owned()
-    } else {
-        format!("{}\n{text}", said.join("\n"))
-    };
-    text.trim_end().to_owned()
+/// The files of an app original, and the lines the model reads before its
+/// words: where a picture was marked, which the app shows on it, and which
+/// file could not be taken.
+struct WebFiles {
+    kept: Vec<daimon_core::model::Attachment>,
+    marked: String,
+    said: String,
+}
+
+impl WebFiles {
+    fn text(&self, words: &str) -> String {
+        let text = format!("{}{}{words}", self.marked, self.said);
+        text.trim_end().to_owned()
+    }
+
+    /// Adds them to their original, and how much of its text the marks are.
+    fn put(self, incoming: &mut Incoming) {
+        if let Some(envelope) = &mut incoming.envelope {
+            envelope.marked = (!self.marked.is_empty()).then_some(self.marked.len());
+        }
+        if !self.kept.is_empty() && incoming.kind == InputKind::Text {
+            incoming.kind = InputKind::File;
+        }
+        incoming.attachments = self.kept;
+    }
 }
 
 /// A DaimonApp submission, text or voice transcript, with its files,
 /// answered in the app.
-fn web(config: &Config, p: &Value) -> Item {
+pub(crate) fn web(config: &Config, p: &Value) -> Item {
     let text = p["text"].as_str().unwrap_or_default();
     let no_files = p["files"].as_array().is_none_or(Vec::is_empty);
     // A typed control journaled as a message by an older Gateway is still
@@ -1699,9 +1721,9 @@ fn web(config: &Config, p: &Value) -> Item {
             return item;
         }
     }
-    let (files, said) = web_files(config, p);
-    let text = with_files(&said, text);
-    if text.trim().is_empty() && files.is_empty() {
+    let files = web_files(config, p);
+    let text = files.text(text);
+    if text.trim().is_empty() && files.kept.is_empty() {
         return Item::Refused("a web submission with no text".into());
     }
     let Some(id) = p["client_id"].as_str().filter(|id| !id.is_empty()) else {
@@ -1725,10 +1747,8 @@ fn web(config: &Config, p: &Value) -> Item {
     );
     if p["voice"] == true {
         incoming.kind = InputKind::VoiceTranscript;
-    } else if !files.is_empty() {
-        incoming.kind = InputKind::File;
     }
-    incoming.attachments = files;
+    files.put(&mut incoming);
     Item::Original(Box::new(incoming))
 }
 
@@ -1794,6 +1814,31 @@ fn heartbeat(config: &Config, p: &Value, text: &str) -> Item {
 /// conversation what it learned, through the owner socket entry point.
 pub(crate) const HARVEST: &str = "harvest";
 
+/// The one report of the being's day, which its memory (DMK) composes after the
+/// last sleep and brings through the owner socket entry point, once a day.
+const DAILY_REPORT: &str = "daily_report";
+
+/// The report of the day. `wake: false`: there is nothing to judge, and it is a
+/// notice in the conversation, with no turn. `wake: true`: the being judges what
+/// it brings, in a routine turn whose answer is shown in the conversation, as the
+/// heartbeat's. Who composes it knows which: without it, nothing is supposed.
+/// Not one of [`daimon_core::model::is_routine`]: this one is there to be read.
+fn daily_report(config: &Config, p: &Value, text: &str, dedup: String) -> Item {
+    let place = home(config, None);
+    match p["wake"].as_bool() {
+        None => Item::Refused("a daily report that does not say whether it wakes".into()),
+        Some(false) => Item::Tell(place, text.into()),
+        Some(true) => {
+            let author = Author::Module {
+                name: DAILY_REPORT.into(),
+            };
+            let mut report = incoming(config, author, Surface::Internal, text, place, dedup);
+            report.wake = WakeClass::Routine;
+            Item::Original(Box::new(report))
+        }
+    }
+}
+
 /// A return or routed instruction for the conversation, journaled under
 /// `dedup` (the key of an attention return whose payload names none).
 fn returned(config: &Config, entry: EntryPoint, p: &Value, dedup: &str) -> Item {
@@ -1808,12 +1853,15 @@ fn returned(config: &Config, entry: EntryPoint, p: &Value, dedup: &str) -> Item 
     let Some(instruction) = p["instruction"].as_str() else {
         // An attention return (alert, inbox, mailbox) or another module's,
         // attributed to the module that names itself, from a closed list:
-        // the core's alerts (#1824), and the owner's sleep harvest, only
-        // through the owner's own write path (the owner socket entry point:
-        // the flag store is the owner's file). Each is its own: one whose
-        // payload names no key keeps the journal's, never a shared one that
-        // would make later ones copies.
+        // the core's alerts (#1824), and the owner's sleep harvest and daily
+        // report, only through the owner's own write path (the owner socket
+        // entry point: the flag store is the owner's file). Each is its own:
+        // one whose payload names no key keeps the journal's, never a shared
+        // one that would make later ones copies.
         let dedup = p["dedup"].as_str().unwrap_or(dedup).into();
+        if p["module"] == DAILY_REPORT && entry == EntryPoint::OwnerSocket {
+            return daily_report(config, p, text, dedup);
+        }
         let module = match (p["module"].as_str(), entry) {
             (Some("alerts"), _) => "alerts",
             (Some(HARVEST), EntryPoint::OwnerSocket) => HARVEST,
@@ -1872,17 +1920,14 @@ fn returned(config: &Config, entry: EntryPoint, p: &Value, dedup: &str) -> Item 
                     return item;
                 }
                 let (author, evidence) = app_author(config, p);
-                let (files, said) = web_files(config, p);
-                let text = with_files(&said, text);
+                let files = web_files(config, p);
+                let text = files.text(text);
                 let mut incoming = evidenced(
                     incoming(config, author, Surface::Web, &text, address, dedup),
                     evidence,
                     p,
                 );
-                if !files.is_empty() {
-                    incoming.kind = InputKind::File;
-                }
-                incoming.attachments = files;
+                files.put(&mut incoming);
                 Item::Original(Box::new(incoming))
             }
             None => Item::Refused(format!("a routed instruction {dedup} with no return")),

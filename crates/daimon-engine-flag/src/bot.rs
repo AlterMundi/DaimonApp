@@ -9,7 +9,7 @@
 //! holds every entry of the bot, a restart included; the sliding window
 //! counts every entry's writes.
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::store::{i, u};
 use crate::{FlagError, FlagStore};
@@ -56,37 +56,13 @@ impl FlagStore {
         budget: BotBudget,
     ) -> Result<Option<u64>, FlagError> {
         let tx = self.tx()?;
-        let until: Option<i64> = tx
-            .query_row(
-                "SELECT until FROM bot_holds WHERE bot = ?1 AND until > ?2",
-                params![bot, i(now)],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(until) = until {
-            return Ok(Some(u(until)));
+        if let Some(until) = busy(&tx, bot, now, projection, budget)? {
+            return Ok(Some(until));
         }
         tx.execute(
             "DELETE FROM bot_writes WHERE bot = ?1 AND at <= ?2",
             params![bot, i(now.saturating_sub(budget.window_ms))],
         )?;
-        let (total, projections, first): (i64, i64, Option<i64>) = tx.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(projection), 0), MIN(at) FROM bot_writes WHERE bot = ?1",
-            params![bot],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-        let (total, projections) = (u(total), u(projections));
-        let capacity = budget.capacity.max(1);
-        let share = budget.projection_share.min(capacity - 1);
-        // Never more than `capacity` writes of the bot in a window, of every
-        // kind (review of #1777, round 2: replies did not count the
-        // projections). Replies come first because projections never pass
-        // their share: `capacity - share` places of every window are kept
-        // for replies.
-        let allowed = total < capacity && (!projection || projections < share);
-        if !allowed {
-            return Ok(Some(first.map_or(now, u).saturating_add(budget.window_ms)));
-        }
         tx.execute(
             "INSERT INTO bot_writes(bot, at, projection) VALUES(?1, ?2, ?3)",
             params![bot, i(now), projection],
@@ -109,18 +85,52 @@ impl FlagStore {
         Ok(())
     }
 
-    /// Until when a rate limit holds `bot`'s writes, if one does at `now`.
-    pub fn bot_hold(&self, bot: &str, now: u64) -> Result<Option<u64>, FlagError> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT until FROM bot_holds WHERE bot = ?1 AND until > ?2",
-                params![bot, i(now)],
-                |r| r.get::<_, i64>(0),
-            )
-            .optional()?
-            .map(u))
+    /// What [`Self::bot_write`] would say at `now`, with nothing recorded.
+    pub fn bot_busy(
+        &self,
+        bot: &str,
+        now: u64,
+        projection: bool,
+        budget: BotBudget,
+    ) -> Result<Option<u64>, FlagError> {
+        busy(&self.conn, bot, now, projection, budget)
     }
+}
+
+/// Until when `bot` may not write, if so: a rate limit's hold, or a window
+/// that is full.
+fn busy(
+    conn: &Connection,
+    bot: &str,
+    now: u64,
+    projection: bool,
+    budget: BotBudget,
+) -> Result<Option<u64>, FlagError> {
+    let until: Option<i64> = conn
+        .query_row(
+            "SELECT until FROM bot_holds WHERE bot = ?1 AND until > ?2",
+            params![bot, i(now)],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(until) = until {
+        return Ok(Some(u(until)));
+    }
+    let (total, projections, first): (i64, i64, Option<i64>) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(projection), 0), MIN(at) FROM bot_writes WHERE bot = ?1 AND at > ?2",
+        params![bot, i(now.saturating_sub(budget.window_ms))],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let (total, projections) = (u(total), u(projections));
+    let capacity = budget.capacity.max(1);
+    let share = budget.projection_share.min(capacity - 1);
+    // Never more than `capacity` writes of the bot in a window, of every
+    // kind (review of #1777, round 2: replies did not count the
+    // projections). Replies come first because projections never pass
+    // their share: `capacity - share` places of every window are kept
+    // for replies.
+    let allowed = total < capacity && (!projection || projections < share);
+    Ok((!allowed).then(|| first.map_or(now, u).saturating_add(budget.window_ms)))
 }
 
 #[cfg(test)]
@@ -146,15 +156,15 @@ mod tests {
     fn a_429_on_one_entry_holds_every_entry_of_the_bot() -> Result<(), FlagError> {
         let (_dir, mut a, mut b) = two()?;
         a.bot_rate_limited("bot", 5_000)?;
-        assert_eq!(b.bot_hold("bot", 1_000)?, Some(5_000));
+        assert_eq!(b.bot_busy("bot", 1_000, false, BUDGET)?, Some(5_000));
         assert_eq!(b.bot_write("bot", 1_000, false, BUDGET)?, Some(5_000));
         assert_eq!(b.bot_write("bot", 1_000, true, BUDGET)?, Some(5_000));
         assert_eq!(b.bot_write("other", 1_000, false, BUDGET)?, None);
         // A shorter hold later does not shorten it.
         b.bot_rate_limited("bot", 2_000)?;
-        assert_eq!(a.bot_hold("bot", 1_000)?, Some(5_000));
+        assert_eq!(a.bot_busy("bot", 1_000, false, BUDGET)?, Some(5_000));
         assert_eq!(a.bot_write("bot", 5_000, false, BUDGET)?, None);
-        assert_eq!(a.bot_hold("bot", 5_000)?, None);
+        assert_eq!(a.bot_busy("bot", 5_000, false, BUDGET)?, None);
         Ok(())
     }
 
@@ -176,6 +186,9 @@ mod tests {
             Some(61_000),
             "a fourth write in a window of three"
         );
+        // Asking takes no place.
+        assert_eq!(b.bot_busy("bot", 1_400, false, BUDGET)?, Some(61_000));
+        assert_eq!(b.bot_busy("bot", 61_000, false, BUDGET)?, None);
         // The window moves on: the projection leaving it lets a reply in;
         // a full window holds a projection too.
         assert_eq!(a.bot_write("bot", 61_000, false, BUDGET)?, None);

@@ -13,6 +13,7 @@ use crate::ids::{
     AttemptId, ConsultationId, ConversationId, DeliveryId, HarnessName, HoldId, HumanId, Listened,
     Order, OriginalId, SessionId, Timestamp, TopicCreationId, TurnId,
 };
+use crate::segment::Cut;
 
 /// Where an original came from and where its answer goes.
 #[derive(
@@ -269,6 +270,10 @@ pub struct SurfaceEnvelope {
     /// the surface does not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<Order>,
+    /// How many bytes of the text the door itself wrote, before the author's
+    /// words, of where they marked a picture. Absent: none, or not recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marked: Option<usize>,
 }
 
 /// The client a person wrote from and its class of device, in the client's
@@ -392,6 +397,7 @@ impl SurfaceEnvelope {
             quoted: None,
             client: None,
             taken_at: None,
+            marked: None,
             order: (m["date"].as_u64().zip(update["update_id"].as_u64()))
                 .map(|(s, update)| Order::telegram(Timestamp(s * 1_000), update)),
         }
@@ -608,6 +614,10 @@ pub struct Original {
     /// for what only a turn of theirs alone may do.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub again: Option<OriginalId>,
+    /// Of one that no person wrote and that is about no message: whom its
+    /// return address is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaks_to: Option<SpeaksTo>,
     /// The project a request named, or the one returned work was done for and
     /// at which revision (#1914): what is said of it, never what a turn works
     /// for ([`ConversationProject`]).
@@ -989,6 +999,15 @@ pub struct Turn {
     /// answer of both. One stored without this takes messages in.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub closed: bool,
+    /// Whom a goal's step speaks to, fixed as it begins; of a turn that took
+    /// messages, their writers say it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaks_to: Option<SpeaksTo>,
+    /// As it ended, its harness had not said whether it took a message that was
+    /// sent into it: whom what it gives speaks to is not known, and stays so
+    /// (`put_delivery`), whatever is confirmed afterwards.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub took_unsaid: bool,
 }
 
 /// The last line of a turn's progress message: state, time and tools (#1931).
@@ -1327,6 +1346,27 @@ fn no_revision(n: &u64) -> bool {
     *n == 0
 }
 
+/// Whom something speaks to, among the people of a conversation. Decided with
+/// the paired person's identifiers, each of its client, when the thing is
+/// made. A record without it is of an earlier release: not known.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeaksTo {
+    /// The paired person, perhaps with others.
+    Paired,
+    /// Only others.
+    Another,
+    /// Nothing says whose the message is that it comes from.
+    #[default]
+    Unknown,
+}
+
+impl SpeaksTo {
+    pub(crate) const fn of(paired: bool) -> Self {
+        if paired { Self::Paired } else { Self::Another }
+    }
+}
+
 /// One destination and one published part, with its own receipt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Delivery {
@@ -1375,6 +1415,22 @@ pub struct Delivery {
     /// It is shown without a sound or a notification of the surface.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quiet: bool,
+    /// Whom it speaks to: what a surface that shows it to one person more
+    /// goes by. Unknown or absent, it is not shown there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaks_to: Option<SpeaksTo>,
+    /// Where its text was cut out of a longer one, or that it is whole.
+    /// Absent, that is not known, except where it is the only part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut: Option<Cut>,
+}
+
+impl Delivery {
+    /// How its text stands in the one it is of; `None`: not known.
+    #[must_use]
+    pub fn cut(&self) -> Option<Cut> {
+        (self.cut.clone()).or_else(|| (self.parts == 1).then(Cut::default))
+    }
 }
 
 /// A text of a turn's progress message (#1931).
@@ -2140,7 +2196,8 @@ pub struct Wait {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub met: Vec<(usize, String)>,
     /// A file that was there before the wait began counts too: it marks the
-    /// end of a worker, which may come before its registration.
+    /// end of a worker, which may come before its registration, or a
+    /// condition of a held request, which may hold before the call.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub existing: bool,
     /// It wakes then anyway, whatever the condition.

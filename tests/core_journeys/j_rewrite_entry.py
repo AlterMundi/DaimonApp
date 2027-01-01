@@ -1598,9 +1598,10 @@ def app_settings(x):
     app = App(x)
 
     def told(text, start):
-        ident, topic = str(uuid.uuid4()), app.topic(x.rewrite)
+        ident, topic, known = str(uuid.uuid4()), app.topic(x.rewrite), len(app.answers())
         assert app.send(text, topic, ident)['phase'] == 'journaled', text
-        return wait(f'{text} is answered in the app', lambda: [t for t in app.answers() if start in t], 60)[-1]
+        # Its own answer, never that of the same command sent before.
+        return wait(f'{text} is answered in the app', lambda: [t for t in app.answers()[known:] if start in t], 60)[-1]
 
     def run_with(text):
         x.say(text)
@@ -1663,9 +1664,9 @@ def app_settings(x):
                 'from': {'id': who, 'is_bot': bot, 'first_name': 'Fixture'},
                 'forum_topic_edited': {'name': name, 'icon_custom_emoji_id': '1111'}}})
     wait('the app shows that name', lambda: names() == ['PlanU'], 60)
-    time.sleep(2)
-    shown = told('/status', 'Status of PlanU (new engine)')
-    counts = {'app': names(), 'icon': 'Icon: 🚀' in shown, 'posts': len(x.bot.sent) - said,
+    # The icon is looked up as a projection: once the bot's writes of the last minute leave it room.
+    icon = lambda: 'Icon: 🚀' in told('/status', 'Status of PlanU (new engine)') or time.sleep(2)  # noqa: E731
+    counts = {'app': names(), 'icon': wait('the icon was looked up', icon, 90), 'posts': len(x.bot.sent) - said,
               'read_by_the_model': x.harness_read('PlanU')}
     assert counts == {'app': ['PlanU'], 'icon': True, 'posts': 0, 'read_by_the_model': 0}, counts
     report('D4 a name and an icon changed in Telegram itself reach the entry and the app', counts)
@@ -2041,12 +2042,15 @@ def app_files(x):
     wait('the model read the points', lambda: x.harness_read('selected-view-8.png: x=37'), 60)
     assert x.harness_read('selected-view-8.png: x=37') == 1, 'the model did not read the points'
     wait('the answer in the app', lambda: app.conversation('I looked at them'), 60)
+    # The bot writes only so many a minute, and a copy waits for its room.
+    wait('both in Telegram', lambda: len(x.posts('I looked at them')) >= 2, 90)
     time.sleep(2)
     counts = {'pictures_in_order': len(visual), 'files': 1, 'given_to_the_topic': len(x.originals(lambda o: 'Look at these' in o['text'])),
               'answers_in_the_app': len(app.conversation('I looked at them')), 'telegram_posts': len(x.posts('I looked at them')),
+              # the message, whose text has these words here, and its answer
               'read_by_the_general': x.old_read('Look at these', 'native-topic-1'),
               'from_a_stranger': len(x.originals(lambda o: 'stranger' in o['text']))}
-    assert counts == {'pictures_in_order': 8, 'files': 1, 'given_to_the_topic': 1, 'answers_in_the_app': 1, 'telegram_posts': 0,
+    assert counts == {'pictures_in_order': 8, 'files': 1, 'given_to_the_topic': 1, 'answers_in_the_app': 1, 'telegram_posts': 2,
                       'read_by_the_general': 0, 'from_a_stranger': 0}, counts
     # Both events of the message name the file, and it is read by them.
     with sqlite3.connect(x.j.root / 'state.sqlite', timeout=20) as db:
@@ -2119,6 +2123,41 @@ def app_files(x):
     report('W a file the Gateway lost is told to the person, or named in the message', counts)
 
 
+def every_client(x):
+    """X. What the person writes in each client, and its answer, is once in
+    the others: the app, its web and the Topic in Telegram."""
+    app, posts = App(x), lambda needle: [m for m in x.bot.sent if needle in m.get('text', '')]
+
+    def in_stream(needle):
+        with contextlib.closing(sqlite3.connect(x.j.root / 'state.sqlite', timeout=20)) as db:
+            return db.execute("SELECT kind,source,doc FROM integrator_stream WHERE text LIKE ? AND kind IN ('original','reply') "
+                              "AND source LIKE 'core_%'", (f'%{needle}%',)).fetchall()
+    counts = {}
+    for n, client in enumerate(({'surface': 'daimonapp-web', 'device': 'desktop'}, {'surface': 'daimonapp-web', 'device': 'phone'})):
+        # Written in the general's window with this Topic selected.
+        app.call('/api/interaction/inputs', {'id': str(uuid.uuid4()), 'binding': app.binding, 'client': client,
+                                             'text': f'Written in web {n} [fixture:reply=Answer {n} for **all**]', 'reply': app.topic(x.rewrite)})
+        wait('its answer in the app', lambda: app.conversation(f'Answer {n} for'), 60)
+        wait('both in Telegram', lambda: len(posts(f'Answer {n} for')) == 2, 60)
+        written, answer = posts(f'Answer {n} for')
+        who = 'DaimonApp web (computadora)' if n == 0 else 'DaimonApp web (teléfono)'
+        assert written['text'].splitlines()[0] == who, written
+        assert answer['text'] == f'Answer {n} for all' and answer['x_html'].endswith('<b>all</b>'), answer
+        assert {m['message_thread_id'] for m in (written, answer)} == {8}, 'a copy in another Topic'
+    x.say('Written in Telegram [fixture:reply=Answer for the app]')
+    wait('its answer in the Topic of the app', lambda: len(app.topic_view(8, 'Answer for the app')) == 1, 60)
+    time.sleep(2)
+    mine = in_stream('Written in Telegram')
+    assert [(kind, source) for kind, source, _ in mine] == [('original', 'core_originals')], mine
+    assert json.loads(mine[0][2])['channel'].startswith('telegram:'), mine
+    counts = {'app_to_telegram': [len(posts(f'Answer {n} for')) for n in range(2)], 'telegram_to_app': len(app.topic_view(8, 'Answer for the app')),
+              'telegram_again_in_telegram': len(posts('Answer for the app')), 'answers_in_the_app': [len(app.conversation(f'Answer {n} for')) for n in range(2)],
+              'read_once_each': [len(x.originals(lambda o, n=n: f'Written in web {n}' in o['text'])) for n in range(2)]}
+    assert counts == {'app_to_telegram': [2, 2], 'telegram_to_app': 1, 'telegram_again_in_telegram': 1, 'answers_in_the_app': [1, 1],
+                      'read_once_each': [1, 1]}, counts
+    report('X what the person writes in one client, and its answer, is once in the others', counts)
+
+
 def main():
     if len(sys.argv) > 5:  # one part alone
         x = Rig(cross_engine=False, app=True)
@@ -2162,6 +2201,7 @@ def main():
         x.close()
     x = Rig(cross_engine=False, app=True)
     try:
+        every_client(x)
         app_settings(x)
         app_choices(x)
         old_topic_commands(x)

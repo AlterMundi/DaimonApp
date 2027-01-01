@@ -2080,6 +2080,9 @@ def v46():
         topic(x, 62, 'Meadow')
         goal(x, 60, 'Plant every tree', 'paused')
         plum = goal(x, 61, 'Prune the plum trees before the winter', 'paused')
+        # It asked an arbiter that stays as text, long ago, and nobody answered: nothing asks again, nor checks it.
+        sql(x, "INSERT INTO arbiter_consultations(request_id, human_id, arbiter_chat, arbiter_topic, caller_chat, caller_topic, parent_instruction, reason, evidence, request_tokens, requested_at, charged_at)"
+               " VALUES('old-arbiter', 100, ?1, 7, ?1, 61, 'long ago', 'Is it fair?', '', 1, 1700000000, 1700000000)", x.chat)
         since = sleeps(x)
         change = sweeping(x, h, 60, 61, 62, stay=[f'{x.chat}:62'])
         wait('the mover looks', lambda: sql_read(x.store, "SELECT 1 FROM meta WHERE key='mover_looked_at'"), 60)

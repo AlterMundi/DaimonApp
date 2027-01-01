@@ -281,6 +281,7 @@ def from_the_defaults(x, beta):
     _, sent = x.submit(f'From the app {work("APP")}')
     assert sent['phase'] == 'journaled', sent
     wait('the result in the app', lambda: in_app('APP-RESULT'), 90)
+    wait('and in the topic', lambda: x.posts('APP-RESULT'), 60)
     x.records[ident] = {'schema': 'dm.tribu-human-request/v1', 'id': ident, 'revision': 'e' * 64,
                         'being_ref': 'fixture-being', 'human': {'telegram_id': 100, 'name': 'Synthetic human'},
                         'source': {'provider': 'telegram', 'chat_id': -5, 'message_id': 98, 'date': 3},
@@ -297,7 +298,7 @@ def from_the_defaults(x, beta):
     counts = {'asked_of_beta': len(asked(beta)), 'shown_in_app': [len(in_app(f'{n}-RESULT')) for n in names],
               'shown_in_topic': [len(x.posts(f'{n}-RESULT')) for n in names],
               'old_native_turns': x.native_starts() - x.old_starts}
-    assert counts == {'asked_of_beta': 3, 'shown_in_app': [1, 0, 0], 'shown_in_topic': [0, 1, 1], 'old_native_turns': 0}, counts
+    assert counts == {'asked_of_beta': 3, 'shown_in_app': [1, 0, 0], 'shown_in_topic': [1, 1, 1], 'old_native_turns': 0}, counts
     report('E from the app, Tribu and the Heartbeat the general gives work and brings each result back', counts)
 
 

@@ -634,6 +634,44 @@ fn a_steer_nobody_settles_keeps_no_file_for_ever() {
     assert!(p.files_for(&steer).is_empty());
 }
 
+/// Review of #2158, round 5: whom the parts of an answer speak to is said once,
+/// at the outcome. A message sent into the turn that the harness had not
+/// answered for by then leaves it unknown, whatever is confirmed afterwards.
+#[test]
+fn whom_an_answer_speaks_to_is_said_at_the_outcome_and_stays() {
+    use daimon_core::model::SpeaksTo::{Paired, Unknown};
+    let (taken, declined) = (SteerAck::Incorporated, SteerAck::Declined);
+    for (in_time, ack, speaks_to) in [
+        (true, Some(taken), Paired),
+        (true, Some(declined), Paired),
+        (false, Some(taken), Unknown),
+        (false, Some(declined), Unknown),
+        (false, None, Unknown),
+    ] {
+        let mut p = place();
+        let sid = p.sid.clone();
+        let f = file_at(&p.ws().join("m.glb"), b"a model");
+        p.s.say("a", "make it");
+        let (turn, _) = p.s.start(&sid);
+        let (_, attempt) = p.steer();
+        if let Some(ack) = ack.filter(|_| in_time) {
+            p.acknowledge(&attempt, ack);
+        }
+        p.s.outcome(&sid, &turn, done("Done", vec![f]));
+        let whom = |p: &Place| {
+            let of_turn = |d: &Delivery| d.turn.as_ref() == Some(&turn);
+            let all = p.s.obs().deliveries.into_iter().filter(of_turn);
+            all.map(|d| d.speaks_to).collect::<Vec<_>>()
+        };
+        assert_eq!(whom(&p), [Some(speaks_to); 2], "{in_time} {ack:?}");
+        match ack {
+            Some(ack) => p.acknowledge(&attempt, ack),
+            None => p.restart(),
+        }
+        assert_eq!(whom(&p), [Some(speaks_to); 2], "{in_time} {ack:?}, later");
+    }
+}
+
 /// Review of #1711, round 7: sending a message again retires its earlier
 /// attempt, whatever the turn of that one had for it.
 #[test]

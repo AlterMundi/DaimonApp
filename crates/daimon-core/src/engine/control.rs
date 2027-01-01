@@ -1541,6 +1541,7 @@ impl Core {
                 self.native_took_wake(&session.conversation, goal_revision);
                 let turn = TurnId::new(self.next_id("t"));
                 let trial = self.trial_starts(&session.conversation);
+                let speaks_to = self.goes_on_for(&session.conversation);
                 let work = self.work(&session.conversation, &[]);
                 let (of, project) = self.project_for_turn(sid, &session.conversation, &work);
                 self.put_turn(Turn {
@@ -1573,6 +1574,8 @@ impl Core {
                     replaced_goal: None,
                     for_pause: false,
                     closed: false,
+                    speaks_to: Some(speaks_to),
+                    took_unsaid: false,
                 });
                 self.count_continuation(&session.conversation, &turn);
                 self.emit(EventKind::TurnStarted {
@@ -2018,6 +2021,7 @@ impl Core {
             input.text.push_str(&note);
         }
         let trial = self.trial_starts(conversation);
+        let speaks_to = self.goes_on_for(conversation);
         self.put_turn(Turn {
             id: turn.clone(),
             session: sid.clone(),
@@ -2050,6 +2054,8 @@ impl Core {
             replaced_goal: None,
             for_pause: false,
             closed: false,
+            speaks_to: Some(speaks_to),
+            took_unsaid: false,
         });
         if self.wake_binds(conversation) {
             self.wake_carried(conversation, &turn);
@@ -2680,6 +2686,7 @@ impl Core {
             envelope: None,
             commission: None,
             again: None,
+            speaks_to: None,
             project: c.project.clone(),
         });
         self.emit(EventKind::OriginalReceived {
@@ -3419,6 +3426,23 @@ impl Core {
         &first.unwrap_or(d).text
     }
 
+    /// Every original, as recorded.
+    pub fn originals(&self) -> impl Iterator<Item = &Original> {
+        self.state.originals.values()
+    }
+
+    /// Every delivery, as recorded.
+    pub fn deliveries(&self) -> impl Iterator<Item = &Delivery> {
+        self.state.deliveries.values()
+    }
+
+    /// Whether a turn has not ended: what it said may still prove to be its
+    /// answer.
+    #[must_use]
+    pub fn turn_goes_on(&self, turn: &TurnId) -> bool {
+        self.state.turns.get(turn).is_some_and(Turn::is_live)
+    }
+
     /// The notices of the core's own (no turn wrote them) made since then for
     /// a conversation's own place on a surface, newest first.
     #[must_use]
@@ -3628,6 +3652,7 @@ impl Core {
             envelope: None,
             commission: None,
             again: None,
+            speaks_to: None,
             project: None,
         });
         self.emit(EventKind::OriginalReceived {

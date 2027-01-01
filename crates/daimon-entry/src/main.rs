@@ -48,6 +48,7 @@ mod app_home;
 mod binding;
 mod body;
 mod commands;
+mod copies;
 mod crossing;
 mod deliveries;
 mod direction;
@@ -1395,12 +1396,22 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
             &flag,
             &key,
             &mut |h| {
-                handover::translated(&config, h, &|| {
-                    flag.with(|s| s.stopped_asleep(&key))
-                        .ok_or("engine flag store poisoned")?
-                        .map(|stop| stop.map(|e| Timestamp(e.at)))
-                        .map_err(|e| e.to_string())
-                })
+                handover::translated(
+                    &config,
+                    h,
+                    &|| {
+                        flag.with(|s| s.stopped_asleep(&key))
+                            .ok_or("engine flag store poisoned")?
+                            .map(|stop| stop.map(|e| Timestamp(e.at)))
+                            .map_err(|e| e.to_string())
+                    },
+                    // With the old engine on, the ones that stay answer.
+                    &|| {
+                        flag.with(|s| if s.is_off()? { s.stays() } else { Ok(vec![]) })
+                            .ok_or("engine flag store poisoned")?
+                            .map_err(|e| e.to_string())
+                    },
+                )
             },
             &mut || std::thread::sleep(Duration::from_millis(250)),
         )?;
@@ -1446,6 +1457,9 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
     };
     let conv = ConversationId::new(&config.conversation.id);
     pause::before_serving(&mut core, Timestamp::now(), &conv, &flag);
+    // Before this process says in the ready file that it serves.
+    let mut copies =
+        (config.telegram.is_some()).then(|| copies::Copies::open(&config, core.sequence()));
     let mut host = Host::new(core, Box::new(launcher), Box::new(SystemClock));
     let handle = host.handle();
     let config = Arc::new(config);
@@ -1473,8 +1487,8 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
         std::thread::spawn(move || {
             // Never ahead of a Stop the journal held at start.
             gate.wait();
-            if config.telegram.is_some() {
-                telegram::run(&handle, &config, &flag, &settings);
+            if let Some(copies) = copies.take() {
+                telegram::run(&handle, &config, &flag, &settings, copies);
             } else {
                 app_home::run(&handle, &config, &flag, &settings);
             }

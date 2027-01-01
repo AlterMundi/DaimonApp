@@ -27,6 +27,7 @@ core (`crates/daimon-core`) for the conversations the engine flag names
 | Topics a conversation creates (#1778) | The controller's `create_topic {name}` (an MCP tool), from any turn of the conversation, with no human original: the core records the creation at once (`requested`); the entry, after every reply owed and within the same pacing, bot budget and 429 hold as a reply, marks it `creating`, posts `createForumTopic` in its own chat through the relay, records the new topic's owner as the new engine in the flag store (`assign CHAT:THREAD new`) before the conversation hears of it, and reports `created {thread}`; a refusal is `failed`, a lost answer (or a restart while posting) is `uncertain`, never posted again. A Stop withdraws a creation not posted yet; one being posted keeps its answer, except that an answer proving it was never posted (a 429, no connection) withdraws it then, a Resume in between included. On a start the writer waits until the ingress has drained the journal and applied every Stop in it, so it never posts ahead of a Stop admitted while the entry was down. However it ends, the conversation is told once with a message of the core. The relay lets `createForumTopic` only in its chat, with a name and an optional icon. Its entry opens by itself where that is switched on, and there its name is registered with its owner, so a conversation can ask it by name at once ([below](#a-topic-that-opens-by-itself-1778)); where it is not, it is a host step (a state directory with `entry.json`, `mcp-servers.json` with DMK for the topic's harness ([below](#dmk-of-a-topic-one-body-per-harness)) and `relay.env`, its two units ([below](#the-entrys-units)) and its door, and the door in the Gateway's `[engine_flag] doors` while the old engine runs). The paired human's `/topic [NAME]` asks for the same creation. Journeys `tests/core_journeys/j_topics.py`, and O14 of `j_topic_open.py` |
 | Files a turn made (#1555) | Deliveries of the core after the text (A.3, *Files*): a PNG, JPEG or WebP up to 10 MB as `sendPhoto`, a video as `sendVideo`, a sound as `sendAudio`, anything else, or one of these that is refused (400 or 403), as `sendDocument` (a POST of its own, under the pacing and the bot's budget), through the same relay, which lets an upload only into its own chat and thread. A lost answer leaves the file `uncertain`: told, never sent again by itself. Journey `tests/core_journeys/j_files.py` |
 | A goal that outlives a restart | The core's goal and its pre-continuation check (B4). A goal continues only when the harness's stop hook asks, and no stop hook outlives the process: so when the core opens (an upgrade, a crash, an idle-gated restart), and when a worker that served goes away on its own, every active goal is marked to be resumed by the core itself. Once the session's new worker has opened and the conversation is idle (no turn, nothing queued), the core runs the same check a stop hook's request gets (paused, cleared, stopped, held, fenced, braked or a human message pending: no resume; held or busy: it waits) and starts a turn of kind continuation with the prompt the kit gives a granted continuation, `Continue working on the goal: OBJECTIVE` (now one function, `contract::continuation_prompt`), authored `core`, answered at the conversation's home. Once per idle period: any turn that starts (a queued message, a continuation the stop hook asked for) takes its place, a request beside it is refused as busy, and the loop brake counts it as any continuation, so restarts are no way around the brake. Refused before work it is tried again after the core's retry backoff (or the reset); a Stop drops it. A harness that declares no native goal (every ACP route) has no stop hook that asks, so there the same mark is set again after each completed turn: one continuation per completed turn, through the same check and the same loop brake, until the goal is done, paused, stopped or waits. A goal of an earlier release, which never ran there, does not start by itself (`Goal.decided_at` is absent): `/goal` says so, and `/goal resume`, a new goal or the session's own `goal_resume` starts it. With no worker running the core cannot tell such a harness: `/goal` says that, and `/goal resume` is taken all the same and has its effect once the worker is back. A turn that did not complete is not followed that way. A refusal before work is tried again as above, and one the quota cut after work waits for a person. One that was cut with nobody knowing how far it got (the entry and its harness died together, say) is never given again, whoever asked for it, the person or the goal: the person is told, and once a new worker opened the active goal gets one new turn, the core's own, whose prompt also says that the turn before was cut, how far it got is not known, and to check before repeating anything with effects. A stop hook that asks first is refused (`waiting`), so that this turn comes first. It counts for the loop brake. Two cuts in a row with no finished step of the goal or turn of the person between them stop the goal, told once (`Automatic.cuts`): only a person lets it go on, with a message or `/goal resume`. The notice names the goal the cut step was for (`Turn.replaced_goal`, when another took its place) and says that a goal goes on by itself only when it does: not when it waits, is paused, stopped or held. A turn that a module or routine attention asked for is not one of these cuts: what bounds those is the hold for three automatic turns in a row that failed (#1833), which then tries one thing at growing intervals. Going back to an entry from before this rule: a goal whose person was told that it goes on by itself waits there until somebody writes; `rollback-check` names it in `notes`. Production journeys `tests/core_routes/topic_rows.py` L and K (a cut). The mark is not stored: the next open derives it again. Tests `crates/daimon-core/tests/goal_resume.rs`; journey `tests/core_journeys/j_goal_resume.py` |
+| The one report of a being's day (`daily_report`) | What the being's memory (DMK) brings after its last sleep, once a day: `daimon-engine-flag STORE admit CHAT:THREAD old owner_socket return KEY '{"module": "daily_report", "dedup": KEY, "wake": BOOL, "text": TEXT}'`, KEY naming the being and the day. Only from `owner_socket`: by another way it is an ordinary return, with nobody to show it to. `wake: false` (nothing to judge) is a notice in the conversation and starts no turn. `wake: true` is a routine turn, which lifts no goal's brake and ends no wait, and its answer is shown in the conversation. Without `wake`, or with something else in it, it is refused and logged. The same KEY again does nothing, also after a restart, for as long as the journal keeps its row; once compacted it would be taken as new, so who brings it keeps what it sent. An entry of an earlier release takes both as a plain return, whose answer nobody sees: bring it only to an entry that has this. A notice does not open a Topic that nobody wrote in yet. Journey `tests/core_journeys/j_daily_report.py` |
 | Requests across engines | The obligation ledger (ADR 0008, r8-r12) in both directions (below) |
 | The harness | The Claude contract adapter (`adapters/claude-contract`, `sdk` profile), now also taking `--option effort=...` |
 | A conversation of the old engine, moved in place | The new core's steps of R2 (`src/handover.rs`), taken by the entry itself from the engine flag. Below, "Handover" |
@@ -2641,6 +2642,99 @@ is a silent message of its own, and an answer that was already shown as progress
 stays there too, so the chat has it twice. Restart the relay from the same
 package before the new entry serves. Journey:
 `tests/core_journeys/j_progress.py`.
+
+### The format of a text in Telegram
+
+The core keeps what a daimon writes as it wrote it, in markdown: that is what the
+app, the history and the model read. The entry renders it when it sends it
+(`Format` in `crates/daimon-entry/src/telegram.rs`), as Telegram's HTML and with
+the renderer of the old engine, which both now take from
+`crates/daimon-telegram-text`: answers, notices, the progress message and its
+edits.
+
+- **Long texts.** The core cuts a text at 4,096 characters of its markdown, and
+  Telegram counts what is left once the marks are read, which is never more. As
+  it cuts, it writes with each part what the part cannot say of itself
+  (`segment::Cut` in `Delivery::cut`): the block of code it begins in, whether
+  one it leaves open ends later, and whether a line goes on through the cut. A
+  block goes on in the next message; a line that the cut goes through is shown in
+  both as it was written. Nothing is worked out of the parts afterwards. A part
+  of a record of before, or a draft that is shown only by its end, does not say
+  it, and goes as it was written. Every message is well formed by itself, and no
+  text of a progress message takes a mark of another as its own.
+- **Nothing that is read is lost** but the marks of a format that is shown. A
+  mark is one only in a pair, whole in its line; a block of code needs its last
+  line. `2**10`, `src/**/*.rs` or a block still being written stay as they are.
+- **A format that Telegram refuses** proves that nothing was published. The same
+  text goes once more as it was written: one message, nothing uncertain.
+- **What is read back by its words** when a person answers it (`/pending`,
+  `/status`) goes as it is.
+- **The relay** lets an edit through with `parse_mode` `HTML`. A relay of before
+  this refuses it, and nothing is changed by that: the entry makes its edits with
+  no format from there on, until it starts again. So restart the relay from the
+  same package.
+
+Journey: `tests/core_journeys/j_progress.py`, P20 and P21.
+
+### What is written in the app, in Telegram too
+
+A person with more than one client sees the whole conversation in each. What is
+written in Telegram and its answer reach the app by `app_stream`. The other way
+is `crates/daimon-entry/src/copies.rs`: what the paired person writes in the app
+to this conversation, and what is answered there, is once in its Telegram topic,
+under who wrote it and from which client, as the door recorded it. The answer is
+under that message.
+
+- **What.** The message and its files; the final answer and its files; the
+  core's own notices about either, and about the conversation itself (its goal, a
+  Stop), which the core says only where a person wrote last. An answer is copied
+  by where it went, so one that a worker's end opened is too. Not a text written on the way to an
+  answer, nothing for one person alone and no answer to a command. A text that
+  comes after its turn is only in the client where the turn was answered. Of a
+  recording, its words.
+- **Whose.** A message is the paired person's by the identifier they have on its
+  client, and `Core::wrote_paired` is the one that says so: the same identifier
+  on another client may be somebody else. Whom an answer speaks to is decided
+  where it is made and written with it (`speaks_to` of the delivery): `paired`,
+  `another` or `unknown`. It is of the messages it answers; of a goal's step,
+  fixed as the step begins, that of the turn before it; and of a notice about the conversation, or a message of the core to it,
+  that of the message which gives it its place. Only `paired` is copied. A record
+  of an earlier release does not say it, so it is not copied; an earlier release
+  reads a record that does.
+- **When.** Once our side published it for the app, whether or not a device
+  fetched it: with the app closed, Telegram has it. That is no proof of receipt:
+  an uncertain delivery counts too, which the app may not have.
+- **Nothing that is known later.** A message may be sent into a turn that runs,
+  and its harness not have said, as the turn ends, whether it took it. Then whom
+  the answer speaks to is not known, and what that turn gives is `unknown` for
+  good (`Turn::took_unsaid`): its answer, its files, and what is made or revised
+  once the harness says it. None of it is copied. The app has all of it, nothing
+  waits, and the message itself is copied if the paired person wrote it.
+- **As they wrote it.** Under a heading in bold, their words go with no format
+  read in them. Only the lines that the door wrote before them, of where they
+  marked a picture, are not shown: their length is in the original's envelope.
+- **A copy is no record of the core.** It is no original, no delivery and no
+  obligation: it starts, answers and closes nothing, and no turn waits for it.
+- **Where.** The topic of the conversation that owns the turn, whichever window
+  of the app it was written in.
+- **How.** By the send loop, as an answer: the same format, pacing, budget and
+  rate limit, without a sound. A message goes before what answers it. One that
+  cannot be marked or is held takes no turn and holds nothing else.
+- **Once.** `copies.json`, in the entry's directory, has the id of each one owed
+  and marks before each write how far in it the write goes, with the heading it
+  has. A restart, or an answer that was lost, counts as sent and goes on from
+  there. Only what is proven not sent is owed, for a day.
+- **From here on.** The first start copies no history. After a release that knows
+  nothing of this served, it begins again from there: what was copied is not sent
+  again, and what was missed is not told late. An earlier release does not read
+  the file, so a way back needs nothing.
+- **Kept.** Ids only, 256 at most. The bytes of a file stay where they were.
+
+When Telegram deliveries go through the shared outbox (#2151), these go with
+them: they are one more thing for that change to take over.
+
+Journeys: `tests/core_journeys/j_copies.py`, X of `j_rewrite_entry.py`, and J22
+of `tests/core_routes/journeys.py`.
 
 ## Requests across engines (`src/ledger.rs`)
 

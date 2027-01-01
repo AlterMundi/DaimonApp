@@ -3767,7 +3767,7 @@ is no wildcard and no "all deleted topics". Each item gets its own receipt:
 `archived`, `already_archived`, `restored`, `not_archived` or `refused`. A
 refused receipt carries a `detail`: `unknown_session`, `foreign_chat`,
 `not_owned`, `entry_conversation` (the Interaction general),
-`invalid_thread` or `unsettled_work`. Running, queued or uncertain work
+`invalid_thread`, `open_request` or `unsettled_work`. Running, queued or uncertain work
 must be reconciled before archiving. A batch commits in one transaction. The caller's
 `request_id` makes it idempotent: running the same request again returns the
 same receipts (`"replayed": true`) and writes nothing. Reusing a request_id
@@ -3795,6 +3795,28 @@ recorded native acceptance or in-progress rollout claim. Other unsettled work
 still refuses the archive. Dismissal and archive commit together. The receipt
 records the owner, decision, attempt, and unknown preservation; it does not
 claim non-delivery. Neither archiving nor restoring resubmits that original.
+
+With the old engine switched off (`old_engine_off`), a topic that still sleeps
+may keep messages that never ended, and nothing is left that could end them.
+The owner can archive that one topic and close them:
+
+```sh
+daimon-gateway --control PROFILE topics archive --chat CHAT --request-id ID \
+  --close-unsettled --reason OWNER_DECISION -- THREAD
+```
+
+It closes only messages in phase `uncertain` or `retained_unsent`: they become
+`cancelled`, each with the decision and the phase it was in, and the receipt
+lists them (`closed_unsettled`). It claims neither delivery nor non-delivery.
+Nothing is sent, also when the topic is restored. It still refuses with a busy
+session, a queued or running turn, a message that is queued, submitting or
+steering, a move in progress, or anything that waits for the topic: a message, or
+a Stop that nobody took. It refuses too while another conversation waits for what
+it asked of the topic, in either store (`open_request` in the receipt when this
+one has it): archiving settles no request. Nothing can come in for the topic from
+that check until the decision is written. A request that was answered gets its
+receipt again, whatever waits by then. This option also counts only before
+`--reason`.
 
 Default lists omit archived sessions: controller `targets` and capabilities,
 `topics list`, and the observer candidate and inventory views. A

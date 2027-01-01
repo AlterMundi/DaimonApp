@@ -454,6 +454,11 @@ impl Core {
             .collect()
     }
 
+    /// Whether something that was opened for the person is open there.
+    pub(crate) fn waits_for_person(&self, conv: &ConversationId) -> bool {
+        self.blocked(conv).into_iter().any(for_person)
+    }
+
     fn blocked(&self, conv: &ConversationId) -> Vec<&Consultation> {
         // What one kept for a project needs of the person is asked here too.
         let at = self.family(conv);
@@ -1057,6 +1062,7 @@ impl Core {
                 conversation: c.from.0.clone(),
                 message: None,
             });
+        let speaks_to = self.home_speaks_to(&c.from);
         self.put_original(Original {
             id: rid.clone(),
             conversation: c.from.clone(),
@@ -1084,6 +1090,7 @@ impl Core {
             envelope: None,
             commission: None,
             again: None,
+            speaks_to: Some(speaks_to),
             project,
         });
         self.emit(EventKind::OriginalReceived {

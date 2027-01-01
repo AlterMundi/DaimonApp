@@ -48,10 +48,11 @@
 //! | `slow_interrupt=MS` | confirm an interrupt only after MS |
 //! | `consulted_private=HUMAN` | the consulted side adds a part only HUMAN may see |
 //! | `private_only=HUMAN` | every part of the answer is restricted to HUMAN |
-//! | `steer_ack_late` | acknowledge incorporated steers only after the outcome |
+//! | `steer_ack_late` / `steer_ack_late=MS` | acknowledge incorporated steers only after the outcome, MS later |
 //! | `typed` | with `texts`: while the next one is awaited, send its first half as a draft |
 //! | `draft=TEXT` | send TEXT as a draft (progress) when the turn starts |
 //! | `background=MS` | report a background task of the harness as the turn ends, which ends (and is recorded as ended) MS later |
+//! | `late=MS:TEXT` | say TEXT outside any turn, MS after this one ends, as of work it left |
 //! | `subagent` | leave a subagent at work as the turn ends, which never ends and is told only to a core that asks what runs (1.27) |
 //! | `texts=A+B` | complete each of these messages while it runs, `every` MS (100) apart, and end `linger` MS (40) after the last, which is the answer, saying that `tools` run; `A~900` is A and filling up to 900 characters |
 //! | `declare=complete` / `declare=defer` / `declare=uncovered` | end the answer's last part with a `<daimon-result>` declaration completing (or deferring) the session request it answers, named in the input's author (`session_request <id> from ...`); `uncovered` completes it without covering it |
@@ -136,7 +137,7 @@ struct Directives {
     tool_steps: bool,
     step_delay_ms: Option<u64>,
     finish_after: Option<u32>,
-    steer_ack_late: bool,
+    steer_ack_late: Option<u64>,
     draft: Option<String>,
     texts: Vec<String>,
     typed: bool,
@@ -148,6 +149,7 @@ struct Directives {
     file: Option<String>,
     /// Work of the harness's own that outlives the turn by that long.
     background_ms: Option<u64>,
+    late: Option<(u64, String)>,
     subagent: bool,
 }
 
@@ -235,7 +237,7 @@ fn parse(text: &str) -> Directives {
                 "slow_interrupt" => d.slow_interrupt_ms = value.parse().ok(),
                 "consulted_private" => d.consulted_private = Some(value),
                 "private_only" => d.private_only = Some(value),
-                "steer_ack_late" => d.steer_ack_late = true,
+                "steer_ack_late" => d.steer_ack_late = Some(value.parse().unwrap_or(0)),
                 "draft" => d.draft = Some(filled(&value)),
                 "texts" => d.texts = value.split('+').map(filled).collect(),
                 "typed" => d.typed = true,
@@ -243,6 +245,10 @@ fn parse(text: &str) -> Directives {
                 "tools" => d.tools = value.parse().ok(),
                 "linger" => d.linger_ms = value.parse().ok(),
                 "file" => d.file = Some(value),
+                "late" => {
+                    d.late = (value.split_once(':'))
+                        .and_then(|(ms, text)| Some((ms.parse().ok()?, text.to_string())));
+                }
                 "background" => d.background_ms = value.parse().ok(),
                 "subagent" => d.subagent = true,
                 _ => {}
@@ -489,6 +495,10 @@ enum Timer {
     Interrupted(TurnId),
     /// A background task of the harness ends.
     Background(String),
+    /// Text of a turn's work, after it.
+    Late(TurnId, String),
+    /// The acknowledgement of a steer.
+    Steered(AttemptId),
 }
 
 pub struct Fixture {
@@ -647,6 +657,16 @@ impl Fixture {
                         }
                     }
                     Timer::Interrupted(turn) => self.confirm_interrupt(&turn),
+                    Timer::Late(turn, text) => Self::emit(&AdapterEvent::LateText {
+                        id: format!("late of {turn}"),
+                        turn: Some(turn),
+                        text,
+                    }),
+                    Timer::Steered(attempt) => Self::emit(&AdapterEvent::Steered {
+                        attempt,
+                        ack: SteerAck::Incorporated,
+                        unread: false,
+                    }),
                     Timer::Background(task) => {
                         self.record.background_ended.push(task.clone());
                         self.persist();
@@ -796,9 +816,17 @@ impl Fixture {
                             },
                         });
                     }
-                    // Its objective says how long a step takes, whoever starts
-                    // it: this stop hook, or the core with its own prompt.
-                    let Directives { slow_ms, hold, .. } = parse(&self.goal.objective);
+                    // Its objective says how long a step takes and what comes
+                    // after it, whoever starts it: this stop hook, or the core
+                    // with its own prompt.
+                    let Directives {
+                        slow_ms,
+                        hold,
+                        steer_ack_late,
+                        file,
+                        late,
+                        ..
+                    } = parse(&self.goal.objective);
                     self.current = Some(Current {
                         turn: turn.clone(),
                         inputs: Vec::new(),
@@ -806,6 +834,9 @@ impl Fixture {
                         directives: Directives {
                             slow_ms,
                             hold,
+                            steer_ack_late,
+                            file,
+                            late,
                             ..Directives::default()
                         },
                         committed: true,
@@ -1361,8 +1392,8 @@ impl Fixture {
         if c.directives.steer_drop {
             return; // the harness loses it: no record, no acknowledgement
         }
-        let silent = c.directives.steer_silent || c.directives.steer_ack_late;
-        if c.directives.steer_ack_late {
+        let silent = c.directives.steer_silent || c.directives.steer_ack_late.is_some();
+        if c.directives.steer_ack_late.is_some() {
             c.late_acks.push(input.attempt.clone());
         }
         c.steered.push(input.clone());
@@ -1627,6 +1658,7 @@ impl Fixture {
         let external = c.directives.external.clone();
         let hook_delay = c.directives.hook_delay_ms;
         let late_acks = c.late_acks.clone();
+        let ack_after = c.directives.steer_ack_late.unwrap_or(0);
         self.subagent |= c.directives.subagent;
         if let Some(ms) = c.directives.background_ms {
             // Started by the turn, it goes on after it (#1846): reported as
@@ -1643,6 +1675,10 @@ impl Fixture {
                 Instant::now() + Duration::from_millis(ms),
                 Timer::Background(task),
             ));
+        }
+        if let Some((ms, text)) = c.directives.late.clone() {
+            let at = Instant::now() + Duration::from_millis(ms);
+            self.timers.push((at, Timer::Late(turn.clone(), text)));
         }
         self.current = None;
         let ran_tool = continuation && self.record.tool_steps;
@@ -1672,6 +1708,11 @@ impl Fixture {
             stopped_early: None,
         });
         for attempt in late_acks {
+            if ack_after > 0 {
+                let at = Instant::now() + Duration::from_millis(ack_after);
+                self.timers.push((at, Timer::Steered(attempt)));
+                continue;
+            }
             Self::emit(&AdapterEvent::Steered {
                 attempt,
                 ack: SteerAck::Incorporated,

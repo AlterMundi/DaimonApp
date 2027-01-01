@@ -69,7 +69,8 @@ F. failed turns in a row: the person is told once in the topic, with the
    cause, across a restart, and once that it answers again.
 U. one person writes in the app and in Telegram by turns, while no turn runs,
    while one opens, runs or ends: the harness gets every message once, and each
-   is answered where it was written. What is written where the turn at work
+   is answered where it was written; what is written in the app, and its
+   answer, is in Telegram too, once. What is written where the turn at work
    answers joins it at once and in order, also past an earlier one for the
    other place, which shows meanwhile that it waits; the rest goes in the order
    received, and is told what came after it and was given before. Antigravity
@@ -1965,21 +1966,38 @@ def written_by_turns(x, steers, tag, moment, lead, places):
         assert not settled(x, f'{tag}lead'), 'the turn at work ended before: this shows nothing'
     wait('all answered', lambda: all(settled(x, name) for name in names), 40)
 
-    def answered(name):
-        return any(name in QUOTED.sub('', t) for t in x.texts(name))
-    wait('the answers in Telegram', lambda: all(answered(name) for name, place in messages if place == 'T'))
+    # What was written in the app is in Telegram once, under its client. Each
+    # message, the one at work too, is answered there once: one reply may answer
+    # several, and quotes what it was told of the others.
+    sent = [*([(f'{tag}lead', lead)] if lead else []), *messages]
+
+    def counted():
+        posts = x.texts('')
+        # What the fixture adds to the prompt goes on in its last line, which may be a quoted one.
+        replies = [QUOTED.sub('', t.replace(' (I remember ', '\n(I remember ').replace(' Also incorporated: ', '\nAlso incorporated: '))
+                   for t in posts if t.startswith('Reply:')]
+        return {name: (sum(name in t for t in replies), sum(t.startswith('DaimonApp\n') and name in t for t in posts)) for name, _ in sent}
+
+    # An answer of the app is in the app alone where its turn ended with no word
+    # of its harness on a message sent into it (`Turn::took_unsaid`): it says so.
+    seen = x.observe()
+    unsaid = {name for name, place in sent if place == 'A' and any(
+        d['kind'] == 'answer' and d['destination']['surface'] == 'web' and d.get('speaks_to') == 'unknown' and o['id'] in d['covers']
+        for o in seen['originals'] if name in o['text'] for d in seen['deliveries'])}
+    # Each copy is one more post, and a chat takes only so many a minute.
+    wait('the answers in Telegram', lambda: all(answers or name in unsaid for name, (answers, _) in counted().items()), 90)
     whole = '\n'.join(history(x))
     text = QUOTED.sub('', whole)
     order, times = sorted(names, key=text.find), [text.count(n) for n in names]
     told = [whole.count(n) - text.count(n) for n in names]
-    astray = [name for name, place in messages if place == 'A' and answered(name)]
+    shown, once = counted(), {name: (int(name not in unsaid), int(place == 'A')) for name, place in sent}
     # One that ends takes the first of them, or none any more.
     allowed = [names] if not steers else [in_two_queues(messages, lead), *([in_two_queues(messages, None)] if moment == 'one ends' else [])]
     # Each is told once to the one before it that was read after it.
     passed = [int(any(order.index(e) > order.index(n) for e in names[:i])) for i, n in enumerate(names)]
-    if order not in allowed or (times, told, astray) != ([1] * len(names), passed, []):
+    if order not in allowed or (times, told, shown) != ([1] * len(names), passed, once):
         return {'read in the order': order, 'expected': allowed, 'times': times, 'told to one that waited': told,
-                'of the app, answered in Telegram': astray}
+                'answers and copies in Telegram': shown, 'to be': once}
     return None
 
 

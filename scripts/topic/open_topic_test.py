@@ -503,6 +503,14 @@ class Case(unittest.TestCase):
             open_topic.fcntl.flock(lock, open_topic.fcntl.LOCK_EX)
             self.assertEqual(self.tick(self.host(), ['100:61', '100:62', '100:63']), ['t63'])
 
+    def test_the_sweep_has_its_turn_while_something_waits_in_one_set_up_under_another_name_that_runs(self):
+        (self.at('garden') / 'entry.json').write_text(json.dumps({'conversation': {'id': '100:61'}}))
+        for waits, units, turn in ((['100:61'], ['daimon-garden'], 1), (['100:61'], [], 0), (['100:62'], ['daimon-garden'], 0), ([], [], 1)):
+            with self.subTest(waits=waits, units=units), mock.patch.object(open_topic.sweep.Sweep, 'tick') as tick, mock.patch.object(open_topic.Host, 'care', return_value=False):
+                host = self.host()
+                self.tick(host, waits, units)
+                self.assertEqual((tick.call_count, host.troubles), (turn, []))
+
     def test_one_that_runs_and_does_not_give_what_came_is_told_after_its_time(self):
         host, at, clock = self.host(), self.at(), [1000000.0]
         self.core(at)

@@ -5,10 +5,300 @@
       "pattern": "^[a-f0-9]{64}$",
       "type": "string"
     },
+    "choice": {
+      "description": "One thing the person can choose.",
+      "properties": {
+        "label": {
+          "description": "What it says.",
+          "type": "string"
+        },
+        "value": {
+          "description": "What the client gives back when it is chosen.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "label",
+        "value"
+      ],
+      "type": "object"
+    },
     "cursor": {
       "description": "An opaque position in the history of one topic.",
       "pattern": "^[a-f0-9]{64}:[0-9]{1,19}:[01]$",
       "type": "string"
+    },
+    "deliveryClose": {
+      "description": "Body of `delivery.close`: what was given to this run and is not in its hand\nis given to the next one.",
+      "properties": {
+        "client": {
+          "description": "The client.",
+          "type": "string"
+        },
+        "in_hand": {
+          "description": "All it has and could not answer for.",
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "run": {
+          "description": "This run of it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "client",
+        "run",
+        "in_hand"
+      ],
+      "type": "object"
+    },
+    "deliveryFailure": {
+      "description": "Why something is known not to be shown.",
+      "oneOf": [
+        {
+          "const": "later",
+          "description": "Not now: the same one may go later.",
+          "type": "string"
+        },
+        {
+          "const": "gone",
+          "description": "What it changes is not there any more.",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "The client does not take it, now or later.",
+          "type": "string"
+        }
+      ]
+    },
+    "deliveryItem": {
+      "description": "One item, as `delivery.next` gives it.",
+      "properties": {
+        "answered": {
+          "description": "Whether its receipt is waited for.",
+          "type": "boolean"
+        },
+        "conversation": {
+          "description": "The conversation that says it.",
+          "type": "string"
+        },
+        "id": {
+          "description": "Its id within the conversation.",
+          "type": "string"
+        },
+        "path": {
+          "description": "Where its bytes are, for a receiver on the same host.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "place": {
+          "description": "Where in the client.",
+          "type": "string"
+        },
+        "said": {
+          "$ref": "#/$defs/said",
+          "description": "What it says."
+        }
+      },
+      "required": [
+        "conversation",
+        "id",
+        "place",
+        "answered",
+        "said"
+      ],
+      "type": "object"
+    },
+    "deliveryNext": {
+      "description": "Body of `delivery.next`.",
+      "properties": {
+        "client": {
+          "description": "The client.",
+          "type": "string"
+        },
+        "in_hand": {
+          "description": "All it has and has not answered for, by conversation and id: one given\nto it that is not here never reached it, and is given again.",
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "run": {
+          "description": "This run of it.",
+          "type": "string"
+        },
+        "wait_ms": {
+          "default": 0,
+          "description": "How long the answer may wait for an item.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "client",
+        "run",
+        "in_hand",
+        "wait_ms"
+      ],
+      "type": "object"
+    },
+    "deliveryOpen": {
+      "description": "Body of `delivery.open`. No `delivery.*` operation is in use yet: no\nconversation puts items for a client (#1787).",
+      "properties": {
+        "client": {
+          "description": "The client (`telegram`).",
+          "type": "string"
+        },
+        "kinds": {
+          "description": "The kinds of [`Said`] it shows.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "run": {
+          "description": "This run of it: the latest one that says so is its receiver.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "client",
+        "run",
+        "kinds"
+      ],
+      "type": "object"
+    },
+    "deliveryReceipt": {
+      "description": "Body of `delivery.receipt`.",
+      "properties": {
+        "client": {
+          "description": "The client.",
+          "type": "string"
+        },
+        "conversation": {
+          "description": "The conversation of the item.",
+          "type": "string"
+        },
+        "id": {
+          "description": "Its id.",
+          "type": "string"
+        },
+        "outcome": {
+          "$ref": "#/$defs/deliveryResult",
+          "description": "What became of it."
+        },
+        "run": {
+          "description": "This run of it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "client",
+        "run",
+        "conversation",
+        "id",
+        "outcome"
+      ],
+      "type": "object"
+    },
+    "deliveryResult": {
+      "description": "What became of an item.",
+      "oneOf": [
+        {
+          "description": "It is shown.",
+          "properties": {
+            "receipt": {
+              "description": "The client's name for what it shows. Empty where it has none.",
+              "type": "string"
+            },
+            "state": {
+              "const": "published",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state",
+            "receipt"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Known not shown.",
+          "properties": {
+            "failure": {
+              "$ref": "#/$defs/deliveryFailure",
+              "description": "What kind of failure."
+            },
+            "reason": {
+              "description": "Why, in the client's words.",
+              "type": "string"
+            },
+            "retry_after_ms": {
+              "description": "The client takes nothing for this long, where it said so.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "state": {
+              "const": "failed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state",
+            "failure",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "It may be shown. An owed one is never given again by itself.",
+          "properties": {
+            "reason": {
+              "description": "Why it is not known.",
+              "type": "string"
+            },
+            "state": {
+              "const": "uncertain",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state",
+            "reason"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "descriptor": {
       "additionalProperties": false,
@@ -796,6 +1086,252 @@
         "reason"
       ],
       "type": "object"
+    },
+    "said": {
+      "description": "What a conversation says. The first four create something the person sees\nonce, so they are owed. The others are the state of something that exists.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/saidMessage",
+          "description": "A text.",
+          "properties": {
+            "kind": {
+              "const": "message",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/saidFile",
+          "description": "A file.",
+          "properties": {
+            "kind": {
+              "const": "file",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A new place for a conversation. Its receipt is the place's name.",
+          "properties": {
+            "kind": {
+              "const": "place_new",
+              "type": "string"
+            },
+            "title": {
+              "description": "Its title.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "title"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "What a person asked to change of the conversation's place.",
+          "properties": {
+            "icon": {
+              "description": "Its icon, by the client's name for it. Empty: none of its own.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "place_change",
+              "type": "string"
+            },
+            "title": {
+              "description": "Its title.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "What a message says now.",
+          "properties": {
+            "kind": {
+              "const": "live",
+              "type": "string"
+            },
+            "receipt": {
+              "description": "The receipt of that message.",
+              "type": "string"
+            },
+            "text": {
+              "description": "Its whole text. `None`: it is there no more.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "receipt",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "How far one of the person's messages went.",
+          "properties": {
+            "kind": {
+              "const": "stage",
+              "type": "string"
+            },
+            "original": {
+              "description": "The client's name for that message.",
+              "type": "string"
+            },
+            "stage": {
+              "$ref": "#/$defs/stage",
+              "description": "How far."
+            }
+          },
+          "required": [
+            "kind",
+            "original",
+            "stage"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The conversation works now.",
+          "properties": {
+            "kind": {
+              "const": "working",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "saidFile": {
+      "description": "A file.",
+      "properties": {
+        "answers": {
+          "description": "The client's name for the message it answers.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "bytes": {
+          "description": "Its size.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "media_type": {
+          "description": "Its media type.",
+          "type": "string"
+        },
+        "name": {
+          "description": "Its name.",
+          "type": "string"
+        },
+        "sha256": {
+          "description": "The SHA-256 of its bytes.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "media_type",
+        "bytes",
+        "sha256"
+      ],
+      "type": "object"
+    },
+    "saidMessage": {
+      "description": "A text.",
+      "properties": {
+        "answers": {
+          "description": "The client's name for the message it answers.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "choices": {
+          "description": "What it offers to choose, in rows.",
+          "items": {
+            "items": {
+              "$ref": "#/$defs/choice"
+            },
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "quiet": {
+          "description": "It is shown and does not call the person.",
+          "type": "boolean"
+        },
+        "text": {
+          "description": "Its words, as they are: no markup of any client.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "type": "object"
+    },
+    "stage": {
+      "description": "How far a message of the person went.",
+      "oneOf": [
+        {
+          "const": "received",
+          "description": "The conversation has it.",
+          "type": "string"
+        },
+        {
+          "const": "incorporated",
+          "description": "A turn works with it.",
+          "type": "string"
+        },
+        {
+          "const": "answered",
+          "description": "It has its answer.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "It has none, and will not by itself.",
+          "type": "string"
+        },
+        {
+          "const": "held",
+          "description": "It waits: the conversation is stopped.",
+          "type": "string"
+        },
+        {
+          "const": "withdrawn",
+          "description": "The person took it back: nothing is shown.",
+          "type": "string"
+        }
+      ]
     },
     "streamInstructions": {
       "additionalProperties": false,

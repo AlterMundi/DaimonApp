@@ -781,7 +781,8 @@ def icon():
         for text in ('/icon', '/icon 🐆'):
             asked = command(x, text)
             [got] = wait('which there are', lambda: replies(x, asked))
-            assert got == "The icon was not changed: /icon takes `default` or one of Telegram's icons for topics: 🚀 ❤️.", got
+            assert got == "The icon was not changed: /icon takes default or one of Telegram's icons for topics: 🚀 ❤️.", got
+            assert '<code>default</code>' in x.bot.sent[-1]['x_html'], x.bot.sent[-1]
         assert [(i['chat_id'], i['message_thread_id'], i['icon_custom_emoji_id']) for i in x.bot.icons] == [
             (CHAT, THREAD, '1111'), (CHAT, THREAD, '2222'), (CHAT, THREAD, '')], x.bot.icons
         assert 'Icon: the default' in status(x) and not x.bot.renames
