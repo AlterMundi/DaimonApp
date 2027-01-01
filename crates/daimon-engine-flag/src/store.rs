@@ -912,6 +912,7 @@ impl FlagStore {
         tx.execute_batch(crate::outbox::OUTBOX)?;
         tx.execute_batch(crate::commands::COMMANDS)?;
         tx.execute_batch(crate::pauses::PAUSES)?;
+        tx.execute_batch(crate::holds::HOLDS)?;
         for (column, definition) in crate::gateway::GATEWAY_COLUMNS {
             let sql =
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('gateway_answers') WHERE name = ?1)";

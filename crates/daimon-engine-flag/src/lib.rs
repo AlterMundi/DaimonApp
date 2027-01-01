@@ -33,6 +33,7 @@ mod bot;
 mod commands;
 mod gateway;
 mod handover;
+mod holds;
 mod intent;
 mod journal;
 mod local_topics;
@@ -56,6 +57,7 @@ pub use gateway::{
     stage_gateway_file,
 };
 pub use handover::{Handover, Step, StopOutcome, WriterEvidence};
+pub use holds::{HoldRow, HoldSaid};
 pub use intent::WithdrawalIntent;
 pub use journal::{Admission, EntryPoint, IngressKind, JournalEntry, typed_command};
 pub use obligation::{

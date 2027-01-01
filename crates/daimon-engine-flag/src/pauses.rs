@@ -267,7 +267,7 @@ impl FlagStore {
 
     /// The entry that holds the writer's lock of this conversation. Read,
     /// never taken: an entry that starts meanwhile would find it busy.
-    fn holder(&self, key: &ConversationKey, locks: &Locks) -> Option<u32> {
+    pub(crate) fn holder(&self, key: &ConversationKey, locks: &Locks) -> Option<u32> {
         let store = std::fs::canonicalize(self.conn.path()?).ok()?;
         let lock = std::fs::metadata(writer_lock(&store, key)).ok()?;
         locks.get(&lock.ino()).copied()
@@ -284,12 +284,12 @@ pub fn writer_lock(store: &std::path::Path, key: &ConversationKey) -> std::path:
 
 /// The process that holds each lock, by the inode; 0 where it is of another
 /// namespace.
-type Locks = BTreeMap<u64, u32>;
+pub(crate) type Locks = BTreeMap<u64, u32>;
 
 /// The inodes that some process holds a lock on. The kernel gives the list in
 /// pieces, and a lock let go between two of them hides another that is held:
 /// what any of several readings shows counts.
-fn locked() -> Locks {
+pub(crate) fn locked() -> Locks {
     (0..5).flat_map(|_| locks_now()).collect()
 }
 

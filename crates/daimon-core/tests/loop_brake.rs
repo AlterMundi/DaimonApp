@@ -10,6 +10,7 @@ use daimon_core::contract::{
     AdapterEvent, Capabilities, ContinuationDecision, ContinuationRefusal, ControllerOp,
     ControllerRefusal, ControllerReply, Request, SteerAck,
 };
+use daimon_core::engine::HoldKind;
 use daimon_core::ids::{RequestId, SessionId, TurnId};
 use daimon_core::model::{
     Audience, Author, ConsultScope, DeliveryKind, GoalStatus, InputKind, InterruptCause, Phase,
@@ -1244,9 +1245,16 @@ fn another_engines_request_waits_for_the_pause_and_after_the_human() {
     let request = s.request_from("c1", "the request", session());
     assert!(paused(&s).is_some(), "the request lifted the pause");
     assert!(s.take_prepare(&sid).is_none(), "served while paused");
+    // What the others are told of it (#1998).
+    let holding = |s: &Sim| s.core.holding(&c("c1"));
+    let held = holding(&s).expect("held");
+    assert_eq!((held.kind, held.waiting), (HoldKind::LoopBrake, 1));
+    assert!(held.lifts.contains("a person's message there"), "{held:?}");
+    assert!(!held.lifts.contains(" here"), "{held:?}");
 
     let message = s.say("c1", "go on");
     assert!(paused(&s).is_none());
+    assert_eq!(holding(&s), None);
     let (turn, inputs) = s.start(&sid);
     let of = |inputs: &[daimon_core::contract::TurnInput]| {
         inputs
@@ -1275,6 +1283,12 @@ fn another_engines_request_waits_for_resume() {
     s.drain();
     let request = s.request_from("c1", "the request", session());
     assert!(s.take_prepare(&sid).is_none(), "served while stopped");
+    let held = s.core.holding(&c("c1")).expect("held");
+    assert_eq!(
+        (held.kind, held.since, held.waiting),
+        (HoldKind::Stop, t, 1)
+    );
+    assert!(held.lifts.contains("/resume there"), "{held:?}");
     let t = s.t();
     s.core.resume(t, &c("c1")).unwrap();
     s.drain();
@@ -1699,6 +1713,8 @@ fn a_streak_of_failed_turns_holds_the_automatic_ones_until_a_person_writes() {
     s.advance(20 * 60 * 1000);
     assert!(s.take_prepare(&sid).is_none(), "served while held");
     assert_eq!(notices(&s), told + 1, "told once");
+    let held = s.core.holding(&c("c1")).expect("held");
+    assert_eq!((held.kind, held.waiting), (HoldKind::FailedTurns, 1));
     // A person's message is served first, and nothing was lost.
     let message = s.say("c1", "try now");
     assert_eq!(failing(&s), None);

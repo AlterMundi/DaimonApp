@@ -32,7 +32,9 @@ use crate::door::SessionRequest;
 use crate::media::{self, Brought, Media};
 use crate::pending::Ask;
 use crate::settings::Settings;
-use crate::{Config, Flag, Reports, StartGate, call, human, ledger, now, pause, pending, status};
+use crate::{
+    Config, Flag, Reports, StartGate, call, holds, human, ledger, now, pause, pending, status,
+};
 
 /// What one journal item asks of the core.
 #[derive(Debug, Clone, PartialEq)]
@@ -173,9 +175,11 @@ pub(crate) fn run(
     let mut checks = commands::Checks::default();
     let mut read = None;
     let mut paused = pause::Seen::default();
+    let mut held = None;
     loop {
         // Before any item: none begins work the person paused.
         pause::pass(handle, config, flag, &mut paused);
+        holds::pass(handle, config, flag, &mut held);
         // Only this conversation's items: another conversation owned by the
         // new engine belongs to its own entry.
         let key = ConversationKey::new(&config.conversation.id);

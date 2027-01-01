@@ -26,6 +26,7 @@ mod halt;
 mod hand_over;
 mod handover;
 mod held;
+mod holds;
 mod module;
 mod pause;
 pub mod progress;
@@ -78,6 +79,7 @@ pub use handover::{
     ReturnKey, WriterYield,
 };
 pub use held::HeldRequest;
+pub use holds::{AskHoldings, HoldKind, Holding, HoldingSeen};
 pub use module::{
     BudgetCharge, MODULE_RECORD_MAX_BYTES, ModuleCommit, ModuleCommitted, ModuleExpect,
     ModuleRefusal, ModuleSet,
@@ -805,6 +807,8 @@ pub struct Core {
     wake: std::sync::Arc<Wake>,
     /// Who knows how long everything was paused ([`Core::ask_paused`]).
     paused_ms: Option<PausedMs>,
+    /// Who knows what holds other conversations ([`Core::ask_holdings`]).
+    holdings: Option<AskHoldings>,
 }
 
 /// The key of the listened clock in the store.
@@ -1113,6 +1117,7 @@ impl Core {
             volatile: false,
             wake: std::sync::Arc::default(),
             paused_ms: None,
+            holdings: None,
         };
         core.see_all_taken_out();
         core.run(now, |core| {

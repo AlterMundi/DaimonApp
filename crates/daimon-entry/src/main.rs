@@ -55,6 +55,7 @@ mod direction;
 mod door;
 mod gateway;
 mod handover;
+mod holds;
 mod http;
 mod identity;
 mod ingress;
@@ -1457,6 +1458,7 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
     };
     let conv = ConversationId::new(&config.conversation.id);
     pause::before_serving(&mut core, Timestamp::now(), &conv, &flag);
+    holds::before_serving(&mut core, &flag);
     // Before this process says in the ready file that it serves.
     let mut copies =
         (config.telegram.is_some()).then(|| copies::Copies::open(&config, core.sequence()));
