@@ -39,7 +39,7 @@ STAND_IN = textwrap.dedent('''
       CREATE TABLE IF NOT EXISTS shelves (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL);
       CREATE TABLE IF NOT EXISTS books (id INTEGER PRIMARY KEY, shelf_id INTEGER, title TEXT);
       CREATE TABLE IF NOT EXISTS chapters (id INTEGER PRIMARY KEY, book_id INTEGER, title TEXT, raw TEXT,
-        record_uid TEXT, revision INTEGER, source_metadata_json TEXT, actor TEXT, tags TEXT,
+        record_uid TEXT, revision INTEGER, source_metadata_json TEXT, actor TEXT, tags TEXT, location_json TEXT,
         embed_disabled INTEGER DEFAULT 0, embed_disable_reason TEXT);
       CREATE TABLE IF NOT EXISTS daimon_projections (chapter_id INTEGER);
     """)
@@ -51,12 +51,14 @@ STAND_IN = textwrap.dedent('''
         a.add_argument(f)
     a.add_argument('--importance', type=float); a.add_argument('--event-ts', type=int)
     a.add_argument('--create-only', action='store_true')  # NATIVE
+    a.add_argument('--location-json')  # PLACES
     u = sub.add_parser('update'); u.add_argument('--id', type=int); u.add_argument('--if-revision', type=int)
     u.add_argument('--record-uid')  # NATIVE
+    u.add_argument('--location-json')  # PLACES
     for f in ('--raw', '--title', '--tags', '--summary', '--actor', '--metadata-json', '--type'):
         u.add_argument(f)
     u.add_argument('--importance', type=float); u.add_argument('--event-ts', type=int)
-    x = p.parse_args()
+    x = p.parse_args(); where = getattr(x, 'location_json', None)
     # DMK's native metadata fields (native_records.SOURCE_FIELDS).
     if x.metadata_json and set(json.loads(x.metadata_json)) - {
             'source_instance', 'source_event_id', 'source_version', 'source_uri', 'subject', 'actor', 'mode',
@@ -71,9 +73,9 @@ STAND_IN = textwrap.dedent('''
                        (sid, x.title)).fetchone():
             sys.exit('native record conflict: a record with this title is already on the shelf; existing record preserved')
         bid = con.execute('INSERT INTO books(shelf_id, title) VALUES (?, ?)', (sid, x.title)).lastrowid
-        cid = con.execute('INSERT INTO chapters(book_id, title, raw, record_uid, revision, source_metadata_json, actor, tags)'
-                          ' VALUES (?,?,?,?,1,?,?,?)', (bid, x.title, x.raw, str(uuid.uuid4()), x.metadata_json, x.actor,
-                                                       x.tags)).lastrowid
+        cid = con.execute('INSERT INTO chapters(book_id, title, raw, record_uid, revision, source_metadata_json, actor, tags, location_json)'
+                          ' VALUES (?,?,?,?,1,?,?,?,?)', (bid, x.title, x.raw, str(uuid.uuid4()), x.metadata_json, x.actor,
+                                                       x.tags, where)).lastrowid
     else:
         row = con.execute('SELECT id FROM chapters WHERE record_uid=?', (x.record_uid,)).fetchone()
         if row is None:
@@ -83,14 +85,17 @@ STAND_IN = textwrap.dedent('''
             sys.exit('projection-managed chapters cannot be changed through generic update')
         if con.execute('SELECT revision FROM chapters WHERE id=?', (cid,)).fetchone()[0] != x.if_revision:
             sys.exit('native revision conflict; existing record preserved')
-        con.execute('UPDATE chapters SET revision=revision+1, raw=COALESCE(?, raw), source_metadata_json=? WHERE id=?',
-                    (x.raw, x.metadata_json, cid))
+        con.execute('UPDATE chapters SET revision=revision+1, raw=COALESCE(?, raw), source_metadata_json=?, '
+                    'location_json=COALESCE(?, location_json) WHERE id=?', (x.raw, x.metadata_json, where, cid))
     uid, rev, title = con.execute('SELECT record_uid, revision, title FROM chapters WHERE id=?', (cid,)).fetchone()
     con.execute('COMMIT')
     print(json.dumps({'ok': True, 'chapter_id': cid, 'record_uid': uid, 'revision': rev, 'title': title}))
 ''')
 # A memoryctl as DMK v3.13.0 and earlier: no create-if-absent, no update by UID.
 LEGACY = '\n'.join(line for line in STAND_IN.splitlines() if '# NATIVE' not in line) + '\n'
+
+# One as DMK before v3.36.0: it keeps no place.
+PLACELESS = '\n'.join(line for line in STAND_IN.splitlines() if '# PLACES' not in line) + '\n'
 
 MAINTENANCE = textwrap.dedent('''
     # Native maintenance under the writer lock: remove the record UID and add
@@ -266,6 +271,51 @@ class Curation(unittest.TestCase):
         self.assertTrue(error)
         self.assertIn('already on the shelf', text)
         self.assertEqual([(t, r, u) for t, r, _, u in self.rows()], [(title, 1, uid)], 'revision 1 is intact')
+
+    def places(self):
+        con = sqlite3.connect(self.db)
+        try:
+            return [json.loads(row[0]) if row[0] else None for row in con.execute('SELECT location_json FROM chapters ORDER BY id')]
+        finally:
+            con.close()
+
+    def test_a_record_says_where_it_happened(self):
+        if '--location-json' not in subprocess.run([PYTHON, '-B', self.memoryctl, 'update', '--help'], env=self.env,
+                                                   capture_output=True, text=True).stdout:
+            self.skipTest('this DMK runtime keeps no place')
+        there = {'place': 'Lisboa', 'country': 'Portugal', 'timezone': 'Europe/Lisbon'}
+        _, [added, home, *wrong] = self.serve(
+            ('dmk_remember', {'shelf': 'episodes', 'title': 'A walk', 'text': 'By the river.', 'event_ts': 1700000000, 'place': there}),
+            ('dmk_remember', {'shelf': 'episodes', 'title': 'At home', 'text': 'A song.'}),
+            *(('dmk_remember', {'shelf': 'episodes', 'title': 'Wrong', 'text': 'x', 'place': place})
+              for place in ('Lisboa', {}, {'country': 'Portugal'}, {'place': 'Lisboa', 'of': 'x'})))
+        self.assertFalse(self.result(added)[0], self.result(added)[1])
+        self.assertFalse(self.result(home)[0], self.result(home)[1])
+        for reply in wrong:
+            error, text = self.result(reply)
+            self.assertTrue(error)
+            self.assertIn('place is an object', text)
+        self.assertEqual(self.places(), [there, None])
+        uids = [row[3] for row in self.rows()]
+        _, [placed, kept] = self.serve(
+            ('dmk_correct', {'record_uid': uids[1], 'expected_revision': 1, 'place': {'place': 'Sintra'}}),
+            ('dmk_correct', {'record_uid': uids[0], 'expected_revision': 1, 'text': 'By the wide river.'}))
+        self.assertFalse(self.result(placed)[0], self.result(placed)[1])
+        self.assertFalse(self.result(kept)[0], self.result(kept)[1])
+        self.assertEqual(self.places(), [there, {'place': 'Sintra'}], 'a correction that gives no place keeps it')
+
+    def test_a_runtime_that_keeps_no_place_says_so_and_writes_the_rest(self):
+        if RUNTIME:
+            self.skipTest('of the stand-in')
+        pathlib.Path(self.memoryctl).write_text(PLACELESS)
+        _, [refused, added] = self.serve(
+            ('dmk_remember', {'shelf': 'episodes', 'title': 'A walk', 'text': 'By the river.', 'place': {'place': 'Lisboa'}}),
+            ('dmk_remember', {'shelf': 'episodes', 'title': 'At home', 'text': 'A song.'}))
+        error, text = self.result(refused)
+        self.assertTrue(error)
+        self.assertIn('cannot keep a place', text)
+        self.assertFalse(self.result(added)[0], self.result(added)[1])
+        self.assertEqual([row[0] for row in self.rows()], ['At home'])
 
     def test_the_label_is_the_binding_being_and_body_whatever_the_model_asks(self):
         """The #138/#1874 r3 invariant: <registry name of the binding's being>.<harness>@<host>."""

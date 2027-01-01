@@ -1526,7 +1526,10 @@ with the writer's own parser). The label is the form CompAII's DMK records
 already use for body-attributed experience;
 the model may add `subject`, `mode`, `reported_at`, `date_precision`,
 `evidence` and `correction_of`, and a correction keeps the record's earlier
-provenance. Writes go to the binding's one pool (`--pool NAME` when it has
+provenance. `event_ts` is the time of the fact where the person was, and
+`place` (`place`, `country`, `timezone`) says where when it was not at home;
+DMK checks it. A runtime before v3.36.0 keeps no place: a write that gives one
+is refused and says so, and the others go on. Writes go to the binding's one pool (`--pool NAME` when it has
 several: `curate` refuses a binding of several pools without `--pool NAME`),
 through DMK's own `memoryctl.py` of the reader's runtime, so its
 revisions, history, secret scan and projection guards hold. There is no
