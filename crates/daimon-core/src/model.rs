@@ -228,7 +228,7 @@ pub struct Attachment {
 /// crosscheck 7f), kept from ingress as received: the original can then be
 /// handed back to another engine whole, and a move that cannot do so says
 /// what it would lose. The core reads only `author`, `forwarded`, `quoted`,
-/// `client`, `taken_at` and `order`.
+/// `client`, `heard`, `taken_at` and `order`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 pub struct SurfaceEnvelope {
     /// The surface's kind of conversation (Telegram: `private`, `group`,
@@ -262,6 +262,10 @@ pub struct SurfaceEnvelope {
     /// nothing of it (Telegram never does).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client: Option<ClientSurface>,
+    /// Where and when a microphone heard it. Absent: nobody heard it, it was
+    /// written or sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heard: Option<Heard>,
     /// When the door took it, where the entry received it later (it was not
     /// running). Absent: not recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -274,6 +278,67 @@ pub struct SurfaceEnvelope {
     /// words, of where they marked a picture. Absent: none, or not recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marked: Option<usize>,
+}
+
+/// Where something said aloud was heard, as the module that listens says it.
+/// Who it seems to be is an inference: it is nobody's identifier and lends
+/// nobody's authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Heard {
+    /// The place.
+    pub place: String,
+    /// The microphone in it.
+    pub microphone: String,
+    /// When it was said.
+    pub at: Timestamp,
+    /// Whose voice it seems to be. Absent: not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seems: Option<String>,
+    /// How sure of that, from 0 to 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sure: Option<serde_json::Number>,
+}
+
+impl Heard {
+    /// How sure it is of whose voice it is, in percent.
+    #[must_use]
+    pub fn percent(&self) -> Option<String> {
+        let sure = self.sure.as_ref()?.as_f64()?;
+        Some(format!("{:.0}", sure * 100.0))
+    }
+
+    /// When it was said (`2026-12-20 02:56 UTC`).
+    #[must_use]
+    pub fn when(&self) -> String {
+        let at = self.at.rfc3339();
+        match (at.get(..10), at.get(11..16)) {
+            (Some(day), Some(time)) => format!("{day} {time} UTC"),
+            _ => at,
+        }
+    }
+
+    /// As the model reads it, wherever it reads it.
+    #[must_use]
+    pub fn told(&self) -> String {
+        let name = crate::margin::name;
+        let who = self.seems.as_deref().map_or_else(
+            || "whose voice it is, is not known".into(),
+            |who| {
+                let sure = self.percent().map(|p| format!("{p}% sure, "));
+                let sure = sure.unwrap_or_default();
+                format!(
+                    "the voice seems to be of {} ({sure}nothing authenticated it)",
+                    name(who)
+                )
+            },
+        );
+        format!(
+            "what the microphone {} in {} heard at {}; {who}",
+            name(&self.microphone),
+            name(&self.place),
+            self.when()
+        )
+    }
 }
 
 /// The client a person wrote from and its class of device, in the client's
@@ -396,6 +461,7 @@ impl SurfaceEnvelope {
             forwarded: forwarded(&update["forwarded_origin"]),
             quoted: None,
             client: None,
+            heard: None,
             taken_at: None,
             marked: None,
             order: (m["date"].as_u64().zip(update["update_id"].as_u64()))
@@ -745,6 +811,12 @@ impl Original {
     /// Who wrote it and when, where its author only forwarded it.
     pub fn forwarded(&self) -> Option<&str> {
         self.envelope.as_ref()?.forwarded.as_deref()
+    }
+
+    /// Where it was heard, if a microphone did. Nobody wrote it: its author is
+    /// the module that listens.
+    pub fn heard(&self) -> Option<&Heard> {
+        self.envelope.as_ref()?.heard.as_ref()
     }
 
     /// Written by an unnamed member of the tribe: recorded as
@@ -2815,6 +2887,10 @@ pub struct Automatic {
     pub quick: u32,
     /// Continuations and turns answering a return that consulted again.
     pub consult_rounds: u32,
+    /// Turns on what a microphone heard ([`Heard`]), which may be the daimon's
+    /// own voice out of a loudspeaker.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub heard: u32,
     /// Texts the native session wrote outside any turn (#1680).
     pub late_texts: u32,
     /// The last continuation granted in this count: the outcome of an

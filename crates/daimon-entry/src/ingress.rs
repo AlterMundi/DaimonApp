@@ -1818,6 +1818,9 @@ fn heartbeat(config: &Config, p: &Value, text: &str) -> Item {
 /// conversation what it learned, through the owner socket entry point.
 pub(crate) const HARVEST: &str = "harvest";
 
+/// The module that brings what a microphone heard.
+const HEARD: &str = "heard";
+
 /// The one report of the being's day, which its memory (DMK) composes after the
 /// last sleep and brings through the owner socket entry point, once a day.
 const DAILY_REPORT: &str = "daily_report";
@@ -1843,6 +1846,30 @@ fn daily_report(config: &Config, p: &Value, text: &str, dedup: String) -> Item {
     }
 }
 
+/// What a microphone heard that calls the daimon, as the module that listens
+/// brings it by the door of an alert (`daimon-engine-flag STORE heard`): routine,
+/// and on somebody else's words, whoever it seems to be. It is part of the
+/// conversation, so its answer goes where the conversation is, for every client
+/// as the answer to a person.
+fn heard(config: &Config, p: &Value, text: &str, dedup: String) -> Item {
+    let heard = match serde_json::from_value(p["heard"].clone()) {
+        Ok(heard) => heard,
+        Err(e) => return Item::Refused(format!("something heard that does not say where: {e}")),
+    };
+    let author = Author::Module {
+        name: format!("{HEARD}{ON_ANOTHERS_WORDS}"),
+    };
+    let place = home(config, None);
+    let mut said = incoming(config, author, Surface::Internal, text, place, dedup);
+    said.kind = InputKind::VoiceTranscript;
+    said.wake = WakeClass::Routine;
+    said.envelope = Some(daimon_core::model::SurfaceEnvelope {
+        heard: Some(heard),
+        ..Default::default()
+    });
+    Item::Original(Box::new(said))
+}
+
 /// A return or routed instruction for the conversation, journaled under
 /// `dedup` (the key of an attention return whose payload names none).
 fn returned(config: &Config, entry: EntryPoint, p: &Value, dedup: &str) -> Item {
@@ -1865,6 +1892,9 @@ fn returned(config: &Config, entry: EntryPoint, p: &Value, dedup: &str) -> Item 
         let dedup = p["dedup"].as_str().unwrap_or(dedup).into();
         if p["module"] == DAILY_REPORT && entry == EntryPoint::OwnerSocket {
             return daily_report(config, p, text, dedup);
+        }
+        if p["module"] == HEARD && entry == EntryPoint::Alert {
+            return heard(config, p, text, dedup);
         }
         let module = match (p["module"].as_str(), entry) {
             (Some("alerts"), _) => "alerts",

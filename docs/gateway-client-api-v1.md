@@ -397,6 +397,18 @@ readers are not switched yet.
   `matrix:MESSAGE`): a client that reads both shows it once.
   Who wrote over Matrix has `name` too, when the owner's labels registry names
   that being.
+  What a microphone heard that calls the daimon is an `original` of
+  `core_originals` too, with its statuses by `input_id`, in the conversation and
+  never among the coordination notices. Nobody wrote it: a client shows it as a
+  message that comes in, with its origin, and never as the person's own. Its
+  `text` is what was said, and its `doc` has:
+  `role: "peer"`, `channel: "heard"`, `client: {"surface": "heard"}`,
+  `voice: true`, `input_id`, and `heard`, with `place`, `microphone`, `at` (when
+  it was said, in milliseconds; the event's own `at` is when it was received)
+  and, only if the module that listens says so, `seems` (a name) and `sure` (0
+  to 1). `seems` is a guess that nothing authenticated: show it as "seems", with
+  `sure` if it is there. `author` and `name` are not there. Its answer is a
+  `reply` like any other, with no `asked_by`.
   What a turn says while it runs is a `reply` with `kind: "progress"`. The answer
   of the turn is its last text, which may be in pieces, and it is said in one of
   two ways. Where that text is the same delivery that was said on the way, its

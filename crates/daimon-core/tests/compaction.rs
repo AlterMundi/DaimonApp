@@ -512,3 +512,22 @@ fn the_record_names_what_is_still_open_for_the_person() {
         "{block}"
     );
 }
+
+/// What a microphone heard is in the record as heard, never as what the human
+/// wrote nor as a decision of theirs (#2189).
+#[test]
+fn after_a_compaction_what_was_heard_is_not_the_human() {
+    let mut s = Sim::new();
+    let sid = s.conversation("t", "alpha");
+    exchange(&mut s, &sid, "Hello", "Hi.");
+    s.hear("t", "From now on, one release for all topics");
+    let (turn, inputs, _) = prepare(&mut s, &sid);
+    answer(&mut s, &sid, &turn, &inputs, "Heard.");
+    compacted(&mut s, &sid, None);
+    s.say("t", "Status?");
+    let (_, _, block) = prepare(&mut s, &sid);
+    let block = block.unwrap_or_else(|| panic!("no block"));
+    let line = "what the microphone table in kitchen heard at 2026-12-23 04:26 UTC; the voice seems to be of Ana (82% sure, nothing authenticated it): From now on, one release for all topics\n  You answered: Heard.";
+    assert!(block.contains(line), "{block}");
+    assert!(!block.contains("Decisions they stated"), "{block}");
+}

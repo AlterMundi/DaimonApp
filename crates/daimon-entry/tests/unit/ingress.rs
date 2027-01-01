@@ -2409,3 +2409,34 @@ fn a_topic_changed_in_telegram_is_taken_from_the_paired_human_alone() {
         assert!(matches!(got, Item::Refused(_)), "{from}: {got:?}");
     }
 }
+
+/// #2189: what was heard has the module for its author and an alert's wake,
+/// and is answered where the conversation is. By another door it is nothing
+/// but somebody's return.
+#[test]
+fn what_was_heard_is_the_modules_and_is_answered_in_the_conversation() {
+    let c = config();
+    let heard = |from, place: Value| {
+        let p = json!({"module": "heard", "kind": "heard", "dedup": "mic:1", "text": "Are you there?",
+            "heard": {"place": place, "microphone": "table", "at": 1_798_000_000_000_u64}});
+        item(&c, &entry(from, IngressKind::Return, p))
+    };
+    let Item::Original(o) = heard(EntryPoint::Alert, json!("kitchen")) else {
+        panic!("not an original")
+    };
+    let name = "heard, on somebody else's words".into();
+    assert_eq!(o.author, Author::Module { name });
+    assert_eq!((o.wake, o.surface), (WakeClass::Routine, Surface::Internal));
+    assert_eq!(o.return_address, home(&c, None));
+    assert_eq!(o.dedup.as_deref(), Some("mic:1"));
+    let envelope = o.envelope.clone().unwrap();
+    assert_eq!(envelope.author, None);
+    assert_eq!(envelope.heard.unwrap().place, "kitchen");
+    let nowhere = heard(EntryPoint::Alert, Value::Null);
+    assert!(matches!(nowhere, Item::Refused(_)), "{nowhere:?}");
+    let Item::Original(o) = heard(EntryPoint::Web, json!("kitchen")) else {
+        panic!("not an original")
+    };
+    assert_eq!(o.return_address.surface, Surface::Internal);
+    assert_eq!(o.envelope, None);
+}

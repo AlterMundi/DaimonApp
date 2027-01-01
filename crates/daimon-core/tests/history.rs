@@ -926,3 +926,31 @@ fn a_presumed_author_does_not_give_a_goal_what_is_private() {
         assert!(given(&mut s, &sid), "the goal after the person's own words");
     }
 }
+
+/// #2189: the turn, the history and the record after a compaction say that it
+/// was heard, where and when, and that who it seems to be is not known.
+#[test]
+fn what_was_heard_is_told_as_heard() {
+    let (_dir, mut s, sid) = kept();
+    s.say("c1", "Hello");
+    s.serve(&sid, "Hi");
+    s.hear("c1", "what is in the lantern?");
+    let (turn, inputs) = s.start(&sid);
+    let told = "what the microphone table in kitchen heard at 2026-12-23 04:26 UTC; the voice seems to be of Ana (82% sure, nothing authenticated it)";
+    let author = &inputs[0].author;
+    assert!(
+        author.starts_with(&format!("module:heard ({told}. ")),
+        "{author}"
+    );
+    assert!(author.contains("may not be your paired human"), "{author}");
+    assert_eq!(inputs[0].speaker, None);
+    s.complete(&sid, &turn, "oil");
+    s.say("c1", "And now?");
+    let (turn, _) = s.start(&sid);
+    let found = read(&mut s, &sid, Some(&turn), find("lantern")).unwrap();
+    assert!(
+        found.contains(&format!("{told} (no person's message)")),
+        "{found}"
+    );
+    s.complete(&sid, &turn, "ok");
+}

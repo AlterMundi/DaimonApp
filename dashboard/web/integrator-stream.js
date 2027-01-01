@@ -159,9 +159,16 @@
   const unsettled = (now) => !SETTLED.has(now.status);
 
   // Who wrote an original that is not the person's: another being over Matrix,
-  // by the start of its reference, or a member of the tribe that nobody named.
+  // by the start of its reference, a member of the tribe that nobody named, or
+  // somebody that a microphone heard: where, when and who it seems to be.
   function from(doc) {
     if (doc.role !== "peer") return undefined;
+    if (doc.heard) {
+      const { place, microphone, at, seems, sure } = doc.heard;
+      const time = new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      const who = seems ? ` · seems ${seems}${Number.isFinite(sure) ? ` (${Math.round(sure * 100)}%)` : ""}` : "";
+      return `Heard in ${place} (${microphone}) · ${time}${who}`;
+    }
     const ref = typeof doc.author === "string" && doc.author.startsWith("dm:being:") ? doc.author.split(":").pop() : "";
     return ref ? `A peer · ${ref.slice(0, 8)}` : "A member of the tribe";
   }

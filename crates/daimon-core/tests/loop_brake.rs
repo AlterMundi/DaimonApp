@@ -2405,3 +2405,63 @@ fn a_trial_cut_at_the_whole_limit_is_owed_and_the_next_one_waits() {
         assert_eq!(told_cut(&s, 1), 1, "{:?}", every_notice(&s));
     }
 }
+
+/// #2189: the answer may come out of a loudspeaker that the microphone hears.
+/// A turn on what was heard counts; past the bound the next one waits, the
+/// conversation says so once, and only a person's message lets it go on.
+#[test]
+fn what_is_heard_is_answered_up_to_the_bound_and_the_conversation_says_so() {
+    let mut s = sim(caps());
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "start");
+    s.serve(&sid, "started");
+    for n in 0..LIMIT {
+        s.hear("c1", &format!("call {n}"));
+        s.serve(&sid, "here");
+    }
+    assert_eq!((paused(&s), notices(&s)), (None, 0), "nothing waits yet");
+    let waits = s.hear("c1", "one call more");
+    s.advance(60_000);
+    assert!(s.take_prepare(&sid).is_none(), "it went on");
+    let reason = "3 turns on what a microphone heard, with no message of a person";
+    assert_eq!((paused(&s).as_deref(), notices(&s)), (Some(reason), 1));
+    s.hear("c1", "and another");
+    s.advance(60_000);
+    assert_eq!(notices(&s), 1, "it is said once");
+    // An alert is heard of all the same, and lifts nothing.
+    s.routine("c1", "[attention] alert");
+    s.serve(&sid, "noted");
+    // Nor does what its own work brings.
+    s.module("c1", "CI finished: green");
+    s.serve(&sid, "ok");
+    assert_eq!((paused(&s).as_deref(), notices(&s)), (Some(reason), 1));
+    assert_eq!(s.outcome_of(&waits), "queued");
+    s.say("c1", "it is me");
+    s.serve(&sid, "hello");
+    assert_eq!(paused(&s), None);
+    let (turn, inputs) = s.start(&sid);
+    assert!(inputs[0].text.contains("one call more"));
+    s.complete(&sid, &turn, "here");
+}
+
+/// A goal paused by the brake leaves what is heard answered, as an alert is;
+/// when that reaches its own bound the conversation says that too.
+#[test]
+fn what_is_heard_is_never_mute_under_another_pause() {
+    let mut s = sim(caps());
+    let sid = with_goal(&mut s);
+    continue_times(&mut s, &sid, LIMIT);
+    assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
+    let goal = paused(&s);
+    assert!(goal.is_some());
+    for _ in 0..LIMIT {
+        s.hear("c1", "a call");
+        s.serve(&sid, "here");
+    }
+    assert_eq!((paused(&s), notices(&s)), (goal, 1));
+    s.hear("c1", "one more");
+    s.advance(60_000);
+    assert!(s.take_prepare(&sid).is_none());
+    assert_eq!(notices(&s), 2);
+    assert!(paused(&s).unwrap().contains("microphone"));
+}

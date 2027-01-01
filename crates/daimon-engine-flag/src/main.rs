@@ -47,6 +47,7 @@
 //! daimon-engine-flag STORE stop KEY
 //! daimon-engine-flag STORE admit KEY old|new ENTRY human|return|control DEDUP PAYLOAD_JSON
 //! daimon-engine-flag STORE alert KEY DEDUP TEXT
+//! daimon-engine-flag STORE heard KEY DEDUP JSON
 //! daimon-engine-flag STORE say-in-app KEY HOME ID TEXT
 //! daimon-engine-flag STORE recover
 //! ```
@@ -70,12 +71,17 @@
 //! `alert` gives a conversation something to act on, as the alerts module's
 //! message: it waits in the journal of whichever engine owns it and begins a
 //! turn there. The same DEDUP is given once.
+//!
+//! `heard` gives it, by the same door, what a microphone heard that calls the
+//! daimon ([`daimon_engine_flag::heard`]): it is shown in the conversation as a
+//! message that comes in, and so is its answer.
 
 #![forbid(unsafe_code)]
 
 use std::path::Path;
 
 use daimon_engine_flag::acceptance::{self, Accepted};
+use daimon_engine_flag::heard;
 use daimon_engine_flag::{
     BotBudget, ConversationKey, Engine, FlagError, FlagStore, WriterEvidence,
 };
@@ -341,6 +347,17 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
             &json!({"module": "alerts", "kind": "alert", "dedup": arg(args, 2)?, "text": arg(args, 3)?}),
             t,
         )),
+        "heard" => {
+            let payload = heard::payload(arg(args, 2)?, arg(args, 3)?, t)?;
+            value(store.journal_for_owner(
+                &key()?,
+                daimon_engine_flag::EntryPoint::Alert,
+                daimon_engine_flag::IngressKind::Return,
+                arg(args, 2)?,
+                &payload,
+                t,
+            ))
+        }
         // Of a being with no Telegram, by who opens and starts its Topics:
         // one sentence of a conversation, which the Gateway shows in the app
         // conversation HOME once for each ID.

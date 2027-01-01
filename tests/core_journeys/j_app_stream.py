@@ -94,6 +94,11 @@ S28. what the being sends over Matrix (its signed echo, #1829): one row, whole
      and then could not be read, is kept however old it is and comes later.
 S29. words said on the way to a message of the app, the last of which are its
      answer: a name says so once, also after a restart.
+S30. what a microphone heard (#2189) comes in with its origin, in the app and in
+     Telegram, and opens one turn, answered once in the conversation; its author
+     is a module. The same id again, also after a restart, is nothing. Past the
+     limit of turns in a row the next one waits, the conversation says so, and
+     a person's message lets it go on.
 S26. (only with the earlier release's programs) a store where that column is:
      the earlier entry and the Gateway write and read on, the Gateway exports a
      topic, and this release goes on after them.
@@ -1168,6 +1173,60 @@ def sent_to_others():
         assert not stream() and 'Another 5' not in echoes(), (echoes(), health(x))
 
 
+def heard_aloud():
+    with Gateway() as g, rig(g, core={'automatic_limit': 2}) as x:
+        x.say('Hello [fixture:reply=Hi]')
+        wait('the first answer', lambda: x.texts('Hi'))
+        at = int(time.time() * 1000)
+
+        def hear(key, text, **more):
+            x.flag('heard', x.key, key, json.dumps({'text': text, 'place': 'kitchen', 'microphone': 'table', 'at': at, **more}))
+
+        def chat():
+            with x.bot.lock:
+                return [m['text'] for m in x.bot.sent]
+
+        def done(events, text):
+            ids = [e['doc']['input_id'] for e in events if e['kind'] == 'original' and e['text'].startswith(text)]
+            return len(ids) == 1 and any(e['doc'].get('published') and e['doc']['input_id'] == ids[0] for e in events)
+        first = 'Are you there? [fixture:reply=Here I am]'
+        for _ in range(2):
+            hear('mic:1', first, seems='Ana', sure=0.82)
+        events = g.until('the answer in the app', lambda m: done(m, 'Are you there?'))
+        [came] = [e for e in events if e['text'] == first]
+        doc = came['doc']
+        assert (came['source'], doc['role'], doc['channel'], doc['client']) == ('core_originals', 'peer', 'heard', {'surface': 'heard'}), came
+        assert doc['heard'] == {'place': 'kitchen', 'microphone': 'table', 'at': at, 'seems': 'Ana', 'sure': 0.82}, came
+        [answer] = [e for e in events if e['kind'] == 'reply' and 'Here I am' in e['text']]
+        assert answer['doc']['kind'] == 'answer' and 'asked_by' not in answer['doc'], answer
+        item = g.thread()[2]
+        assert (item['role'], item['receipt']) == ('user', 'done') and item['from'].startswith('Heard in kitchen (table)'), item
+        # In Telegram the same, and the answer after it.
+        shown = chat()
+        assert len(shown) == 3 and shown[1].startswith('Oído en kitchen (table) · ') and 'parece Ana (82 %)\n' + first in shown[1], shown
+        assert 'Here I am' in shown[2], shown
+        seen = x.observe()
+        [heard] = [o for o in seen['originals'] if o['text'] == first]
+        assert heard['author']['kind'] == 'module' and heard['answers'] == 1, heard
+        assert [t['originals'] for t in seen['turns']].count([heard['id']]) == 1 and len(seen['turns']) == 2, seen['turns']
+        kept(x)
+        x.restart()
+        hear('mic:1', first, seems='Ana', sure=0.82)
+        hear('mic:2', 'And now? [fixture:reply=Still here]')
+        g.until('the second answer', lambda m: done(m, 'And now?'))
+        assert len(x.observe()['turns']) == 3 and len(x.texts(first)) == 1, chat()
+        # The limit: one more waits, and that is said in the conversation.
+        hear('mic:3', 'Once more? [fixture:reply=Yes]')
+        reason = '2 turns on what a microphone heard'
+        wait('the notice', lambda: x.texts(reason))
+        g.until('the notice in the app', lambda m: [e['doc']['kind'] for e in m if e['kind'] == 'reply' and reason in e['text']] == ['notice'])
+        time.sleep(2)
+        assert len(x.observe()['turns']) == 3 and len(x.texts('Paused:')) == 1 and not x.texts('Yes\n'), chat()
+        x.say('It is me [fixture:reply=Good]')
+        g.until('the one that waited', lambda m: done(m, 'Once more?'))
+        assert len(x.observe()['turns']) == 5, x.observe()['turns']
+
+
 if __name__ == '__main__':
     assert OLD, 'usage: j_app_stream.py <daimon-entry> <daimon-reference-adapter> <telecodex (release)>'
     if len(sys.argv) > 4:
@@ -1202,4 +1261,5 @@ if __name__ == '__main__':
          ('S25 an answer cut in its row is read whole', cut_answer),
          ('S27 one asked in the app too, exactly, before the Gateway shows it', cut_answer_in_the_app),
          ('S28 what the being sends over Matrix is there once, whole', sent_to_others),
-         ('S29 the last words said to the app are its answer, once', named_in_its_place)])
+         ('S29 the last words said to the app are its answer, once', named_in_its_place),
+         ('S30 what a microphone heard comes in with its origin, and is answered once in the conversation', heard_aloud)])

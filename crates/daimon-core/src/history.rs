@@ -833,6 +833,8 @@ impl Fragment {
         let evidence = o.envelope.as_ref().and_then(|e| e.author);
         let mut who = if o.tribe_member() {
             "a member of the tribe (who is not recorded; not your paired human)".into()
+        } else if let Some(heard) = o.heard() {
+            format!("{} (no person's message)", heard.told())
         } else {
             written_by(&o.author, o.surface, human, evidence)
         };

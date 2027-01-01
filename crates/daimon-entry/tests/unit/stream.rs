@@ -1719,6 +1719,7 @@ fn an_answer_settled_by_hand_ends_as_the_person_said() {
             commission: None,
             again: None,
             project: None,
+            heard: None,
         }];
         let rows = rows(&obs, "-1001:8", "e", "100", Timestamp(20));
         let last = rows.last().map(|r| (r.key.clone(), r.doc.clone()));
@@ -1774,6 +1775,7 @@ fn asked(author: &str, surface: Surface, door: &str) -> daimon_core::observe::Or
         commission: None,
         again: None,
         project: None,
+        heard: None,
     }
 }
 
@@ -1799,6 +1801,7 @@ fn written(id: &str, author: Author, surface: Surface, text: &str) -> OriginalVi
         commission: None,
         again: None,
         project: None,
+        heard: None,
     }
 }
 
@@ -2055,4 +2058,31 @@ fn a_tribu_request_is_a_peers_with_its_phases_and_without_the_note() {
             (&json!("peer"), &json!(TRIBE_MEMBER), &json!("matrix"))
         );
     }
+}
+
+/// #2189: what a microphone heard is there as what comes in, with where it was
+/// heard; nothing says that the person wrote it. Any other module's is not.
+#[test]
+fn what_was_heard_comes_in_with_its_origin() {
+    let name = "heard, on somebody else's words".into();
+    let by = Author::Module { name };
+    let mut o = written("o-e0000000001", by, Surface::Internal, "Are you there?");
+    let mut obs = observed(Vec::new());
+    obs.originals = vec![o.clone()];
+    let seen = |obs: &Observation| rows(obs, "-1001:8", "e", "100", Timestamp(20));
+    assert!(seen(&obs).is_empty());
+    let heard = json!({"place": "kitchen", "microphone": "table", "at": 1_798_000_000_000_u64,
+        "seems": "Ana", "sure": 0.82});
+    o.heard = Some(ok(serde_json::from_value(heard.clone())));
+    o.kind = daimon_core::model::InputKind::VoiceTranscript;
+    obs.originals = vec![o];
+    let rows = seen(&obs);
+    assert_eq!(rows[0].text.as_deref(), Some("Are you there?"));
+    assert_eq!(
+        rows[0].doc,
+        json!({"channel": "heard", "role": "peer", "client": {"surface": "heard"}, "heard": heard,
+            "input_id": "o-e0000000001", "update_id": null, "conversation": "-1001:8",
+            "engine": "new", "voice": true})
+    );
+    assert_eq!(rows[1].key, "o-e0000000001:queued:-");
 }

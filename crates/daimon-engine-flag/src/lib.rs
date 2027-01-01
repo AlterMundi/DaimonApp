@@ -33,6 +33,7 @@ mod bot;
 mod commands;
 mod gateway;
 mod handover;
+pub mod heard;
 mod holds;
 mod intent;
 mod journal;

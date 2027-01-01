@@ -314,3 +314,62 @@ fn a_sentence_for_the_app_is_handed_to_the_gateway_once() {
     assert_eq!(one["destination"], "100:1");
     assert_eq!(one["text"], "It could not open.");
 }
+
+/// What a microphone heard waits for whichever engine owns the conversation,
+/// as an alert does, once for its id, and nothing out of bounds does (#2189).
+#[test]
+fn what_was_heard_is_journaled_once_and_within_bounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("flag.sqlite");
+    drop(FlagStore::open(&path).unwrap());
+    let given = |more: serde_json::Value| {
+        let mut all = json!({"text": "Are you there?", "place": "kitchen", "microphone": "table",
+            "at": 1_798_000_000_000_u64});
+        for (k, v) in more.as_object().unwrap() {
+            all[k] = v.clone();
+        }
+        all
+    };
+    let heard = |id: &str, given: &serde_json::Value| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_daimon-engine-flag"))
+            .arg(&path)
+            .args(["heard", "100:9", id, &given.to_string()])
+            .status()
+            .unwrap()
+            .success()
+    };
+    let whole = given(json!({"at": 1_767_225_600_000_u64, "seems": "Ana", "sure": 0.82}));
+    assert!(heard("mic:1", &whole) && heard("mic:1", &whole));
+    for wrong in [
+        json!({"text": " "}),
+        json!({"text": "x".repeat(4_001)}),
+        json!({"place": ""}),
+        json!({"microphone": "one\ntwo"}),
+        json!({"seems": "x".repeat(81)}),
+        json!({"at": 1_767_225_600}),
+        json!({"at": 9_999_999_999_999_u64}),
+        json!({"at": "now"}),
+        json!({"sure": 0.5}),
+        json!({"seems": "Ana", "sure": 1.1}),
+        json!({"author": "100"}),
+    ] {
+        let mut given = given(json!({"at": 1_767_225_600_000_u64}));
+        for (k, v) in wrong.as_object().unwrap() {
+            given[k] = v.clone();
+        }
+        assert!(!heard("mic:2", &given), "{wrong}");
+    }
+    let store = FlagStore::open(&path).unwrap();
+    let journal = store.journal(&ConversationKey::new("100:9")).unwrap();
+    assert_eq!(journal.len(), 1);
+    assert_eq!(
+        (journal[0].entry, journal[0].kind),
+        (EntryPoint::Alert, IngressKind::Return)
+    );
+    assert_eq!(
+        journal[0].payload,
+        json!({"module": "heard", "kind": "heard", "dedup": "mic:1", "text": "Are you there?",
+            "heard": {"place": "kitchen", "microphone": "table", "at": 1_767_225_600_000_u64,
+                "seems": "Ana", "sure": 0.82}})
+    );
+}

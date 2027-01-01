@@ -129,6 +129,16 @@ if(require.main===module)(async()=>{
     k.add('b','reply','audit_log','9','A round in the general',{kind:'original_notice',notice:true,asked_by:{kind:'heartbeat'}});
     assert.deepEqual(topicThread(k.events).map(item=>[item.text,item.spoken===true]),[['For you',true],['Its round',false],['A round in the general',false]]);
   }
+  // 0d. What a microphone heard comes in, from where it was heard: nobody's own.
+  {
+    const k=journal(),heard={place:'kitchen',microphone:'table',at:1798000000000};
+    const hear=(id,more)=>k.add('b','original','core_originals',id,'Are you there?',{channel:'heard',role:'peer',input_id:id,client:{surface:'heard'},heard:{...heard,...more}});
+    hear('o-1',{seems:'Ana',sure:0.82});hear('o-2');
+    k.add('b','status','core_originals','o-1:answered',null,{input_id:'o-1',phase:'answered',published:true});
+    const time=new Date(heard.at).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});
+    assert.deepEqual(topicThread(k.events).map(item=>[item.role,item.from,item.client,item.receipt]),[
+      ['user',`Heard in kitchen (table) · ${time} · seems Ana (82%)`,undefined,'done'],['user',`Heard in kitchen (table) · ${time}`,undefined,'received']]);
+  }
   // 1. Order: interleaved topics and integrator items, a steer recorded after
   // its turn's reply, console replies, an unconfirmed original answered in the
   // console, an authored goal round, an original carried as late context and

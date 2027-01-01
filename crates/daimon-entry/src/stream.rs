@@ -30,6 +30,10 @@
 //!   stream says what reached the core (#1787). A Tribu request is a peer's original with
 //!   its phases, since it is answered in the topic. What another body asks
 //!   (`/we`) is a request: it is shown where the person wrote it.
+//! - **What a microphone heard is a message that comes in.** It is the one
+//!   original of a module that the person sees: with role `peer`, since nobody
+//!   authenticated who spoke, where it was heard in `heard`, and its phases, as
+//!   its answer is in the conversation.
 //! - **What the being sent over Matrix is there as such.** The echo of each
 //!   message to the tribe, to another being or to its other bodies
 //!   (`matrix_publication`, #1829) is one row, whole once its parts are committed, under the send it echoes: a
@@ -594,7 +598,7 @@ pub(crate) fn rows(
             .flatten();
         if asked.is_some() {
             of_app.extend(o.attempts.iter().map(|a| &a.turn));
-        } else if !posted {
+        } else if !posted && o.heard.is_none() {
             continue;
         }
         let at = o.receipts.reception.0;
@@ -615,6 +619,11 @@ pub(crate) fn rows(
         if tribe {
             (doc["channel"], doc["role"]) = ("matrix".into(), "peer".into());
             doc["author"] = TRIBE_MEMBER.into();
+        }
+        if let Some(heard) = &o.heard {
+            (doc["channel"], doc["role"]) = ("heard".into(), "peer".into());
+            doc["client"] = json!({"surface": "heard"});
+            doc["heard"] = json!(heard);
         }
         // What the app calls it is in every row of it.
         let of = |mut doc: Value| {

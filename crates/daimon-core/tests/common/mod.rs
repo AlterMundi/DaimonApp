@@ -534,6 +534,38 @@ impl Sim {
         r.original
     }
 
+    /// What a microphone heard, as the entry receives it (#2189).
+    pub fn hear(&mut self, conv: &str, text: &str) -> OriginalId {
+        self.seq += 1;
+        let t = self.t();
+        let heard = serde_json::json!({"chat_type": null, "raw": null, "heard": {"place": "kitchen",
+            "microphone": "table", "at": 1_798_000_000_000_u64, "seems": "Ana", "sure": 0.82}});
+        let received = self.core.receive(
+            t,
+            Incoming {
+                conversation: c(conv),
+                author: Author::Module {
+                    name: "heard, on somebody else's words".into(),
+                },
+                surface: Surface::Internal,
+                kind: InputKind::VoiceTranscript,
+                text: text.into(),
+                attachments: Vec::new(),
+                return_address: ReturnAddress {
+                    surface: Surface::Telegram,
+                    conversation: format!("{conv}@Telegram"),
+                    message: None,
+                },
+                audience: Audience::Everyone,
+                dedup: Some(format!("h{}", self.seq)),
+                envelope: Some(serde_json::from_value(heard).unwrap()),
+                wake: daimon_core::model::WakeClass::Routine,
+            },
+        );
+        self.drain();
+        received.unwrap().original
+    }
+
     /// A session request of another engine's conversation `100:7`, as the
     /// entries receive it: obligation `r1`, instruction `i1`.
     pub fn session_request(&mut self, conv: &str, text: &str) -> OriginalId {
