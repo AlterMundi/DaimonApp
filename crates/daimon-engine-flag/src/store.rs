@@ -919,6 +919,7 @@ impl FlagStore {
         tx.execute_batch(crate::commands::COMMANDS)?;
         tx.execute_batch(crate::pauses::PAUSES)?;
         tx.execute_batch(crate::holds::HOLDS)?;
+        tx.execute_batch(crate::away::PUT_AWAY)?;
         for (column, definition) in crate::gateway::GATEWAY_COLUMNS {
             let sql =
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('gateway_answers') WHERE name = ?1)";
@@ -1984,6 +1985,16 @@ impl FlagStore {
             &self.conn,
             &format!("SELECT {ENTRY_COLUMNS} FROM journal WHERE conversation = ?1 ORDER BY seq"),
             &[&key.as_str()],
+        )
+    }
+
+    /// The items of every conversation that came with this identity
+    /// (observation). One that was applied long ago is not there any more.
+    pub fn journaled(&self, dedup: &str) -> Result<Vec<JournalEntry>, FlagError> {
+        entries(
+            &self.conn,
+            &format!("SELECT {ENTRY_COLUMNS} FROM journal WHERE dedup = ?1 ORDER BY seq"),
+            &[&dedup],
         )
     }
 

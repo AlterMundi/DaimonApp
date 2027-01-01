@@ -569,6 +569,42 @@ def trials():
         assert told() == (2, 1), told()
 
 
+def told_by_a_module():
+    with Rig(door=lambda root: str(root / 'entry.sock')) as x:
+        x.say('Hello')
+        wait('the answer', lambda: x.texts('Hello'))
+
+        def state(dedup, verb='notice-state', *text):
+            return x.flag(verb, x.key, dedup, *text)['state']
+
+        def delivered(dedup, text):
+            wait('it is told', lambda: state(dedup) == 'delivered', 30)
+            assert len(x.texts(text)) == 1, x.texts(text)
+
+        before = len(x.observe()['turns'])
+        assert state('alert:0') == 'none'
+        state('alert:1', 'notice', 'The disk is full')
+        delivered('alert:1', 'The disk is full')
+        assert state('alert:1', 'notice', 'The disk is full') == 'delivered'
+        assert state('alert:1', 'notice-withdraw') == 'delivered', 'taken back after it was told'
+
+        x.entry.kill()
+        x.entry.wait(10)
+        assert state('alert:2', 'notice', 'Nobody took this') == 'written'
+        assert state('alert:3', 'notice', 'This one waits') == 'written'
+        assert state('alert:2', 'notice-withdraw') == 'withdrawn'
+        x.start()
+        delivered('alert:3', 'This one waits')
+        x.restart()
+        x.say('Still there?')
+        wait('the answer', lambda: x.texts('Still there?'))
+        assert state('alert:2') == 'withdrawn' and not x.texts('Nobody took this')
+        assert state('alert:2', 'notice', 'Nobody took this') == 'withdrawn', 'given again after it was taken back'
+        delivered('alert:1', 'The disk is full')
+        delivered('alert:3', 'This one waits')
+        assert len(x.observe()['turns']) == before + 1, 'a notice began a turn'
+
+
 if __name__ == '__main__':
     run([('A1 a failure streak opens and resolves one incident; the general is told each stage', streak),
          ('A2 a refused open is offered again unchanged; no resolution before it; restarts open nothing', refused_then_accepted),
@@ -583,4 +619,5 @@ if __name__ == '__main__':
          ('A10 a session that does not open is one incident, told to the general, until one opens', session_does_not_open),
          ('A12 an alert that an earlier entry does not know never blocks the way back to it', way_back),
          ('A13 a streak of failed turns holds the automatic rounds, tells the person once, and their message lets go', failure_circuit),
-         ('A14 held for failed turns, it tries one thing now and then and goes on by itself; never under a Stop', trials)])
+         ('A14 held for failed turns, it tries one thing now and then and goes on by itself; never under a Stop', trials),
+         ('A15 what a module tells the person is told once by the entry, or taken back and never told by it', told_by_a_module)])

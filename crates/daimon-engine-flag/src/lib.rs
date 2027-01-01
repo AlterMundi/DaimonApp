@@ -29,6 +29,7 @@
 #![deny(missing_docs)]
 
 pub mod acceptance;
+mod away;
 mod bot;
 mod commands;
 mod gateway;
@@ -38,6 +39,7 @@ mod holds;
 mod intent;
 mod journal;
 mod local_topics;
+pub mod notice;
 mod obligation;
 mod outbox;
 mod pauses;
@@ -51,6 +53,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+pub use away::PutAway;
 pub use bot::BotBudget;
 pub use commands::{COMMAND_WAIT_MS, ClosedCommand, CommandAdmission};
 pub use gateway::{

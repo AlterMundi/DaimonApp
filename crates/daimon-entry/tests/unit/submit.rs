@@ -1,0 +1,182 @@
+use std::sync::Mutex;
+
+use daimon_core::model::{AuthorEvidence, InputKind};
+use daimon_engine_flag::{Engine, FlagStore};
+
+use super::*;
+use crate::ingress::{self, Item};
+
+const ID: &str = "3b1f0c2e-0000-4000-8000-000000000001";
+
+struct Here {
+    _dir: tempfile::TempDir,
+    config: Config,
+    flag: Flag,
+}
+
+fn here() -> Here {
+    let dir = tempfile::tempdir().unwrap();
+    let config: Config = serde_json::from_value(json!({
+        "dir": dir.path(), "adapter": {"program": "a", "profile": "p"},
+        "conversation": {"id": "100:8", "name": "A", "harness": "h"},
+        "flag_store": dir.path().join("flag.sqlite"), "telegram": "http://127.0.0.1:1/bot",
+        "status": "127.0.0.1:0", "ready_file": dir.path().join("ready"),
+        "human": "100", "being": "b", "embodiment": "e",
+    }))
+    .unwrap();
+    let mut store = FlagStore::open(&config.flag_store).unwrap();
+    let key = ConversationKey::new("100:8");
+    store.assign(&key, Engine::New, 1).unwrap();
+    Here {
+        _dir: dir,
+        config,
+        flag: Flag(Mutex::new(store)),
+    }
+}
+
+fn said(more: &Value) -> Submission {
+    let mut it = json!({"to": "100:8", "id": ID, "person": "100", "text": "Hello",
+        "client": {"surface": "daimonapp", "device": "phone"}, "grant": "g1",
+        "given_ago_ms": 1000});
+    for (k, v) in more.as_object().into_iter().flatten() {
+        it[k] = v.clone();
+    }
+    serde_json::from_value(it).unwrap()
+}
+
+impl Here {
+    fn gives(&self, more: &Value) -> Result<Value, String> {
+        self.takes(more, false)
+    }
+
+    fn takes(&self, more: &Value, general: bool) -> Result<Value, String> {
+        let door = json!({"unit": "door.service"});
+        keep(&self.config, &self.flag, &said(more), general, &door)
+    }
+
+    fn journal(&self) -> Vec<daimon_engine_flag::JournalEntry> {
+        let key = ConversationKey::new("100:8");
+        self.flag.with(|s| s.journal(&key)).unwrap().unwrap()
+    }
+}
+
+#[test]
+fn what_the_person_wrote_is_one_original_of_theirs_that_says_how_it_came() {
+    let here = here();
+    let done = json!({ "submitted": ID });
+    assert_eq!(here.gives(&json!({})), Ok(done.clone()));
+    // the same again, later and from another device, is the same one
+    let again = json!({"grant": "g2", "given_ago_ms": 90_000, "client": null});
+    assert_eq!(here.gives(&again), Ok(done));
+    // another one under its identity is not
+    let other = here.gives(&json!({"text": "Bye"}));
+    assert_eq!(other, Err("another one has this identity".into()));
+    let all = here.journal();
+    assert_eq!(all.len(), 1);
+
+    let Item::Original(it) = ingress::item(&here.config, &all[0]) else {
+        panic!("{:?}", all[0].payload)
+    };
+    assert!(matches!(&it.author, daimon_core::model::Author::Human { id } if id.0 == "100"));
+    assert_eq!((it.text.as_str(), it.kind), ("Hello", InputKind::Text));
+    assert_eq!(it.dedup.as_deref(), Some(format!("web:{ID}").as_str()));
+    assert!(asked_here(&it.return_address));
+    // the app shows what is answered there, in the conversation itself and in any
+    assert!(it.return_address.shows("100:8") && it.return_address.shows("100:9"));
+    let envelope = it.envelope.unwrap();
+    assert_eq!(envelope.author, Some(AuthorEvidence::Carried));
+    assert_eq!(envelope.raw["grant"], "g1");
+    assert_eq!(envelope.raw["channel"], "app");
+    assert_eq!(envelope.raw["received_by"], "100:8");
+    assert_eq!(envelope.raw["door"]["unit"], "door.service");
+    assert_eq!(envelope.client.unwrap().surface, "daimonapp");
+}
+
+#[test]
+fn what_is_not_the_persons_or_is_not_whole_is_not_taken() {
+    let here = here();
+    let long = "a".repeat(WORDS + 1);
+    for more in [
+        json!({"to": "100:9"}),
+        json!({"person": "101"}),
+        json!({"id": "x"}),
+        json!({"grant": ""}),
+        json!({"text": "  "}),
+        json!({"text": long}),
+        json!({"files": [{"name": "a", "media_type": "b", "sha256": "../x"}]}),
+    ] {
+        assert!(here.gives(&more).is_err(), "{more}");
+    }
+    assert_eq!(here.journal(), []);
+    // and who says more than the door does, or less, is not read
+    for it in [json!({"to": "100:8", "author": "100"}), json!(1), json!({})] {
+        assert!(Submission::deserialize(&it).is_err(), "{it}");
+    }
+}
+
+#[test]
+fn an_order_that_waited_is_not_given_and_one_that_was_taken_is_said_again() {
+    let here = here();
+    let late = |id: &str, text: &str, ago: u64| {
+        let id = format!("3b1f0c2e-0000-4000-8000-00000000000{id}");
+        here.gives(&json!({"id": id, "text": text, "given_ago_ms": ago}))
+    };
+    assert!(late("1", "/stop", ORDERS + 1).is_err());
+    assert!(late("2", "/stop", 0).is_ok());
+    assert!(late("2", "/stop", ORDERS + 1).is_ok());
+    // words are words whenever they come
+    assert!(late("3", "stop it", ORDERS + 1).is_ok());
+    let all = here.journal();
+    let stops: Vec<_> = all
+        .iter()
+        .map(daimon_engine_flag::JournalEntry::is_stop)
+        .collect();
+    assert_eq!(stops, [true, false]);
+}
+
+/// Who asks is a process, and only the main one of the unit is the door.
+#[test]
+fn only_the_main_process_of_the_unit_is_the_door() {
+    let (_one, two) = UnixStream::pair().unwrap();
+    let peer = Peer::of(&two).unwrap();
+    let me = std::process::id();
+    assert_eq!(peer.pid(), Some(me));
+    assert_eq!(peer.is(Some(me)), Ok(()));
+    for main in [None, Some(0), Some(me + 1)] {
+        assert!(peer.is(main).is_err(), "{main:?}");
+    }
+    // a conversation with no door takes nothing, nor one that says it wrong
+    let here = here();
+    let asks = || take(&here.config, &here.flag, &said(&json!({})), &peer);
+    let none = Err("this conversation has no door for apps".into());
+    assert_eq!(asks(), none);
+    let file = here.config.dir.join(GIVEN);
+    std::fs::write(&file, "{}").unwrap();
+    assert!(asks().is_err());
+    // nor from a unit that is not there
+    std::fs::write(&file, r#"{"unit": "none-at-all-of-this.service"}"#).unwrap();
+    assert!(asks().is_err());
+    assert_eq!(here.journal(), []);
+}
+
+/// What is for one that sleeps goes to its own journal, by the general one.
+#[test]
+fn the_general_one_writes_in_the_journal_of_one_that_sleeps_and_keeps_nothing() {
+    let here = here();
+    let other = ConversationKey::new("100:9");
+    let more = json!({"to": "100:9"});
+    assert!(here.takes(&more, false).is_err(), "only the general one");
+    for no in ["101:9", "100:x", "100"] {
+        assert!(here.takes(&json!({ "to": no }), true).is_err(), "{no}");
+    }
+    let stays = |keys: &[String]| here.flag.with(|s| s.say_stays(keys)).unwrap().unwrap();
+    stays(&["100:9".into()]);
+    assert!(here.takes(&more, true).is_err(), "it is not opened");
+    stays(&[]);
+    assert_eq!(here.takes(&more, true), Ok(json!({ "submitted": ID })));
+    assert_eq!(here.journal(), []);
+    let its = here.flag.with(|s| s.journal(&other)).unwrap().unwrap();
+    assert_eq!(its.len(), 1);
+    assert_eq!(its[0].payload[DOOR]["received_by"], "100:8");
+    assert_eq!(its[0].payload["return"]["conversation"], "app");
+}

@@ -268,7 +268,12 @@ pub fn receipt(
     )
 }
 
-fn ask(door: &Path, key: &ConversationKey, said: &Value, wait_ms: u64) -> Result<Value, String> {
+pub(crate) fn ask(
+    door: &Path,
+    key: &ConversationKey,
+    said: &Value,
+    wait_ms: u64,
+) -> Result<Value, String> {
     let wait = Duration::from_millis(wait_ms) + Duration::from_secs(5);
     let answer = say_at(door, said, wait).map_err(|e| format!("{key} is not served now: {e}"))?;
     match answer["refused"].as_str() {

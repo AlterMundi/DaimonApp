@@ -30,6 +30,7 @@ use serde_json::Value;
 use crate::commands::{self, Choose};
 use crate::door::SessionRequest;
 use crate::media::{self, Brought, Media};
+use crate::notice;
 use crate::pending::Ask;
 use crate::settings::Settings;
 use crate::{
@@ -113,6 +114,8 @@ pub(crate) enum Item {
     Reply(Box<Incoming>, String),
     /// A notice to this address, once; nothing else changes.
     Tell(ReturnAddress, String),
+    /// What a module tells the person, under its DEDUP (notice.rs).
+    Notice { dedup: String, text: String },
     /// The person's interruption of the turn that ran when they asked (at
     /// this instant, ms): that turn alone, applied once (`SabioAstra` r6
     /// #1797-2).
@@ -546,6 +549,12 @@ fn apply(
             core.apply_once(now, &key, |core, now| core.notify(now, address, text))
                 .map(|_| ())
         }),
+        Item::Notice { dedup, text } => {
+            let home = home(config, None);
+            call(handle, move |core, now| {
+                notice::tell(core, now, &conv, &home, &dedup, &text)
+            })
+        }
         Item::Renew {
             author,
             reason,
@@ -1625,6 +1634,7 @@ fn app_author(config: &Config, p: &Value) -> (Author, AuthorEvidence) {
 fn evidenced(mut incoming: Incoming, evidence: AuthorEvidence, p: &Value) -> Incoming {
     let mut envelope = daimon_core::model::SurfaceEnvelope::author(evidence);
     envelope.client = daimon_core::model::ClientSurface::reported(&p["client"]);
+    envelope.raw = p[crate::submit::DOOR].clone();
     incoming.envelope = Some(envelope);
     incoming
 }
@@ -1901,6 +1911,13 @@ fn returned(config: &Config, entry: EntryPoint, p: &Value, dedup: &str) -> Item 
         }
         if p["module"] == HEARD && entry == EntryPoint::Alert {
             return heard(config, p, text, dedup);
+        }
+        if p["module"] == "alerts"
+            && p["kind"] == daimon_engine_flag::notice::KIND
+            && entry == EntryPoint::Alert
+        {
+            let text = text.into();
+            return Item::Notice { dedup, text };
         }
         let module = match (p["module"].as_str(), entry) {
             (Some("alerts"), _) => "alerts",

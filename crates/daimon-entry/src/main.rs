@@ -65,6 +65,7 @@ mod ledger;
 mod maintenance;
 mod media;
 mod moved;
+mod notice;
 mod operator;
 mod order;
 mod pause;
@@ -78,6 +79,7 @@ mod settings;
 mod status;
 mod stream;
 mod stream_point;
+mod submit;
 mod switch;
 mod telegram;
 mod units;
@@ -1541,7 +1543,8 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
     })
     .transpose()?;
     if let Some(app) = app.clone() {
-        let writer = app_writer(&config)?.followed(&config.conversation.id);
+        let core = config.dir.join("core.sqlite");
+        let writer = app_writer(&config)?.followed(&config.conversation, core, &config.status);
         // Before the socket serves: nothing is published that it does not see.
         let echoes = (publisher.as_ref())
             .map(|(publisher, _)| publication::Echoes::of(publisher))
