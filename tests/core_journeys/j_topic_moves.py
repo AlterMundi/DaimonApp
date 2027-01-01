@@ -2561,7 +2561,7 @@ def v52():
         held, go, answers = threading.Event(), threading.Event(), x.j.handle_extra_rpc
 
         def extra(m, send):  # the session of whoever asked is slow to come back
-            if m.get('method') == 'thread/resume' and m['params'].get('threadId') == 'native-topic-7' and not go.is_set():
+            if m.get('method') == 'thread/resume' and m['params'].get('threadId') == x.j.fixture_native_thread_id(7) and not go.is_set():
                 held.set()
                 go.wait(60)
                 return True

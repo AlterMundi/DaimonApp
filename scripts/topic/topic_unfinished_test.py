@@ -140,6 +140,59 @@ class Case(unittest.TestCase):
         self.wrote(store / f'{SESSION}.db', 300)
         self.assertEqual(self.asked('antigravity', SESSION, main), '99')
 
+    def muse(self, *records, age=300, busy=None, named=SESSION, held=True):
+        """An entry with the adapter of a Muse session below it and, below that, Muse, which holds the log of the session it runs."""
+        at = pathlib.Path(tempfile.mkdtemp(dir=self.root))
+        state, program, log = at / 'core/adapter', at / 'daimon-acp-adapter', at / 'muse/sessions/2026/12/31' / named / 'session.jsonl'
+        state.mkdir(parents=True)
+        log.parent.mkdir(parents=True)
+        (state / f'adapter-{SESSION}.json').write_text(json.dumps({'busy': busy, 'turns': []}))
+        if named != SESSION:
+            (state / f'muse-session-{SESSION}.json').write_text(json.dumps({'session': named, 'before': SESSION, 'unused': False}))
+        log.write_text(''.join(json.dumps(r) + '\n' for r in records))
+        os.utime(log, (time.time() - age,) * 2)
+        wait = at / 'wait.py'
+        wait.write_text('import sys, time; held = [open(p) for p in sys.argv[1:] if p.endswith("session.jsonl")]; print(flush=True); time.sleep(60)')
+        run = ('import subprocess, sys; own = subprocess.Popen(sys.argv[2:], executable=sys.executable, stdout=subprocess.PIPE); own.stdout.readline();'
+               ' print(flush=True); sys.stdin.read(); own.kill()')
+        process = subprocess.Popen([sys.executable, '-I', '-c', run, at / 'entry.json', program, wait, '--harness', 'muse', '--state-dir', state, *[log] * held],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.addCleanup(process.communicate)
+        process.stdout.readline()
+        return process.pid
+
+    def test_what_a_muse_session_has_open_is_counted_also_after_its_turn(self):
+        """The records are those of a real session (Muse 1.5.5) that left a command in the background: its run ended, then the command, then the run that took its result."""
+        def run(name, kind):
+            return {'payload_type': 'runtime.session', 'payload': {'kind': 'run', 'run_id': name, 'event': {'kind': kind}}}
+
+        def task(name, kind, stream='runtime.session'):
+            return {'payload_type': stream, 'payload': {'kind': 'task', 'run_id': 'r1', 'event': {'kind': kind, 'task_id': name}}}
+
+        def together(*records):
+            return {'children': [{'record_json': json.dumps(r)} for r in records]}
+        begun = {'payload_type': 'session.started', 'payload': {'kind': 'session_started', 'background_tasks': []}}
+        servers = [task('mcp', 'proposed', 'runtime.session.task'), task('mcp', 'completed', 'runtime.session.task')]
+        source = {'source': 'background_task_terminal', 'task_id': 'command'}
+        queued = {'payload_type': 'runtime.session', 'payload': {'kind': 'run', 'run_id': 'r1', 'event': {'kind': 'inbox_item_queued', 'source': source, 'summary': 'done'}}}
+        drained = {'payload_type': 'runtime.session', 'payload': {'kind': 'run', 'run_id': 'r2', 'event': {'kind': 'inbox_item_drained', 'item_id': 'i', 'delivery_snapshot': {'source': source}}}}
+        turn = [begun, *servers, run('r1', 'started'), together(task('command', 'proposed'), task('command', 'started'))]
+        for count, why, records in (('0', 'no turn yet', [begun, *servers]), ('2', 'a turn and its command', turn),
+                                    ('1', 'the command goes on after the turn', [*turn, run('r1', 'terminal')]),
+                                    ('1', 'its result is not told', [*turn, run('r1', 'terminal'), queued, task('command', 'completed')]),
+                                    ('0', 'told', [*turn, run('r1', 'terminal'), queued, task('command', 'completed'), run('r2', 'started'), drained, run('r2', 'terminal')]),
+                                    ('0', 'its process ended, and it with it', [*turn, run('r1', 'terminal'), begun]),
+                                    ('1', 'a result outlives the process', [*turn, run('r1', 'terminal'), queued, begun])):
+            for said in ('failed', 'cancelled', 'rejected', 'completed'):
+                text = json.loads(json.dumps(records).replace('"completed"', f'"{said}"'))
+                self.assertEqual(self.asked('muse', SESSION, self.muse(*text)), count, (why, said))
+        self.assertEqual(self.asked('muse', SESSION, self.muse(begun, age=5)), '1', 'it writes now')
+        self.assertEqual(self.asked('muse', SESSION, self.muse(begun, busy='t1')), '1', 'the turn of its adapter')
+        self.assertEqual(self.asked('muse', SESSION, self.muse(*turn, named='22222222-2222-3333-4444-555555555555')), '2', 'the session that goes on from it')
+        self.assertEqual(self.asked('muse', SESSION, self.muse({'payload_type': 'another'})), '99', 'a log of another shape')
+        self.assertEqual(self.asked('muse', SESSION, self.muse(begun, held=False)), '99', 'nobody holds its log')
+        self.assertEqual(self.asked('muse', SESSION, os.getpid()), '99', 'no adapter')
+
     def kept(self, state, harness):
         """The store of a Topic, which says its harness and its session, also with its entry frozen."""
         (state / 'core').mkdir()
@@ -170,8 +223,8 @@ class Case(unittest.TestCase):
             done = subprocess.run(['bash', releases / 'core-one/scripts/topic/deploy-topic.sh', '--close', 't60'], env={**env, **more}, capture_output=True, text=True, timeout=60)
             self.assertEqual(done.stdout.split()[-1:], [f'unfinished={count}'], done.stdout + done.stderr)
 
-    def test_the_processes_of_an_idle_antigravity_are_no_work(self):
-        """Its relay and localharness stay up while nothing runs; what a command of the model runs is work."""
+    def test_the_processes_of_an_idle_harness_are_no_work(self):
+        """The relay of Antigravity and its localharness, and Muse, stay up while nothing runs; what a command of the model runs is work."""
         tools, state = self.root / 'tools', self.home / '.local/state/daimon-t60'
         for d in (tools, state):
             d.mkdir(parents=True)
@@ -188,7 +241,9 @@ print(*[p.pid for p in own], flush=True); sys.stdin.read(); [p.kill() for p in o
         harness = (['/y/google/antigravity/bin/localharness'], shutil.which('cat'))
         command = (['sleep', '60'], shutil.which('sleep'))
         env = {**os.environ, 'HOME': str(self.home), 'PATH': f'{tools}:{os.environ["PATH"]}', 'BUSY_ONLY': '1', 'DAIMON_TOPIC_UNFINISHED': str(self.root / 'other.py')}
-        for children, processes, native in (([relay, harness], 0, 0), ([relay, harness, command], 1, 1)):
+        # What the entry tracks of Muse is the supervisor that its adapter runs it under.
+        muse = (['/proc/self/exe --supervise /y/muse serve -c mcpServers.daimon={}', str(wait)], sys.executable)
+        for children, processes, native in (([relay, harness], 0, 0), ([relay, harness, command], 1, 1), ([muse], 0, 0), ([muse, command, command], 1, 2)):
             entry = subprocess.Popen([sys.executable, '-I', '-c', run, '/x/bin/daimon-entry', repr(children)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
             self.addCleanup(entry.communicate)
             pids = [int(p) for p in entry.stdout.readline().split()]
@@ -199,6 +254,23 @@ print(*[p.pid for p in own], flush=True); sys.stdin.read(); [p.kill() for p in o
                 (tools / name).chmod(0o755)
             done = subprocess.run(['bash', HERE / 'deploy-topic.sh', '--close', 't60'], env=env, capture_output=True, text=True, timeout=60)
             self.assertEqual(done.stdout.split(), ['turns+deliveries=0', f'processes={processes}', f'native={native}', 'unfinished=0'], done.stderr)
+
+    def test_a_close_says_of_a_harness_with_no_rule_that_it_never_closes_by_itself(self):
+        tools, state = self.root / 'tools', self.home / '.local/state/daimon-t60'
+        for d in (tools, state):
+            d.mkdir(parents=True)
+        (state / 'entry.json').write_text(json.dumps({'status': '127.0.0.1:1', 'conversation': {'id': '100:60'}}))
+        # Its unit has no process, so nothing can be read of what it does: busy. Neither is ever stopped.
+        for name, does in (('curl', 'echo {}'), ('systemd-run', 'exit 1'), ('systemctl', 'case "$*" in *--value*) echo 0;; *) echo ActiveState=inactive;; esac')):
+            (tools / name).write_text(f'#!/bin/sh\n{does}\n')
+            (tools / name).chmod(0o755)
+        env = {k: v for k, v in os.environ.items() if k != 'DAIMON_TOPIC_UNFINISHED'}
+        env.update(HOME=str(self.home), PATH=f'{tools}:{os.environ["PATH"]}', DAIMON_CORE_RELEASES=str(self.root), XDG_RUNTIME_DIR=str(self.root))
+        for harness, code, said in (('another', 6, "no rule for the harness 'another'"), ('muse', 3, 'it is not idle')):
+            shutil.rmtree(state / 'core', ignore_errors=True)
+            self.kept(state, harness)
+            done = subprocess.run(['bash', HERE / 'deploy-topic.sh', '--close', 't60'], env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual((done.returncode, said in done.stdout), (code, True), done.stdout + done.stderr)
 
 
 if __name__ == '__main__':
