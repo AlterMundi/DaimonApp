@@ -256,16 +256,16 @@ fn chosen<'a, 't>(
     let id = if let Some(number) = number {
         Some(format!("{chat}:{number}"))
     } else {
-            let unknown = |e: &dyn std::fmt::Display| {
-                eprintln!("daimon-reception: what is called {name}: {e}");
-                Not::Given("it cannot be known now which conversation that is".into())
-            };
-            if !store.exists() {
-                return Err(unknown(&"there is no store"));
-            }
-            let named = FlagStore::read_only(store).and_then(|s| s.conversation_named(name));
-            let named = named.map_err(|e| unknown(&e))?;
-            named.map(|(key, _)| key.as_str().to_owned())
+        let unknown = |e: &dyn std::fmt::Display| {
+            eprintln!("daimon-reception: what is called {name}: {e}");
+            Not::Given("it cannot be known now which conversation that is".into())
+        };
+        if !store.exists() {
+            return Err(unknown(&"there is no store"));
+        }
+        let named = FlagStore::read_only(store).and_then(|s| s.conversation_named(name));
+        let named = named.map_err(|e| unknown(&e))?;
+        named.map(|(key, _)| key.as_str().to_owned())
     };
     let plain = |name: &str| name.trim_start_matches('#').to_lowercase();
     let its = |c: &&Conversation| match &id {

@@ -6,8 +6,10 @@
 //!   that the earlier one does not read, and it is put back as it was before this
 //!   release serves again ([`FlagStore::put_back`]);
 //! - in the same writes the store says what the release that serves reads, and a
-//!   producer that asks ([`reads`]) in its own write gives nothing to one that does
-//!   not know it: the programs may be newer than the entry.
+//!   producer that asks ([`knows`]) in its own write gives nothing to one that does
+//!   not know it: the programs may be newer than the entry. What was heard is
+//!   refused ([`reads`]), and a notice is written where that one does not look
+//!   ([`apart`]), so that who wrote it may take it back.
 
 use rusqlite::{Connection, params};
 use serde_json::json;
@@ -19,9 +21,16 @@ use crate::{ConversationKey, Engine, FlagError};
 /// entry says of itself (`STATE`, `crates/daimon-entry/src/rollback.rs`).
 pub const READS_HEARD: u32 = 6;
 
+/// The first release that tells the person what a module says ([`crate::notice`]),
+/// by the same number. An earlier one begins a turn with it.
+pub const READS_NOTICE: u32 = 7;
+
 /// Each kind of payload that came after the first release, and the first number
 /// whose release knows it.
-const SINCE: [(&str, u32); 1] = [(crate::heard::MODULE, READS_HEARD)];
+const SINCE: [(&str, u32); 2] = [
+    (crate::heard::MODULE, READS_HEARD),
+    (crate::notice::KIND, READS_NOTICE),
+];
 
 /// The journal's own columns.
 pub(crate) const ASIDE: &str = "CREATE TABLE IF NOT EXISTS journal_aside(seq INTEGER PRIMARY KEY,
@@ -41,22 +50,57 @@ fn says(conn: &Connection, key: &ConversationKey, number: u32) -> Result<(), Fla
     Ok(())
 }
 
-/// Whether the release that serves a conversation knows a kind of [`SINCE`].
+/// Whether the release that serves a conversation knows a kind of [`SINCE`]. It
+/// does not where no entry ever said so.
+pub(crate) fn knows(
+    conn: &Connection,
+    key: &ConversationKey,
+    kind: &str,
+) -> Result<bool, FlagError> {
+    let number = crate::store::kept_in(conn, &of(key))?.and_then(|n| n.as_u64());
+    let since = SINCE.iter().find(|(k, _)| *k == kind).map_or(0, |k| k.1);
+    let old = crate::store::owner_in(conn, key)?.engine == Some(Engine::Old);
+    Ok(!old && number.is_some_and(|n| n >= u64::from(since)))
+}
+
+/// That it knows it ([`knows`]).
 ///
 /// # Errors
-/// It does not, or no entry ever said so, or the store's.
+/// It does not, or the store's.
 pub(crate) fn reads(
     conn: &Connection,
     key: &ConversationKey,
     kind: &'static str,
 ) -> Result<(), FlagError> {
-    let number = crate::store::kept_in(conn, &of(key))?.and_then(|n| n.as_u64());
-    let since = SINCE.iter().find(|(k, _)| *k == kind).map_or(0, |k| k.1);
-    let old = crate::store::owner_in(conn, key)?.engine == Some(Engine::Old);
-    if old || number.is_none_or(|n| n < u64::from(since)) {
-        return Err(FlagError::NotRead(key.clone(), kind));
+    if knows(conn, key, kind)? {
+        return Ok(());
     }
+    Err(FlagError::NotRead(key.clone(), kind))
+}
+
+/// Moves the item of this DEDUP out of the journal, to where an earlier release
+/// does not look.
+pub(crate) fn apart(
+    conn: &Connection,
+    key: &ConversationKey,
+    dedup: &str,
+) -> Result<(), FlagError> {
+    moves(
+        conn,
+        "conversation = ?1 AND dedup = ?2",
+        [key.as_str(), dedup],
+    )?;
     Ok(())
+}
+
+fn moves(conn: &Connection, those: &str, of: [&str; 2]) -> Result<usize, FlagError> {
+    conn.execute(
+        &format!(
+            "INSERT INTO journal_aside({COLUMNS}) SELECT {COLUMNS} FROM journal WHERE {those}"
+        ),
+        of,
+    )?;
+    Ok(conn.execute(&format!("DELETE FROM journal WHERE {those}"), of)?)
 }
 
 impl FlagStore {
@@ -71,14 +115,7 @@ impl FlagStore {
         let mut n = 0;
         for (kind, _) in SINCE.iter().filter(|(_, since)| number < *since) {
             let waits = "conversation = ?1 AND applied = 0 AND entry = 'alert' AND json_extract(payload, '$.kind') = ?2";
-            tx.execute(
-                &format!("INSERT INTO journal_aside({COLUMNS}) SELECT {COLUMNS} FROM journal WHERE {waits}"),
-                params![key.as_str(), kind],
-            )?;
-            n += tx.execute(
-                &format!("DELETE FROM journal WHERE {waits}"),
-                params![key.as_str(), kind],
-            )?;
+            n += moves(&tx, waits, [key.as_str(), kind])?;
         }
         says(&tx, key, number)?;
         tx.commit()?;

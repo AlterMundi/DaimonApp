@@ -15,6 +15,9 @@ H3. one that a turn has: the Topic stays until it is answered, and crosses by
 H4. the same where this release does not start any more: the earlier one is not
     opened over it, which is said with the way out, a person closes it, and the
     earlier one serves.
+N1. what a module tells the person (`notice`), written before the earlier release
+    or while it serves: that one begins no turn with it and does not show it. One
+    that is taken back is told by nobody, and the others once, here again.
 
 usage: heard_crossing.py <daimon-test-entry> <daimon-reference-adapter> OLD_BIN
 OLD_BIN is the `bin` of a release, or its programs, from before `heard`.
@@ -203,10 +206,35 @@ def closed_by_a_person():
         assert x.turns() == 2 and len(x.turns_of('A long one')) == 1 and not x.said('Ended.')
 
 
+def told_by_a_module():
+    with Heard() as x:
+        notice = lambda command, id, *text: x.cli(command, x.rig.key, id, *text)[1]['state']  # noqa: E731
+        x.topic.ctl('stop', x.topic.unit.name)
+        for id in ('one', 'two'):
+            assert notice('notice', id, f'The disk {id} is full') == 'written'
+        x.goes('earlier', by='later', seconds=0)
+        x.topic.ctl('start', x.topic.unit.name)
+        x.topic.serves('earlier')
+        for id in ('three', 'four'):
+            assert notice('notice', id, f'The disk {id} is full') == 'written'
+        time.sleep(6)
+        for id in ('two', 'four'):
+            assert notice('notice-withdraw', id) == 'withdrawn'
+        x.person('Are you there?', 'At your service.')
+        assert x.turns() == 1 and not x.rig.texts('is full') and not x.heard('is full'), x.docs('original')
+        x.goes('later', by='earlier')
+        wait('both are told', lambda: len(x.rig.texts('is full')) > 1, 40)
+        time.sleep(6)
+        assert x.turns() == 1 and not x.heard('is full'), x.docs('original')
+        assert [len(x.rig.texts(f'The disk {id} is')) for id in ('one', 'two', 'three', 'four')] == [1, 0, 1, 0], x.rig.bot.sent
+        assert [notice('notice-state', id) for id in ('one', 'two')] == ['delivered', 'withdrawn']
+
+
 if __name__ == '__main__':
     own_manager.own()
-    assert b'journal_aside' not in (OLD / 'daimon-entry').read_bytes(), 'the earlier release knows what is heard: this shows nothing'
+    assert b'journal_aside' not in (OLD / 'daimon-entry').read_bytes(), 'the earlier release knows what is heard, and what a module tells: this shows nothing'
     run([('H1 what waits past the limit, of an hour or of a day, is not of the earlier release, and is held here again', both_limits),
          ('H2 what waits in the journal of a Topic that is down is not taken by a cold start of the earlier release', in_the_journal),
          ('H3 what a turn has is ended here first, also after a kill, and is not done again', both_ways_under_way),
-         ('H4 what does not end, where this release does not start: a person closes it, and the earlier one serves', closed_by_a_person)])
+         ('H4 what does not end, where this release does not start: a person closes it, and the earlier one serves', closed_by_a_person),
+         ('N1 what a module tells begins no turn in the earlier release, and is told once by this one or by who took it back', told_by_a_module)])

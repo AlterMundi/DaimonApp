@@ -555,4 +555,13 @@ fn what_was_heard_is_set_aside_in_the_core_and_in_the_journal() {
     flag.put_back(&key, STATE).unwrap();
     assert_eq!((waiting(&core), waits(&flag)), (1, 1));
     hear(&mut flag, "mic:2").unwrap();
+    drop(core);
+    // The release that knows what was heard keeps it, and not what a module tells.
+    flag.journal_notice(&key, "disk", "It is full", now.0)
+        .unwrap();
+    assert_eq!(waits(&flag), 3);
+    assert_eq!(check(&path, HEARD, true), Ok(Found::default()));
+    assert_eq!(waits(&flag), 3, "it was only asked");
+    assert_eq!(check(&path, HEARD, false), Ok(Found::default()));
+    assert_eq!((waiting(&open()), waits(&flag)), (1, 2));
 }

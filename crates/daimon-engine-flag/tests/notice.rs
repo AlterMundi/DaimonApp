@@ -1,7 +1,7 @@
 //! What a module tells the person is told in one way, and this store says which.
 
 use daimon_engine_flag::notice::Stands;
-use daimon_engine_flag::{ConversationKey, Engine, FlagStore, JournalEntry};
+use daimon_engine_flag::{ConversationKey, Engine, FlagStore, JournalEntry, READS_NOTICE};
 use serde_json::{Value, json};
 
 fn key() -> ConversationKey {
@@ -11,7 +11,9 @@ fn key() -> ConversationKey {
 fn store(dir: &tempfile::TempDir) -> FlagStore {
     let mut s = FlagStore::open(&dir.path().join("flag.sqlite")).unwrap();
     // Once: it is no change after that.
-    let _ = s.assign(&key(), Engine::New, 1);
+    if s.assign(&key(), Engine::New, 1).is_ok() {
+        s.put_back(&key(), READS_NOTICE).unwrap();
+    }
     s
 }
 
@@ -133,4 +135,44 @@ fn the_command_says_where_it_stands() {
     take(&mut store(&dir));
     // No entry is there to say more.
     is(&["notice-withdraw", "100:8", "b"], "taken");
+}
+
+/// An earlier release would begin a turn with one: it finds none, of before nor
+/// of meanwhile. Who wrote it may take it back all the same, and what nobody took
+/// back is told once by the one that knows it.
+#[test]
+fn an_earlier_release_finds_none_and_none_is_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = store(&dir);
+    let write = |s: &mut FlagStore, dedup: &str| s.journal_notice(&key(), dedup, "x", 2);
+    for dedup in ["had", "before", "no more"] {
+        assert_eq!(write(&mut s, dedup), Ok(Stands::Written));
+        if dedup == "had" {
+            assert_eq!(take(&mut s).len(), 1);
+        }
+    }
+    assert_eq!(s.set_aside(&key(), READS_NOTICE - 1).unwrap(), 3);
+    for dedup in ["meanwhile", "nor this"] {
+        assert_eq!(write(&mut s, dedup), Ok(Stands::Written));
+        assert_eq!(write(&mut s, dedup), Ok(Stands::Written), "once");
+    }
+    assert!(s.journal_notice(&key(), "before", "y", 3).is_err());
+    assert!(s.journal(&key()).unwrap().is_empty());
+    assert!(take(&mut s).is_empty());
+    for (dedup, stands) in [
+        ("had", Stands::Taken),
+        ("no more", Stands::Withdrawn),
+        ("nor this", Stands::Withdrawn),
+    ] {
+        assert_eq!(s.withdraw_notice(&key(), dedup, 4).unwrap(), stands);
+        assert_eq!(s.notice_stands(&key(), dedup).unwrap(), stands);
+        assert_eq!(write(&mut s, dedup), Ok(stands));
+    }
+    assert_eq!(s.put_back(&key(), READS_NOTICE).unwrap(), 3);
+    let names = |all: Vec<JournalEntry>| all.into_iter().map(|e| e.dedup).collect::<Vec<_>>();
+    let had = s.unapplied_conversation(Engine::New, &key()).unwrap();
+    assert_eq!(names(had), ["had"]);
+    assert_eq!(names(take(&mut s)), ["before", "meanwhile"]);
+    let after = s.withdraw_notice(&key(), "meanwhile", 5).unwrap();
+    assert_eq!(after, Stands::Taken);
 }

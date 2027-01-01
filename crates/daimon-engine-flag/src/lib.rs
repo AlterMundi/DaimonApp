@@ -55,7 +55,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-pub use aside::READS_HEARD;
+pub use aside::{READS_HEARD, READS_NOTICE};
 pub use away::PutAway;
 pub use bot::BotBudget;
 pub use commands::{COMMAND_WAIT_MS, ClosedCommand, CommandAdmission};

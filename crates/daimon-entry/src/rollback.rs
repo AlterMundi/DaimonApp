@@ -73,12 +73,14 @@ const NEW_SETTINGS: [&str; 14] = [
 ///    such a configuration depends on the order of its settings;
 /// 6. what a microphone heard (#2189): it would take what waits as any module's
 ///    message, past its limit, and lose where it was heard. What waits is set
-///    aside ([`leave`]); what a turn has is a blocker.
+///    aside ([`leave`]); what a turn has is a blocker;
+/// 7. what a module tells the person (`notice`, #1787): it would begin a turn with
+///    one that waits in the journal. It is set aside too, and blocks nothing.
 ///
 /// The first release that writes a message or a delivery of a client that the
 /// core does not name (`Surface::Client`, #1787) takes the next number: one from
 /// before that surface does not open a record that has it.
-pub(crate) const STATE: u32 = HEARD;
+pub(crate) const STATE: u32 = daimon_engine_flag::READS_NOTICE;
 /// The first number whose release reads the pause.
 pub(crate) const PAUSES: u32 = 2;
 /// The first number whose release serves the conversations kept for projects.
@@ -398,15 +400,18 @@ pub(crate) fn check(path: &Path, reads: u32, only_looks: bool) -> Result<Found, 
     if reads < MEMORIES {
         blockers.extend(converted_bindings(&config)?);
     }
-    let mut view = core_view(&config, &[])?;
-    let owes = (reads < PROJECTS && view.owes_earlier, view.owes_heard);
-    blockers.extend(std::mem::take(&mut view.heard_begun).iter().map(|id| {
-        format!(
-            "{id}, which a microphone heard, is under way, and an earlier entry would lose where it was heard; {GOES_BACK_BY_ITSELF}, or a person closes it (`daimon-release close-projects`)"
-        )
-    }));
-    if reads < PROJECTS {
-        blockers.extend(projects(view));
+    let mut owes = (false, false);
+    if reads < HEARD {
+        let mut view = core_view(&config, &[])?;
+        owes = (reads < PROJECTS && view.owes_earlier, view.owes_heard);
+        blockers.extend(std::mem::take(&mut view.heard_begun).iter().map(|id| {
+            format!(
+                "{id}, which a microphone heard, is under way, and an earlier entry would lose where it was heard; {GOES_BACK_BY_ITSELF}, or a person closes it (`daimon-release close-projects`)"
+            )
+        }));
+        if reads < PROJECTS {
+            blockers.extend(projects(view));
+        }
     }
     if reads == 0 {
         blockers.extend(before_the_first(path)?);
@@ -420,7 +425,7 @@ pub(crate) fn check(path: &Path, reads: u32, only_looks: bool) -> Result<Found, 
 
 /// Leaves for an earlier entry, of a release that says `reads` of itself, what it
 /// needs of the requests of projects, and sets aside what was heard, in the core
-/// and in the journal: each only where there is some. From here on no producer
+/// and in the journal, with what a module tells there: each only where there is some. From here on no producer
 /// gives this conversation what that entry does not know.
 fn leave(config: &Config, reads: u32, (projects, heard): (bool, bool)) -> Result<(), String> {
     let key = ConversationKey::new(&config.conversation.id);

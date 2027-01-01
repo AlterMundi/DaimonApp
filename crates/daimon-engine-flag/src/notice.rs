@@ -17,6 +17,12 @@
 //!
 //! One that was taken cannot be withdrawn, also where the entry ended before it
 //! was told: it tells it when it comes back.
+//!
+//! An earlier release does not know what this is, and would begin a turn with it.
+//! One that is written while such a release serves, or waits when one is opened,
+//! is kept where that one does not look ([`crate::aside`]). It is written all the
+//! same: who wrote it may take it back, and if nobody does, the next entry that
+//! knows it tells it.
 
 use std::path::Path;
 
@@ -25,7 +31,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::store::{FlagStore, i, journal_in};
-use crate::{ConversationKey, EntryPoint, FlagError, IngressKind, heard};
+use crate::{ConversationKey, EntryPoint, FlagError, IngressKind, aside, heard};
 
 /// What the item says that it is.
 pub const KIND: &str = "notice";
@@ -71,8 +77,15 @@ impl FlagStore {
         let wrong = |e: FlagError| e.to_string();
         let tx = self.tx().map_err(wrong)?;
         let (by, kind) = (EntryPoint::Alert, IngressKind::Return);
-        journal_in(&tx, key, by, kind, dedup, &said, now).map_err(wrong)?;
-        let (stands, there) = there(&tx, key, dedup).map_err(wrong)?;
+        let mut is = there(&tx, key, dedup).map_err(wrong)?;
+        if is.1.is_none() {
+            journal_in(&tx, key, by, kind, dedup, &said, now).map_err(wrong)?;
+            if !aside::knows(&tx, key, KIND).map_err(wrong)? {
+                aside::apart(&tx, key, dedup).map_err(wrong)?;
+            }
+            is = there(&tx, key, dedup).map_err(wrong)?;
+        }
+        let (stands, there) = is;
         if there.is_some_and(|there| there != said) {
             return Err("another one has that DEDUP".into());
         }
@@ -96,15 +109,15 @@ impl FlagStore {
         let tx = self.tx()?;
         let (mut stands, _) = there(&tx, key, dedup)?;
         if stands == Stands::Written {
-            tx.execute(
-                "INSERT INTO told SELECT seq, conversation, entry, kind, dedup, payload, at, ?3, ?4
-                 FROM journal WHERE conversation = ?1 AND dedup = ?2",
-                params![key.as_str(), dedup, WITHDRAWN, i(now)],
-            )?;
-            tx.execute(
-                "DELETE FROM journal WHERE conversation = ?1 AND dedup = ?2",
-                params![key.as_str(), dedup],
-            )?;
+            // It is in one of them.
+            for table in ["journal", "journal_aside"] {
+                let those = format!("FROM {table} WHERE conversation = ?1 AND dedup = ?2");
+                tx.execute(
+                    &format!("INSERT INTO told SELECT seq, conversation, entry, kind, dedup, payload, at, ?3, ?4 {those}"),
+                    params![key.as_str(), dedup, WITHDRAWN, i(now)],
+                )?;
+                tx.execute(&format!("DELETE {those}"), params![key.as_str(), dedup])?;
+            }
             stands = Stands::Withdrawn;
         }
         tx.commit()?;
@@ -120,6 +133,8 @@ fn there(
     dedup: &str,
 ) -> Result<(Stands, Option<Value>), FlagError> {
     let sql = "SELECT payload, CASE WHEN taken_by IS NULL THEN 0 ELSE 1 END FROM journal
+          WHERE conversation = ?1 AND dedup = ?2
+        UNION ALL SELECT payload, CASE WHEN taken_by IS NULL THEN 0 ELSE 1 END FROM journal_aside
           WHERE conversation = ?1 AND dedup = ?2
         UNION ALL SELECT payload, 2 FROM told WHERE conversation = ?1 AND dedup = ?2";
     let found = conn.query_row(sql, params![key.as_str(), dedup], |r| {

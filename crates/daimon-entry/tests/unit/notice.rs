@@ -43,6 +43,7 @@ fn the_item_of_the_journal_is_said_and_begins_no_turn() {
     let mut store = FlagStore::memory().unwrap();
     let key = ConversationKey::new(TOPIC);
     store.assign(&key, Engine::New, 1).unwrap();
+    store.put_back(&key, crate::rollback::STATE).unwrap();
     store
         .journal_notice(&key, "disk", "The disk is full", 2)
         .unwrap();
