@@ -713,6 +713,26 @@ class Receiving(unittest.TestCase):
                 self.assertEqual(self.told('attention-x'), ['attention-x'])
                 self.assertEqual(len(self.receiver.snapshot()['person']['alerts']), 1)
 
+    def test_what_ended_after_a_look_with_work_that_may_be_lost_is_still_told(self):
+        self.publish({**self.projection, 'revision': 2, 'processing_state': 'resolved'})
+        self.receiver.grace, clock = 180, time.time
+        with patch('dashboard.alerts.time.time', lambda: clock() + 190):
+            for name, preserved in (('attention-x', False), ('attention-y', True)):
+                its = {'resource_ref': 'index', 'phase': 'index'}
+                self.publish(self.attention_incident(name, severity='warning', **its))
+                over = self.attention_incident(name, revision=2, processing_state='resolved',
+                                               work_preserved=preserved, **its)
+                with self.subTest(preserved=preserved):
+                    with self.between('/v1/incidents', lambda: self.publish(over)):
+                        self.receiver.tick()
+                    self.assertEqual(self.told(name), [])
+                    [given] = [d for d in self.deliveries_of(name) if d['projection']['processing_state'] == 'open']
+                    self.assertEqual(given['state'] == 'pending', not preserved)
+                    for _ in range(2):
+                        self.receiver.tick()
+                        told = [p['work_preserved'] for p in self.sender.calls if p['incident_id'] == name]
+                        self.assertEqual(told, [] if preserved else [False])
+
     def test_what_the_person_saw_in_sessions_is_still_told_once_in_telegram(self):
         """An acknowledgment takes the card away from the screens. It withholds no first notice."""
         self.receiver.grace, clock = 180, time.time
