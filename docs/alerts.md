@@ -222,7 +222,7 @@ processing, delivery and acknowledgment separately.
 
 **What concerns the person is decided once.** Of each look at the service there is one selection
 (`Receiver.select`), published together with the rows that it came from. Telegram's sending, the Sessions summary, the Conversation badge and its
-list, the Telegram menu and the launcher all read it and none selects again, in the
+list, the Telegram menu, the launcher and the app (`alert.list`) all read it and none selects again, in the
 words of the lexicon. None of them counts what the daimon handles. The Conversation gets only
 that. In Sessions, the incidents as their producers wrote them are in a closed "Technical
 record", with their open, acknowledgment and delivery state and without a count. An

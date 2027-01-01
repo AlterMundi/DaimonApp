@@ -70,6 +70,8 @@ pub mod operation {
     pub const REQUEST_RECEIPT: &str = "request.receipt";
     /// The person's decision.
     pub const REQUEST_DECIDE: &str = "request.decide";
+    /// What is wrong now that concerns the person.
+    pub const ALERT_LIST: &str = "alert.list";
 }
 
 /// A topic of the paired person.
@@ -128,7 +130,7 @@ pub struct Descriptor {
         operation::TOPIC_HISTORY, operation::TOPIC_EVENTS, operation::ORIGINAL_LIST,
         operation::ORIGINAL_SUBMIT, operation::ORIGINAL_RECEIPT, operation::ORIGINAL_TRACE,
         operation::ORIGINAL_UPDATES, operation::STREAM_EVENTS, operation::EVENT_TEXT,
-        operation::FILE_READ, operation::TOPIC_LIST, operation::TOPIC_COMMANDS, operation::CHANGES, operation::FILE_UPLOAD, operation::VOICE_SUBMIT, operation::SPEECH_READ, operation::REQUEST_LIST, operation::REQUEST_READ, operation::REQUEST_RECEIPT, operation::REQUEST_DECIDE]}))]
+        operation::FILE_READ, operation::TOPIC_LIST, operation::TOPIC_COMMANDS, operation::CHANGES, operation::FILE_UPLOAD, operation::VOICE_SUBMIT, operation::SPEECH_READ, operation::REQUEST_LIST, operation::REQUEST_READ, operation::REQUEST_RECEIPT, operation::REQUEST_DECIDE, operation::ALERT_LIST]}))]
     pub operations: BTreeMap<String, Operation>,
     /// The routes of a topic's own being, which no client credential reaches.
     pub home_publisher: HomePublisher,
@@ -415,6 +417,46 @@ pub struct StreamPage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Topic")]
     pub topic: Option<Topic>,
+}
+
+/// What is wrong now that concerns the person, in plain words.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "alerts", deny_unknown_fields)]
+pub struct Alerts {
+    /// The version of this document.
+    #[schemars(extend("const" = "daimon.gateway-alerts/v1"))]
+    pub schema: String,
+    /// `known`, or `unknown` when the last look is old or failed: then none is here,
+    /// and it is not said that all is well.
+    #[schemars(extend("enum" = ["known", "unknown"]))]
+    pub state: String,
+    /// When it was last looked at, in seconds since 1970; null before the first look.
+    pub observed_at: Option<f64>,
+    /// For how many seconds from this answer it holds without another one, as the Gateway decides;
+    /// null when it is not known. After them it cannot be known, since `observed_at`.
+    pub valid_for: Option<f64>,
+    /// Each one, the oldest first. Never what the daimon handles by itself, nor how much that is.
+    pub alerts: Vec<Alert>,
+}
+
+/// Something that is wrong, while it is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "alert", deny_unknown_fields)]
+pub struct Alert {
+    /// The same each time for the same one. It has no meaning.
+    #[schemars(regex(pattern = "^[a-f0-9]{32}$"))]
+    pub id: String,
+    /// Since when, in seconds since 1970.
+    #[schemars(range(min = 0))]
+    pub since: i64,
+    /// Whether it ends only with something that the person does.
+    pub needs_you: bool,
+    /// What is affected.
+    pub title: String,
+    /// What it means for the person.
+    pub meaning: String,
+    /// Who does what next.
+    pub next: String,
 }
 
 /// The person's conversations, as the web's list has them. It has more fields

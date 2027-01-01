@@ -236,6 +236,12 @@ impl Client {
         answered(request).await.map_err(unread)
     }
 
+    /// `alert.list`: what is wrong now that concerns the person, in the words of `language`.
+    pub async fn alerts(&self, language: &str) -> Result<v1::Alerts, Error> {
+        self.read("/alerts", &[("language", language.to_owned())])
+            .await
+    }
+
     /// Tells when there is something new to read, until it is dropped or ends.
     pub async fn changes(&self) -> Result<Changes, Error> {
         let lost = |e: reqwest::Error| Error::Unavailable(e.without_url().to_string());
@@ -523,8 +529,8 @@ pub struct Changes {
 }
 
 impl Changes {
-    /// The next notice: what changed (`stream`, `conversation`), or nothing when
-    /// the Gateway only says that it is there. It is none when the notices end,
+    /// The next notice: what changed (`stream`, `conversation`, `alerts`), or nothing
+    /// when the Gateway only says that it is there. It is none when the notices end,
     /// and then they are asked for again. A call that is dropped loses nothing.
     pub async fn next(&mut self) -> Result<Option<Vec<String>>, Error> {
         loop {
