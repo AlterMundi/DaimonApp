@@ -2202,7 +2202,7 @@ APP = ('session_request', {'instruction': 'i', 'text': 'Which word?', 'author': 
 class Roused(unittest.TestCase):
     """One that moved asleep, at the next look."""
 
-    def look(self, *commissions, wrote=(), stopped_=False, moved=(), queued=0, returns=()):
+    def look(self, *commissions, wrote=(), stopped_=False, moved=(), queued=0, returns=(), code=0):
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
         at, stopped = pathlib.Path(d.name), []
@@ -2222,12 +2222,16 @@ class Roused(unittest.TestCase):
                 return db.execute(text, args).fetchall()
         m = Moves.__new__(Moves)
         m.human, m.state, m.keep, m.opening = 7, at, lambda r: None, lambda r: 'open'
-        m.host = mock.Mock(read=read, flag=(None, at / 'flag'), troubles=[], stop=lambda *a: stopped.append(a) or done(), rests=lambda at, record: stopped_)
+        m.host = mock.Mock(read=read, flag=(None, at / 'flag'), troubles=[], stop=lambda *a: stopped.append(a) or mock.Mock(returncode=code, stdout='why', stderr=''), rests=lambda at, record: stopped_)
         r = {'conversation': KEY, 'name': 'x', 'scenario': 'asleep', 'closed': False}
         out = m.roused(r, {'at': 100}), r['scenario'], len(stopped)
         self.assertEqual(r.get('waits', False), bool(stopped_ and (wrote or commissions or WORDS in moved or queued or APP in returns)))
-        self.record = r
+        self.record, self.troubles = r, m.host.troubles
         return out
+
+    def test_one_that_never_closes_by_itself_is_a_trouble_and_one_that_is_busy_now_is_not(self):
+        for code, told in ((3, []), (4, []), (6, ['x moved asleep and its entry is not closed: why'])):
+            self.assertEqual((self.look(code=code), self.troubles), ((False, 'asleep', 1), told))
 
     def test_one_that_is_stopped_is_silent_whatever_comes(self):
         """By its person, long before, or closed by whoever moved it: `closed` of the record is not asked."""
