@@ -215,7 +215,7 @@ def mails(text):
 class Seed:
     def __init__(self, store, state, programs=None):
         self.store, self.index, self.cores, self.troubles = store, store.with_name(FILE), {}, []
-        self.texts, self.programs, self.asleep, self.waits = store.with_name(TEXTS), programs, {}, set()
+        self.texts, self.programs, self.asleep, self.waits, self.left = store.with_name(TEXTS), programs, {}, set(), set()
         people, flags = set(), set()
         for path in sorted(state.glob('daimon-*/entry.json')):
             entry = json.loads(path.read_text())
@@ -468,6 +468,7 @@ class Seed:
                 if why:
                     self.troubles.append(f'{key}: the index does not know it, and {why}: its entry tells it as it starts on this release')
                     ends['left to its entry'] += 1
+                    self.left.add(key)
                 elif key in self.told():
                     ends['there'] += 1
                 else:
@@ -595,7 +596,7 @@ class Seed:
                 first = min(items) if page['earlier'] else 1
                 for session, *row in self.old.execute("SELECT session_id, seq, kind, source, source_key, at, coalesce(doc, '{}'), coalesce(whole, text, '') FROM integrator_stream"
                                                       ' WHERE human_id = ? AND seq >= ? AND seq < ? ORDER BY seq', (self.person, first, until)):
-                    if row[0] in waits:
+                    if row[0] in waits or self.sessions.get(session) in self.left:  # the door knows none of these yet
                         ends.update(('rows', 'waits'))
                     else:
                         self.compare(Row(*row), self.sessions.get(session), items.get(row[0]), shown.get(row[0]), topics, authors, kept, ask, ends)

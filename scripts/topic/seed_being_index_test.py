@@ -715,6 +715,14 @@ class Sown(unittest.TestCase):
         said = self.run_(down=['daimon-t9'])
         self.assertEqual(said['troubles'], [f'{TOPIC}: not written, its entry is up',
                                             f'{TOPIC}: the index does not know it, and its entry is up: its entry tells it as it starts on this release'])
+        self.made()
+        its = self.row('reply', 'core_deliveries', f'{ME}/{TOPIC}/d-pub1-0', 'done')
+        with self.db(self.index) as db:  # its entry, of a release that does not tell the index what it is
+            db.execute("INSERT INTO stream(seq, kind, source, key, at, shown, core, doc, id, links) VALUES(?, 'reply', 'core_deliveries', ?, ?, ?, ?, 'delivery', 'd-pub1-0', '{}')",
+                       (its, f'{ME}/{TOPIC}/d-pub1-0', AT.format(its), TOPIC, TOPIC))
+        self.assertEqual(self.run_(down=['daimon-t9'])['compared']['waits'], said['total']['waits'] + 1)
+        with self.db(self.index) as db:
+            db.execute('DELETE FROM stream WHERE seq = ?', (its,))
         self.assertEqual((self.past(), {at for at in self.sown('shown').values()}, said['compared']['waits']), ({}, {OTHER}, said['total']['waits']))
         for lock in ('daimon-t8/switch.lock', 'flag.sqlite.writer-100_8.lock'):
             with open(self.at / lock, 'a') as held:
