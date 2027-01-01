@@ -2,7 +2,7 @@
 
 Telecodex consumes `daimon-alerts/v1` from
 [AlterMundi/daimon-alerts](https://github.com/AlterMundi/daimon-alerts), pinned for
-qualification to `281576877cc778bc3eb051a3c002f5072c59946c` (contract revision 1.1). The
+qualification to `73d8008638c767bff777ac20ed4145a006c85a65` (contract revision 1.1). The
 vendored schema is `dashboard/contracts/daimon-alerts-v1.json`, SHA256
 `d2554157fd61715375dbf342dc723e310549183de8f9d18d5c803ec90f7b9be9`.
 Schema origin is that repository's MIT-licensed consumer contract. Keep the pin,
