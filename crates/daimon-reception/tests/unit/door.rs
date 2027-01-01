@@ -333,20 +333,23 @@ fn a_file_is_the_one_that_its_event_names() {
 
 /// The core let go of it once it was sent, and the 30 days are over.
 #[test]
-fn a_file_that_a_row_names_is_given_from_where_the_entries_keep_it() {
-    use daimon_engine_flag::{FlagStore, gateway_files, keep_gateway_file, stage_gateway_file};
+fn a_file_that_a_row_names_is_given_from_where_it_is_kept_for_as_long_as_its_row() {
+    use daimon_engine_flag::{
+        FlagStore, gateway_files, keep_gateway_file, kept_files, stage_gateway_file,
+    };
     let mut being = Being::new();
     let store = being.dir.path().join("flag.sqlite");
     let flags = FlagStore::open(&store).unwrap();
+    let mut shas = Vec::new();
     for (seq, body, named) in [(1, b"named", true), (2, b"other", false)] {
         let sha = stage_gateway_file(&store, body).unwrap();
+        if named {
+            assert!(keep_gateway_file(&store, &sha).unwrap());
+        }
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60 * 24 * 3600);
         std::fs::File::open(gateway_files(&store).join(&sha))
             .and_then(|f| f.set_modified(old))
             .unwrap();
-        if named {
-            assert!(keep_gateway_file(&store, &sha).unwrap());
-        }
         let id = format!("d-{seq}");
         let mut sent = said(&id, &human(), "");
         sent["file"] = json!({"path": "r", "name": "r", "media_type": "text/plain", "bytes": 5,
@@ -355,14 +358,32 @@ fn a_file_that_a_row_names_is_given_from_where_the_entries_keep_it() {
         let links = json!({"files": [{"name": "r", "media_type": "text/plain", "bytes": 5,
             "sha256": sha}]});
         being.linked(seq, "reply", "1:8", Some(("delivery", &id)), None, &links);
+        shas.push(sha);
     }
     flags.bound_gateway_files(&store).unwrap();
-    let mut door = Door::at(&being.dir.path().join(FILE), "100", Some(store)).unwrap();
-    let named = daimon_core::files::digest(b"named");
-    let other = daimon_core::files::digest(b"other");
-    let bare = |d: &str| d.trim_start_matches("sha256:").to_owned();
-    assert_eq!(door.file(1, &bare(&named)).unwrap().1, b"named");
-    assert_eq!(door.file(2, &bare(&other)).unwrap_err(), Refusal::Gone);
+    let mut door = Door::at(&being.dir.path().join(FILE), "100", Some(store.clone())).unwrap();
+    assert_eq!(door.file(1, &shas[0]).unwrap().1, b"named");
+    assert_eq!(door.file(2, &shas[1]).unwrap_err(), Refusal::Gone);
+    // How much they take, and which of them no row names.
+    for body in [&b"of no row"[..], b"of the old store"] {
+        let sha = stage_gateway_file(&store, body).unwrap();
+        assert!(keep_gateway_file(&store, &sha).unwrap());
+        shas.push(sha);
+    }
+    let old = Connection::open(being.dir.path().join("telegram.sqlite3")).unwrap();
+    old.execute_batch("CREATE TABLE integrator_stream(doc TEXT)")
+        .unwrap();
+    let doc = json!({"files": [{"sha256": shas[3]}]}).to_string();
+    old.execute("INSERT INTO integrator_stream VALUES(?1)", [doc])
+        .unwrap();
+    let config: Config = serde_json::from_value(json!({
+        "person": "100", "index": being.dir.path().join(FILE), "files": store}))
+    .unwrap();
+    let told = crate::files(&config, true).unwrap();
+    let all = (told.files, told.bytes, told.not_named, told.not_named_bytes);
+    assert_eq!(all, (3, 30, 1, 9));
+    assert_eq!(told.let_go, 0, "its row may be to come: it is of this hour");
+    assert!(kept_files(&store).join(&shas[2]).exists());
 }
 
 #[test]

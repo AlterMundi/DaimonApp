@@ -13,6 +13,7 @@
 
 mod accept;
 mod cores;
+mod files;
 mod give;
 mod grants;
 mod permits;
@@ -41,6 +42,7 @@ use serde_json::{Map, Value};
 
 pub use accept::Accepts;
 use cores::{Cores, Lacks};
+pub use files::{Files, files};
 pub use grants::{Device, Grants, Unknown};
 pub use permits::{Act, Authority, Gives, Permits};
 pub use sounds::Sounds;

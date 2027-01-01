@@ -1366,7 +1366,7 @@ fn said(was: &str, now: &Value) -> bool {
 }
 
 /// Keeps for the app a copy of the bytes of a file, beside the flag store: for 30
-/// days, or for good once a row names it ([`stage_files`]). What is too large is only named.
+/// days, or for as long as a row that names it ([`stage_files`]). What is too large is only named.
 pub(crate) fn stage(flag_store: &Path, name: &str, bytes: &[u8]) {
     if let Err(e) = daimon_engine_flag::stage_gateway_file(flag_store, bytes) {
         eprintln!("daimon-entry: app_stream: {name} is not kept for the app: {e}");
@@ -1385,13 +1385,20 @@ fn stage_files(config: &Config, rows: &[&Row]) {
             if f["bytes"].as_u64().is_none_or(|n| n > MAX_FILE_BYTES) {
                 continue;
             }
-            if row.kind == "original"
-                && let Ok(bytes) = std::fs::read(config.attachments().join(sha))
-            {
-                stage(&config.flag_store, sha, &bytes);
-            }
-            if let Err(e) = daimon_engine_flag::keep_gateway_file(&config.flag_store, sha) {
-                eprintln!("daimon-entry: app_stream: {sha}: {e}");
+            let keep = || daimon_engine_flag::keep_gateway_file(&config.flag_store, sha);
+            let kept = match keep() {
+                Ok(false) if row.kind == "original" => {
+                    if let Ok(bytes) = std::fs::read(config.attachments().join(sha)) {
+                        stage(&config.flag_store, sha, &bytes);
+                    }
+                    keep()
+                }
+                kept => kept,
+            };
+            match kept {
+                Ok(true) => {}
+                Ok(false) => eprintln!("daimon-entry: app_stream: {sha}: nobody staged it"),
+                Err(e) => eprintln!("daimon-entry: app_stream: {sha}: {e}"),
             }
         }
     }

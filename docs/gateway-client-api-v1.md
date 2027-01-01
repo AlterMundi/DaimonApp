@@ -577,7 +577,7 @@ topic it goes to), and what was said by voice also in the status that brings its
 words, so that a client that shows them where they came opens the file there; one from before this release does not. The bytes are kept beside the store of the engine flag for 30 days
 and up to 5 GB for each host, the oldest going first, never one that a delivery
 still owes nor one staged in the last hour (the 5 GB are what each hourly sweep
-goes back to, not a ceiling at every moment); a file over 50 MB is only named. 410 says that they are not kept, and
+goes back to, not a ceiling at every moment), and one that a row of the being's index names for as long as that row; a file over 50 MB is only named. 410 says that they are not kept, and
 503 to ask again: the event still has the name and the size. An event that an
 earlier release wrote has no `files`. `event.text` says 410 of one that has only
 its start. `by_hand` (`settled`, `dismissed`) in a status says that a person
