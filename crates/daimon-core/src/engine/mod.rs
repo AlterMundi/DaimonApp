@@ -26,6 +26,7 @@ mod files;
 mod halt;
 mod hand_over;
 mod handover;
+mod heard_aside;
 mod held;
 mod holds;
 mod module;
@@ -384,6 +385,8 @@ pub(crate) struct State {
     /// The requests that nobody began and that an earlier release was left in
     /// the parent's queue: where each one is of.
     pub left_there: BTreeMap<OriginalId, LeftThere>,
+    /// What a microphone heard, while an earlier release serves.
+    pub heard_aside: Option<heard_aside::HeardAside>,
     pub sessions: BTreeMap<SessionId, Session>,
     pub originals: BTreeMap<OriginalId, Original>,
     pub attempts: BTreeMap<AttemptId, Attempt>,
@@ -883,6 +886,7 @@ impl State {
         for l in decode::<LeftThere>(store, "left_there")? {
             state.left_there.insert(l.original.clone(), l);
         }
+        state.heard_aside = decode(store, heard_aside::KIND)?.pop();
         for s in both::<Session>(store, "session")? {
             state.sessions.insert(s.id.clone(), s);
         }
@@ -1032,6 +1036,7 @@ impl State {
         match kind {
             "conversation" => enc(self.conversations.get(&ConversationId::new(id))),
             "conversation_project" => enc(self.projects.get(&ConversationId::new(id))),
+            heard_aside::KIND => enc(self.heard_aside.as_ref()),
             "left_there" => enc(self.left_there.get(&OriginalId::new(id))),
             "session" => enc(self.sessions.get(&SessionId::new(id))),
             "original" => match id.strip_suffix(STANDS) {

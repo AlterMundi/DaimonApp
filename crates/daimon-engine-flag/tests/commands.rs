@@ -316,13 +316,16 @@ fn a_sentence_for_the_app_is_handed_to_the_gateway_once() {
     assert_eq!(one["text"], "It could not open.");
 }
 
-/// What a microphone heard waits for whichever engine owns the conversation,
-/// as an alert does, once for its id, and nothing out of bounds does (#2189).
+/// What a microphone heard waits for the entry that serves the conversation, as
+/// an alert does, once for its id, and nothing out of bounds does (#2189).
 #[test]
 fn what_was_heard_is_journaled_once_and_within_bounds() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("flag.sqlite");
-    drop(FlagStore::open(&path).unwrap());
+    knows_heard(
+        &mut FlagStore::open(&path).unwrap(),
+        &ConversationKey::new("100:9"),
+    );
     let given = |more: serde_json::Value| {
         let mut all = json!({"text": "Are you there?", "place": "kitchen", "microphone": "table",
             "at": 1_798_000_000_000_u64});
@@ -380,6 +383,12 @@ fn heard(id: &str) -> serde_json::Value {
         "heard": {"place": "kitchen", "microphone": "table", "at": 1}})
 }
 
+/// Its entry is of this release, and says so as it starts.
+fn knows_heard(s: &mut FlagStore, key: &ConversationKey) {
+    s.assign(key, Engine::New, 0).unwrap();
+    s.put_back(key, daimon_engine_flag::READS_HEARD).unwrap();
+}
+
 /// #2189: what names no conversation goes to the one that receives it, never to
 /// a guess; only there the door counts it, by the hour and the day, and what is
 /// past that is kept and takes no room.
@@ -396,6 +405,8 @@ fn what_is_heard_for_the_being_goes_where_it_was_written_and_is_counted_there() 
     };
     s.set_receives(&receives).unwrap();
     assert_eq!(s.receives().unwrap(), Some(receives));
+    knows_heard(&mut s, &key());
+    knows_heard(&mut s, &ConversationKey::new("100:9"));
     let mut hear = |to: Option<&str>, id: &str, at: u64| {
         let to = to.map(ConversationKey::new);
         let taken = s.journal_heard(to, heard(id), at).unwrap().unwrap();
@@ -455,6 +466,11 @@ fn what_was_heard_comes_in_only_where_it_is_counted() {
     assert_eq!(run(&["receives"]), (Some(0), "null\n".into()));
     assert_eq!(run(&["receives", "100:8", "0", "5"]).0, Some(1));
     assert_eq!(run(&["receives", "100:8", "1", "5"]).0, Some(0));
+    // No entry that knows it served there yet.
+    let (code, said) = run(&["heard", "mic:1", &given]);
+    assert_eq!(code, Some(1));
+    assert!(said.contains("nothing was written"), "{said}");
+    knows_heard(&mut FlagStore::open(&path).unwrap(), &key());
     let (code, said) = run(&["heard", "mic:1", &given]);
     let said: serde_json::Value = serde_json::from_str(&said).unwrap();
     assert_eq!(code, Some(0));
@@ -485,4 +501,48 @@ fn an_idle_look_at_the_journal_waits_for_no_writer() {
     writer.execute_batch("COMMIT").unwrap();
     message(&mut s, "m1", 3);
     assert_eq!(taken(&mut s, 4, 50), ["m1"]);
+}
+
+/// A release that does not know what is heard is given none of it, finds none of
+/// it in the journal, and what waited is there again, as it was and taken once,
+/// for the one that does.
+#[test]
+fn what_was_heard_waits_apart_while_an_earlier_release_serves() {
+    let mut s = FlagStore::memory().unwrap();
+    s.assign(&key(), Engine::New, 0).unwrap();
+    let here = || Some(key());
+    let no = s.journal_heard(here(), heard("m:0"), 1).unwrap_err();
+    assert!(no.to_string().contains("knows what is `heard`"), "{no}");
+    let now = daimon_engine_flag::READS_HEARD;
+    assert_eq!(s.put_back(&key(), now).unwrap(), 0);
+    // One that the engine took and did not apply yet, and one that it did not take.
+    s.journal_heard(here(), heard("m:1"), 1).unwrap();
+    s.claim_conversation(Engine::New, &key(), 2, 9).unwrap();
+    s.journal_heard(here(), heard("m:2"), 3).unwrap();
+    let whole = s.journal(&key()).unwrap();
+    assert_eq!(s.set_aside(&key(), now - 1).unwrap(), 2);
+    assert_eq!(s.set_aside(&key(), now - 1).unwrap(), 0, "twice is as once");
+    assert!(s.journal(&key()).unwrap().is_empty());
+    assert!(s.journal_heard(here(), heard("m:3"), 4).is_err());
+    // The earlier one goes on: what comes later takes a later place.
+    let other = json!({"kind": "alert", "module": "m", "text": "t", "dedup": "a"});
+    let (door, kind) = (EntryPoint::Alert, IngressKind::Return);
+    s.journal_for_owner(&key(), door, kind, "a", &other, 5)
+        .unwrap();
+    let took = s.claim_conversation(Engine::New, &key(), 6, 9).unwrap();
+    assert_eq!(took.len(), 1);
+    s.ack(Engine::New, took[0].seq).unwrap();
+    assert_eq!(s.put_back(&key(), now).unwrap(), 2);
+    assert_eq!(s.put_back(&key(), now).unwrap(), 0);
+    assert_eq!(s.journal(&key()).unwrap()[..2], whole[..]);
+    let waits = s.unapplied_conversation(Engine::New, &key()).unwrap();
+    assert_eq!(
+        waits, whole,
+        "behind what was taken since, it is still taken"
+    );
+    for e in waits {
+        s.ack(Engine::New, e.seq).unwrap();
+    }
+    assert!(!s.waits(&key(), Engine::New).unwrap());
+    assert!(s.journal_heard(here(), heard("m:3"), 7).is_ok());
 }

@@ -8,7 +8,7 @@
                               old engine REL would not open and the one before would, and for which row of the catalog
 daimon-release status [--json]  each Topic: the release it runs, and why it is not the one of `current`: what it waits for, that it did not open, or that it is down.
                               Below, how many are in each of those, and how many files of theirs still name a release
-daimon-release close-projects TOPIC REASON  closes what is open for projects in one Topic, for what does not end or cannot be waited for, and starts it on the release
+daimon-release close-projects TOPIC REASON  closes what is open for projects, or on something heard, in one Topic, for what does not end or cannot be waited for, and starts it on the release
                               of `current`. By hand, of a person. Its entry is stopped and nothing is asked of it: the release that ran last closes it in
                               the store, cut and with the reason, and whoever asked is told. A Topic that was closed stays so
 

@@ -29,6 +29,7 @@
 #![deny(missing_docs)]
 
 pub mod acceptance;
+mod aside;
 mod away;
 mod bot;
 mod commands;
@@ -54,6 +55,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+pub use aside::READS_HEARD;
 pub use away::PutAway;
 pub use bot::BotBudget;
 pub use commands::{COMMAND_WAIT_MS, ClosedCommand, CommandAdmission};
@@ -280,4 +282,10 @@ pub enum FlagError {
     /// progress: it may not take journal items.
     #[error("{1} does not own conversation {0} now")]
     NotOwner(ConversationKey, Engine),
+    /// The entry that serves it is of a release that would take this as
+    /// something else: nothing was written.
+    #[error(
+        "{0} is not served by a release that knows what is `{1}`, so nothing was written. Give it again once `daimon-release status` has it on one that does: a conversation crosses at its first rest, and one that is closed when somebody writes there"
+    )]
+    NotRead(ConversationKey, &'static str),
 }

@@ -2540,3 +2540,134 @@ fn what_its_door_counted_spends_no_turn_and_waits_only_past_its_cap() {
         assert_eq!(s.outcome_of(&kept), "settled", "{release}");
     }
 }
+
+/// The documents of a kind, as an earlier release reads them.
+fn docs(path: &std::path::Path, kind: &str) -> Vec<serde_json::Value> {
+    let db = rusqlite::Connection::open(path).unwrap();
+    let mut all = db
+        .prepare("SELECT body FROM docs WHERE kind = ?1 ORDER BY id")
+        .unwrap();
+    let rows = all.query_map([kind], |r| r.get::<_, String>(0)).unwrap();
+    rows.map(|b| serde_json::from_str(&b.unwrap()).unwrap())
+        .collect()
+}
+
+/// What a release that does not know `heard` makes of a document that it writes
+/// again.
+fn written_before(path: &std::path::Path, kind: &str) {
+    let db = rusqlite::Connection::open(path).unwrap();
+    for mut doc in docs(path, kind) {
+        let before = doc.clone();
+        for (at, lost) in [
+            ("/envelope", "heard"),
+            ("/automatic", "heard"),
+            ("/automatic", "heard_past"),
+            ("", "aloud"),
+        ] {
+            if let Some(of) = doc.pointer_mut(at).and_then(|d| d.as_object_mut()) {
+                of.remove(lost);
+            }
+        }
+        db.execute(
+            "UPDATE docs SET body = ?1 WHERE kind = ?2 AND body = ?3",
+            [doc.to_string(), kind.into(), before.to_string()],
+        )
+        .unwrap();
+    }
+}
+
+/// #2189: a release that does not know what was heard finds none of it waiting,
+/// whatever it writes again loses nothing for good, and what was past its limit
+/// is past it here again, until a person writes.
+#[test]
+fn what_was_heard_is_not_there_for_an_earlier_release_and_comes_back_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let config = || CoreConfig {
+        adapter: daimon_core::contract::AdapterConfig::default(),
+        ..limited()
+    };
+    let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
+    let sid = s.conversation("c1", "alpha");
+    let answered = s.hear_counted("c1", "one call", false);
+    s.serve(&sid, "here");
+    let kept = s.hear_counted("c1", "past it", true);
+    s.advance(60_000);
+    let seen = |s: &Sim| serde_json::to_value(s.original(&kept)).unwrap();
+    let before = seen(&s);
+    let told = notices_all(&s);
+    drop(s);
+    let whole = docs(&path, "original");
+    assert_eq!(whole.len(), 2);
+
+    let mut s = Sim::reopen(&path, config(), caps(), 100_000);
+    assert!(s.core.owes_heard_aside());
+    for _ in 0..2 {
+        let t = s.t();
+        s.core.set_heard_aside(t).unwrap();
+        assert!(!s.core.owes_heard_aside());
+    }
+    // Nothing goes on here until it is back, nor is that said.
+    s.advance(60_000);
+    assert!(s.take_prepare(&sid).is_none());
+    drop(s);
+    let there = docs(&path, "original");
+    assert_eq!(there.len(), 1, "it would take it: {there:?}");
+    assert_eq!(there[0]["id"], answered.0);
+    for kind in ["original", "conversation", "delivery"] {
+        written_before(&path, kind);
+    }
+
+    let mut s = Sim::reopen(&path, config(), caps(), 200_000);
+    let t = s.t();
+    s.core.serves_again(t).unwrap();
+    assert_eq!(seen(&s), before);
+    assert_eq!(notices_all(&s), told, "it is not said again");
+    assert!(docs(&path, "heard_aside").is_empty());
+    let same = docs(&path, "original");
+    let origin = |all: &[serde_json::Value]| {
+        let of = all.iter().map(|o| o["envelope"]["heard"].clone());
+        of.collect::<Vec<_>>()
+    };
+    assert_eq!(origin(&same), origin(&whole));
+    s.advance(60_000);
+    s.boot(&sid);
+    assert!(s.take_prepare(&sid).is_none(), "its limit was let go of");
+    s.say("c1", "it is me");
+    for _ in 0..2 {
+        if s.outcome_of(&kept) != "settled" {
+            s.serve(&sid, "yes");
+        }
+    }
+    assert_eq!(s.outcome_of(&kept), "settled");
+}
+
+fn notices_all(s: &Sim) -> usize {
+    (s.obs().deliveries.iter())
+        .filter(|d| d.kind == DeliveryKind::Notice)
+        .count()
+}
+
+/// #2189: one that a turn has is not set aside: nothing is changed then. A
+/// person closes it where its turn cannot end, and that is the way out.
+#[test]
+fn what_was_heard_and_a_turn_has_ends_first_or_a_person_closes_it() {
+    let mut s = sim(caps());
+    let sid = s.conversation("c1", "alpha");
+    let one = s.hear("c1", "one call");
+    s.start(&sid);
+    assert_eq!(s.core.heard_begun(), [(c("c1"), one.clone())]);
+    let t = s.t();
+    let no = s.core.set_heard_aside(t).unwrap_err().to_string();
+    assert!(no.contains(&one.0) && no.contains("under way"), "{no}");
+    assert!(s.core.owes_heard_aside());
+    let t = s.t();
+    let closed = s.core.close_projects(t, "it does not start").unwrap();
+    assert_eq!(closed.len(), 1, "{closed:?}");
+    assert!(s.core.heard_begun().is_empty());
+    let t = s.t();
+    s.core.set_heard_aside(t).unwrap();
+    s.core.serves_again(t).unwrap();
+    assert!(s.original(&one).heard.is_some());
+    assert_eq!(s.outcome_of(&one), "interrupted");
+}

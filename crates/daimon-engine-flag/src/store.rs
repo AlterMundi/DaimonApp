@@ -142,7 +142,11 @@ pub(crate) fn owner_in(conn: &Connection, key: &ConversationKey) -> Result<Owner
     }
 }
 
-fn cursor_in(conn: &Connection, key: &ConversationKey, engine: Engine) -> Result<u64, FlagError> {
+pub(crate) fn cursor_in(
+    conn: &Connection,
+    key: &ConversationKey,
+    engine: Engine,
+) -> Result<u64, FlagError> {
     Ok(conn
         .query_row(
             "SELECT position FROM cursors WHERE conversation = ?1 AND engine = ?2",
@@ -253,7 +257,7 @@ fn stopped(why: &str) -> String {
     format!("moves of its class are stopped: {why}")
 }
 
-fn kept_in(conn: &Connection, key: &str) -> Result<Option<Value>, FlagError> {
+pub(crate) fn kept_in(conn: &Connection, key: &str) -> Result<Option<Value>, FlagError> {
     let text: Option<String> = conn
         .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
         .optional()?;
@@ -921,6 +925,7 @@ impl FlagStore {
         tx.execute_batch(crate::holds::HOLDS)?;
         tx.execute_batch(crate::away::PUT_AWAY)?;
         tx.execute_batch(crate::given::GIVEN)?;
+        tx.execute_batch(crate::aside::ASIDE)?;
         for (column, definition) in crate::gateway::GATEWAY_COLUMNS {
             let sql =
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('gateway_answers') WHERE name = ?1)";

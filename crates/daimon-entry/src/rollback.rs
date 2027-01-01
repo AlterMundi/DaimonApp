@@ -70,12 +70,15 @@ const NEW_SETTINGS: [&str; 14] = [
 ///    and its sessions would go on with no memory and no word of it;
 /// 5. a being that is only in the app (`app_home`, #2129): it does not serve
 ///    one. The number is the only word on it: what an earlier entry says of
-///    such a configuration depends on the order of its settings.
+///    such a configuration depends on the order of its settings;
+/// 6. what a microphone heard (#2189): it would take what waits as any module's
+///    message, past its limit, and lose where it was heard. What waits is set
+///    aside ([`leave`]); what a turn has is a blocker.
 ///
 /// The first release that writes a message or a delivery of a client that the
 /// core does not name (`Surface::Client`, #1787) takes the next number: one from
 /// before that surface does not open a record that has it.
-pub(crate) const STATE: u32 = 5;
+pub(crate) const STATE: u32 = HEARD;
 /// The first number whose release reads the pause.
 pub(crate) const PAUSES: u32 = 2;
 /// The first number whose release serves the conversations kept for projects.
@@ -85,6 +88,8 @@ const MEMORIES: u32 = 4;
 /// The first number whose release serves a being that is only in the app.
 /// `scripts/topic/releases.py` has it too.
 pub(crate) const APP_HOME: u32 = 5;
+/// The first number whose release knows what a microphone heard.
+const HEARD: u32 = daimon_engine_flag::READS_HEARD;
 /// How the blocker of a pause begins.
 const PAUSED: &str = "everything is paused until ";
 /// Ends every other blocker that is over by itself: with one, the entry that
@@ -374,8 +379,7 @@ pub(crate) struct Found {
 /// entry is not down, or that fails. With `only_looks` nothing is left, and the
 /// entry may run. The pause is read once, for all that is said of it. A
 /// release that serves projects is asked of the memory bindings, where it does
-/// not read those of DMK v4, and of the being's home, and of nothing else: the
-/// store is not opened.
+/// not read those of DMK v4, of the being's home and of what was heard.
 pub(crate) fn check(path: &Path, reads: u32, only_looks: bool) -> Result<Found, String> {
     if reads >= STATE {
         return Ok(Found::default());
@@ -394,22 +398,57 @@ pub(crate) fn check(path: &Path, reads: u32, only_looks: bool) -> Result<Found, 
     if reads < MEMORIES {
         blockers.extend(converted_bindings(&config)?);
     }
-    let mut owes = false;
+    let mut view = core_view(&config, &[])?;
+    let owes = (reads < PROJECTS && view.owes_earlier, view.owes_heard);
+    blockers.extend(std::mem::take(&mut view.heard_begun).iter().map(|id| {
+        format!(
+            "{id}, which a microphone heard, is under way, and an earlier entry would lose where it was heard; {GOES_BACK_BY_ITSELF}, or a person closes it (`daimon-release close-projects`)"
+        )
+    }));
     if reads < PROJECTS {
-        let view = core_view(&config, &[])?;
-        owes = view.owes_earlier;
         blockers.extend(projects(view));
     }
     if reads == 0 {
         blockers.extend(before_the_first(path)?);
     }
-    if owes && blockers.is_empty() && !only_looks {
-        crate::sessions::with_it_down(&config, Duration::ZERO, |core, now, _| {
-            core.leave_for_earlier(now).map_err(|e| e.to_string())
-        })?;
+    if blockers.is_empty() && !only_looks {
+        leave(&config, reads, owes)?;
     }
     let until = paused.filter(|_| blockers.len() == 1);
     Ok(Found { blockers, until })
+}
+
+/// Leaves for an earlier entry, of a release that says `reads` of itself, what it
+/// needs of the requests of projects, and sets aside what was heard, in the core
+/// and in the journal: each only where there is some. From here on no producer
+/// gives this conversation what that entry does not know.
+fn leave(config: &Config, reads: u32, (projects, heard): (bool, bool)) -> Result<(), String> {
+    let key = ConversationKey::new(&config.conversation.id);
+    let aside = |flag: &mut FlagStore| {
+        let n = flag.set_aside(&key, reads).map_err(|e| e.to_string())?;
+        if n > 0 {
+            eprintln!("daimon-entry: {n} in the journal set aside until a later release serves");
+        }
+        Ok(())
+    };
+    if !projects && !heard {
+        if !there(&config.flag_store)? {
+            return Ok(());
+        }
+        let mut flag = FlagStore::open(&config.flag_store).map_err(|e| e.to_string())?;
+        let _writer = crate::writer_lock(&config.flag_store, &key, Duration::ZERO)
+            .map_err(|e| format!("stop its entry first: {e}"))?;
+        return aside(&mut flag);
+    }
+    crate::sessions::with_it_down(config, Duration::ZERO, |core, now, flag| {
+        if projects {
+            core.leave_for_earlier(now).map_err(|e| e.to_string())?;
+        }
+        if heard {
+            core.set_heard_aside(now).map_err(|e| e.to_string())?;
+        }
+        flag.with(aside).ok_or("engine flag store poisoned")?
+    })
 }
 
 /// The memory bindings of the harnesses' MCP lists that only a release that
@@ -916,6 +955,10 @@ struct CoreView {
     projects: Vec<(String, Vec<String>)>,
     /// An earlier entry needs what was not left for it of their requests.
     owes_earlier: bool,
+    /// What was heard is to be set aside for it.
+    owes_heard: bool,
+    /// What was heard and a turn has.
+    heard_begun: Vec<String>,
     /// Whoever asked them has what they answered.
     told: bool,
 }
@@ -1004,6 +1047,10 @@ fn core_view(config: &Config, keys: &[String]) -> Result<CoreView, Unfit> {
                 .map(|(id, open)| (id.0, open))
                 .collect(),
             owes_earlier: core.owes_earlier(),
+            owes_heard: core.owes_heard_aside(),
+            heard_begun: (core.heard_begun().into_iter())
+                .map(|(_, id)| id.0)
+                .collect(),
             told: told(config, &core)?,
         })
     })
