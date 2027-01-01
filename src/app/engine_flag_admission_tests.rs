@@ -2854,7 +2854,9 @@ async fn the_daimon_is_told_once_of_a_clip_whose_transcription_never_began() {
         f.change("CREATE TABLE kept AS SELECT doc,created_at FROM conversation_inputs");
         for other in [
             r#"doc=json_set(doc,'$.voice.avatar_interrupt',json('true'))"#,
-            r#"doc=json_set(doc,'$.voice.transcription',json('{}'))"#,
+            r#"doc=json_set(doc,'$.voice.transcription',json('{"audio_sha256":"a",
+                "configured_transcriber":"c","committed_at":"2027-01-01T00:00:00Z","audio_millis":1,
+                "preparation_millis":1,"transcription_millis":1,"interpretation":"i"}'))"#,
             r#"doc=json_remove(doc,'$.voice')"#,
             r#"doc=json_set(doc,'$.client',json('{"surface":"deploy-canary"}'))"#,
             r#"created_at=strftime('%Y-%m-%dT%H:%M:%f+00:00','now','-25 hours')"#,
