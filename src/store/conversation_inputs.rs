@@ -686,9 +686,6 @@ pub(super) fn deliverable_on(conn: &Connection, input: &ConversationInput) -> Re
     Ok(())
 }
 
-/// A clip of a live session: only its own completed receipt has its words.
-pub(crate) const LIVE_RECEIPT: &str = "live_receipt_missing";
-
 const VOICE_ASKED: &str =
     "SELECT json_extract(details_json,'$.original'),MAX(json_extract(details_json,'$.asked'))
      FROM audit_log WHERE action='conversation_voice_again'
@@ -743,8 +740,6 @@ fn voice_again_refusal_on(
         Some("held")
     } else if validate_source_attachments(conn, input).is_err() {
         Some("attachment_missing")
-    } else if crate::voice::live_profile(voice.transcription_profile.as_deref()) {
-        Some(LIVE_RECEIPT)
     } else {
         None
     })
@@ -2092,7 +2087,7 @@ impl Store {
                 bail!("A new transcription requires the same voice original");
             }
             if voice_asked_on(&tx, &[id])?.get(id).copied().unwrap_or(0) != asked
-                || voice_again_refusal_on(&tx, &input)?.is_some_and(|why| why != LIVE_RECEIPT)
+                || voice_again_refusal_on(&tx, &input)?.is_some()
             {
                 return Ok((input, false));
             }

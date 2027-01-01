@@ -94,11 +94,21 @@ class Retention(unittest.TestCase):
         record,value=self.live_only();record.unlink()
         with patch.object(asr,'openai_recognizer',side_effect=AssertionError('No second model')):
             for completed in (False,True):
-                with self.assertRaisesRegex(asr.RenderError,'no-second-asr'):
+                with self.assertRaises(asr.NoReceipt):
                     asr.process(self.source,self.binding,completed_only=completed)
             record.write_text(json.dumps(value))
             self.assertEqual(asr.process(self.source,self.binding,completed_only=True)['text'],value['text'])
         self.assertEqual(self.calls(),0)
+    def test_only_a_missing_live_receipt_is_told_as_such(self):
+        record,value=self.live_only()
+        def cause():
+            output=io.StringIO()
+            with patch.object(sys,'argv',['asr','--binding',str(self.binding),str(self.source)]),patch('sys.stdout',output):
+                self.assertEqual(asr.main(),1)
+            return json.loads(output.getvalue())['cause']
+        for wrong in ({'source_sha256':'0'*64},{'final':False},{'text':''}):
+            record.write_text(json.dumps({**value,**wrong}));self.assertEqual(cause(),'other')
+        record.unlink();self.assertEqual(cause(),'no_receipt')
     def test_live_only_qwen_and_gemini_keep_their_actual_live_model(self):
         record,value=self.live_only('gemini-3.5-transcribe-live')
         result=asr.process(self.source,self.binding)

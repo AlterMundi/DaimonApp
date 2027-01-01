@@ -1,6 +1,6 @@
 //! Authenticated conversation ingress into the existing native worker and steer.
 use super::*;
-use crate::store::{ConversationInput, ConversationInputEvent as E, LIVE_RECEIPT};
+use crate::store::{ConversationInput, ConversationInputEvent as E};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -221,13 +221,11 @@ pub(super) fn decorate_voice(
         return Ok(());
     };
     let mut why_not = app.shared.store.conversation_voice_again_refusal(input)?;
-    if why_not.is_none_or(|why| why == LIVE_RECEIPT) {
+    if why_not.is_none() {
         let profile = voice.transcription_profile.as_deref();
         let configured = app.shared.config.voice.as_ref().is_some_and(|config| {
-            config.select_profile(profile).is_ok_and(|config| {
-                !crate::voice::live_profile(profile)
-                    || config.completed_transcription_command.is_some()
-            })
+            config.select_profile(profile).is_ok()
+                && (!crate::voice::live_profile(profile) || config.file_beside(profile).is_some())
         });
         if !configured {
             why_not = Some("not_configured");
@@ -911,9 +909,7 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
             );
             let answer = response(app, &input, false)?;
             let state = &answer["voice_again"];
-            if state["asked"] != asked
-                || state["offered"] != true && state["why_not"] != LIVE_RECEIPT
-            {
+            if state["asked"] != asked || state["offered"] != true {
                 return Ok(answer);
             }
         }
@@ -2858,7 +2854,6 @@ enum VoiceMode {
     /// Recovery that only reads an already completed transcript.
     Completed,
     /// The new transcription the person asked for, after the failure they saw.
-    /// Of a live session, the reading of its own completed receipt once more.
     Again {
         asked: u32,
     },
@@ -2920,14 +2915,22 @@ async fn voice_submit(
         .as_ref()
         .context("Voice input is not configured")?;
     let profile = request.transcription_profile.as_deref();
+    // A live session that left no transcript: the kept sound is transcribed as a
+    // file. Never for the Avatar, nor by a reader of completed transcripts.
+    let mut file = config.file_beside(profile).filter(|_| {
+        mode != VoiceMode::Completed
+            && request.foreground_dialogue.is_none()
+            && !request.avatar_interrupt
+    });
     let mut config = config.select_profile(profile)?;
-    let again = matches!(mode, VoiceMode::Again { .. });
-    config.new_attempt = again && !crate::voice::live_profile(profile);
+    config.new_attempt = matches!(mode, VoiceMode::Again { .. });
+    if let Some(file) = &mut file {
+        file.new_attempt = config.new_attempt;
+    }
     // A deferred acoustic reservation starts no recognizer and therefore does
     // not require an unused completed-transcript command. Ordinary foreground
     // recovery still selects only its configured completed reader.
     let completed_only = mode == VoiceMode::Completed
-        || (again && !config.new_attempt)
         || (request.foreground_dialogue.is_some() && !request.defer_foreground);
     if completed_only {
         config.transcription_command = config
@@ -3135,14 +3138,19 @@ async fn voice_submit(
                     .as_ref()
                     .context("Missing voice capture")?
                     .audio_sha256;
-                let (text, proof) = crate::voice::transcribe_committed(
-                    &config,
-                    &path,
-                    None,
-                    Some(&captured.id),
-                    Some(expected),
-                )
-                .await?;
+                let transcribe = async |config| {
+                    let id = Some(captured.id.as_str());
+                    crate::voice::transcribe_committed(config, &path, None, id, Some(expected))
+                        .await
+                };
+                let mut written = transcribe(&config).await;
+                if let (Some(file), Err(error)) = (&file, &written)
+                    && crate::voice::VoiceFailureCause::from_error(error)
+                        .is_some_and(|c| c.class == crate::voice::VoiceFailureClass::NoReceipt)
+                {
+                    written = transcribe(file).await;
+                }
+                let (text, proof) = written?;
                 let _ingress = worker.shared.conversation_ingress.lock().await;
                 let ready = worker
                     .shared

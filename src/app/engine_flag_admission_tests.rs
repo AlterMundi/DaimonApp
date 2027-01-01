@@ -2406,6 +2406,10 @@ struct FailedClip {
 #[cfg(unix)]
 impl FailedClip {
     async fn new(profile: Option<&str>) -> Self {
+        Self::with(profile, &["openai", "openai-live"]).await
+    }
+
+    async fn with(profile: Option<&str>, configured: &[&str]) -> Self {
         use sha2::Digest;
         use std::os::unix::fs::PermissionsExt;
         let (mut app, db, dir, driver) = general_on(Engine::Old);
@@ -2419,18 +2423,26 @@ impl FailedClip {
             at("calls"),
             at("fails")
         );
-        // The reader of a live session's receipt, which comes late.
-        let late = format!("[ -e '{}' ] && {words}", at("receipt"));
+        // The reader of a live session's receipt: none, or one that is wrong.
+        let live = format!(
+            r#"[ -e '{}' ] && {{ {words}; exit; }}
+[ -e '{}' ] && exit 1
+echo '{{"cause":"no_receipt"}}'; exit 1"#,
+            at("receipt"),
+            at("wrong")
+        );
         let shell = |script: &str| json!(["/bin/sh", "-c", script, "voice"]);
         Arc::get_mut(&mut app.shared).unwrap().config.voice = Some(
             serde_json::from_value(json!({"transcription_command": shell(&file),
             "transcriber_label": "fixture", "transcription_profiles": {
                 "openai": {"transcription_command": shell(&file), "transcriber_label": "file"},
-                "openai-live": {"transcription_command": ["/bin/false"],
-                    "transcriber_label": "live",
-                    "completed_transcription_command": shell(&late)}}}))
+                "openai-live": {"transcription_command": shell(&live),
+                    "transcriber_label": "live"}}}))
             .unwrap(),
         );
+        let voice = Arc::get_mut(&mut app.shared).unwrap().config.voice.as_mut();
+        (voice.unwrap().transcription_profiles)
+            .retain(|name, _| configured.contains(&name.as_str()));
         let id = uuid::Uuid::now_v7().to_string();
         let kept = std::path::PathBuf::from(format!("{}.voice", db.path().display()));
         std::fs::create_dir(&kept).unwrap();
@@ -2686,27 +2698,64 @@ async fn one_press_is_one_call_also_when_its_request_comes_again_after_a_failure
     assert!(unnamed.is_err(), "it names no failure");
 }
 
-/// SabioAstra on #2045, 2: nothing but its own session's completed receipt
-/// gives the words of a live clip, also when its provider's file transcriber is
-/// configured.
+/// #2187: a live session that left no transcript is not the end of the clip: its
+/// kept sound goes once to the file transcriber beside it, which the proof
+/// names. If that fails too, the person can ask again, and only they.
 #[cfg(unix)]
 #[tokio::test]
-async fn a_live_clip_is_only_read_from_its_own_receipt() {
+async fn a_live_clip_with_no_receipt_is_transcribed_from_its_sound() {
     let f = FailedClip::new(Some("openai-live")).await;
-    let missing = |asked| {
-        json!({"offered": false, "why_not": "live_receipt_missing", "asked": asked,
-            "failure": {"class": "other", "exit_status": 1}})
-    };
-    assert_eq!(f.settled().await["voice_again"], missing(0));
+    assert_eq!(f.calls(), 1, "one call of the file transcriber");
+    let failed = json!({"offered": true, "why_not": null, "asked": 0,
+        "failure": {"class": "network", "exit_status": 1}});
+    assert_eq!(f.settled().await["voice_again"], failed);
+    // The same upload again, as after a restart, and the reader of completed
+    // transcripts call nobody.
+    let mut request = f.request.clone();
+    request.as_object_mut().unwrap().remove("again");
+    let _ = f.command(format!("voice recover {request}")).await;
+    request["mime"] = json!("audio/wav");
+    request["transcription_profile"] = json!("openai-live");
+    f.command(format!("voice submit {request}")).await.unwrap();
+    assert_eq!(f.settled().await["voice_again"], failed);
+    assert_eq!(f.calls(), 1);
     f.again(0).await.unwrap();
-    assert_eq!(f.settled().await["voice_again"], missing(1));
+    let done = f.settled().await;
+    assert_eq!(done["text"], "lo que dije", "{done}");
+    assert_eq!(done["voice"]["transcription_profile"], "openai-live");
+    let by = &done["voice"]["transcription"]["configured_transcriber"];
+    assert_eq!(by, "file");
+    assert_eq!(f.calls(), 2);
+}
+
+/// #2187: a receipt that came late is read first, and one that is wrong stays a
+/// failure, also when the person asks again.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_live_receipt_is_read_before_any_call_and_a_wrong_one_is_a_failure() {
+    let f = FailedClip::new(Some("openai-live")).await;
+    std::fs::write(f.dir.path().join("wrong"), "").unwrap();
+    f.again(0).await.unwrap();
+    let state = &f.settled().await["voice_again"];
+    assert_eq!(state["failure"]["class"], "other", "{state}");
     std::fs::write(f.dir.path().join("receipt"), "").unwrap();
     f.again(1).await.unwrap();
     let done = f.settled().await;
-    assert_eq!(done["text"], "lo que dije", "{done}");
     let by = &done["voice"]["transcription"]["configured_transcriber"];
-    assert_eq!(by, "live");
-    assert_eq!(f.calls(), 0, "no file transcriber");
+    assert_eq!(by, "live", "{done}");
+    assert_eq!(f.calls(), 1, "only that of the first failure");
+}
+
+/// #2187: with no file transcriber beside it, nothing is offered.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_live_clip_with_no_file_transcriber_beside_it_only_fails() {
+    let f = FailedClip::with(Some("openai-live"), &["openai-live"]).await;
+    let state = &f.settled().await["voice_again"];
+    assert_eq!(state["offered"], false);
+    assert_eq!(state["why_not"], "not_configured");
+    assert_eq!(state["failure"]["class"], "no_receipt");
+    assert_eq!(f.calls(), 0);
 }
 
 /// SabioAstra on #2045, 5: the engine that has the conversation says first

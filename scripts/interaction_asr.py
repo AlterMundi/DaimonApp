@@ -51,6 +51,10 @@ LIVE_MODELS = ('qwen-audio-3.0-realtime-plus', 'gemini-3.5-transcribe-live',
                'gemini-transcribe-live-1', 'gemini-3.8-live', 'gpt-live-transcribe')
 
 
+class NoReceipt(RenderError):
+    """The live session of this clip left no completed transcript at all."""
+
+
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -228,6 +232,8 @@ def earlier_attempts(path):
 
 def failure_cause(error):
     """A fixed class for the caller; never a provider's words or a path."""
+    if isinstance(error, NoReceipt):
+        return 'no_receipt'
     seen = []
     while error is not None and error not in seen and len(seen) < 8:
         seen.append(error)
@@ -465,7 +471,7 @@ def process_live_result(source, binding, binding_bytes, cfg, include_retention):
         else:
             prepared=streaming_result(cfg,source,source_hash)
             if prepared is None:
-                raise RenderError('live-transcript-not-complete-no-second-asr')
+                raise NoReceipt('live-transcript-not-complete')
             if private_bytes(binding,16384)!=binding_bytes:
                 raise RenderError('live-transcript-binding-changed')
             state={**identity,'phase':'completed','preparation_kind':'streaming',
