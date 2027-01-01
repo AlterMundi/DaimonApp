@@ -6,6 +6,7 @@ import base64
 import copy
 import hashlib
 import json
+import os
 import pathlib
 import struct
 import sys
@@ -15,7 +16,8 @@ from questions_io import Journey
 
 class Goals(Journey):
     def fixture_native_thread_id(self, number):
-        return f"native-topic-{number}"
+        # The mover looks for a session in the processes of the whole host: fixtures that run at once need ids of their own (run_cases).
+        return f"native-{os.environ.get('FIXTURE_SESSIONS', '')}topic-{number}"
 
     def __init__(self,binary,mode='complete'):
         self.goals={}; self.clients={}; self.native_turns=0; self.holding={}

@@ -317,7 +317,8 @@ class Rig:
         with self.bot.lock:
             return [m for m in self.bot.sent if needle in m.get('text', '') and m.get('message_thread_id') == 8]
 
-    def old_read(self, needle, thread='native-topic-7'):
+    def old_read(self, needle, thread=None):
+        thread = thread or self.j.fixture_native_thread_id(7)
         with self.j.lock:
             sent = [r['params'] for r in self.j.rpc if r.get('method') in ('turn/start', 'turn/steer')
                     and r['params'].get('threadId') == thread]
