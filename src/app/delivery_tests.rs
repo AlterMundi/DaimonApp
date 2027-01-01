@@ -7,8 +7,8 @@ use crate::{
     tele_daimon::delivery::Receiver,
     telegram::{TelegramClient, tests::serve_api},
 };
-use daimon_client::delivery::{File, Message, Stage};
-use daimon_engine_flag::{FlagStore, OutState};
+use daimon_client::delivery::{File, Message, Part, Reads, Stage, Stretch, Words};
+use daimon_engine_flag::{ConversationKey, FlagStore, OutState};
 use std::path::PathBuf;
 
 const HERE: &str = "100:7";
@@ -30,6 +30,17 @@ async fn served() -> (tempfile::TempDir, PathBuf, FlagStore, impl Drop) {
         .await
         .unwrap();
     (dir, socket, store, db.into_temp_path())
+}
+
+fn bare(text: &str) -> Words {
+    Words {
+        text: text.into(),
+        made_of: Vec::new(),
+    }
+}
+
+fn stretch(end: usize, reads: Reads) -> Stretch {
+    Stretch { end, reads }
 }
 
 fn says(id: &str, said: &Said) -> OutItem {
@@ -105,7 +116,7 @@ async fn telegram_shows_what_a_conversation_owes_and_answers_for_it() {
     });
 
     let message = Message {
-        text: "<b>as it is</b>".into(),
+        words: bare("<b>as it is</b>"),
         answers: Some("7".into()),
         ..Message::default()
     };
@@ -115,7 +126,7 @@ async fn telegram_shows_what_a_conversation_owes_and_answers_for_it() {
     assert_eq!(became(&store, "m").await, published("41"));
     let live = |text: &str| Said::Live {
         receipt: "41".into(),
-        text: Some(text.into()),
+        words: Some(bare(text)),
     };
     store.put_out(&says("l1", &live("more")), now()).unwrap();
     assert_eq!(became(&store, "l1").await, published("41"));
@@ -130,7 +141,7 @@ async fn telegram_shows_what_a_conversation_owes_and_answers_for_it() {
     // One that this conversation did not show here never leaves the Gateway.
     let other = Said::Live {
         receipt: "9".into(),
-        text: None,
+        words: None,
     };
     store.put_out(&says("l4", &other), now()).unwrap();
     assert_eq!(failure(&became(&store, "l4").await), Some(Failed::Refused));
@@ -438,4 +449,81 @@ async fn an_order_is_answered_while_deliveries_are_waited_for() {
         took = order => assert!(took < Duration::from_secs(4), "{took:?}"),
         _ = waiting => panic!("the order waited for the deliveries"),
     }
+}
+
+/// A Gateway of an earlier release refuses the word of what was shown. The
+/// next one is told, and gives nothing again.
+#[tokio::test]
+async fn what_was_shown_is_said_to_the_gateway_that_takes_it() {
+    let (dir, socket, mut store, _db) = served().await;
+    let sent = json!({"ok": true, "result": {"message_id": 41, "date": 0,
+        "chat": {"id": 100, "type": "private"}, "message_thread_id": 7}});
+    let refused = json!({"ok": false, "error_code": 400,
+        "description": "Bad Request: can't parse entities"});
+    let (api, telegram) = serve_api(vec![(400, refused), (200, sent)]);
+    // The word of what was shown goes back and forth by another socket, which
+    // passes everything on, and refuses the first two times it is said.
+    let door = private();
+    let front = door.path().join("owner.sock");
+    let listener = crate::control_client::bind_owner(&front).await.unwrap();
+    let words = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let said = words.clone();
+    let passes = tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        while let Ok((stream, _)) = listener.accept().await {
+            let (socket, said) = (socket.clone(), said.clone());
+            tokio::spawn(async move {
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                let word = request["gateway_client"]["operation"] == operation::RECEIPT;
+                let times = std::sync::atomic::Ordering::SeqCst;
+                let answer = if word && said.fetch_add(1, times) < 2 {
+                    json!({"schema": GATEWAY_CLIENT_API, "ok": false,
+                        "reason": "unsupported_operation"})
+                } else {
+                    crate::control_client::request(&socket, request)
+                        .await
+                        .unwrap()
+                };
+                let _ = stream.write_all(format!("{answer}\n").as_bytes()).await;
+            });
+        }
+    });
+    let client = TelegramClient::new("token".into(), api);
+    let mut receiver = Receiver::new(&front, &client);
+    let running = tokio::spawn(async move {
+        let _ = tokio::time::timeout(Duration::from_secs(60), receiver.run()).await;
+    });
+    let message = Message {
+        words: Words {
+            text: "Ana · app\n**bold** <i>".into(),
+            made_of: vec![
+                stretch(11, Reads::Heading),
+                stretch(23, Reads::Markdown(Part::default())),
+            ],
+        },
+        ..Message::default()
+    };
+    store
+        .put_out(&says("m", &Said::Message(message)), now())
+        .unwrap();
+    assert_eq!(became(&store, "m").await, published("41"));
+    assert_eq!(words.load(std::sync::atomic::Ordering::SeqCst), 3);
+    running.abort();
+    passes.abort();
+    let asked = telegram.join().unwrap();
+    assert_eq!(asked.len(), 2, "shown once");
+    assert_eq!(asked[0].1["parse_mode"], "HTML");
+    assert_eq!(
+        asked[0].1["text"],
+        "<b>Ana · app\n</b><b>bold</b> &lt;i&gt;"
+    );
+    assert_eq!(
+        asked[1].1["text"], "Ana · app\n**bold** <i>",
+        "its format was refused"
+    );
+    assert!(asked[1].1.get("parse_mode").is_none());
+    drop(dir);
 }

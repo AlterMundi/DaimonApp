@@ -128,19 +128,11 @@
           "type": "string"
         },
         "in_hand": {
-          "description": "All it has and could not answer for.",
+          "description": "The numbers of all it has and could not answer for.",
           "items": {
-            "maxItems": 2,
-            "minItems": 2,
-            "prefixItems": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "string"
-              }
-            ],
-            "type": "array"
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           },
           "type": "array"
         },
@@ -188,8 +180,14 @@
           "type": "string"
         },
         "id": {
-          "description": "Its id within the conversation.",
+          "description": "Its id within the conversation, the same each time.",
           "type": "string"
+        },
+        "number": {
+          "description": "Its number, of this time alone: if it cannot be shown now and is given\nagain later, it has another one.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         },
         "path": {
           "description": "Where its bytes are, for a receiver on the same host.",
@@ -208,6 +206,7 @@
         }
       },
       "required": [
+        "number",
         "conversation",
         "id",
         "place",
@@ -224,19 +223,11 @@
           "type": "string"
         },
         "in_hand": {
-          "description": "All it has and has not answered for, by conversation and id: one given\nto it that is not here never reached it, and is given again.",
+          "description": "The numbers of all it has and has not answered for: one given to it that\nis not here never reached it, and is given again.",
           "items": {
-            "maxItems": 2,
-            "minItems": 2,
-            "prefixItems": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "string"
-              }
-            ],
-            "type": "array"
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           },
           "type": "array"
         },
@@ -261,7 +252,7 @@
       "type": "object"
     },
     "deliveryOpen": {
-      "description": "Body of `delivery.open`. No `delivery.*` operation is in use yet: no\nconversation puts items for a client (#1787).",
+      "description": "Body of `delivery.open`.",
       "properties": {
         "client": {
           "description": "The client (`telegram`).",
@@ -293,13 +284,11 @@
           "description": "The client.",
           "type": "string"
         },
-        "conversation": {
-          "description": "The conversation of the item.",
-          "type": "string"
-        },
-        "id": {
-          "description": "Its id.",
-          "type": "string"
+        "number": {
+          "description": "The number of the item.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         },
         "outcome": {
           "$ref": "#/$defs/deliveryResult",
@@ -313,8 +302,7 @@
       "required": [
         "client",
         "run",
-        "conversation",
-        "id",
+        "number",
         "outcome"
       ],
       "type": "object"
@@ -1268,18 +1256,22 @@
               "description": "The receipt of that message.",
               "type": "string"
             },
-            "text": {
-              "description": "Its whole text. `None`: it is there no more.",
-              "type": [
-                "string",
-                "null"
-              ]
+            "words": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/saidWords"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Its whole text. `None`: it is there no more."
             }
           },
           "required": [
             "kind",
             "receipt",
-            "text"
+            "words"
           ],
           "type": "object"
         },
@@ -1382,8 +1374,107 @@
           "description": "It is shown and does not call the person.",
           "type": "boolean"
         },
+        "words": {
+          "$ref": "#/$defs/saidWords",
+          "description": "Its words."
+        }
+      },
+      "required": [
+        "words"
+      ],
+      "type": "object"
+    },
+    "saidPart": {
+      "description": "What a part of a longer text cannot say of itself, of its marks. The\ndefault is a whole text.",
+      "properties": {
+        "begun": {
+          "description": "Its first line began in the part before.",
+          "type": "boolean"
+        },
+        "block": {
+          "description": "The line that opened the block of code it begins in.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "closes": {
+          "default": 0,
+          "description": "The backticks of the longest line after it that may close a block.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "goes_on": {
+          "description": "Its last line goes on in the part after.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "closes"
+      ],
+      "type": "object"
+    },
+    "saidReads": {
+      "description": "How a text reads.",
+      "oneOf": [
+        {
+          "const": "as_it_is",
+          "description": "As it is.",
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A daimon's markdown, and which part of a longer text it is.",
+          "properties": {
+            "markdown": {
+              "$ref": "#/$defs/saidPart"
+            }
+          },
+          "required": [
+            "markdown"
+          ],
+          "type": "object"
+        },
+        {
+          "const": "heading",
+          "description": "Who wrote what follows, and from where.",
+          "type": "string"
+        }
+      ]
+    },
+    "saidStretch": {
+      "description": "One of the texts that a text is made of.",
+      "properties": {
+        "end": {
+          "description": "Where it ends, in bytes of the whole.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reads": {
+          "$ref": "#/$defs/saidReads",
+          "description": "How it reads."
+        }
+      },
+      "required": [
+        "end",
+        "reads"
+      ],
+      "type": "object"
+    },
+    "saidWords": {
+      "description": "The words of a text, with no markup of any client, and how they read.",
+      "properties": {
+        "made_of": {
+          "description": "The texts it is made of, in order: one has no mark of another's. What\nis after the last one is as it is.",
+          "items": {
+            "$ref": "#/$defs/saidStretch"
+          },
+          "type": "array"
+        },
         "text": {
-          "description": "Its words, as they are: no markup of any client.",
+          "description": "All of them.",
           "type": "string"
         }
       },
