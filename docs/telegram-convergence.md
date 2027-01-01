@@ -82,7 +82,7 @@ live receiving acceptance in every harness:
 ## Combined behavior and qualification
 
 The first useful increment adds genuine topic-local `/plan`, `/default` and
-`/questions` to the already functioning Telegram frontend. Buttons and quoted
+`/pending` to the already functioning Telegram frontend. Buttons and quoted
 or explicitly armed text respond to the exact native request; ordinary messages
 still steer. Multiple questions, asynchronous work, stale controls, concurrent
 topics, cancellation, unavailable modes and uncertain delivery have actual

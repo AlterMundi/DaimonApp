@@ -137,7 +137,7 @@ describes it.
 Stop first persists an owner-scoped admission fence and target snapshots.
 Journal admission captures a durable ownership epoch before attachment downloads
 or command preparation. Stop retires earlier epochs; queued/native-submission
-paths and Nexus respect the fence. Releasing it never revives an earlier input. New messages remain
+paths respect the fence. Releasing it never revives an earlier input. New messages remain
 journaled without native submission; uncertain already-transmitted input is not
 replayed. Known held messages remain retained for an explicit human decision;
 Resume does not secretly replay commands, expired question replies or input.

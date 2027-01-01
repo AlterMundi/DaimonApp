@@ -3029,7 +3029,6 @@ fn queue_root(
         return Ok(());
     }
     let source = shared.store.interaction_source(&i.id, i.human_id)?;
-    super::nexus::validate_input_target(shared, source.update_id, i.target, i.human_id)?;
     let forward = shared.store.routed_telegram_forward(&source)?;
     let prompt = if let Some(origin) = forward {
         format!(
@@ -3046,13 +3045,7 @@ fn queue_root(
             &i.text,
         )
     } else {
-        super::nexus::input_prompt(
-            shared,
-            source.update_id,
-            i.target,
-            i.human_id,
-            &packet(shared, i, None)?,
-        )?
+        packet(shared, i, None)?
     };
     let prompt = match written_earlier(shared, i)? {
         Some(note) if note.len() + prompt.len() <= 16 * 1024 => note + &prompt,
@@ -3113,8 +3106,6 @@ fn queue_root(
             general_quota: None,
             general_goal: None,
             goal: None,
-            nexus: None,
-            merge: None,
             stop_resume: None,
             interaction: Some(i.id.clone()),
             admission_epoch: epoch,
@@ -3401,24 +3392,7 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
             None => text,
         }
     } else {
-        match super::nexus::input_prompt(
-            &app.shared,
-            source.update_id,
-            i.target,
-            i.human_id,
-            &packet(&app.shared, &i, Some(active.turn_id))?,
-        ) {
-            Ok(text) => text,
-            Err(_) => {
-                failure(
-                    app.shared.clone(),
-                    &i.id,
-                    i.human_id,
-                    "Input context is unavailable for this worker",
-                );
-                return Ok(());
-            }
-        }
+        packet(&app.shared, &i, Some(active.turn_id))?
     };
     let text = match &active.controller_hint {
         Some(hint) => format!("{text}\n\n[Controller access for this execution]{hint}"),
@@ -3474,7 +3448,6 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
                 let selected = i.clone();
                 let active_local = active.turn_id;
                 let attributed_root = active.attributed_root;
-                let update = source.update_id;
                 let input_id = i.id.clone();
                 crate::codex::SteerInputAdmission::Async(Arc::new(move || {
                     let shared = shared.clone();
@@ -3511,7 +3484,6 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
                         {
                             bail!("Routed admission retired or held before native submission");
                         }
-                        super::nexus::validate_input_target(&shared, update, target, human)?;
                         anyhow::ensure!(
                             shared.store.interaction_target_execution_allowed(&selected)?,
                             "Routed target execution changed before native steering"

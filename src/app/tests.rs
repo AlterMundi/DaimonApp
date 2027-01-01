@@ -336,7 +336,6 @@ fn sample_config(db_path: PathBuf, default_cwd: PathBuf) -> Config {
         identity_prompt: None,
         engine_flag: None,
         heartbeat_preventive_sysops: None,
-        nexus: None,
         activity_projection_state: None,
         session_control: None,
         tribu: None,
@@ -738,8 +737,6 @@ async fn maintenance_hold_blocks_queued_turn_and_public_admission() {
             stop_resume: None,
             interaction: None,
             admission_epoch: app.shared.store.stop_admission_epoch(key).unwrap(),
-            nexus: None,
-            merge: None,
         },
         None,
         None,
@@ -3672,60 +3669,6 @@ fn workspace_cwd_change_keeps_the_topic_native_codex_thread() {
 }
 
 #[test]
-fn deliberate_nexus_binding_never_falls_back_to_latest_cwd_history() {
-    let _lock = codex_home_test_lock().lock().unwrap();
-    let home = tempfile::tempdir().unwrap();
-    let _guard = CodexHomeGuard::set(home.path());
-    let (mut app, _db) = sample_app();
-    let shared = Arc::get_mut(&mut app.shared).unwrap();
-    shared.config.nexus = Some(crate::nexus::NexusConfig {
-        python: "/local/python".into(),
-        operator: "/local/operator".into(),
-        workspace: "/local/nexus".into(),
-        state: "/local/state".into(),
-        listener_id: "listener".into(),
-        responder_ref: "daimon:test".into(),
-        launch_selector: "registered".into(),
-        poll_seconds: 3,
-        routes: vec![crate::nexus::NexusRoute {
-            table_id: "table".into(),
-            author_ref: "human:test".into(),
-            human_user_id: 100,
-            label: "Nexus".into(),
-            launch_enabled: true,
-            launch_selector: None,
-        }],
-    });
-    let key = SessionKey::new(100, Some(7));
-    shared
-        .store
-        .ensure_session(key, 100, &sample_defaults())
-        .unwrap();
-    shared
-        .store
-        .set_session_codex_thread(key, "existing-unavailable-history")
-        .unwrap();
-    shared.store.nexus_save_binding("table","human:test",&serde_json::json!({"target":{"listener_id":"listener","bot_id":123,"human_user_id":100,"chat_id":100,"topic_id":7,"native_thread_id":"existing-unavailable-history"}})).unwrap();
-    std::fs::create_dir_all(home.path().join("sessions")).unwrap();
-    std::fs::write(home.path().join("sessions/rollout-other.jsonl"),serde_json::json!({"type":"session_meta","payload":{"id":"unrelated-latest-thread","cwd":sample_workspace(),"timestamp":"2026-10-12T00:00:00Z","source":"exec"}}).to_string()).unwrap();
-    let session = app.shared.store.get_session(key).unwrap().unwrap();
-    let resolved = resolve_session_codex_binding_from_history(&app.shared, session).unwrap();
-    assert_eq!(
-        resolved.codex_thread_id.as_deref(),
-        Some("existing-unavailable-history")
-    );
-    assert_eq!(
-        app.shared
-            .store
-            .get_session(key)
-            .unwrap()
-            .unwrap()
-            .codex_thread_id,
-        resolved.codex_thread_id
-    );
-}
-
-#[test]
 fn keeps_truly_archived_session_unbound_when_no_active_replacement_exists() {
     let _lock = codex_home_test_lock().lock().unwrap();
     let codex_home = tempfile::tempdir().unwrap();
@@ -4130,8 +4073,6 @@ async fn retired_queue_packet_never_runs_after_stop_release() {
         general_quota: None,
         general_goal: None,
         goal: None,
-        nexus: None,
-        merge: None,
         stop_resume: None,
         interaction: None,
         admission_epoch: app.shared.store.stop_admission_epoch(key).unwrap(),

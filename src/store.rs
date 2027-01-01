@@ -85,7 +85,6 @@ pub(crate) use live_context::{
 };
 pub use live_tasks::LiveTaskActor;
 mod matrix;
-mod merging;
 mod new_core;
 pub(crate) use matrix::foreground::{
     ClaudeContinuation, WeCommission, WeOriginal, WePhase, WeSelection, valid_claude_scope,
@@ -114,7 +113,6 @@ pub(crate) use routed_portable::{ConsoleTerminalReceipt, ConsoleUnansweredReceip
 pub(crate) use routed_portable::{ResidentControllerClaim, ResidentRecovery};
 mod routing;
 mod session_requests;
-mod team_board;
 pub(crate) use session_requests::acknowledgements::ClarificationReceipt;
 pub(crate) use session_requests::{
     CrossReturn, MAX_CONTINUATION_BYTES, MAX_LOCAL_SESSION_DEPENDENCIES, MovedRequest,
@@ -367,11 +365,11 @@ mod continuity_seed;
 mod general_quota;
 mod lean_resume;
 mod native_recovery;
-mod nexus;
 mod observer;
 mod observer_cards;
 mod project_checkpoint;
 pub(crate) mod provider_quota;
+mod retired_tables;
 mod retired_fallback;
 mod workspace_migration;
 pub(crate) use continuity_seed::{
@@ -729,12 +727,10 @@ impl Store {
         store.init_interaction_creation()?;
         store.init_routing()?;
         store.init_session_requests()?;
-        store.init_team_board()?;
+        store.init_retired_tables()?;
         store.init_workflows()?;
         store.init_workflow_returns()?;
         store.init_delivery_audiences()?;
-        store.init_nexus()?;
-        store.init_merging()?;
         store.init_stopping()?;
         store.init_conversation_inputs()?;
         store.init_general_deliveries()?;

@@ -854,58 +854,20 @@ impl CodexRunner {
         expected: Option<&str>,
         client_id: &str,
     ) -> Result<Option<(String, String)>> {
-        Ok(self
-            .admitted_turn_observation(thread, expected, client_id, "full")
-            .await?
-            .map(|(id, status, _)| (id, status)))
-    }
-
-    pub async fn selected_turn_reply(
-        &self,
-        thread: &str,
-        turn: &str,
-    ) -> Result<Option<(String, String)>> {
-        Ok(self
-            .admitted_turn_observation(thread, Some(turn), "", "full")
-            .await?
-            .map(|(_, status, reply)| (status, reply)))
-    }
-
-    /// Native summary retains the actual final agent item, without tool-history
-    /// hydration. Use only for an exact already admitted terminal reply lookup.
-    pub async fn selected_turn_summary_reply(
-        &self,
-        thread: &str,
-        turn: &str,
-    ) -> Result<Option<(String, String)>> {
-        Ok(self
-            .admitted_turn_observation(thread, Some(turn), "", "summary")
-            .await?
-            .map(|(_, status, reply)| (status, reply)))
-    }
-
-    async fn admitted_turn_observation(
-        &self,
-        thread: &str,
-        expected: Option<&str>,
-        client_id: &str,
-        items_view: &str,
-    ) -> Result<Option<(String, String, String)>> {
         tokio::time::timeout(Duration::from_secs(10),async {
             let mut process=AppServerProcess::spawn(&self.binary,self.shared_app_server).await?;
             process.initialize().await?;
             let mut cursor:Option<String>=None;
             for _ in 0..10 {
-                let id=process.send_request("thread/turns/list",json!({"threadId":thread,"limit":100,"sortDirection":"desc","cursor":cursor,"itemsView":items_view})).await?;
+                let id=process.send_request("thread/turns/list",json!({"threadId":thread,"limit":100,"sortDirection":"desc","cursor":cursor,"itemsView":"full"})).await?;
                 let page=process.await_response(id).await?;
                 for turn in page["data"].as_array().context("native turn page malformed")? {
                     let id=turn["id"].as_str().context("native turn ID missing")?;
                     let matches=expected.map(|old|old==id).unwrap_or_else(||turn["items"].as_array().is_some_and(|items|items.iter().any(|item|item["type"]=="userMessage" && item["clientId"]==client_id)));
                     if matches {
                         let status=turn["status"].as_str().context("native turn status missing")?.to_string();
-                        let reply=turn["items"].as_array().map(|items|items.iter().filter(|item|item["type"]=="agentMessage" && item["phase"]=="final_answer").filter_map(|item|item["text"].as_str()).collect::<Vec<_>>().join("\n\n")).unwrap_or_default();
                         process.shutdown().await?;
-                        return Ok(Some((id.to_string(),status,reply)));
+                        return Ok(Some((id.to_string(),status)));
                     }
                 }
                 cursor=page["nextCursor"].as_str().map(str::to_string);
@@ -1679,11 +1641,8 @@ impl CodexRunner {
                     let mut texts=Vec::new();
                     for item in turn["items"].as_array().into_iter().flatten() {
                         if let Some((role,text))=native_handoff_text(item) {
-                            text_truncated |= text.chars().count()>4000 || text.starts_with("[Context integration /merge ");
-                            // Carry the provenance marker; don't circulate the imported packet again.
-                            let text=if text.starts_with("[Context integration /merge ") {
-                                text.lines().next().unwrap_or_default().to_string()+" [Previously received context; consult original provenance, not a new firsthand contribution.]"
-                            } else {text.chars().take(4000).collect::<String>()};
+                            text_truncated |= text.chars().count()>4000;
+                            let text=text.chars().take(4000).collect::<String>();
                             texts.push(format!("{role}: {text}"));
                         }
                     }

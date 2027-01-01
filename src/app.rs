@@ -60,7 +60,6 @@ mod identity_alerts;
 mod interactions;
 mod io;
 mod matrix;
-mod merging;
 mod model_selection;
 mod rollout_continuation;
 pub(crate) use model_selection::{NextModel, next_turn_on, valid_model_label};
@@ -70,7 +69,6 @@ mod native_account;
 mod native_recovery;
 mod new_core;
 mod new_core_controller;
-mod nexus;
 mod observer;
 mod original_delivery;
 mod portable_goal_controls;
@@ -115,7 +113,6 @@ mod stop_all;
 mod stop_orders;
 mod stopping;
 mod support;
-mod team_board;
 mod telegram_ingress;
 mod topic_failure_alerts;
 mod topic_publications;
@@ -352,8 +349,6 @@ struct QueuedTurn {
     /// same field (general::deliver_alert, topic_failure_alerts::delivery).
     general_goal: Option<String>,
     goal: Option<crate::codex::GoalActivation>,
-    nexus: Option<String>,
-    merge: Option<String>,
     stop_resume: Option<String>,
     interaction: Option<String>,
     admission_epoch: String,
@@ -801,7 +796,6 @@ impl App {
         }
         artifact_outputs::recover(self.shared.clone())?;
         tribu::start(self.clone()).await?;
-        nexus::start(self.clone()).await?;
         let maintenance_pending = scoped_maintenance::reconcile_startup(self)?;
         backend::recover_rollout_originals(self).await;
         stopping::start_control_socket(
@@ -1701,9 +1695,6 @@ impl App {
                 self.enqueue_turn(request, &message.chat.kind).await?;
             }
             ParsedInput::Bridge(command) => match command {
-                BridgeCommand::Nexus { args } => {
-                    nexus::command(self, message, user.tg_user_id, &args).await?;
-                }
                 BridgeCommand::Goal { args } => {
                     goals::handle_command(self, message, user.tg_user_id, &args).await?;
                 }
@@ -1759,15 +1750,6 @@ impl App {
                             text: "Fork did not finish. Some creation steps may already have succeeded; inspect the private fork audit before retrying. Existing conversations were preserved.".to_string(),
                             parse_mode: "HTML".to_string(), link_preview_options: None, reply_markup: None, reply_parameters: None,
                         }).await?;
-                    }
-                }
-                BridgeCommand::Merge { args } => {
-                    if merging::command(self, message, user.tg_user_id, &args)
-                        .await
-                        .is_err()
-                    {
-                        self.send_status(message.chat.id, message.message_thread_id,
-                            "Merge did not finish. Existing conversations were preserved; /merge status shows retained stages before you decide what to retry.").await?;
                     }
                 }
                 BridgeCommand::Topic { title } => {
@@ -2192,13 +2174,6 @@ impl App {
                         if stops.as_array().is_some_and(|rows| !rows.is_empty()) {
                             text.push_str(&format!("\n\nCoordinated Stop: {}", stops));
                         }
-                        let merges = self
-                            .shared
-                            .store
-                            .merge_status(session_key, user.tg_user_id)?;
-                        if !merges.contains("No context merges in this topic.") {
-                            text.push_str(&format!("\n\n{merges}"));
-                        }
                         if !uncertain.is_empty() {
                             text.push_str(&format!("\n\nUnconfirmed inputs in this topic: `{uncertain:?}`. Codex may have received them; review the conversation before retrying. They will not be resent automatically."));
                         }
@@ -2250,10 +2225,6 @@ impl App {
                         .bot_state_value(&format!("stopped_turn:{turn_id}"))?
                     {
                         self.send_plain_status(message.chat.id,message.message_thread_id,&format!("This work was stopped by a coordinated human request. Use /stop status {op} and /stop resume {op}; /retry does not replay its original input.")).await?;
-                        return Ok(());
-                    }
-                    if !self.shared.store.merge_local(turn_id)?.is_empty() {
-                        self.send_status(message.chat.id,message.message_thread_id,"This turn carried a context merge. Inspect /merge status; /merge resume ID only resumes known unadmitted context. /retry does not replay merge input.").await?;
                         return Ok(());
                     }
                     if self
@@ -3686,8 +3657,7 @@ impl App {
         chat_kind: &str,
         goal: Option<crate::codex::GoalActivation>,
     ) -> Result<()> {
-        self.enqueue_input(request, chat_kind, goal, None, None)
-            .await
+        self.enqueue_input(request, chat_kind, goal, None).await
     }
 
     async fn enqueue_stop_resume(
@@ -3701,16 +3671,15 @@ impl App {
         } else {
             "private"
         };
-        self.enqueue_input(request, kind, goal, None, Some(id.into()))
+        self.enqueue_input(request, kind, goal, Some(id.into()))
             .await
     }
 
     async fn enqueue_input(
         &self,
-        mut request: TurnRequest,
+        request: TurnRequest,
         chat_kind: &str,
         goal: Option<crate::codex::GoalActivation>,
-        nexus: Option<String>,
         stop_resume: Option<String>,
     ) -> Result<()> {
         self.ensure_session(request.session_key, request.from_user_id)?;
@@ -3742,13 +3711,6 @@ impl App {
         self.shared
             .store
             .voice_validate(update_id, request.session_key, request.from_user_id)?;
-        request.prompt = nexus::input_prompt(
-            &self.shared,
-            update_id,
-            request.session_key,
-            request.from_user_id,
-            &request.prompt,
-        )?;
         let admission = tribu::private_admission(&self.shared, &request, update_id)?;
         if let Some(a) = &admission {
             if !a.fresh || a.state != "queued" {
@@ -3773,8 +3735,6 @@ impl App {
                 general_quota: None,
                 general_goal: None,
                 goal,
-                nexus,
-                merge: None,
                 stop_resume,
                 interaction: None,
                 admission_epoch,
@@ -3848,8 +3808,7 @@ impl App {
             session_key,
             from_user_id,
         )?;
-        let mut contextual_text =
-            nexus::input_prompt(&self.shared, update_id, session_key, from_user_id, text)?;
+        let mut contextual_text = text.to_string();
         if !attachments.is_empty() {
             contextual_text.push_str(&format!(
                 "\n\nLocal files attached to this message:\n{}\nUse these exact files if relevant.",
@@ -4103,8 +4062,6 @@ impl App {
                 let target = turn.request.session_key;
                 let update_id = turn.update_id;
                 let admission = turn.tribu_admission.clone();
-                let nexus_id = turn.nexus.clone();
-                let merge_id = turn.merge.clone();
                 let conversation_input_id = turn.conversation_input.clone();
                 let portable = conversation_input_id
                     .as_deref()
@@ -4229,9 +4186,6 @@ impl App {
                 if let Some(id) = flag_return_id {
                     flag_return_outcome(&shared, &id, &result);
                 }
-                if let Some(id) = merge_id {
-                    let _ = shared.store.merge_finish(&id);
-                }
                 if let Some(id) = conversation_input_id {
                     if shared
                         .store
@@ -4241,11 +4195,6 @@ impl App {
                         tracing::warn!(
                             "Conversation input execution outcome could not be retained"
                         );
-                    }
-                }
-                if let Some(id) = nexus_id {
-                    if shared.store.nexus_finish(&id).is_err() {
-                        tracing::warn!("Nexus outcome retained without confirmed settlement");
                     }
                 }
                 if let Some(id) = admission {

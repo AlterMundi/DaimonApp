@@ -135,7 +135,7 @@ Explicit choices still win:
   never defaulted;
 - a controller `create` with an `empty_profile` harness keeps that harness,
   `codex` included;
-- a native `/fork`, a `/fork` handoff and `/merge --new` carry Codex context
+- a native `/fork` and a `/fork` handoff carry Codex context
   into the new topic, so they keep it on Codex.
 
 The choice is quota-aware. When the default for a new topic (the selected
@@ -1680,7 +1680,7 @@ corrections that already received answers. A progress preview does not establish
 a reply. The correction response does not complete the goal or earlier
 attributed work.
 
-The existing owner executions share writer coordination so actual integrator work can reach a busy native session. Ordinary starts through goal, merge and Nexus controls do not consume the integrator capacity quota. A routed
+The existing owner executions share writer coordination so actual integrator work can reach a busy native session. Ordinary starts through goal controls do not consume the integrator capacity quota. A routed
 instruction joins that actual local execution; it does not wait behind an
 unregistered native start. Native acceptance is matched to the individual
 instruction, while a start acknowledgement accepts only its initiating input.
@@ -1692,9 +1692,7 @@ Each dispatch attempt retains its captured admission generation. Preparation,
 queued drainage, definite-rejection continuation and the native write boundary
 recheck that generation and the existing owner/maintenance fences. Only explicit
 known-unsent recovery can bind a later generation. A local admission rejection
-does not interrupt the original native work. Routed steering uses the existing
-frozen Nexus input perspective and revalidates its target rather than sampling
-a later view or silently dropping its context.
+does not interrupt the original native work.
 
 A native control keeps its original conversation return. If routing joins that
 execution later, its canonical answers need explicit valid worker coverage before
@@ -2088,7 +2086,7 @@ source model; omitted effort preserves the native default. Select a model/effort
 supported by the receiving account. Existing unchanged cards remain reusable;
 changing synthesis settings does not force a new model call. These settings apply only to ephemeral
 observer summaries; they do not modify source bindings, goals or preferences,
-and do not change other handoff/merge summarizers.
+and do not change other handoff summarizers.
 
 All observer consumers share two synthesis slots across the receiver, including
 concurrent text commands and native tool calls. Original-source reconciliation,
@@ -2123,8 +2121,8 @@ existing work threads follows the same existing enrolled-session lifecycle.
 ## Creating a distinct work session
 
 Set `interaction.topic_workspace_root` to an existing owner-selected
-directory for conversation folders. Managed Telegram `/topic`, `/fork`,
-`/merge --new` and controller creation require that root before creating the destination. Allocate one
+directory for conversation folders. Managed Telegram `/topic`, `/fork`
+and controller creation require that root before creating the destination. Allocate one
 owned child from the confirmed title and stable chat and topic IDs. Its
 initial execution directory is inside that child. Codex, Claude and Muse
 take that directory on every turn. The ACP workers (agy, Goose, Qwen and
@@ -2678,25 +2676,6 @@ these IDs to link corrections with `amends` or additional material with `context
 If the intended earlier request is absent or ambiguous, ask rather than inventing
 an ID or turning the correction into a new task. Existing native conversations
 can discover this operation through the stable controller's `capabilities` call.
-
-
-## Team board
-
-Work sessions of one paired human share a durable team board through the same
-`interaction_controller` envelope on every harness (Codex dynamic tool, Claude
-and ACP MCP). It provides the claim semantics of Claude Code agent teams without a
-harness flag: `team_tasks`, `team_task`, `team_task_create`, `team_task_claim`,
-`team_task_update`, and for the integrating entry `team_task_release`.
-
-Creation names an accepted input of the calling execution as
-`parent_instruction`, so each task traces to a human request; it starts no work.
-Ids increase per board and are never reused. A claim is atomic and refuses
-`blocked`, `already_claimed`, `already_resolved`, `agent_busy` (opt-in) and
-`task_not_found`. Only the owner settles a task, with the exact revision and a
-bounded result; the owner or the integrating entry may release it to pending, and
-`team_task_release` returns every open task of a stopped or redirected session.
-At most 64 tasks are open per board. Board state is session-authored coordination
-evidence, never a human instruction, an approval or proof of completed work.
 
 ## Switching between web and direct conversations
 

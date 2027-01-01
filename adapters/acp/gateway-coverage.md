@@ -68,7 +68,7 @@ its draft before the final result. The combined production acceptance is open.
 [Qualification evidence](https://github.com/AlterMundi/DaimonApp/issues/1199#issuecomment-7291772492)
 
 - Codex startup collection is merged for already-bound turns. It uses the
-  existing external App Server and keeps Nexus on its dedicated recovery path.
+  existing external App Server.
   [Codex startup recovery](https://github.com/AlterMundi/DaimonApp/pull/1226)
 - The portable collector fix covers known-unsent originals and committed turns
   whose source admission retired. Production selection awaits independent

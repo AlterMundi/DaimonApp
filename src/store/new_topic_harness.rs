@@ -3,8 +3,8 @@
 //! `interaction.new_topic_harness` selects the harness of every topic of the
 //! owner's chat whose session Gateway creates after the selection: a forum
 //! topic the human opens in Telegram, `/topic` or a controller
-//! creation. A native `/fork`, a `/fork` handoff and `/merge --new` carry Codex
-//! context and clear it. The choice is recorded with the new session, in the same
+//! creation. A native `/fork` and a `/fork` handoff carry Codex context and
+//! clear it. The choice is recorded with the new session, in the same
 //! transaction, so it is frozen per topic: a later change of the key moves no
 //! existing topic, and a topic created before the key keeps its harness.
 //! Explicit choices still win: a configured target or arbiter topic is never

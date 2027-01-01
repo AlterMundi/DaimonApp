@@ -60,15 +60,7 @@ impl App {
             Ok(false) => {}
             Err(error) => tracing::warn!("Who serves is not known for the menu: {error:#}"),
         }
-        let mut menu = default_bot_commands();
-        if self.shared.config.nexus.is_some() {
-            menu.push(crate::telegram::BotCommand {
-                command: "nexus".into(),
-                description: "/nexus [connect|disconnect|status|reconcile|recover|open] [table]"
-                    .into(),
-            });
-        }
-        menu
+        default_bot_commands()
     }
 
     pub(super) async fn run_telegram_ingress(
@@ -106,12 +98,10 @@ impl App {
     }
 }
 
-type Capture = tokio::task::JoinHandle<Result<()>>;
-
 pub(super) type Dispatchers = StdMutex<HashMap<SessionKey, mpsc::UnboundedSender<Dispatch>>>;
 
 pub(super) enum Dispatch {
-    Live(Box<Update>, Capture),
+    Live(Box<Update>),
     Release,
 }
 
@@ -219,10 +209,7 @@ pub(super) fn stops(app: &App, update: &Update) -> bool {
 
 async fn dispatch_work(app: &App, key: SessionKey, work: Dispatch) -> Result<()> {
     let update = match work {
-        Dispatch::Live(update, capture) => {
-            capture
-                .await
-                .context("Nexus ingress capture task interrupted")??;
+        Dispatch::Live(update) => {
             if update
                 .message
                 .as_ref()
@@ -1304,8 +1291,6 @@ async fn hand_flag_return(
         general_quota: None,
         general_goal: None,
         goal: None,
-        nexus: None,
-        merge: None,
         stop_resume: None,
         interaction: None,
         admission_epoch: epoch,
@@ -1711,13 +1696,6 @@ impl TelegramGateway {
         if admission != TelegramUpdateAdmission::Dispatch {
             return Ok((admission, next_offset));
         }
-        // Capture independently of per-topic dispatch and further polling.
-        let capture_input = nexus::prepare_ingress(&self.app.shared, &update)?;
-        let capture_shared = self.app.shared.clone();
-        let capture_id = update.update_id;
-        let capture = tokio::spawn(async move {
-            nexus::capture_ingress(&capture_shared, capture_id, capture_input).await
-        });
         let message = update.message.as_ref().or_else(|| {
             update
                 .callback_query
@@ -1734,7 +1712,7 @@ impl TelegramGateway {
                 thread_id: message.message_thread_id.unwrap_or(0),
             },
         );
-        enqueue(&self.app, key, Dispatch::Live(Box::new(update), capture))?;
+        enqueue(&self.app, key, Dispatch::Live(Box::new(update)))?;
         Ok((admission, next_offset))
     }
 }

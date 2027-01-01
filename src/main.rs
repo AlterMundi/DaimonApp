@@ -19,7 +19,6 @@ mod interaction;
 mod limits;
 mod model_registry;
 mod models;
-mod nexus;
 mod render;
 mod repetition;
 mod stop_phrase;

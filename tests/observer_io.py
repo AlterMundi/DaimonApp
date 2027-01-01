@@ -7,10 +7,10 @@ import pathlib
 import sys
 import threading
 import urllib.request
-from merge_io import Merge
+from goals_io import Goals
 
 
-class Observer(Merge):
+class Observer(Goals):
     def __init__(self, binary):
         self.acknowledged_updates = True
         self.hold_source = False
@@ -18,6 +18,10 @@ class Observer(Merge):
         self.summary_held = threading.Event()
         self.release_summary = threading.Event()
         super().__init__(binary)
+        self.histories = {}
+        self.inputs = {}
+        self.summaries = 0
+        self.created = 20
 
     def wait(self, condition, seconds=15):
         try:
@@ -33,18 +37,80 @@ class Observer(Merge):
                 print('OBSERVER-DIAGNOSTIC unavailable: '+type(error).__name__, flush=True)
             raise
 
+    def created_topic(self, payload):
+        self.created += 1
+        return {'message_thread_id': self.created, 'name': payload['name'], 'icon_color': 0}
+
+    def handled(self, update):
+        self.wait(lambda:self.row('SELECT status FROM incoming_updates WHERE update_id=?',(update,))==[('handled',)])
+
     def handle_extra_rpc(self, request, send):
         p = request.get('params', {})
         if self.block_summary and request.get('method') == 'turn/start' and p.get('threadId', '').startswith('summary-'):
             self.summary_held.set()
             self.release_summary.wait(timeout=20)
-        return super().handle_extra_rpc(request, send)
+        method = request.get('method'); ident = request.get('id')
+        if method == 'config/read':
+            send({'id': ident, 'result': {'config': {'mcp_servers': {'fixture': {'enabled': True}}}}})
+            return True
+        if method == 'thread/turns/list' and p.get('itemsView') == 'full':
+            assert p['sortDirection'] == 'desc'
+            thread = p['threadId']
+            if thread not in self.histories:
+                send({'id': ident, 'error': {'code': -32602, 'message': 'Thread history unavailable'}})
+                return True
+            history = list(reversed(self.histories[thread]))
+            if self.holding.get(thread):
+                history.insert(0,{'id':self.holding[p['threadId']],'status':'inProgress','items':[{'type':'userMessage','content':[{'type':'text','text':self.inputs[p['threadId']]}]},{'type':'agentMessage','text':'A provisional research intuition; not an agreement.'}]})
+            send({'id': ident, 'result': {'data': history}})
+            return True
+        if method == 'thread/start' and p.get('ephemeral'):
+            assert p['sandbox'] == 'read-only' and p['dynamicTools'] == []
+            assert p['config']['features.shell_tool'] is False
+            assert p['config']['mcp_servers.fixture.enabled'] is False
+            assert 'firsthand experience' in p['baseInstructions']
+            self.summaries += 1
+            send({'id': ident, 'result': {'thread': {'id': f'summary-{self.summaries}'}}})
+            return True
+        if method == 'turn/start' and p['threadId'].startswith('summary-'):
+            context = json.loads(p['input'][0]['text'])
+            assert len(context['source_entries']) >= 2
+            supports = p['outputSchema']['properties']['recent_indices']
+            assert supports['maxItems'] == 6
+            assert supports['items'] == {'type':'integer','minimum':0,'maximum':len(context['source_entries'])-1}
+            assert 'zero-based' in context['source_entry_indexing']
+            text = 'Prior understanding retained. Received research is attributed. Discarded suggestion remains discarded; alternatives and open questions remain.'
+            output = json.dumps({'summary': context['selected_topic'] + '\n' + text,
+                                 'recent_indices': [0, len(context['source_entries'])-1]})
+            send({'id': ident, 'result': {'turn': {'id': 'summary-turn'}}})
+            send({'method': 'item/completed', 'params': {'threadId': p['threadId'], 'turnId': 'summary-turn',
+                 'item': {'type': 'agentMessage', 'id': 'summary-answer', 'phase': 'final_answer', 'text': output}}})
+            send({'method': 'turn/completed', 'params': {'threadId': p['threadId'], 'turn': {'id': 'summary-turn', 'status': 'completed'}}})
+            return True
+        if method == 'turn/start':
+            self.inputs[p['threadId']] = p['input'][0]['text']
+        return False
 
     def finish(self, thread, turn, continuation=False):
         if self.hold_source and thread == 'native-topic-7':
             self.holding[thread] = turn
             return
-        return super().finish(thread, turn, continuation)
+        text = 'Source research and correction retained.'
+        self.histories.setdefault(thread, []).append({'id': turn, 'status': 'completed', 'items': [
+            {'type': 'userMessage', 'content': [{'type': 'text', 'text': self.inputs.get(thread, '')}]},
+            {'type': 'agentMessage', 'text': text}]})
+        self.broadcast(thread, 'item/completed', {'turnId': turn, 'item': {'id': turn+'-answer', 'type': 'agentMessage', 'phase': 'final_answer', 'text': text}})
+        self.broadcast(thread, 'turn/completed', {'turn': {'id': turn, 'status': 'completed'}})
+
+    def ready(self):
+        self.start()
+        self.wait(lambda: bool(self.row("SELECT name FROM sqlite_master WHERE name='interaction_observer_cards'")))
+        for topic, name, prompt in [(7, 'Memory research', 'Preserve original narrative. Discard the redundant continuity test. Keep architecture alternatives open.'),
+                                    (8, 'Living context', 'Explore source revisits and inspiration. Divergent interpretations need not agree.')]:
+            self.admit(prompt, topic=topic)
+            self.wait(lambda: bool(self.row("SELECT id FROM turns WHERE status='completed' AND session_id IN (SELECT id FROM sessions WHERE thread_id=?)", (topic,))))
+            self.idle()
+            self.handled(self.admit('/rename '+name,topic=topic))
 
     def prepare(self):
         self.ready()

@@ -1384,7 +1384,7 @@ impl Store {
     }
 
     /// Instructions associated with this actual owner execution, including
-    /// routed input attached after a native goal/merge/Nexus launch.
+    /// routed input attached after a native goal launch.
     pub fn interaction_turn_inputs(
         &self,
         local: i64,

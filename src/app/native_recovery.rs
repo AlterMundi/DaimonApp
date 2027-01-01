@@ -48,8 +48,7 @@ pub(super) async fn startup(app: &App) -> Result<()> {
     if !app.shared.config.codex.shared_app_server {
         return Ok(());
     }
-    // Nexus has its own exact-turn summary recovery. The startup pass only
-    // accelerates already-bound output owned by the generic collector.
+    // The startup pass only accelerates output that is already bound.
     collect(app, true).await
 }
 

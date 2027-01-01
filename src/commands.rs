@@ -28,9 +28,6 @@ pub enum BridgeCommand {
     Fork {
         title: String,
     },
-    Merge {
-        args: String,
-    },
     Topic {
         title: Option<String>,
     },
@@ -47,9 +44,6 @@ pub enum BridgeCommand {
     History,
     Status,
     Goal {
-        args: String,
-    },
-    Nexus {
         args: String,
     },
     Questions,
@@ -135,12 +129,7 @@ const FORWARDED_COMMANDS: &[&str] = &[
 ];
 
 const UNSUPPORTED_COMMANDS: &[&str] = &[
-    "/theme",
-    "/vim",
-    "/statusline",
     "/browser",
-    "/ide",
-    "/notifications",
     "/terminal-setup",
     // Of the new core; the menu offers them to the whole chat.
     "/resume",
@@ -169,9 +158,6 @@ pub fn parse_command(command: &str, args: &str, original_text: &str) -> Result<P
         "/fork" => BridgeCommand::Fork {
             title: required_arg(args, "/fork <topic name>")?.to_string(),
         },
-        "/merge" => BridgeCommand::Merge {
-            args: args.to_string(),
-        },
         "/use" => BridgeCommand::Use {
             thread_id_prefix: required_arg(args, "/use <thread_id_prefix|latest>")?.to_string(),
         },
@@ -187,10 +173,7 @@ pub fn parse_command(command: &str, args: &str, original_text: &str) -> Result<P
         "/goal" => BridgeCommand::Goal {
             args: args.trim().to_string(),
         },
-        "/nexus" => BridgeCommand::Nexus {
-            args: args.trim().to_string(),
-        },
-        "/questions" | "/pending" => BridgeCommand::Questions,
+        "/pending" => BridgeCommand::Questions,
         "/icon" => BridgeCommand::Icon,
         "/rename" => BridgeCommand::Rename {
             title: required_arg(args, "/rename <new name>")?.to_string(),
@@ -272,9 +255,6 @@ pub fn parse_command(command: &str, args: &str, original_text: &str) -> Result<P
 
 pub fn command_help(command: &str, args: &str) -> Option<CommandHelp> {
     match command {
-        "/merge" => Some(text_help(
-            "Usage: /merge Topic [--both | --new \"Name\"] [--focus \"Theme\"]\n/merge status\n/merge resume ID",
-        )),
         "/approval" => Some(choice_help(
             "Approval policy",
             &[
@@ -416,10 +396,6 @@ pub fn default_bot_commands() -> Vec<BotCommand> {
             "/status - activity, goal, weekly allowance and reset time",
         ),
         bot_command(
-            "questions",
-            "/questions - reopen pending questions in this topic",
-        ),
-        bot_command(
             "pending",
             "/pending - reopen questions and durable human tasks",
         ),
@@ -437,10 +413,6 @@ pub fn default_bot_commands() -> Vec<BotCommand> {
         bot_command(
             "fork",
             "/fork <Name> - create a new topic; reply to a message to choose the context cutoff",
-        ),
-        bot_command(
-            "merge",
-            "/merge <Topic> [--both|--new \"Name\"] [--focus \"Theme\"]; --both updates both, --new creates a topic; /merge status or /merge resume <ID>",
         ),
         bot_command(
             "topic",
@@ -810,14 +782,12 @@ mod tests {
             ("/new test", ParsedInputKind::Bridge),
             ("/topic test", ParsedInputKind::Bridge),
             ("/fork Shared Resources", ParsedInputKind::Bridge),
-            ("/merge Living context --both", ParsedInputKind::Bridge),
             ("/cd /workspace/project", ParsedInputKind::Bridge),
             ("/pwd", ParsedInputKind::Bridge),
             ("/model gpt-5.4", ParsedInputKind::Bridge),
             ("/think high", ParsedInputKind::Bridge),
             ("/plan clarify the requirements", ParsedInputKind::Bridge),
             ("/default", ParsedInputKind::Bridge),
-            ("/questions", ParsedInputKind::Bridge),
             ("/pending", ParsedInputKind::Bridge),
             ("/icon", ParsedInputKind::Bridge),
             ("/fast on", ParsedInputKind::Bridge),

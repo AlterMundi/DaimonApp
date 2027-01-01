@@ -414,12 +414,6 @@ pub(super) async fn process_turn(
             )?;
         }
     }
-    if !super::nexus::prepare(&shared, &mut queued).await? {
-        return Ok(());
-    }
-    if !super::merging::prepare_turn(&shared, &mut queued)? {
-        return Ok(());
-    }
     if !super::tribu::prepare(&shared, &mut queued).await? {
         return Ok(());
     }
@@ -431,17 +425,11 @@ pub(super) async fn process_turn(
     // A cold canonical entry establishes its own context on the first actual
     // input. Attaching unrelated cwd history would retire that accepted input
     // before the initial writer can bind it.
-    let session = if queued.merge.is_some() || initial_binding.is_some() {
+    let session = if initial_binding.is_some() {
         session
     } else {
         resolve_session_codex_binding_from_history(&shared, session)?
     };
-    super::nexus::validate_input_target(
-        &shared,
-        queued.update_id,
-        session.key,
-        queued.request.from_user_id,
-    )?;
     let bounded = shared
         .config
         .tribu
@@ -528,12 +516,6 @@ pub(super) async fn process_turn(
             turn_id,
             native,
         )?;
-    }
-    if let Some(id) = queued.nexus.as_deref() {
-        shared.store.nexus_link(id, turn_id)?;
-    }
-    if let Some(id) = queued.merge.as_deref() {
-        shared.store.merge_link(id, turn_id)?;
     }
     if let Some(id) = queued.stop_resume.as_deref() {
         super::stopping::record_resume_event(
@@ -1097,8 +1079,6 @@ pub(super) async fn process_turn(
     let historical_context = if !attaching
         && !acknowledged_codex_work
         && queued.goal.is_none()
-        && queued.nexus.is_none()
-        && queued.merge.is_none()
         && queued.stop_resume.is_none()
         && queued.workflow_return.is_none()
         && queued.tribu_admission.is_none()
@@ -1137,11 +1117,9 @@ pub(super) async fn process_turn(
                 let historical_context = historical_context.clone();
                 let voice_update = queued.update_id;
                 // A control may retain a Telegram update ID while starting a
-                // native goal/merge/Nexus prompt. That is not raw human input.
+                // native goal. That is not raw human input.
                 let direct_parent_start=direct_parent_enabled
                     && queued.goal.is_none()
-                    && queued.nexus.is_none()
-                    && queued.merge.is_none()
                     && queued.stop_resume.is_none()
                     && queued.workflow_return.is_none()
                     && queued.tribu_admission.is_none();
@@ -1235,8 +1213,6 @@ pub(super) async fn process_turn(
                                     shared.store.conversation_bind_initial(requester_user_id,session_key,turn_id,expected,&thread_id)?
                                 } else {false};
                                 let voice_bound=shared.store.voice_bind_native(voice_update,session_key,requester_user_id,&thread_id)?;
-                                shared.store.merge_thread(turn_id,&thread_id)?;
-                                super::nexus::thread(&shared,turn_id,&thread_id)?;
                                 if let Some(id)=admission.as_deref() {shared.store.tribu_native_thread(session_key,id,&thread_id)?;}
                                 shared.store.record_turn_native_thread(turn_id, &thread_id)?;
                                 if preserve_thread_binding && attach_native.is_none() {
@@ -1305,12 +1281,6 @@ pub(super) async fn process_turn(
                                 if let Some(id)=interaction.as_deref() {shared.store.interaction_transport(id,requester_user_id,turn_id,crate::interaction::TransportPhase::Rejected,None)?;}
                                 if let Some(id)=stop_resume.as_deref(){super::stopping::record_resume_event(&shared,id,session_key,"resume_rejected",Some(turn_id),None)?;}
 
-                                for id in shared.store.merge_local(turn_id)? {
-                                    if shared.store.merge_leg(&id)?["phase"]=="submitting" {shared.store.merge_phase(&id,"rejected","Native explicitly rejected merge turn/start")?;}
-                                }
-                                for id in shared.store.nexus_local_requests(turn_id)? {
-                                    if shared.store.nexus_request(&id)?.is_some_and(|r|r["phase"]=="submitting") { shared.store.nexus_receipt(&id,"rejected",None,None,Some("Native explicitly rejected turn/start"))?; }
-                                }
                                 Ok(CodexEventOutcome::None)
                             }
                             CodexEvent::NativeInternalReturnDetached {client_id,turn_id:native_id} => {
@@ -1364,8 +1334,6 @@ pub(super) async fn process_turn(
                                 }
                                 if let Some(id)=stop_resume.as_deref(){super::stopping::record_resume_event(&shared,id,session_key,"resume_accepted",Some(turn_id),Some(&native_id))?;}
 
-                                shared.store.merge_input_accepted(turn_id,&native_id)?;
-                                shared.store.nexus_input_accepted(turn_id,&native_id)?;
                                 super::topic_publications::wake(shared.clone(),session_key);
                                 Ok(CodexEventOutcome::None)
                             }
@@ -1404,10 +1372,6 @@ pub(super) async fn process_turn(
                                 Ok(CodexEventOutcome::None)
                             }
                             CodexEvent::FinalAnswerCompleted(text) => {
-                                if let Some(native)=physical_turn.lock().expect("native correlation mutex poisoned").as_deref(){shared.store.merge_answer(turn_id,native,&text)?;}
-                                if !shared.store.nexus_local_requests(turn_id)?.is_empty() {
-                                    if let Some(native)=physical_turn.lock().expect("native correlation mutex poisoned").as_deref() {shared.store.nexus_final(turn_id,native,&text)?;}
-                                }
                                 if !routed || shared.store.conversation_turn_direct_return(turn_id)? {
                                     if let Some(tx)=&presentation_tx {retain_presentation_gap(&shared,turn_id,tx.try_send(CodexEvent::FinalAnswerCompleted(text)).is_err())?;}
                                     else {sink.lock().await.handle_event(CodexEvent::FinalAnswerCompleted(text)).await?;}
@@ -1441,7 +1405,6 @@ pub(super) async fn process_turn(
                                 ).await;
                                 #[cfg(unix)]
                                 if let Some(owner)=native_account.lock().await.as_mut() && !owner.bind_or_cancel(&native_id,&cancel).await {tracing::warn!("Native accounting bind unconfirmed; exact-turn cancellation requested");}
-                                if !shared.store.nexus_local_requests(turn_id)?.is_empty() { shared.store.nexus_native_started(turn_id,&native_id)?; }
                                 if let Some(id)=admission.as_deref(){shared.store.tribu_native_turn(id,&native_id,None)?;}
                                 Ok(CodexEventOutcome::None)
                             }
@@ -1455,15 +1418,12 @@ pub(super) async fn process_turn(
                                     if !super::routing::dispatch_admission_allowed(&shared,&instruction,true)? {bail!("Interaction admission retired before native submission; input retained");}
                                     let source=shared.store.interaction_source(id,requester_user_id)?;
                                     if let Some(external)=source.tribu_source.as_ref(){super::tribu::validate_integrated_source(&shared,external).await?;}
-                                    super::nexus::validate_input_target(&shared,source.update_id,session_key,requester_user_id)?;
                                     shared.store.interaction_transport(id,requester_user_id,turn_id,crate::interaction::TransportPhase::Submitting,None)?;
                                     shared.store.heartbeat_claim_workflow_delegate(turn_id,requester_user_id,session_key,id)?;
                                 }
                                 if shared.store.stop_admission_epoch(session_key)? != admission_epoch {anyhow::bail!("Input admission was retired by coordinated Stop; never replay automatically");}
                                 if let Some(id)=stop_resume.as_deref(){shared.store.stop_validate_resume(id,session_key,requester_user_id)?;}else if shared.store.stop_fenced(session_key)? {anyhow::bail!("{}",super::stopping::held_notice(shared.store.stop_holding(session_key)?.as_deref()));}
 
-                                shared.store.merge_submitting(turn_id)?;
-                                super::nexus::submitting(&shared,turn_id).await?;
                                 if let Some(id)=admission.as_deref(){super::tribu::revalidate_submission(&shared,id).await?;shared.store.tribu_submitting(session_key,id)?;}
                                 if shared.store.maintenance_writer_held(session_key)? {
                                     bail!("Native writer held during controlled maintenance; input retained without submission");
@@ -1591,8 +1551,6 @@ pub(super) async fn process_turn(
                                 shared.goal_recovery_wakeup.notify_one();
                                 if let Some(id)=stop_resume.as_deref(){super::stopping::record_resume_event(&shared,id,session_key,&format!("resume_turn_{status}"),Some(turn_id),Some(&native_id))?;}
 
-                                shared.store.merge_terminal(turn_id,&native_id,&status)?;
-                                if !shared.store.nexus_local_requests(turn_id)?.is_empty() { shared.store.nexus_terminal(turn_id,&native_id,&status)?; }
                                 if let Some(id)=admission.as_deref(){shared.store.tribu_native_turn(id,&native_id,Some(&status))?;}
                                 Ok(CodexEventOutcome::None)
                             }
@@ -3049,7 +3007,7 @@ pub(super) fn prepare_runtime_request(
     );
 
     instruction_sections.push(format!(
-        "If a human action must remain recoverable after this turn (for example a phone test), explicitly declare it in {}. This optional regular JSON file is outside out and is not uploaded. Schema: {{\"schema\":\"telecodex.human-requests/v1\",\"requests\":[{{\"id\":\"phone-test\",\"title\":\"Test playback\",\"action\":\"Open the app and report playback.\",\"links\":[]}}]}}. Use at most 10 requests, unique IDs (64 ASCII letters/digits/dash/underscore), titles <=120 characters, actions <=8000 characters and at most 5 public http(s) links {{\"label\":\"App\",\"url\":\"https://example.org\"}}. Never put secrets or private endpoints into previews or links. Telecodex admits the declaration only after successful native completion and scopes it to this turn's human, topic and native thread. /pending (also /questions) reopens it. Do not declare a request already answered; ordinary prose creates no durable request. To retire a task issued in this same human/topic/native thread when its action is no longer needed, add optional withdrawals: [{{\"id\":\"retained-request-id\",\"reason\":\"Explicit reason and observed source\",\"links\":[]}}]. Use the exact retained task ID, at most 10 total requests/withdrawals, and reasons <=2000 characters. Live native RPC questions and uncertain receipts cannot be withdrawn this way. Withdrawal records an agent decision with an audit trail, never human approval or completion. If this execution supplies scoped controller access, discover publish_tasks/human_tasks/human_task/withdraw_task through capabilities. Publish necessary actions during active goals with publish_tasks using this same schema; inspect receipts before repeating. Exact IDs/content reuse the original task without reopening. Retire obsolete actions with exact revisions; keep the manifest as the successful-turn fallback.",
+        "If a human action must remain recoverable after this turn (for example a phone test), explicitly declare it in {}. This optional regular JSON file is outside out and is not uploaded. Schema: {{\"schema\":\"telecodex.human-requests/v1\",\"requests\":[{{\"id\":\"phone-test\",\"title\":\"Test playback\",\"action\":\"Open the app and report playback.\",\"links\":[]}}]}}. Use at most 10 requests, unique IDs (64 ASCII letters/digits/dash/underscore), titles <=120 characters, actions <=8000 characters and at most 5 public http(s) links {{\"label\":\"App\",\"url\":\"https://example.org\"}}. Never put secrets or private endpoints into previews or links. Telecodex admits the declaration only after successful native completion and scopes it to this turn's human, topic and native thread. /pending reopens it. Do not declare a request already answered; ordinary prose creates no durable request. To retire a task issued in this same human/topic/native thread when its action is no longer needed, add optional withdrawals: [{{\"id\":\"retained-request-id\",\"reason\":\"Explicit reason and observed source\",\"links\":[]}}]. Use the exact retained task ID, at most 10 total requests/withdrawals, and reasons <=2000 characters. Live native RPC questions and uncertain receipts cannot be withdrawn this way. Withdrawal records an agent decision with an audit trail, never human approval or completion. If this execution supplies scoped controller access, discover publish_tasks/human_tasks/human_task/withdraw_task through capabilities. Publish necessary actions during active goals with publish_tasks using this same schema; inspect receipts before repeating. Exact IDs/content reuse the original task without reopening. Retire obsolete actions with exact revisions; keep the manifest as the successful-turn fallback.",
         workspace.root.join(interactions::MANIFEST).display()
     ));
 
@@ -3317,9 +3275,6 @@ pub(super) fn resolve_session_codex_binding_from_history(
         .is_some_and(|p| p.mode == crate::config::TribuMode::Bounded && p.key() == session.key)
     {
         shared.store.tribu_check_thread(&session)?;
-        return Ok(session);
-    }
-    if super::nexus::tracks(shared, session.key)? {
         return Ok(session);
     }
     if session.force_fresh_thread || !shared.config.codex.auto_attach_latest_history {

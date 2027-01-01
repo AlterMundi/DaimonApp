@@ -181,7 +181,7 @@ pub(crate) const STREAM_EXCLUSIONS: &[(&str, &str)] = &[
     ),
     (
         "merge_operations",
-        "topic merge control ledger; each leg runs as a local turn whose statuses and replies the stream records",
+        "ledger of the retired topic merge; nothing writes it any more",
     ),
     (
         "stop_operations",
@@ -230,7 +230,7 @@ pub(crate) const STREAM_EXCLUSIONS: &[(&str, &str)] = &[
     ("provider_fallbacks", "operational provider fallback state"),
     (
         "team_tasks",
-        "team board tasks, a board rather than conversation history",
+        "tasks of the retired team board; nothing writes them any more",
     ),
 ];
 
