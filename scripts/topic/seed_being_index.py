@@ -11,11 +11,24 @@ which are beside this file in a release), and the cores are those of the entries
 All that is asked of STORE in one run is of one moment. Each row of `integrator_stream` keeps its number, its hour and its links, and in place of its words
 it says which document has them. An entry writes its own rows there too: one of those is never changed.
 
-WHERE THE WORDS OF A ROW ARE. A document that its core already has, only if the source's own id says that it is that row AND the person reads there what the row
-says, by the same author, with its files: N of `topic_publications` is d-pubN-P, K of `general_deliveries` is o-general-K, a native message is the publication
-whose source names it, a message is that of its update, of its id in the app or of its instruction, and what a core wrote has its own id there. That the words
-are equal proves nothing. Every other row with words or files has a document of its own (`its own`), with what the source records: one whose author it does not
-record is of nobody known, never of the person. Rows that a key of the source joins (the answer of a turn, the objective of a goal) and say the same share it.
+WHAT A ROW HAS TO SAY is worked out once, in `said`, and only from what the source recorded: who wrote it, by their identifier (a row, and the source's own table of
+it: the human of an input, the kind of a general delivery, the id of a session request), its words and its files. Where the two contradict each other, or nothing was
+recorded, it is not known, and that is what is written. The words of an answer are those that the old engine published of it: without the block that it ends with for
+the machine, by the very rule of that engine, which takes a whole one and leaves any other as it is. Where the links do not have that block as `claim`, they have it as
+it was, as `block`: nothing that was recorded is lost.
+
+WHERE THE WORDS OF A ROW ARE. A document that its core already has, only if the source's own id says that it is that row AND it has the same author, by the same
+identifier, the same words and the same files: N of `topic_publications` is d-pubN-P, K of `general_deliveries` is o-general-K, a native message is the publication
+whose source names it, a message is that of its update, of its id in the app or of its instruction, a notice that the new core handed over is that delivery, and what
+a core wrote has its own id there. One whose author is not known is no other. Every other row with words or files has a document of its own (`its own`; where the core
+has one with its id too, `its words are seen twice`). Rows that a key of the source joins (the answer of a turn, the objective of a goal) and say the same share it.
+
+WHO SEES IT. Every document that this writes is for the paired person alone, also of a group: nothing is worked out from where something was written. What a core
+already had keeps the audience that it has. `plan` counts, by conversation, what the old web showed to another person (`shown to others`); where there is any, `apply`
+writes nothing until it is decided what becomes of it.
+
+AT THE END each row is compared with what it has to say: its words as the door of the apps gives them, and its author, its files and who sees it as the document that
+the door reads has them, never as the index has them.
 
 THE PAST IS PAST. Those documents are of kinds of their own (`past_original`, `past_delivery`), which no rule of a core reads, of this release or of an earlier
 one: who reads them is the door of the apps (crates/daimon-reception/src/cores.rs) and the record that a conversation reads of itself
@@ -25,8 +38,10 @@ What the index does not have is kept as text, a file of `history-as-text/` besid
 that is not there any more, what came to no conversation, and a row whose number the index has for another. The first line says which it is, its title and how
 many rows; each other line is a row with all that the source says of it. Each file is written whole beside and renamed, and never made smaller.
 
-The files that a row names are where the entries keep them for the apps, beside their store, and there they stay for good: this marks those that are there, as an
-entry does with its own (`keep_gateway_file` of crates/daimon-engine-flag/src/gateway.rs), and puts there what only the old engine has, with no second copy.
+The files that a row names are kept for as long as the row, in one folder beside the store of the entries where the door looks for them and that no release sweeps
+(`keep_gateway_file` of crates/daimon-engine-flag/src/gateway.rs): another name of the file that the entries or the old engine have, never a copy. `daimon-reception
+files` says how much they take. Those of a row that is text are beside the text. One that cannot have another name there (another file system) is told by its name, and
+its row is not counted as kept; one that nobody has any more is counted apart.
 
 What the person put away goes to the store of the entries (`daimon-engine-flag put-away`, where the latest that they said stands), as of the last thing that was
 said there, so that no history brings it back. What is known of a conversation that does not run goes to the index (`daimon-stream knows`).
@@ -58,20 +73,23 @@ LOCK = 'being-stream.seeds.lock'  # the same
 PROGRAMS = 'daimon-stream', 'daimon-engine-flag', 'daimon-reception'
 PARTS = re.compile(r'((?:d-pub\d+|d-int-.+)-)0')  # crates/daimon-continuity-bridge/src/lib.rs, and `said` of crates/daimon-reception/src/cores.rs
 BATCH = 'heartbeat messages'  # PEER_MESSAGES of crates/daimon-core/src/model.rs
+TRIBE = 'tribe-member'  # TRIBE_MEMBER of the same
 UNKNOWN = 'author unknown (the old engine recorded none)'
 SPOKEN = 'conversation_inputs', 'interaction_voice_inputs'  # their statuses with words have those of who spoke
+PEOPLE = 'interaction_sources', 'conversation_inputs'  # where the old engine has who wrote each
 NATIVE = 'interaction_native_messages'
-LABELS = 'Encargo de', 'Request from'  # encargo_text of src/app/topic_publications.rs
-RESULT = '<daimon-result>', '</daimon-result>'
+ANSWERS = NATIVE, 'interaction_results', 'turns'  # what the harness answered; what was published of it is in `topic_publications`
+OPENS, CLOSES = '\n<daimon-result>', '</daimon-result>'
+SPACES = '\t\n\x0b\x0c\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000'  # what Rust trims
 EXCHANGES = 'portable_general_exchange', 'portable_topic_exchange', 'portable_entry_exchange'  # the publications that are the answer of their turn
 NOTES = '\n[Gateway kept the Telegram ', "\n[Gateway kept the app's "  # crates/daimon-stream/src/words.rs, as the next one
 TRIBE_NOTE = "\n\n[This is the paired human's own deliberate @ request"
-FOR_GOOD = 4_102_444_800  # the time of a file that stays: `for_good` of crates/daimon-engine-flag/src/gateway.rs
 CHUNK = 1000  # rows of the index in one transaction: the entries write it too
 PAGE = 256  # STREAM_PAGE of crates/daimon-client/src/v1.rs
 OVER_MATRIX = re.compile(r'[^/]*/[^/]*/matrix:(.+)')  # the obligation of what was sent; of a message that came, its id
 
 Row = collections.namedtuple('Row', 'seq kind source key at links text')
+Said = collections.namedtuple('Said', 'author words files')  # no author: the being; no files: what was recorded contradicts itself
 Place = collections.namedtuple('Place', 'core doc id part', defaults=(None,))
 
 
@@ -88,9 +106,10 @@ def key_of(row):
     return row.source, row.key, row.kind
 
 
-def moved_id(row):
-    """What was sent over Matrix has the one that the core gives it (`DeliveryId::over_matrix`), which its entry may write in the row."""
-    if sent := over_matrix(row):
+def moved_id(row, docs=None):
+    """What was sent over Matrix has the one that the core gives it (`DeliveryId::over_matrix`), which its entry may write in the row; but where the core has
+    another document of that name."""
+    if (sent := over_matrix(row)) and not (docs and f'm-{sent}' in docs.all):
         return f'm-{sent}'
     return f'{"o" if spoken(row) else "d"}-moved-{row.source}-{row.key}-{row.kind}'
 
@@ -119,18 +138,46 @@ def files_of(row):
     return json.loads(row.links).get('files') or []
 
 
-def alike(row, text):
-    """How what the person reads there is what the row says, or None. The old engine shows in another way two things that it says elsewhere too: the heading of a
-    handoff has the same name in other words, and the block that a native message ends with for the machine is the `claim` of its links."""
-    mine, its = row.text.strip(), text.strip()
-    if mine == its:
-        return 'whole'
-    heading, _, rest = row.text.partition('\n\n')
-    if row.source == 'topic_publications' and heading.startswith('Handoff from #') and its in [f'{label} #{heading.removeprefix("Handoff from #")}: {rest}'.strip() for label in LABELS]:
-        return 'another heading'
-    if row.source == NATIVE and mine.endswith(RESULT[1]) and mine[:mine.rfind(RESULT[0])].strip() == its:
-        return 'with no block for the machine'
-    return None
+def visible(text):
+    """`visible_answer` of src/interaction.rs, by which the old engine published an answer without the block that it ends with for the machine."""
+    body, found, tail = text.rstrip(SPACES).rpartition(OPENS)
+    if not found or not tail.endswith(CLOSES):
+        return text
+    try:
+        said = json.loads(tail.removesuffix(CLOSES), object_pairs_hook=once)
+    except ValueError:
+        return text
+    whole = isinstance(said, dict) and {'requests', 'covered'} <= set(said) <= {'requests', 'covered', 'completed', 'deferred'}
+    return body.rstrip(SPACES) if whole and all(isinstance(ids, list) and all(isinstance(id, str) for id in ids) for ids in said.values()) else text
+
+
+def once(pairs):
+    if len(dict(pairs)) != len(pairs):
+        raise ValueError('a field twice')
+    return dict(pairs)
+
+
+def words_of(row):
+    return visible(row.text) if row.source in ANSWERS else row.text
+
+
+def human(id):
+    return {'kind': 'human', 'id': str(id)}
+
+
+def module(name):
+    return {'kind': 'module', 'name': name}
+
+
+def known(author):
+    return author is None or not (author['kind'] == 'module' and author['name'].startswith(UNKNOWN))
+
+
+def same(author, its):
+    """Whether two records name the same author. A core that took a request of a session itself has its id and who asked apart."""
+    if its and its['kind'] == 'session':
+        its = module(f'session_request {its["request"]} from {its["id"]}')
+    return author == its
 
 
 class Docs:
@@ -157,28 +204,42 @@ class Docs:
         """What the person reads there, as `Cores::text` of crates/daimon-reception/src/cores.rs, or None."""
         kind, doc = self.all.get(id, (None, {}))
         if kind == 'original':
-            return mails(doc['text']).get(part) if part else written(doc)
-        if kind != 'delivery' or doc['audience'] not in ({'kind': 'everyone'}, {'kind': 'human', 'id': self.person}):
+            return mails(doc['text']).get(part, (None, None))[1] if part else written(doc)
+        if kind != 'delivery' or not self.shows(doc):
             return None
         if not (name := PARTS.fullmatch(id)):
             return doc['text']
         rest = [self.reads(f'{name[1]}{n}') for n in range(1, doc['parts'])]
         return None if None in rest else ''.join([doc['text'], *rest])
 
-    def is_of(self, row, id, author):
-        """Whether it is of this conversation, and by whom the source says."""
-        kind, doc = self.all[id]
-        if doc.get('conversation', self.key) != self.key or (kind == 'original') != spoken(row):
-            return False
-        if kind == 'delivery':
-            return True
-        by = doc['author']
-        return by['kind'] == 'human' if author['kind'] == 'human' else by != {'kind': 'human', 'id': self.person}
+    def shows(self, doc):
+        return doc['audience'] in ({'kind': 'everyone'}, human(self.person))
 
-    def names(self, id, files):
-        """Whether it has all these files, by their digest: the door gives no other."""
+    def wrong(self, id, part, said, row):
+        """What of this document is not what the row has to say. Its words are apart: this does not look at them."""
         kind, doc = self.all[id]
-        return {f'sha256:{f["sha256"]}' for f in files} <= {f.get('digest') for f in (doc.get('attachments') or [] if kind == 'original' else [doc.get('file') or {}])}
+        return {what for what, right in {
+            'words': (kind == 'original') == spoken(row), 'conversation': doc.get('conversation') in (None, self.key), 'audience': self.shows(doc),
+            'author': not spoken(row) or same(said.author, module(mails(doc['text']).get(part, (None, None))[0]) if part else writer(doc)),
+            'files': said.files == (frozenset() if part else has(doc))}.items() if not right}
+
+    def of_past(self, place):
+        """One that this wrote, as the door finds it: only where the core has none of that name."""
+        body = self.past.get((f'past_{place.doc}', place.id)) if place.id not in self.all else None
+        return body and json.loads(body)
+
+
+def writer(doc):
+    """Its author, as the core takes it (`effective_author`): over Matrix a person is a member of the tribe, whatever an earlier entry wrote."""
+    return human(TRIBE) if doc['author']['kind'] == 'human' and doc['surface'] == 'matrix' else doc['author']
+
+
+def has(doc):
+    return digests(doc.get('attachments') or ([doc['file']] if doc.get('file') else []))
+
+
+def digests(files):
+    return frozenset((f.get('digest') or f'sha256:{f.get("sha256")}') for f in files)
 
 
 def digest_of(path):
@@ -197,7 +258,7 @@ def written(doc):
 
 
 def mails(text):
-    """{message: its words} of a batch: `mails` of crates/daimon-stream/src/words.rs. One with no words, or no author, is none."""
+    """{message: (who wrote it, its words)} of a batch: `mails` of crates/daimon-stream/src/words.rs. One with no words, or no author, is none."""
     found = {}
     for at in re.finditer(r'\n\n(?=\{\n)', text):
         with contextlib.suppress(ValueError):
@@ -207,7 +268,7 @@ def mails(text):
                     source, name = offer.get('source') or {}, re.match(r'matrix(?:-inbox)?:', offer.get('key') or '')
                     words, by = source.get('text'), source.get('author')
                     if name and isinstance(words, str) and words.strip() and isinstance(by, dict) and isinstance(by.get('being_ref'), str):
-                        found.setdefault(offer['key'][name.end():], words)
+                        found.setdefault(offer['key'][name.end():], (by['being_ref'], words))
                 break
     return found
 
@@ -235,6 +296,7 @@ class Seed:
         if len(flags) != 1:
             raise SystemExit(f'{len(flags)} stores in the entries whose app_stream is {store}: what the person put away is in one')
         [self.person], [self.flags] = people, flags
+        self.kept = pathlib.Path(f'{self.flags}.kept')  # `kept_files` of crates/daimon-engine-flag/src/gateway.rs
 
     def asks(self, program, *args, said=''):
         """Another program of this release. What it does not do ends this, and another run goes on."""
@@ -267,6 +329,22 @@ class Seed:
                 self.routes[name] += [(self.sessions.get(session), instruction)] if instruction else []
         self.authors = dict(db.execute('SELECT input_id, doc FROM interaction_session_authors'))
         self.said_by = {key: json.loads(links) for key, links in db.execute("SELECT source_key, coalesce(doc, '{}') FROM integrator_stream WHERE kind = 'original' AND source = 'conversation_inputs'")}
+        # What the source's own tables say of a row: the human of an input, and its files; who asked; of which kind it is; which delivery of a core a notice is.
+        self.wrote = {('conversation_inputs', id): (str(human), event or '{}') for id, human, event in db.execute('SELECT id, human_id, doc FROM conversation_inputs')}
+        inputs = {id: doc for (_, id), (_, doc) in self.wrote.items()}
+        self.wrote |= {('interaction_sources', id): (str(human), inputs.get(event, '{}') if channel == 'conversation' else '{}')
+                       for id, human, channel, event in db.execute('SELECT id, human_id, channel, event_id FROM interaction_sources')}
+        self.requests = {instruction: (id, f'{chat}:{thread}') for id, chat, thread, instruction in db.execute('SELECT id, caller_chat, caller_topic, target_instruction FROM interaction_session_requests')}
+        self.general = dict(db.execute('SELECT id, kind FROM general_deliveries'))
+        self.handed = {str(id): tuple(of) for id, *of in db.execute("SELECT id, json_extract(details_json, '$.conversation'), json_extract(details_json, '$.new_core_delivery') FROM audit_log"
+                                                                   " WHERE action = 'canonical_routing_notice' AND json_valid(details_json)")}
+        # The web showed to a person the rows that are theirs and the conversations that they made, and no other (`integrator_stream` and `bindings` of dashboard/provider.py).
+        self.others = collections.Counter()
+        for chat, thread, count in db.execute('SELECT s.chat_id, s.thread_id, count(*) FROM integrator_stream i JOIN sessions s ON s.id = i.session_id'
+                                              ' WHERE i.human_id != ?1 OR s.creator_user_id != ?1 GROUP BY 1, 2', (int(self.person),)):
+            self.others[f'{chat}:{thread}'] += count
+        for chat, thread in db.execute('SELECT chat_id, thread_id FROM sessions WHERE creator_user_id != ?', (int(self.person),)):
+            self.others[f'{chat}:{thread}'] += 0  # also with no row: its harness's own history
         self.held = dict(db.execute('SELECT session_id, count(*) FROM integrator_stream WHERE human_id = ? GROUP BY 1', (self.person,)))
 
     def rows(self, key):
@@ -277,21 +355,69 @@ class Seed:
         return [Row(*r) for r in self.old.execute("SELECT seq, kind, source, source_key, at, coalesce(doc, '{}'), coalesce(whole, text, '') FROM integrator_stream"
                                                   f" WHERE human_id = ? AND ({' OR '.join(['session_id IS ?'] * len(sessions))}) AND {where} ORDER BY seq", (self.person, *sessions, *with_))]
 
-    def author(self, row):
-        """Who the source says: the person only where it says so."""
+    def author(self, row, key=None, docs=None):
+        """Who the source recorded, by their identifier: in the row, and in its own table of it. What one of them says and the other contradicts is not known."""
         links = json.loads(row.links)
+        id = links.get('input_id') if row.kind != 'original' else row.key
         if row.kind != 'original':  # of a voice that became words: who wrote the message that it is of
-            links = self.said_by.get(links.get('input_id'), {})
-        if links.get('role') == 'human':
-            return {'kind': 'human', 'id': self.person}
-        if links.get('author') or links.get('heard'):
-            return {'kind': 'module', 'name': links['author'] if isinstance(links.get('author'), str) else json.dumps(links.get('author') or {'heard': links['heard']}, ensure_ascii=False)}
-        by = json.loads(self.authors.get(row.key, '{}'))
+            links = self.said_by.get(id, {})
+        role, channel = links.get('role'), links.get('channel')
+        nobody = module(f'{UNKNOWN}: {role} by {channel}' if role else UNKNOWN)
+        by, asked = json.loads(self.authors.get(id, '{}')), {self.requests[n] for to, n in self.routes.get(id, ()) if n in self.requests and key in (None, to)}
+        if row.source == 'core_originals':
+            return self.by_core(row, links, docs) or nobody
+        if row.source == 'general_deliveries':
+            kind = self.general.get(row.key, channel)
+            return module(kind) if kind and kind == channel else nobody
+        if role == 'human':
+            source = 'conversation_inputs' if row.kind != 'original' else row.source
+            return human(self.person) if not by and not asked and self.wrote.get((source, id), (None,))[0] == self.person else nobody
         at = by.get('session') or {}
-        where = f' from {at["chat_id"]}:{at["thread_id"]}' if 'chat_id' in at and 'thread_id' in at else ''
-        if by.get('kind'):
-            return {'kind': 'module', 'name': by['kind'] + where}
-        return {'kind': 'module', 'name': f'{UNKNOWN}: {links["role"]} by {links.get("channel")}' if links.get('role') else UNKNOWN}
+        where = f'{at["chat_id"]}:{at["thread_id"]}' if 'chat_id' in at and 'thread_id' in at else None
+        if role != 'authored' or len(asked) > 1:
+            return nobody
+        if asked:
+            [(request, caller)] = asked
+            return module(f'session_request {request} from {caller}') if not by or (by.get('kind'), where) == ('session_request', caller) else nobody
+        return module(by['kind'] + (f' from {where}' if where else '')) if by.get('kind') else nobody
+
+    def links_of(self, row, key=None):
+        """Its links; where the source's own table does not say that the person wrote it, not as what they wrote; and the block that its words do not have any more,
+        if they have it in no other way."""
+        links = json.loads(row.links)
+        other = {'role': 'peer', 'author': UNKNOWN} if row.source in PEOPLE and links.get('role') == 'human' and self.author(row, key) != human(self.person) else {}
+        block = {'block': OPENS[1:] + row.text.rpartition(OPENS)[2].rstrip(SPACES)} if words_of(row) != row.text and links.get('claim') is None else {}
+        return json.dumps({**links, **other, **block}, ensure_ascii=False, separators=(',', ':')) if other or block else row.links
+
+    def by_core(self, row, links, docs):
+        """Of what came to a core, its own document is the source's table: the row says of it that it is of a person, of a member of the tribe, of what was heard, or
+        of the being that it names."""
+        core, its = row.key.split('/', 2)[1], self.of_core(row, docs)
+        by, name, heard = writer(its) if its else {}, links.get('author'), links.get('heard')
+        if links.get('role') == 'human':
+            return by if by.get('kind') == 'human' and by != human(TRIBE) else human(self.person) if not its and links.get('channel') == f'telegram:{core}' and core.startswith(f'{self.person}:') else None
+        if its and not (its.get('heard') == heard if heard else by == human(TRIBE) and name == TRIBE):
+            return None
+        return by if its else module(name if isinstance(name, str) else json.dumps({'heard': heard}, ensure_ascii=False)) if name and name != TRIBE or heard else None
+
+    @staticmethod
+    def of_core(row, docs):
+        """The document that a core wrote this row of, which is the source's own table of it, or {}."""
+        if not row.source.startswith('core_') or not docs:
+            return {}
+        _, core, local = row.key.split('/', 2)
+        return docs.all.get(local, (None, {}))[1] if core == docs.key else {}
+
+    def said(self, row, key=None, docs=None):
+        """What the row has to say: the one value by which it is joined, written and compared."""
+        mine, its = digests(files_of(row)), has(self.of_core(row, docs)) or digests(self.of_source(row))
+        return Said(self.author(row, key, docs) if spoken(row) else None, words_of(row), None if mine and its and mine != its else mine or its)
+
+    def of_source(self, row):
+        """The files that the source's own table names."""
+        of = (row.source, row.key) if row.kind == 'original' else ('conversation_inputs', json.loads(row.links).get('input_id'))
+        files = json.loads(self.wrote.get(of, (None, '{}'))[1]).get('files') or [] if spoken(row) else []
+        return [{'name': f.get('name') or 'file', 'media_type': f.get('mime') or 'application/octet-stream', 'bytes': f.get('size') or 0, 'sha256': f['sha256']} for f in files if f.get('sha256')]
 
     # ---- where the words of each row are ---------------------------------
 
@@ -311,16 +437,19 @@ class Seed:
             for to, n in self.routes[id]:
                 ids += [f'o-instr-{n}', docs.came.get(f'instruction:{n}')] if to == key else []
         else:
-            ids = {'topic_publications': [f'd-pub{row.key}-0'], 'general_deliveries': [f'o-general-{row.key}'], NATIVE: self.native.get(row.key, [])}.get(row.source, [])
+            ids = {'audit_log': [id for to, id in [self.handed.get(row.key, (None, None))] if to == key and id], 'topic_publications': [f'd-pub{row.key}-0'], 'general_deliveries': [f'o-general-{row.key}'], NATIVE: self.native.get(row.key, [])}.get(row.source, [])
         return [(id, None) for id in ids]
 
     def place(self, key, row, docs):
-        """(how, where): the document that it has by its id, if the person reads there this row; else its own; none where it has nothing to read."""
+        """(how, where): the document that it has by its id, if it is what the row has to say; else its own; none where it has nothing to read."""
+        said, twice = self.said(row, key, docs), False
         for id, part in self.by_id(key, row, docs):
-            if id in docs.all and docs.is_of(row, id, self.author(row)) and (text := docs.reads(id, part)) is not None and alike(row, text) and docs.names(id, files_of(row)):
-                return 'by its id, in parts' if PARTS.fullmatch(id) and docs.all[id][1]['parts'] > 1 else 'by its id', Place(key, docs.all[id][0], id, part)
-        if row.text.strip() or files_of(row):
-            return 'its own', Place(key, 'original' if spoken(row) else 'delivery', moved_id(row))
+            if id in docs.all and (text := docs.reads(id, part)) is not None:
+                if known(said.author) and text == said.words and not docs.wrong(id, part, said, row):
+                    return 'by its id, in parts' if PARTS.fullmatch(id) and docs.all[id][1]['parts'] > 1 else 'by its id', Place(key, docs.all[id][0], id, part)
+                twice = True
+        if said.words.strip() or said.files != frozenset():
+            return 'its own, and its words are seen twice' if twice else 'its own', Place(key, 'original' if spoken(row) else 'delivery', moved_id(row, docs))
         return 'nothing to read', None
 
     def places(self, key, rows, docs, there):
@@ -329,30 +458,31 @@ class Seed:
         for row in sorted(rows, key=lambda r: r.source == 'turns'):  # the messages that gave the answer of a turn go before the turn
             held = there.get(key_of(row))
             how, place = ('by its entry', held['place']) if held and held['place'] and not held['moved'] else self.place(key, row, docs)
-            if place and (of := fact(row)) and (one := facts.setdefault((of, row.text.strip()), place)) != place:
+            if place and (of := fact(row)) and (one := facts.setdefault((of, self.said(row, key, docs)), place)) != place:
                 how, place = 'that of a row with its key', one
             found[row] = how, place
         return found
 
     # ---- what a core gets ------------------------------------------------
 
-    def bytes(self, file):
-        """Where the bytes of a file are: where the entries keep them, or in the old engine; or None."""
-        return next((path for store in (self.flags, self.store) if digest_of(path := pathlib.Path(f'{store}.files') / file['sha256']) == file['sha256']), None)
+    def bytes(self, file, but=None):
+        """Where the bytes of a file are: where they are kept, where the entries stage them, or in the old engine; or None."""
+        folders = self.kept, pathlib.Path(f'{self.flags}.files'), pathlib.Path(f'{self.store}.files'), self.texts / 'files'
+        return next((path for folder in folders if folder != but and digest_of(path := folder / file['sha256']) == file['sha256']), None)
 
-    def document(self, key, row):
-        """What the source records of it. It is for the person, whose row it is; for all of a group only where it is known that it was written there."""
-        at, id, links = ms(row.at), moved_id(row), json.loads(row.links)
+    def document(self, key, row, docs):
+        """What the source recorded of it, for the paired person alone."""
+        at, id, links, said = ms(row.at), moved_id(row, docs), json.loads(row.links), self.said(row, key, docs)
         channel = links.get('channel') or ''
-        shown = not key.startswith(f'{self.person}:') and (row.source == 'topic_publications' or channel.startswith('telegram:'))
-        common = {'id': id, 'conversation': key, 'text': row.text, 'audience': {'kind': 'everyone'} if shown else {'kind': 'human', 'id': self.person}}
+        common = {'id': id, 'conversation': key, 'text': said.words, 'audience': human(self.person)}
+        files = [{'name': f['name'], 'media_type': f['media_type'], 'bytes': f['bytes'], 'digest': f'sha256:{f["sha256"]}'} for f in files_of(row) or self.of_source(row)]
         if not spoken(row):
+            notice = row.kind != 'reply' or links.get('kind') in ('notice', 'original_notice')
             return {**common, 'turn': None, 'covers': [], 'destination': {'surface': 'matrix' if over_matrix(row) else 'telegram', 'conversation': key, 'message': None},
-                    'part': 0, 'parts': 1, 'kind': 'answer' if row.source in ('turns', NATIVE) else 'notice', 'state': {'state': 'published', 'message': None, 'at': at}, 'created_at': at}
-        author = self.author(row)
-        surface = 'telegram' if channel.startswith('telegram:') else 'matrix' if channel == 'matrix' else 'web' if author['kind'] == 'human' else 'internal'
-        files = [{'name': f['name'], 'media_type': f['media_type'], 'bytes': f['bytes'], 'digest': f'sha256:{f["sha256"]}'} for f in files_of(row)]
-        return {**common, 'author': author, 'surface': surface, 'kind': {'kind': 'voice_transcript' if links.get('voice') else 'file' if files else 'text'}, 'attachments': files,
+                    'part': 0, 'parts': 1, 'kind': 'notice' if notice else 'answer', **({'file': {'path': files[0]['name'], **files[0]}} if files else {}),
+                    'state': {'state': 'published', 'message': None, 'at': at}, 'created_at': at}
+        surface = 'telegram' if channel.startswith('telegram:') else 'matrix' if channel == 'matrix' else 'web' if said.author['kind'] == 'human' else 'internal'
+        return {**common, 'author': said.author, 'surface': surface, 'kind': {'kind': 'voice_transcript' if links.get('voice') else 'file' if files else 'text'}, 'attachments': files,
                 'return_address': {'surface': surface, 'conversation': key, 'message': None}, 'receipts': {'reception': at, 'incorporation': None, 'publication': None},
                 'obligation': {'owner': key, 'state': {'state': 'released'}}, 'refers_to': None, 'consultation': None, 'phase': {'phase': 'answered'}, 'attempts': [], 'declined_by': []}
 
@@ -360,8 +490,8 @@ class Seed:
         """[(kind, id, document)] that the core does not have as they are."""
         new = []
         for row, (how, place) in found.items():
-            if how == 'its own':
-                body = json.dumps(self.document(key, row), ensure_ascii=False, separators=(',', ':'))
+            if how.startswith('its own'):
+                body = json.dumps(self.document(key, row, docs), ensure_ascii=False, separators=(',', ':'))
                 if docs.past.get((f'past_{place.doc}', place.id)) != body:
                     new.append((f'past_{place.doc}', place.id, body))
         return new
@@ -392,22 +522,32 @@ class Seed:
             db.executemany('INSERT INTO docs(kind, id, body) VALUES(?, ?, ?) ON CONFLICT(kind, id) DO UPDATE SET body = excluded.body', new)
 
     def keeps(self):
-        """The bytes of all that a row names stay, before anything names them in another place."""
-        files = [f for links, in self.old.execute("SELECT doc FROM integrator_stream WHERE human_id = ? AND json_array_length(doc, '$.files') > 0", (self.person,))
-                 for f in json.loads(links)['files']]
-        if not files:
-            return
-        (folder := pathlib.Path(f'{self.flags}.files')).mkdir(mode=0o700, exist_ok=True)
+        """The files of all rows have a name of their own before any row names them in another place."""
+        for key, seq, links in self.old.execute("SELECT s.chat_id || ':' || s.thread_id, i.seq, i.doc FROM integrator_stream i LEFT JOIN sessions s ON s.id = i.session_id"
+                                                " WHERE i.human_id = ? AND json_array_length(i.doc, '$.files') > 0 ORDER BY i.seq", (self.person,)).fetchall():
+            for file in json.loads(links)['files']:
+                if why := self.keep(file, self.kept):
+                    self.troubles.append(f'{key}: the file {file["sha256"]} of its row {seq} is not kept: {why}')
+
+    def keep(self, file, folder):
+        """Another name of it in this folder, which is made where it is missing. Why not, or None: it is there, or nobody has it."""
+        here = folder / file['sha256']
+        if digest_of(here) == file['sha256'] or not (there := self.bytes(file, folder)):
+            return None
+        folder.mkdir(mode=0o700, exist_ok=True)
         held = os.open(folder, os.O_RDONLY)
         try:
-            fcntl.flock(held, fcntl.LOCK_EX)  # no entry sweeps it meanwhile
-            for path in filter(None, map(self.bytes, files)):
-                if path.parent != folder:
-                    os.link(path, folder / path.name)
-                os.utime(folder / path.name, (FOR_GOOD, FOR_GOOD))
-            os.fsync(held)
+            fcntl.flock(held, fcntl.LOCK_EX)  # as `keep_gateway_file`, which an entry may be doing
+            if digest_of(here) != file['sha256']:
+                here.unlink(missing_ok=True)
+                os.link(there, here)
+                here.chmod(0o600)
+                os.fsync(held)
+        except OSError as why:
+            return why.strerror
         finally:
             os.close(held)
+        return None if digest_of(here) == file['sha256'] else 'its bytes changed'
 
     @staticmethod
     def whole(path, said):
@@ -493,9 +633,9 @@ class Seed:
             for n in range(0, len(rows), CHUNK):
                 db.execute('BEGIN IMMEDIATE')
                 db.executemany('INSERT INTO stream(seq, kind, source, key, at, shown, core, doc, id, part, links, moved) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)'
-                               ' ON CONFLICT DO NOTHING', [(r.seq, r.kind, r.source, r.key, r.at, key, *(place or (None,) * 4), r.links) for r, place in rows[n:n + CHUNK]])
+                               ' ON CONFLICT DO NOTHING', [(r.seq, r.kind, r.source, r.key, r.at, key, *(place or (None,) * 4), self.links_of(r, key)) for r, place in rows[n:n + CHUNK]])
                 db.executemany('UPDATE stream SET at = ?, shown = ?, links = ?, core = ?, doc = ?, id = ?, part = ? WHERE seq = ? AND (source, key, kind) = (?, ?, ?) AND moved = 1',
-                               [(r.at, key, r.links, *(place or (None,) * 4), r.seq, *key_of(r)) for r, place in rows[n:n + CHUNK]])
+                               [(r.at, key, self.links_of(r, key), *(place or (None,) * 4), r.seq, *key_of(r)) for r, place in rows[n:n + CHUNK]])
                 db.executemany('UPDATE stream SET core = ?, doc = ?, id = ?, part = ? WHERE seq = ? AND (source, key, kind, at) = (?, ?, ?, ?) AND shown IS ? AND core IS NULL',
                                [(*place, r.seq, *key_of(r), r.at, key) for r, place in rows[n:n + CHUNK] if place])
                 db.execute('COMMIT')
@@ -503,14 +643,19 @@ class Seed:
     # ---- what stays as text ----------------------------------------------
 
     def line(self, row):
-        by = self.author(row) if spoken(row) else None
+        by = self.said(row).author
         return {'seq': row.seq, 'time': row.at, 'author': ('person' if by['kind'] == 'human' else by['name']) if by else 'daimon' if row.kind == 'reply' else None, 'kind': row.kind,
-                'text': row.text, 'files': files_of(row), 'source': row.source, 'key': row.key, 'links': json.loads(row.links)}
+                'text': words_of(row), 'files': files_of(row), 'source': row.source, 'key': row.key, 'links': json.loads(self.links_of(row))}
 
     def text(self, name, key, title, rows, does):
         """One file, whole or not at all. How it was: `there` and nothing was done, or `written`. One that has rows that the old store does not have any more is
         never made smaller."""
         path = self.texts / f'{name}.jsonl'
+        if does and any(files_of(row) for row in rows):
+            self.texts.mkdir(mode=0o700, exist_ok=True)
+            for row, file in [(row, file) for row in rows for file in files_of(row)]:
+                if why := self.keep(file, self.texts / 'files'):
+                    self.troubles.append(f'{name}: the file {file["sha256"]} of its row {row.seq} is not kept: {why}')
         said = ''.join(json.dumps(line, ensure_ascii=False) + '\n' for line in ({'conversation': key, 'title': title, 'count': len(rows)}, *map(self.line, rows)))
         if path.exists():
             if path.read_text() == said:
@@ -552,11 +697,21 @@ class Seed:
     # ---- the comparison --------------------------------------------------
 
     @contextlib.contextmanager
-    def door(self):
-        """Asks the door of the apps: (its answer, or None and why not)."""
+    def config(self):
         with tempfile.NamedTemporaryFile('w', suffix='.json') as config:
             json.dump({'person': self.person, 'index': str(self.index), 'files': self.flags}, config)
             config.flush()
+            yield config
+
+    def takes(self):
+        """How much the files take that rows name."""
+        with self.config() as config:
+            return json.loads(self.asks('daimon-reception', 'files', config.name))
+
+    @contextlib.contextmanager
+    def door(self):
+        """Asks the door of the apps: (its answer, or None and why not)."""
+        with self.config() as config:
             with subprocess.Popen([str(self.programs / 'daimon-reception'), 'ask', config.name], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as p:
                 def ask(operation, **of):
                     p.stdin.write(json.dumps({'operation': operation, **of}) + '\n')
@@ -570,19 +725,13 @@ class Seed:
     def compared(self, texts, waits):
         """Each row of the old store against what an app is given of it, or against its line as text. {what: how many}; what begins with `not ` is wrong."""
         ends, topics, shown = collections.Counter(), self.told(), {}
-        kept = {}
-        by = self.there()
-        authors = {}
-        for key, (*_, core) in self.cores.items():
-            with Memory.reads(core) as db:
-                for kind, id, author, audience in db.execute("SELECT kind, id, json_extract(body, '$.author'), json_extract(body, '$.audience') FROM docs WHERE kind IN ('past_original', 'project_original', 'original')"
-                                                   " ORDER BY instr('past_original project_original original', kind)") if db else ():
-                    authors[key, id] = json.loads(author), json.loads(audience)
+        kept, by = {}, self.there()
+        wrong = self.documents(by)
         for name, _, _, rows in texts.values():
             path = self.texts / f'{name}.jsonl'
             lines = {line['seq']: line for line in self.lines(path)} if path.exists() else {}
             for row in rows:
-                kept[row.seq] = lines.get(row.seq) == self.line(row)
+                kept[row.seq] = lines.get(row.seq) == self.line(row) and all(digest_of(self.texts / 'files' / f['sha256']) or not self.bytes(f) for f in files_of(row))
         for (*key, kind), held in by.items():
             shown[held['seq']] = (*key, kind), held
         with self.door() as ask:
@@ -599,11 +748,43 @@ class Seed:
                     if row[0] in waits or self.sessions.get(session) in self.left:  # the door knows none of these yet
                         ends.update(('rows', 'waits'))
                     else:
-                        self.compare(Row(*row), self.sessions.get(session), items.get(row[0]), shown.get(row[0]), topics, authors, kept, ask, ends)
+                        self.compare(Row(*row), self.sessions.get(session), items.get(row[0]), shown.get(row[0]), topics, wrong, kept, ask, ends)
                 until = first
         return ends
 
-    def compare(self, row, key, item, held, topics, authors, kept, ask, ends):
+    def documents(self, by):
+        """{number: what of its document is not what its row has to say}, by the documents that the door reads: also of those that were joined, and of what an entry wrote."""
+        wrong, beside = {}, collections.defaultdict(list)
+
+        def look(docs, key, row, place):
+            said = self.said(row, key, docs)
+            if place.id in docs.all:
+                wrong[row.seq] = docs.wrong(place.id, place.part, said, row) - {'conversation'}
+            elif not (doc := docs.of_past(place)):
+                wrong[row.seq] = {'words'}
+            else:
+                wrong[row.seq] = {what for what, right in {
+                    'author': doc.get('author') == said.author, 'audience': doc['audience'] == human(self.person),
+                    'files': has(doc) == digests(files_of(row) or self.of_source(row))}.items() if not right}
+        for key in [*sorted(self.cores), None]:
+            if key is None:  # of another core than that of the conversation where they are seen
+                for of, rows in beside.items():
+                    with Memory.reads(self.cores[of][2]) as db:
+                        docs = Docs(db, self.person, of) if db else None
+                        for at, row, place in rows if docs else ():
+                            look(docs, at, row, place)
+                break
+            with Memory.reads(self.cores[key][2]) as db:
+                docs = Docs(db, self.person, key) if db else None
+                for row in self.rows(key) if docs else ():
+                    if (held := by.get(key_of(row))) and (place := held['place']):
+                        if place.core == key:
+                            look(docs, key, row, place)
+                        elif place.core in self.cores:
+                            beside[place.core].append((key, row, place))
+        return wrong
+
+    def compare(self, row, key, item, held, topics, documents, kept, ask, ends):
         ends['rows'] += 1
         if row.seq in kept:
             ends['as text' if kept[row.seq] else 'not as text'] += 1
@@ -611,32 +792,29 @@ class Seed:
         if item is None or held is None or held[0] != key_of(row):
             ends['not there'] += 1
             return
-        links, its, held = json.loads(row.links), item.get('doc') or {}, held[1]
-        wrong = [what for what, same in {
+        its, held = item.get('doc') or {}, held[1]
+        says = self.links_of(row, key) if held['moved'] else row.links
+        links = json.loads(says)
+        wrong = {what for what, right in {
             'kind or key': (item['kind'], item['source'], item['key']) == (row.kind, row.source, row.key), 'hour': item['at'] == row.at,
             'conversation': held['shown'] == key and item.get('topic') == topics.get(key),
-            'author': all(its.get(name) == links.get(name) for name in ('role', 'author', 'heard')), 'links': not held['moved'] or held['links'] == row.links}.items() if not same]
-        how = alike(row, item.get('text') or '')
-        if how is None or its.get('gone'):
-            wrong.append('words')
-        if (place := held['place']) and place.doc == 'original' and not place.part:
-            (by, its), mine = authors.get((place.core, place.id), (None, None)), self.author(row)
-            if its not in ({'kind': 'everyone'}, {'kind': 'human', 'id': self.person}):
-                wrong.append('audience')  # of what it said, the door looks at it
-            if not by or (by['kind'] == 'human') != (mine['kind'] == 'human') and by == {'kind': 'human', 'id': self.person}:
-                wrong.append('author')
+            'author': all(its.get(name) == links.get(name) for name in ('role', 'author', 'heard')), 'links': not held['moved'] or held['links'] == says,
+            'words': (item.get('text') or '') == words_of(row) and not its.get('gone')}.items() if not right}
+        wrong |= documents.get(row.seq, {'words'} if held['place'] else set())
+        gone = False
         for file in files_of(row):
-            if ask('file.read', seq=row.seq, sha256=file['sha256'])[0]:
+            if digest_of(self.kept / file['sha256']) == file['sha256'] and ask('file.read', seq=row.seq, sha256=file['sha256'])[0]:
                 ends['files'] += 1
             elif not self.bytes(file):
-                ends['files that nobody has'] += 1
+                ends['files that nobody has any more'] += 1
+                gone = True
             else:
-                wrong.append('files')
-        for what in set(wrong):
+                wrong.add('files')
+        for what in wrong:
             ends[f'not its {what}'] += 1
         if not wrong:
-            ends['in the index'] += 1
-            ends[how if row.text.strip() else 'with no words'] += 1
+            ends['in the index, without a file that nobody has any more' if gone else 'in the index'] += 1
+            ends['with no words' if not row.text.strip() else 'whole' if words_of(row) == row.text else 'without the block for the machine'] += 1
 
     # ---- all of it -------------------------------------------------------
 
@@ -654,7 +832,7 @@ class Seed:
             sown = []
             for row, (_, place) in found.items():
                 held = by.get(key_of(row))
-                if not held or held['moved'] and (held['at'], held['shown'], held['links'], held['place']) != (row.at, key, row.links, place) or place and not held['place']:
+                if not held or held['moved'] and (held['at'], held['shown'], held['links'], held['place']) != (row.at, key, self.links_of(row, key), place) or place and not held['place']:
                     sown.append((row, place))
             return sorted(lost), found, sown, self.writes(key, docs, found)
         with Memory.reads(core) as db:
@@ -687,6 +865,8 @@ class Seed:
         with self.alone() if does else contextlib.nullcontext(), reading(self.store) as self.old:
             self.old.execute('BEGIN')  # one moment of it for all that this run asks
             self.read()
+            if does and self.others:
+                raise SystemExit(f'the old web showed something of these conversations to another person: {json.dumps(self.others)}. Nothing was written: it has to be decided first')
             if does:
                 self.knows()  # it is there, of this person and of this release, before anything is written
                 self.puts_away()
@@ -703,8 +883,14 @@ class Seed:
             conversations, texts = self.tell(does), self.as_text(lost)
             ended = {which: (len(what[3]), self.text(*what, does)) for which, what in texts.items()}
             compared = {} if action == 'plan' else self.compared(texts, self.waits)
+            files = {} if action == 'plan' else self.takes()
         total = {what: sum(c.get(what, 0) for c in cores.values()) for what in ('rows', 'waits', 'moved', 'sown', 'number taken')}
-        return {'total': {**total, 'as text': sum(n for n, _ in ended.values()), 'put away': len(self.away)}, 'compared': compared,
+        ways = collections.Counter()
+        for counts in sources.values():
+            for how, count in counts.items():
+                ways['joined' if how.startswith('by its id') else 'own document' if how.startswith('its own') else how] += count
+                ways['seen twice'] += count if how.endswith('seen twice') else 0
+        return {'shown to others': self.others, 'ways': ways, 'files': files, 'total': {**total, 'as text': sum(n for n, _ in ended.values()), 'put away': len(self.away)}, 'compared': compared,
                 'sources': sources, 'cores': cores, 'conversations': conversations, 'texts': ended, 'troubles': self.troubles}
 
     @contextlib.contextmanager

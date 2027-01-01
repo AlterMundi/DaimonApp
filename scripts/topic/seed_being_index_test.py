@@ -22,6 +22,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 PROGRAMS = pathlib.Path(os.environ.get('DAIMON_PROGRAMS') or REPO / 'target/debug')
 SOURCE = (HERE / 'seed_being_index.py').read_text()
+BLOCK = '<daimon-result>{"requests":[],"covered":["i"]}</daimon-result>'
 ME, TOPIC, OTHER, TEXT = '100', '100:8', '100:9', '-7:3'
 AT = '2026-11-02T10:00:{:02}.500Z'
 
@@ -53,8 +54,10 @@ def table(path, name):
 OLD = [('src/store.rs', 'sessions'), ('src/store.rs', 'turns'), ('src/store/interaction.rs', 'interaction_native_messages'),
        ('src/store/topic_publications.rs', 'topic_publications'), ('src/store/session_requests.rs', 'interaction_session_authors'),
        ('src/store/integrator_stream.rs', 'integrator_stream'), ('src/store/interaction.rs', 'interaction_sources'), ('src/store/interaction.rs', 'interaction_instructions'),
-       ('src/store/session_archive.rs', 'session_archive'),
+       ('src/store/session_archive.rs', 'session_archive'), ('src/store/conversation_inputs.rs', 'conversation_inputs'), ('src/store/general_deliveries.rs', 'general_deliveries'),
+       ('src/store/session_requests.rs', 'interaction_session_requests'), ('src/store.rs', 'audit_log'),
        ('src/store/topic_publications.rs', 'topic_publication_parts'), ('src/store/routing.rs', 'interaction_delivery_parts')]
+VISIBLE = '9b9f821221b7f3cb'  # the digest of that function
 CORE = [('crates/daimon-core/src/store.rs', name) for name in ('docs', 'outbox', 'meta', 'files')]
 
 
@@ -107,9 +110,20 @@ class Sown(unittest.TestCase):
         """One row of the stream, and its number: also the second in which it was."""
         self.seq += 1
         session = {TOPIC: 1, OTHER: 2, TEXT: 3, None: None}[at]
+        if kind == 'original' and source in ('conversation_inputs', 'interaction_sources', 'general_deliveries'):
+            self.source(source, key, kind_=doc.get('channel'))
         self.insert('integrator_stream', seq=self.seq, human_id=ME, session_id=session, kind=kind, source=source, source_key=key, at=AT.format(self.seq), text=text,
                     whole=None, doc=json.dumps(doc))
         return self.seq
+
+    def source(self, name, key, human=ME, kind_=None, files=()):
+        """What the source's own table has of a row, where the test did not say it before."""
+        more = {'conversation_inputs': {'session_id': 1, 'doc': json.dumps({'files': [{'name': f['name'], 'mime': f['media_type'], 'size': f['bytes'], 'sha256': f['sha256']} for f in files]})},
+                'interaction_sources': {'channel': kind_ or '', 'event_id': key, 'origin_chat': 0, 'origin_thread': 0, 'doc': '{}'}, 'general_deliveries': {'session_id': 1, 'kind': kind_ or ''}}[name]
+        with self.db(self.old) as db:
+            if not db.execute(f'SELECT 1 FROM {name} WHERE id = ?', (key,)).fetchone():
+                row = {column: '' for _, column, _, must, default, _ in db.execute(f'PRAGMA table_info({name})') if must and default is None} | {'id': key, 'human_id': human, **more}
+                db.execute(f"INSERT INTO {name}({','.join(row)}) VALUES({','.join('?' * len(row))})", tuple(row.values()))
 
     def doc(self, id, text, at=0, key=TOPIC, **more):
         """One that a move brought: with no hour."""
@@ -233,6 +247,9 @@ class Sown(unittest.TestCase):
     def published(self, id, source='x'):
         self.insert('topic_publications', **{**self.needs('topic_publications'), 'id': id, 'local_turn': 1, 'session_id': 1, 'human_id': ME, 'kind': 'notice', 'source': source})
 
+    def notice(self, delivery, key=TOPIC):
+        return self.insert('audit_log', action='canonical_routing_notice', created_at='', details_json=json.dumps({'conversation': key, 'new_core_delivery': delivery}))
+
     def batch(self, *offers, id='o-e0000000001'):
         batch = {'schema': 'daimon.heartbeat-batch/v1', 'offers': [{'key': key, 'source': source} for key, source in offers]}
         self.doc(id, f'Heading\n\n{json.dumps(batch, indent=1)}\n', 5, author={'kind': 'module', 'name': 'heartbeat messages'})
@@ -240,9 +257,10 @@ class Sown(unittest.TestCase):
     # ---- a row is a document only by the id of its source, and as it is read ------
 
     def test_what_has_an_id_there_and_is_read_as_its_row_is_that_document(self):
-        for id, text, more in (('d-pub7-0', 'one', {'parts': 2}), ('d-pub7-1', ' two', {'parts': 2}), ('d-pub9-0', 'native', {}), ('o-general-g1', 'mail', {'author': {'kind': 'core'}}),
+        for id, text, more in (('d-pub7-0', 'one', {'parts': 2}), ('d-pub7-1', ' two', {'parts': 2}), ('d-pub9-0', 'native', {}), ('o-general-g1', 'mail', {'author': {'kind': 'module', 'name': 'goal'}}),
                                ('d-e0000000004', 'mine', {}), ('o-tg5', 'by Telegram', {}), ('o-web-w', 'by the app', {}), ('o-e0000000007', 'sent on', {'dedup': f'instruction:s-{TOPIC}'}),
-                               ('o-e0000000008', 'later', {'dedup': 'tg:6'}), ('d-pub8-0', 'Encargo de #A: do this', {}), ('m-sent', 'an echo', {})):
+                               ('o-e0000000008', 'later', {'dedup': 'tg:6'}), ('d-pub8-0', 'Encargo de #A: do this', {}), ('m-sent', 'an echo', {}),
+                               ('d-e0000000009', 'handed over', {})):
             self.doc(id, text, 5, **more)
         self.batch(('matrix-inbox:m1', {'text': 'a', 'author': {'being_ref': 'b'}}), ('matrix:m2', {'text': 'b', 'author': {'being_ref': 'c'}}))
         for id, source in ((7, 'x'), (8, 'y'), (9, json.dumps(['th', 'tu', 'it']))):
@@ -251,19 +269,21 @@ class Sown(unittest.TestCase):
         self.sent('u', channel='telegram:1', update=6)
         self.sent('s', OTHER, TOPIC, channel='local-session')
         mine = f'{ME}/{TOPIC}/'
-        rows = {self.row('reply', 'topic_publications', '7', 'one two\n'): ('d-pub7-0', None), self.row('reply', 'topic_publications', '8', 'Handoff from #A\n\ndo this'): ('d-pub8-0', None),
-                self.row('reply', 'interaction_native_messages', 'th:tu:it', 'native\n<daimon-result>{}</daimon-result>'): ('d-pub9-0', None),
-                self.row('original', 'general_deliveries', 'g1', 'mail', role='authored'): ('o-general-g1', None), self.row('status', 'general_deliveries', 'g1:queued'): (None, None),
+        rows = {self.row('reply', 'topic_publications', '7', 'one two'): ('d-pub7-0', None), self.row('reply', 'topic_publications', '8', 'Handoff from #A\n\ndo this'): ('d-moved-topic_publications-8-reply', None),
+                self.row('reply', 'interaction_native_messages', 'th:tu:it', 'native\n' + BLOCK, claim=json.loads(BLOCK[15:-16])): ('d-pub9-0', None),
+                self.row('reply', 'audit_log', str(self.notice('d-e0000000009')), 'handed over', kind='original_notice'): ('d-e0000000009', None),
+                self.row('original', 'general_deliveries', 'g1', 'mail', role='authored', channel='goal'): ('o-general-g1', None), self.row('status', 'general_deliveries', 'g1:queued'): (None, None),
                 self.row('reply', 'core_deliveries', mine + 'd-e0000000004', 'mine'): ('d-e0000000004', None),
-                self.row('original', 'core_originals', mine + 'matrix:m1', 'a', role='peer'): ('o-e0000000001', 'm1'),
-                self.row('original', 'core_originals', mine + 'matrix:m2', 'b', role='peer'): ('o-e0000000001', 'm2'),
+                self.row('original', 'core_originals', mine + 'matrix:m1', 'a', role='peer', author='b'): ('o-e0000000001', 'm1'),
+                self.row('original', 'core_originals', mine + 'matrix:m2', 'b', role='peer', author='c'): ('o-e0000000001', 'm2'),
                 self.row('reply', 'core_deliveries', mine + 'matrix:sent', 'an echo'): ('m-sent', None),
                 self.row('original', 'interaction_sources', 't', 'by Telegram', role='human'): ('o-tg5', None), self.row('original', 'interaction_sources', 'u', 'later', role='human'): ('o-e0000000008', None),
                 self.row('original', 'conversation_inputs', 'w', 'by the app', role='human'): ('o-web-w', None), self.row('original', 'interaction_sources', 's', 'sent on', role='human'): ('o-e0000000007', None)}
         said = self.run_()
         self.assertEqual(self.sown('id', 'part'), rows)
-        self.assertEqual((self.past(), said['total']['moved']), ({}, 0))
-        self.assertEqual(said['compared'], {'rows': 13, 'in the index': 13, 'whole': 10, 'another heading': 1, 'with no block for the machine': 1, 'with no words': 1})
+        self.assertEqual(list(self.past()), ['d-moved-topic_publications-8-reply'], 'its heading is written in another way')
+        self.assertEqual(said['ways'], {'joined': 12, 'own document': 1, 'seen twice': 1, 'nothing to read': 1})
+        self.assertEqual(said['compared'], {'rows': 14, 'in the index': 14, 'whole': 12, 'without the block for the machine': 1, 'with no words': 1})
         seq, *_ = rows
         self.assertEqual(self.sown('kind', 'source', 'key', 'at', 'shown', 'links', 'moved')[seq], ('reply', 'topic_publications', '7', AT.format(seq), TOPIC, '{}', 1))
 
@@ -291,8 +311,7 @@ class Sown(unittest.TestCase):
 
     def test_without_any_of_these_it_would_be_the_document_of_another(self):
         for change in (('in self.by_id(key, row, docs):', 'in [*self.by_id(key, row, docs), *((id, None) for id in docs.all)]:'),
-                       ("doc['audience'] not in ({'kind': 'everyone'}, {'kind': 'human', 'id': self.person})", 'False'), ("doc.get('conversation', self.key) != self.key or ", ''),
-                       ("return by['kind'] == 'human' if author['kind'] == 'human' else by != {'kind': 'human', 'id': self.person}", 'return True')):
+                       ("return doc['audience'] in ({'kind': 'everyone'}, human(self.person))", 'return True'), ("doc.get('conversation') in (None, self.key)", 'True'), ('not spoken(row) or same(', 'True or same(')):
             with self.subTest(change), self.assertRaises(AssertionError):
                 self.setUp()
                 self.alike(program(change))
@@ -310,7 +329,7 @@ class Sown(unittest.TestCase):
 
     def test_the_last_comparison_sees_what_is_read_cut(self):
         with self.assertRaisesRegex(AssertionError, "'not its words': 3"):
-            self.parts(program(("(text := docs.reads(id, part)) is not None and alike(row, text)", "True"), ('kind, doc = self.all.get(id, (None, {}))', 'kind, doc = self.all.get(id, (None, {})); part = None')))
+            self.parts(program(('known(said.author) and text == said.words and', 'known(said.author) and'), ('(text := docs.reads(id, part)) is not None', 'True')))
 
     def test_a_message_of_a_batch_that_the_door_does_not_read_has_its_own_words(self):
         self.batch(('matrix-inbox:m1', {}), ('matrix:m2', {'text': 'b'}), ('matrix:m3', {'text': ' ', 'author': {'being_ref': 'c'}}))
@@ -356,13 +375,13 @@ class Sown(unittest.TestCase):
             os.utime(path, (1_000_000_000, 1_000_000_000))
         said = self.run_(module)
         self.assertEqual(self.sown(), dict(zip(rows, ('o-web-a', *(f'o-moved-conversation_inputs-{n}-original' for n in 'bce'), 'd-e0000000001'))))
-        self.assertEqual((said['compared']['files'], said['compared']['files that nobody has'], said['compared']['as text']), (4, 1, 1))
+        self.assertEqual({name: said['compared'][name] for name in ('files', 'files that nobody has any more', 'in the index', 'in the index, without a file that nobody has any more', 'as text')},
+                         {'files': 4, 'files that nobody has any more': 1, 'in the index': 4, 'in the index, without a file that nobody has any more': 1, 'as text': 1})
         shutil.rmtree(self.at / 'telegram.sqlite3.files')  # with the old engine
-        folder = self.at / 'flag.sqlite.files'
-        for path in folder.iterdir():  # `bound_files` of crates/daimon-engine-flag/src/gateway.rs, of any release
-            if time.time() - path.stat().st_mtime > 30 * 24 * 3600:
-                path.unlink()
-        self.assertEqual({path.name for path in folder.iterdir()}, {file['sha256'] for file in (a, b, c, d, f)})
+        shutil.rmtree(self.at / 'flag.sqlite.files')  # all of them swept
+        self.assertEqual({path.name for path in (self.at / 'flag.sqlite.kept').iterdir()}, {file['sha256'] for file in (a, b, c, d, f)})
+        self.assertEqual({path.name for path in (self.at / 'history-as-text/files').iterdir()}, {d['sha256']})
+        self.assertEqual(said['files'], {'files': 5, 'bytes': 5, 'not_named': 0, 'not_named_bytes': 0, 'let_go': 0})
         asked = [{'operation': 'file.read', 'seq': seq, 'sha256': file['sha256']} for seq, file in zip(rows, (a, b, c, e, f))]
         self.assertEqual(['answer' in one for one in self.door(*asked, files=str(self.at / 'flag.sqlite'))], [True, True, True, False, True])
         [line] = [json.loads(line) for line in self.texts()['no-conversation.jsonl'].splitlines()][1:]
@@ -375,15 +394,173 @@ class Sown(unittest.TestCase):
         self.photos(program())
 
     def test_without_the_files_of_a_row_they_would_be_lost(self):
-        for change in (("if row.text.strip() or files_of(row):", "if row.text.strip():"), (' and docs.names(id, files_of(row)):', ':'), ('os.utime(folder / path.name, (FOR_GOOD, FOR_GOOD))', 'pass'),
-                       ('os.link(path, folder / path.name)', 'continue')):
+        for change in (("if said.words.strip() or said.files != frozenset():", "if said.words.strip():"), ("'files': said.files == (frozenset() if part else has(doc))", "'files': True"),
+                       ('os.link(there, here)', 'return None')):
             with self.subTest(change), self.assertRaises(AssertionError):
                 self.setUp()
                 self.photos(program(change))
 
-    def test_the_time_of_what_stays_is_that_of_the_entries(self):
-        [said] = re.findall(r'Duration::from_secs\(([\d_]+)\) // the year 2100', (REPO / 'crates/daimon-engine-flag/src/gateway.rs').read_text())
-        self.assertEqual(int(said), program().FOR_GOOD)
+    def test_an_answer_names_its_file_also_with_no_words(self):
+        """One that a core has no document of: only the old engine has the file."""
+        file = self.staged(b'3')
+        rows = [self.row('reply', 'audit_log', '1', 'Here', kind='original_notice', files=[file]), self.row('reply', 'audit_log', '2', None, kind='original_notice', files=[file]),
+                self.row('reply', 'core_deliveries', f'{ME}/{TOPIC}/d-e0000000007', None, kind='file', files=[file])]
+        for _ in range(2):
+            said = self.run_()
+            self.assertEqual((said['compared']['files'], said['compared']['in the index']), (3, 3))
+            for one in self.door(*({'operation': 'file.read', 'seq': seq, 'sha256': file['sha256']} for seq in rows), files=str(self.at / 'flag.sqlite')):
+                self.assertIn('answer', one)
+        self.assertEqual({json.dumps(doc['file']) for doc in self.past().values()}, {json.dumps({'path': 'a.png', **self.attached(file)[0]})})
+        names = [self.at / f'{folder}/{file["sha256"]}' for folder in ('telegram.sqlite3.files', 'flag.sqlite.kept')]
+        self.assertEqual(len({path.stat().st_ino for path in names}), 1, 'one file with two names')
+
+    def test_a_file_that_cannot_have_another_name_is_told_and_its_row_is_not_kept(self):
+        file = self.staged(b'1')
+        seq = self.row('original', 'conversation_inputs', 'a', 'look', role='human', files=[file])
+        self.row('original', 'conversation_inputs', 'b', 'look', at=None, role='human', files=[file])
+        with mock.patch('os.link', side_effect=OSError(18, 'Invalid cross-device link')):
+            said = self.run_(code=4)
+        self.assertIn(f'{TOPIC}: the file {file["sha256"]} of its row {seq} is not kept: Invalid cross-device link', said['troubles'])
+        self.assertEqual(said['compared'], {'rows': 2, 'not its files': 1, 'not as text': 1})
+        self.assertEqual(self.run_()['compared']['files'], 1)
+
+    def test_what_an_entry_stages_again_or_late_takes_nothing_from_a_row(self):
+        file = self.staged(b'1')
+        seq = self.row('original', 'conversation_inputs', 'a', 'look', role='human', files=[file])
+        staged = self.at / 'flag.sqlite.files' / file['sha256']
+        late = staged.with_name('.late')
+        late.write_bytes(b'1')
+        self.run_()
+        late.rename(staged)  # who was writing it while the pass ran
+        os.utime(staged)  # and another message brought it
+        staged.unlink()  # its 30 days are over
+        [one] = self.door({'operation': 'file.read', 'seq': seq, 'sha256': file['sha256']}, files=str(self.at / 'flag.sqlite'))
+        self.assertIn('answer', one)
+
+    # ---- what the source recorded, and no more --------------------------------
+
+    def joined(self, its, text='yes'):
+        """Whether the one row there is the document that its id names. Its words are never given to another, and the last comparison is right either way."""
+        said = self.run_()
+        self.assertEqual((said['compared']['rows'], said['compared']['in the index']), (1, 1))
+        self.assertEqual(list(self.read().values()), [text])
+        [id] = self.sown().values()
+        return id == its
+
+    def test_the_same_author_is_the_same_identifier(self):
+        someone = {'kind': 'human', 'id': '999'}
+        mine, peer = {'role': 'human', 'channel': 'conversation'}, {'role': 'peer', 'channel': 'matrix', 'author': 'Alice'}
+        offer = lambda who: lambda: self.batch(('matrix:m1', {'text': 'yes', 'author': {'being_ref': who}}))  # noqa: E731
+        request = lambda by: lambda: (self.sent('s', TOPIC), self.insert('interaction_session_requests', id='r', human_id=ME, caller_chat=100, caller_topic=9, parent_instruction='p',  # noqa: E731
+                                                                       target_instruction=f's-{TOPIC}', phase='', doc='{}'), self.doc(f'o-instr-s-{TOPIC}', 'yes', author=by))
+        session = lambda request: {'kind': 'session', 'id': OTHER, 'name': 'x', 'request': request, 'parent': None}  # noqa: E731
+        for joins, source, key, links, made in (
+                (True, 'conversation_inputs', 'a', mine, lambda: self.doc('o-web-a', 'yes')), (False, 'conversation_inputs', 'a', mine, lambda: self.doc('o-web-a', 'yes', author=someone)),
+                (False, 'conversation_inputs', 'a', mine, lambda: (self.source('conversation_inputs', 'a', human=999), self.doc('o-web-a', 'yes'))),
+                (True, 'core_originals', f'{ME}/{TOPIC}/matrix:m1', peer, offer('Alice')), (False, 'core_originals', f'{ME}/{TOPIC}/matrix:m1', peer, offer('Other')),
+                (True, 'general_deliveries', 'g', {'role': 'authored', 'channel': 'goal'}, lambda: self.doc('o-general-g', 'yes', author={'kind': 'module', 'name': 'goal'})),
+                (False, 'general_deliveries', 'g', {'role': 'authored', 'channel': 'goal'}, lambda: self.doc('o-general-g', 'yes', author={'kind': 'module', 'name': 'session_return'})),
+                (False, 'general_deliveries', 'g', {'role': 'authored', 'channel': 'goal'},
+                 lambda: (self.source('general_deliveries', 'g', kind_='other'), self.doc('o-general-g', 'yes', author={'kind': 'module', 'name': 'other'}))),
+                (True, 'interaction_sources', 's', {'role': 'authored'}, request({'kind': 'module', 'name': f'session_request r from {OTHER}'})),
+                (True, 'interaction_sources', 's', {'role': 'authored'}, request(session('r'))), (False, 'interaction_sources', 's', {'role': 'authored'}, request(session('q'))),
+                (False, 'interaction_sources', 's', {'role': 'human'}, request({'kind': 'human', 'id': ME})),
+                (False, 'interaction_sources', 's', {'role': 'authored'}, lambda: (self.sent('s', TOPIC), self.doc(f'o-instr-s-{TOPIC}', 'yes', author={'kind': 'module', 'name': 'x'})))):
+            with self.subTest(source=source, joins=joins, links=links):
+                self.setUp()
+                made()
+                self.row('original', source, key, 'yes', **links)
+                its = {'conversation_inputs': 'o-web-a', 'general_deliveries': 'o-general-g', 'core_originals': 'o-e0000000001'}.get(source, f'o-instr-s-{TOPIC}')
+                self.assertEqual(self.joined(its), joins)
+                if not joins:
+                    [own] = self.past().values()
+                    self.assertNotIn(own['author'], [someone, {'kind': 'module', 'name': 'Other'}])
+
+    def test_what_the_source_says_that_another_wrote_is_not_shown_as_of_the_person(self):
+        """The door gives the role of a row by its links."""
+        for human, role in ((ME, 'human'), (999, 'peer')):
+            with self.subTest(human=human):
+                self.setUp()
+                self.source('conversation_inputs', 'a', human=human)
+                self.row('original', 'conversation_inputs', 'a', 'yes', role='human', channel='conversation')
+                self.assertEqual(self.run_()['compared']['whole'], 1)
+                with self.db(self.index) as db:
+                    [(links,)] = db.execute('SELECT links FROM stream')
+                links = json.loads(links)
+                self.assertEqual((links['role'], links.get('author')), (role, None if role == 'human' else program().UNKNOWN))
+                [own] = self.past().values()
+                self.assertEqual(own['author'] == {'kind': 'human', 'id': str(ME)}, role == 'human')
+
+    def test_what_was_sent_over_matrix_is_not_hidden_by_another_document_of_its_name(self):
+        """The door reads the document that the core has before one that this wrote: that one has another name, and another run has nothing to do."""
+        for text, more in (('another', {}), ('yes', {'audience': {'kind': 'human', 'id': '999'}})):
+            with self.subTest(text=text):
+                self.setUp()
+                self.doc('m-sent', text, **more)
+                self.row('reply', 'core_deliveries', f'{ME}/{TOPIC}/matrix:sent', 'yes')
+                self.assertFalse(self.joined('m-sent'))
+                before = self.all()
+                self.assertEqual(self.run_()['compared']['whole'], 1)
+                self.assertEqual(self.all(), before)
+
+    def test_the_last_comparison_is_of_the_author_of_the_document(self):
+        """Also where a row is joined already, by this pass as it was before, and where the index says the right one."""
+        seq = self.row('original', 'conversation_inputs', 'a', 'yes', role='human', channel='conversation')
+        peer = self.row('original', 'core_originals', f'{ME}/{TOPIC}/matrix:m1', 'hi', role='peer', author='Alice')
+        self.run_()
+        self.doc('o-web-a', 'yes', author={'kind': 'human', 'id': '999'})
+        self.batch(('matrix:m1', {'text': 'hi', 'author': {'being_ref': 'Other'}}))
+        with self.db(self.index) as db:
+            db.execute("UPDATE stream SET id = 'o-web-a' WHERE seq = ?", (seq,))
+            db.execute("UPDATE stream SET id = 'o-e0000000001', part = 'm1' WHERE seq = ?", (peer,))
+        self.assertEqual(self.run_(action='check', code=4)['compared'], {'rows': 2, 'not its author': 2})
+        self.run_()
+        self.assertEqual(self.sown()[seq], 'o-moved-conversation_inputs-a-original', 'and another run puts it right')
+
+    def test_files_that_the_source_names_are_part_of_what_it_says(self):
+        one, two = self.staged(b'1'), self.staged(b'2')
+        for table, row, document, joins in (([one], [], [one], True), ([one], [one], [one], True), ([one], [two], [one], False), ([one], [two], [two], False), ([], [], [one], False), ([one], [one], [], False)):
+            with self.subTest(table=len(table), row=len(row), document=len(document)):
+                self.setUp()
+                self.staged(b'1')
+                self.staged(b'2')
+                self.source('conversation_inputs', 'a', files=table)
+                self.doc('o-web-a', 'yes', attachments=[more for file in document for more in self.attached(file)])
+                self.row('original', 'conversation_inputs', 'a', 'yes', role='human', **({'files': row} if row else {}))
+                self.assertEqual(self.joined('o-web-a'), joins)
+
+    def test_a_core_is_the_source_of_what_it_wrote(self):
+        """An entry of before did not name the file of its document in its row: the row stays as it is, and is that document."""
+        file = self.staged(b'1')
+        self.doc('d-e0000000001', 'here', 5, file=self.attached(file, path='a.png')[0])
+        seq = self.row('reply', 'core_deliveries', f'{ME}/{TOPIC}/d-e0000000001', 'here')
+        self.assertEqual((self.run_()['compared']['in the index'], self.sown()), (1, {seq: 'd-e0000000001'}))
+
+    def test_nobody_reads_the_block_for_the_machine(self):
+        claim, broken = json.loads(BLOCK[15:-16]), 'done\n<daimon-result>{"requests":[]}</daimon-result>'
+        self.doc('d-pub1-0', 'done')
+        self.published(1, json.dumps(['a', 'b', 'c']))
+        rows = [self.row('reply', 'interaction_native_messages', *more, **links) for more, links in (
+            (('a', f'done \n\n{BLOCK}\n'), {'claim': claim}), (('b', f'done\n{BLOCK}'), {'claim': None}), (('a:b:c', f'done\n{BLOCK}\n'), {}), (('d', broken), {}), (('e', broken), {'claim': {}}))]
+        said = self.row('reply', 'topic_publications', '9', f'I quote:\n{BLOCK}')
+        self.row('reply', 'interaction_native_messages', 'f', f'done\n{BLOCK}', at=TEXT)
+        for _ in range(2):
+            self.assertEqual(self.run_()['compared']['without the block for the machine'], 3)
+            self.assertEqual(self.read(), {**dict(zip(rows, ('done', 'done', 'done', broken, broken))), said: f'I quote:\n{BLOCK}'}, 'a broken one stays, and what was published is as it was')
+            self.assertEqual(self.sown()[rows[2]], 'd-pub1-0')
+            links = [json.loads(links) for links in self.sown('links').values()]
+            self.assertEqual(links, [{'claim': claim}, {'claim': None, 'block': BLOCK}, {'block': BLOCK}, {}, {'claim': {}}, {}])
+        [line] = [json.loads(line) for line in self.texts()['-7_3.jsonl'].splitlines()][1:]
+        self.assertEqual((line['text'], line['links']), ('done', {'block': BLOCK}))
+
+    def test_the_block_is_removed_as_the_old_engine_did(self):
+        source = (REPO / 'src/interaction.rs').read_text()
+        at = source.index('pub fn visible_answer(')
+        self.assertEqual(hashlib.sha256(source[at:source.index('\n}\n', at)].encode()).hexdigest()[:16], VISIBLE, 'look whether `visible` is still the same')
+        for text, left in ((f'a\n{BLOCK}', 'a'), (f'a{BLOCK}', None), (f'a\n{BLOCK} b', None), ('a\n<daimon-result>{"requests":[]}</daimon-result>', None), (f'a\n{BLOCK}\n{BLOCK}', f'a\n{BLOCK}'),
+                           ('a\n<daimon-result>{"requests":[],"covered":[],"more":1}</daimon-result>', None), ('a\n<daimon-result>{"requests":[1],"covered":[]}</daimon-result>', None),
+                           ('a\n<daimon-result>{"requests":[],"requests":[],"covered":[]}</daimon-result>', None), (f'\n{BLOCK}', '')):
+            self.assertEqual(program().visible(text), text if left is None else left, text)
 
     # ---- who said it --------------------------------------------------------
 
@@ -429,15 +606,31 @@ class Sown(unittest.TestCase):
         self.assertEqual({**said, **{line['seq']: line['author'] for line in lines}}, rows)
         self.assertEqual(lines[-1]['links']['heard'], heard, 'and all that the source says of it')
 
-    def test_it_is_for_all_of_a_group_only_where_it_was_written_there(self):
+    def test_what_moves_is_for_the_paired_person_alone(self):
+        """Also of a group, whatever the chat was that an order came from or went to."""
         for path in self.at.glob('daimon-t9/entry.json'):
             path.write_text(path.read_text().replace(OTHER, TEXT))
-        rows = [self.row('reply', 'topic_publications', '1', 'x', at=TEXT), self.row('original', 'interaction_sources', 's', 'x', at=TEXT, role='human', channel='telegram:1'),
-                self.row('original', 'conversation_inputs', 'a', 'x', at=TEXT, role='human', channel='conversation'), self.row('reply', 'interaction_native_messages', 'n', 'x', at=TEXT, internal=True),
-                self.row('original', 'interaction_sources', 't', 'x', role='human', channel='telegram:1')]
-        self.run_()
-        docs, sown = {**self.past(OTHER), **self.past()}, self.sown()
-        self.assertEqual([docs[sown[seq]]['audience']['kind'] for seq in rows], ['everyone', 'everyone', 'human', 'human', 'human'])
+        for row in (('reply', 'topic_publications', '1'), ('reply', 'interaction_native_messages', 'n')):
+            self.row(*row, 'x', at=TEXT)
+        self.row('original', 'interaction_sources', 's', 'x', at=TEXT, role='human', channel='telegram:100', origin={'chat_id': 100, 'thread_id': 8}, target_sessions=[3])
+        self.row('original', 'conversation_inputs', 'a', 'x', at=TEXT, role='human', channel='conversation')
+        said = self.run_()
+        self.assertEqual([doc['audience'] for doc in self.past(OTHER).values()], [{'kind': 'human', 'id': ME}] * 4)
+        with self.db(self.core(OTHER)) as db:
+            db.execute("UPDATE docs SET body = json_set(body, '$.audience', json('{\"kind\": \"everyone\"}'))")
+        self.assertEqual((said['shown to others'], self.run_(action='check', code=4)['compared']['not its audience']), ({}, 4))
+
+    def test_it_does_not_begin_where_the_old_web_showed_something_to_another_person(self):
+        self.row('reply', 'turns', '1', 'x')
+        for change in ('UPDATE sessions SET creator_user_id = 999 WHERE id = 1', 'UPDATE integrator_stream SET human_id = 999'):
+            self.setUp()
+            self.row('reply', 'turns', '1', 'x')
+            with self.db(self.old) as db:
+                db.execute(change)
+            self.assertEqual(self.run_(action='plan')['shown to others'], {TOPIC: 1})
+            with self.assertRaisesRegex(SystemExit, 'it has to be decided first'):
+                self.run_()
+            self.assertEqual((self.index.exists(), self.past()), (False, {}))
 
     def facts(self):
         """[(row, its document)]: a turn with its native message, one with its publication, one with two that say something else, a goal told three times, and the same words of nobody's."""
@@ -446,7 +639,7 @@ class Sown(unittest.TestCase):
         publication = lambda n, text, turn, kind: self.row('reply', 'topic_publications', n, text, local_turn=turn, kind=kind)  # noqa: E731
         goal = lambda n, text, id: self.row('status', 'gateway_goals', f'{id}:{n}', text, goal=id)  # noqa: E731
         return dict([
-            (turn('5', 'done\n'), 'd-moved-interaction_native_messages-a-reply'), (native('a', 'done', 5), 'd-moved-interaction_native_messages-a-reply'),
+            (turn('5', 'done'), 'd-moved-interaction_native_messages-a-reply'), (native('a', 'done', 5), 'd-moved-interaction_native_messages-a-reply'),
             (turn('9', 'given'), 'd-pub20-0'), (publication('20', 'given', 9, 'portable_general_exchange'), 'd-pub20-0'),
             (turn('10', 'a notice'), 'd-moved-turns-10-reply'), (publication('21', 'a notice', 10, 'notice'), 'd-moved-topic_publications-21-reply'),
             (native('c', 'one', 7), 'd-moved-interaction_native_messages-c-reply'), (turn('7', 'one and two'), 'd-moved-turns-7-reply'), (turn('8', 'done'), 'd-moved-turns-8-reply'),

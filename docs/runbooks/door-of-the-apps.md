@@ -82,6 +82,40 @@ conversation, a file; then **the person** writes one message from there. It has 
 the conversation, answered once, with its original saying which door gave it and which client.
 Then the same with one that sleeps, a file, and a recording.
 
+## The history of before, and its limits
+
+`scripts/topic/seed_being_index.py` brings to the index what the old Gateway had, once in each
+house (`plan`, then `apply`; it says what it does at its head). It writes what the source
+recorded: what was not recorded is not said.
+
+- **Who sees it.** Every document that it makes is for the paired person alone. What was said
+  before in a conversation of a group is seen in the app by them and by nobody else: the others
+  have it where they had it. `plan` counts, by conversation, what the old web showed to another
+  person, and where there is any `apply` writes nothing until it is decided.
+- **What is joined.** A row whose document the core already has is that document, where the source's
+  id, its author's identifier, its words and its files are the same. That document is not written:
+  who sees it stays as the core says, which may be everybody of that conversation. In the house where this was
+  measured (01/01/2027) the old web had shown nothing to another person; of 36,533 documents
+  joined, 33,266 were for everybody of their conversation and 3,267 for the paired person, and all those
+  conversations are of that person alone.
+- **What is seen twice.** Where one of those is not the same, the row has a document of its own
+  beside the one of the core: the app shows the row once, and the being finds the words twice in
+  its own record. `plan` and `apply` count them. A row that says it is of the person, where its
+  source's own table does not, is shown as of an author not known.
+- **The block for the machine** that an answer ended with is not in its words, as it was not in what
+  was published; where the links did not have it as `claim` they have it as `block`.
+
+## The files that rows name
+
+They are in `FLAG_STORE.kept`, for as long as the row that names them: a second name of the file, and no
+copy, so it has to be in the same file system as `FLAG_STORE.files`. How much they take, and how
+much of it no row names any more:
+
+    bin/daimon-reception files ~/.config/daimon-reception/door.json
+    bin/daimon-reception files ~/.config/daimon-reception/door.json let-go   # those that no row names go
+
+Past 5 GB the entries say so in their log, each hour, and remove none.
+
 ## Use it
 
 The door and the web do not know what was given by the other one: each has its own name for what

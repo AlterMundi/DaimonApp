@@ -6,21 +6,26 @@ S1. an entry opens a core with what the pass moved there: to it all is as it was
     apps reads every row of the old store, those of before and those that the entry goes on writing.
 S2. another entry serves meanwhile, and writes the same store, its core and the index: the pass leaves that conversation alone, says so and ends with 3. Nothing that
     the entry wrote is lost or changed, and when it is closed another run does the rest.
-S4. a file that the person sends and one that the entry sends are named by their rows: they stay for good where the entries keep them, and once the core has let go
-    of them the door of the apps gives both.
+S4. a file that the person sends and one that the entry sends are named by their rows: they are kept for as long as those, and once the core has let go of them and
+    the entry has swept what is staged, the door of the apps gives both.
 S3. (only with the earlier release's programs) the earlier entry, with its own adapter, opens a core with every kind of document that the pass moves: it begins
     no turn, sends nothing by it, sees none of it and serves. This release goes on after it, and each of those documents is as the pass wrote it.
+S5. (the same) the file of a row comes again to the earlier entry, which sweeps it 30 days later: the row still has it, by the door, and the pass agrees.
 
 usage: j_seed_index.py <daimon-entry> <daimon-reference-adapter> [<earlier programs>]
 (daimon-engine-flag, daimon-reception and daimon-stream are taken from beside daimon-entry)
 """
+import contextlib
+import hashlib
 import json
 import os
 import pathlib
+import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import closing
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
@@ -221,13 +226,33 @@ def files_stay():
             with closing(sqlite3.connect(b.index)) as db:
                 return [f['sha256'] for links, in db.execute("SELECT links FROM stream WHERE json_array_length(links, '$.files') > 0 ORDER BY seq") for f in json.loads(links)['files']]
         wait('both rows', lambda: len(named()) == 2)
-        folder = b.x.root / 'flag.sqlite.files'
-        assert {name: (folder / name).stat().st_mtime for name in named()} == dict.fromkeys(named(), real.program().FOR_GOOD)
+        assert {path.name for path in kept_of(b.x).iterdir()} == set(named())
         kept(b.x)
+        sweeps(b.x)
+        assert not list((b.x.root / 'flag.sqlite.files').iterdir()), 'what is kept is not staged again'
         stops(b.x)
         stops(b.y)
         code, said = b.ended(b.seeds())
-        assert (code, said['compared']['files']) == (0, 2), said['compared']
+        assert (code, said['compared']['files'], said['files']['files'], said['files']['not_named']) == (0, 2, 2, 0), said
+
+
+def kept_of(x):
+    return x.root / 'flag.sqlite.kept'
+
+
+def sweeps(x, program=None):
+    """The entry starts 31 days after the last file was staged, which is when it looks at them. What it stages again then, it stages now."""
+    stops(x)
+    staged, before = list((x.root / 'flag.sqlite.files').iterdir()), time.time() - 31 * 24 * 3600
+    assert staged
+    for path in staged:
+        os.utime(path, (before, before))
+    x.start(program)
+
+    def old(path):
+        with contextlib.suppress(FileNotFoundError):
+            return path.stat().st_mtime < before + 3600
+    wait('the sweep', lambda: not any(map(old, staged)))
 
 
 def with_the_earlier():
@@ -270,8 +295,41 @@ def with_the_earlier():
         assert (code, said['total']['moved'], said['total']['waits']) == (0, 0, 0), said['total']
 
 
+def the_same_file_again_in_the_earlier():
+    earlier, body = pathlib.Path(sys.argv[3]).resolve(), b'%PDF of the person'
+    sha256 = hashlib.sha256(body).hexdigest()
+    with Being() as b:
+        answers(b.x, 1)
+        (old := b.at / 'telegram.sqlite3.files').mkdir(mode=0o700)
+        (old / sha256).write_bytes(body)
+        (old / sha256).chmod(0o600)
+        with closing(sqlite3.connect(b.old, timeout=30)) as db, db:
+            db.execute("INSERT INTO integrator_stream(human_id,session_id,kind,source,source_key,at,text,doc) VALUES(?,1,'reply','audit_log','7','2026-10-02T10:00:00.000Z',NULL,?)",
+                       (HUMAN, json.dumps({'kind': 'original_notice', 'files': [{'name': 'plano.pdf', 'media_type': 'application/pdf', 'bytes': len(body), 'sha256': sha256}]})))
+        stops(b.x)
+        stops(b.y)
+        code, said = b.ended(b.seeds())
+        assert (code, said['compared']['files']) == (0, 1), said
+        config = b.x.root / 'entry.json'
+        theirs = json.loads(config.read_text())
+        theirs['adapter']['program'] = str(earlier / 'daimon-reference-adapter')
+        config.write_text(json.dumps(theirs))
+        b.x.start(earlier / 'daimon-entry')
+        b.x.bot.files['again'] = body
+        b.x.say(document={'file_id': 'again', 'file_size': len(body), 'file_name': 'plano.pdf', 'mime_type': 'application/pdf'}, caption='Again [fixture:reply=It came again]')
+        wait('the same file, staged by the earlier one', lambda: b.x.texts('It came again') and (b.x.root / 'flag.sqlite.files' / sha256).exists())
+        kept(b.x)
+        sweeps(b.x, earlier / 'daimon-entry')
+        stops(b.x)
+        shutil.rmtree(old)
+        shutil.rmtree(b.x.root / 'flag.sqlite.files')  # it goes on staging what its own rows name, and sweeping it
+        code, said = b.ended(b.seeds('check'))
+        assert said['compared']['files'] >= 1 and 'files that nobody has any more' not in said['compared'] and 'not its files' not in said['compared'], said
+
+
 if __name__ == '__main__':
-    run([('S3 the earlier release opens what the pass moved and serves, and this one goes on', with_the_earlier)] if len(sys.argv) > 3 else [
+    run([('S3 the earlier release opens what the pass moved and serves, and this one goes on', with_the_earlier),
+         ('S5 the file of a row comes again to the earlier release, which sweeps it, and the row still has it', the_same_file_again_in_the_earlier)] if len(sys.argv) > 3 else [
         ('S1 an entry opens a core with what the pass moved, and goes on as before', opens_with_it),
         ('S2 another entry serves and writes meanwhile: its core is left for another run', while_another_serves),
-        ('S4 a file that a row names stays for good and the door gives it', files_stay)])
+        ('S4 a file that a row names is kept with its row and the door gives it', files_stay)])
