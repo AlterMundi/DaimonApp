@@ -45,9 +45,15 @@ impl Press {
 }
 
 /// Steady, and counting the time asleep.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 fn clock() -> Duration {
-    let now = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+    use rustix::time::ClockId;
+    #[cfg(not(target_vendor = "apple"))]
+    const AWAKE_AND_ASLEEP: ClockId = ClockId::Boottime;
+    // there this one goes on while the system sleeps (clock_gettime(3)), and what `Instant` uses does not
+    #[cfg(target_vendor = "apple")]
+    const AWAKE_AND_ASLEEP: ClockId = ClockId::Monotonic;
+    let now = rustix::time::clock_gettime(AWAKE_AND_ASLEEP);
     Duration::new(
         u64::try_from(now.tv_sec).unwrap_or_default(),
         u32::try_from(now.tv_nsec).unwrap_or_default(),
@@ -55,7 +61,7 @@ fn clock() -> Duration {
 }
 
 /// Steady; whether it counts the time asleep is the system's.
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
 fn clock() -> Duration {
     use std::sync::OnceLock;
     use std::time::Instant;
