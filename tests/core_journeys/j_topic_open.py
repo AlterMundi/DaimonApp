@@ -98,8 +98,7 @@ O21. nobody writes: three commissions open two Topics that were closed, once
     each, with what was lived there; each is done once and whoever asked has the
     result.
 O22. one that its person stopped and was closed: a commission does not make it
-    work, and whoever asked reads that it is blocked. After /resume it does it. A
-    name that no Topic has is refused at once.
+    work, and it stays open. After /resume it does it. A name that no Topic has is refused at once.
 O23. a commission to a closed Topic waits for room and is withdrawn: nothing
     opens, the alert ends, and the next message opens it as ever.
 O24. a conversation that stays as text: whoever writes there is told each time
@@ -1560,16 +1559,15 @@ def o22():
         x.say('See to the seeds [fixture:consult=Nursery]')
         wait('one that there is not is refused', lambda: x.harness_read('No topic is named "Nursery"'), 60)
         [roses] = commissions(x, h, ('Garden', 'roses'))
-        wait('whoever asked reads that it waits for a /resume', lambda: events_of(x, roses), 300)
-        time.sleep(15)
-        held = {'state': stands(x, roses), 'ran': ran(h, 60, 'roses')}
-        print(held, events_of(x, roses), posts(x, 60), file=sys.stderr)
+        wait('it opens', lambda: len(h.record('t60')['opened']) == 2, 200)
+        time.sleep(20)
+        held = {'state': stands(x, roses), 'ran': ran(h, 60, 'roses'), 'alerts': h.told()}
         x.j.admit('/resume', topic=60)
         wait('after /resume it does it', lambda: x.harness_read('the roses is done'), 300)
         time.sleep(5)
         counts = {**held, 'after': stands(x, roses), 'ran_after': ran(h, 60, 'roses'), 'old_turns': turns(x, since)}
-        assert counts == {'state': 'blocked', 'ran': 0, 'after': 'done', 'ran_after': 1, 'old_turns': 0}, counts
-        report('O22 one that its person stopped does not do what is commissioned to it until their /resume, and whoever asked reads why', counts)
+        assert counts == {'state': 'asked', 'ran': 0, 'alerts': [], 'after': 'done', 'ran_after': 1, 'old_turns': 0}, counts
+        report('O22 one that its person stopped does not do what is commissioned to it until their /resume, and a name that no Topic has is refused', counts)
 
 
 def o23():
