@@ -369,6 +369,10 @@ const hung = (options) => new Promise((resolve, reject) => {
   assert.equal(independent.nodes.get("#operations").dataset.attention,"true");
   assert.match(independent.nodes.get("#operations-summary").textContent,/^🔴 Alerts · 1 for you$/);
   assert.match(independent.nodes.get("#alerts-state").textContent,/not been established/);
+  assert.doesNotMatch(independent.nodes.get("#alerts-state").textContent,/waits was looked at/);
+  vm.runInContext('alerts('+JSON.stringify({...operations,deliveries_behind_since:1793470000})+')',independent.context);
+  assert.match(independent.nodes.get("#alerts-state").textContent,/Not every notice that waits was looked at yet, since .*2026/);
+  vm.runInContext('alerts('+JSON.stringify(operations)+')',independent.context);
   const record = () => independent.nodes.get("#incidents").children.find((n) => n.className === "incident-record");
   assert.notEqual(record().open,true,"The technical record waits for who wants it");
   const activeArticle = () => record().children.find((n) => n.dataset?.processingState === "open");

@@ -779,6 +779,195 @@ class Receiving(unittest.TestCase):
                 self.assertEqual(self.told('attention-x'), ['attention-x'])
                 self.assertEqual(len(self.receiver.snapshot()['person']['alerts']), 1)
 
+    def goes(self, name, *severities, preserved=True, **changes):
+        """The same incident, with one more revision for each of these severities."""
+        for severity in severities:
+            self.revision = getattr(self, 'revision', 0) + 1
+            self.publish(self.attention_incident(name, revision=self.revision, severity=severity, phase='index',
+                                                 resource_ref='index', work_preserved=preserved, **changes))
+
+    def later(self, name, seconds, restart=False):
+        """What of it was told in all, after a look so much later, with the same receiver or a new one."""
+        if restart:
+            self.receiver = self.make_receiver()
+        self.receiver.grace, clock = 180, time.time
+        with patch('dashboard.alerts.time.time', lambda: clock() + seconds):
+            self.receiver.tick()
+            shown = len(self.receiver.snapshot()['person']['alerts'])
+        self.assertEqual(self.receiver.snapshot()['state'], 'available')
+        return [p['severity'] for p in self.sender.calls if p['incident_id'] == name], shown
+
+    def test_what_is_less_for_a_while_is_told_when_it_is_grave_again(self):
+        self.publish({**self.projection, 'revision': 2, 'processing_state': 'resolved'})
+        self.goes('dip-1', 'critical', 'warning')
+        for restart in (False, True):
+            self.assertEqual(self.later('dip-1', 200, restart), ([], 0), 'silent while it is less')
+            self.assertEqual([d['state'] for d in self.deliveries_of('dip-1')], ['pending'], 'and nothing claimed')
+        self.goes('dip-1', 'critical')
+        # Its grace is of when it was given: no other one begins.
+        self.assertEqual(self.later('dip-1', 210), (['critical'], 1))
+        self.assertEqual(self.later('dip-1', 220, restart=True), (['critical'], 1))
+        self.goes('dip-1', 'warning')
+        self.assertEqual(self.later('dip-1', 600, restart=True), (['critical'], 0))
+        self.goes('dip-1', 'critical')
+        self.assertEqual(self.later('dip-1', 900, restart=True), (['critical'], 1), 'each height once')
+
+    def test_what_was_less_when_it_ended_is_not_told_and_does_not_stay(self):
+        self.publish({**self.projection, 'revision': 2, 'processing_state': 'resolved'})
+        self.goes('dip-2', 'critical', 'warning')
+        self.assertEqual(self.later('dip-2', 200), ([], 0))
+        self.goes('dip-2', 'warning', processing_state='resolved')
+        self.assertEqual(self.later('dip-2', 400), ([], 0))
+        self.assertEqual([d['state'] for d in self.deliveries_of('dip-2')], [self.held, self.held])
+
+    def test_what_was_never_for_the_person_is_left_to_the_daimon_at_once(self):
+        self.goes('dip-3', 'warning')
+        self.assertEqual(self.later('dip-3', 200), ([], 1))  # The one shown is the other incident.
+        self.assertEqual([d['state'] for d in self.deliveries_of('dip-3')], [self.held])
+
+    def test_a_rise_that_fell_before_it_was_told_is_told_when_it_rises_again(self):
+        """The service that gives a rise a delivery of its own (Daimon Alerts #105) gives each height once."""
+        self.publish({**self.projection, 'revision': 2, 'processing_state': 'resolved'})
+        self.goes('dip-4', 'warning')
+        self.assertEqual(self.later('dip-4', 0), ([], 0))
+        self.goes('dip-4', 'critical', 'warning')
+        states = lambda: [d['state'] for d in self.deliveries_of('dip-4')]
+        if len(states()) == 1:
+            self.skipTest('this Daimon Alerts gives a rise no delivery of its own')
+        for restart in (False, True):
+            self.assertEqual(self.later('dip-4', 200, restart), ([], 0))
+            self.assertEqual(states(), ['withheld', 'pending'])
+        self.goes('dip-4', 'critical')
+        self.assertEqual(self.later('dip-4', 500), (['critical'], 1))
+        self.assertEqual(self.later('dip-4', 510, restart=True), (['critical'], 1))
+        self.goes('dip-4', 'warning', 'critical')
+        self.assertEqual(self.later('dip-4', 900, restart=True), (['critical'], 1))
+        self.assertEqual(states(), ['withheld', 'delivered'])
+
+    def dips(self, count):
+        """So many incidents that were grave, are less now and stay open: each has a notice that waits."""
+        names = [f'many-{n}' for n in range(count)]
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            for revision, severity in ((1, 'critical'), (2, 'warning')):
+                list(pool.map(lambda name: self.publish(self.attention_incident(
+                    name, revision=revision, severity=severity, phase='index', resource_ref='index')), names))
+        return names
+
+    def waiting(self):
+        count, cursor = 0, ''
+        while cursor is not None:
+            page = self.client.call('GET', '/v1/deliveries?state=pending&limit=100' + cursor, 'DeliveryPage')
+            count, cursor = count + len(page['items']), page['next_cursor'] and '&cursor=' + page['next_cursor']
+        return count
+
+    def behind(self):
+        return self.receiver.snapshot().get('deliveries_behind_since')
+
+    def test_a_rise_behind_any_number_that_wait_is_told_once(self):
+        self.publish({**self.projection, 'revision': 2, 'processing_state': 'resolved'})
+        self.receiver.tick()
+        # Before them in the list of incidents, and its notice after theirs where a rise has one of its own.
+        self.goes('first-1', 'critical', 'warning')
+        self.dips(200)
+        self.goes('last-1', 'critical')
+        self.assertEqual(self.later('last-1', 200)[0], ['critical'])
+        self.assertIsNone(self.behind())
+        self.goes('first-1', 'critical')
+        self.assertEqual(self.later('first-1', 500, restart=True)[0], ['critical'])
+        self.assertEqual(self.waiting(), 200)
+        for name in ('first-1', 'last-1'):
+            self.assertEqual(self.later(name, 600, restart=True)[0], ['critical'])
+
+    def test_a_rise_with_its_own_notice_behind_all_that_wait_is_told_once(self):
+        """The case of the review of Daimon Alerts #105."""
+        self.publish({**self.projection, 'revision': 2, 'processing_state': 'resolved'})
+        self.goes('storage-main', 'warning')
+        self.later('storage-main', 200)
+        self.dips(200)
+        self.goes('storage-main', 'critical')
+        if self.waiting() == 200:
+            self.skipTest('this Daimon Alerts gives a rise no delivery of its own')
+        self.assertEqual(self.later('storage-main', 500)[0], ['critical'])
+        self.assertEqual(self.later('storage-main', 600, restart=True)[0], ['critical'])
+
+    def test_a_reading_that_its_time_cuts_says_so_goes_on_and_loses_none(self):
+        self.publish({**self.projection, 'revision': 2, 'processing_state': 'resolved'})
+        self.receiver.tick()
+        names, looked, whole = self.dips(120), [], self.receiver.triage
+        for name in (names[3], names[60], names[119]):
+            self.publish(self.attention_incident(name, revision=3, phase='index', resource_ref='index'))
+        def triage(delivery, *rest):
+            looked.append(delivery['incident_id'])
+            return whole(delivery, *rest)
+        self.receiver.triage, self.receiver.deciding = triage, 0
+        self.later(names[0], 200)
+        since = self.behind()
+        self.assertEqual(len(looked), 1, 'one at least')
+        self.assertIsNotNone(since)
+        for _ in range(130):
+            self.later(names[0], 200)
+        self.assertEqual(sorted(looked[:120]), sorted(names), 'each of them once, before any of them again')
+        self.assertEqual(self.behind(), since, 'since the first that did not reach the end')
+        self.receiver.deciding = 10
+        self.later(names[0], 200)
+        self.assertIsNone(self.behind())
+        self.assertEqual(sorted(p['incident_id'] for p in self.sender.calls),
+                         sorted((names[3], names[60], names[119])))
+        self.assertEqual(self.waiting(), 117)
+
+    def test_more_to_send_than_go_in_one_tick_are_all_sent_once(self):
+        self.publish({**self.projection, 'revision': 2, 'processing_state': 'resolved'})
+        self.receiver.tick()
+        names = [f'many-{n}' for n in range(25)]
+        for name in names:
+            self.publish(self.attention_incident(name))
+        for sent, behind in ((10, True), (20, True), (25, False), (25, False)):
+            self.receiver.tick()
+            self.assertEqual((len(self.sender.calls), self.behind() is not None), (sent, behind))
+        self.assertEqual(sorted(p['incident_id'] for p in self.sender.calls), sorted(names))
+
+    def test_what_leaves_the_queue_while_it_is_read_moves_none_out_of_the_reading(self):
+        self.publish({**self.projection, 'revision': 2, 'processing_state': 'resolved'})
+        self.receiver.tick()
+        names = [f'many-{n}' for n in range(130)]
+        for name in names:
+            self.publish(self.attention_incident(name))
+        with patch('dashboard.alerts.SENDS', 200):
+            self.receiver.tick()
+        self.assertEqual(sorted(p['incident_id'] for p in self.sender.calls), sorted(names))
+        self.assertEqual((self.waiting(), self.behind()), (0, None))
+
+    def test_a_reading_left_in_its_first_page_is_whole_only_when_one_tick_decides_on_all(self):
+        self.publish({**self.projection, 'revision': 2, 'processing_state': 'resolved'})
+        self.receiver.tick()
+        names, looked, whole = self.dips(3), [], self.receiver.triage
+        def triage(delivery, *rest):
+            looked.append(delivery['incident_id'])
+            return whole(delivery, *rest)
+        self.receiver.triage, self.receiver.deciding = triage, 0
+        self.later(names[0], 200)
+        self.receiver.deciding = 10
+        self.later(names[0], 200)
+        self.assertEqual((sorted(looked[:3]), sorted(looked[3:])), (names, names))
+        self.assertIsNone(self.behind())
+
+    def test_one_that_cannot_be_read_when_time_ends_hides_none_behind_it(self):
+        self.publish({**self.projection, 'revision': 2, 'processing_state': 'resolved'})
+        self.receiver.tick()
+        for name in ('gone-1', 'after-1'):
+            self.publish(self.attention_incident(name))
+        original, self.receiver.deciding = self.client.call, 0
+        def gone(method, path, shape, value=None):
+            if method == 'GET' and path.endswith('/incidents/fixture/gone-1'):
+                raise AlertsUnavailable('not_found')
+            return original(method, path, shape, value)
+        with patch.object(self.client, 'call', gone):
+            for _ in range(3):
+                self.receiver.tick()
+        self.assertEqual(self.told('gone-1', 'after-1'), ['after-1'])
+        self.receiver.tick()
+        self.assertEqual(self.told('gone-1', 'after-1'), ['after-1', 'gone-1'])
+
     def test_what_ended_after_a_look_with_work_that_may_be_lost_is_still_told(self):
         self.publish({**self.projection, 'revision': 2, 'processing_state': 'resolved'})
         self.receiver.grace, clock = 180, time.time

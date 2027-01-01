@@ -414,6 +414,9 @@ function alerts(data) {
     : data.observer_state === "unobserved" ? "Worker observation has not been established."
     : data.observer_state === "degraded" ? "Observation requires attention. Check source and observer freshness."
     : "Observation route current. Processing and delivery are independent.";
+  if (data.deliveries_behind_since)
+    $("#alerts-state").textContent += " Not every notice that waits was looked at yet, since "
+      + new Date(data.deliveries_behind_since * 1000).toLocaleString(undefined, {timeZoneName:"short"}) + ".";
   const explanations = {
     unauthorized: "Alert service credential needs attention.",
     forbidden: "Alert service grant needs attention.",
