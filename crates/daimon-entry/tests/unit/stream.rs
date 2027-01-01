@@ -52,6 +52,7 @@ fn row(kind: &'static str, key: &str, at: u64) -> Row {
         whole: None,
         doc: json!({"input_id": key}),
         only: Only::Always,
+        words: Some(("original", key.into(), None)),
     }
 }
 
@@ -204,6 +205,107 @@ fn two_conversations_with_the_same_local_ids_each_keep_their_rows() {
             (5, "100/-1001:8/o-e0000000001".to_string())
         ]
     );
+}
+
+/// The number, the kind, the local key and where the words are, of each row of
+/// the being's order; and the same of the old table, which has no words' place.
+type Order = Vec<(i64, String, String, Option<String>)>;
+
+fn orders(path: &Path) -> (Order, Order) {
+    let read = |path: &Path, sql: &str| {
+        let conn = ok(Connection::open(path));
+        let mut all = ok(conn.prepare(sql));
+        let all = ok(all.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))));
+        all.map(ok).collect()
+    };
+    let index = path.with_file_name(daimon_stream::FILE);
+    (
+        read(
+            &index,
+            "SELECT seq, kind, key, core || '|' || doc || '|' || id || '|' || ifnull(part,'') FROM stream ORDER BY seq",
+        ),
+        read(
+            path,
+            "SELECT seq, kind, source_key, NULL FROM integrator_stream WHERE source LIKE 'core%' ORDER BY seq",
+        ),
+    )
+}
+
+/// The order of the being has each row with the number it has in the table, and
+/// where its words are in their place. What a release that does not know it
+/// wrote meanwhile is completed by the next that does, though it is not told any
+/// more; and one that cannot be written keeps nobody from the app.
+#[test]
+fn the_order_of_the_being_follows_the_table() {
+    let dir = ok(tempfile::tempdir());
+    let path = store(dir.path(), true);
+    let index = path.with_file_name(daimon_stream::FILE);
+    let gateways = |key: &str| {
+        let conn = ok(Connection::open(&path));
+        let sql = "INSERT INTO integrator_stream(human_id,kind,source,source_key,at,doc) VALUES(100,'original','conversation_inputs',?1,'t','{}')";
+        ok(conn.execute(sql, [key]));
+    };
+    let same = || {
+        let (index, table) = orders(&path);
+        let bare = |all: &Order| -> Vec<_> {
+            all.iter()
+                .map(|r| (r.0, r.1.clone(), r.2.clone()))
+                .collect()
+        };
+        assert_eq!(bare(&index), bare(&table));
+        index
+    };
+    let mut mail = row("original", "matrix:m1", 10);
+    mail.words = Some(("original", "o-e0000000001".into(), Some("m1".into())));
+    let mut said = row("reply", "d-e0000000001", 12);
+    (said.source, said.words) = (
+        "core_deliveries",
+        Some(("delivery", "d-e0000000001".into(), None)),
+    );
+    let mut state = row("status", "o-e0000000001:accepted:-", 11);
+    state.words = None;
+
+    gateways("web-1"); // a hole: it is not of this entry
+    let mut w = ok(Writer::new(&path, "100", "-1001:8"));
+    ok(w.write(&[mail.clone(), state.clone()]));
+    let words: Vec<_> = same().into_iter().map(|r| (r.0, r.3)).collect();
+    let its = "-1001:8|original|o-e0000000001|m1";
+    assert_eq!(words, [(2, Some(its.into())), (3, None)]);
+
+    // a release that does not know it, and then one that does: what was said on
+    // the way is not told again
+    let away = dir.path().join("away");
+    ok(std::fs::rename(&index, &away));
+    ok(std::fs::create_dir(&index));
+    let mut w = ok(Writer::new(&path, "100", "-1001:8"));
+    assert_eq!(
+        ok(w.write(std::slice::from_ref(&said))).map(|d| d.new),
+        Some(1)
+    );
+    ok(std::fs::remove_dir(&index));
+    ok(std::fs::rename(&away, &index));
+    gateways("web-2");
+    let mut w = ok(Writer::new(&path, "100", "-1001:8"));
+    ok(w.write(&[mail.clone(), row("original", "o-e0000000002", 13)]));
+    let words: Vec<_> = same().into_iter().map(|r| (r.0, r.3)).collect();
+    assert_eq!(words.len(), 4);
+    assert_eq!(
+        words[2],
+        (4, Some("-1001:8|delivery|d-e0000000001|".into()))
+    );
+    assert_eq!(
+        words[3].1.as_deref(),
+        Some("-1001:8|original|o-e0000000002|")
+    );
+
+    // it is lost: another one is made, whole but for what only the history has
+    drop(w);
+    for end in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{end}", index.display()));
+    }
+    let mut w = ok(Writer::new(&path, "100", "-1001:8"));
+    ok(w.write(&[mail]));
+    assert_eq!(same().len(), 4);
 }
 
 /// A key holding other content is a conflict: told, not taken as written,
@@ -1297,8 +1399,13 @@ fn an_echo_is_shown_only_by_its_own_words() {
 #[test]
 fn a_peer_that_the_owner_named_is_called_so() {
     let names = std::collections::BTreeMap::from([("dm:being:v1:B".into(), "eko".into())]);
+    let lane = Author::Module {
+        name: "heartbeat".into(),
+    };
+    let batch = written("o-e0000000001", lane, Surface::Internal, "");
     let of = |author: &str| {
-        ok(peer("m1", &json!({"being_ref": author}), &json!("Hi"), 3, "h").ok_or("none"))
+        let offer = json!({"author": {"being_ref": author}, "text": "Hi"});
+        ok(peer(&batch, "m1", &offer, "h").ok_or("none"))
     };
     let mut rows = [of("dm:being:v1:B"), of("dm:being:v1:C")];
     let before = rows[0].clone();

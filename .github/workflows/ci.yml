@@ -1244,9 +1244,9 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-core-rust195-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}-
       - name: Formatting (§7.4)
-        run: cargo fmt -p daimon-core -p daimon-continuity-bridge -p daimon-engine-flag -p daimon-publication -p daimon-telegram-text -p daimon-client -p daimon-entry -p daimon-test-entry -p daimon-adapter-reference -p daimon-conformance -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-adapter-agy-sdk -p daimon-attention --check
+        run: cargo fmt -p daimon-core -p daimon-continuity-bridge -p daimon-engine-flag -p daimon-publication -p daimon-telegram-text -p daimon-stream -p daimon-client -p daimon-entry -p daimon-test-entry -p daimon-adapter-reference -p daimon-conformance -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-adapter-agy-sdk -p daimon-attention --check
       - name: Lints, clippy pedantic (§7.4)
-        run: cargo clippy --locked -p daimon-core -p daimon-continuity-bridge -p daimon-engine-flag -p daimon-publication -p daimon-telegram-text -p daimon-client -p daimon-entry -p daimon-test-entry -p daimon-adapter-reference -p daimon-conformance -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-adapter-agy-sdk -p daimon-attention --all-targets -- -D warnings
+        run: cargo clippy --locked -p daimon-core -p daimon-continuity-bridge -p daimon-engine-flag -p daimon-publication -p daimon-telegram-text -p daimon-stream -p daimon-client -p daimon-entry -p daimon-test-entry -p daimon-adapter-reference -p daimon-conformance -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-adapter-agy-sdk -p daimon-attention --all-targets -- -D warnings
       - name: Boundaries, harness names, unwrap, host specifics (§7.1-§7.3, §7.9)
         run: python3 -B scripts/core_boundaries.py
       - name: The v1 acceptance list is well formed and loses nothing against the base branch; the live probes (#1638)
@@ -1286,7 +1286,7 @@ jobs:
       - name: Unit tests of the entry, the adapters and the kit (scenarios of the v1 acceptance list, #1638)
         run: |
           set -o pipefail
-          cargo test --locked -p daimon-entry -p daimon-publication -p daimon-telegram-text -p daimon-client -p daimon-test-entry -p daimon-adapter-reference -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-adapter-agy-sdk -p daimon-attention 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" cargo
+          cargo test --locked -p daimon-entry -p daimon-publication -p daimon-telegram-text -p daimon-stream -p daimon-client -p daimon-test-entry -p daimon-adapter-reference -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-adapter-agy-sdk -p daimon-attention 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" cargo
       # The scenario needs the runner's own user manager, as a host has one. With
       # none this step fails: the row it shows is never skipped. These tests run
       # under managers of their own, in scopes of that one.

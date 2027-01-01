@@ -90,6 +90,14 @@
 //!   app shows it in that order, so a history written late would be its
 //!   newest rows, before every other topic's recent ones. What was settled
 //!   before the switch is never written (`stream_point.rs`).
+//! - **In the order of the being too** (`daimon-stream`, #1787). Each row goes
+//!   also to the one index that the being has of all its conversations, with the
+//!   number that it has here and, in place of its words, the document of this
+//!   core that has them. Whoever serves the apps will read it in place of this
+//!   table, which ends when nothing reads it any more. The table is written
+//!   first and alone counts: the index takes what it lacks with the next write,
+//!   and a start gives it all that the table has of this conversation, so a time
+//!   served by a release that does not know it leaves no hole.
 //! - **Never the old engine's sources.** Only the read model is written: no
 //!   table the Gateway acts on (its Telegram outbox, its turns) is touched.
 //!
@@ -111,6 +119,7 @@ use daimon_core::model::{
     ResolveAction, Surface, TRIBE_MEMBER, TurnResult, anothers, whose_turn,
 };
 use daimon_core::observe::{Observation, OriginalView, TurnView};
+use daimon_stream::{Index, Line, Words};
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -151,7 +160,14 @@ pub(crate) struct Row {
     pub doc: Value,
     /// Keys of this source and kind that decide whether it is written.
     pub only: Only,
+    /// The document of this core that has its words. None: it has none, or no
+    /// document has them (an echo).
+    pub words: Option<Document>,
 }
+
+/// A document of this core: its kind, its id and, of a batch of messages,
+/// which one.
+pub(crate) type Document = (&'static str, String, Option<String>);
 
 /// When a row is written, by what the app already has.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -331,7 +347,8 @@ const TRIBE_NOTE: &str = "\n\n[This is the paired human's own deliberate @ reque
 
 /// What a peer wrote over Matrix, by whichever way it came: the same row, under
 /// the message's own id. Without its words, or its author, it is none.
-fn peer(id: &str, author: &Value, said: &Value, at: u64, home: &str) -> Option<Row> {
+fn peer(o: &OriginalView, id: &str, offer: &Value, home: &str) -> Option<Row> {
+    let (author, said) = (&offer["author"], &offer["text"]);
     let said = said.as_str().filter(|t| !t.trim().is_empty())?;
     let author = author["being_ref"].as_str()?;
     // Nothing of how it came: the same message can come in another way.
@@ -342,11 +359,12 @@ fn peer(id: &str, author: &Value, said: &Value, at: u64, home: &str) -> Option<R
         kind: "original",
         source: "core_originals",
         key: format!("matrix:{id}"),
-        at,
+        at: o.receipts.reception.0,
         text,
         whole,
         doc,
         only: Only::Always,
+        words: Some(("original", o.id.0.clone(), Some(id.to_owned()))),
     })
 }
 
@@ -366,9 +384,7 @@ fn peers(o: &OriginalView, home: &str) -> Vec<Row> {
         .filter_map(|offer| {
             let key = offer["key"].as_str()?;
             let id = (key.strip_prefix("matrix-inbox:")).or_else(|| key.strip_prefix("matrix:"))?;
-            let source = &offer["source"];
-            let at = o.receipts.reception.0;
-            peer(id, &source["author"], &source["text"], at, home)
+            peer(o, id, &offer["source"], home)
         })
         .collect()
 }
@@ -642,6 +658,7 @@ pub(crate) fn rows(
                 whole,
                 doc,
                 only,
+                words: Some(("original", o.id.0.clone(), None)),
             });
         }
         seen_turns.extend(o.attempts.iter().map(|a| a.turn.clone()));
@@ -659,6 +676,7 @@ pub(crate) fn rows(
                 whole: None,
                 doc: of(json!({"input_id": o.id.0, "native_accepted": true, "local_turn": turn})),
                 only: Only::Always,
+                words: None,
             });
         }
         let name = phase(&o.outcome);
@@ -686,6 +704,7 @@ pub(crate) fn rows(
                 whole: None,
                 doc,
                 only: Only::Always,
+                words: None,
             });
             continue;
         }
@@ -708,6 +727,7 @@ pub(crate) fn rows(
                 json!({"input_id": o.id.0, "phase": name, "local_turn": turn})
             }),
             only: Only::Always,
+            words: None,
         });
     }
     let mut answered = std::collections::HashMap::new();
@@ -782,6 +802,7 @@ pub(crate) fn rows(
             } else {
                 Only::Always
             },
+            words: Some(("delivery", d.id.0.clone(), None)),
         });
         if kind == "answer" && !twice && is_last(&obs.deliveries, d) {
             let it = d.id.0.clone();
@@ -799,6 +820,7 @@ pub(crate) fn rows(
                 whole: None,
                 doc,
                 only: Only::Proves(it),
+                words: None,
             });
         }
     }
@@ -851,6 +873,7 @@ pub(crate) fn rows(
                     doc: json!({"local_turn": t.id.0, "status": "running", "compacting": now,
                         "continuation": t.continuation, "conversation": home, "engine": "new"}),
                     only: Only::Always,
+                    words: None,
                 });
             }
         }
@@ -869,6 +892,7 @@ pub(crate) fn rows(
                 } else {
                     Only::With(format!("{}:running", t.id.0))
                 },
+                words: None,
             });
         }
     }
@@ -898,6 +922,7 @@ pub(crate) fn sent(echo: &Echo, home: &str) -> Row {
         whole,
         doc,
         only: Only::Always,
+        words: None,
     }
 }
 
@@ -924,10 +949,22 @@ pub(crate) struct Writer {
     shown: Vec<bool>,
     /// The session the rows would go under, if it is not there: why.
     lacks: Option<String>,
+    /// The order of the being, which has each row with the number it has here.
+    index: Option<Index>,
+    /// The rows that it does not have yet, and why it could not take them.
+    owes: (Vec<Line>, Option<String>),
 }
 
-/// A stored row as the writer compares it: human, session, text and doc.
-type Held = (i64, Option<i64>, Option<String>, Option<String>);
+/// A stored row as the writer compares it: human, session, text and doc; with
+/// its number and its time.
+type Held = (
+    i64,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+    i64,
+    String,
+);
 
 /// What a write did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -975,6 +1012,8 @@ impl Writer {
             conflicts: HashSet::new(),
             shown: Vec::new(),
             lacks: None,
+            index: None,
+            owes: (Vec::new(), None),
         })
     }
 
@@ -1048,7 +1087,7 @@ impl Writer {
             return Ok(Some(Written::default()));
         }
         let (human, chat, thread) = (self.human, self.chat, self.thread);
-        let scope = self.scope.clone();
+        let (scope, home) = (self.scope.clone(), self.home());
         let failed = |e: rusqlite::Error| e.to_string();
         let conn = self.conn()?;
         let tx = conn.transaction().map_err(failed)?;
@@ -1096,6 +1135,22 @@ impl Writer {
         }
         let mut done = Written::default();
         let mut shown = Vec::new();
+        let mut lines = Vec::new();
+        let line = |r: &Row, key: &str, seq, at, links| Line {
+            seq,
+            kind: r.kind.into(),
+            source: r.source.into(),
+            key: key.to_owned(),
+            at,
+            shown: home.clone(),
+            words: r.words.clone().map(|(doc, id, part)| Words {
+                core: home.clone(),
+                doc,
+                id,
+                part,
+            }),
+            links,
+        };
         let (mut known, mut unmet, mut conflicting) = (Vec::new(), Vec::new(), Vec::new());
         {
             let mut insert = tx
@@ -1106,7 +1161,7 @@ impl Writer {
                 .map_err(failed)?;
             let mut there = tx
                 .prepare(
-                    "SELECT human_id,session_id,text,doc FROM integrator_stream
+                    "SELECT human_id,session_id,text,doc,seq,at FROM integrator_stream
                      WHERE source=?1 AND source_key=?2 AND kind=?3",
                 )
                 .map_err(failed)?;
@@ -1170,6 +1225,8 @@ impl Writer {
                 if n == 1 {
                     done.new += 1;
                     known.push(r.id());
+                    let seq = tx.last_insert_rowid();
+                    lines.push(line(r, key, seq, stamp(r.at), doc));
                     shown.extend(r.echo().then_some(true));
                     keep_whole(&tx, r, key).map_err(failed)?;
                     continue;
@@ -1177,11 +1234,21 @@ impl Writer {
                 // Ignored: the same row again, or something else under the key.
                 let held: Option<Held> = there
                     .query_row(params![r.source, key, r.kind], |x| {
-                        Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?))
+                        Ok((
+                            x.get(0)?,
+                            x.get(1)?,
+                            x.get(2)?,
+                            x.get(3)?,
+                            x.get(4)?,
+                            x.get(5)?,
+                        ))
                     })
                     .optional()
                     .map_err(failed)?;
-                let same = held.is_some_and(|(whose, at, text, was)| {
+                let place = held
+                    .as_ref()
+                    .and_then(|(_, _, _, doc, seq, at)| Some((*seq, at.clone(), doc.clone()?)));
+                let same = held.is_some_and(|(whose, at, text, was, ..)| {
                     let same = |was: String| was == doc || !r.echo() && said(&was, &r.doc);
                     (whose, at) == (human, Some(session))
                         && (text == r.text || with_note(r, text.as_deref()))
@@ -1195,6 +1262,7 @@ impl Writer {
                     keep_whole(&tx, r, key).map_err(failed)?;
                     done.replayed += 1;
                     known.push(r.id());
+                    lines.extend(place.map(|(seq, at, doc)| line(r, key, seq, at, doc)));
                 } else {
                     done.conflicting += 1;
                     conflicting.push((r.id(), key.clone()));
@@ -1202,6 +1270,7 @@ impl Writer {
             }
         }
         tx.commit().map_err(failed)?;
+        self.owes.0.extend(lines);
         self.lacks = None;
         self.shown = shown;
         self.written.extend(known);
@@ -1214,7 +1283,110 @@ impl Writer {
                 );
             }
         }
+        self.order();
         Ok(Some(done))
+    }
+
+    /// The rows of this conversation that the table has. What came over Matrix
+    /// does not say there in which batch: it comes with the history.
+    fn there(&mut self) -> rusqlite::Result<Vec<Line>> {
+        let (scope, home) = (self.scope.clone(), self.home());
+        let end = format!("{}0", scope.trim_end_matches('/'));
+        let Some(conn) = &self.conn else {
+            return Ok(Vec::new());
+        };
+        let mut all = conn.prepare(
+            "SELECT seq,kind,source,source_key,at,doc FROM integrator_stream
+             WHERE source IN ('core_originals','core_deliveries','core_turns')
+             AND source_key>=?1 AND source_key<?2 AND doc IS NOT NULL ORDER BY seq",
+        )?;
+        let all = all.query_map([&scope, &end], |r| {
+            let (kind, key): (String, String) = (r.get(1)?, r.get(3)?);
+            let id = key[scope.len()..].to_owned();
+            let doc = match kind.as_str() {
+                "original" => Some("original"),
+                "reply" => Some("delivery"),
+                _ => None,
+            };
+            Ok(Line {
+                seq: r.get(0)?,
+                kind,
+                source: r.get(2)?,
+                key,
+                at: r.get(4)?,
+                shown: home.clone(),
+                words: doc.map(|doc| Words {
+                    core: home.clone(),
+                    doc,
+                    id,
+                    part: None,
+                }),
+                links: r.get(5)?,
+            })
+        })?;
+        let matrix = format!("{scope}matrix:");
+        all.filter(|l| l.as_ref().map_or(true, |l| !l.key.starts_with(&matrix)))
+            .collect()
+    }
+
+    /// The conversation, as its key names it.
+    fn home(&self) -> String {
+        let scope = self.scope.trim_end_matches('/');
+        let home = scope.split_once('/').map_or(scope, |(_, home)| home);
+        home.trim_end_matches(':').to_owned()
+    }
+
+    /// Gives the order of the being what it does not have. The app reads the
+    /// old table meanwhile, so one that cannot be written holds nothing: it is
+    /// tried again with what comes, and with all that the table has.
+    fn order(&mut self) {
+        if self.owes.0.is_empty() {
+            return;
+        }
+        let why = match self.give() {
+            Ok(()) => None,
+            Err(why) => {
+                self.index = None;
+                Some(why)
+            }
+        };
+        if why != self.owes.1
+            && let Some(why) = &why
+        {
+            eprintln!(
+                "daimon-entry: {}: {why}; written again later",
+                daimon_stream::FILE
+            );
+        }
+        self.owes.1 = why;
+    }
+
+    fn give(&mut self) -> Result<(), String> {
+        let mut owed = Vec::new();
+        let mut index = if let Some(index) = self.index.take() {
+            index
+        } else {
+            let path = self.path.with_file_name(daimon_stream::FILE);
+            let index = Index::open(&path, &self.human.to_string()).map_err(|e| e.to_string())?;
+            // What is in the table and is not told any more, as what was said on
+            // the way while a release that does not know the index served.
+            owed = self.there().map_err(|e| e.to_string())?;
+            index
+        };
+        owed.extend_from_slice(&self.owes.0);
+        let not = index.put(&owed).map_err(|e| e.to_string())?;
+        self.index = Some(index);
+        self.owes.0.clear();
+        for l in not {
+            eprintln!(
+                "daimon-entry: {}: {} {} is not at {}: another row has the place",
+                daimon_stream::FILE,
+                l.source,
+                l.key,
+                l.seq
+            );
+        }
+        Ok(())
     }
 }
 

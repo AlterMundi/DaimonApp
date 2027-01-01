@@ -437,6 +437,12 @@ readers are not switched yet.
   the batches, and the entry stays the only writer of these rows; it never
   reads the Gateway's store for them. A
   Tribu request (`author` `tribe-member`) is written with its statuses.
+- **The order of the being.** What an entry writes here goes also to `being-stream.sqlite3`, beside this store
+  (`crates/daimon-stream`): one index of all the conversations of the being, with the same `seq` and, in place of the
+  words, which document of which core has them. This table gives the numbers and is written first; the index takes
+  what it lacks with the next write, and with each start of an entry. Nobody reads it yet. What only this table has
+  is a hole there until the mover brings it. It is what the contract is served from once it leaves this store; the
+  two are written together until nothing reads this one (owner: #1787).
 - **Events.** Each row has `seq` (capture order), `human_id`, `session_id`
   (the topic, or the integrating entry session for a Conversation original),
   `kind` (`original`, `reply` or `status`), `source` and `source_key` (the
