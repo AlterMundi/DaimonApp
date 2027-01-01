@@ -624,7 +624,7 @@ fn what_is_heard_is_not_taken_while_a_release_that_would_lose_it_is_installed() 
         let mode = std::fs::Permissions::from_mode(mode);
         std::fs::set_permissions(releases.join(what), mode).unwrap();
     };
-    for what in ["use.lock", "core-b/bin", "."] {
+    for what in ["use.lock", "core-b/bin", ""] {
         may(what, 0o000);
         let no = hears(&mut s, &releases, "m:2").unwrap_err();
         assert!(no.contains("Permission denied"), "{what}: {no}");
