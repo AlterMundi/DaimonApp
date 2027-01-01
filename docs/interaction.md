@@ -3824,9 +3824,10 @@ Telegram reaches the new engine also while the topic is archived.
 Default lists omit archived sessions: controller `targets` and capabilities,
 `topics list`, and the observer candidate and inventory views. A
 `session_request` to an archived session is refused with "archived; restore
-first". A human message that arrives in an archived Telegram topic is not
-submitted to a harness. The owner gets a notice to restore the session
-before writing again. The canonical turn writer also refuses archived
+first". A human message that arrives in an archived Telegram topic of this
+engine is not submitted to a harness. The owner gets a notice to restore the
+session before writing again. In a topic that moved to the new engine it is
+journaled before that and the new engine takes it. The canonical turn writer also refuses archived
 sessions, including an admission racing the archive transaction. The archive
 receipt reports console release separately. For a live managed Claude console,
 Gateway asks its adapter to stop the idle, exact native console and its MCP
