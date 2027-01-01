@@ -12,8 +12,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 spec = importlib.util.spec_from_file_location('alerts_fixture', ROOT/'tests/dashboard_alerts_io.py')
 fixture = importlib.util.module_from_spec(spec);spec.loader.exec_module(fixture)
+from alerts.client import AlertsUnavailable
+from alerts.meter import Meter
 from dashboard.traffic import Traffic
-from dashboard.alerts import AlertsUnavailable
 from scripts.bot_traffic import Journal, private_token
 from fastapi.testclient import TestClient
 from dashboard.app import create_app
@@ -37,9 +38,12 @@ class TrafficHTTP(fixture.Receiving):
             'enabled':True,'base_url':self.base,'token_file':str(self.token),
             'producer_id':'fixture','observer_id':'fixture','receiving_scope':'human'})
         self.health = {'ok':True,'dropped_records':0}
-        self.make_traffic()
-    def make_traffic(self):
-        self.traffic = Traffic(self.config,self.provider,health=lambda:self.health)
+        self.make_meter()
+    def make_meter(self):
+        self.meter = Meter(self.config,self.provider,health=lambda:self.health)
+    def shown(self):
+        """As the page shows it: what the meter wrote, and the journal as it is now."""
+        return Traffic(self.config,self.provider,health=lambda:self.health).snapshot()
     def tearDown(self):
         self.journal.close();super().tearDown()
     def attempt(self, method='sendMessage', limited=False, topic=7):
@@ -52,58 +56,58 @@ class TrafficHTTP(fixture.Receiving):
         return [r for r in rows if r['projection']['phase']=='bot-traffic']
     def test_traffic_cooldown_requires_same_method_recovery_and_recurrence(self):
         self.attempt(limited=True);self.attempt('sendChatAction');self.attempt('sendChatAction',topic=999)
-        self.assertFalse(self.traffic.notification_ready())
-        self.traffic.tick();view=self.traffic.snapshot()
+        self.assertFalse(self.meter.notification_ready())
+        self.meter.tick();view=self.shown()
         self.assertEqual(view['alerts_state'],'available')
         self.assertEqual(self.client.call('GET','/v1/status','Status')['observers'][0]['source_state'],'healthy')
-        self.assertEqual(view['cooldown']['state'],'active');self.assertFalse(self.traffic.notification_ready())
+        self.assertEqual(view['cooldown']['state'],'active');self.assertFalse(self.meter.notification_ready())
         self.assertEqual(view['totals']['requests'],3);self.assertEqual(view['topics'],[{'name':'Owned topic','requests':2,'rate_limited':1}])
         self.assertNotIn('chat_id',json.dumps(view))
         incident=self.own_incidents()[0]['projection'];self.assertEqual(incident['processing_state'],'open')
-        self.make_traffic();self.traffic.tick()
+        self.make_meter();self.meter.tick()
         self.assertEqual(len(self.own_incidents()),1)
         # Expiring a deadline is not successful sending.
-        self.traffic.state['blocked']['sendMessage']['until']=time.time()-1
-        self.traffic.tick();self.assertEqual(self.traffic.snapshot()['cooldown']['state'],'awaiting_recovery')
-        self.assertTrue(self.traffic.notification_ready())
-        self.attempt();self.traffic.tick()
+        self.meter.state['blocked']['sendMessage']['until']=time.time()-1
+        self.meter.tick();self.assertEqual(self.shown()['cooldown']['state'],'awaiting_recovery')
+        self.assertTrue(self.meter.notification_ready())
+        self.attempt();self.meter.tick()
         result=self.own_incidents()[0]['projection']
         self.assertEqual(result['incident_id'],incident['incident_id']);self.assertGreater(result['revision'],incident['revision'])
         self.assertEqual(result['processing_state'],'resolved')
-        self.attempt(limited=True);self.traffic.tick()
+        self.attempt(limited=True);self.meter.tick()
         self.assertEqual(len(self.own_incidents()),2)
     def test_lost_acceptance_preserves_ordered_open_resolution_across_restart(self):
-        real=self.traffic.client.call
+        real=self.meter.client.call
         lost=[True]
         def call(method,path,shape,value=None):
             result=real(method,path,shape,value)
             if '/incidents/' in path and lost[0]:
                 lost[0]=False;raise AlertsUnavailable('service_unavailable')
             return result
-        self.traffic.client.call=call
-        self.attempt(limited=True);self.traffic.tick()
-        self.assertEqual(self.traffic.snapshot()['alerts_state'],'unavailable')
-        original=self.traffic.state['outbox'][0].copy()
-        self.attempt();self.make_traffic();self.traffic.tick()
-        self.assertEqual(self.traffic.state['outbox'],[])
+        self.meter.client.call=call
+        self.attempt(limited=True);self.meter.tick()
+        self.assertEqual(self.shown()['alerts_state'],'unavailable')
+        original=self.meter.state['outbox'][0].copy()
+        self.attempt();self.make_meter();self.meter.tick()
+        self.assertEqual(self.meter.state['outbox'],[])
         result=self.own_incidents()[0]
         self.assertEqual(result['projection']['processing_state'],'resolved')
         self.assertEqual(result['projection']['incident_id'],original['incident_id'])
         self.assertEqual(len(result['deliveries']),2)
     def test_collector_outage_and_coverage_loss(self):
-        self.health=None;self.traffic.tick();self.assertEqual(len(self.own_incidents()),0)
-        self.traffic.tick();self.assertEqual(self.own_incidents()[0]['projection']['processing_state'],'open')
-        self.health={'ok':True,'dropped_records':2};self.traffic.tick()
-        self.assertEqual(self.traffic.snapshot()['dropped_records'],2)
+        self.health=None;self.meter.tick();self.assertEqual(len(self.own_incidents()),0)
+        self.meter.tick();self.assertEqual(self.own_incidents()[0]['projection']['processing_state'],'open')
+        self.health={'ok':True,'dropped_records':2};self.meter.tick()
+        self.assertEqual(self.shown()['dropped_records'],2)
         self.assertEqual({r['projection']['problem_code'] for r in self.own_incidents()},{'observation_unreadable'})
-        self.traffic.state['loss_at']=time.time()-61;self.traffic.tick()
+        self.meter.state['loss_at']=time.time()-61;self.meter.tick()
         self.assertTrue(all(r['projection']['processing_state']=='resolved' for r in self.own_incidents()))
-        self.health=None;self.make_traffic();self.traffic.tick();self.traffic.tick()
+        self.health=None;self.make_meter();self.meter.tick();self.meter.tick()
         self.assertEqual(len(self.own_incidents()),3)
     def test_authenticated_traffic_survives_native_failure_and_revocation(self):
-        self.attempt();self.traffic.tick()
+        self.attempt();self.meter.tick()
         with TestClient(create_app(self.config,self.provider,lambda raw,bot:100,alerts=self.receiver,
-                                   traffic=self.traffic),base_url='https://example.test') as client:
+                                   traffic=Traffic(self.config,self.provider,health=lambda:self.health)),base_url='https://example.test') as client:
             self.assertEqual(client.get('/api/traffic').status_code,401)
             reply=client.post('/api/session',json={'init_data':'fiction'},headers={'origin':'https://example.test'})
             token=reply.json()['session_token'];headers={'Authorization':'Bearer '+token}
@@ -115,38 +119,38 @@ class TrafficHTTP(fixture.Receiving):
         for _ in range(3):
             ident=self.journal.start('bridge',123,'sendMessage')
             self.journal.finish(ident,{},b'',(0,0),None,1,'upstream_unknown',False)
-        self.attempt('getUpdates');self.traffic.tick()
-        self.assertEqual(self.traffic.snapshot()['failed_methods'],['sendMessage'])
-        self.assertEqual(self.traffic.snapshot()['totals']['failures'],3)
+        self.attempt('getUpdates');self.meter.tick()
+        self.assertEqual(self.shown()['failed_methods'],['sendMessage'])
+        self.assertEqual(self.shown()['totals']['failures'],3)
         self.assertEqual(self.own_incidents()[0]['projection']['processing_state'],'open')
-        self.attempt();self.traffic.tick()
+        self.attempt();self.meter.tick()
         self.assertEqual(self.own_incidents()[0]['projection']['processing_state'],'resolved')
 
     def test_bot_binding_change_refuses_capture(self):
         with self.assertRaises(ValueError):self.journal.bind_bot('wrong-bot')
         self.journal.db.execute("UPDATE settings SET value='other' WHERE key='bot_fingerprint'");self.journal.db.commit()
-        self.traffic.tick();self.assertEqual(self.traffic.snapshot()['state'],'unavailable')
+        self.meter.tick();self.assertEqual(self.shown()['state'],'unavailable')
 
     def test_shared_edit_cooldown_defers_alert_claim_without_false_local_incident(self):
         until=time.time()+120
         self.journal.db.execute("INSERT INTO outbound_control VALUES('cooldown:writes',?)",(until,))
         self.journal.db.commit()
-        self.traffic.tick();self.assertFalse(self.traffic.notification_ready())
+        self.meter.tick();self.assertFalse(self.meter.notification_ready())
         ident=self.journal.start('activity',123,'sendMessage')
         self.journal.finish(ident,{},json.dumps({'ok':False,'error_code':429,'parameters':{'retry_after':1}}).encode(),
                             (10,20),429,1,'deferred_local',True)
-        self.traffic.tick();view=self.traffic.snapshot()
+        self.meter.tick();view=self.shown()
         self.assertEqual(view['totals']['deferred_local'],1)
         self.assertEqual(view['totals']['rate_limited'],0)
         self.assertEqual(view['cooldown']['state'],'none')
         self.assertEqual(self.own_incidents(),[])
         self.journal.db.execute("DELETE FROM outbound_control");self.journal.db.commit()
-        self.traffic.tick();self.assertTrue(self.traffic.notification_ready())
+        self.meter.tick();self.assertTrue(self.meter.notification_ready())
     def test_prior_state_without_transport_map_reopens(self):
-        from dashboard.private_state import write_json
-        self.traffic.state.pop('transport_failed');write_json(self.traffic.state_path,self.traffic.state)
-        self.make_traffic();self.traffic.tick()
-        self.assertEqual(self.traffic.snapshot()['state'],'available')
+        from alerts.private import write_json
+        self.meter.state.pop('transport_failed');write_json(self.meter.state_path,self.meter.state)
+        self.make_meter();self.meter.tick()
+        self.assertEqual(self.shown()['state'],'available')
 
     def test_delivery_defers_before_claim_and_resumes_once(self):
         self.receiver.dispatch_ready=lambda:False

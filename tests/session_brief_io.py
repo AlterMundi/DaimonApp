@@ -12,10 +12,10 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from dashboard.alerts import Receiver
-from dashboard.alerts_contract import validate
-from dashboard.alert_notice import load as load_notices
-from dashboard.session_brief import Briefs, brief, operation_key
+from alerts.receiver import Receiver
+from alerts.contract import validate
+from alerts.notice import load as load_notices
+from alerts.brief import Briefs, brief, operation_key
 
 spec = importlib.util.spec_from_file_location("account_pool", ROOT / "adapters/claude/account-pool.py")
 pooler = importlib.util.module_from_spec(spec)

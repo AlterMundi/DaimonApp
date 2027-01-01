@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import re
 
-SCHEMA = json.loads((Path(__file__).parent / 'contracts/daimon-alerts-v1.json').read_text())
+SCHEMA = json.loads((Path(__file__).parent / 'contract.json').read_text())
 KEYWORDS = {'$ref', 'type', 'const', 'enum', 'properties', 'additionalProperties',
             'required', 'items', 'pattern', 'minLength', 'maxLength', 'minimum',
             'maximum', 'anyOf'}

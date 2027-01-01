@@ -1,0 +1,15 @@
+# ~/.config/systemd/user/daimon-alerts-receiver.service, one for each being of this host (docs/alerts.md)
+[Unit]
+Description=What is wrong, told to the person and to the daimon of this home
+ConditionPathExists=%h/.config/daimon-alerts/receiver.toml
+
+[Service]
+Slice=work.slice
+UMask=0077
+NoNewPrivileges=yes
+ExecStart=/usr/bin/python3 -I -B /srv/development/debian/releases/daimon-core/current/alerts --config %h/.config/daimon-alerts/receiver.toml
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

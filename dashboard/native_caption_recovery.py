@@ -15,7 +15,7 @@ import uuid
 import wave
 
 from scripts.speech_render import atomic, canonical, lock, private_bytes, sync_directory, RenderError
-from .private_state import private_directory, read_json, write_json
+from alerts.private import private_directory, read_json, write_json
 
 
 class CaptionRecovery:

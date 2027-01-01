@@ -18,7 +18,7 @@ import urllib.request
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from scripts.interaction_access_probe import BINDING_FAILURES, NoRedirect, UNAUTHENTICATED, read_response
-from dashboard.private_state import private_directory, write_json
+from alerts.private import private_directory, write_json
 from dashboard.voice_admission import HEADER, COVERAGE_HEADER, COVERAGE, MAINTENANCE_FD, maintenance_guard
 
 

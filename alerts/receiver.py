@@ -1,267 +1,51 @@
-"""Optional receiving-scoped Alerts client and deterministic delivery companion.
+"""Who watches the alerts of this being and tells each one what is theirs.
 
-No native control, bot polling consumer, model call or producer recovery.
-Durable send intents and confirmed receipts survive sidecar restarts.
+It reads what is wrong from Daimon Alerts, decides what of it concerns the person, tells
+them once, opens their cards, and writes down the rest for the daimon. No bot polling,
+model call or repair of what failed. Durable send intents and confirmed receipts
+survive a restart.
+
+What it found is left in files of this being, each with when it was looked at and until
+when it holds: one that is old, or cannot be read, says that it is not known.
+- `daimon-report.json`: what the daimon handles, for its heartbeat;
+- `person.json`: what concerns the person, in the words of each language, for their apps;
+- `view.json`: the whole look with its deliveries, for who repairs.
 """
 from contextlib import contextmanager
 import hashlib
-import itertools
 import json
 import os
 from pathlib import Path
-import re
 import secrets
 import sqlite3
 import stat
+import sys
 import threading
 import time
-import tomllib
-import urllib.error
-import urllib.parse
-import urllib.request
 
-from .alert_cards import Cards, CardsUnavailable, load_responsibility
-from .alert_notice import load as load_notices
-from .alerts_contract import validate
-from .private_state import private_directory, write_json
-from .provider import OwnerControlNotSubmitted, ProviderUnavailable, control
-
-
-class AlertsUnavailable(Exception):
-    """Safe codes only; never propagate credential-bearing network exceptions."""
+from .being import ProviderUnavailable, has_bot
+from .cards import Cards, CardsUnavailable, load_responsibility
+from .client import AlertsUnavailable, Client, identifier
+from .contract import validate
+from .private import private_directory, read_json, write_json
+from .sender import Sender, notices_for
 
 
 class DeliveryDeferred(AlertsUnavailable):
     """A read that one delivery needs before its claim failed; nothing local or remote was claimed."""
 
 
-def identifier(value):
-    if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', value):
-        raise AlertsUnavailable('invalid_identifier')
-    return value
-
-
-def private_token(path):
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd) as stream:
-        info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise AlertsUnavailable('unsafe_credential_reference')
-        token = stream.read(4097).strip()
-    if not token or len(token) > 4096 or not re.fullmatch(r'[!-~]+', token):
-        raise AlertsUnavailable('invalid_credential_reference')
-    return token
-
-
 # A broken path by which the daimon hears of incidents is told once it has lasted this many seconds.
 CHANNEL_GRACE = 600
 # How long one tick goes on deciding on what waits to be told, and how many it sends at most.
 DECIDING_SECONDS, SENDS = 10, 10
-
-
-def notices_for(config, provider):
-    """The human's language: explicit alerts.language, then the receiver's human request language."""
-    receiver = getattr(provider, 'receiver', None)
-    telegram = receiver.get('telegram') if isinstance(receiver, dict) else None
-    fallback = telegram.get('human_request_language') if isinstance(telegram, dict) else None
-    settings = config.get('alerts', {})
-    channel = settings.get('daimon_channel', [])
-    if not isinstance(channel, list) or len(channel) > 16 or not all(isinstance(p, str) and 0 < len(p) <= 256 for p in channel):
-        raise ValueError('Invalid daimon channel patterns')
-    return load_notices(settings.get('language') or fallback, channel)
-
-
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
-
-
-def opener():
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-
-
-class Client:
-    def __init__(self, config):
-        self.base = config['base_url'].rstrip('/')
-        parts = urllib.parse.urlsplit(self.base)
-        if (parts.scheme != 'http' or parts.hostname not in ('127.0.0.1', '::1')
-                or parts.username or parts.password or parts.query or parts.fragment
-                or parts.path or not parts.port):
-            raise ValueError('Alerts v1 requires a configured loopback HTTP endpoint')
-        self.token_file = config['token_file']
-        self.fingerprint = hashlib.sha256(private_token(self.token_file).encode()).hexdigest()
-        self.opener = opener()
-
-    def assert_binding(self):
-        token = private_token(self.token_file)
-        if hashlib.sha256(token.encode()).hexdigest() != self.fingerprint:
-            raise AlertsUnavailable('credential_binding_changed')
-        return token
-
-    def call(self, method, path, shape, value=None):
-        token = self.assert_binding()
-        request = urllib.request.Request(self.base + path, method=method,
-            data=json.dumps(value).encode() if value is not None else None,
-            headers={'Authorization': 'Bearer ' + token,
-                     'Content-Type': 'application/json'})
-        try:
-            with self.opener.open(request, timeout=5) as response:
-                if response.status not in (200, 201):
-                    raise AlertsUnavailable('operation_unconfirmed')
-                raw = response.read(4 * 1024 * 1024 + 1)
-                if len(raw) > 4 * 1024 * 1024:
-                    raise AlertsUnavailable('response_too_large')
-                result = validate(json.loads(raw), shape)
-            return result
-        except urllib.error.HTTPError as error:
-            try:
-                code = validate(json.loads(error.read(16384)), 'Error')['error']
-            except (ValueError, KeyError, RecursionError, OSError):
-                code = 'invalid_response'
-            raise AlertsUnavailable(code) from None
-        except (OSError, ValueError, RecursionError):
-            raise AlertsUnavailable('service_unavailable') from None
-
-    def pages(self, route, shape, cursor=None, **filters):
-        """Each page, from a cursor of the service, with the cursor of the next one: None after the last."""
-        seen = set()
-        while True:
-            query = {**filters, 'limit': 100}
-            if cursor is not None:
-                query['cursor'] = cursor
-            page = self.call('GET', route + '?' + urllib.parse.urlencode(query), shape)
-            if len(page['items']) > 100:
-                raise AlertsUnavailable('invalid_response')
-            cursor = page['next_cursor']
-            if cursor is not None and (not re.fullmatch(r'[1-9][0-9]{0,19}', cursor) or cursor in seen):
-                raise AlertsUnavailable('invalid_cursor')
-            yield page['items'], cursor
-            if cursor is None:
-                return
-            seen.add(cursor)
-
-    def collection(self, route, shape, **filters):
-        items, cursor = [], None
-        # Bounded full pagination; a truncated view is explicitly labelled.
-        for page, cursor in itertools.islice(self.pages(route, shape, **filters), 2):
-            items.extend(page)
-        return items, cursor is not None
-
-
-class Sender:
-    def __init__(self, provider, config):
-        self.provider, self.config = provider, config
-        self.split = getattr(provider, 'telegram_split', None)
-        self.verified = False
-        self.next_send = 0
-        self.notices = notices_for(config, provider)
-        if self.split is not None:
-            self.socket_path = provider.receiver['session_control']['socket_path']
-            return
-        telegram = provider.receiver['telegram']
-        self.token_file = telegram['bot_token_file']
-        self.token = private_token(self.token_file)
-        self.base = telegram.get('api_base', 'https://api.telegram.org').rstrip('/')
-        parts = urllib.parse.urlsplit(self.base)
-        if (parts.scheme not in ('http', 'https') or not parts.hostname
-                or parts.username or parts.password or parts.query or parts.fragment
-                or (parts.scheme == 'http' and parts.hostname not in ('127.0.0.1', '::1'))):
-            raise AlertsUnavailable('unsafe_telegram_endpoint')
-        self.opener = opener()
-
-    def assert_binding(self):
-        self.provider.assert_binding()
-        if self.split is None and private_token(self.token_file) != self.token:
-            raise AlertsUnavailable('bot_binding_changed')
-
-    def call(self, method, payload):
-        self.assert_binding()
-        if self.split is not None:
-            return self.call_gateway(method, payload)
-        request = urllib.request.Request(f'{self.base}/bot{self.token}/{method}',
-            data=json.dumps(payload).encode(), headers={'Content-Type': 'application/json'})
-        if method == 'sendMessage' and not self.provider.authorized(self.provider.human):
-            raise AlertsUnavailable('receiving_grant_unavailable')
-        try:
-            try:
-                response = self.opener.open(request, timeout=8)
-            except urllib.error.HTTPError as error:
-                response = error
-            with response:
-                raw = response.read(65537)
-                if len(raw) > 65536:
-                    return None
-                return json.loads(raw)
-        except (OSError, ValueError, RecursionError):
-            return None
-
-    def call_gateway(self, method, payload):
-        request = {'credential_fingerprint': self.split['credential_fingerprint']}
-        if method == 'getMe' and not payload:
-            request = {'operation': 'status'}
-        elif payload.get('chat_id') != self.provider.human:
-            raise AlertsUnavailable('receiving_grant_unavailable')
-        elif method == 'sendMessage' and set(payload) == {'chat_id', 'text'}:
-            request.update(operation='alert', text=payload['text'])
-        elif method == 'getChatMenuButton' and set(payload) == {'chat_id'}:
-            request.update(operation='menu_read')
-        elif method == 'setChatMenuButton' and set(payload) == {'chat_id', 'menu_button'}:
-            request.update(operation='menu_write', menu=payload['menu_button'])
-        else:
-            raise AlertsUnavailable('unsupported_telegram_operation')
-        try:
-            result = control(self.socket_path, envelope={'sessions_telegram': request})
-        except OwnerControlNotSubmitted:
-            return None if method == 'getMe' else {'ok': False, 'not_submitted': True}
-        except (OSError, ValueError, ProviderUnavailable):
-            return None
-        if method == 'getMe':
-            if (not isinstance(result, dict)
-                    or result.get('credential_fingerprint') != self.split['credential_fingerprint']):
-                return None
-            return {'ok': True, 'result': result}
-        return result
-
-    def verify(self):
-        if self.split is not None or not self.verified:
-            response = self.call('getMe', {})
-            bot = response.get('result', {}) if isinstance(response, dict) else {}
-            if (not isinstance(response, dict) or not isinstance(bot, dict) or response.get('ok') is not True
-                    or type(bot.get('id')) is not int or bot['id'] != self.config['bot_id']
-                    or bot.get('username') != self.config.get('bot_username')):
-                raise AlertsUnavailable('receiving_bot_unconfirmed')
-            self.verified = True
-
-    def send(self, projection, card=None):
-        # Same private-chat cadence as the existing activity companion.
-        time.sleep(max(0, self.next_send - time.monotonic()))
-        self.next_send = time.monotonic() + 1
-        # Plain notice in the human's language; producer text, IDs and codes stay diagnostic.
-        text = self.notices.render(projection, card=card)
-        response = self.call('sendMessage', {'chat_id': self.provider.human, 'text': text})
-        if isinstance(response, dict):
-            result = response.get('result', {})
-            if (response.get('ok') is True and isinstance(result, dict)
-                    and type(result.get('message_id')) is int and result['message_id'] > 0
-                    and isinstance(result.get('chat'), dict)
-                    and type(result['chat'].get('id')) is int
-                    and result['chat']['id'] == self.provider.human):
-                return {'outcome': 'delivered', 'message_ref': f"telegram-{result['message_id']}",
-                        'destination_ref': f'telegram-{self.provider.human}'}
-            if response.get('ok') is False and (
-                    response.get('not_submitted') is True or
-                    type(response.get('error_code')) is int and 400 <= response['error_code'] < 500):
-                return {'outcome': 'failed'}
-        return {'outcome': 'uncertain'}
-
-
-def has_bot(provider):
-    """Whether the receiving configuration names a Telegram bot (directly or split)."""
-    if getattr(provider, 'telegram_split', None) is not None:
-        return True
-    receiver = getattr(provider, 'receiver', None)
-    telegram = receiver.get('telegram') if isinstance(receiver, dict) else None
-    return isinstance(telegram, dict) and 'bot_token_file' in telegram
+# How often it looks where its settings do not say.
+INTERVAL = 15
+# For how long what was written for the daimon holds. Longer than for the person, who is told only what is
+# so now: a restart or a service that is slow is no news for who repairs.
+REPORT_HOLDS = 300
+# The largest report (its reader takes no more) and view that are written.
+REPORT, VIEW = 256 * 1024, 8 * 1024 * 1024
 
 
 SEVERITIES = ('critical', 'error', 'warning', 'info')
@@ -291,13 +75,42 @@ def delivery_binding(client, settings, config, provider, token):
         sort_keys=True).encode()).hexdigest()
 
 
+def looked(config):
+    """The view that this being's receiver left, `stale` if it did not look since. None was left: `unavailable`."""
+    settings = config['alerts']
+    try:
+        view = read_json(Path(config['state_dir']) / 'alerts/view.json', VIEW)
+    except (OSError, ValueError):
+        return {'state': 'unavailable', 'observed_at': None, 'incidents': [], 'observers': []}
+    at = view['observed_at']
+    if at is not None and time.time() - at > holds(settings.get('interval_seconds', INTERVAL)):
+        view['state'] = 'stale'
+    return view
+
+
+def holds(interval):
+    """For how many seconds a look says how things are."""
+    return max(30, interval * 2)
+
+
+def journal_binding(client, config, provider, token):
+    """What the journal of deliveries is of: another bot, person, service or scope is another journal."""
+    binding = delivery_binding(client, config['alerts'], config, provider, token)
+    split = getattr(provider, 'telegram_split', None)
+    if split is None:
+        return binding
+    if binding != split['alerts_projection']:
+        raise ValueError('Alerts receiving settings changed')
+    return split['legacy_alerts_binding']
+
+
 class Receiver:
     def __init__(self, config, provider, client=None, sender=None):
         self.config, self.provider = config, provider
         settings = config['alerts']
         self.scope = identifier(settings['receiving_scope'])
         self.adapter = identifier(settings['adapter_id'])
-        self.interval = settings.get('interval_seconds', 15)
+        self.interval = settings.get('interval_seconds', INTERVAL)
         self.dispatch_ready = lambda: True
         self.deliver = settings.get('deliver', False)
         # Daimon-only scopes: read into the daimon report, never delivered, shown or acknowledged here.
@@ -322,25 +135,11 @@ class Receiver:
         else:
             self.sender = sender or Sender(provider, config)
         self.notices = notices_for(config, provider)
-        self.binding = delivery_binding(self.client, settings, config, provider, getattr(self.sender, 'token', ''))
-        split = getattr(provider, 'telegram_split', None)
-        if split is not None:
-            if self.binding != split['alerts_projection']:
-                raise ValueError('Alerts receiving settings changed')
-            self.binding = split['legacy_alerts_binding']
+        self.binding = journal_binding(self.client, config, provider, getattr(self.sender, 'token', ''))
         root = private_directory(private_directory(config['state_dir']) / 'alerts')
-        from .menu_attention import MenuAttention
-        from .operator import menu_selection
-        if type(settings.get('menu_attention', False)) is not bool:
-            raise ValueError('Invalid menu attention setting')
-        if self.sender is None and settings.get('menu_attention', False):
-            raise ValueError('Menu attention needs the receiving Telegram bot')
-        self.menu = (MenuAttention(self.sender, provider, root / 'menu-attention.json', self.binding,
-                                   selected=menu_selection(config) if config.get('launcher_url') else None)
-                     if settings.get('menu_attention', False) else None)
         self.db_path = root / 'delivery.sqlite3'
         self.daimon_report_path = root / 'daimon-report.json'
-        self.daimon_report = None
+        self.person_path, self.view_path = root / 'person.json', root / 'view.json'
         if self.db_path.exists() or self.db_path.is_symlink():
             info = self.db_path.lstat()
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
@@ -357,7 +156,7 @@ class Receiver:
             db.execute('INSERT OR IGNORE INTO binding VALUES(?)', (self.binding,))
         self.db_path.chmod(0o600)
         # Body-side context for the pool breaker's incidents about this body's own sessions.
-        from .session_brief import Briefs
+        from .brief import Briefs
         self.briefs = Briefs(settings['session_briefs']) if 'session_briefs' in settings else None
         questbook = settings.get('questbook')
         if questbook is not None and (not isinstance(questbook, dict) or set(questbook) != {'responsibility_file'}):
@@ -374,11 +173,6 @@ class Receiver:
         self.lock = threading.Lock()
         self.tick_lock = threading.Lock()
         self.thread = None
-        self.listeners = set()
-        self.person_listeners = set()  # Devices: only what concerns the person, and only when it changed.
-        self.person_told = None
-        self.person_read = set()  # What devices were answered since the last time they were woken.
-        self.accepted = {}  # Acknowledged here: (when, receipt), until a look at the service that began after it.
         self.view = {'state': 'checking', 'observed_at': None, 'incidents': [], 'personal': [], 'observers': [],
                      'observer_state': 'unobserved', 'truncated': False, 'delivery_enabled': self.deliver,
                      'deliveries_behind_since': None}
@@ -407,8 +201,8 @@ class Receiver:
 
     def snapshot(self):
         with self.lock:
-            view, accepted = self.view, dict(self.accepted)
-        fresh, told = self.reading(view, accepted)
+            view = self.view
+        fresh, told = self.reading(view)
         result = json.loads(json.dumps({key: value for key, value in view.items() if key != 'personal'}))
         if result['observed_at'] is not None and not fresh:
             result['state'] = 'stale'
@@ -416,8 +210,6 @@ class Receiver:
         names = {row['id'] for row in told}
         for row in result['incidents']:
             row['person_alert'] = name if (name := self.person_id(row['projection'])) in names else None
-            if self.seen(row, accepted) and not row['acknowledgments']:
-                row['acknowledgments'] = [accepted[self.key_of(row['projection'])][1]]
         with self.database() as db:
             result['local_deliveries'] = []
             for row in db.execute('''SELECT a.delivery_id,a.state,a.updated,a.receipt,w.reason FROM attempts a
@@ -437,39 +229,6 @@ class Receiver:
             self.thread = threading.Thread(target=self.run, name='telecodex-alerts', daemon=True)
             self.thread.start()
 
-    def subscribe(self, listener):
-        """Invalidate an authorized browser view; never start observation or work."""
-        with self.lock:
-            self.listeners.add(listener)
-        def unsubscribe():
-            with self.lock:
-                self.listeners.discard(listener)
-        return unsubscribe
-
-    def subscribe_person(self, listener):
-        """As `subscribe`, for a device: it is woken only when what it may have read is not so any more."""
-        with self.lock:
-            self.person_listeners.add(listener)
-        def unsubscribe():
-            with self.lock:
-                self.person_listeners.discard(listener)
-        return unsubscribe
-
-    def notify_views(self):
-        with self.lock:
-            told = self.mark(self.view, *self.reading(self.view, self.accepted))
-            listeners = tuple(self.listeners)
-            # Also what was answered in between: a look that failed after it, or one that was old by then.
-            if self.person_read | {self.person_told} != {told}:
-                listeners += tuple(self.person_listeners)
-            self.person_told, self.person_read = told, set()
-        for listener in listeners:
-            try:
-                listener()
-            except RuntimeError:
-                # A closing browser loop cannot turn producer recovery into failure.
-                pass
-
     def close(self):
         self.closed.set()
         if self.thread:
@@ -484,7 +243,6 @@ class Receiver:
         if not self.tick_lock.acquire(blocking=False):
             return
         try:
-            began = time.monotonic_ns()
             self.authorized()
             status = self.client.call('GET', '/v1/status', 'Status')
             records, truncated = self.client.collection('/v1/incidents', 'IncidentPage', processing_state='open')
@@ -502,9 +260,9 @@ class Receiver:
                     'observer_state': ('unobserved' if not observers else 'degraded'
                         if any(r['freshness'] != 'fresh' or r['source_state'] != 'healthy' for r in observers)
                         else 'healthy')}
-            self.publish(view, began)
+            self.publish(view)
             try:
-                self.report_to_daimon(incidents, truncated, daimon_only)
+                self.report_to_daimon(incidents, truncated, daimon_only, view['observed_at'])
             except (OSError, ValueError):
                 # The daimon report is a side projection; it never blocks human delivery.
                 with self.lock:
@@ -531,15 +289,8 @@ class Receiver:
             with self.lock:
                 self.view = {**self.view, 'state': 'unavailable', 'error': code}
         finally:
-            if self.menu is not None:
-                try:
-                    state = self.menu.tick(self.snapshot()) if self.dispatch_ready() else 'deferred'
-                except (AlertsUnavailable, ProviderUnavailable, OSError, ValueError, KeyError):
-                    state = 'unconfirmed'
-                with self.lock:
-                    self.view['menu_attention_state'] = state
+            self.write_down()
             self.tick_lock.release()
-            self.notify_views()
 
     def decide(self, incidents, truncated, now):
         """Decides on each notice that waits, to the last one. If its time ends before, the next tick goes on
@@ -706,15 +457,23 @@ class Receiver:
             return 'wait'
         return 'send' if self.notices.notify_human(projection) else 'daimon_handles'
 
-    def publish(self, view, began=None):
+    def publish(self, view):
         """The look at the service and what of it concerns the person, selected once, as one thing. All that
-        tells them reads it: Telegram's sending, the web, the menu, the launcher and the app.
-        What was acknowledged here stays so until a look that `began` after it: only that one can say else."""
+        tells them reads it: Telegram's sending, the web and the app."""
         view = {**view, 'personal': self.select(view['incidents'], view['observed_at'])}
-        began = time.monotonic_ns() if began is None else began
         with self.lock:
-            self.accepted = {key: value for key, value in self.accepted.items() if value[0] >= began}
             self.view = view
+
+    def write_down(self):
+        """What is so after this tick, for who reads it. What cannot be written grows old, and is then not known."""
+        try:
+            write_json(self.person_path, self.for_person())
+        except (OSError, ValueError) as error:
+            print(f'alerts: what concerns the person was not written: {type(error).__name__}', file=sys.stderr)
+        try:
+            write_json(self.view_path, self.snapshot(), limit=VIEW)
+        except (OSError, ValueError, sqlite3.Error) as error:
+            print(f'alerts: the view was not written: {type(error).__name__}', file=sys.stderr)
 
     def select(self, incidents, at):
         """What concerns the person at the moment of this look, the oldest first."""
@@ -743,25 +502,29 @@ class Receiver:
                            'acknowledgments': row['acknowledgments']})
         return sorted(chosen, key=lambda row: (row['since'], row['id']))
 
-    def for_person(self, language=None):
-        """What is wrong now that concerns the person, in plain words, as it was last selected. What the
-        daimon handles is not in it, nor how much that is, nor what the person said that they saw. It is
-        `unknown` when the last look is old or failed: nothing is then said to be wrong, nor to be well."""
+    def for_person(self):
+        """What is wrong now that concerns the person, in plain words of each language, as it was last
+        selected. What the daimon handles is not in it, nor how much that is, nor what the person said that
+        they saw. Without until when it holds, this look did not say how things are: nothing is then said to
+        be wrong, nor to be well."""
         with self.lock:
             view = self.view
-            reading = self.reading(view, self.accepted)
-            self.person_read.add(self.mark(view, *reading))
-        return self.answer(view, *reading, language)
+        fresh, told = self.reading(view)
+        said = {tag: self.answer(view, fresh, told, tag) for tag in self.notices.languages}
+        one = said[self.notices.language]
+        return {'schema': one['schema'], 'observed_at': one['observed_at'],
+                'valid_until': view['observed_at'] + holds(self.interval) if one['state'] == 'known' else None,
+                'language': self.notices.language, 'alerts': {tag: of['alerts'] for tag, of in said.items()}}
 
-    def reading(self, view, accepted):
+    def reading(self, view):
         """For how many more seconds this look holds (0: not any more), and what of it the person did not
         say that they saw. One look at the clock for all that is said of one reading."""
         if view['observed_at'] is None:
             return 0, []
-        fresh = max(0, max(30, self.interval * 2) - max(0, time.time() - view['observed_at']))
+        fresh = max(0, holds(self.interval) - max(0, time.time() - view['observed_at']))
         fresh = int(fresh * 1000) / 1000  # What is said of it is what is decided by: no zero that holds.
         known = fresh and view['state'] == 'available'
-        return fresh, [row for row in view['personal'] if not self.seen(row, accepted)] if known else []
+        return fresh, [row for row in view['personal'] if not row['acknowledgments']] if known else []
 
     def answer(self, view, fresh, told, language=None):
         """A reading in words of a language. It decides nothing."""
@@ -774,18 +537,9 @@ class Receiver:
                             'needs_you': notices.owner(row['projection']) == 'human',
                             **notices.told(row['projection'])} for row in told]}
 
-    def mark(self, view, fresh, told):
-        """The same while the person is told the same, in whatever language."""
-        said = self.answer(view, fresh, told)
-        return json.dumps([said['state'], said['alerts']], sort_keys=True)
-
     @staticmethod
     def key_of(projection):
         return projection['producer_id'], projection['incident_id']
-
-    def seen(self, row, accepted):
-        """The person said so: the service has it, or this receiver does until the service says it."""
-        return bool(row['acknowledgments']) or self.key_of(row['projection']) in accepted
 
     def person_id(self, projection):
         """The same each time for the same incident, without a meaning."""
@@ -798,7 +552,7 @@ class Receiver:
         return min((row['created_at'] for row in incident['deliveries']
                     if row['projection']['processing_state'] == 'open'), default=incident['projection']['source_at'])
 
-    def report_to_daimon(self, incidents, truncated, daimon_only=()):
+    def report_to_daimon(self, incidents, truncated, daimon_only=(), at=None):
         """Owner report of daimon-handled open incidents for the heartbeat Reports source.
 
         Incidents of a daimon-only scope are the daimon's whatever their code: they are
@@ -819,9 +573,9 @@ class Receiver:
                                  'human_notified': p['receiving_scope'] == self.scope
                                                    and self.notices.notify_human(p),
                                  **self.brief_of(p)} for p in taken]}
-        if report != self.daimon_report:
-            write_json(self.daimon_report_path, report)
-            self.daimon_report = report
+        at = time.time() if at is None else at
+        write_json(self.daimon_report_path, {**report, 'observed_at': at, 'valid_until': at + REPORT_HOLDS},
+                   limit=REPORT)
 
     def brief_of(self, projection):
         brief = self.briefs.for_incident(projection) if getattr(self, 'briefs', None) else None
@@ -896,40 +650,3 @@ class Receiver:
             db.execute('UPDATE attempts SET state=?,receipt=?,updated=? WHERE delivery_id=?',
                 (result['outcome'], json.dumps(result), int(time.time()), delivery_id))
         self.receipt(delivery_id, result)
-
-    def acknowledge(self, producer, incident, request_id):
-        self.authorized()
-        route = f'/v1/incidents/{identifier(producer)}/{identifier(incident)}'
-        prior = self.client.call('GET', route, 'Incident')
-        value = prior['projection']
-        if value['receiving_scope'] != self.scope or value['producer_id'] != producer or value['incident_id'] != incident:
-            raise AlertsUnavailable('incident_binding_mismatch')
-        self.authorized()
-        receipt = self.client.call('PUT', route + '/acknowledgments/' + identifier(request_id), 'Acknowledgment', {})
-        # It counts at once, wherever it is shown, and not from the next look at the service.
-        with self.lock:
-            self.accepted[producer, incident] = (time.monotonic_ns(), receipt)
-        self.notify_views()
-        return receipt
-
-
-def main():
-    import argparse
-    from .provider import Provider
-    parser = argparse.ArgumentParser(description='Read-only receiving Alerts qualification; no Telegram send')
-    parser.add_argument('--config', required=True)
-    args = parser.parse_args()
-    try:
-        config = tomllib.loads(Path(args.config).read_text())
-        config['alerts']['deliver'] = False
-        receiver = Receiver(config, Provider(config))
-        receiver.tick()
-        result = receiver.snapshot()
-        print(json.dumps({'state': result['state'], 'observer_state': result['observer_state'],
-                          'open_incidents': len(result['incidents']), 'error': result.get('error')}))
-    except (ValueError, KeyError, OSError, AlertsUnavailable, sqlite3.Error):
-        raise SystemExit('Alerts receiving probe unavailable') from None
-
-
-if __name__ == '__main__':
-    main()

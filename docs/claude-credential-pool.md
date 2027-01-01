@@ -604,7 +604,7 @@ incident is not implemented; it needs a Gateway change.
 Alerts receiver attaches a `session_brief` to its daimon report for breaker
 incidents about its own sessions. It is configured with
 `[alerts.session_briefs]` `body` and `configuration_directories`, and
-read from the body's own Claude transcripts (`dashboard/session_brief.py`).
+read from the body's own Claude transcripts (`alerts/brief.py`).
 The brief holds:
 
 - the last three assistant replies (trimmed);

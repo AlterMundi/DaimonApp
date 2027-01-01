@@ -21,7 +21,7 @@ import stat
 import time
 import uuid
 
-from .alert_notice import load as load_notices
+from .notice import load as load_notices
 
 SCHEMA = 'telecodex.alert-responsibility/v1'
 HUMAN_REF = re.compile(r'(?:human:[A-Za-z0-9:._/-]{1,240}|dm:being:v1:[A-Za-z0-9_-]{43})')

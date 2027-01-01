@@ -7,7 +7,7 @@ import re
 import stat
 import tempfile
 import uuid
-from .private_state import private_directory
+from alerts.private import private_directory
 from scripts.speech_render import sync_directory
 
 MAX_BYTES=20*1024*1024

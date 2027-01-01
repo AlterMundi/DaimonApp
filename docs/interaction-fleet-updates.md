@@ -274,8 +274,8 @@ user. A Matrix-only transition must differ only in the intended
 or silently accept a broader scope.
 
 Reuse the receiver's existing same-scope companion requalification and voice
-maintenance fence. Qualify current `Provider`, `dashboard.alerts.Receiver` and
-`dashboard.traffic.Traffic` constructors with isolated temporary state first.
+maintenance fence. Qualify current `Provider`, `alerts.receiver.Receiver` and
+`alerts.meter.Meter` constructors with isolated temporary state first.
 Require actual journal/menu/Traffic bindings to match the exact previous proof.
 Then stop only web, retain one bounded operation preimage, conditionally update
 only those binding references, and verify every delivery attempt and other state

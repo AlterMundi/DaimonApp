@@ -37,7 +37,7 @@ HERE = Path(__file__).resolve().parent
 CONFIG = Path(os.environ.get("DAIMON_DEPLOY_CONFIG", "~/.config/daimon-deploy/daimon-deploy.toml")).expanduser()
 TAG_RE = re.compile(r"^gateway-(\d{4})\.(\d{2})\.(\d{2})\.(\d+)$")
 PLACEHOLDER = "@RELEASE@"
-RELEASE_TREES = ("adapters", "scripts", "dashboard", "deploy")
+RELEASE_TREES = ("adapters", "alerts", "scripts", "dashboard", "deploy")
 EVIDENCE_SUFFIXES = (".json", ".log", ".md", ".txt", "source-head")
 # The admission pause spans the drain plus the selection; the Gateway bounds it too.
 PAUSE_SELECT_SECONDS = 300
@@ -1033,7 +1033,9 @@ class Gateway:
         staging.mkdir(parents=True)
         shutil.copy2(target_dir / "release" / "telecodex", staging / "daimon-gateway")
         (staging / "teledaimon").symlink_to("daimon-gateway")
-        tar_bytes = subprocess.run(["git", "-C", self.repo, "archive", "--format=tar", commit, *RELEASE_TREES],
+        # A commit of before one of the trees has the others.
+        trees = [t for t in RELEASE_TREES if git(self.repo, "ls-tree", "-d", commit, t).stdout]
+        tar_bytes = subprocess.run(["git", "-C", self.repo, "archive", "--format=tar", commit, *trees],
                                    capture_output=True, check=True).stdout
         with tarfile.open(fileobj=io.BytesIO(tar_bytes)) as tar:
             tar.extractall(staging, filter="data")

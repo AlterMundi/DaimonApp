@@ -25,7 +25,8 @@ from .provider import (OwnerControlReplyUnavailable, Provider, ProviderUnavailab
 from .computer_health import ComputerHealth, HealthUnavailable
 from .coordination import Coordination, CoordinationUnavailable, ControlRejected
 from .visual import VisualSelectionInvalid
-from .alerts import Receiver as AlertsReceiver, AlertsUnavailable
+from alerts.client import AlertsUnavailable
+from .alerts_told import Told
 from .traffic import Traffic
 from .menu_attention import attention_projection
 from .operator import sessions_selection
@@ -229,11 +230,9 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise ValueError('Unsafe dashboard state file')
     if alerts is None and config.get('alerts', {}).get('enabled') is True:
-        alerts = AlertsReceiver(config, provider)
+        alerts = Told(config, provider)
     if traffic is None and config.get('traffic', {}).get('enabled') is True:
         traffic = Traffic(config, provider)
-    if traffic is not None and alerts is not None:
-        alerts.dispatch_ready = traffic.notification_ready
     scope_binding = [application,
         getattr(provider, 'binding_bytes', getattr(provider, 'receiver_bytes', b'')).hex()]
     if alerts is not None:
@@ -262,15 +261,7 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
 
     @asynccontextmanager
     async def lifespan(app):
-        if traffic is not None:
-            traffic.start()
-        if alerts is not None:
-            alerts.start()
         yield
-        if alerts is not None:
-            alerts.close()
-        if traffic is not None:
-            traffic.close()
         computer_health.close()
         provider.close()
 
@@ -519,10 +510,6 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         device = bool(request.headers.getlist('authorization'))
         alert_reads = dict(session).get('scope') is None or dict(session).get('alerts_access') is True
         subscriptions = {'conversation': app.state.native_history.subscribe}
-        # Each look of the receiver is told to a page. A phone would wake, and read again, every few seconds.
-        alert_subscribe = getattr(alerts, 'subscribe_person' if device else 'subscribe', None) if alert_reads else None
-        if alert_subscribe:
-            subscriptions['alerts'] = alert_subscribe
         async def stream():
             checked, commits, newest = time.monotonic(), None, None
             look = provider.stream_look() if hasattr(provider, 'stream_look') else None

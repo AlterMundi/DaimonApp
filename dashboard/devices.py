@@ -13,7 +13,7 @@ import time
 from scripts.speech_render import lock, sync_directory
 
 from .companion import APP_LIFE
-from .private_state import read_json, write_json
+from alerts.private import read_json, write_json
 from .provider import Provider
 
 WAITING = 16

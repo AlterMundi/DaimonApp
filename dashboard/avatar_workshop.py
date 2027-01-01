@@ -17,7 +17,7 @@ import uuid
 from .codex_voice_history import history_lock
 from .avatar_workshop_voice import WorkshopVoiceRevisions,voice_state
 from .voice_studio_batches import WorkshopPreviewBatches,preview_state
-from .private_state import private_directory
+from alerts.private import private_directory
 from scripts.speech_render import atomic, private_bytes
 
 

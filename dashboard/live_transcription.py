@@ -18,7 +18,7 @@ from starlette.requests import Request
 from starlette.websockets import WebSocketDisconnect
 
 from .voice_admission import admit_voice, admission_failure
-from .private_state import private_directory, read_json, write_json
+from alerts.private import private_directory, read_json, write_json
 from .provider import OwnerControlReplyUnavailable
 from .transcription import GEMINI_LIVE_MODELS, TranscriptionStream, TranscriptionUnavailable
 from .turn_detection import Detector, DetectionUnavailable, analyze_capture, command as detection_command

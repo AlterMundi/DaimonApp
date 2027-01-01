@@ -14,7 +14,7 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from dashboard.native_caption import CaptionAudio
 from dashboard.native_caption_recovery import CaptionRecovery
-from dashboard.private_state import write_json
+from alerts.private import write_json
 
 
 class Audio(unittest.TestCase):

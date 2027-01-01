@@ -1319,7 +1319,7 @@ def answer(ident, tokens=1000, at=None):
 
 def contract():
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    from dashboard.alerts_contract import validate
+    from alerts.contract import validate
     return validate
 
 
@@ -1635,7 +1635,7 @@ class PoolBreakerTest(unittest.TestCase):
             sent = []
             def publish(cfg, incident):
                 if incident["revision"] == 1:
-                    raise Exception("revision_conflict")      # as dashboard.alerts.AlertsUnavailable
+                    raise Exception("revision_conflict")      # as alerts.client.AlertsUnavailable
                 sent.append(incident["revision"])
             self.assertEqual(pooler.breaker_drain(slots.pool, publish=publish),
                              {"state": "delivered", "delivered": 1, "rejected": 1, "pending": 0})

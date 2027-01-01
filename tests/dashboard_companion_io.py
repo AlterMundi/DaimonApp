@@ -24,7 +24,7 @@ from dashboard.speech import speech_part, speech_request
 from dashboard.app import create_app
 from dashboard.companion import Grants, application_identity, authority
 from dashboard.provider import Provider, ProviderUnavailable, receiving_authority
-from dashboard.private_state import read_json, write_json
+from alerts.private import read_json, write_json
 from presentation_io import Receiver
 import speech_render as speech_fixture
 from scripts import speech_render as renderer

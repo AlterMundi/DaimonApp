@@ -9,9 +9,9 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from dashboard.alerts import Client, identifier
-from dashboard.alerts_contract import validate
-from dashboard.private_state import read_json
+from alerts.client import Client, identifier
+from alerts.contract import validate
+from alerts.private import read_json
 
 
 def publish(config, payload):

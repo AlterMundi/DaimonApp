@@ -1,7 +1,7 @@
 """Plain human alert notices and their routing policy over a data lexicon.
 
 Every language, subject and the owner of each problem code live in
-alert_lexicon.json; this module is generic over it. A notice says what is
+lexicon.json; this module is generic over it. A notice says what is
 affected, the consequence and whether the human needs to do anything.
 Producer summaries, actions, identifiers and codes never enter it: they stay in
 the Sessions diagnostic disclosure and in the daimon report.
@@ -11,7 +11,7 @@ import json
 from pathlib import Path
 import re
 
-LEXICON_PATH = Path(__file__).with_name('alert_lexicon.json')
+LEXICON_PATH = Path(__file__).with_name('lexicon.json')
 LANGUAGE_KEYS = {'subjects', 'open', 'headline', 'resolved', 'consequences', 'human_next',
                  'daimon_next', 'work_preserved', 'work_unconfirmed',
                  'card_title', 'card_pointer', 'card_pointer_other', 'channel_consequence', 'channel_next'}

@@ -9,7 +9,7 @@ import urllib.request
 from urllib.parse import urlsplit
 
 from scripts.activity_indicator import Telegram
-from .private_state import private_directory, read_json, write_json
+from alerts.private import private_directory, read_json, write_json
 
 
 def menu_selection(config):
@@ -71,7 +71,7 @@ def main():
     sender = None
     provider = None
     if config.get('telegram_split_binding') is not None:
-        from .alerts import Sender
+        from alerts.sender import Sender
         from .provider import Provider
         provider = Provider(config)
         sender = Sender(provider, config)

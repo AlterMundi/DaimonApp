@@ -15,23 +15,23 @@ def private_directory(path):
     return path
 
 
-def read_json(path):
+def read_json(path, limit=65536):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd) as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise ValueError('State record must be owner-only and regular')
-        raw = stream.read(65537)
-        if len(raw) > 65536:
+        raw = stream.read(limit + 1)
+        if len(raw) > limit:
             raise ValueError('State record exceeds bound')
         return json.loads(raw)
 
 
-def write_json(path, value):
+def write_json(path, value, limit=65536):
     path = Path(path)
     private_directory(path.parent)
     if path.exists() or path.is_symlink():
-        read_json(path)  # Refuse unsafe destinations, including dangling symlinks.
+        read_json(path, limit)  # Refuse unsafe destinations, including dangling symlinks.
     fd, name = tempfile.mkstemp(prefix='.write-', dir=path.parent)
     try:
         with os.fdopen(fd, 'w') as stream:

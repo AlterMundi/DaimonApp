@@ -19,9 +19,10 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from dashboard.alerts import Client, Receiver, AlertsUnavailable
-from dashboard.alert_cards import RETRY_SECONDS, Responsibility
-from dashboard.alert_notice import load as load_notices
+from alerts.client import AlertsUnavailable, Client
+from alerts.receiver import Receiver
+from alerts.cards import RETRY_SECONDS, Responsibility
+from alerts.notice import load as load_notices
 
 CORE = Path(os.environ.get('ALERTS_CORE_SOURCE', ROOT.parent / 'daimon-alerts')).resolve()
 BEING = 'dm:being:v1:' + 'A' * 43

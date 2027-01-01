@@ -18,7 +18,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from fastapi.testclient import TestClient
 from dashboard.app import create_app
 from dashboard.companion import Grants
-from dashboard.private_state import read_json
+from alerts.private import read_json
 from dashboard.provider import Provider
 from dashboard.live_transcription import wav_bytes
 from conversation_requests_http_io import Requests

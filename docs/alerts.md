@@ -3,32 +3,80 @@
 Telecodex consumes `daimon-alerts/v1` from
 [AlterMundi/daimon-alerts](https://github.com/AlterMundi/daimon-alerts), pinned for
 qualification to `73d8008638c767bff777ac20ed4145a006c85a65` (contract revision 1.1). The
-vendored schema is `dashboard/contracts/daimon-alerts-v1.json`, SHA256
+vendored schema is `alerts/contract.json`, SHA256
 `d2554157fd61715375dbf342dc723e310549183de8f9d18d5c803ec90f7b9be9`.
 Schema origin is that repository's MIT-licensed consumer contract. Keep the pin,
 schema and integration fixtures coherent when extending the protocol.
 
-The optional receiving companion runs in the existing Sessions sidecar lifespan.
-It continues while the Mini App is closed, independently of native model turns.
-It neither consumes Telegram updates nor touches native goals, Stop, processing
-cursors, provider selection or recovery. Daimon Alerts owns producer observation;
-the companion observes its availability and performs receiving delivery only.
+Who watches them is a program of its own, `alerts/`, one process for each being: no
+web, no native turn and no conversation has to be open for it. It neither consumes
+Telegram updates nor touches native goals, Stop, processing cursors, provider
+selection or recovery. Daimon Alerts owns producer observation; this observes its
+availability and tells each one what is theirs.
+
+It reads the service and its own settings, no store of conversations, and leaves what
+it found in `state_dir/alerts/`, private to the being, each file with when it was looked
+at and until when it holds. **Old means unknown for every reader**, so one that died is
+seen by what it stopped writing:
+
+| File | Who reads it | It holds |
+| --- | --- | --- |
+| `person.json` | the door of the apps (`alert.list`) and the old web: what concerns the person, in the words of each language | two looks, at least 30 s; not at all after a look that failed |
+| `daimon-report.json` | the heartbeat of the daimon | 300 s |
+| `view.json` | `--state`, and the technical record of the old web | two looks, at least 30 s |
+
+A Questbook card is a task of its person and has no clock: how the cards are is in `view.json`.
+
+## Its unit, and the order in which it takes the place of the web
+
+`alerts/daimon-alerts-receiver.service` starts it from `RELEASES/current` of the core,
+whose package carries it (`scripts/topic/release-files.txt`). It needs Python alone. When
+another release is set as `current` it ends by itself and its unit starts that one.
+Its settings are the `[alerts]` and `[traffic]` sections described below, with the same
+`state_dir`, `receiver_config`, `bot_id`, `bot_username` and `telegram_split_binding` that
+the web had, in `~/.config/daimon-alerts/receiver.toml`: the journal of deliveries stays
+where it is and its binding is the same, so nothing is told twice. `launcher_origins` is of the web.
+
+In each home, in this order, by its release:
+
+1. The sign in the button of Telegram ends with the web: with the web as it was,
+   `python -B -m dashboard.operator --config FILE publish-menu` leaves the button plain, and
+   `inspect-menu` shows it.
+2. In one change, the web that has no receiver goes in and this unit starts. The other way
+   back is the same change: this unit stops first. Never two at a time; if they were, the
+   journal still lets each notice go once.
+3. `python3 -I RELEASE/alerts --config FILE --state` says `available`, and one real notice was
+   seen delivered or withheld. Only then is the web turned off there.
+
+## Who sends by the bot, and its meter
+
+Everything that goes out by the bot of a being goes through `scripts/bot_traffic.py`, a
+process of its own that writes each request in a journal: the core's relay, the old
+Gateway and the notices of this. `alerts/meter.py` reads that journal, so it sees them all
+wherever it runs; it is what holds a notice while Telegram asks to wait. It does not limit
+any other sender.
+
+The sending to the person from here (`alerts/sender.py`) is a bridge: who decides is this,
+and who talks to the person is to be the core, by the ways it has and with its one rule of
+audience. It ends with the crossing of Telegram to the core (#1787, step 3). **Where
+`telegram_split_binding` is set, the notice goes out through the control socket of the old
+Gateway: it has to have another way before that Gateway is turned off.** Owner: DaimonApp.
 
 ## Configure and qualify
 
 Add the commented `[alerts]` section from `dashboard/config.example.toml` to the
-owner's private Sessions configuration. Enable it explicitly; provide loopback
+owner's private configuration. Enable it explicitly; provide loopback
 `base_url`, an owner-only regular `token_file`, the exact `receiving_scope` and
 `adapter_id`. The service credential requires `status`, `read`, `acknowledge`,
 and, for delivery, `deliver` and the matching adapter association. These IDs are
 bindings, not identity proofs or new grants.
 
-The existing receiving configuration supplies the control human, allowed-user
-database and bot token-file reference. Qualify read-only mode first with
-`deliver = false`. This private probe makes no Telegram send or native request:
+The existing receiving configuration supplies the control human and the bot token-file
+reference. Qualify with `deliver = false` first. How the one that runs is, by what it
+wrote, without asking or sending anything:
 
 ```text
-python -B -m dashboard.alerts --config /private/dashboard.toml
+python3 -I RELEASE/alerts --config FILE --state
 ```
 
 Set `deliver = true` after grants and destination qualify. Before claiming an
@@ -54,8 +102,8 @@ them and whether they need to do anything ("No hace falta que hagas nada; me est
 ocupando." when the daimon handles it). Producer summaries and actions, incident
 and producer IDs, problem codes and recovery instructions never enter it; they
 stay in the Sessions Operations disclosure (the diagnostic area) and the daimon
-report below. `dashboard/alert_notice.py` is generic over the data lexicon
-`dashboard/alert_lexicon.json`: add a language or subject there without code
+report below. `alerts/notice.py` is generic over the data lexicon
+`alerts/lexicon.json`: add a language or subject there without code
 changes. `alerts.language` selects it explicitly; otherwise the receiver's
 `telegram.human_request_language` applies, then the lexicon default.
 
@@ -162,7 +210,7 @@ hide another's. An update of a text puts no incident in or out, and the order is
 heartbeat wakes the daimon only for what changed. It chooses among the open incidents that
 the receiver reads, at most 200 in all its scopes; beyond those `truncated` is all it says.
 It is a producer projection, not an instruction. Select it as a heartbeat Reports
-source with the pointer `/incidents` (see interaction-heartbeat.md) so changes
+source with the pointer `/incidents` (see interaction-heartbeat.md), which leaves its clock out, so changes
 reach the daimon's general conversation through the existing finite producer; no
 new scheduler, wakeup or autonomous reply is introduced here. A report write
 failure is labelled `daimon_report_state = unavailable` and never blocks delivery.
@@ -183,10 +231,10 @@ journal binding.
 A body whose human chose no Telegram bot can still run this read-only
 receiver: with `deliver = false` and no bot in the receiving configuration it
 has no sender, so it carries only the daimon report and the Sessions view.
-Delivery and `menu_attention` refuse to start there instead of guessing a bot.
+Delivery refuses to start there instead of guessing a bot.
 A web-only application (`application_id`, Telegram disabled) accepts exactly
-this receiver with `alerts.enabled = true`; it still refuses `deliver`,
-`menu_attention` or a bot in the receiving configuration.
+this receiver with `alerts.enabled = true`; it still refuses `deliver` or a bot in
+the receiving configuration.
 
 ## Delivery and uncertainty
 
@@ -206,10 +254,8 @@ Uncertain/failed local outcomes remain visible even after the service is readabl
 again. Terminal service-confirmed journal entries may expire after 30 days;
 unconfirmed entries are retained and a 10,000-entry admission cap fails visibly.
 
-Keep the journal on software rollback. Before changing software, back up both the
-Sessions and receiving delivery SQLite files with their online backup APIs and
-verify integrity. Reuse the existing sidecar deployment/rollback procedure;
-updating it does not require a native listener restart or coordinated global Stop.
+Keep the journal on software rollback. Before changing software, back up the
+delivery SQLite file with its online backup API and verify integrity.
 
 ## Sessions and acknowledgment
 
@@ -222,13 +268,13 @@ processing, delivery and acknowledgment separately.
 
 **What concerns the person is decided once.** Of each look at the service there is one selection
 (`Receiver.select`), published together with the rows that it came from. Telegram's sending, the Sessions summary, the Conversation badge and its
-list, the Telegram menu, the launcher and the app (`alert.list`) all read it and none selects again, in the
+list, the launcher and the app (`alert.list`) all read it and none selects again, in the
 words of the lexicon. None of them counts what the daimon handles. The Conversation gets only
 that. In Sessions, the incidents as their producers wrote them are in a closed "Technical
 record", with their open, acknowledgment and delivery state and without a count. An
 acknowledgment takes the notice away from all of these places after confirmed acceptance; it
 does not resolve the incident, and it withholds no first notice in Telegram: one acknowledged within
-its grace is still told there once. Only a look that began after it can say else. When the last look is old or failed they say that it is not
+its grace is still told there once. It counts where it is shown from the next look. When the last look is old or failed they say that it is not
 known, and repeat nothing.
 
 Refreshing reads the service's durable acknowledgment state.
@@ -261,35 +307,9 @@ resume HMK; observe completion and resolution. Keep phone acceptance, another
 body's skill/resource adoption and automated tests as distinct evidence in #82.
 
 
-## Apps menu attention
-
-Explicitly enabling `alerts.menu_attention = true` projects this receiving human's
-existing authorized alert snapshot into the **existing private-chat Apps menu**.
-The menu URL and original label are retained privately for rollback. The receiver
-refuses another app selection, a changed destination, different human/bot binding
-or an externally changed label. It neither registers an app nor consumes updates.
-
-Telegram's `MenuButtonWebApp` exposes text and a URL, without an icon color or
-animation field: https://core.telegram.org/bots/api#menubuttonwebapp . The supported
-indicator is therefore a colored emoji in the label: red for error/critical, orange
-for warning, blue for information, plain Apps when clear. Only what concerns the
-person requests attention. Acknowledgment does not resolve their conditions.
-Unavailable/stale/unobserved or truncated observation displays a white unknown
-indicator unless something known already concerns the person: then its severity is shown. Resolved incidents
-are not shown and do not request attention. Rendering and refresh timing depend on Telegram clients.
-
-The existing Alerts receiving loop owns this projection. Updates happen only on
-attention transitions, at most once per minute, and respect the receiving traffic
-cooldown. Menu errors are recorded independently and cannot break delivery. A lost
-setter reply is reconciled by reading the current value; there is no animated
-API polling or new notification consumer. The private `alerts/menu-attention.json`
-retains original/selected values and observed time, distinct from human observation.
-To roll back, disable the option and restore that record's original menu through
-the existing operator authority after verifying the current binding and destination.
-
 ## Follow attention from Apps to the incident
 
-The same `attention_projection` drives the Telegram menu, launcher card/banner
+The same `attention_projection` drives the launcher card/banner
 and Sessions summary. Only what concerns the person contributes. The compact
 projection includes a count, at most three plain headlines in the human's language
 (the alert lexicon's `headline` with whether the human needs to act) and matching
