@@ -88,7 +88,9 @@ pub use result::{
 };
 pub use stop_phrase::is_stop_order;
 pub use store::{FlagStore, Held, canonical_key, explicit_key};
-pub use typed::{Chosen, OWN_COMMANDS, OfAll, Typed, called, control, meant, of_all};
+pub use typed::{
+    Chosen, OWN_COMMANDS, OfAll, Typed, called, control, for_a_harness, meant, of_all,
+};
 
 /// An engine that can own a conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

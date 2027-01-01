@@ -23,8 +23,8 @@ use std::time::Duration;
 
 use daimon_client::v1::{Binding, OriginalFile, OriginalSubmit, Reference};
 use daimon_engine_flag::{
-    Chosen, ConversationKey, FlagStore, Gave, Typed, called, meant, read_gateway_file,
-    stage_gateway_file,
+    Chosen, ConversationKey, FlagStore, Gave, Typed, called, for_a_harness, meant,
+    read_gateway_file, stage_gateway_file,
 };
 use daimon_stream::Conversation;
 use serde_json::{Value, json};
@@ -362,7 +362,8 @@ fn goes<'a, 't>(
     // What they chose in the app gets all that they wrote, as it is.
     match chosen {
         Chosen::Nothing => {}
-        Chosen::One(to) => return Ok(Goes { to, text }),
+        Chosen::One(to) if main.is_some_and(|m| m.id == to.id) => return Ok(Goes { to, text }),
+        Chosen::One(to) => return words(to, text),
         Chosen::Gone => {
             let why = "that conversation is not there, or it changed";
             return Err(Not::Given(why.into()));
@@ -372,13 +373,19 @@ fn goes<'a, 't>(
     if let Some(name) = typed.selector
         && let [to] = those(store, all, Some(main), name)?[..]
     {
-        return Ok(Goes {
-            to,
-            text: typed.body,
-        });
+        return words(to, typed.body);
     }
     // One that names none of them, or more than one, is a word like another.
     Ok(Goes { to: main, text })
+}
+
+/// Words for a conversation beside the general one.
+fn words<'a, 't>(to: &'a Conversation, text: &'t str) -> Result<Goes<'a, 't>, Not> {
+    if for_a_harness(text) {
+        let why = "what begins with / is taken by another conversation only as an order, with nothing attached. Nothing was sent";
+        return Err(Not::Given(why.into()));
+    }
+    Ok(Goes { to, text })
 }
 
 /// The conversations beside the general one that a name is of, as each one is

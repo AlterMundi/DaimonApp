@@ -1269,7 +1269,7 @@ impl Store {
             && crate::telegram::normalize_command(body, None)
                 .is_some_and(|(name, args)| name == "/interrupt" && args.is_empty());
         // Not taken here also as content: a harness reads its own commands in it.
-        if body.starts_with('/')
+        if daimon_engine_flag::for_a_harness(body)
             && !interrupt
             && !(route.is_some_and(|(engine, _, _)| {
                 engine == crate::interaction::ForegroundEngine::Claude

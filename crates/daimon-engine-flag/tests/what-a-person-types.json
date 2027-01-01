@@ -60,6 +60,9 @@
     {"text": "#Home hola", "to": "7", "as": "words"},
     {"text": "pará", "file": true, "to": "7", "as": "words"},
     {"text": "/stop", "file": true, "ago": 31000, "to": "7", "as": "words"},
-    {"text": "#Bee /stop", "file": true, "to": "8", "as": "words"}
+    {"text": "#Bee /stop", "file": true},
+    {"text": "/stop", "file": true, "chosen": "8"},
+    {"text": "#Bee pará", "file": true, "to": "8", "as": "words"},
+    {"text": "#Bee"}
   ]
 }

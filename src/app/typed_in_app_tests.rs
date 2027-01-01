@@ -41,6 +41,7 @@ async fn what_a_person_types_in_an_app_goes_where_it_says() {
     let all: Vec<_> = (table["conversations"].as_object().unwrap().iter())
         .map(|(id, name)| (id.parse::<i64>().unwrap(), name.as_str().unwrap()))
         .collect();
+    let mut wrong = Vec::new();
     for row in table["rows"].as_array().unwrap() {
         // The Gateway gives no destination for the general one: nobody chooses it there.
         if row["chosen"] == table["general"] {
@@ -87,7 +88,10 @@ async fn what_a_person_types_in_an_app_goes_where_it_says() {
         let said =
             conversation_inputs::command_input(&app, 100, &format!("submit {request}")).await;
         let to = row["to"].as_str();
-        assert_eq!(said.is_ok(), to.is_some(), "{row}: {said:?}");
+        if said.is_ok() != to.is_some() {
+            wrong.push(format!("{row}: {said:?}"));
+            continue;
+        }
         // what one chooses is sent on there, and not before this is answered
         let sent = to.map(of).filter(|_| row["as"] == "words");
         for _ in 0..100 {
@@ -104,7 +108,10 @@ async fn what_a_person_types_in_an_app_goes_where_it_says() {
                 .into_iter()
                 .collect();
             let its: Vec<_> = has.iter().map(|(what, _)| what.as_str()).collect();
-            assert_eq!(its, want, "{row} in {id}: {has:?}");
+            if its != want {
+                wrong.push(format!("{row} in {id}: {has:?}"));
+            }
         }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

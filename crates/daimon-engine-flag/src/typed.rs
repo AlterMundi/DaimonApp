@@ -63,6 +63,14 @@ impl<'t> Typed<'t> {
     }
 }
 
+/// Whether the harness of a conversation would read these words as a command of
+/// its own. In the general conversation they are words like others; to another
+/// one they are not sent, also with a file, where they are no order of ours.
+#[must_use]
+pub fn for_a_harness(words: &str) -> bool {
+    words.trim_start().starts_with('/')
+}
+
 /// The control that a text is, if any, with nothing attached: `stop`
 /// (`/interrupt`, `/stop` or a stop phrase) or `resume`.
 #[must_use]
