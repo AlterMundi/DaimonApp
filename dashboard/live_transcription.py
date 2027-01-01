@@ -396,6 +396,7 @@ def install(app, config, provider, authorize, origins, *, configuration='streami
                     raise ValueError('Conversational analysis unavailable')
                 provider.input_id(meta['id'])
                 diagnostic['capture_id'] = meta['id']
+                diagnostic['stage'] = 'authorization'
                 session, check_actor, _actor = await bind_voice(socket, meta)
                 async def recheck():
                     await observe_failure('receiving_authorization', check_actor)
@@ -597,7 +598,7 @@ def install(app, config, provider, authorize, origins, *, configuration='streami
             if mode=='captions' and diagnostic.get('error_type'):
                 logging.getLogger(__name__).warning('voice_captions_closed %s',
                     json.dumps(diagnostic,sort_keys=True))
-            if (mode == 'prepared' and diagnostic['audio_bytes']
+            if (mode == 'prepared' and (diagnostic['audio_bytes'] or diagnostic.get('error_type'))
                     and not diagnostic['prepared_saved'] and not diagnostic.get('discarded')):
                 logging.getLogger(__name__).warning('voice_preparation_closed %s',
                     json.dumps(diagnostic, sort_keys=True))
