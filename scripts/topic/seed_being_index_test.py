@@ -50,7 +50,8 @@ def table(path, name):
 OLD = [('src/store.rs', 'sessions'), ('src/store.rs', 'turns'), ('src/store/interaction.rs', 'interaction_native_messages'),
        ('src/store/topic_publications.rs', 'topic_publications'), ('src/store/session_requests.rs', 'interaction_session_authors'),
        ('src/store/integrator_stream.rs', 'integrator_stream'), ('src/store/interaction.rs', 'interaction_sources'), ('src/store/interaction.rs', 'interaction_instructions'),
-       ('src/store/session_archive.rs', 'session_archive')]
+       ('src/store/session_archive.rs', 'session_archive'),
+       ('src/store/topic_publications.rs', 'topic_publication_parts'), ('src/store/routing.rs', 'interaction_delivery_parts')]
 CORE = [('crates/daimon-core/src/store.rs', name) for name in ('docs', 'outbox', 'meta', 'files')]
 
 
@@ -476,6 +477,52 @@ class Sown(unittest.TestCase):
         before = self.all()
         self.run_()
         self.assertEqual(self.all(), before)
+
+    def test_what_was_sent_in_parts_is_counted_against_its_publication_and_as_it_is_read(self):
+        sent = {1: ('one two', ['one', ' two']), 2: ('Handoff from #A: b\n\ndo this', ['Encargo de #A: b: do', ' this']), 3: ('Handoff from #A\n\ndo this', ['Request from #A: do', ' this']),
+                4: ('Handoff from #A\n\ndo this', ['Encargo de #B: do', ' this']), 5: ('one two', ['one', 'two']), 6: ('of one', ['another'])}
+        for id, (body, parts) in sent.items():
+            self.insert('topic_publications', **{**self.needs('topic_publications'), 'id': id, 'local_turn': 1, 'session_id': 1, 'human_id': ME, 'kind': 'k', 'source': str(id), 'body': body})
+            for n, text in enumerate(parts):
+                self.insert('topic_publication_parts', publication=id, part=n, body=text, phase='sent')
+        for n, text in enumerate(('a', 'b')):
+            self.insert('interaction_delivery_parts', delivery_id='x-1', part=n, text=text)
+        for id, text, parts in (('d-pub1-0', 'one', 2), ('d-pub1-1', ' two', 2), ('d-pub2-0', 'Encargo de #A: b: do', 1), ('d-pub2-1', ' this', 1), ('d-pub3-1', ' this', 2), ('d-int-x-1-0', 'a', 2),
+                                ('d-int-x-1-1', 'b', 2), ('d-pub6-0', 'another', 1)):
+            self.doc(id, text, parts=parts)
+        self.row('status', 'turns', '1:completed')
+        said = self.run_(action='plan')
+        self.assertEqual(said['parts'], {'sent in parts': 5, 'their publication': 1, 'but for the heading': 2, 'neither': 2,
+                                         'in the cores': {'as sent': 2, 'otherwise': 2}}, 'one that does not say its parts is read cut, and so is one with no first')
+        self.assertNotIn('do this', json.dumps(said))
+
+    def elsewhere(self, module):
+        """A row that names the core of a conversation that has none, where the documents of its own have that name too."""
+        batch = {'schema': 'daimon.heartbeat-batch/v1', 'offers': [{'key': 'matrix-inbox:m1'}]}
+        self.doc('o-e0000000001', f'Heading\n\n{json.dumps(batch, indent=1)}\n', 5, author={'kind': 'module', 'name': 'heartbeat messages'})
+        self.row('original', 'core_originals', f'{ME}/{TEXT}/matrix:m1', 'hi', role='peer')
+        self.row('reply', 'turns', '1', 'words')
+        said = self.run_(module, action='plan')
+        self.assertEqual((said['total']['no store'], said['no store']), (0, {}))
+        said = self.run_(module)
+        self.assertEqual((said['total']['no store'], said['total']['waits'], said['texts']), (0, 1, {TOPIC: [1, 'written']}))
+        self.assertEqual(self.sown('core'), {12: TOPIC})
+
+    def test_no_row_names_a_store_that_is_not_there(self):
+        self.elsewhere(program())
+        # One that somebody else wrote is counted and stays.
+        with self.db(self.index) as db:
+            db.execute("INSERT INTO stream(seq, kind, source, key, at, shown, core, doc, id, links) VALUES(50, 'reply', 'x', 'k', '', ?, ?, 'delivery', 'd-1', '{}')", (TEXT, TEXT))
+        for action in ('plan', 'apply'):
+            self.assertEqual(self.run_(action=action)['no store'], {'x reply': 1})
+        self.assertEqual(self.sown('core')[50], TEXT)
+        self.core(TOPIC).rename(self.at / 'away')
+        said = self.run_(action='plan')
+        self.assertEqual(said['no store'], {'x reply': 1, 'turns reply': 1}, 'also where the store that it had is gone')
+
+    def test_a_row_that_names_another_core_would_name_a_store_that_is_not_there(self):
+        with self.assertRaises(AssertionError):
+            self.elsewhere(program(('if core != key:', 'if False:')))
 
     def test_what_the_person_put_away_stays_so_unless_they_said_something_later(self):
         for n, key in enumerate((TOPIC, OTHER, TEXT), 1):

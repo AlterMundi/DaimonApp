@@ -13,7 +13,8 @@ row that is there is never changed; one that says something else is counted (`di
 Where the words of a row are, the first of these that holds. ONE FACT, ONE DOCUMENT: two rows have the same one only where a key of the old store says that
 they are the same fact, and nothing goes by likeness:
   key     `topic_publications` N is d-pubN-P, `general_deliveries` K is o-general-K, a native message is the publication whose source names it, and what a
-          core wrote has its id there: of a batch of mail, the batch and which message of it. What went out in parts is named by its first
+          core wrote has its id there: of a batch of mail, the batch and which message of it. What went out in parts is named by its first, and who reads
+          it joins the others (crates/daimon-reception/src/cores.rs)
           A message that came by Telegram, by the app or from a session is the original of its update, of its id there or of its instruction
   routed  the app's message that went on to another conversation: the original in THAT core, which has a row of its own too
   copy    an answer of another core that the old engine showed: that delivery, in THAT core, which has a row of its own too
@@ -26,6 +27,10 @@ they are the same fact, and nothing goes by likeness:
 What is not in the index is kept as text (`texts`), a file of `history-as-text/` beside STORE for each conversation: the rows of one with no core, those of a
 session that is not there any more, what came to no conversation and no core has by its key, and what could not be placed. The first line says which it is,
 its title and how many rows; each other line is a row, in the order of their numbers. Each file is written whole or not at all, and read again.
+
+`no store` counts the rows of the index whose words are in a conversation with no core on this host, which nobody could read: this never writes one.
+`parts` counts what the old engine sent in parts, by the old store: how many are their publication once joined, how many but for the heading that the
+Topic shows in another way, and how many are neither; and of those that the cores have, how many are read there `as sent`.
 
 What the person put away goes to the store of the entries (`daimon-engine-flag put-away`, where the latest that they said stands), and what is known of a
 conversation that does not run to the index (`daimon-stream knows`). One that runs tells its own, and none that is there is told again.
@@ -60,6 +65,7 @@ UNKNOWN = 'author unknown (the old engine recorded none)'
 SPOKEN = ('conversation_inputs', 'interaction_voice_inputs')  # their statuses with words have those of a person
 LATER, NOWHERE = 'of a core that does not have it yet', 'routed to where there is no core'
 NATIVE = 'interaction_native_messages'
+LABELS = 'Encargo de', 'Request from'  # encargo_text of src/app/topic_publications.rs
 EXCHANGES = 'portable_general_exchange', 'portable_topic_exchange', 'portable_entry_exchange'  # the publications that are the answer of their turn
 CHUNK = 1000  # rows of the index in one transaction: the entries write it too
 OVER_MATRIX = re.compile(r'[^/]*/[^/]*/matrix:(.+)')  # the obligation of what was sent; of a message that came, its id
@@ -157,6 +163,7 @@ class Seed:
     def __init__(self, store, state, programs=None):
         self.store, self.index, self.cores, self.troubles = store, store.with_name(FILE), {}, []
         self.texts, self.programs, self.asleep = store.with_name(TEXTS), programs, {}
+        self.planned, self.sent = [], collections.Counter({'as sent': 0, 'otherwise': 0})
         people, flags = set(), set()
         for path in sorted(state.glob('daimon-*/entry.json')):
             entry = json.loads(path.read_text())
@@ -227,6 +234,13 @@ class Seed:
                     self.routes[name] += [(self.sessions.get(session), id, instruction)] if instruction else []
             self.authors = dict(db.execute('SELECT input_id, doc FROM interaction_session_authors'))
             self.peers = {key for key, in db.execute("SELECT source_key FROM integrator_stream WHERE kind = 'original' AND json_extract(doc, '$.role') = 'peer'")}
+            # What went out in parts, by the name that it has in a core; and, of a publication, its words before that.
+            self.parts = collections.defaultdict(list)
+            for id, text in db.execute('SELECT publication, body FROM topic_publication_parts ORDER BY publication, part'):
+                self.parts[f'd-pub{id}'].append(text)
+            self.published = {name: body for id, body in db.execute('SELECT id, body FROM topic_publications') if len(self.parts.get(name := f'd-pub{id}', ())) > 1}
+            for id, text in db.execute('SELECT delivery_id, text FROM interaction_delivery_parts ORDER BY delivery_id, part'):
+                self.parts[f'd-int-{id}'].append(text)
             self.held = dict(db.execute('SELECT session_id, count(*) FROM integrator_stream WHERE human_id = ? GROUP BY 1', (self.person,)))
 
     def rows(self, key):
@@ -248,8 +262,10 @@ class Seed:
             _, core, local = row.key.split('/', 2)
             if row.kind == 'status':
                 return 'no words', None
+            if core != key:
+                return 'lost', None  # the ids of a core are its own: here they would name something else, or a store that is not there
             if over_matrix(row):
-                return whole(moved_id(row), 'over Matrix') or (('to move', Place(key, 'delivery', moved_id(row))) if core == key and row.text.strip() else ('lost', None))
+                return whole(moved_id(row), 'over Matrix') or (('to move', Place(key, 'delivery', moved_id(row))) if row.text.strip() else ('lost', None))
             if local.startswith('matrix:') and local not in docs.all:
                 message = local.removeprefix('matrix:')
                 return ('key', Place(core, 'original', docs.batch[message], message)) if message in docs.batch else ('lost', None)
@@ -311,6 +327,24 @@ class Seed:
             if said is not None and found[row][1]:
                 said.setdefault(words, found[row][1])
         return found
+
+    def as_sent(self, docs):
+        """Of what this core has in parts, how many are as they were sent when they are joined as their reader does: from the first, as many as it says."""
+        ends = collections.Counter()
+        for name, ids in docs.of.items():
+            if docs.all[ids[0]][0] == 'delivery' and name in self.parts and len(self.parts[name]) > 1:
+                first = docs.all.get(f'{name}-0', (None, {}))[1]
+                there = [docs.all.get(f'{name}-{n}', (None, {}))[1].get('text') for n in range(first.get('parts', 1))]
+                ends['as sent' if there == self.parts[name] else 'otherwise'] += 1
+        return ends
+
+    def joined(self):
+        ends = collections.Counter({'sent in parts': len(self.published), 'their publication': 0, 'but for the heading': 0, 'neither': 0})
+        for name, body in self.published.items():
+            whole, (heading, _, rest) = ''.join(self.parts[name]), body.partition('\n\n')
+            caller = heading.removeprefix('Handoff from #')
+            ends['their publication' if whole == body else 'but for the heading' if caller != heading and whole in [f'{label} #{caller}: {rest}' for label in LABELS] else 'neither'] += 1
+        return ends
 
     # ---- what a core gets ------------------------------------------------
 
@@ -464,6 +498,21 @@ class Seed:
                                [(*place, r.seq, r.source, r.key, r.kind, r.at, key) for r, place in rows[n:n + CHUNK] if place])
                 db.execute('COMMIT')
 
+    def no_store(self, planned):
+        """Of the rows that the index has and of those that would go in, {source and kind: how many} have their words where there is no store."""
+        stores, ends = {key: core for key, (*_, core) in self.cores.items()}, collections.Counter()
+        rows = {(seq, source, kind): core for source, kind, seq, core in planned}
+        if self.index.exists():
+            with reading(self.index) as db:
+                rows.update({(seq, source, kind): core for seq, source, kind, core in db.execute('SELECT seq, source, kind, core FROM stream WHERE core IS NOT NULL')})
+                if db.execute("SELECT 1 FROM sqlite_schema WHERE name = 'conversations'").fetchone():
+                    stores.update({id: pathlib.Path(store) for id, store in db.execute('SELECT id, store FROM conversations')})
+        there = {key for key, store in stores.items() if store.exists()}
+        for (_, source, kind), core in rows.items():
+            if core not in there:
+                ends[f'{source} {kind}'] += 1
+        return ends
+
     def differs(self, key, rows, docs):
         """How many rows have something else in their place in the index, by their number or by their key."""
         if not self.index.exists():
@@ -577,8 +626,10 @@ class Seed:
                     self.known.pop(key, None)
             if why:
                 self.troubles.append(f'{key}: not written, {why}')
+        self.sent.update(self.as_sent(docs))
         late = {id for _, id, _ in new} if why else ()
         sown = [(row, place) for row, (how, place) in found.items() if how not in ('lost', LATER, NOWHERE) and not (place and place.id in late)]
+        self.planned += [(row.source, row.kind, row.seq, place.core) for row, place in sown if place]
         if does:
             self.sow(key, sown)
             if later := sum(how == LATER for how, _ in found.values()):
@@ -604,8 +655,10 @@ class Seed:
                 sources[source].update(counts)
         conversations = self.tell(does)
         texts, in_a_core = self.as_text(lost, does)
+        no_store = self.no_store(self.planned)
         total = {what: sum(c.get(what, 0) for c in cores.values()) for what in ('rows', 'waits', 'moved', 'dated', 'asked', 'unlike', 'differs')}
-        return {'total': {**total, 'as text': sum(n for n, _ in texts.values()), 'of no conversation, in a core or with no words': in_a_core, 'put away': len(self.away)},
+        return {'total': {**total, 'as text': sum(n for n, _ in texts.values()), 'of no conversation, in a core or with no words': in_a_core, 'put away': len(self.away), 'no store': sum(no_store.values())},
+                'parts': {**self.joined(), 'in the cores': self.sent}, 'no store': no_store,
                 'sources': sources, 'cores': cores, 'conversations': conversations, 'texts': texts, 'troubles': self.troubles}
 
 
