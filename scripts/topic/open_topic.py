@@ -725,8 +725,6 @@ class Host:
             if not goal and time.time() - used >= self.conf['idle_days'] * DAY:
                 done = self.stop(name, at)
                 print(f'{name}: not used for {self.conf["idle_days"]} days: ' + ('stopped' if done.returncode == 0 else f'not stopped now. {done.stdout.strip()[-200:]}'))
-                if done.returncode == 6:  # no later tick stops it either
-                    self.troubles.append(f'{name} is not used and stays up: {done.stdout.strip()[-200:]}')
 
     def stop(self, name, at):
         with open(at / 'switch.lock', 'a') as lock:

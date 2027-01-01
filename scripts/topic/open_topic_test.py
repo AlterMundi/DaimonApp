@@ -595,14 +595,7 @@ class Case(unittest.TestCase):
         with mock.patch.object(host, 'waiting', return_value=[]), mock.patch.object(host, 'running', return_value=running), \
                 mock.patch.object(host, 'deploy', return_value=mock.Mock(returncode=0)) as deploy, contextlib.redirect_stdout(io.StringIO()):
             host.unused()
-            self.assertEqual([c.args[1] for c in deploy.call_args_list], ['t60', 't63'])
-            # One that is busy now is tried again. One that nobody can tell when it rests is told, or it would be up for ever in silence.
-            for name in ('t60', 't63'):
-                (self.at(name) / 'opening.json').write_text(json.dumps({**NEW(f'100:{name[1:]}', 'x'), 'state': 'served', 'opened': [long_ago]}))
-            host.troubles.clear()
-            deploy.side_effect = [mock.Mock(returncode=3, stdout='not closed: it is not idle'), mock.Mock(returncode=6, stdout="no rule for the harness 'x'")]
-            host.unused()
-            self.assertEqual([t for t in host.troubles if 't64' not in t], ["t63 is not used and stays up: no rule for the harness 'x'"])
+        self.assertEqual([c.args[1] for c in deploy.call_args_list], ['t60', 't63'])
 
     def test_one_opens_while_the_machine_has_room_for_it(self):
         """As many as fit: each has the same amount kept for it (topic_gb), and one that uses more takes nothing from the others."""

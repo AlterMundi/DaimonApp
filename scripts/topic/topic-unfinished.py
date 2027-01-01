@@ -8,14 +8,9 @@ codex:  the same rule on the session's rollout and on every rollout its app-serv
 antigravity: the session's adapter (over the SDK runtime) has no turn at work, says that nothing goes on after one (a
         subagent, a task: `works` of its health file, null at rest), and no trajectory in its store, the session's or
         a subagent's, was written for 120 s. A command of either is a process, seen by deploy-topic.sh.
-muse:   its adapter has no turn at work, and in every log that the Muse below it holds open (the session it runs, a subagent's) each run and each task
-        that began has its end, each result left for a later turn was told in one, and nothing was written for 120 s. That is what Muse itself calls
-        quiescent, which only its adapter can ask it. A command or a subagent in the background is a task with no end; those of a process that ended,
-        ended with it. A schedule is not counted: it is in a store of its own, and nothing of it runs until its hour.
 reference: it answers inside its core turn and starts nothing by itself: 0.
 A session whose core never ran a turn has no transcript yet, and nothing to finish: 0, told by the core's own store.
-Missing evidence (no session, no transcript, no app-server, an unreadable file) prints 99: busy.
-Another harness too, and exits 6: it would be busy for ever, and who asked has to say so.
+Missing evidence (no session, no transcript, no app-server, an unreadable file, another harness) prints 99: busy.
 """
 import glob, json, os, re, sqlite3, subprocess, sys, time
 HOME = os.path.expanduser('~')
@@ -100,8 +95,7 @@ def codex(session, main):
     return count
 
 
-def adapter_state(main, program, name):
-    """The state directory of the one adapter below the entry, and its command line in pairs."""
+def antigravity(session, main):
     if main <= 0 or not os.path.exists(f'/proc/{main}'):
         raise LookupError('the unit has no process')
     commands = []
@@ -110,17 +104,13 @@ def adapter_state(main, program, name):
             commands.append(open(f'/proc/{pid}/cmdline').read().split('\0'))
         except FileNotFoundError:
             continue
-    adapter = [c for c in commands if os.path.basename(c[0]) == program and '--state-dir' in c]
+    adapter = [c for c in commands if os.path.basename(c[0]) == 'daimon-agy-sdk-adapter' and '--state-dir' in c]
     if len(adapter) != 1:
-        raise LookupError(f'{len(adapter)} adapters of {name} under the unit')
+        raise LookupError(f'{len(adapter)} adapters of Antigravity under the unit')
     given = list(zip(adapter[0], adapter[0][1:]))  # the last of each counts, as the adapter reads them
-    return [v for a, v in given if a == '--state-dir'][-1], given
-
-
-def antigravity(session, main):
-    state, given = adapter_state(main, 'daimon-agy-sdk-adapter', 'Antigravity')
+    state = [v for a, v in given if a == '--state-dir'][-1]
     root = ([v[12:] for a, v in given if a == '--option' and v.startswith('storage-dir=')] or [''])[-1] or f'{state}/agy-sdk'
-    count = json.load(open(f'{state}/adapter-{session}.json'))['busy'] is not None
+    count = json.load(open(f'{state}/adapter-{session}.json')).get('busy') is not None
     say('BUSY' if count else 'done', 'the turn of the adapter')
     # A subagent that thinks writes nothing for minutes. An adapter of before has no `works`: its turn stays open instead.
     works = json.load(open(f'{state}/agy-sdk-health.json')).get('works')
@@ -138,85 +128,20 @@ def antigravity(session, main):
     return int(count)
 
 
-def muse_records(path):
-    """What Muse wrote, in order. A line is one of three: a record, a transaction that holds its records as nested texts, or the mark of a piece of a
-    tool's output that it did not keep. Any other may be work that goes on, and so may a record with a part of another shape: it raises, never left out."""
-    def read(value, shape):
-        if not isinstance(value, shape) or not value:
-            raise ValueError('a log of Muse of another shape')
-        return value
-    for line in open(path, encoding='utf-8'):
-        entry = read(json.loads(line), dict)
-        form, = entry.keys() & {'payload_type', 'children', 'omitted_record'}
-        if form == 'omitted_record':
-            if entry[form]['omission_class'] != 'task_tool_delta_v1':
-                raise ValueError('Muse left out a record that may matter')
-            continue
-        for record in [entry] if form == 'payload_type' else [json.loads(c['record_json']) for c in read(entry[form], list)]:
-            kind, payload, event = read(record['payload_type'], str), read(record['payload'], dict), None
-            if kind == 'runtime.session.task' or kind == 'runtime.session' and read(payload['kind'], str) in ('run', 'task'):
-                event = read(payload['event'], dict)
-                read(event['kind'], str)
-            yield kind, payload, event
-
-
-def muse(session, main):
-    state, _ = adapter_state(main, 'daimon-acp-adapter', 'Muse')
-    count = json.load(open(f'{state}/adapter-{session}.json'))['busy'] is not None
-    say('BUSY' if count else 'done', 'the turn of the adapter')
-    try:  # the session that goes on from the one the core knows
-        runs = json.load(open(f'{state}/muse-session-{session}.json'))['session']
-    except FileNotFoundError:
-        runs = session
-    held = set()
-    for pid in tree(main):
-        try:
-            links = [os.readlink(f'/proc/{pid}/fd/{fd}') for fd in os.listdir(f'/proc/{pid}/fd')]
-        except FileNotFoundError:
-            if os.path.exists(f'/proc/{pid}'):
-                raise  # it closed one meanwhile: it works
-            continue
-        held.update(p for p in links if re.search(r'/sessions/.*/session\.jsonl$', p))
-    if not any(os.path.basename(os.path.dirname(p)) == runs for p in held):
-        raise LookupError('no Muse holds the log of the session')
-    for path in sorted(held):
-        age, begun, going, untold = time.time() - os.path.getmtime(path), False, set(), []
-        for kind, payload, event in muse_records(path):
-            if kind == 'session.started':  # by a process: what ran in the one before ended with it, and what it had to tell is kept
-                begun, going = True, set()
-            if event is None:
-                continue
-            what = event['kind']
-            if kind == 'runtime.session.task' or payload['kind'] == 'task':
-                if what in ('proposed', 'started'):
-                    going.add(('task', event['task_id']))
-                elif what in ('completed', 'failed', 'cancelled', 'rejected'):
-                    going.discard(('task', event['task_id']))
-            elif what == 'started':
-                going.add(('run', payload['run_id']))
-            elif what == 'terminal':
-                going.discard(('run', payload['run_id']))
-            elif what == 'inbox_item_queued':
-                untold.append(event['source'])
-            elif what == 'inbox_item_drained' and event['delivery_snapshot']['source'] in untold:
-                untold.remove(event['delivery_snapshot']['source'])
-        if not begun:
-            raise LookupError('a log of Muse that does not say when it began')
-        say('BUSY' if age < 120 or going or untold else 'done', os.path.basename(os.path.dirname(path)), int(age), *sorted(going), f'{len(untold)} not told')
-        count += len(going) + len(untold) or age < 120
-    return int(count)
-
-
-RULES = {'claude': claude, 'codex': codex, 'antigravity': antigravity, 'muse': muse, 'reference': lambda session, main: 0}
 try:
     harness, session, main = sys.argv[1:4]
-    if harness not in RULES:
-        say(f'no rule for the harness {harness!r}')
-        print(99)
-        sys.exit(6)
     if not re.fullmatch(r'[0-9A-Za-z-]{8,}', session):
         raise LookupError('no session id')
-    print(RULES[harness](session, int(main or 0)))
+    if harness == 'claude':
+        print(claude(session, int(main or 0)))
+    elif harness == 'codex':
+        print(codex(session, int(main or 0)))
+    elif harness == 'antigravity':
+        print(antigravity(session, int(main or 0)))
+    elif harness == 'reference':
+        print(0)
+    else:
+        raise LookupError(f'no rule for the harness {harness!r}')
 except Exception as error:  # what cannot be read counts as busy
     say('no evidence:', error)
     print(99)

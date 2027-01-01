@@ -4,8 +4,7 @@
 #                             If it does not come back open, it is stopped and its units are removed; its state stays. If it took work meanwhile
 #                             that would be cut, it is left as it is (exit 3). open_topic.py stages it, and calls this. One whose entry runs already
 #                             (an opening that was cut) is only checked
-# deploy-topic.sh --close N   stop Topic N and keep it from starting with the host, if it is idle now (exit 3 if not). Its state and units stay.
-#                             Exit 6: nobody can tell when its harness is at rest (topic-unfinished.py has no rule for it), so it never closes by itself
+# deploy-topic.sh --close N   stop Topic N and keep it from starting with the host, if it is idle now (exit 3 if not). Its state and units stay
 # deploy-topic.sh --halt N    stop Topic N, whatever became of its opening, unless something is in its hands that would be cut (exit 3): for who takes it
 #                             back. What waits in its queue does not hold it, nor what cannot be asked to one that does not serve
 # deploy-topic.sh --again N   settle what a stop that did not end well still owes (STATE/stopping), and nothing else. By open_topic.py
@@ -133,7 +132,7 @@ CONV=$(python3 -I -c "import json;print(json.load(open('$CONF'))['conversation']
 obs() { curl -s --max-time 5 http://127.0.0.1:$P/v1/observe; }
 turns_busy() { obs | python3 -c "import json,sys;d=json.load(sys.stdin);print(sum(1 for t in d['turns'] if t.get('state')!='finished')+sum(1 for x in d['deliveries'] if x['state'].get('state') not in ('published','uncertain','resolved')))" 2>/dev/null || echo 99; }
 # Processes the entry tracks (/v1/health processes), except the harness itself (codex app-server, the Claude
-# bridge supervisor, the relay of Antigravity, the supervisor that an adapter runs Muse under), which stays up while the Topic is idle. An unreadable record counts as busy.
+# bridge supervisor, the relay of Antigravity), which stays up while the Topic is idle. An unreadable record counts as busy.
 procs_busy() { curl -s --max-time 5 http://127.0.0.1:$P/v1/health | python3 -I -c "
 import json,sys
 n=0
@@ -141,7 +140,7 @@ for p in json.load(sys.stdin)['processes'] or []:
     try: c=open('/proc/%d/cmdline'%p['pid']).read().replace('\0',' ')
     except FileNotFoundError: continue
     except Exception: n+=1; continue
-    n+=not (c.startswith('/proc/self/exe --supervise ') or ' app-server' in c or 'agent-sdk-bridge.mjs' in c or 'daimon-agy-sdk-adapter --relay ' in c)
+    n+=not (' app-server' in c or 'agent-sdk-bridge.mjs' in c or 'daimon-agy-sdk-adapter --relay ' in c)
 print(n)" 2>/dev/null || echo 99; }
 # The session's own turn and its subagents have no process of their own: the harness's transcripts tell.
 unfinished() {
@@ -270,10 +269,7 @@ quiet_stop() {
 if [ -n "$CLOSE" ]; then
   # What it keeps unsent (after a Stop, say) is no work of now, but it is not stopped with it: it would be started again at once, each time.
   [ "$(owed)" = 0 ] || { log "not closed: it has something that it did not finish"; exit 3; }
-  { [ "$(busy)" = 0 ] && sleep 3 && [ "$(busy)" = 0 ]; } || {
-    who=$(session) && { python3 -I "${DAIMON_TOPIC_UNFINISHED:-$HERE/topic-unfinished.py}" $who "$(main_pid)" >/dev/null; [ $? = 6 ]; } &&
-      { log "not closed: topic-unfinished.py has no rule for the harness '${who% *}', so it is up until someone stops it"; exit 6; }
-    log "not closed: it is not idle"; exit 3; }
+  { [ "$(busy)" = 0 ] && sleep 3 && [ "$(busy)" = 0 ]; } || { log "not closed: it is not idle"; exit 3; }
   quiet_stop at_rest 1; code=$?
   [ $code = 3 ] && { log "not closed: something came meanwhile, and goes on"; exit 3; }
   [ $code = 5 ] && unknown "what closes it does not end, or left something"
