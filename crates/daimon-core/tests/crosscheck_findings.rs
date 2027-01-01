@@ -12,7 +12,7 @@ use daimon_core::contract::{
     AdapterEvent, ControllerOp, ControllerRefusal, ControllerReply, Request,
 };
 use daimon_core::engine::ConversationBundle;
-use daimon_core::engine::{DORMANT_HOLD, HANDOVER_HOLD, Incoming, WriterYield};
+use daimon_core::engine::{HANDOVER_HOLD, Incoming, WriterYield};
 use daimon_core::ids::{ConsultationId, HumanId, OriginalId, RequestId, SessionId};
 use daimon_core::model::{
     Audience, Author, ConsultScope, ConsultationState, DeliveryKind, DeliveryState, InputKind,
@@ -196,65 +196,6 @@ fn a_failed_release_keeps_the_writer_evidence_and_the_retry_reclaims_the_writer(
     }
 }
 
-/// Item 1: a retirement whose commit fails leaves the handover exactly as
-/// it was (held, not dormant, the writer evidence kept), so the handover
-/// can still be aborted and the conversation comes back here.
-#[test]
-fn a_failed_retirement_leaves_the_handover_as_it_was() {
-    for pass in [0, 1, 2] {
-        let mut cap = caps();
-        cap.external_writer = true;
-        let mut a = Sim::with(spaced("a"), Store::memory().unwrap(), cap);
-        let sid = a.conversation("t", "alpha");
-        let t = a.t();
-        a.core.hold_for_handover(t, &c("t"), "handover h1").unwrap();
-        a.advance(5);
-        let t = a.t();
-        a.core.yield_writer(t, &c("t"), "h1").unwrap();
-        a.drain();
-        a.event(
-            &sid,
-            AdapterEvent::WriterYielded {
-                handover: Some("h1".into()),
-                evidence: Some("console: none attached".into()),
-            },
-        );
-        let t = a.t();
-        let evidence = a.core.end_writer(t, &c("t")).unwrap();
-        a.drain();
-        let owners = |a: &Sim| -> Vec<String> {
-            a.core
-                .holds_of(&c("t"))
-                .into_iter()
-                .map(|h| h.owner)
-                .collect()
-        };
-        a.core.inject_commit_failures_after(pass, 1);
-        let t = a.t();
-        if a.core.retire_conversation(t, &c("t"), "moved").is_ok() {
-            assert_eq!(owners(&a), vec![DORMANT_HOLD.to_string()], "pass {pass}");
-            continue;
-        }
-        a.drain();
-        assert_eq!(
-            owners(&a),
-            vec![HANDOVER_HOLD.to_string()],
-            "pass {pass}: a failed retirement changed the holds"
-        );
-        assert_eq!(
-            a.core.writer_yield(&c("t")).unwrap(),
-            Some(evidence.clone()),
-            "pass {pass}: a failed retirement lost the writer evidence"
-        );
-        // Aborted: the conversation stays here and runs again.
-        let t = a.t();
-        a.core.release_handover(t, &c("t")).unwrap();
-        a.drain();
-        assert!(owners(&a).is_empty(), "pass {pass}: {:?}", owners(&a));
-        assert!(a.started.iter().any(|(s, _)| s == &sid), "pass {pass}");
-    }
-}
-
 /// Alpha (`c1`) consults Beta (`c2`) from a turn for the human original
 /// `ask`. Returns Alpha's session, Beta's session, the human original and
 /// the consultation.
@@ -373,8 +314,6 @@ fn a_newer_answer_of_the_consulted_side_moves_the_consultation_forward() {
     let mut b = Sim::with(spaced("b"), Store::memory().unwrap(), caps());
     let t = b.t();
     b.core.import_conversation(t, &out).unwrap();
-    let t = a.t();
-    a.core.retire_conversation(t, &c("c2"), "moved").unwrap();
     a.drain();
     let t = b.t();
     b.core.activate_conversation(t, &c("c2"), "test").unwrap();
@@ -429,13 +368,11 @@ fn an_older_requester_bundle_keeps_the_answer_given_here_and_it_arrives_once_aft
     let mut b = Sim::with(spaced("b"), Store::memory().unwrap(), caps());
     let t = b.t();
     b.core.import_conversation(t, &out).unwrap();
-    let t = a.t();
-    a.core.retire_conversation(t, &c("c1"), "moved").unwrap();
     let t = b.t();
     b.core.activate_conversation(t, &c("c1"), "test").unwrap();
     b.drain();
     // Beta answers here while Alpha is away: the return waits in Alpha's
-    // dormant copy.
+    // held copy.
     let t = a.t();
     a.core.release_handover(t, &c("c2")).unwrap();
     a.drain();
@@ -492,8 +429,6 @@ fn an_imported_requester_stop_survives_when_the_answer_here_is_ahead() {
     let mut b = Sim::with(spaced("b"), Store::memory().unwrap(), caps());
     let t = b.t();
     b.core.import_conversation(t, &out).unwrap();
-    let t = a.t();
-    a.core.retire_conversation(t, &c("c1"), "moved").unwrap();
     let t = b.t();
     b.core.activate_conversation(t, &c("c1"), "test").unwrap();
     b.drain();
@@ -706,8 +641,6 @@ fn answered_across_engines(
     let mut b = Sim::with(spaced("b"), Store::memory().unwrap(), caps());
     let t = b.t();
     b.core.import_conversation(t, &out).unwrap();
-    let t = a.t();
-    a.core.retire_conversation(t, &c("c2"), "moved").unwrap();
     let t = b.t();
     b.core.activate_conversation(t, &c("c2"), "test").unwrap();
     b.drain();
@@ -802,7 +735,7 @@ fn a_different_answer_received_across_engines_is_a_conflict() {
         .into_iter()
         .map(|h| h.owner)
         .collect();
-    assert_eq!(holds, vec![DORMANT_HOLD.to_string()]);
+    assert_eq!(holds, vec![HANDOVER_HOLD.to_string()]);
     assert_eq!(returns(&a), 1);
 }
 

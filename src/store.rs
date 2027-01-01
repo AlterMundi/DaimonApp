@@ -25,7 +25,7 @@ pub use conversation_requests::ConversationRequest;
 mod coordination_graph;
 pub(crate) use coordination_graph::OPERATION as COORDINATION_GRAPH;
 mod creation;
-pub(crate) use creation::{TelegramUpdateAdmission, interaction_profile_on};
+pub(crate) use creation::TelegramUpdateAdmission;
 mod dialogue;
 pub(crate) use dialogue::EntryExecution;
 mod goal_alerts;
@@ -85,7 +85,6 @@ pub(crate) use live_context::{
 };
 pub use live_tasks::LiveTaskActor;
 mod matrix;
-mod merging;
 mod new_core;
 pub(crate) use matrix::foreground::{
     ClaudeContinuation, WeCommission, WeOriginal, WePhase, WeSelection, valid_claude_scope,
@@ -114,12 +113,10 @@ pub(crate) use routed_portable::{ConsoleTerminalReceipt, ConsoleUnansweredReceip
 pub(crate) use routed_portable::{ResidentControllerClaim, ResidentRecovery};
 mod routing;
 mod session_requests;
-mod team_board;
 pub(crate) use session_requests::acknowledgements::ClarificationReceipt;
 pub(crate) use session_requests::{
     CrossReturn, MAX_CONTINUATION_BYTES, MAX_LOCAL_SESSION_DEPENDENCIES, MovedRequest,
-    NewEngineStanding, NewEngineState, SessionDependencyLimit, SessionRequest,
-    cross_instruction_on, cross_return_on, open_requests_on, reconcile_requests_on,
+    NewEngineStanding, NewEngineState, SessionDependencyLimit, SessionRequest, open_requests_on,
 };
 mod workflows;
 pub(crate) use workflows::{
@@ -169,8 +166,8 @@ fn record_turn_started_on(
 
 fn claude_renewal_cutoff_on(conn: &Connection, local: i64) -> Result<i64> {
     // A staged migration continuity seed (pending or consumed) also renews
-    // the native session (not the history an R3 import prepared: that is
-    // context for the same session, M5 review r3): a topic moved to a new Claude worker, for example
+    // the native session (not one of origin `engine_history`, which an earlier
+    // release left as context for the same session): a topic moved to a new Claude worker, for example
     // from the SDK worker to a Code Mode console, starts a fresh native
     // session that carries the seed instead of resuming one that existed
     // when the seed was staged. A withdrawn seed fences nothing.
@@ -367,17 +364,14 @@ mod continuity_seed;
 mod general_quota;
 mod lean_resume;
 mod native_recovery;
-mod nexus;
 mod observer;
 mod observer_cards;
 mod project_checkpoint;
 pub(crate) mod provider_quota;
 mod retired_fallback;
+mod retired_tables;
 mod workspace_migration;
-pub(crate) use continuity_seed::{
-    CONTINUITY_SEED_MAX, ContinuitySeed, ENGINE_HISTORY_HEADER, ENGINE_HISTORY_ORIGIN,
-    staged_continuity_seed_on, validate_seed,
-};
+pub(crate) use continuity_seed::{ContinuitySeed, staged_continuity_seed_on};
 pub(crate) use general_quota::{GeneralQuotaRefusal, QUOTA_KIND};
 #[cfg(test)]
 pub(crate) use project_checkpoint::continuity_fixture as checkpoint_fixture;
@@ -485,13 +479,9 @@ pub(crate) fn link_flag_return_on(conn: &Connection, dedup: &str, turn: i64) -> 
     Ok(())
 }
 
-/// Core M5 (C3 on the way back, M5 reviews r1 and r2): the history an R3
-/// import prepared for a topic's session (the turns the other engine served),
-/// keyed by the handover. Given as context to each native input of the session
-/// until the turn it was attached to completes (`carried_turn`, then `consumed`).
-/// A handover whose history resolved elsewhere keeps the link (M5 review r4):
-/// `seed` (the Claude continuity seed it resolved to) or `link` (the earlier
-/// handover's row with the same content), the target in `seed`.
+/// The history the way back from the new core once prepared for a topic's
+/// session. Nothing writes it any more; an older store keeps its rows, and a
+/// bundle that carries them is restored whole.
 pub(crate) const ENGINE_FLAG_HISTORY: &str = "CREATE TABLE IF NOT EXISTS engine_flag_history(
     handover TEXT NOT NULL, session_id INTEGER NOT NULL, chat_id INTEGER NOT NULL, thread_id INTEGER NOT NULL,
     text TEXT NOT NULL, turns TEXT NOT NULL, state TEXT NOT NULL, carried_turn INTEGER, consumed_turn INTEGER,
@@ -729,12 +719,10 @@ impl Store {
         store.init_interaction_creation()?;
         store.init_routing()?;
         store.init_session_requests()?;
-        store.init_team_board()?;
+        store.init_retired_tables()?;
         store.init_workflows()?;
         store.init_workflow_returns()?;
         store.init_delivery_audiences()?;
-        store.init_nexus()?;
-        store.init_merging()?;
         store.init_stopping()?;
         store.init_conversation_inputs()?;
         store.init_general_deliveries()?;
@@ -1210,36 +1198,6 @@ impl Store {
         Ok(())
     }
 
-    /// Core M4: an instruction R3 hands back to this engine, proven never
-    /// sent to the other engine's harness: queued again if a restart retained
-    /// it meanwhile. True when it waits to be dispatched here.
-    /// An instruction R3 hands back: its own id, or `cross:<event>` for the
-    /// return of a cross-session event R3 imported (review r9).
-    pub fn engine_flag_instruction_id(&self, carried: &str) -> Result<String> {
-        let Some(event) = carried.strip_prefix("cross:") else {
-            return Ok(carried.into());
-        };
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        Ok(cross_instruction_on(&conn, event)?.map_or_else(|| carried.into(), |i| i.id))
-    }
-
-    pub fn engine_flag_instruction_requeue(&self, instruction: &str) -> Result<bool> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        conn.execute(
-            "UPDATE interaction_instructions SET phase='queued', doc=json_set(doc,'$.phase','queued')
-             WHERE id=?1 AND phase='retained_unsent'",
-            params![instruction],
-        )?;
-        Ok(conn
-            .query_row(
-                "SELECT phase FROM interaction_instructions WHERE id=?1",
-                params![instruction],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?
-            .is_some_and(|p| p == "queued"))
-    }
-
     /// The human of an instruction of this store.
     pub fn engine_flag_instruction_human(&self, instruction: &str) -> Result<Option<i64>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
@@ -1253,7 +1211,7 @@ impl Store {
     }
 
     /// Core M4: a return from outside this engine (journaled for it while
-    /// another engine owned the conversation, or carried back by R3) becomes
+    /// another engine owned the conversation) becomes
     /// this engine's own retained return. Keyed by its dedup: retained once.
     pub fn engine_flag_return_retain(
         &self,
@@ -1269,32 +1227,6 @@ impl Store {
              VALUES(?1,?2,?3,?4,?5,'retained',?6)",
             params![dedup, key.chat_id, key.thread_id, human, text, now_string()],
         )? == 1)
-    }
-
-    /// Core M5 (C3): the history blocks an R3 import prepared for this
-    /// topic that no completed turn has carried yet, to give as this turn's
-    /// native context; bound to the turn (consumed when that turn completes;
-    /// a turn that fails or never reaches the harness leaves them for the
-    /// next one, M5 review r3).
-    pub fn engine_flag_history_attach(&self, key: SessionKey, turn: i64) -> Result<Option<String>> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        conn.execute_batch(ENGINE_FLAG_HISTORY)?;
-        let blocks: Vec<String> = conn
-            .prepare(
-                "SELECT text FROM engine_flag_history WHERE chat_id=?1 AND thread_id=?2 AND state='pending'
-                 ORDER BY rowid",
-            )?
-            .query_map(params![key.chat_id, key.thread_id], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        if blocks.is_empty() {
-            return Ok(None);
-        }
-        conn.execute(
-            "UPDATE engine_flag_history SET carried_turn=?3, updated_at=?4
-             WHERE chat_id=?1 AND thread_id=?2 AND state='pending'",
-            params![key.chat_id, key.thread_id, turn, now_string()],
-        )?;
-        Ok(Some(blocks.join("\n\n")))
     }
 
     /// Retained returns not yet handed to a turn, oldest first, after
@@ -1560,11 +1492,10 @@ impl Store {
     }
 
     /// Core M4: this engine took the update from the engine flag's journal
-    /// (it owns the conversation again, or the update was carried back from
-    /// the other engine, which never ran it): it is dispatched here now.
-    /// True when it runs now: it was journaled (never exposed here) or
-    /// carried back by R3. An update that already ran here, or was exposed
-    /// and became uncertain in a crash, does not run again (C4).
+    /// (it owns the conversation again): it is dispatched here now.
+    /// True when it runs now: it was journaled (never exposed here). An
+    /// update that already ran here, or was exposed and became uncertain in
+    /// a crash, does not run again (C4).
     /// The most recent Telegram update of a topic (its chat and sender, as
     /// Telegram gave them), for a command another engine received for it.
     pub fn latest_topic_update(&self, key: SessionKey) -> Result<Option<String>> {
@@ -2831,14 +2762,6 @@ impl Store {
         }
         if status != "completed" {
             topic_publications::handoff_turn_failed_on(conn, turn_id)?;
-        } else {
-            // C3: a history block is consumed only when the turn it was
-            // attached to completes (evidence of receipt, M5 review r3).
-            conn.execute(
-                "UPDATE engine_flag_history SET state='consumed', consumed_turn=?1, updated_at=?2
-                 WHERE state='pending' AND carried_turn=?1",
-                params![turn_id, now],
-            )?;
         }
         // An acknowledged steer shares this turn's outcome. Unacknowledged attempts
         // remain uncertain even if the original turn completes successfully.
@@ -2879,7 +2802,8 @@ impl Store {
                  FROM turns t
                  JOIN sessions s ON s.id = t.session_id
                  WHERE t.id = ?1 AND s.chat_id = ?2 AND s.thread_id = ?3
-                   AND t.execution_harness='codex'",
+                   AND t.execution_harness='codex'
+                   AND NOT EXISTS(SELECT 1 FROM merge_legs m WHERE m.local_turn = t.id)",
                 params![turn_id, session_key.chat_id, session_key.thread_id],
                 |row| {
                     Ok((
@@ -4492,6 +4416,42 @@ mod tests {
         assert_eq!(retry.prompt, "hello");
         assert!(retry.attachments.is_empty());
         assert_eq!(retry.review_mode.unwrap().base.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn a_turn_that_carried_a_retired_merge_is_not_retryable() {
+        let tmp = NamedTempFile::new().unwrap();
+        let store = Store::open(tmp.path(), &[100], &defaults()).unwrap();
+        let session = store
+            .ensure_session(SessionKey::new(1, Some(10)), 100, &defaults())
+            .unwrap();
+        for status in ["failed", "cancelled"] {
+            // Its packet never admitted, admitted, and no packet at all.
+            for leg in [Some("rejected"), Some("accepted"), None] {
+                let request = TurnRequest {
+                    session_key: session.key,
+                    from_user_id: 100,
+                    prompt: "hello".to_string(),
+                    runtime_instructions: None,
+                    attachments: vec![],
+                    review_mode: None,
+                    override_search_mode: None,
+                };
+                let turn = store.record_turn_started(session.id, &request).unwrap();
+                store.record_turn_finished(turn, status, None).unwrap();
+                if let Some(phase) = leg {
+                    store.conn.lock().unwrap().execute_batch(&format!(
+                        "INSERT INTO merge_operations VALUES('op-{turn}',{session},100,{turn},'{{}}','ready','older','2026-10-12T00:00:00Z');
+                         INSERT INTO merge_legs(id,operation,target,packet,phase,local_turn,instance_id) VALUES('leg-{turn}','op-{turn}','{{}}','packet','{phase}',{turn},'older');",
+                        session = session.id
+                    )).unwrap();
+                }
+                let retry = store
+                    .retry_request_for_turn(turn, session.key, 100)
+                    .unwrap();
+                assert_eq!(retry.is_some(), leg.is_none(), "{status} {leg:?}");
+            }
+        }
     }
 
     #[test]

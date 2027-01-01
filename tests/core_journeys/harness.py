@@ -633,7 +633,7 @@ class Entry:
 
 
 def quiesce_new_engine(e, conv, handover, timeout=15):
-    """R2/R3 on the new core: wait until the conversation is quiet under the
+    """R2 on the core that gives it away: wait until the conversation is quiet under the
     handover hold, ask the external writer to yield for this handover (it
     stays yielded until the handover ends), end the worker, and wait until it
     is at rest with no writer left. Returns the evidence for the flag, or

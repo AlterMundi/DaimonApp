@@ -112,7 +112,7 @@ Receiving adoption and human experience acceptance are separate from source/test
 
 ## Reopen without scrolling
 
-`/pending` and `/questions` are equivalent. They show this allowed human's
+`/pending` shows this allowed human's
 unresolved requests in the selected topic, with lifecycle at the start of each
 short mobile label. **History** opens answered/completed/cancelled/withdrawn and
 expired/source-changed records separately. Unconfirmed receipts remain visible

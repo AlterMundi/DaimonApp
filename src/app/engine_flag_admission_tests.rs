@@ -2854,8 +2854,6 @@ async fn a_queued_heartbeat_return_is_fenced_before_its_supersession_check() {
         stop_resume: None,
         interaction: None,
         admission_epoch: app.shared.store.stop_admission_epoch(A).unwrap(),
-        nexus: None,
-        merge: None,
     };
     let cancel = Arc::new(StdMutex::new(None));
     let steer = Arc::new(StdMutex::new(None));

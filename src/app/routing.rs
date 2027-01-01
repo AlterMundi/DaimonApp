@@ -3029,7 +3029,9 @@ fn queue_root(
         return Ok(());
     }
     let source = shared.store.interaction_source(&i.id, i.human_id)?;
-    super::nexus::validate_input_target(shared, source.update_id, i.target, i.human_id)?;
+    shared
+        .store
+        .retired_input_target(source.update_id, i.target, i.human_id)?;
     let forward = shared.store.routed_telegram_forward(&source)?;
     let prompt = if let Some(origin) = forward {
         format!(
@@ -3046,13 +3048,7 @@ fn queue_root(
             &i.text,
         )
     } else {
-        super::nexus::input_prompt(
-            shared,
-            source.update_id,
-            i.target,
-            i.human_id,
-            &packet(shared, i, None)?,
-        )?
+        packet(shared, i, None)?
     };
     let prompt = match written_earlier(shared, i)? {
         Some(note) if note.len() + prompt.len() <= 16 * 1024 => note + &prompt,
@@ -3113,8 +3109,6 @@ fn queue_root(
             general_quota: None,
             general_goal: None,
             goal: None,
-            nexus: None,
-            merge: None,
             stop_resume: None,
             interaction: Some(i.id.clone()),
             admission_epoch: epoch,
@@ -3401,24 +3395,7 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
             None => text,
         }
     } else {
-        match super::nexus::input_prompt(
-            &app.shared,
-            source.update_id,
-            i.target,
-            i.human_id,
-            &packet(&app.shared, &i, Some(active.turn_id))?,
-        ) {
-            Ok(text) => text,
-            Err(_) => {
-                failure(
-                    app.shared.clone(),
-                    &i.id,
-                    i.human_id,
-                    "Input context is unavailable for this worker",
-                );
-                return Ok(());
-            }
-        }
+        packet(&app.shared, &i, Some(active.turn_id))?
     };
     let text = match &active.controller_hint {
         Some(hint) => format!("{text}\n\n[Controller access for this execution]{hint}"),
@@ -3474,7 +3451,6 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
                 let selected = i.clone();
                 let active_local = active.turn_id;
                 let attributed_root = active.attributed_root;
-                let update = source.update_id;
                 let input_id = i.id.clone();
                 crate::codex::SteerInputAdmission::Async(Arc::new(move || {
                     let shared = shared.clone();
@@ -3511,7 +3487,9 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
                         {
                             bail!("Routed admission retired or held before native submission");
                         }
-                        super::nexus::validate_input_target(&shared, update, target, human)?;
+                        shared
+                            .store
+                            .retired_input_target(original.update_id, target, human)?;
                         anyhow::ensure!(
                             shared.store.interaction_target_execution_allowed(&selected)?,
                             "Routed target execution changed before native steering"
@@ -5248,6 +5226,69 @@ mod worker_refusal_tests {
             .unwrap(),
         );
         (app, db)
+    }
+
+    #[test]
+    fn a_retained_input_written_for_another_native_thread_is_not_sent() {
+        let (app, db) = interaction_app();
+        let store = &app.shared.store;
+        let target = session(&app, 9);
+        let (input, _) = store
+            .interaction_admit(
+                &SourceInput {
+                    telegram_files: vec![],
+                    telegram_album_members: Vec::new(),
+                    tribu_source: None,
+                    transcription: None,
+                    channel: "telegram:test-bot".into(),
+                    event_id: "91".into(),
+                    update_id: Some(91),
+                    human_id: 100,
+                    target_sessions: vec![target.id],
+                    origin: ReturnRoute {
+                        chat_id: 100,
+                        thread_id: 9,
+                        message_id: Some(91),
+                    },
+                    text: "About what I am looking at.".into(),
+                },
+                target.key,
+                RequestRelation::New,
+            )
+            .unwrap();
+        let epoch = store.stop_admission_epoch(target.key).unwrap();
+        store
+            .interaction_bind_epoch(&input.id, 100, &epoch)
+            .unwrap();
+        let input = store
+            .interaction_instruction(&input.id, 100)
+            .unwrap()
+            .unwrap();
+        // The retired Nexus route kept the thread each input was written for.
+        let sql = rusqlite::Connection::open(db.path()).unwrap();
+        sql.execute_batch(
+            "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at) VALUES(91,'{}','handled','older','t');
+             INSERT INTO nexus_input_context(update_id,target,captured_at) VALUES(91,'{}','t');",
+        )
+        .unwrap();
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        for (topic, native, sent) in [
+            (9, "the-thread-of-then", false),
+            (8, "native-9", false),
+            (9, "native-9", true),
+        ] {
+            sql.execute(
+                "UPDATE nexus_input_context SET target=?1",
+                [
+                    serde_json::json!({"listener_id":"listener","bot_id":123,"human_user_id":100,
+                    "chat_id":100,"topic_id":topic,"native_thread_id":native})
+                    .to_string(),
+                ],
+            )
+            .unwrap();
+            assert_eq!(queue_root(&app.shared, &input, &sender).is_ok(), sent);
+            assert_eq!(receiver.try_recv().is_ok(), sent, "{topic} {native}");
+        }
     }
 
     #[tokio::test]

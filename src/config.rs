@@ -30,7 +30,6 @@ pub struct Config {
     pub background_maintenance: bool,
     /// Explicit human-only admission. Omitted on ordinary listeners.
     pub tribu: Option<TribuConfig>,
-    pub nexus: Option<crate::nexus::NexusConfig>,
     pub session_control: Option<SessionControlConfig>,
     pub activity_projection_state: Option<PathBuf>,
     pub interaction: Option<crate::interaction::InteractionConfig>,
@@ -459,12 +458,6 @@ impl Config {
             bail!("Invalid owner-local session control configuration");
         }
 
-        if let Some(nexus) = &self.nexus {
-            nexus.validate()?;
-            if !self.codex.shared_app_server {
-                bail!("Nexus requires the existing shared native App Server");
-            }
-        }
         if let Some(policy) = &self.tribu {
             if policy.mode == TribuMode::Interaction
                 && self
@@ -959,6 +952,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config.heartbeat_preventive_sysops, Some(true));
+    }
+
+    #[test]
+    fn an_installed_nexus_section_still_loads() {
+        let loaded: Result<Config, _> = toml::from_str(
+            "[telegram]\nbot_token = 'synthetic'\n[codex]\ndefault_cwd = '/tmp'\n\
+             [nexus]\noperator = '/r/scripts/nexus_operator.py'\npoll_seconds = 3\n\
+             [[nexus.routes]]\ntable_id = 'table'\nhuman_user_id = 100\n",
+        );
+        assert!(loaded.is_ok(), "{loaded:?}");
     }
 
     #[test]

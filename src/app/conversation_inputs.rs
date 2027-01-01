@@ -2805,8 +2805,6 @@ fn enqueue(
             general_quota: None,
             general_goal: None,
             goal: None,
-            nexus: None,
-            merge: None,
             stop_resume: None,
             interaction: None,
             admission_epoch: input.epoch.clone(),

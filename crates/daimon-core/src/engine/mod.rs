@@ -75,8 +75,7 @@ pub use control::{
 };
 pub use crossing::{Stands, Successor};
 pub use handover::{
-    BUNDLE_FORMAT, ConversationBundle, DORMANT_HOLD, HANDOVER_HOLD, OutboundReturn, Rest,
-    ReturnKey, WriterYield,
+    BUNDLE_FORMAT, ConversationBundle, DORMANT_HOLD, HANDOVER_HOLD, Rest, ReturnKey, WriterYield,
 };
 pub use held::HeldRequest;
 pub use holds::{AskHoldings, HoldKind, Holding, HoldingSeen};

@@ -1600,8 +1600,7 @@ fn eligible_original(conn: &Connection, operation: &Value, original: SourceInput
 }
 
 /// The interaction profile with this store's dynamic targets (creations,
-/// new-topic harness): the per-session route resolution, on a connection
-/// (core M4 review r10: R3's import resolves routes as the live engine does).
+/// new-topic harness): the per-session route resolution, on a connection.
 pub(crate) fn interaction_profile_on(
     conn: &Connection,
     base: &InteractionConfig,

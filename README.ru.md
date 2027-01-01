@@ -169,7 +169,7 @@ Telegram chat/topic
 
 ### Команды, которые в Telegram сознательно не поддерживаются
 
-`/theme`, `/vim`, `/statusline`, `/browser`, `/ide`, `/notifications`, `/terminal-setup`
+`/browser`, `/terminal-setup`
 
 ## ⚙️ Требования
 

@@ -381,7 +381,7 @@ impl Store {
         report: &std::path::Path,
     ) {
         use crate::store::{HeartbeatCommand as H, HeartbeatProducerContract};
-        for lane in HeartbeatLane::IMPLEMENTED {
+        for lane in HeartbeatLane::ALL {
             if lane != HeartbeatLane::Reports {
                 self.heartbeat_control(human, entry, H::PauseLane { lane })
                     .unwrap();

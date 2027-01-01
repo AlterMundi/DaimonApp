@@ -1,9 +1,8 @@
-//! `daimon-continuity-bridge`: the translation between the engines' bundles
-//! for the handover driver (R2/R3).
+//! `daimon-continuity-bridge`: the translation of the old engine's bundle
+//! into the new core's, for the handover driver (R2).
 //!
 //! ```text
 //! daimon-continuity-bridge to-core M1.json.gz KEY HARNESS BEING EMBODIMENT [FILES_DIR] > core.json
-//! daimon-continuity-bridge to-old CORE.json BASE_M1.json.gz OUT_M1.json.gz  > carry.json
 //! daimon-continuity-bridge pending M1.json.gz             > pending.json
 //! daimon-continuity-bridge closing-message M1.json.gz          > closing.json
 //! ```
@@ -16,22 +15,12 @@
 
 #![forbid(unsafe_code)]
 
-use std::io::Write;
-
-use daimon_continuity_bridge::{Target, core_to_old, old_to_core};
+use daimon_continuity_bridge::{Target, old_to_core};
 use daimon_core::model::Embodiment;
 use serde_json::{Value, json};
 
 fn read_m1(path: &str) -> Result<Value, String> {
     daimon_continuity_bridge::read_m1(std::path::Path::new(path))
-}
-
-fn write_m1(path: &str, v: &Value) -> Result<(), String> {
-    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
-    let mut gz = flate2::write::GzEncoder::new(file, flate2::Compression::default());
-    gz.write_all(v.to_string().as_bytes())
-        .map_err(|e| e.to_string())?;
-    gz.finish().map(|_| ()).map_err(|e| e.to_string())
 }
 
 fn arg(args: &[String], n: usize) -> Result<&str, String> {
@@ -58,23 +47,6 @@ fn run(args: &[String]) -> Result<Value, String> {
                 daimon_continuity_bridge::write_carried_files(&m1, std::path::Path::new(dir))?;
             }
             serde_json::to_value(core).map_err(|e| e.to_string())
-        }
-        "to-old" => {
-            let core = serde_json::from_str(
-                &std::fs::read_to_string(arg(args, 1)?).map_err(|e| e.to_string())?,
-            )
-            .map_err(|e| e.to_string())?;
-            let base = read_m1(arg(args, 2)?)?;
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            let rollback =
-                core_to_old(&core, &base, &format!("@{now}")).map_err(|e| e.to_string())?;
-            write_m1(arg(args, 3)?, &rollback.bundle)?;
-            Ok(
-                json!({ "carry": rollback.carry, "carry_web": rollback.carry_web,
-                "carry_instructions": rollback.carry_instructions }),
-            )
         }
         "pending" => {
             let m1 = read_m1(arg(args, 1)?)?;

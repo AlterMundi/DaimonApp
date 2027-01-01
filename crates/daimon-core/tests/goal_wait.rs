@@ -1180,8 +1180,6 @@ fn an_import_keeps_a_goal_wait_and_fresh_evidence_wakes_it_once() {
     assert_eq!(goal.waiting, parked, "the wait is the same");
     assert!(goal.woken.is_none(), "no false wake");
 
-    let t = a.t();
-    a.core.retire_conversation(t, &c("c1"), "moved").unwrap();
     let t = b.t();
     b.core.activate_conversation(t, &c("c1"), "test").unwrap();
     b.drain();
