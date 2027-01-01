@@ -50,26 +50,23 @@ def child(args, **kwargs):
 
 
 class Releases:
-    """The releases of a host: a folder with `bin` of each, `current`, and the line that `daimon-release use` writes of it. What is started from here
-    on looks at this one (DAIMON_CORE_RELEASES), as what hears does to know which may serve."""
+    """The releases that are installed: a folder with the `bin` of each. What is started from here on looks at this one (DAIMON_CORE_RELEASES), as what
+    hears does, which takes nothing while one of them would lose where it was heard."""
 
     def __init__(self, **bins):
         self.tmp = tempfile.TemporaryDirectory(prefix='core-releases-')  # gone with this object
         self.at = pathlib.Path(self.tmp.name)
         for name, at in bins.items():
-            (self.at / name).mkdir()
-            (self.at / name / 'bin').symlink_to(pathlib.Path(at).resolve())
+            self.install(name, at)
         os.environ['DAIMON_CORE_RELEASES'] = str(self.at)
-        self.serves = None
-        self.use(next(iter(bins)))
 
-    def use(self, name):
-        link, new = self.at / 'current', self.at / 'current.new'
-        new.symlink_to(name)
-        new.replace(link)
-        with open(self.at / 'deploy-log.txt', 'a') as log:
-            log.write(f'2027-01-01T00:00:00Z current: {self.serves} -> {name}\n')
-        self.serves = name
+    def install(self, name, bins):
+        (self.at / name).mkdir()
+        (self.at / name / 'bin').symlink_to(pathlib.Path(bins).resolve())
+
+    def retire(self, name):
+        (self.at / name / 'bin').unlink()
+        (self.at / name).rmdir()
 
 
 # The methods that carry a file.

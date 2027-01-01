@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """The two brakes around what a microphone heard (#2189): nothing that was heard,
-nor a request made on it, comes to a release that does not know it, which would
-take it as any other and lose where it was heard. The entries are D10's of
+nor a request made on it, comes to a release that would lose where it was heard. The entries are D10's of
 j_direct.py (Alpha hears, asks Beta, and Beta asks Gamma), each started with the
 programs of this release or of the earlier one, as its launcher would.
 
@@ -10,15 +9,16 @@ B1. the request comes to Beta while it is down, so Beta has nothing of it yet. N
     and the way out. Beta opens here, and both read where it was heard. A person
     closes it, all go back, and the earlier release answers. Here again Beta has
     where it was heard, as it was.
-B2. Beta is served by the earlier release. Nothing heard is taken, whoever is
-    named, and it is said which conversation is the reason; nor while the
-    release that `current` names, or the one to go back to, is that one. With
-    Beta closed, and no such release, it is taken.
+B2. Beta is served by an earlier release. Nothing heard is taken, whoever is
+    named, and it is said which conversation is the reason; nor while that
+    release is installed, which is named. With Beta closed and that one retired
+    it is taken. The same with each MID_BIN.
 B3. Beta goes back after it was heard and before Alpha asks: Beta is given
     nothing, and Alpha is told why.
 
-usage: heard_brakes.py <daimon-test-entry> <daimon-reference-adapter> OLD_BIN
-OLD_BIN is the `bin` of a release, or its programs, from before `heard`.
+usage: heard_brakes.py <daimon-test-entry> <daimon-reference-adapter> OLD_BIN [MID_BIN ...]
+OLD_BIN is the `bin` of a release, or its programs, from before `heard`; MID_BIN
+of one that has it, and not these brakes.
 """
 import json
 import pathlib
@@ -31,7 +31,7 @@ from harness import Releases, run  # noqa: E402
 from j_direct import asked, flag_cli, pair, rows, script  # noqa: E402
 from j_files import BIN, wait  # noqa: E402
 
-OLD = pathlib.Path(sys.argv[3]).resolve()
+OLD, *MIDS = (pathlib.Path(p).resolve() for p in sys.argv[3:])
 ORIGIN = 'asked on what the microphone table in kitchen heard'
 
 
@@ -83,7 +83,7 @@ def answers(node, text):
 
 
 def not_taken_yet():
-    releases = Releases(new=BIN)
+    releases = Releases(new=BIN)  # noqa: F841 - its folder is there while this is
     with pair('Gamma') as (alpha, beta, gamma, flag):
         down(beta)
         assert hears(flag, 'mic:1', chain(alpha), alpha) is None
@@ -108,7 +108,6 @@ def not_taken_yet():
             done = subprocess.run([str(BIN / 'daimon-entry'), 'close-projects', str(node.root / 'entry.json'), '--reason', 'we go back'],
                                   capture_output=True, text=True, timeout=60)
             assert done.returncode == 0, done
-        releases.use('new')
         for node in (alpha, beta, gamma):
             assert back(node) == [], (node.name, back(node))
             node.start(OLD / 'daimon-entry')
@@ -120,24 +119,25 @@ def not_taken_yet():
 
 
 def taken_by_the_earlier():
-    releases = Releases(new=BIN, old=OLD)
+    releases, call, taken = Releases(new=BIN), 'Hello? [fixture:reply=Yes]', []
     with pair() as (alpha, beta, flag):
-        flag_cli(flag, 'receives', alpha.key, '9', '9')
-        down(beta)
-        assert back(beta) == []
-        beta.start(OLD / 'daimon-entry')
-        for to in (None, alpha):
-            no = hears(flag, 'mic:1', 'Hello? [fixture:reply=Yes]', to)
-            assert no and f'{beta.key} (Beta)' in no and 'nothing was written' in no, no
-        down(beta)
-        assert hears(flag, 'mic:1', 'Hello? [fixture:reply=Yes]') is None, 'one that is closed holds nothing'
-        for current in ('old', 'new'):
-            releases.use(current)
-            no = hears(flag, 'mic:2', 'Hello? [fixture:reply=Yes]')
-            assert no and 'old, the release' in no and ('to go back to' in no) is (current == 'new'), no
-        assert [r for (r,) in rows(flag, "SELECT dedup FROM journal WHERE entry = 'alert'")] == ['heard:mic:1']
-        (releases.at / 'old/bin').unlink()
-        assert hears(flag, 'mic:2', 'Hello? [fixture:reply=Yes]') is None, 'nobody goes back to one that is not there'
+        flag_cli(flag, 'receives', alpha.key, '90', '90')
+        for n, old in enumerate([OLD, *MIDS]):
+            down(beta)
+            assert back(beta) == []
+            beta.start(old / 'daimon-entry')
+            for to in (None, alpha):
+                no = hears(flag, f'mic:{n}', call, to)
+                assert no and f'conversation {beta.key} is served by a program' in no and str(beta.entry.pid) in no and 'nothing was written' in no, no
+            down(beta)
+            releases.install(f'core-{n}', old)
+            no = hears(flag, f'mic:{n}', call)
+            assert no and no.split('. Give')[0].endswith(f'retired from {releases.at}: core-{n}'), no
+            releases.retire(f'core-{n}')
+            assert hears(flag, f'mic:{n}', call) is None, 'one that is closed holds nothing, nor one that is gone'
+            taken.append(f'heard:mic:{n}')
+            assert [r for (r,) in rows(flag, "SELECT dedup FROM journal WHERE entry = 'alert' ORDER BY seq")] == taken
+            beta.start()
 
 
 def gone_back_meanwhile():
@@ -159,5 +159,5 @@ def gone_back_meanwhile():
 if __name__ == '__main__':
     assert number(OLD) < number(BIN) and b'journal_aside' not in (OLD / 'daimon-entry').read_bytes(), 'the earlier release knows what is heard: this shows nothing'
     run([('B1 no conversation goes back while a request made on something heard is open, also one that its entry does not have yet', not_taken_yet),
-         ('B2 nothing heard is taken while an earlier release serves a conversation, is current or is the way back', taken_by_the_earlier),
+         ('B2 nothing heard is taken while an earlier release serves a conversation or is installed', taken_by_the_earlier),
          ('B3 whoever went back meanwhile is not asked on it, and whoever asks is told', gone_back_meanwhile)])

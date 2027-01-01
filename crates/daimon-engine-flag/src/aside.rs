@@ -29,8 +29,7 @@ pub(crate) const ASIDE: &str = "CREATE TABLE IF NOT EXISTS journal_aside(seq INT
     payload TEXT NOT NULL, at INTEGER NOT NULL, taken_by TEXT, applied INTEGER NOT NULL DEFAULT 0);";
 const COLUMNS: &str = "seq, conversation, entry, kind, dedup, payload, at, taken_by, applied";
 
-/// Where a conversation has the number of the release that serves it.
-pub(crate) fn of(key: &ConversationKey) -> String {
+fn of(key: &ConversationKey) -> String {
     format!("reads:{key}")
 }
 

@@ -201,11 +201,35 @@ def says(release, what, at, *args, tmp=None):
     raise Silent(f'{release} does not answer whether this Topic can go to another release ({what}: {problem})')
 
 
+def gone(release, at, wrote=None):
+    """Why this Topic is not to go to `release`, nor back to it, whatever that one says of the Topic, or None: it is not installed any more, or it does not
+    say that it keeps where a microphone heard something (`heard` of its `takes-over`) while a request made on that is open on this host, which may reach
+    any Topic. `Silent` where that is not known."""
+    try:
+        if not (RELEASES / release / 'bin/daimon-entry').exists():
+            return f'{release} is not installed'
+        store = pathlib.Path(json.loads((at / 'entry.json').read_text()).get('flag_store') or at / 'none')
+        if not store.exists():
+            return None
+        with contextlib.closing(sqlite3.connect(f'{store.as_uri()}?mode=ro', uri=True, timeout=5)) as db:
+            asked = db.execute("SELECT id FROM obligations WHERE state = 'open' AND json_extract(author, '$.on_heard') IS NOT NULL").fetchone()
+        # Of a configuration that is nowhere it says what it is, and no more.
+        if not asked or json.loads(entry(release, 'takes-over', '/dev/null/entry.json', seconds=ANSWERS).stdout).get('heard') is True:
+            return None
+    except (OSError, ValueError, AttributeError, sqlite3.Error, subprocess.SubprocessError) as e:
+        raise Silent(f'whether {release} can serve, by what a microphone heard, is not known: {type(e).__name__}') from e
+    return f'request {asked[0]}, made on what a microphone heard, is open, and {release} would lose where it was heard' + (
+        # As the entry has it (GOES_BACK_BY_ITSELF of crates/daimon-entry/src/rollback.rs): the one that serves waits for that.
+        '; it goes back by itself once nothing of that is open' if wrote else '')
+
+
 def takes(release, at, wrote=None, tmp=None):
     """(why `release` cannot serve this Topic as it is, or None; which of the two says so). It reads the Topic itself, and starts nothing. `wrote`,
     the release that served it until now, says besides whether it left what the other would read wrong without an error; that is asked with its entry
     stopped, or where only what stays there counts. `Silent` where one of them does not say. Where only time is in the way (`until`: the person paused
     everything), it is waited for: that is no reason to give up a release."""
+    if why := gone(release, at, wrote):
+        return why, release
     why, said = says(release, 'takes-over', at, tmp=tmp)
     if why:
         return why if why == IN_APP.format(release) else f'{release} does not read this Topic: {why}', release

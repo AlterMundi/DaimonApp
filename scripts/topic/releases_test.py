@@ -11,6 +11,7 @@ import os
 import pathlib
 import signal
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -64,6 +65,9 @@ class Case(unittest.TestCase):
         self.at = self.root / 'daimon-t60'
         for d in ('core-old', 'core-new', 'core-third', 'daimon-t60/core'):
             (self.root / d).mkdir(parents=True)
+        for release in ('core-old', 'core-new', 'core-third'):
+            self.installed(release)
+        (self.at / 'entry.json').write_text('{}')
         (self.at / 'core/core.sqlite').write_text('x')
         self.points('core-old', 100)
         self.no, self.asked = {}, []  # release: why it does not take the Topic; who was asked, and of whose store
@@ -72,6 +76,10 @@ class Case(unittest.TestCase):
             patch = mock.patch.object(of, name, value)
             patch.start()
             self.addCleanup(patch.stop)
+
+    def installed(self, release):
+        (self.root / release / 'bin').mkdir()
+        (self.root / release / 'bin/daimon-entry').write_text('')
 
     def asks(self, release, _, wrote=None, tmp=None):  # noqa: ARG002
         self.asked.append((release, wrote))
@@ -235,7 +243,6 @@ class Case(unittest.TestCase):
 
     def test_a_release_says_which_sleeping_topics_it_no_longer_opens(self):
         for name in ('core-old', 'core-new'):
-            (self.root / name / 'bin').mkdir()
             flag = self.root / name / 'bin/daimon-engine-flag'
             flag.write_text(FLAG.format(me=name))
             flag.chmod(0o755)
@@ -384,9 +391,11 @@ class Answers(unittest.TestCase):
         (self.at / 'entry.json').write_text('{"conversation": {"id": "100:60"}, "telegram": "http://127.0.0.1:9/bot"}')
         for d in ('core-old', 'core-new'):
             (self.root / d).mkdir()
+            self.installed(d)
         self.points('core-new', 100)
         self.relays = start.relay_runs
         self.states = {'core-old': 1, 'core-new': 2}
+        self.keep = set()  # the releases that say that they keep where something was heard
         self.instead, self.open, self.asked = {}, False, []  # what one says in place of its answer; whether something is open; what was asked
         self.posts = mock.MagicMock()
         for of, name, value in ((releases, 'RELEASES', self.root), (releases, 'STATE', self.root), (releases, 'topics', lambda: [('t60', self.at)]),
@@ -396,13 +405,13 @@ class Answers(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
 
-    points = Case.points
+    points, installed = Case.points, Case.installed
 
     def entry(self, release, what, _, *args, **__):
         self.asked.append((release, what, *args))
         if instead := self.instead.get((release, what)):
             return instead()
-        said = {'takes-over': {'ok': True, 'state': self.states[release], 'error': None},
+        said = {'takes-over': {'ok': True, 'state': self.states[release], 'error': None, **({'heard': True} if release in self.keep else {})},
                 'rollback-check': {'ok': not self.open, 'blockers': ['open work'] * self.open}}.get(what, {'ok': True})
         return mock.Mock(returncode=int(not said['ok']), stdout=releases.json.dumps(said), stderr='')
 
@@ -646,6 +655,59 @@ class Answers(unittest.TestCase):
         # What opens the other one does ask for it.
         releases.takes('core-old', self.at, 'core-new')
         self.assertEqual(self.asked[-1], ('core-new', 'rollback-check', '--for', 1))
+
+    def asked_on_heard(self, *open_):
+        """The shared ledger: one request of a person, and one on something heard for each of these states."""
+        store = self.root / 'flag.sqlite'
+        store.unlink(missing_ok=True)
+        with contextlib.closing(sqlite3.connect(store)) as db, db:
+            db.execute('CREATE TABLE obligations(id TEXT, author TEXT, state TEXT)')
+            db.execute("INSERT INTO obligations VALUES('of a person', '{}', 'open')")
+            db.executemany('INSERT INTO obligations VALUES(?, ?, ?)', [(f'direct:{s}', '{"on_heard": {"place": "kitchen"}}', s) for s in open_])
+        (self.at / 'entry.json').write_text(json.dumps({'conversation': {'id': '100:60'}, 'telegram': 'http://127.0.0.1:9/bot', 'flag_store': str(store)}))
+        return store
+
+    def test_a_topic_does_not_go_on_in_one_that_would_lose_where_something_was_heard(self):
+        before = {'opened': 'core-old', 'ran': 'core-old'}
+        self.instead = {('core-new', 'takes-over'): self.says('no adapter of a')}
+        self.asked_on_heard('returned')
+        releases.keep(self.at, before)
+        self.assertEqual(self.started(), ['core-old'])
+        # It went back before that: nor does it go on there now. Nor if it is not known what is open.
+        store = self.asked_on_heard('open')
+        for record, seen in ((releases.record(self.at), 'request direct:open, made on'), (before, 'request direct:open, made on'), (before, 'is not known')):
+            if 'known' in seen:
+                store.write_text('no store')
+            releases.keep(self.at, record)
+            self.assertEqual(self.started(), [1], seen)
+            self.assertIn(seen, releases.record(self.at)['silent']['why'])
+        self.assertTrue(self.texts())
+        # One that keeps it, and once nothing is open.
+        self.asked_on_heard('open')
+        self.keep = {'core-old'}
+        self.assertEqual(self.started(), ['core-old'])
+        self.keep = set()
+        self.asked_on_heard()
+        releases.keep(self.at, before)
+        self.assertEqual(self.started(), ['core-old'])
+
+    def test_a_topic_does_not_go_on_in_one_that_was_retired(self):
+        self.instead = {('core-new', 'takes-over'): self.says('no adapter of a')}
+        releases.keep(self.at, {'opened': 'core-old', 'ran': 'core-old'})
+        self.assertEqual(self.started(), ['core-old'])
+        (self.root / 'core-old/bin/daimon-entry').unlink()
+        self.assertEqual(self.started(2), [1] * 2)
+        self.assertIn('core-old is not installed', releases.record(self.at)['silent']['why'])
+        self.assertEqual(len(self.texts()), 1)
+        self.instead.clear()
+        self.assertEqual(self.started(), ['core-new'])
+
+    def test_nobody_uses_one_that_would_lose_where_something_was_heard(self):
+        releases.keep(self.at, {'opened': 'core-new', 'ran': 'core-new'})
+        self.asked_on_heard('open')
+        self.assertRegex(self.use('core-old'), '(?s)^t60: request direct:open, made on .*core-old would lose where it was heard\nNothing changed')
+        self.keep = {'core-old'}
+        self.assertIn('core-old serves now', self.use('core-old'))
 
     def test_a_silence_stops_nothing_however_long_it_is(self):
         # core-new did not open in its tries: core-old is to go on.

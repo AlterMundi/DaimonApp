@@ -148,7 +148,7 @@ fn only_what_was_looked_at_is_incompatible() {
 
     assert_eq!(
         answer(&Ok(())),
-        json!({"ok": true, "state": STATE, "error": null})
+        json!({"ok": true, "state": STATE, "heard": true, "error": null})
     );
     let unseen = answer(&Err(cut));
     assert_eq!(
@@ -492,10 +492,19 @@ fn what_was_heard_is_set_aside_in_the_core_and_in_the_journal() {
     let mut flag = FlagStore::open(&store).unwrap();
     flag.assign(&key, Engine::New, now.0).unwrap();
     flag.put_back(&key, STATE).unwrap();
+    let releases = dir.path().join("releases");
+    std::fs::create_dir_all(releases.join("one/bin")).unwrap();
+    let mut put = std::process::Command::new("sh");
+    put.args([
+        "-c",
+        "printf '#!/bin/sh\necho \"{\\\"heard\\\": true}\"' > \"$0\" && chmod 755 \"$0\"",
+    ]);
+    put.arg(releases.join("one/bin/daimon-entry"));
+    assert!(put.status().unwrap().success());
     let hear = |flag: &mut FlagStore, id: &str| {
         let payload = json!({"module": "heard", "kind": "heard", "dedup": id, "text": "Hello?",
             "heard": {"place": "kitchen", "microphone": "table", "at": 1}});
-        flag.journal_heard(Some(key.clone()), payload, &[], now.0)
+        flag.journal_heard(Some(key.clone()), payload, &releases, now.0)
     };
     hear(&mut flag, "mic:1").unwrap();
     let open = || {

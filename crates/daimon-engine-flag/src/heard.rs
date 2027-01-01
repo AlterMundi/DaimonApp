@@ -18,7 +18,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::store::{FlagStore, i, journal_in};
-use crate::way_back::MayServe;
 use crate::{Admission, ConversationKey, EntryPoint, FlagError, IngressKind};
 
 /// The module that brings it.
@@ -146,54 +145,6 @@ fn heard_since(conn: &Connection, to: &ConversationKey, since: u64) -> Result<u6
     Ok(n.unsigned_abs())
 }
 
-/// Why what is heard is not taken now: it may end in a release that does not
-/// know it, as the message of any module. One of those that may serve from now on
-/// (`may_serve`) is of before it, or does not say what it reads; or a conversation
-/// of the new engine is served now by one that is, or that never said. One that no
-/// entry serves, closed or never opened, does not count, whatever it was last: what
-/// opens it is one of the first two. Nor does one of the old engine, which reads
-/// it in no release.
-fn not_yet(conn: &Connection, may_serve: &[MayServe]) -> Result<Option<String>, FlagError> {
-    let knows = |reads: Option<u64>| reads.is_some_and(|n| n >= u64::from(crate::READS_HEARD));
-    let releases = may_serve.iter().filter(|r| !knows(r.reads)).map(|r| {
-        let is = if r.back {
-            "the release to go back to (if nobody is to, take it out of the folder of the releases)"
-        } else {
-            "the release that `current` names"
-        };
-        format!("{}, {is}, does not know it", r.name)
-    });
-    let mut all = conn.prepare(
-        "SELECT o.conversation, c.name FROM owners o LEFT JOIN conversations c ON c.id = o.conversation
-         WHERE o.engine = 'new' ORDER BY o.conversation",
-    )?;
-    let all = all.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))?;
-    let mut old = Vec::new();
-    for one in all {
-        let (key, name): (String, Option<String>) = one?;
-        let key = ConversationKey::new(key);
-        let reads = crate::store::kept_in(conn, &crate::aside::of(&key))?;
-        if !knows(reads.and_then(|n| n.as_u64())) {
-            old.push((key, name));
-        }
-    }
-    // Most times there is none, and nobody is asked.
-    let locks = if old.is_empty() {
-        crate::pauses::Locks::new()
-    } else {
-        crate::pauses::locked()
-    };
-    old.retain(|(key, _)| crate::pauses::holder_in(conn, key, &locks).is_some());
-    let conversations = old.iter().map(|(key, name)| {
-        let name = name.as_deref().unwrap_or("with no name");
-        format!(
-            "conversation {key} ({name}) is served by a release that does not know it, until it crosses (`daimon-release status`)"
-        )
-    });
-    let why: Vec<String> = releases.chain(conversations).collect();
-    Ok((!why.is_empty()).then(|| why.join("; ")))
-}
-
 impl FlagStore {
     /// The conversation that receives what comes for the being and names none.
     pub fn receives(&self) -> Result<Option<Receives>, FlagError> {
@@ -225,25 +176,24 @@ impl FlagStore {
     /// that receives what names none, once for its id. `None`: none is named and
     /// none receives it, and nothing is written. Nor is it where the release
     /// that serves that one does not know it ([`FlagError::NotRead`]), nor while
-    /// another that may come to have it does not ([`FlagError::NotYet`]): of those
-    /// that may serve from now on (`may_serve`, [`crate::way_back`]), or that serve
-    /// any conversation now. This is the one way in, whoever names whom.
+    /// any that may come to have it would lose where it was heard, or that is not
+    /// known ([`FlagError::NotYet`], [`crate::installed`]). This is the one way in,
+    /// whoever names whom.
     pub fn journal_heard(
         &mut self,
         to: Option<ConversationKey>,
         mut payload: Value,
-        may_serve: &[MayServe],
+        releases: &Path,
         now: u64,
     ) -> Result<Option<Taken>, FlagError> {
+        // Until this is written no other release comes to serve.
+        let _held = crate::installed::all_keep_heard(self, releases)?;
         let tx = self.tx()?;
         let receives = receives_in(&tx)?;
         let Some(to) = to.or_else(|| receives.as_ref().map(|r| r.conversation.clone())) else {
             return Ok(None);
         };
         crate::aside::reads(&tx, &to, MODULE)?;
-        if let Some(why) = not_yet(&tx, may_serve)? {
-            return Err(FlagError::NotYet(why));
-        }
         if let Some(Receives { hour, day, .. }) = receives.filter(|r| r.conversation == to) {
             let full = |most, since| Ok::<_, FlagError>(heard_since(&tx, &to, since)? >= most);
             let past =
