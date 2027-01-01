@@ -35,6 +35,7 @@
 
 use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::time::Duration;
 
 use daimon_core::model::{ReturnAddress, Surface};
@@ -78,13 +79,18 @@ struct Given {
 }
 
 impl Given {
-    fn of(config: &Config) -> Result<Self, String> {
-        let said = std::fs::read_to_string(config.dir.join(GIVEN)).map_err(|e| match e.kind() {
+    fn of(dir: &Path) -> Result<Self, String> {
+        let said = std::fs::read_to_string(dir.join(GIVEN)).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => "this conversation has no door for apps".to_owned(),
             _ => format!("{GIVEN}: {e}"),
         })?;
         serde_json::from_str(&said).map_err(|e| format!("{GIVEN}: {e}"))
     }
+}
+
+/// Whether the conversation of the entry of this folder is the general one.
+pub(crate) fn is_general(dir: &Path) -> bool {
+    Given::of(dir).is_ok_and(|given| given.general)
 }
 
 /// What the door gives.
@@ -317,7 +323,7 @@ pub(crate) fn take(
     said: &Submission,
     who: &Peer,
 ) -> Result<Value, String> {
-    let given = Given::of(config)?;
+    let given = Given::of(&config.dir)?;
     let door = who.is_main_of(&given.unit)?;
     keep(config, flag, said, given.general, &door)
 }

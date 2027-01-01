@@ -115,6 +115,13 @@ on its way or in doubt. Only the app knows what it has in doubt, so it is the ap
    `/interaction/api/gateway/v1*`, `/interaction/pair*`, `/interaction/assets/pair*` and
    `/interaction/api/interaction/access`, and the web may be turned off. New devices ask there.
 
+## What the general conversation is called
+
+The one whose `reception.json` says `"general": true` is called as the being (`being` in
+`entry.json`), unless the person gave it a name with `/rename`: that one stays. A title that was
+taken from what was said first is no name. Its entry writes it in the index, and the door shows
+what is there.
+
 ## Letting an app in by name
 
 An app that asks to be a device waits for half an hour. Its person accepts it on the page that

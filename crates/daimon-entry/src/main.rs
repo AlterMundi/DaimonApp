@@ -1549,7 +1549,8 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
     .transpose()?;
     if let Some(app) = app.clone() {
         let core = config.dir.join("core.sqlite");
-        let writer = app_writer(&config)?.followed(&config.conversation, core, &config.status);
+        let (home, being) = (&config.conversation, &config.being);
+        let writer = app_writer(&config)?.followed(home, being, core, &config.status);
         // Before the socket serves: nothing is published that it does not see.
         let echoes = (publisher.as_ref())
             .map(|(publisher, _)| publication::Echoes::of(publisher))
