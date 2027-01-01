@@ -12,8 +12,9 @@
 //! that one is stopped: what its person writes there is told of too.
 use super::*;
 
-/// How long nobody has to look, seen from here, before it is told: after a
-/// restart of the host the opener starts some moments later than this.
+/// How long something has to wait, and nobody to look, seen from here, before
+/// it is told: after a restart of the host the opener starts some moments later
+/// than this, and what an entry that runs is about to take waits for nobody.
 const SEEN: Duration = Duration::from_secs(90);
 
 /// Whether a topic of the paired human may be born on the new core: not one
@@ -91,7 +92,12 @@ pub(super) async fn run(
         let sleeps = sleeps.map(|held| (since, held.person && held.at < since, held));
         let (stopped, closed) = shared.engine_flag.unopened(human)?;
         let closed = closed.into_iter().map(|held| (stopped, true, held));
-        Ok(sleeps.chain(closed).filter(|one| !one.2.stopped).collect())
+        let now = u64::try_from(Utc::now().timestamp_millis())?;
+        let long = |since: u64| u128::from(now.saturating_sub(since)) >= SEEN.as_millis();
+        let held = sleeps.chain(closed);
+        Ok(held
+            .filter(|(_, _, held)| !held.stopped && long(held.since))
+            .collect())
     };
     let held = waits()?;
     let first = *seen.get_or_insert_with(tokio::time::Instant::now);
