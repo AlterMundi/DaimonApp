@@ -297,6 +297,34 @@ pub(super) fn sample_turn_request(session_key: SessionKey) -> TurnRequest {
     }
 }
 
+/// Update 91, a message of the human in topic 9 that is being handled.
+pub(super) fn update_91(app: &App) {
+    let update = serde_json::from_value(serde_json::json!({"update_id":91,"message":{
+        "message_id":91,"message_thread_id":9,"chat":{"id":100,"type":"private"},
+        "from":{"id":100,"is_bot":false,"first_name":"Human"},
+        "text":"About what I am looking at."}}))
+    .unwrap();
+    app.shared.store.admit_update(&update).unwrap();
+    app.shared.store.begin_update(91).unwrap();
+}
+
+/// The retired Nexus route kept that update 91 was written for that native
+/// thread of a topic.
+pub(super) fn written_for(db: &std::path::Path, topic: i64, native: &str) {
+    let sql = rusqlite::Connection::open(db).unwrap();
+    sql.busy_timeout(Duration::from_secs(5)).unwrap();
+    let target = serde_json::json!({"listener_id":"listener","bot_id":123,"human_user_id":100,
+        "chat_id":100,"topic_id":topic,"native_thread_id":native});
+    sql.execute(
+        "INSERT OR REPLACE INTO nexus_input_context(update_id,target,captured_at) VALUES(91,?1,'t')",
+        [target.to_string()],
+    )
+    .unwrap();
+}
+
+/// What it says of an input whose conversation is another one now.
+pub(super) const CHANGED: &str = "The conversation this input was written for changed";
+
 fn codex_home_test_lock() -> &'static StdMutex<()> {
     static LOCK: OnceLock<StdMutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| StdMutex::new(()))
@@ -2004,6 +2032,56 @@ async fn sends_plain_text_to_the_active_turn() {
             .unwrap()
     );
     responder.await.unwrap();
+}
+
+#[tokio::test]
+async fn an_input_written_for_another_native_thread_does_not_join_the_active_turn() {
+    let (app, db) = sample_app();
+    let key = SessionKey::new(100, Some(9));
+    app.ensure_session(key, 100).unwrap();
+    let store = &app.shared.store;
+    store.set_session_codex_thread(key, "native-9").unwrap();
+    update_91(&app);
+    let (steer_tx, mut steer_rx) = mpsc::unbounded_channel();
+    app.workers.lock().await.insert(
+        key,
+        SessionWorkerHandle {
+            sender: mpsc::unbounded_channel().0,
+            cancel: Arc::new(StdMutex::new(None)),
+            steer: Arc::new(StdMutex::new(Some(ActiveTurnSteerHandle {
+                harness: crate::execution::Harness::Codex,
+                turn_id: 17,
+                attributed_root: false,
+                claude_goal_clear: Default::default(),
+                physical_turn: Arc::new(StdMutex::new(None)),
+                sender: steer_tx,
+                attachments: Arc::new(SteeredFiles::default()),
+                controller_hint: None,
+                steer_gate: Default::default(),
+                steer_modes: Default::default(),
+            }))),
+        },
+    );
+    let joined = Arc::new(StdMutex::new(Vec::new()));
+    let seen = joined.clone();
+    tokio::spawn(async move {
+        while let Some(steer) = steer_rx.recv().await {
+            seen.lock().unwrap().push(steer.text);
+            let _ = steer.response.send(Ok(Some("observed-turn".into())));
+        }
+    });
+    for (native, text) in [("the-thread-of-then", "late"), ("native-9", "of this one")] {
+        written_for(db.path(), 9, native);
+        let sent = HUMAN_UPDATE_ID.scope(91, app.try_steer_active_turn(key, 100, text));
+        match sent.await {
+            Ok(joined) => assert!(joined && native == "native-9", "{native}"),
+            Err(error) => {
+                assert_ne!(native, "native-9", "{error:#}");
+                assert!(error.to_string().starts_with(CHANGED), "{error:#}");
+            }
+        }
+    }
+    assert_eq!(*joined.lock().unwrap(), ["of this one"]);
 }
 
 #[tokio::test]

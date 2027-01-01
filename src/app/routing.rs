@@ -4859,6 +4859,7 @@ mod steer_gate_tests {
 
 #[cfg(test)]
 mod worker_refusal_tests {
+    use super::super::tests::{CHANGED, update_91, written_for};
     use super::*;
     use crate::interaction::{RequestRelation, ReturnRoute, SourceInput};
 
@@ -5228,11 +5229,11 @@ mod worker_refusal_tests {
         (app, db)
     }
 
-    #[test]
-    fn a_retained_input_written_for_another_native_thread_is_not_sent() {
-        let (app, db) = interaction_app();
+    /// An original of the human, of update 91, for topic 9.
+    fn of_update_91(app: &App) -> Instruction {
+        update_91(app);
         let store = &app.shared.store;
-        let target = session(&app, 9);
+        let target = session(app, 9);
         let (input, _) = store
             .interaction_admit(
                 &SourceInput {
@@ -5260,35 +5261,127 @@ mod worker_refusal_tests {
         store
             .interaction_bind_epoch(&input.id, 100, &epoch)
             .unwrap();
-        let input = store
+        store
             .interaction_instruction(&input.id, 100)
             .unwrap()
-            .unwrap();
-        // The retired Nexus route kept the thread each input was written for.
-        let sql = rusqlite::Connection::open(db.path()).unwrap();
-        sql.execute_batch(
-            "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at) VALUES(91,'{}','handled','older','t');
-             INSERT INTO nexus_input_context(update_id,target,captured_at) VALUES(91,'{}','t');",
-        )
-        .unwrap();
+            .unwrap()
+    }
+
+    #[test]
+    fn a_retained_input_written_for_another_native_thread_is_not_sent() {
+        let (app, db) = interaction_app();
+        let input = of_update_91(&app);
         let (sender, mut receiver) = mpsc::unbounded_channel();
         for (topic, native, sent) in [
             (9, "the-thread-of-then", false),
             (8, "native-9", false),
             (9, "native-9", true),
         ] {
-            sql.execute(
-                "UPDATE nexus_input_context SET target=?1",
-                [
-                    serde_json::json!({"listener_id":"listener","bot_id":123,"human_user_id":100,
-                    "chat_id":100,"topic_id":topic,"native_thread_id":native})
-                    .to_string(),
-                ],
-            )
-            .unwrap();
+            written_for(db.path(), topic, native);
             assert_eq!(queue_root(&app.shared, &input, &sender).is_ok(), sent);
             assert_eq!(receiver.try_recv().is_ok(), sent, "{topic} {native}");
         }
+    }
+
+    /// A turn that runs in topic 9 takes it, and it changes before it is written.
+    #[tokio::test]
+    async fn an_input_written_for_another_native_thread_is_not_written_into_a_turn() {
+        let (app, db) = interaction_app();
+        let input = of_update_91(&app);
+        let (sender, mut steers) = mpsc::unbounded_channel();
+        let target = session(&app, 9);
+        let request = super::super::tests::sample_turn_request(target.key);
+        let store = &app.shared.store;
+        let turn_id = store.record_turn_started(target.id, &request).unwrap();
+        store
+            .record_turn_native_thread(turn_id, "native-9")
+            .unwrap();
+        let active = ActiveTurnSteerHandle {
+            harness: crate::execution::Harness::Codex,
+            turn_id,
+            attributed_root: false,
+            claude_goal_clear: Default::default(),
+            physical_turn: Default::default(),
+            sender,
+            attachments: Default::default(),
+            controller_hint: None,
+            steer_gate: Default::default(),
+            steer_modes: Default::default(),
+        };
+        steer(app.clone(), input, active).unwrap();
+        let admission = steers.try_recv().unwrap().admission_check.unwrap();
+        written_for(db.path(), 9, "native-9");
+        admission.check().await.unwrap();
+        written_for(db.path(), 9, "the-thread-of-then");
+        let refused = admission.check().await.unwrap_err().to_string();
+        assert!(refused.starts_with(CHANGED), "{refused}");
+    }
+
+    /// What a Codex that runs the turn of update 91 is asked, and how it ends: as
+    /// a direct message, or as the original that waited for its turn.
+    async fn asked_of_codex(original: bool, native: &str) -> (Vec<String>, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let (mut app, db) = interaction_app();
+        let dir = tempfile::tempdir().unwrap();
+        let (binary, log) = (dir.path().join("codex"), dir.path().join("asked"));
+        std::fs::write(
+            &binary,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    said = json.loads(line)
+    print(said.get("method"), file=open({:?}, "a"), flush=True)
+    if said.get("method") == "turn/start":
+        sys.exit(1)
+    if "id" in said:
+        print(json.dumps({{"id": said["id"], "result": {{"thread": {{"id": "native-9"}}, "model": "m"}}}}), flush=True)
+"#,
+                log.display().to_string()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let shared = Arc::get_mut(&mut app.shared).unwrap();
+        shared.codex = crate::codex::CodexRunner::new(binary);
+        shared.config.codex.auto_attach_latest_history = false;
+        shared.config.telegram.enabled = false;
+        let input = of_update_91(&app);
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        queue_root(&app.shared, &input, &sender).unwrap();
+        let mut turn = receiver.try_recv().unwrap();
+        if !original {
+            turn.interaction = None;
+            turn.update_id = Some(91);
+            app.shared.store.mark_update_queued(91).unwrap();
+        }
+        written_for(db.path(), 9, native);
+        let (cancel, steer) = (Default::default(), Default::default());
+        let end = super::super::turns::process_turn(app, cancel, steer, turn, None, None).await;
+        let asked = std::fs::read_to_string(&log).unwrap_or_default();
+        let end = end
+            .err()
+            .map_or_else(String::new, |error| format!("{error:#}"));
+        (asked.lines().map(str::to_owned).collect(), end)
+    }
+
+    #[tokio::test]
+    async fn a_queued_message_written_for_another_native_thread_starts_no_codex() {
+        let (asked, end) = asked_of_codex(false, "the-thread-of-then").await;
+        assert!(asked.is_empty(), "{asked:?}");
+        assert!(end.starts_with(CHANGED), "{end}");
+        let (asked, end) = asked_of_codex(false, "native-9").await;
+        assert!(asked.contains(&"turn/start".into()), "{asked:?}: {end}");
+    }
+
+    #[tokio::test]
+    async fn a_queued_original_written_for_another_native_thread_is_not_submitted() {
+        let (asked, end) = asked_of_codex(true, "the-thread-of-then").await;
+        assert!(asked.contains(&"thread/resume".into()), "{asked:?}: {end}");
+        assert!(!asked.contains(&"turn/start".into()), "{asked:?}");
+        assert!(end.contains(CHANGED), "{end}");
+        let (asked, end) = asked_of_codex(true, "native-9").await;
+        assert!(asked.contains(&"turn/start".into()), "{asked:?}: {end}");
     }
 
     #[tokio::test]
