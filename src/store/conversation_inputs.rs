@@ -853,6 +853,7 @@ impl Store {
             CREATE INDEX IF NOT EXISTS conversation_inputs_entry ON conversation_inputs(session_id,human_id,native_thread);
             CREATE INDEX IF NOT EXISTS conversation_inputs_queued ON conversation_inputs(session_id,human_id,native_thread,instance_id)
                 WHERE phase='queued' AND retired=0;
+            DROP INDEX IF EXISTS conversation_inputs_unconfirmed;
             CREATE INDEX IF NOT EXISTS conversation_inputs_unwritten ON conversation_inputs(human_id,created_at)
                 WHERE phase IN ('preparation_unconfirmed','retained_unsent');
             CREATE INDEX IF NOT EXISTS audit_log_voice_again ON audit_log(json_extract(details_json,'$.original'))
@@ -3075,6 +3076,41 @@ mod tests {
                 "attestation":{"kind":"authenticated-telegram-ingress"},
                 "context":{"quoted":"Untrusted quoted public text"}
             }),
+        }
+    }
+
+    /// A release before this one kept an index of the clips that could not be
+    /// written down alone: the one of both takes its place, with every clip.
+    #[test]
+    fn a_store_with_the_index_of_the_release_before_opens_without_it() {
+        let (file, store, key, binding) = setup();
+        let id = Uuid::now_v7().to_string();
+        store
+            .conversation_input_capture(100, key, &binding, &id, "kept")
+            .unwrap();
+        drop(store);
+        let indexes = |db: &rusqlite::Connection| -> Vec<String> {
+            let sql = "SELECT name FROM sqlite_master WHERE type='index'
+                       AND name LIKE 'conversation_inputs_un%'";
+            let mut read = db.prepare(sql).unwrap();
+            let names = read.query_map([], |r| r.get(0)).unwrap();
+            names.collect::<Result<_, _>>().unwrap()
+        };
+        let db = rusqlite::Connection::open(file.path()).unwrap();
+        db.execute_batch(
+            "DROP INDEX conversation_inputs_unwritten;
+             CREATE INDEX conversation_inputs_unconfirmed ON conversation_inputs(human_id,created_at)
+                WHERE phase='preparation_unconfirmed';",
+        )
+        .unwrap();
+        assert_eq!(indexes(&db), ["conversation_inputs_unconfirmed"]);
+        for _ in 0..2 {
+            let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+            assert_eq!(indexes(&db), ["conversation_inputs_unwritten"]);
+            assert_eq!(
+                store.conversation_input_read(100, key, &id).unwrap().text,
+                "kept"
+            );
         }
     }
 
