@@ -840,7 +840,8 @@ def tick(host):
 
     def unsettled(name, at, record):
         if record['state'] in ('served', 'closed') and not record['alert']:
-            return not host.whole(name) <= units and left(at)
+            # One that was seen with something on its way to it is looked at again: what came next, days later, is not late since then.
+            return bool(record['seen']) or (not host.whole(name) <= units and left(at))
         return record['state'] != 'gone' or record['alert']
 
     names = [*waiting]
