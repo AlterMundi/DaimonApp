@@ -127,7 +127,7 @@ impl Core {
     }
 
     /// Whether the conversation is paused because its goal's turns were cut.
-    fn cuts_hold(&self, conversation: &ConversationId) -> bool {
+    pub(super) fn cuts_hold(&self, conversation: &ConversationId) -> bool {
         (self.counted(conversation))
             .is_some_and(|c| c.automatic.cuts >= CUT_LIMIT && c.automatic.paused.is_some())
     }

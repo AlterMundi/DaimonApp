@@ -303,20 +303,34 @@ fn whoever_asks_one_that_is_held_is_told_so_until_it_is_not() {
         kind: HoldKind::LoopBrake,
         since: Timestamp(1_000),
         lifts: "It goes on after a person's message there.".into(),
+        person: false,
         waiting: 27,
     };
     for (seen, tells) in [
         (
-            HoldingSeen::Held(held),
+            HoldingSeen::Held {
+                by: held.clone(),
+                now_named: None,
+            },
             "It is held by the loop brake since 1970-01-01T00:00:01Z. It goes on after a person's message there. ",
+        ),
+        (
+            HoldingSeen::Held {
+                by: held,
+                now_named: Some("Garden".into()),
+            },
+            "#Garden, which has it, is held by the loop brake since ",
         ),
         (HoldingSeen::NotKnown, "Whether it is held is not known."),
     ] {
         let mut s = sim(true);
         let says = Arc::new(Mutex::new(seen.clone()));
         let asks = says.clone();
-        s.core.ask_holdings(Box::new(move |to| {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let seen_of = sent.clone();
+        s.core.ask_holdings(Box::new(move |to, of| {
             assert_eq!(to, &c("c9"));
+            seen_of.lock().unwrap().push(of.map(|c| c.to.clone()));
             asks.lock().unwrap().clone()
         }));
         let told = note(asked(&mut s)).expect("told as it asks");
@@ -350,6 +364,8 @@ fn whoever_asks_one_that_is_held_is_told_so_until_it_is_not() {
             first.contains("There is no word since ") && first.contains(tells),
             "{first}"
         );
+        // By its name as it asks, and then of the request itself.
+        assert_eq!(*sent.lock().unwrap(), [None, Some(c("c9"))]);
         *says.lock().unwrap() = HoldingSeen::Nothing;
         let (turn, _) = s.start(&sid);
         s.complete(&sid, &turn, "seen");
@@ -369,7 +385,7 @@ fn a_hold_is_told_beside_what_was_handed_over_and_not_of_what_was_not_sent() {
             ..config()
         };
         let mut s = Sim::with(config, Store::memory().unwrap(), caps());
-        s.core.ask_holdings(Box::new(|_| HoldingSeen::NotKnown));
+        s.core.ask_holdings(Box::new(|_, _| HoldingSeen::NotKnown));
         let sid = s.conversation("c1", "alpha");
         s.say("c1", "do this");
         let (turn, _) = s.start(&sid);

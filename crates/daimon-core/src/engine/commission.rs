@@ -327,7 +327,7 @@ impl Core {
     /// to, for whoever asked.
     fn last_word(&self, c: &Consultation) -> String {
         let sign = self.last_sign(c);
-        match self.held_there(&c.to, "Requests that wait there") {
+        match self.held_there(&c.to, Some(c), "Requests that wait there") {
             Some(held) => format!("{sign} {held}"),
             None => sign,
         }

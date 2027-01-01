@@ -263,7 +263,9 @@ def held():
             first = wait('the first check', checks, 30)
             assert says in first[0] and 'Requests that wait there: 1.' in first[0], first
             text = pending()
-            assert text.startswith('Waiting for you in Alpha: 1\n- #Beta is held by the loop brake since '), text
+            # An event or an answer lifts this one too: it does not count as the person's.
+            assert text.startswith('Waiting for you in Alpha: 0\n'), text
+            assert '\n- #Beta is held by the loop brake since ' in text, text
             assert beta.observe()['conversations'][0].get('loop_paused'), 'a request lifted it'
             wait('it was read', lambda: settled(told(alpha, '[core] Check 1')))
             script(root, 'does', 'slow=60000')

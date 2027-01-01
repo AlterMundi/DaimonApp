@@ -1,7 +1,9 @@
 //! What holds a conversation, as its entry says to the others (#1998).
 
 use std::fs::File;
+use std::io::{BufRead, BufReader};
 use std::path::Path;
+use std::process::{Command, Stdio};
 
 use daimon_engine_flag::{ConversationKey, Engine, FlagStore, HoldSaid, writer_lock};
 
@@ -10,6 +12,7 @@ fn said(waiting: u64) -> HoldSaid {
         kind: "loop_brake".into(),
         since: 5,
         lifts: "a message".into(),
+        person: true,
         waiting,
     }
 }
@@ -50,8 +53,9 @@ fn one_row_of_each_says_what_holds_it_until_it_ends() {
     assert_eq!(held(&s), []);
 }
 
-/// Of an entry that ended, or of one before the entry that serves now (also
-/// of an earlier release, which removes none), it is not known.
+/// Of an entry that ended it is not known, whoever takes its lock later: one
+/// that starts, one of an earlier release, which removes none, or what is done
+/// with the entry down.
 #[test]
 fn what_another_entry_left_does_not_count_until_this_one_says_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -63,11 +67,31 @@ fn what_another_entry_left_does_not_count_until_this_one_says_it() {
     s.say_hold(&key, Some(&said(1))).unwrap();
     let is = |current| [("Garden".to_string(), 1, current)];
     assert_eq!(held(&s), is(true));
-    drop(serves);
+    serves.unlock().unwrap();
     assert_eq!(held(&s), is(false), "nobody serves it");
-    let later = entry(&mut s, &path, &key, 10);
-    later.try_lock().unwrap();
-    assert_eq!(held(&s), is(false), "it is of the entry before");
+    let store = std::fs::canonicalize(&path).unwrap();
+    let mut other = Command::new("flock")
+        .arg(writer_lock(&store, &key))
+        .args(["sh", "-c", "echo has it; read end"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut told = String::new();
+    BufReader::new(other.stdout.take().unwrap())
+        .read_line(&mut told)
+        .unwrap();
+    assert_eq!(told, "has it\n");
+    assert!(serves.try_lock().is_err());
+    assert_eq!(held(&s), is(false), "another process has its lock");
+    drop(other.stdin.take());
+    other.wait().unwrap();
+    serves.try_lock().unwrap();
+    assert_eq!(held(&s), is(true));
+    // Its number came to another process.
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute("UPDATE holds SET started = '1'", []).unwrap();
+    assert_eq!(held(&s), is(false), "it is of a process that ended");
     s.say_hold(&key, Some(&said(1))).unwrap();
     assert_eq!(held(&s), is(true));
     // One that the old engine has is none of these.

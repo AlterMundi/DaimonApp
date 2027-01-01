@@ -13,7 +13,7 @@ use super::Core;
 use super::commission::outside_request;
 use crate::contract::ControllerReply;
 use crate::ids::{ConversationId, Timestamp};
-use crate::model::short_time;
+use crate::model::{Consultation, short_time};
 
 /// What holds it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +36,8 @@ pub struct Holding {
     pub since: Timestamp,
     /// What lifts it, as it is read elsewhere.
     pub lifts: String,
+    /// Whether only a person lifts it: no event, answer or turn does.
+    pub person: bool,
     /// How many requests of other conversations wait there.
     pub waiting: u64,
 }
@@ -59,13 +61,19 @@ pub enum HoldingSeen {
     /// It says of no hold.
     Nothing,
     /// This holds it.
-    Held(Holding),
+    Held {
+        /// What does.
+        by: Holding,
+        /// Its name now, where the one it was asked by is no more its own.
+        now_named: Option<String>,
+    },
     /// What it said cannot be read, or is from before.
     NotKnown,
 }
 
-/// What holds the conversation that is asked by this name.
-pub type AskHoldings = Box<dyn Fn(&ConversationId) -> HoldingSeen + Send>;
+/// What holds the conversation that is asked by this name; or, of a request
+/// that was sent, whoever took it, which has it whatever is called so now.
+pub type AskHoldings = Box<dyn Fn(&ConversationId, Option<&Consultation>) -> HoldingSeen + Send>;
 
 impl Core {
     /// Whom to ask what holds a conversation of another core; before that,
@@ -99,25 +107,35 @@ impl Core {
             kind,
             since,
             lifts,
+            person: kind == HoldKind::Stop
+                || kind == HoldKind::LoopBrake && self.cuts_hold(conversation),
             waiting: waits.count() as u64,
         })
     }
 
-    /// What is told of the hold of a conversation that was asked; `waits` says
-    /// which requests are counted. One of this same core is not held for what
+    /// What is told of the hold of a conversation that was asked, or of whoever
+    /// took what was `sent`; `waits` says which requests are counted. One of this same core is not held for what
     /// this one asks it (`super::brake::waits_on_brake`).
-    pub(super) fn held_there(&self, to: &ConversationId, waits: &str) -> Option<String> {
+    pub(super) fn held_there(
+        &self,
+        to: &ConversationId,
+        sent: Option<&Consultation>,
+        waits: &str,
+    ) -> Option<String> {
         if self.state.conversations.contains_key(to) {
             return None;
         }
-        match self.holdings.as_ref()?(to) {
+        match self.holdings.as_ref()?(to, sent) {
             HoldingSeen::Nothing => None,
-            HoldingSeen::Held(h) => Some(format!(
-                "It is {}. {} {waits}: {}.",
-                h.told(),
-                h.lifts,
-                h.waiting
-            )),
+            HoldingSeen::Held { by: h, now_named } => {
+                let who = now_named.map_or("It".into(), |n| format!("#{n}, which has it,"));
+                Some(format!(
+                    "{who} is {}. {} {waits}: {}.",
+                    h.told(),
+                    h.lifts,
+                    h.waiting
+                ))
+            }
             HoldingSeen::NotKnown => Some("Whether it is held is not known.".into()),
         }
     }
@@ -133,7 +151,7 @@ impl Core {
             // Not sent yet: its check will say it.
             && c.held().is_none()
             && let Some(held) =
-                self.held_there(&c.to, "Asking does not lift it. Requests that waited there before this one")
+                self.held_there(&c.to, None, "Asking does not lift it. Requests that waited there before this one")
         {
             *note = Some(match note.take() {
                 Some(said) => format!("{said} {held}"),

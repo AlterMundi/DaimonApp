@@ -10,6 +10,7 @@ use daimon_core::Core;
 use daimon_core::engine::{HoldKind, Holding, HoldingSeen};
 use daimon_core::host::HostHandle;
 use daimon_core::ids::{ConversationId, Timestamp};
+use daimon_core::model::Consultation;
 use daimon_engine_flag::{ConversationKey, HoldRow, HoldSaid};
 use serde_json::Value;
 
@@ -41,6 +42,7 @@ fn row(h: Holding) -> HoldSaid {
         kind: kind.as_str().unwrap_or_default().into(),
         since: h.since.0,
         lifts: h.lifts,
+        person: h.person,
         waiting: h.waiting,
     }
 }
@@ -52,6 +54,7 @@ fn read(said: &HoldSaid) -> Option<Holding> {
         kind,
         since: Timestamp(said.since),
         lifts: said.lifts.clone(),
+        person: said.person,
         waiting: said.waiting,
     })
 }
@@ -59,24 +62,33 @@ fn read(said: &HoldSaid) -> Option<Holding> {
 /// Before the core is served: whom it asks what holds another conversation.
 pub(crate) fn before_serving(core: &mut Core, flag: &Arc<Flag>) {
     let asked = flag.clone();
-    core.ask_holdings(Box::new(move |to| seen(&asked, to)));
+    core.ask_holdings(Box::new(move |to, sent| seen(&asked, to, sent)));
 }
 
-/// What the conversation of this name says of itself. One that the store does
-/// not name is the old engine's, which says nothing.
-fn seen(flag: &Flag, to: &ConversationId) -> HoldingSeen {
+/// What the conversation that has a request says of itself: whoever took it,
+/// by its key, or until somebody did the one of this name, which will. One that
+/// the store does not name is the old engine's, which says nothing.
+fn seen(flag: &Flag, to: &ConversationId, sent: Option<&Consultation>) -> HoldingSeen {
+    let Ok(taker) = sent.map_or(Ok(None), |c| ledger::taker(c, flag)) else {
+        return HoldingSeen::NotKnown;
+    };
     let row = flag.with(|s| {
-        let Some((key, _)) = s.conversation_named(to.as_str())? else {
+        let named = s.conversation_named(to.as_str())?.map(|(key, _)| key);
+        let Some(key) = taker.or_else(|| named.clone()) else {
             return Ok(None);
         };
-        Ok::<_, daimon_engine_flag::FlagError>(
-            s.holds()?.into_iter().find(|h| h.conversation == key),
-        )
+        let row = s.holds()?.into_iter().find(|h| h.conversation == key);
+        Ok::<_, daimon_engine_flag::FlagError>(row.map(|r| (r, named == Some(key))))
     });
     match row {
         Some(Ok(None)) => HoldingSeen::Nothing,
-        Some(Ok(Some(row))) => (read(&row.said).filter(|_| row.current))
-            .map_or(HoldingSeen::NotKnown, HoldingSeen::Held),
+        Some(Ok(Some((row, same)))) => match read(&row.said).filter(|_| row.current) {
+            Some(by) => HoldingSeen::Held {
+                by,
+                now_named: (!same).then(|| row.name.trim_start_matches('#').into()),
+            },
+            None => HoldingSeen::NotKnown,
+        },
         failed => {
             eprintln!("daimon-entry: what holds {to} could not be read: {failed:?}");
             HoldingSeen::NotKnown
@@ -111,8 +123,8 @@ pub(crate) fn elsewhere(config: &Config) -> Elsewhere {
     }
 }
 
-/// A Stop and the loop brake wait for the person, as in their own `/pending`;
-/// one held for its failed turns tries by itself.
+/// Only what nobody but the person lifts waits for them: an event, an answer or
+/// a turn that completes may end any other.
 fn listed(rows: &[HoldRow], home: &str) -> Elsewhere {
     let mut all = Elsewhere::default();
     for row in rows.iter().filter(|r| r.conversation.as_str() != home) {
@@ -125,10 +137,12 @@ fn listed(rows: &[HoldRow], home: &str) -> Elsewhere {
                     h.waiting,
                     h.lifts
                 );
-                match h.kind {
-                    HoldKind::Stop | HoldKind::LoopBrake => all.theirs.push(line),
-                    HoldKind::FailedTurns => all.ours.push(line),
-                }
+                let list = if h.person {
+                    &mut all.theirs
+                } else {
+                    &mut all.ours
+                };
+                list.push(line);
             }
             _ => (all.ours).push(format!("- #{name}: whether it is held is not known now.")),
         }
