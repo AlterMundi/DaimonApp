@@ -1969,7 +1969,7 @@ def written_by_turns(x, steers, tag, moment, lead, places):
     # What was written in the app is in Telegram once, under its client, and
     # its answer as that of the others.
     def copies(name):
-        return [t for t in x.texts(name) if 'DaimonApp' in t.split('\n')[0]]
+        return [t for t in x.texts(name) if t.startswith('DaimonApp\n')]
 
     def answered(name):
         return any(name in QUOTED.sub('', t) for t in x.texts(name) if t not in copies(name))
