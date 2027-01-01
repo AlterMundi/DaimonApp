@@ -1,4 +1,4 @@
-//! Findings of the M5 live test move (docs/core-m5-test-move.md).
+//! Findings of the M5 live test move.
 
 mod common;
 

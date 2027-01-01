@@ -529,7 +529,7 @@ fn web(
             }
             // Every web original has a stable identity from its admission:
             // the client's id, or one given here and kept in the body, so
-            // the journal and the original carry the same key (R3 finds it).
+            // the journal and the original carry the same key.
             let mut body = body;
             if body["client_id"].as_str().is_none_or(str::is_empty) {
                 body["client_id"] = json!(generated_client_id());

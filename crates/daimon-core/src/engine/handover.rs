@@ -1,5 +1,5 @@
 //! The core's side of a conversation's handover between engines (core-spec
-//! §5.1 R2/R3, M4). The engine flag (crate `daimon-engine-flag`) decides who
+//! §5.1 R2, M4). The engine flag (crate `daimon-engine-flag`) decides who
 //! owns a conversation; these operations let a core give a conversation
 //! away and take one in without two writers at any instant:
 //!
@@ -11,11 +11,10 @@
 //! - [`Core::export_conversation`] / [`Core::import_conversation`] /
 //!   [`Core::verify_conversation`]: the conversation's documents as one
 //!   self-checking bundle, imported held (nothing runs until activation).
-//! - [`Core::activate_conversation`] (incoming, after the flip) and
-//!   [`Core::retire_conversation`] (outgoing, after the flip).
-//! - [`Core::outbound_returns`] and [`Core::receive_consultation_return`]:
-//!   a consultation answered on one engine for a conversation that moved to
-//!   the other travels through the ingress journal as a return.
+//! - [`Core::activate_conversation`]: the incoming side, after the flip. The
+//!   outgoing copy stays held.
+//! - [`Core::receive_consultation_return`]: a consultation answered on the
+//!   other engine comes through the ingress journal as a return.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -27,8 +26,8 @@ use crate::error::CoreError;
 use crate::events::EventKind;
 use crate::ids::{ConsultationId, ConversationId, HoldId, OriginalId, Timestamp};
 use crate::model::{
-    Author, Commission, CommissionState, Consultation, ConsultationState, Delivery, DeliveryState,
-    Hold, HoldScope, ModuleRecord, Original, Phase, ProjectMark, SessionState,
+    Commission, CommissionState, Consultation, ConsultationState, Delivery, DeliveryState, Hold,
+    HoldScope, ModuleRecord, Phase, SessionState,
 };
 
 use super::{Core, turns::CORRECTIONS};
@@ -40,8 +39,8 @@ pub const BUNDLE_FORMAT: &str = "daimon-core-conversation/1";
 /// Hold owner of the outgoing engine's handover hold (R2 "place a hold").
 pub const HANDOVER_HOLD: &str = "engine-flag";
 
-/// Hold owner of a dormant copy: imported and not yet activated, or retired
-/// after the flip. Activation releases both kinds.
+/// Hold owner of a dormant copy: imported and not yet activated.
+/// Activation releases it and the handover hold.
 pub const DORMANT_HOLD: &str = "engine-flag:dormant";
 
 /// One conversation's documents, as one core exports them for another.
@@ -166,30 +165,6 @@ pub enum WriterYield {
     },
 }
 
-/// A return for a conversation this core gave away, to be carried to its
-/// owner through the ingress journal.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OutboundReturn {
-    /// The conversation it belongs to.
-    pub conversation: ConversationId,
-    /// The consultation it returns.
-    pub consultation: ConsultationId,
-    /// The return's text.
-    pub text: String,
-    /// The project and revision it was given with.
-    #[serde(default)]
-    pub project: Option<ProjectMark>,
-    /// The answer as authored, before the human's corrections (compared
-    /// when two copies of the consultation meet).
-    #[serde(default)]
-    pub answer: Option<String>,
-    /// Where the commission stands after it.
-    pub state: CommissionState,
-    /// Its id, the same on every engine ([`ReturnKey::Given`]); the original
-    /// left in the retired copy never runs here.
-    pub original: OriginalId,
-}
-
 const FOREVER_MS: u64 = u64::MAX / 4;
 
 /// What a return that comes from outside this core is known by.
@@ -303,7 +278,7 @@ impl Core {
         self.holds_owned(conversation, None)
     }
 
-    /// True for a dormant copy (imported and not yet activated, or retired):
+    /// True for a dormant copy (imported and not yet activated):
     /// its worker is not started, not even when the core opens.
     pub(crate) fn dormant(&self, conversation: &ConversationId) -> bool {
         !self
@@ -1277,82 +1252,12 @@ impl Core {
         })
     }
 
-    /// After the flip, on the outgoing engine: the conversation stays held
-    /// here forever (a dormant copy, replaced by a later import) and its
-    /// worker ends, so the native session has one writer: the new owner.
-    pub fn retire_conversation(
-        &mut self,
-        now: Timestamp,
-        conversation: &ConversationId,
-        owner: &str,
-    ) -> Result<(), CoreError> {
-        self.run(now, |core| {
-            core.place_dormant(now, conversation, "moved to another engine")?;
-            core.release_handover_holds(now, conversation)?;
-            core.forget_evidence(conversation);
-            let mut conv = core.conversation(conversation)?;
-            conv.owner = owner.to_string();
-            let session = conv.session.clone();
-            core.put_conversation(conv);
-            if let Some(sid) = session {
-                core.effect(super::Effect::End {
-                    session: sid.clone(),
-                    restart: false,
-                });
-                core.links.remove(&sid);
-                core.failures.remove(&sid);
-            }
-            Ok(())
-        })
-    }
-
     /// True when the conversation is a dormant copy of this core.
     pub fn is_retired(&self, conversation: &ConversationId, local_owner: &str) -> bool {
         self.state
             .conversations
             .get(conversation)
             .is_some_and(|c| c.owner != local_owner)
-    }
-
-    /// Returns queued here for conversations this core gave away: their
-    /// owner must receive them through the ingress journal.
-    pub fn outbound_returns(&self, local_owner: &str) -> Vec<OutboundReturn> {
-        let mut out: Vec<(&Original, OutboundReturn)> = self
-            .state
-            .originals
-            .values()
-            .filter(|o| o.phase == Phase::Queued && self.is_retired(&o.conversation, local_owner))
-            .filter(|o| matches!(o.author, Author::Conversation { .. }))
-            .filter_map(|o| {
-                let consultation = o.consultation.clone()?;
-                let c = self.state.consultations.get(&consultation);
-                // A question to it is no return.
-                if c.is_some_and(|c| c.from != o.conversation) {
-                    return None;
-                }
-                // Only the last one says where the commission stands: an
-                // earlier one left it open.
-                let last = c.is_none_or(|c| c.last_return().is_none_or(|r| *r == o.id));
-                let state = match c {
-                    _ if !last => CommissionState::Answered,
-                    Some(c) => c.stand(),
-                    None => CommissionState::Done,
-                };
-                let ret = OutboundReturn {
-                    conversation: o.conversation.clone(),
-                    answer: c.filter(|_| last).and_then(|c| c.answer.clone()),
-                    state,
-                    consultation,
-                    text: o.text.clone(),
-                    project: o.project.clone(),
-                    original: o.id.clone(),
-                };
-                Some((o, ret))
-            })
-            .collect();
-        // Oldest first: the one that closes it comes last.
-        out.sort_by_key(|(o, _)| (o.receipts.reception, o.id.clone()));
-        out.into_iter().map(|(_, r)| r).collect()
     }
 
     /// A consultation return carried from the other engine: closes the

@@ -331,4 +331,4 @@ standard in CI (§7), from M2.
   clients (a raw socket frame) are not registered; such journeys still
   require every conversation in the store to round-trip.
 - The restore target is this engine's schema. Restoring into the new engine is
-  M4 (R2, R3).
+  M4 (R2).

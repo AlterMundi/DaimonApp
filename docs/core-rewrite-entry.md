@@ -44,7 +44,7 @@ core (`crates/daimon-core`) for the conversations the engine flag names
 | Agreements of the project | The adapter option `--option work-record=FILE` names the owner's file `{"root", "command", "timeout_seconds"?}` of the project's work record (daimon-matrix `specs/work-record.md`; the `record/` at or above the session's folder comes first). A turn that serves another conversation's request shows its open agreements as data, and the tool `record_add` records a new one in one call. One that cannot be read shows nothing. The adapter's environment is empty: a command that needs `HOME` gets it with `env HOME=...` |
 | The human's `/renew` | The same renewal, asked by the human from Telegram (`/renew`, `/renew REASON`), as a journaled control `{"op": "renew", "reason"?}` or typed in the app: Only the paired human's own command counts (the Telegram sender, or the `author` the app item names, must be the configured `human`); anyone else, or a sender that cannot be verified, is told so where they wrote and nothing changes. `Core::renew_or_tell` renews with the core's continuity seed and the human's reason ("the human asked for it" without one), only at rest, recorded as by that human. While a turn runs, a stop still settles or no session is bound yet, nothing changes. Either way exactly one reply goes where the command came from (its Telegram topic, or the app conversation and input), also for the first command of a conversation, never to the conversation's home. What the previous session refused before work and waits for its next try is offered to the new session at once (a quota refusal waits on: it is the same harness), as by the operator's renewal; the notice of a message kept because the harness is unavailable names `/renew`. `/renew later` is answered as not available: postponing belongs to the automatic renewal policy (#1822), which this entry does not have. Journey `tests/core_journeys/j_human_renew.py` |
 
-What it deliberately does not have: R2/R3 HTTP routes (the flag drives
+What it deliberately does not have: R2 HTTP routes (the flag drives
 its import steps), a way back, direct Telegram polling, a web ingress, drafts (the
 text of a running turn), and the reading of video, stickers and files that
 are neither a picture nor sound.
@@ -133,10 +133,9 @@ closed. An original the old engine packed into a late packet stays kept
 unsent there for good: it has the outcome of its packet, by the recorded link
 between both (answered with the packet's answer; uncertain, refused or cut as
 the packet was), and is pending only while the packet is. An unknown state stops the move. An instruction accepted in the old
-store with no proof of its answer, which the new core then never offered or
-answered, goes back (R3) as it was: its row is left unchanged. The rows marked
+store with no proof of its answer is never offered by the new core. The rows marked
 pending below make the held start refuse (above); the translation itself
-still represents them, for R3 and the test engine's moves.
+still represents them, for the test engine's moves.
 
 | Origin | Old state | New state | Proof | Without the proof |
 |---|---|---|---|---|
@@ -238,7 +237,7 @@ REASON`); the goal is cleared on the old
 engine (its text kept in the seed), read back with
 `adapters/claude/goal-read.py`, exported again and the move starts again.
 
-There is no way back (R3) from this entry: the migration is one-way
+There is no way back from this entry: the migration is one-way
 (Nicolás, 2026-12-13). After the flip, recovery is a forward fix on the new
 core.
 
@@ -1334,8 +1333,7 @@ is left on disk as history and the next turn goes on in a new one, led by the
 topic's `CONTINUITY.md`, its goal and its last six exchanges. It waits while work in
 the background or a schedule of the session can still report. The core keeps the
 id it knows, and the adapter writes the one in use to
-`muse-session-ID.json` in its state directory; a move back to the old engine
-(R3) takes the first. That file also says whether the session had a prompt, for
+`muse-session-ID.json` in its state directory. That file also says whether the session had a prompt, for
 Muse removes one that never had a turn and the adapter then opens another. It is
 written before the first prompt is sent, which is refused where it cannot be;
 where the file is damaged the conversation does not open. The model is fixed, and every turn needs the

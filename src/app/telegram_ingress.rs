@@ -325,7 +325,6 @@ pub(super) async fn engine_flag_pass(app: &App) {
         super::new_core::take_renames(app);
         super::stop_all::watch(app).await;
         Box::pin(routing::resend_through_doors(app)).await;
-        release_stop_held_carries(app).await;
         release_waiting_choices(app).await;
         // What this engine reserved and did not confirm (a crash between the
         // reservation and its effect) is applied first, then new items. When
@@ -373,8 +372,7 @@ pub(super) async fn engine_flag_pass(app: &App) {
             // unconfirmed, applied again on the next pass.
             let applied = match item.entry {
                 // This engine owns the conversation and took the item: it
-                // runs here (also an original carried back by R3, which the
-                // driver journals under a carry key).
+                // runs here.
                 EntryPoint::Telegram => match serde_json::from_value::<Update>(item.payload) {
                     Ok(update) => match app.shared.store.take_journaled_update(&update) {
                         Ok(true) => {
@@ -514,54 +512,10 @@ pub(super) async fn engine_flag_pass(app: &App) {
                         }
                     }
                 }
-                // A return from outside this engine (another engine's
-                // session request, or one carried back by R3): it becomes this
-                // engine's own retained return, satisfied once.
-                // An instruction R3 hands back, proven never sent to the other
-                // engine's harness: dispatched here, as this engine's own
-                // reserved item (not admitted again).
-                // Held while its topic's Stop holds it (crosscheck 7d): kept
-                // unsent under that stop, and run once the human lifts it
-                // (`release_stop_held_carries`).
-                _ if item.payload.get("carry_instruction").is_some() => {
-                    let carried = item.payload["carry_instruction"]
-                        .as_str()
-                        .unwrap_or_default();
-                    let id = app
-                        .shared
-                        .store
-                        .engine_flag_instruction_id(carried)
-                        .unwrap_or_else(|_| carried.to_string());
-                    let target = conversation_key(item.conversation.as_str());
-                    let held = match target {
-                        Some(key) => app.shared.store.stop_fenced(key).and_then(|fenced| {
-                            if fenced {
-                                app.shared.store.stop_hold_carry(&id, key)?;
-                            }
-                            Ok(fenced)
-                        }),
-                        None => Ok(false),
-                    };
-                    let done = match held {
-                        Ok(true) => Ok(()),
-                        Ok(false) => run_carried(app, &id, target).await,
-                        Err(error) => Err(error),
-                    };
-                    match done {
-                        Ok(()) => true,
-                        Err(error) => {
-                            tracing::error!(
-                                seq = item.seq,
-                                "Carried instruction not dispatched yet: {error:#}"
-                            );
-                            false
-                        }
-                    }
-                }
                 // An attention producer's alert, inbox or mailbox item the
-                // other engine's entry received is kept the same way: as
-                // this engine's own retained return, confirmed only once
-                // retained, then handed to a turn once.
+                // other engine's entry received: kept as this engine's own
+                // retained return, confirmed only once retained, then handed
+                // to a turn once.
                 _ if item.kind == IngressKind::Return
                     && item.payload.get("instruction").is_none()
                     && item.payload.get("return").is_none()
@@ -1069,61 +1023,6 @@ pub(super) async fn run_journaled_update(app: &App, update: Update) {
     };
     let _confirm = app.shared.engine_flag.confirm_on_drop(route);
     run_update_here(app, update).await;
-}
-
-/// An instruction R3 carried back (proven never sent to the other engine's
-/// harness): dispatched here once, as this engine's own reserved item.
-async fn run_carried(app: &App, id: &str, target: Option<SessionKey>) -> anyhow::Result<()> {
-    match (
-        app.shared.store.engine_flag_instruction_requeue(id)?,
-        app.shared.store.engine_flag_instruction_human(id)?,
-    ) {
-        (true, Some(human)) => {
-            let dispatch = routing::dispatch(app, id, human);
-            match target {
-                Some(key) => Box::pin(crate::engine_flag::applying(key, dispatch)).await,
-                None => Box::pin(dispatch).await,
-            }
-        }
-        // Already past waiting, or unknown: nothing to run.
-        _ => Ok(()),
-    }
-}
-
-/// Crosscheck 7d: each carried instruction its topic's Stop held runs once
-/// the human lifts that stop (resume or release), also after a restart.
-async fn release_stop_held_carries(app: &App) {
-    let Ok(held) = app.shared.store.stop_held_carries() else {
-        return;
-    };
-    for (id, key) in held {
-        if !matches!(app.shared.store.stop_fenced(key), Ok(false)) {
-            continue;
-        }
-        // The direct right held for the whole dispatch (cross-check item 2):
-        // refused while a handover is in progress, released on every path.
-        let route = match app.shared.engine_flag.try_direct(key) {
-            Ok(route @ Route::Here(_)) => route,
-            Ok(Route::Journaled) | Err(_) => continue,
-        };
-        let _direct = app.shared.engine_flag.confirm_on_drop(route);
-        match run_carried(app, &id, Some(key)).await {
-            // Its dispatch was deferred: still held, tried again next pass.
-            Ok(()) if !matches!(app.shared.store.stop_carry_waiting(&id), Ok(false)) => {}
-            Ok(()) => {
-                if let Err(error) = app.shared.store.stop_carry_released(&id) {
-                    tracing::warn!(
-                        instruction = id,
-                        "Released carried instruction still marked: {error:#}"
-                    );
-                }
-            }
-            Err(error) => tracing::warn!(
-                instruction = id,
-                "Carried instruction not dispatched yet: {error:#}"
-            ),
-        }
-    }
 }
 
 /// What was written for a conversation that a Stop or a maintenance held goes

@@ -52,8 +52,6 @@ pub(in crate::app) struct WorkerTurn<'a, 's> {
     pub history_seed: Option<&'a Value>,
     /// A pending migration continuity block, attached before the original.
     pub continuity_seed: Option<&'a Value>,
-    /// The seed is the history an R3 import prepared (its stored origin).
-    pub continuity_history: bool,
     pub interruption: Option<&'a Value>,
     pub project_checkpoint: Option<&'a str>,
     pub project_checkpoint_required: bool,
@@ -771,7 +769,6 @@ async fn execute_worker_inner(
         output_directory,
         history_seed,
         continuity_seed,
-        continuity_history,
         interruption,
         project_checkpoint,
         project_checkpoint_required,
@@ -914,8 +911,7 @@ async fn execute_worker_inner(
             }
             if let Some(seed) = continuity_seed {
                 anyhow::ensure!(
-                    (human_original || routed_host_access || continuity_history)
-                        && !native_goal_command,
+                    (human_original || routed_host_access) && !native_goal_command,
                     "A continuity seed requires a full-access work turn"
                 );
                 start["continuitySeed"] = seed.clone();
@@ -2270,7 +2266,6 @@ async fn delegated_claude_worker_turn(worker: &str) -> Result<Value> {
             output_directory: None,
             history_seed: None,
             continuity_seed: None,
-            continuity_history: false,
             interruption: None,
             project_checkpoint: None,
             project_checkpoint_required: false,
@@ -2997,7 +2992,6 @@ pub(super) async fn run_portable_turn(
                 output_directory: None,
                 history_seed: None,
                 continuity_seed: continuity_start.as_ref(),
-                continuity_history: continuity.as_ref().is_some_and(|s| s.history),
                 interruption: None,
                 project_checkpoint: None,
                 project_checkpoint_required: false,
@@ -4908,17 +4902,14 @@ pub(super) async fn run_routed_portable(
             };
             let model_activation = activation.as_ref().map(|snapshot| (snapshot, !goal_control));
             // A topic moved to Claude carries its prepared continuity block on
-            // each work turn until one turn that carried it completes. The
-            // history an R3 import prepared (core M5, C3) is the topic's own
-            // record and rides on any of its work turns, host access or not.
+            // each work turn until one turn that carried it completes.
             let continuity = if engine == ForegroundEngine::Claude
                 && paired_work
+                && routed_host_access
                 && !native_goal_command
                 && !input.text.trim_start().starts_with('/')
             {
-                store
-                    .pending_continuity_seed(input.target, session.id)?
-                    .filter(|seed| routed_host_access || seed.is_engine_history())
+                store.pending_continuity_seed(input.target, session.id)?
             } else {
                 None
             };
@@ -4994,7 +4985,6 @@ pub(super) async fn run_routed_portable(
                     selected_profile: selected_profile.as_ref(),
                     history_seed: history_seed.as_ref(),
                     continuity_seed: continuity_start.as_ref(),
-                    continuity_history: continuity.as_ref().is_some_and(|s| s.history),
                     interruption: interruption.as_ref(),
                     project_checkpoint: project_checkpoint.as_deref(),
                     project_checkpoint_required: verified_checkpoint.as_ref().is_some_and(crate::store::ProjectStartup::is_selected),
@@ -5705,7 +5695,6 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="not_submitted", r
                 output_directory: None,
                 history_seed: None,
                 continuity_seed: None,
-                continuity_history: false,
                 interruption: None,
                 project_checkpoint: None,
                 project_checkpoint_required: false,
@@ -5791,7 +5780,6 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="not_submitted", r
                 output_directory: None,
                 history_seed: None,
                 continuity_seed: seed,
-                continuity_history: false,
                 interruption: None,
                 project_checkpoint: None,
                 project_checkpoint_required: false,
@@ -5893,7 +5881,6 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="not_submitted", r
                 output_directory: None,
                 history_seed: None,
                 continuity_seed: None,
-                continuity_history: false,
                 interruption: None,
                 project_checkpoint: None,
                 project_checkpoint_required: false,

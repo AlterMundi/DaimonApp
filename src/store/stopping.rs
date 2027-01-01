@@ -3,11 +3,6 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-/// By a range of the key, which its index serves: a `LIKE` reads the whole
-/// table. `;` is the character after `:`.
-const HELD_CARRIES: &str = "SELECT substr(key,17),value FROM bot_state
-     WHERE key >= 'stop_held_carry:' AND key < 'stop_held_carry;' ORDER BY rowid";
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StopTarget {
     pub key: SessionKey,
@@ -332,50 +327,6 @@ impl Store {
             },
         )
     }
-    /// Crosscheck 7d: an instruction R3 carried back while its topic's Stop
-    /// holds it waits here, unsent (`retained_unsent`), until the human lifts
-    /// that stop; it then runs once (`stop_held_carries`).
-    pub fn stop_hold_carry(&self, instruction: &str, key: SessionKey) -> Result<()> {
-        self.save_bot_state(
-            &format!("stop_held_carry:{instruction}"),
-            &format!("{}:{}", key.chat_id, key.thread_id),
-        )
-    }
-    pub fn stop_held_carries(&self) -> Result<Vec<(String, SessionKey)>> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        let mut q = conn.prepare(HELD_CARRIES)?;
-        let rows = q
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|(i, k)| {
-                let (c, t) = k.split_once(':')?;
-                Some((i, SessionKey::new(c.parse().ok()?, Some(t.parse().ok()?))))
-            })
-            .collect())
-    }
-    /// True while a held carried instruction has still not left waiting
-    /// (its dispatch was deferred): it stays held and is tried again.
-    pub fn stop_carry_waiting(&self, instruction: &str) -> Result<bool> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        Ok(conn
-            .query_row(
-                "SELECT phase IN ('queued','retained_unsent') FROM interaction_instructions WHERE id=?1",
-                [instruction],
-                |r| r.get(0),
-            )
-            .optional()?
-            .unwrap_or(false))
-    }
-    pub fn stop_carry_released(&self, instruction: &str) -> Result<()> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        conn.execute(
-            "DELETE FROM bot_state WHERE key=?",
-            [format!("stop_held_carry:{instruction}")],
-        )?;
-        Ok(())
-    }
     pub fn stop_metadata(&self, human: i64) -> Result<Value> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let mut q=conn.prepare("SELECT id,phase FROM stop_operations WHERE human=? AND phase NOT IN ('resumed','resumed_with_failures','released','superseded') ORDER BY rowid DESC")?;
@@ -393,47 +344,24 @@ mod tests {
     use super::*;
     use crate::store::tests::defaults;
 
-    /// Asked every moment by the ingress: only the held ones, in the order they
-    /// came, and never by reading the whole table.
     #[test]
-    fn the_held_carries_are_read_by_their_key() {
+    fn the_deliveries_of_a_request_are_read_by_their_index() {
         let tmp = tempfile::tempdir().unwrap();
-        let store = Store::open(&tmp.path().join("carry.sqlite"), &[100], &defaults()).unwrap();
-        // Families that nothing writes, next to the one that is read.
-        store
+        let store = Store::open(&tmp.path().join("plan.sqlite"), &[100], &defaults()).unwrap();
+        let step: String = store
             .conn
             .lock()
             .unwrap()
-            .execute_batch("DROP TRIGGER temp.unclassified_bot_state")
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT doc FROM interaction_deliveries WHERE request_id='x'",
+                [],
+                |r| r.get(3),
+            )
             .unwrap();
-        for near in ["stop_held_carry", "stop_held_carry;x", "stop_held_carrz:x"] {
-            store.save_bot_state(near, "100:9").unwrap();
-        }
-        let key = SessionKey::new(100, Some(7));
-        for instruction in ["b", "a"] {
-            store.stop_hold_carry(instruction, key).unwrap();
-        }
-        let held = store.stop_held_carries().unwrap();
-        assert_eq!(held, [("b".to_owned(), key), ("a".to_owned(), key)]);
-        let conn = store.conn.lock().unwrap();
-        for (sql, index) in [
-            (HELD_CARRIES, "sqlite_autoindex_bot_state_1"),
-            (
-                "SELECT doc FROM interaction_deliveries WHERE request_id='x'",
-                "interaction_deliveries_by_request",
-            ),
-        ] {
-            let mut plan = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
-            let steps: Vec<String> = plan
-                .query_map([], |r| r.get(3))
-                .unwrap()
-                .collect::<rusqlite::Result<_>>()
-                .unwrap();
-            assert!(
-                steps[0].starts_with("SEARCH") && steps[0].contains(index),
-                "{steps:?}"
-            );
-        }
+        assert!(
+            step.starts_with("SEARCH") && step.contains("interaction_deliveries_by_request"),
+            "{step}"
+        );
     }
 
     #[test]
@@ -572,8 +500,8 @@ mod tests {
         );
         assert!(!store.stop_fenced(key).unwrap()); // An accepted failed turn is never replayed.
     }
-    /// Crosscheck 7a and 7c: a stop R3 writes for one topic (a stop of the
-    /// new engine) holds that topic alone, survives a restart, never stands in
+    /// Crosscheck 7a and 7c: a stop of one topic (one that the way back
+    /// once wrote) holds that topic alone, survives a restart, never stands in
     /// for a new stop of every topic, keeps its scope through the
     /// coordinator's own writes, and holds the topic's retained returns
     /// until it is lifted; then each is selected and handed once.

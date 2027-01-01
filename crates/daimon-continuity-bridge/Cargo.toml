@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
-description = "Translates one conversation between the old engine's continuity bundle (M1) and the new core's conversation bundle, both directions (core-spec M4, R2/R3)"
+description = "Translates one conversation from the old engine's continuity bundle (M1) to the new core's conversation bundle (core-spec M4, R2)"
 publish = false
 
 [lints]

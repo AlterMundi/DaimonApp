@@ -19,7 +19,7 @@ PARTS = [
     ('core (crates/daimon-core)', ['crates/daimon-core/src'], 10_000, 'core'),
     # M4: the entry flag shared by both engines (A.5: added within budget).
     # Raised by 150 for the cross-check of 2026-12-13: the withdrawal intents
-    # a stop or an R3 import writes before changing a second store (item 6),
+    # a stop writes before changing a second store (item 6),
     # the ordered log of first admission and withdrawal (item 5) and the
     # transactional schema migration (item 9); deleted with M6.
     # Over it since the checks of the local door (#1694, 75 lines in
@@ -28,14 +28,8 @@ PARTS = [
     # request nobody can check, or a Stop in one store only after a crash.
     ('engine flag (crates/daimon-engine-flag)', ['crates/daimon-engine-flag/src'], 1_650, 'core'),
     ('engine flag tests', ['crates/daimon-engine-flag/tests'], None, 'test'),
-    # M4: the translation between the engines' bundles (R2/R3); it maps
-    # every item the contract names, so it gets an adapter's budget. Raised
-    # by 100 for the topic's durable stop both ways, a return's producer and
-    # phase, and the check of each Telegram original's envelope (crosscheck
-    # 7a, 7c, 7f), net of the parsers it now takes from the lock file.
-    # Over it by a line or two for each field the core's records gained, and
-    # by the reason a turn stopped early (#1637, 21 lines), which goes back as
-    # text. To meet it that reason would be lost on the way back.
+    # M4: the translation between the engines' bundles (R2); it maps
+    # every item the contract names, so it gets an adapter's budget.
     ('continuity bridge (crates/daimon-continuity-bridge)', ['crates/daimon-continuity-bridge/src'], 1_600, 'core'),
     ('adapter: reference', ['adapters/reference/src'], 1_500, 'adapter'),
     # The kit is shared by the three production adapters instead of being

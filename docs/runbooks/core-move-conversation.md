@@ -2,8 +2,8 @@
 
 Core plan [§5.1 R2](../core-spec.md), as amended by review B1; mechanism in
 [ADR 0008](../adr/0008-engine-flag-and-handover-journal.md). This is the
-only supported way to change which engine serves a conversation. The way
-back is [R3](core-rollback-conversation.md).
+only supported way to change which engine serves a conversation. There is
+no way back.
 
 Start conditions (§0): every item of the agreements ledger done and verified
 live, the body on the shared Claude pool, no open P0 incident on the
@@ -74,8 +74,7 @@ step taken out of order is refused.
      console is not evidence.
 5. **Export** from the outgoing engine; `exported ID DIGEST` with the
    bundle's digest. From the old engine: `telecodex continuity export --config
-   CONFIG --topic KEY --out BASE.json.gz --native-goals READS.json` (R1), with the adapter's read of the native goal: the translation refuses a native goal nobody read, and one observed without a Gateway goal row (M1 carries only its objective's digest); keep `BASE.json.gz`, R3 completes
-   it. Before it, `telecodex continuity prepare-r2 --config CONFIG --topic KEY`
+   CONFIG --topic KEY --out BASE.json.gz --native-goals READS.json` (R1), with the adapter's read of the native goal: the translation refuses a native goal nobody read, and one observed without a Gateway goal row (M1 carries only its objective's digest). Before it, `telecodex continuity prepare-r2 --config CONFIG --topic KEY`
    brings the topic's open session requests into the engine flag ledger by
    id, so a stop on the new engine finds them (review r11); it refuses a
    topic not opted in or without this handover in progress. The export
@@ -99,8 +98,7 @@ step taken out of order is refused.
    On `Conflict` or `NoHandover` nothing changed: start again from step 1.
 10. **Release.** `release ID`. The incoming engine activates the
     conversation and takes the journal from the recorded position; the
-    outgoing engine retires its copy (its worker ends; the copy stays
-    dormant).
+    outgoing engine's copy stays held.
 11. **Live exchange** (§2): the human writes, the daimon answers in the same
     thread remembering the previous turns, and the human can stop it and
     see it stop.
