@@ -106,3 +106,33 @@ fn the_oldest_make_room_and_what_does_not_fit_is_said() {
     of.keep(&json!({}), "audio/wav", &[5; 100]).unwrap();
     assert!(!of.folder.join("full").exists());
 }
+
+/// An app that did not hear the answer says it again: it is the one that there
+/// is, also after its time was counted from the first, and one whose keeping was
+/// cut is made whole.
+#[test]
+fn the_same_one_again_takes_no_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let of = sounds(dir.path(), 1 << 20);
+    let source = json!({"id": "o", "conversation": "1:2"});
+    of.keep(&source, "audio/ogg", &[1; 100]).unwrap();
+    let was = of.all().unwrap().remove(0);
+    std::fs::write(dir.path().join("sounds/other"), "").unwrap();
+    for _ in 0..3 {
+        // in another second, when its receipt would say another time
+        age(&of, 1, 1);
+        of.keep(&source, "audio/ogg", &[1; 100]).unwrap();
+    }
+    let all = of.all().unwrap();
+    assert_eq!((all.len(), &all[0].receipt), (1, &was.receipt));
+    assert!(
+        of.folder.join("other").exists(),
+        "it was not looked for room"
+    );
+    std::fs::remove_file(&was.receipt).unwrap();
+    of.keep(&source, "audio/ogg", &[1; 100]).unwrap();
+    assert_eq!(there(&of), [1]);
+    std::fs::remove_file(of.folder.join(&was.sound)).unwrap();
+    of.keep(&source, "audio/ogg", &[1; 100]).unwrap();
+    assert_eq!(there(&of), [1]);
+}

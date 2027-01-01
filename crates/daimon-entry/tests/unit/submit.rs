@@ -1,7 +1,7 @@
 use std::sync::Mutex;
 
 use daimon_core::model::{AuthorEvidence, InputKind};
-use daimon_engine_flag::{Engine, FlagStore};
+use daimon_engine_flag::{Engine, FlagStore, IngressKind};
 
 use super::*;
 use crate::ingress::{self, Item};
@@ -144,7 +144,62 @@ fn an_order_that_waited_is_not_given_and_one_that_was_taken_is_said_again() {
     assert!(more("7", json!({"given_ago_ms": null, "text": "/stop"})).is_err());
     let all = here.journal();
     let stops = all.iter().filter(|one| one.is_stop()).count();
-    assert_eq!((all.len(), stops), (5, 1));
+    // in time, those words are one too
+    assert_eq!((all.len(), stops), (5, 2));
+}
+
+/// What the Gateway writes of an order, this writes: who serves the conversation
+/// takes it, and its model never reads it.
+#[test]
+fn an_order_is_written_as_what_it_is_and_not_as_words() {
+    let here = here();
+    let key = ConversationKey::new("100:8");
+    let store = here.flag.with(|s| s.register_entry(&key, "A", 1));
+    store.unwrap().unwrap();
+    let mut n = 0;
+    let mut gives = |more: Value| {
+        n += 1;
+        let mut it = json!({ "id": format!("3b1f0c2e-0000-4000-8000-00000000001{n}") });
+        let its = it.as_object_mut().unwrap();
+        its.extend(more.as_object().unwrap().clone());
+        here.gives(&it).unwrap();
+    };
+    gives(json!({"text": "pará"}));
+    gives(json!({"text": "/resume", "typed": "#A /resume"}));
+    gives(json!({"text": "/status"}));
+    gives(json!({"text": "/goal go on", "named": true}));
+    // the general one has this as its text, where they chose none
+    gives(json!({"text": "/goal go on"}));
+    let all: Vec<_> = (here.journal().iter())
+        .map(|e| (e.kind, e.payload["op"].clone(), e.payload["typed"].clone()))
+        .collect();
+    let control = IngressKind::Control;
+    assert_eq!(
+        all,
+        [
+            (control, json!("stop"), json!("pará")),
+            (control, json!("resume"), json!("#A /resume")),
+            (IngressKind::Human, Value::Null, Value::Null),
+        ]
+    );
+    assert!(here.journal().iter().all(|e| e.payload["author"] == 100));
+    let commands = here.flag.with(|s| s.commands(&key)).unwrap().unwrap();
+    let commands: Vec<_> = (commands.iter())
+        .map(|e| (e.payload["command"].clone(), e.payload["args"].clone()))
+        .collect();
+    assert_eq!(
+        commands,
+        [
+            (json!("/status"), json!("")),
+            (json!("/goal"), json!("go on"))
+        ]
+    );
+    let stop = &here.journal()[0];
+    assert!(matches!(ingress::item(&here.config, stop), Item::Control(op) if op == "stop"));
+    // what is of everything is of no one conversation
+    for text in ["/stop all", "/resume all"] {
+        assert!(here.gives(&json!({"text": text})).is_err(), "{text}");
+    }
 }
 
 /// An identity is of one thing, for all the conversations of the being.

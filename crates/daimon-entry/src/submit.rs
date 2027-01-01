@@ -21,6 +21,9 @@
 //!   down any voice message of this conversation ([`crate::media`]).
 //! - **One thing for each identity**, in whatever conversation
 //!   (`daimon_engine_flag::FlagStore::give`).
+//! - **An order is none of its words.** A Stop, what takes it back and a command
+//!   are written as what they are, as the Gateway writes them: who serves the
+//!   conversation takes them, and its model reads none.
 //! - **One that sleeps.** A conversation with no entry running has nobody to
 //!   take it. The entry of the general one does, and only it: it writes the item
 //!   in the journal of the other, which is what wakes it, and keeps nothing of
@@ -33,10 +36,10 @@ use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
-use daimon_core::files::digest;
 use daimon_core::model::{ReturnAddress, Surface};
 use daimon_engine_flag::{
-    ConversationKey, Given as Came, Giving, JournalEntry, canonical_key, typed_command,
+    ConversationKey, Gave, Given as Came, Giving, OWN_COMMANDS, Way, canonical_key, control,
+    of_all, typed_command,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -134,47 +137,44 @@ struct File {
 }
 
 impl Submission {
-    /// What makes the same id the same original: all that the person gave, and
-    /// nothing of when or from where it came again.
-    fn content(&self) -> String {
-        // Where it went by itself is not in it: said again after a name changed,
-        // the same words could choose another one.
-        let to = self.named.then_some(&self.to);
-        let it = json!([to, self.person, self.wrote(), self.recording, self.files]);
-        digest(it.to_string().as_bytes())
+    /// What it is, with these files.
+    fn gave<'a>(&'a self, recording: Option<&'a Value>, files: &'a [Value]) -> Gave<'a> {
+        Gave {
+            person: &self.person,
+            to: &self.to,
+            chosen: self.named,
+            text: &self.text,
+            typed: self.typed.as_deref(),
+            recording,
+            files,
+        }
     }
 
-    fn wrote(&self) -> &str {
-        self.typed.as_ref().unwrap_or(&self.text)
-    }
-
-    /// Whether what came by the Gateway under its identity is this, where it can
-    /// be told.
-    fn is(&self, there: &JournalEntry) -> Option<bool> {
-        let p = &there.payload;
-        if !p[DOOR].is_null() {
-            return Some(p[DOOR]["content"] == self.content());
+    /// What it asks of who serves the conversation, if it is an order, and how it
+    /// is taken.
+    fn order(&self) -> Option<(Way, Value)> {
+        let plain = self.recording.is_none() && self.files.is_empty();
+        if let Some(op) = control(&self.text, plain) {
+            return Some((Way::Control, json!({ "op": op })));
         }
-        let spoken = p["voice"] == true;
-        if spoken != self.recording.is_some() {
-            return Some(false);
-        }
-        if self.named && there.conversation.as_str() != self.to {
-            return Some(false);
-        }
-        let files = |f: &Value| f.as_array().is_some_and(|f| !f.is_empty());
-        let wrote = p["typed"].as_str().or(p["text"].as_str());
-        if spoken || files(&p["files"]) || !self.files.is_empty() {
-            return None;
-        }
-        Some(wrote == Some(self.wrote()))
+        let (name, args) = typed_command(&self.text).filter(|_| plain)?;
+        // Where they chose no conversation, the general one has some of them as
+        // its text, and its entry reads them there.
+        let chosen = self.named || self.typed.is_some();
+        let its = chosen || OWN_COMMANDS.contains(&name.as_str());
+        its.then(|| {
+            (
+                Way::Command,
+                json!({"op": "command", "command": name, "args": args}),
+            )
+        })
     }
 
     /// Why it is not taken now, if it is not there already.
     fn late(&self) -> Option<&'static str> {
         const LATE: &str = "it came too late: it was not given";
-        let order = || typed_command(&self.text).is_some();
         let words = self.recording.is_none() && self.files.is_empty();
+        let order = || control(&self.text, true).is_some() || typed_command(&self.text).is_some();
         let late = self.given_ago_ms.map_or_else(order, |ago| ago > ORDERS);
         (words && late).then_some(LATE)
     }
@@ -188,7 +188,7 @@ impl Submission {
         if self.id.len() != 36 || !self.id.chars().all(plain) || self.grant.is_empty() {
             return Err("it has no identity, or no permission".into());
         }
-        if self.wrote().len() > WORDS || self.files.len() > FILES {
+        if self.typed.as_ref().unwrap_or(&self.text).len() > WORDS || self.files.len() > FILES {
             return Err("it is longer than what is taken".into());
         }
         let words = !self.text.trim().is_empty() || !self.files.is_empty();
@@ -203,23 +203,51 @@ impl Submission {
         {
             return Err("a file has no digest".into());
         }
+        // It is of no one conversation: here nobody takes it for a word of theirs.
+        let plain = self.recording.is_none() && self.files.is_empty();
+        let command = typed_command(&self.text).filter(|_| plain);
+        if command.is_some_and(|(name, args)| of_all(&name, args).is_some()) {
+            return Err("it is not for one conversation".into());
+        }
         Ok(())
     }
 
-    /// The item of the journal: what `ingress::web` reads. An earlier release
-    /// does not know what a recording is, and gives it as a file of the message.
-    fn item(&self, door: &Value, by: &str, now: u64) -> Value {
-        let files: Vec<_> = self.recording.iter().chain(&self.files).collect();
-        let spoken = self.recording.is_some();
-        json!({
-            "text": self.text, "typed": self.typed, "client_id": self.id, "author": self.person,
-            "voice": spoken, "recording": spoken, "files": files, "client": self.client,
+    /// The item of the journal: what `ingress` reads. An earlier release does not
+    /// know what a recording is, and gives it as a file of the message. `order`:
+    /// what it asks, if it is none of its words.
+    fn item(
+        &self,
+        gave: &Gave<'_>,
+        order: Option<&Value>,
+        door: &Value,
+        by: &str,
+        now: u64,
+    ) -> Value {
+        // As the Gateway names them.
+        let author = self
+            .person
+            .parse::<i64>()
+            .map_or(json!(self.person), |n| json!(n));
+        let mut item = json!({
+            "client_id": self.id, "author": author, "typed": self.typed,
             "return": {"surface": "web", "conversation": PLACE, "message": format!("{ASKED}{}", self.id)},
             DOOR: {
-                "channel": "app", "door": door, "received_by": by, "grant": self.grant, "content": self.content(),
+                "channel": "app", "door": door, "received_by": by, "grant": self.grant, "content": gave.content(),
                 "taken_at": now, "given_at": self.given_ago_ms.map(|ago| now.saturating_sub(ago)),
             },
-        })
+        });
+        let more = if let Some(order) = order {
+            item["typed"] = gave.typed.unwrap_or(gave.text).into();
+            order.clone()
+        } else {
+            let files: Vec<_> = gave.recording.into_iter().chain(gave.files).collect();
+            let spoken = gave.recording.is_some();
+            json!({"text": self.text, "voice": spoken, "recording": spoken, "files": files, "client": self.client})
+        };
+        for (name, value) in more.as_object().into_iter().flatten() {
+            item[name] = value.clone();
+        }
+        item
     }
 }
 
@@ -306,7 +334,11 @@ fn keep(
     let here = config.conversation.id.as_str();
     let key = ConversationKey::new(&said.to);
     let dedup = format!("web:{}", said.id);
-    let item = said.item(door, here, now());
+    let (recording, files) = (said.recording.as_ref().map(|f| json!(f)), json!(said.files));
+    let files = files.as_array().map_or(&[][..], Vec::as_slice);
+    let gave = said.gave(recording.as_ref(), files);
+    let order = said.order();
+    let item = said.item(&gave, order.as_ref().map(|(_, it)| it), door, here, now());
     if said.to != here {
         if !general {
             return Err("it is not for this conversation".into());
@@ -324,13 +356,13 @@ fn keep(
         }
     }
     let giving = Giving {
-        key: &key,
         dedup: &dedup,
-        content: &said.content(),
+        gave,
+        way: order.as_ref().map_or(Way::Words, |(way, _)| *way),
         item: &item,
         refused: said.late(),
     };
-    match flag.with(|s| s.give(giving, now(), |there| said.is(there))) {
+    match flag.with(|s| s.give(giving, now())) {
         Some(Ok(Came::Taken | Came::Again)) => Ok(json!({ "submitted": said.id })),
         Some(Ok(Came::Other)) => Err("another one has this identity".into()),
         Some(Ok(Came::Refused(why))) => Err(why.into()),

@@ -49,7 +49,9 @@ mod pauses;
 // one source, compiled into both crates, so neither depends on the other.
 #[path = "../../daimon-core/src/declaration/result.rs"]
 mod result;
+mod stop_phrase;
 mod store;
+mod typed;
 
 use std::fmt;
 
@@ -63,7 +65,7 @@ pub use gateway::{
     GatewayDelivery, GatewayFile, JournalOutcome, gateway_files, read_gateway_file,
     stage_gateway_file,
 };
-pub use given::{Given, Giving};
+pub use given::{Gave, Given, Giving, Known, Several, Way, author, one};
 pub use handover::{Handover, Step, StopOutcome, WriterEvidence};
 pub use holds::{HoldRow, HoldSaid};
 pub use intent::WithdrawalIntent;
@@ -84,7 +86,9 @@ pub use result::{
     Declaration, Disposition as EventKind, disposition as declared_disposition,
     rule as disposition, split as declaration,
 };
+pub use stop_phrase::is_stop_order;
 pub use store::{FlagStore, Held, canonical_key, explicit_key};
+pub use typed::{Chosen, OWN_COMMANDS, OfAll, Typed, called, control, meant, of_all};
 
 /// An engine that can own a conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

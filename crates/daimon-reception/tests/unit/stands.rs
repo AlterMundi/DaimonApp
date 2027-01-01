@@ -1,5 +1,5 @@
 use daimon_core::store::Store;
-use daimon_engine_flag::{ConversationKey, EntryPoint, IngressKind};
+use daimon_engine_flag::{ConversationKey, EntryPoint, Gave, Giving, IngressKind, Way};
 use rusqlite::Connection;
 
 use super::*;
@@ -175,4 +175,82 @@ fn another_persons_and_not_known_are_no_absence() {
     let being = Being::new();
     std::fs::remove_file(being.dir.path().join("flag.sqlite")).unwrap();
     assert!(matches!(being.asks(ID), Err(Refusal::Unavailable(_))));
+}
+
+/// The order in which they are found says nothing: two that are not one thing,
+/// and one that does not say whose it is, are not known.
+#[test]
+fn what_cannot_be_told_is_not_known_and_none_is_chosen() {
+    let unknown = |being: &Being| {
+        let it = being.asks(ID);
+        assert!(matches!(it, Err(Refusal::Unavailable(_))), "{it:?}");
+    };
+    for (one, two) in [(100, 200), (200, 100), (100, 100)] {
+        let mut being = Being::new();
+        being.gives("1:8", &json!(one));
+        being.gives("1:9", &json!(two));
+        unknown(&being);
+    }
+    let mut being = Being::new();
+    being.gives("1:9", &Value::Null);
+    unknown(&being);
+    // two cores have it, and the journal none
+    let being = Being::new();
+    drop(Store::open(&being.all[1].store).unwrap());
+    for core in 0..2 {
+        being.keeps(core, "original", &original("100", "answered", &json!([])));
+    }
+    unknown(&being);
+}
+
+/// An order is kept by no core: it is here, as it was typed, and also after the
+/// journal forgot its words.
+#[test]
+fn an_order_that_a_door_gave_is_here_after_it_was_applied() {
+    let mut being = Being::new();
+    let mut gives = |person: &str, n: u8| {
+        let text = "#One /stop";
+        let (dedup, item) = (
+            format!("web:{}{n}", &ID[..35]),
+            json!({"op": "stop", "typed": text, "author": 100}),
+        );
+        let gave = Gave {
+            person,
+            to: "1:9",
+            chosen: false,
+            text: "/stop",
+            typed: Some(text),
+            recording: None,
+            files: &[],
+        };
+        let it = Giving {
+            dedup: &dedup,
+            gave,
+            way: Way::Control,
+            item: &item,
+            refused: None,
+        };
+        being.journal.give(it, 1).unwrap();
+    };
+    gives("100", 1);
+    gives("200", 2);
+    let said = being.here();
+    assert_eq!(
+        (&said["text"], &said["phase"], &said["topic"]),
+        (
+            &json!("#One /stop"),
+            &json!("journaled"),
+            &json!("topic-1:9")
+        )
+    );
+    assert_eq!(said["sha256"], json!(sha256("#One /stop")));
+    let raw = Connection::open(being.dir.path().join("flag.sqlite")).unwrap();
+    raw.execute("DELETE FROM journal", []).unwrap();
+    let said = being.here();
+    assert_eq!(
+        (&said["conversation"], &said["sha256"], &said["phase"]),
+        (&json!("1:9"), &Value::Null, &json!("journaled"))
+    );
+    let other = format!("{}2", &ID[..35]);
+    assert_eq!(being.asks(&other), Ok(Stands::Foreign));
 }

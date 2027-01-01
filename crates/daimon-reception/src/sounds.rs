@@ -4,7 +4,8 @@
 //!
 //! Each one is a file named by its SHA-256, and a receipt of it
 //! (`telecodex.original-audio/v1`, as the dashboard wrote them) named by that of
-//! the receipt: `RECEIPT.json`. Whoever wants one for good makes an empty file
+//! what it is of and of the sound: `RECEIPT.json`. So the same one that comes
+//! again is the one that there is, and takes no room. Whoever wants one for good makes an empty file
 //! `RECEIPT.kept` beside it, and it stays until they take that away. The
 //! oldest of the others make room for a new one, and the file `early.json` says how
 //! many went before their time and since when all are there: nobody counts on days
@@ -58,6 +59,12 @@ impl Sounds {
         make(&self.folder).map_err(wrong)?;
         let now = SystemTime::now();
         let digest = crate::grants::sha256(sound);
+        let (path, whose) = (self.folder.join(&digest), json!([source, digest]));
+        let name = crate::grants::sha256(whose.to_string());
+        let name = self.folder.join(format!("{name}.json"));
+        if name.exists() && path.exists() {
+            return Ok(()); // it came again
+        }
         let size = sound.len() as u64;
         let at = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let receipt = json!({"schema": "telecodex.original-audio/v1", "speaker": "human",
@@ -75,13 +82,11 @@ impl Sounds {
                 "there is no room for what was said: all that is there was chosen to stay".into(),
             );
         }
-        let path = self.folder.join(&digest);
         if !path.exists() {
             write(&path, sound).map_err(wrong)?;
         }
         // The receipt goes last: without it there is no recording.
-        let name = format!("{}.json", crate::grants::sha256(receipt.as_bytes()));
-        write(&self.folder.join(name), receipt.as_bytes()).map_err(wrong)?;
+        write(&name, receipt.as_bytes()).map_err(wrong)?;
         match std::fs::remove_file(full) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
             _ => Ok(()),

@@ -1259,7 +1259,7 @@ impl Store {
         if body.trim().is_empty() && !permits_file_only {
             bail!("Write a message after the selector");
         }
-        // What comes with something attached is content, as `web_control` reads
+        // What comes with something attached is content, as `daimon_engine_flag::control` reads
         // it, and so is a recording that had waited when it came in (#1788).
         let order = match &input.voice {
             Some(voice) => voice.late != Some(true),
@@ -1300,7 +1300,7 @@ impl Store {
         }
         let inherited = selected_focus.filter(|f| !f.requests.is_empty());
         // A typed stop order for the selected topic is its scoped /interrupt.
-        if interrupt || order && crate::stop_phrase::is_stop_order(body) {
+        if interrupt || order && daimon_engine_flag::is_stop_order(body) {
             input.phase = "interruption".into();
             input.routing = Some(ConversationRouting {
                 subscription_limit: None,

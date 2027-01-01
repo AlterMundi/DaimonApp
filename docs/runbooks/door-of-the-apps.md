@@ -19,19 +19,33 @@ Nothing of this needs root but the address, which is in the proxy.
    | `main` | the general conversation, `CHAT:THREAD` |
    | `listen` | `127.0.0.1:PORT`, a free one. Never another address: the proxy is what is seen outside |
    | `files` | the `flag_store` of the entries |
-   | `devices` | `folder`: the `grants_dir` of the web, the same one; `origin`, `binding`, `human_ref`: as the web has them, or no device that is in goes on being so; `permits`: what the person may do now, below |
+   | `devices` | `folder`: the `grants_dir` of the web, the same one; `settings`: the TOML of the web, which says for whom and for what they stand, below |
    | `state` | a folder of its own, 0700: until where the apps were told, for the next process |
    | `accepts` | `entry`: its path in the Home (`/interaction/`), for a new device |
    | `alerts` | `person.json` of who watches the alerts. While the web watches them, leave it out |
    | `reads` | `command`, `voices`, `voice`: who reads aloud, and the voices with the file of each |
    | `sounds` | `folder`, `days`, `most`: where the recordings are kept, and the bounds of it |
 
-   `permits` names the two places where it is said what the person may do, and both are read
-   at each request, as the web does: `settings`, the TOML of the web, of which its
-   `[shared_auth]` is read (`enabled`, `artifact_access` for the files, `alerts_access`,
-   `workspace_access` for the list of conversations); and `people`, `telegram.sqlite3`, with who
-   is let in. Who turns one of them off there turns it off in the apps, with the device that
-   they have. If they cannot be read, nobody is answered until they can.
+   What an app may do is decided in one place (`Authority::may`), for each thing that it asks
+   and again before what it waited for is given: to see a conversation, to write in the
+   general one or in another, to leave a file, to hear. It is read each time from `settings`:
+   its `origin`, `prefix`, `application_id` and the `home_origin` and `human_ref` of its
+   `[shared_auth]`, which are what a device was accepted for; what that sign-in gives
+   (`enabled`, `artifact_access`, `alerts_access`, `workspace_access`); and, in the settings of
+   the Gateway that its `receiver_config` names, that the person is the paired one
+   (`session_control.human_id`) and is let in (`startup_admin_ids`). Who changes one of them
+   there changes it in the apps, with the device that they have, and no store of the Gateway
+   is read for it. If they cannot be read, nobody is answered until they can. So the TOML of
+   the web stays for as long as this door does, also once the web is gone.
+
+   **How an app is cut.** The person takes its device back in their Home: what it asks next is
+   refused. Only they have devices here, and only they accept one, signed in at their Home.
+   `/deny` in Telegram is of who writes to the Gateway, and does not cut an app.
+
+   An order (`/stop`, a stop phrase, `/resume`, another command) is for who serves the
+   conversation, as by the Gateway: what the text names (`#Topic`) and what was chosen in the
+   app are one and the same and there, or nothing is done and the person is told. What is of
+   all the conversations at once (`/stop all`) is not taken here.
 
    There is nobody to write recordings down here: the conversation that takes one does, as
    it does with a voice message of Telegram (`voice` in its `entry.json`).

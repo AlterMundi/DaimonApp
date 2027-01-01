@@ -41,7 +41,7 @@ use serde_json::{Map, Value};
 pub use accept::Accepts;
 use cores::{Cores, Lacks};
 pub use grants::{Device, Grants, Unknown};
-pub use permits::{May, Permits};
+pub use permits::{Act, Authority, Gives, Permits};
 pub use sounds::Sounds;
 use stands::{Stands, stands};
 pub use tail::{Kept, Missed, Tail};

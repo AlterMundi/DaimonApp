@@ -1188,6 +1188,13 @@ impl FlagStore {
         Ok(rows)
     }
 
+    /// What each conversation is called now, of those that an entry registered.
+    pub fn names(&self) -> Result<Vec<(ConversationKey, String)>, FlagError> {
+        let mut all = self.conn.prepare("SELECT id, name FROM conversations")?;
+        let all = all.query_map([], |r| Ok((ConversationKey(r.get(0)?), r.get(1)?)))?;
+        Ok(all.collect::<Result<_, _>>()?)
+    }
+
     /// The conversation of the new engine a selector names: its key
     /// (`CHAT:THREAD`) or its name, case-insensitive, with or without a
     /// leading `#`. A selector in the form of a key is only a key, never
@@ -1621,14 +1628,7 @@ impl FlagStore {
         let tx = self.tx()?;
         expire_in(&tx, now)?;
         let owner = owner_in(&tx, key)?;
-        let outcome = match handover_of(&tx, key)? {
-            None => StopOutcome::NoHandover { owner },
-            Some(h) if h.step == Step::Flipped => StopOutcome::AfterFlip { owner },
-            Some(h) => {
-                abort_in(&tx, &h, now, "human stop")?;
-                StopOutcome::Aborted { handover: h, owner }
-            }
-        };
+        let outcome = stop_first_in(&tx, key, now)?;
         let asleep = owner.engine.is_none() && receiving == Engine::Old;
         let admission = if asleep && quiet_in(&tx, key, receiving)? {
             Admission::Direct {
@@ -1671,16 +1671,45 @@ pub fn canonical_key(selector: &str) -> Option<String> {
     explicit_key(selector).map(|(chat, thread)| format!("{chat}:{thread}"))
 }
 
-/// [`FlagStore::journaled`], also within a write.
+/// [`FlagStore::with_identity`], also within a write.
 pub(crate) fn with_identity(
     conn: &Connection,
     dedup: &str,
 ) -> Result<Vec<JournalEntry>, FlagError> {
-    entries(
-        conn,
-        &format!("SELECT {ENTRY_COLUMNS} FROM journal WHERE dedup = ?1 ORDER BY seq"),
-        &[&dedup],
-    )
+    let of = |table: &str| format!("SELECT {ENTRY_COLUMNS} FROM {table} WHERE dedup = ?1");
+    let mut all = Vec::new();
+    for table in ["journal", "told", "commands"] {
+        all.extend(entries(conn, &of(table), &[&dedup])?);
+    }
+    // What the Gateway sent on to a conversation that they chose is there under
+    // an identity of its own, and says which message of the app it is.
+    if let Some(id) = dedup.strip_prefix("web:") {
+        let sent = format!(
+            "SELECT {ENTRY_COLUMNS} FROM journal
+             WHERE dedup >= 'instruction:' AND dedup < 'instruction;'
+               AND json_extract(payload, '$.return.message') = ?1"
+        );
+        all.extend(entries(conn, &sent, &[&id])?);
+    }
+    all.sort_by_key(|e| e.seq);
+    Ok(all)
+}
+
+/// A Stop comes before a move that did not end: it goes no further.
+pub(crate) fn stop_first_in(
+    tx: &Transaction<'_>,
+    key: &ConversationKey,
+    now: u64,
+) -> Result<StopOutcome, FlagError> {
+    let owner = owner_in(tx, key)?;
+    Ok(match handover_of(tx, key)? {
+        None => StopOutcome::NoHandover { owner },
+        Some(h) if h.step == Step::Flipped => StopOutcome::AfterFlip { owner },
+        Some(h) => {
+            abort_in(tx, &h, now, "human stop")?;
+            StopOutcome::Aborted { handover: h, owner }
+        }
+    })
 }
 
 /// [`FlagStore::journal_for_owner`], within a write.
@@ -2006,9 +2035,10 @@ impl FlagStore {
         )
     }
 
-    /// The items of every conversation that came with this identity
-    /// (observation). One that was applied long ago is not there any more.
-    pub fn journaled(&self, dedup: &str) -> Result<Vec<JournalEntry>, FlagError> {
+    /// What came under an identity, by whatever way and in whatever conversation:
+    /// what waits or was applied, the commands, and what its person was told that
+    /// nobody takes. Each one that there is, the first first.
+    pub fn with_identity(&self, dedup: &str) -> Result<Vec<JournalEntry>, FlagError> {
         with_identity(&self.conn, dedup)
     }
 
@@ -2683,15 +2713,7 @@ impl FlagStore {
     pub fn stop(&mut self, key: &ConversationKey, now: u64) -> Result<StopOutcome, FlagError> {
         let tx = self.tx()?;
         expire_in(&tx, now)?;
-        let owner = owner_in(&tx, key)?;
-        let outcome = match handover_of(&tx, key)? {
-            None => StopOutcome::NoHandover { owner },
-            Some(h) if h.step == Step::Flipped => StopOutcome::AfterFlip { owner },
-            Some(h) => {
-                abort_in(&tx, &h, now, "human stop")?;
-                StopOutcome::Aborted { handover: h, owner }
-            }
-        };
+        let outcome = stop_first_in(&tx, key, now)?;
         tx.commit()?;
         Ok(outcome)
     }

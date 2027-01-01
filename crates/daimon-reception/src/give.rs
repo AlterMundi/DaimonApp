@@ -9,10 +9,13 @@
 //!   is no third way.
 //! - **Its words may choose it.** A message to no conversation in particular
 //!   that begins with `#Topic` is for that one, as the Gateway has it, and no
-//!   other has a word of it.
+//!   other has a word of it. An order goes to the one that its words and the app
+//!   say, and if they do not say one and the same, to none
+//!   (`daimon_engine_flag::meant`, which the Gateway asks too).
 //! - **Nothing is given twice.** An entry that may have it is not asked again
 //!   here: the same id, given again by the app, is the same original.
 
+use std::collections::HashMap;
 use std::io::{BufRead as _, BufReader, ErrorKind, Read as _, Write as _};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -20,13 +23,14 @@ use std::time::Duration;
 
 use daimon_client::v1::{Binding, OriginalFile, OriginalSubmit, Reference};
 use daimon_engine_flag::{
-    ConversationKey, FlagStore, explicit_selector, read_gateway_file, stage_gateway_file,
+    Chosen, ConversationKey, FlagStore, Gave, Typed, called, meant, read_gateway_file,
+    stage_gateway_file,
 };
 use daimon_stream::Conversation;
 use serde_json::{Value, json};
 
 use crate::grants::sha256;
-use crate::{Config, Device};
+use crate::{Act, Config, Device};
 
 /// The largest file, and the most that those of a message are, in bytes.
 pub(crate) const FILE: u64 = 20 * 1024 * 1024;
@@ -123,6 +127,8 @@ pub(crate) fn is_id(id: &str) -> bool {
 pub(crate) struct Message {
     doors: Vec<PathBuf>,
     pub(crate) says: Value,
+    /// It was given before, and is there.
+    again: bool,
 }
 
 impl Message {
@@ -133,13 +139,32 @@ impl Message {
     }
 }
 
-/// Keeps what the person said, as the entry that writes it down finds it.
-pub(crate) fn sound(store: &Path, mime: &str, bytes: &[u8]) -> Result<Value, Not> {
-    let kept = stage_gateway_file(store, bytes);
-    let kept = kept.map_err(|e| Not::Given(format!("the recording could not be kept: {e}")))?;
+/// What they said, as the entry that writes it down is told of it.
+pub(crate) fn sound(mime: &str, bytes: &[u8]) -> Value {
     let mime = mime.split(';').next().unwrap_or_default().trim();
     let kind = mime.rsplit('/').next().unwrap_or_default();
-    Ok(json!({"name": format!("voice.{kind}"), "media_type": mime, "sha256": kept}))
+    json!({"name": format!("voice.{kind}"), "media_type": mime, "sha256": sha256(bytes)})
+}
+
+/// Keeps its bytes where that entry finds them. If it cannot, another one that
+/// came with the same identity may have arrived: it is not said that none did.
+pub(crate) fn hold(store: &Path, bytes: &[u8]) -> Result<(), Not> {
+    let kept = stage_gateway_file(store, bytes);
+    kept.map(drop)
+        .map_err(|e| Not::Sure(format!("a recording could not be kept: {e}")))
+}
+
+/// The conversation that they chose in the app for it, if they chose one.
+fn reply(original: &OriginalSubmit) -> Option<&Value> {
+    original.more.get("reply").filter(|r| !r.is_null())
+}
+
+/// What is asked with it.
+pub(crate) fn act(original: &OriginalSubmit) -> Act {
+    match reply(original) {
+        Some(_) => Act::WriteTo,
+        None => Act::Write,
+    }
 }
 
 /// What a device of the person gives, as an entry takes it. `late`: how long it
@@ -151,7 +176,7 @@ pub(crate) fn message(
     all: &[Conversation],
     device: &Device,
     original: &OriginalSubmit,
-    recording: Option<Value>,
+    recording: Option<&Value>,
     late: u64,
 ) -> Result<Message, Not> {
     let OriginalSubmit {
@@ -174,12 +199,12 @@ pub(crate) fn message(
             "the conversation changed; look at it and send it again".into(),
         ));
     }
-    let (mut files, mut reply) = (Vec::new(), None);
+    let mut files = Vec::new();
     for (name, value) in more {
         match name.as_str() {
             _ if value.is_null() => {}
-            "files" => files = attached(store, value)?,
-            "reply" => reply = Some(value),
+            "files" => files = attached(value)?,
+            "reply" => {}
             // Never dropped in silence: it is part of what they send.
             other => {
                 return Err(Not::Given(format!("{other} is not taken here yet")));
@@ -189,45 +214,72 @@ pub(crate) fn message(
     if text.trim().is_empty() && files.is_empty() && recording.is_none() {
         return Err(Not::Asked("A message has words or a file"));
     }
-    let main = (all.iter()).find(|c| Some(&c.id) == config.main.as_ref());
-    let named = reply.is_some();
-    let mut words = text.as_str();
-    let to = match reply {
-        None => {
-            let main =
-                main.ok_or_else(|| Not::Given("there is no general conversation here".into()))?;
-            match chosen(store, all, main, text)? {
-                None => main,
-                Some((_, "")) if files.is_empty() => {
-                    return Err(Not::Given("write a message after the selector".into()));
-                }
-                Some((to, rest)) => {
-                    words = rest;
-                    to
-                }
-            }
-        }
-        Some(named) => {
-            let its = |c: &&Conversation| destination(c).is_some_and(|d| json!(d) == *named);
-            all.iter().find(its).ok_or_else(|| {
-                Not::Given("that conversation is not there, or it changed".to_owned())
-            })?
-        }
+    let named: Vec<_> = (files.iter())
+        .map(|f| json!({"name": f.name, "media_type": f.mime, "sha256": f.sha256}))
+        .collect();
+    let chosen = reply(original).map_or(Chosen::Nothing, |named| {
+        let its = |c: &&Conversation| destination(c).is_some_and(|d| json!(d) == *named);
+        all.iter().find(its).map_or(Chosen::Gone, Chosen::One)
+    });
+    let named_one = chosen != Chosen::Nothing;
+    // Given before, it is where it went, whatever it would choose now.
+    let gave = Gave {
+        person: &config.person,
+        to: match chosen {
+            Chosen::One(c) => &c.id,
+            Chosen::Nothing | Chosen::Gone => "",
+        },
+        chosen: named_one,
+        text,
+        typed: None,
+        recording,
+        files: &named,
     };
-    let doors = doors(store, to, main).map_err(|e| {
+    let found = known(store, &id.0, &gave, chosen == Chosen::Gone)?;
+    if let Found::Here(went) = found {
+        return Ok(Message {
+            doors: Vec::new(),
+            says: json!({ "submit": {"to": went} }),
+            again: true,
+        });
+    }
+    let goes = || {
+        let plain = files.is_empty() && recording.is_none();
+        let it = goes(config, store, all, chosen, text, plain)?;
+        if it.text.trim().is_empty() && plain {
+            return Err(Not::Given("write a message after the selector".into()));
+        }
+        still(store, &files)?;
+        Ok(it)
+    };
+    // Something has its identity, and who takes it tells whether it is this: where
+    // it is not known who that is, nor is it that it was not given.
+    let it = goes().map_err(|why| match (why, found) {
+        (Not::Given(why), Found::Something) => Not::Sure(why),
+        (why, _) => why,
+    })?;
+    let main = all.iter().find(|c| Some(&c.id) == config.main.as_ref());
+    // Their words reach into another conversation as what they choose in the app
+    // does, and take the same permission.
+    if Some(&it.to.id) != config.main.as_ref() && !device.authority.may(Act::WriteTo) {
+        return Err(Not::Given(
+            "this app writes only in the general conversation now. Nothing was sent".into(),
+        ));
+    }
+    let doors = doors(store, it.to, main).map_err(|e| {
         eprintln!("daimon-reception: where the entries are: {e}");
         Not::Given("the conversation cannot be reached now".into())
     })?;
     let mut says = json!({
-        "to": to.id, "id": id.0, "person": config.person, "text": words, "files": files,
-        "named": named,
+        "to": it.to.id, "id": id.0, "person": config.person, "text": it.text, "files": named,
+        "named": named_one,
         "client": {"surface": "daimonapp", "device": device.kind}, "grant": device.id,
     });
-    if words != text {
+    if it.text != text {
         says["typed"] = text.as_str().into();
     }
     if let Some(recording) = recording {
-        says["recording"] = recording;
+        says["recording"] = recording.clone();
     }
     if let Some(ago) = given_ago_ms {
         says["given_ago_ms"] = json!(ago.saturating_add(late));
@@ -235,55 +287,131 @@ pub(crate) fn message(
     Ok(Message {
         doors,
         says: json!({ "submit": says }),
+        again: false,
     })
 }
 
-/// The conversation that the beginning of a text chooses, and the rest of it. None
-/// if it names none of them: it is a word like another.
-fn chosen<'a, 't>(
+/// What has the identity of a message already.
+enum Found {
+    Nothing,
+    /// It is this, given by a door, and the conversation where it is.
+    Here(String),
+    /// What came by another way, which who takes it compares with this.
+    Something,
+}
+
+/// Looks for it. `lost`: the conversation that they chose is not there any more.
+fn known(store: &Path, id: &str, gave: &Gave<'_>, lost: bool) -> Result<Found, Not> {
+    let unknown = |e: daimon_engine_flag::FlagError| Not::Sure(format!("an identity: {e}"));
+    let dedup = format!("web:{id}");
+    let store = FlagStore::read_only(store).map_err(unknown)?;
+    let Some(there) = store.known(&dedup).map_err(unknown)? else {
+        let all = store.with_identity(&dedup).map_err(unknown)?;
+        return Ok(if all.is_empty() {
+            Found::Nothing
+        } else {
+            Found::Something
+        });
+    };
+    if lost {
+        return Err(Not::Sure("it went to a conversation that changed".into()));
+    }
+    if there.content == gave.content() {
+        Ok(Found::Here(there.conversation))
+    } else {
+        Err(Not::Given("another one has this identity".into()))
+    }
+}
+
+/// Where a message goes, and the words that are for that conversation.
+struct Goes<'a, 't> {
+    to: &'a Conversation,
+    text: &'t str,
+}
+
+/// Reads it as the Gateway does.
+fn goes<'a, 't>(
+    config: &Config,
     store: &Path,
     all: &'a [Conversation],
-    main: &Conversation,
+    chosen: Chosen<&'a Conversation>,
     text: &'t str,
-) -> Result<Option<(&'a Conversation, &'t str)>, Not> {
-    let Some((name, rest)) = explicit_selector(text) else {
-        return Ok(None);
-    };
-    // By its number too: `t12`.
-    let chat = main.id.split_once(':').map_or("", |(chat, _)| chat);
-    let number = name.strip_prefix(['t', 'T']);
-    let number = number.and_then(|n| n.parse::<i64>().ok());
-    let id = if let Some(number) = number {
-        Some(format!("{chat}:{number}"))
-    } else {
-        let unknown = |e: &dyn std::fmt::Display| {
-            eprintln!("daimon-reception: what is called {name}: {e}");
-            Not::Given("it cannot be known now which conversation that is".into())
-        };
-        if !store.exists() {
-            return Err(unknown(&"there is no store"));
-        }
-        let named = FlagStore::read_only(store).and_then(|s| s.conversation_named(name));
-        let named = named.map_err(|e| unknown(&e))?;
-        named.map(|(key, _)| key.as_str().to_owned())
-    };
-    let plain = |name: &str| name.trim_start_matches('#').to_lowercase();
-    let its = |c: &&Conversation| match &id {
-        Some(id) => c.id == *id,
-        // Nobody of the new engine has that name: one that is known here may.
-        None => plain(&c.name) == plain(name),
-    };
-    let mut found = all.iter().filter(its);
-    match (found.next(), found.next()) {
-        (Some(_), Some(_)) => Err(Not::Given(format!(
-            "more than one conversation is called {name}: choose it in the list"
-        ))),
-        (Some(one), None) if one.id != main.id => Ok(Some((one, rest))),
-        (None, _) if id.is_some() && number.is_none() => Err(Not::Given(format!(
-            "the conversation {name} is not there now"
-        ))),
-        _ => Ok(None),
+    plain: bool,
+) -> Result<Goes<'a, 't>, Not> {
+    let typed = Typed::read(text, plain);
+    if typed.of_all().is_some() {
+        return Err(Not::Given(
+            "everything at once is stopped or resumed only by you, writing it in Telegram. Nothing was changed".into(),
+        ));
     }
+    let main = all.iter().find(|c| Some(&c.id) == config.main.as_ref());
+    let general = || main.ok_or_else(|| Not::Given("there is no general conversation here".into()));
+    if typed.is_order() {
+        let names = match typed.selector {
+            Some(name) => Some((name, those(store, all, main, name)?)),
+            None => None,
+        };
+        let nothing = "nothing was changed";
+        let to = meant(names, chosen, nothing).map_err(Not::Given)?;
+        let to = to.map_or_else(general, Ok)?;
+        return Ok(Goes {
+            to,
+            text: typed.body,
+        });
+    }
+    // What they chose in the app gets all that they wrote, as it is.
+    match chosen {
+        Chosen::Nothing => {}
+        Chosen::One(to) => return Ok(Goes { to, text }),
+        Chosen::Gone => {
+            let why = "that conversation is not there, or it changed";
+            return Err(Not::Given(why.into()));
+        }
+    }
+    let main = general()?;
+    if let Some(name) = typed.selector
+        && let [to] = those(store, all, Some(main), name)?[..]
+    {
+        return Ok(Goes {
+            to,
+            text: typed.body,
+        });
+    }
+    // One that names none of them, or more than one, is a word like another.
+    Ok(Goes { to: main, text })
+}
+
+/// The conversations beside the general one that a name is of, as each one is
+/// called now.
+fn those<'a>(
+    store: &Path,
+    all: &'a [Conversation],
+    main: Option<&Conversation>,
+    name: &str,
+) -> Result<Vec<&'a Conversation>, Not> {
+    let unknown = |e: &dyn std::fmt::Display| {
+        eprintln!("daimon-reception: what is called {name}: {e}");
+        Not::Given("it cannot be known now which conversation that is".into())
+    };
+    if !store.exists() {
+        return Err(unknown(&"there is no store"));
+    }
+    let names = FlagStore::read_only(store).and_then(|s| s.names());
+    let names = names.map_err(|e| unknown(&e))?.into_iter();
+    let mut names: HashMap<_, _> = names.map(|(key, name)| (key.0, name)).collect();
+    let chat = main
+        .and_then(|m| m.id.split_once(':'))
+        .map(|(chat, _)| chat);
+    let others = all.iter().filter(|c| main.is_none_or(|m| m.id != c.id));
+    let all = others.filter_map(|c| {
+        let (its, thread) = c.id.split_once(':')?;
+        let thread = thread.parse().ok().filter(|_| Some(its) == chat)?;
+        let name = names
+            .remove(&c.id)
+            .map_or_else(|| c.name.as_str().into(), Into::into);
+        Some((thread, name, c))
+    });
+    Ok(called(name, all))
 }
 
 /// Where the entry of a conversation is, and after it that of the general one:
@@ -304,29 +432,35 @@ fn doors(
         .collect())
 }
 
-/// The files that it names, as the entry reads them. Each one is still kept.
-fn attached(store: &Path, named: &Value) -> Result<Vec<Value>, Not> {
+/// The files that it names.
+fn attached(named: &Value) -> Result<Vec<OriginalFile>, Not> {
     const WRONG: Not = Not::Asked("Select the files again");
     let files: Vec<OriginalFile> = serde_json::from_value(named.clone()).map_err(|_| WRONG)?;
     let all: u64 = files.iter().map(|f| f.size).sum();
     if files.len() > MANY || !files.iter().all(is_file) || all > FILES {
         return Err(WRONG);
     }
-    (files.into_iter())
-        .map(|f| {
-            let kept = read_gateway_file(store, &f.sha256, FILE);
-            if kept.is_ok_and(|bytes| bytes.len() as u64 == f.size) {
-                Ok(json!({"name": f.name, "media_type": f.mime, "sha256": f.sha256}))
-            } else {
-                let why = format!("the file {} is no longer kept. Attach it again", f.name);
-                Err(Not::Given(why))
-            }
-        })
-        .collect()
+    Ok(files)
+}
+
+/// Whether each of them is still kept, for the entry to read it.
+fn still(store: &Path, files: &[OriginalFile]) -> Result<(), Not> {
+    for f in files {
+        let kept = read_gateway_file(store, &f.sha256, FILE);
+        if kept.is_ok_and(|bytes| bytes.len() as u64 == f.size) {
+            continue;
+        }
+        let why = format!("the file {} is no longer kept. Attach it again", f.name);
+        return Err(Not::Given(why));
+    }
+    Ok(())
 }
 
 /// Gives it to the first that is there.
 pub(crate) fn give(message: &Message) -> Result<(), Not> {
+    if message.again {
+        return Ok(());
+    }
     for door in &message.doors {
         match UnixStream::connect(door) {
             Ok(to) => return said(&to, &message.says),

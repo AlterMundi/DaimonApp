@@ -10,7 +10,9 @@
 use super::*;
 use crate::installed::{Asked as Programs, GlobalStop, Runs};
 use crate::telegram::Update;
-use daimon_engine_flag::{Pause, PauseAnswer, PauseAsk, PauseCame, PauseState};
+use daimon_engine_flag::{
+    OfAll as Asked, Pause, PauseAnswer, PauseAsk, PauseCame, PauseState, of_all as read,
+};
 use serde::{Deserialize, Serialize};
 
 /// How long everything waits, from the date of the message.
@@ -21,25 +23,6 @@ const ANSWERS_MS: u64 = 60_000;
 const NAMED: usize = 12;
 /// The orders this Gateway wrote, and whether what came of the last was told.
 const KEPT: &str = "stop_all";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Asked {
-    Order,
-    End,
-    Status,
-}
-
-/// What the words ask for, however they are written.
-fn read(command: &str, args: &str) -> Option<Asked> {
-    let args = args.to_lowercase();
-    let words: Vec<_> = args.split_whitespace().collect();
-    match (command, words.as_slice()) {
-        ("/stop", ["all"]) => Some(Asked::Order),
-        ("/stop", ["all", "status"]) => Some(Asked::Status),
-        ("/resume", ["all"]) => Some(Asked::End),
-        _ => None,
-    }
-}
 
 /// Whether it is written exactly as an order to this bot: one slash, and no
 /// name but its own, which has to be known.

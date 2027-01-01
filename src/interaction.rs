@@ -1416,18 +1416,11 @@ impl InteractionConfig {
     }
 
     pub fn resolve(&self, selector: &str) -> Vec<SessionKey> {
-        if let Some(id) = selector
-            .strip_prefix('t')
-            .or_else(|| selector.strip_prefix('T'))
-            .and_then(|id| id.parse::<i64>().ok())
-        {
-            return self.target(id).into_iter().collect();
-        }
-        self.targets
-            .iter()
-            .filter(|t| t.name.to_lowercase() == selector.to_lowercase())
-            .map(|t| SessionKey::new(self.chat_id, Some(t.topic_id)))
-            .collect()
+        let all = self.targets.iter().map(|t| {
+            let key = SessionKey::new(self.chat_id, Some(t.topic_id));
+            (t.topic_id, t.name.as_str().into(), key)
+        });
+        daimon_engine_flag::called(selector, all)
     }
 }
 

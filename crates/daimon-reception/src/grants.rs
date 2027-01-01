@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
-use crate::permits::{May, Permits};
+use crate::permits::{Authority, Permits};
 
 /// How long an app that is not used keeps its access, in seconds.
 const LIFE: i64 = 30 * 86_400;
@@ -26,20 +26,14 @@ pub(crate) const DEVICES: [&str; 4] = ["phone", "tablet", "desktop", "headset"];
 /// The largest grant that is read.
 const MAX: u64 = 65_536;
 
-/// Where the grants are, and whose Home accepts devices for this door.
+/// Where the grants are, and where it is said for whom and for what they stand.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Grants {
     /// The folder of the grants.
     pub folder: PathBuf,
-    /// The address of the Home.
-    pub origin: String,
-    /// The application of the Home that it is, as it is registered there.
-    pub binding: String,
-    /// The person, as the Home names them.
-    pub human_ref: String,
-    /// What the person may do here.
-    pub permits: Permits,
+    /// The settings that say it, with each thing that is asked.
+    pub settings: Permits,
 }
 
 /// An app of the person.
@@ -52,7 +46,7 @@ pub struct Device {
     /// What it is (`phone`), as the person accepted it.
     pub kind: String,
     /// What its person may do now, and so it.
-    pub may: May,
+    pub authority: Authority,
     /// What it says with each thing that it gives.
     pub(crate) token: String,
 }
@@ -84,52 +78,30 @@ impl Grants {
             .ok_or(Unknown::Nobody)?;
         let id = sha256(secret);
         let path = self.folder.join(format!("{id}.json"));
-        let grant = self.alive(human, &path)?;
-        let may = self.may(human)?;
+        let authority = self.now(human)?;
+        let grant = alive(&authority, &path)?;
         if expires(&grant) < now() + LIFE - 86_400 {
-            self.used(human, &path)?;
+            self.used(&authority, &path)?;
         }
         let text = |name: &str| grant.get(name).and_then(Value::as_str);
         Ok(Device {
             id,
-            may,
             kind: text("device").unwrap_or_default().to_owned(),
             token: text("csrf").unwrap_or_default().to_owned(),
-            person: sha256(format!("daimonapp-person:{}", self.authority(human))),
+            person: sha256(format!("daimonapp-person:{}", authority.digest())),
+            authority,
         })
     }
 
-    /// What the person may do now, if they are let in.
-    pub(crate) fn may(&self, human: i64) -> Result<May, Unknown> {
-        self.permits.of(&self.origin, human)
-    }
-
-    /// Whose Home, and which application: what a device was accepted for.
-    fn authority(&self, human: i64) -> String {
-        let of = json!(["app", self.origin, self.binding, self.human_ref, human]);
-        sha256(of.to_string())
-    }
-
-    fn alive(&self, human: i64, path: &Path) -> Result<Map<String, Value>, Unknown> {
-        let grant = read(path)?;
-        let text = |name: &str| grant.get(name).and_then(Value::as_str);
-        let whole = |name: &str| grant.get(name).is_some_and(Value::is_i64);
-        let is = text("schema") == Some("telecodex.companion-grant/v1")
-            && text("kind") == Some("app")
-            && text("scope") == Some("interaction_only")
-            && grant.get("human").and_then(Value::as_i64) == Some(human)
-            && text("authority") == Some(&self.authority(human))
-            && text("device").is_some_and(|d| DEVICES.contains(&d))
-            && text("label").is_some()
-            && text("csrf").is_some_and(is_secret)
-            && whole("made")
-            && whole("expires");
-        if is { Ok(grant) } else { Err(Unknown::Nobody) }
+    /// Whose Home it is now, which application, and what the person can, if they
+    /// are let in.
+    pub(crate) fn now(&self, human: i64) -> Result<Authority, Unknown> {
+        self.settings.now(human)
     }
 
     /// Writes that it was used today. One that was taken back meanwhile is
     /// never written again.
-    fn used(&self, human: i64, path: &Path) -> Result<(), Unknown> {
+    fn used(&self, authority: &Authority, path: &Path) -> Result<(), Unknown> {
         let lock = self.lock()?;
         match lock.try_lock() {
             Ok(()) => {}
@@ -137,7 +109,7 @@ impl Grants {
             Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
             Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
         }
-        let mut grant = self.alive(human, path)?;
+        let mut grant = alive(authority, path)?;
         grant.insert("expires".into(), (now() + LIFE).into());
         self.write(path, grant)
     }
@@ -179,7 +151,7 @@ impl Grants {
     /// for which Home.
     pub(crate) fn accept(
         &self,
-        human: i64,
+        authority: &Authority,
         name: &str,
         label: &str,
         device: &str,
@@ -188,7 +160,7 @@ impl Grants {
         lock.lock()?;
         let grant = json!({
             "schema": "telecodex.companion-grant/v1", "kind": "app", "scope": "interaction_only",
-            "label": label, "device": device, "human": human, "authority": self.authority(human),
+            "label": label, "device": device, "human": authority.person, "authority": authority.digest(),
             "made": now(), "expires": now() + LIFE, "csrf": token(name),
         });
         let grant = grant.as_object().cloned().unwrap_or_default();
@@ -202,14 +174,14 @@ impl Grants {
 
     /// The devices that have access now, the last used first.
     pub(crate) fn list(&self, human: i64) -> Result<Vec<Value>, Unknown> {
-        let mut all = Vec::new();
+        let (authority, mut all) = (self.now(human)?, Vec::new());
         for one in std::fs::read_dir(&self.folder)? {
             let path = one?.path();
             let name = path.file_stem().and_then(|n| n.to_str());
             let Some(name) = name.filter(|_| path.extension().is_some_and(|e| e == "json")) else {
                 continue;
             };
-            let grant = match self.alive(human, &path) {
+            let grant = match alive(&authority, &path) {
                 Ok(grant) => grant,
                 Err(Unknown::Nobody) => continue,
                 Err(now) => return Err(now),
@@ -227,14 +199,33 @@ impl Grants {
 
     /// The person takes a device back. Its next request finds nothing.
     pub(crate) fn remove(&self, human: i64, name: &str) -> Result<(), Unknown> {
+        let authority = self.now(human)?;
         let lock = self.lock()?;
         lock.lock()?;
         let path = self.of(name);
-        self.alive(human, &path)?;
+        alive(&authority, &path)?;
         std::fs::remove_file(&path)?;
         File::open(&self.folder)?.sync_all()?;
         Ok(())
     }
+}
+
+/// A grant that stands now: of this person, and for this application of this Home.
+fn alive(authority: &Authority, path: &Path) -> Result<Map<String, Value>, Unknown> {
+    let grant = read(path)?;
+    let text = |name: &str| grant.get(name).and_then(Value::as_str);
+    let whole = |name: &str| grant.get(name).is_some_and(Value::is_i64);
+    let is = text("schema") == Some("telecodex.companion-grant/v1")
+        && text("kind") == Some("app")
+        && text("scope") == Some("interaction_only")
+        && grant.get("human").and_then(Value::as_i64) == Some(authority.person)
+        && text("authority") == Some(&authority.digest())
+        && text("device").is_some_and(|d| DEVICES.contains(&d))
+        && text("label").is_some()
+        && text("csrf").is_some_and(is_secret)
+        && whole("made")
+        && whole("expires");
+    if is { Ok(grant) } else { Err(Unknown::Nobody) }
 }
 
 /// What an app says with each thing that it gives: it works it out too, so it is

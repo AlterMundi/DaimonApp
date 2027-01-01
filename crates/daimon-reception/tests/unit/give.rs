@@ -22,11 +22,25 @@ fn config() -> Config {
 }
 
 fn phone() -> Device {
+    phone_that(true)
+}
+
+/// A device whose person may, or may not, see the conversations.
+fn phone_that(topics: bool) -> Device {
     Device {
         id: "g".repeat(64),
         person: "p".into(),
         kind: "phone".into(),
-        may: crate::May::default(),
+        authority: crate::Authority {
+            origin: "https://h.example".into(),
+            binding: "b".into(),
+            human_ref: "human:1".into(),
+            person: 100,
+            gives: crate::Gives {
+                topics,
+                ..crate::Gives::default()
+            },
+        },
         token: "t".into(),
     }
 }
@@ -250,71 +264,185 @@ fn a_file_is_kept_whole_and_named_by_a_message_while_it_is() {
     );
 }
 
-/// What begins with the name of a conversation is for it, and no other is told.
-#[test]
-fn words_that_choose_a_conversation_go_there_and_only_there() {
-    let dir = tempfile::tempdir().unwrap();
-    let doors = ["/a", "/b", "/c"].map(Path::new);
-    let path = store(
-        &dir,
-        &[("1:1", doors[0]), ("1:2", doors[1]), ("1:3", doors[2])],
-    );
-    let all = [
-        known("1:1"),
-        known("1:2"),
-        known("1:3"),
-        known("1:4"),
-        known("1:5"),
-    ];
-    let all = all.map(|c| Conversation {
-        name: match c.id.as_str() {
-            "1:2" => "Garden",
-            "1:4" | "1:5" => "Same",
-            _ => "Other name",
+/// The conversations of the table that the Gateway answers too, as this door has
+/// them, and the store where each one says its name and its door.
+struct Typed {
+    _dir: tempfile::TempDir,
+    store: PathBuf,
+    all: Vec<Conversation>,
+    config: Config,
+    rows: Vec<Value>,
+}
+
+impl Typed {
+    fn new() -> Self {
+        let table = include_str!("../../../daimon-engine-flag/tests/what-a-person-types.json");
+        let table: Value = serde_json::from_str(table).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = store(&dir, &[]);
+        let mut flag = FlagStore::open(&path).unwrap();
+        let mut all = Vec::new();
+        for (id, name) in table["conversations"].as_object().unwrap() {
+            let id = format!("100:{id}");
+            let key = ConversationKey::new(&id);
+            flag.assign(&key, daimon_engine_flag::Engine::New, 1)
+                .unwrap();
+            flag.register_conversation(&key, name.as_str().unwrap(), 1)
+                .unwrap();
+            // the index has the name that it had when it was written there
+            all.push(known(&id));
         }
-        .into(),
-        ..c
-    });
-    let mut flag = FlagStore::open(&path).unwrap();
-    for (id, name) in [("1:1", "Home"), ("1:3", "Ratios")] {
-        let key = ConversationKey::new(id);
-        flag.assign(&key, daimon_engine_flag::Engine::New, 1)
-            .unwrap();
-        flag.register_conversation(&key, name, 1).unwrap();
+        let mut config = config();
+        config.main = Some(format!("100:{}", table["general"].as_str().unwrap()));
+        Self {
+            _dir: dir,
+            store: path,
+            all,
+            config,
+            rows: table["rows"].as_array().unwrap().clone(),
+        }
     }
-    let goes = |text: &str, more| {
-        let mut it = original(more);
-        it.text = text.into();
-        message(&config(), &path, &all, &phone(), &it, None, 2).map(|m| {
-            let said = m.says["submit"].clone();
-            let text = |name: &str| said[name].as_str().unwrap_or_default().to_owned();
-            (text("to"), text("text"), text("typed"))
-        })
-    };
-    let to = |to: &str, text: &str, typed: &str| Ok((to.into(), text.into(), typed.into()));
-    for (text, came) in [
-        ("#Ratios hola", to("1:3", "hola", "#Ratios hola")),
-        ("/self#ratios hola", to("1:3", "hola", "/self#ratios hola")),
-        ("#garden /stop", to("1:2", "/stop", "#garden /stop")),
-        ("#t2 hola", to("1:2", "hola", "#t2 hola")),
-        // the general one itself, and what is no conversation: words like others
-        ("#Home hola", to("1:1", "#Home hola", "")),
-        ("#nobody hola", to("1:1", "#nobody hola", "")),
-        ("hola #Ratios", to("1:1", "hola #Ratios", "")),
+
+    fn asks(&self, row: &Value, device: &Device) -> Result<Message, Not> {
+        let mut it = original(json!({}));
+        it.binding = binding(&self.config);
+        it.text = row["text"].as_str().unwrap().into();
+        it.given_ago_ms = Some(row["ago"].as_u64().unwrap_or(5));
+        if let Some(id) = row["chosen"].as_str() {
+            let of = self.all.iter().find(|c| c.id == format!("100:{id}"));
+            let of = of.map_or_else(|| destination(&known("100:99")), destination);
+            it.more.insert("reply".into(), json!(of));
+        }
+        if row["file"] == true {
+            let digest = sha256(b"abc");
+            let file = json!({"file_id": ID, "sha256": digest, "name": "a", "mime": "text/plain",
+                "size": 3});
+            keep(&self.store, &file.to_string(), b"abc").unwrap();
+            it.more.insert("files".into(), json!([file]));
+        }
+        message(&self.config, &self.store, &self.all, device, &it, None, 0)
+    }
+}
+
+/// The one of the table, by the same words: who takes it is told which
+/// conversation, and nothing else has a word of it. What is late, its entry says
+/// (`tests/core_journeys/j_reception.py` runs the same table with one).
+#[test]
+fn what_a_person_types_goes_where_it_says_as_the_gateway_has_it() {
+    let of = Typed::new();
+    for row in &of.rows {
+        let it = of.asks(row, &phone());
+        if row["ago"].as_u64().is_some_and(|ago| ago > 30_000) && row["file"] != true {
+            continue;
+        }
+        let Some(to) = row["to"].as_str() else {
+            assert!(matches!(it, Err(Not::Given(_))), "{row}: {it:?}");
+            continue;
+        };
+        let it = it.unwrap_or_else(|e| panic!("{row}: {e:?}"));
+        assert_eq!(it.to(), format!("100:{to}"), "{row}");
+        let (said, typed) = (&it.says["submit"]["text"], &it.says["submit"]["typed"]);
+        let whole = typed.as_str().or(said.as_str());
+        assert_eq!(whole, row["text"].as_str(), "{row}");
+        // an order is told without the name of who it is for
+        if row["as"] != "words" {
+            let first = said.as_str().unwrap().chars().next();
+            assert!(first != Some('#'), "{row}: {said}");
+        }
+    }
+}
+
+/// Who may not see the conversations writes only in the general one, also by
+/// its words.
+#[test]
+fn without_the_conversations_nothing_goes_out_of_the_general_one() {
+    let of = Typed::new();
+    let (may, may_not) = (phone(), phone_that(false));
+    for row in &of.rows {
+        let (with, without) = (of.asks(row, &may), of.asks(row, &may_not));
+        let there = with.as_ref().is_ok_and(|m| m.to() != "100:7");
+        if there {
+            assert!(matches!(without, Err(Not::Given(_))), "{row}: {without:?}");
+        } else {
+            assert_eq!(without, with, "{row}");
+        }
+    }
+}
+
+#[test]
+fn what_is_of_everything_is_of_no_one_conversation() {
+    let of = Typed::new();
+    for text in [
+        "/stop all",
+        "#Bee /stop all",
+        "/resume ALL",
+        "/stop all status",
     ] {
-        assert_eq!(goes(text, json!({})), came, "{text}");
+        for chosen in [Value::Null, json!("8")] {
+            let it = of.asks(&json!({"text": text, "chosen": chosen}), &phone());
+            assert!(matches!(it, Err(Not::Given(_))), "{text}: {it:?}");
+        }
     }
-    for text in ["#Same hola", "#Ratios", "#Ratios  "] {
-        let no = goes(text, json!({}));
-        assert!(matches!(no, Err(Not::Given(_))), "{text}: {no:?}");
+    // a name and no words
+    for text in ["#Bee", "#Bee  "] {
+        let it = of.asks(&json!({ "text": text }), &phone());
+        assert!(matches!(it, Err(Not::Given(_))), "{text}: {it:?}");
     }
-    // one that they chose in the list gets all that they wrote
-    let named = json!({"reply": destination(&all[1])});
-    assert_eq!(goes("#Ratios hola", named), to("1:2", "#Ratios hola", ""));
-    // without the store it is not known which one it is: nobody is given it
-    let none = Path::new("/none/at/all");
-    let mut it = original(json!({}));
-    it.text = "#Ratios hola".into();
-    let no = message(&config(), none, &all, &phone(), &it, None, 0);
-    assert!(matches!(no, Err(Not::Given(_))), "{no:?}");
+}
+
+/// Without the store it is not known which conversation a name is of: nobody is
+/// given it.
+#[test]
+fn a_name_that_cannot_be_looked_for_is_of_nobody() {
+    let mut of = Typed::new();
+    of.store = "/none/at/all".into();
+    for text in ["#Bee hola", "#Bee /stop"] {
+        let it = of.asks(&json!({ "text": text }), &phone());
+        assert!(matches!(it, Err(Not::Given(_) | Not::Sure(_))), "{it:?}");
+    }
+}
+
+/// Said again it is where it went, whatever it would choose now, and nothing is
+/// asked of anybody. Another thing with its identity is not.
+#[test]
+fn one_that_was_given_is_there_when_it_comes_again() {
+    use daimon_engine_flag::{Giving, Way};
+    let mut of = Typed::new();
+    let row = json!({"text": "#Bee hola"});
+    let first = of.asks(&row, &phone()).unwrap();
+    assert!(!first.again);
+    let said = &first.says["submit"];
+    let gave = Gave {
+        person: "100",
+        to: "100:8",
+        chosen: false,
+        text: "hola",
+        typed: said["typed"].as_str(),
+        recording: None,
+        files: &[],
+    };
+    let (dedup, item) = (format!("web:{ID}"), json!({"text": "hola", "author": 100}));
+    let it = Giving {
+        dedup: &dedup,
+        gave,
+        way: Way::Words,
+        item: &item,
+        refused: None,
+    };
+    let mut flag = FlagStore::open(&of.store).unwrap();
+    flag.give(it, 1).unwrap();
+    flag.register_conversation(&ConversationKey::new("100:8"), "Moved", 2)
+        .unwrap();
+    let again = of.asks(&row, &phone()).unwrap();
+    assert!(again.again && again.to() == "100:8");
+    assert_eq!(give(&again), Ok(()));
+    let other = of.asks(&json!({"text": "#Bee adios"}), &phone());
+    assert!(matches!(other, Err(Not::Given(_))), "{other:?}");
+    // one that came by another way is compared by who takes it, which is asked
+    of.config.main = Some("100:7".into());
+    let raw = rusqlite::Connection::open(&of.store).unwrap();
+    raw.execute("DELETE FROM given", []).unwrap();
+    assert!(!of.asks(&json!({"text": "hola"}), &phone()).unwrap().again);
+    let nobody = of.asks(&json!({"text": "hola", "chosen": "gone"}), &phone());
+    assert!(matches!(nobody, Err(Not::Sure(_))), "{nobody:?}");
 }

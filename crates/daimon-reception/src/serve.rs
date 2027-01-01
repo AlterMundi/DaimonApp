@@ -28,7 +28,8 @@ use crate::stands::Stands;
 use crate::voice::Sound;
 use crate::works::{Work, Works};
 use crate::{
-    Answer, Ask, Config, Device, Door, Grants, Kept, May, Missed, Refusal, Tail, Topics, Unknown,
+    Act, Answer, Ask, Authority, Config, Device, Door, Grants, Kept, Missed, Refusal, Tail, Topics,
+    Unknown,
 };
 use daimon_client::v1::{
     API, Archived, Binding, Instructions, Journaled, OriginalId, OriginalJournaled, OriginalPage,
@@ -322,14 +323,6 @@ impl From<Refusal> for No {
     }
 }
 
-/// What needs more than the conversation itself, if its person may do it now.
-fn may(does: bool) -> Result<(), No> {
-    does.then_some(()).ok_or(No::Told(
-        StatusCode::FORBIDDEN,
-        "Companion access is limited to the integrating conversation",
-    ))
-}
-
 /// What is done to its end once it is taken, whatever becomes of who asked.
 fn work(of: &Serves) -> Result<Work, No> {
     of.works.begin().ok_or(No::Given(
@@ -350,13 +343,30 @@ async fn device(of: &Serves, headers: &HeaderMap) -> Result<Device, No> {
     Ok(known.await.map_err(|_| LOST)??)
 }
 
+/// The device that asks for this, if it may be done now: every path comes by here,
+/// and where it waits for something, again before it gives or hands it over.
+async fn allowed(of: &Serves, headers: &HeaderMap, act: Act) -> Result<Device, No> {
+    let device = device(of, headers).await?;
+    let said = headers.get("x-dashboard-csrf").map(HeaderValue::as_bytes);
+    if act.is_told() && said != Some(device.token.as_bytes()) {
+        return Err(No::Told(StatusCode::FORBIDDEN, "Action token missing"));
+    }
+    if device.authority.may(act) {
+        Ok(device)
+    } else {
+        let why = "Companion access is limited to the integrating conversation";
+        Err(No::Told(StatusCode::FORBIDDEN, why))
+    }
+}
+
 /// Reads, with a door that nobody uses meanwhile.
 async fn read<T: Send + 'static>(
     of: &Serves,
     headers: &HeaderMap,
+    act: Act,
     what: impl FnOnce(&mut Door) -> Result<T, Refusal> + Send + 'static,
 ) -> Result<T, No> {
-    device(of, headers).await?;
+    allowed(of, headers, act).await?;
     let its = of.clone();
     let done = tokio::task::spawn_blocking(move || {
         let doors = || its.doors.lock().unwrap_or_else(PoisonError::into_inner);
@@ -376,7 +386,7 @@ async fn read<T: Send + 'static>(
         done
     });
     let done = done.await.map_err(|_| LOST)?;
-    device(of, headers).await?;
+    allowed(of, headers, act).await?;
     Ok(done?)
 }
 
@@ -385,7 +395,7 @@ fn private(answer: impl IntoResponse) -> Response {
 }
 
 /// What this door does of the contract, for who may do that.
-fn operations(config: &Config, may: May) -> BTreeMap<&'static str, Value> {
+fn operations(config: &Config, authority: &Authority) -> BTreeMap<&'static str, Value> {
     let gives = config.files.is_some();
     let voice = [
         (gives, operation::VOICE_SUBMIT, "/api/gateway/v1/voice"),
@@ -431,21 +441,16 @@ fn operations(config: &Config, may: May) -> BTreeMap<&'static str, Value> {
     read.chain(writes.into_iter().filter(|_| gives))
         .chain(alerts)
         .chain(voice.map(|(_, name, path)| (name, "POST", path)))
-        .filter(|(name, ..)| match *name {
-            operation::FILE_READ => may.files,
-            operation::ALERT_LIST => may.alerts,
-            operation::TOPIC_LIST | operation::TOPIC_ARCHIVE => may.topics,
-            _ => true,
-        })
+        .filter(|(name, ..)| authority.may(Act::of(name)))
         .map(|(name, method, path)| (name, json!({"method": method, "path": path})))
         .collect()
 }
 
 async fn descriptor(State(of): State<Serves>, headers: HeaderMap) -> Result<Response, No> {
-    let device = device(&of, &headers).await?;
+    let device = allowed(&of, &headers, Act::See).await?;
     Ok(private(Json(json!({
         "schema": API, "api": 1, "client": {"kind": "device", "person": device.person},
-        "operations": operations(&of.config, device.may),
+        "operations": operations(&of.config, &device.authority),
         "home_publisher": {"credential": "HomePublisher", "operations": {}, "surfaces": ["web", "holodeck"]},
     }))))
 }
@@ -474,7 +479,7 @@ async fn events(
         instructions: named,
     };
     let told = *of.told.borrow();
-    let answer = read(&of, &headers, move |door| {
+    let answer = read(&of, &headers, Act::See, move |door| {
         let mut answer = door.answer(&ask)?;
         if let Answer::Page(page) = &mut answer {
             until(page, asked, told);
@@ -508,15 +513,17 @@ async fn topics(
 ) -> Result<Response, No> {
     let wrong = No::Told(StatusCode::BAD_REQUEST, "Invalid list of conversations");
     let Query(Which { archived }) = of_which.map_err(|_| wrong)?;
-    may(device(&of, &headers).await?.may.topics)?;
-    let rows = read(&of, &headers, move |door| door.topics(archived));
+    allowed(&of, &headers, Act::SeeTopics).await?;
+    let rows = read(&of, &headers, Act::SeeTopics, move |door| {
+        door.topics(archived)
+    });
     let (main, gives) = (of.config.main.as_deref(), of.config.files.is_some());
     let list = if archived {
         Arc::new(crate::list(main, gives, true, rows.await?).await)
     } else {
         of.topics.list(main, gives, rows).await?
     };
-    may(device(&of, &headers).await?.may.topics)?;
+    allowed(&of, &headers, Act::SeeTopics).await?;
     Ok(private(Json(&*list)))
 }
 
@@ -534,19 +541,18 @@ async fn archives(
     Path(topic): Path<String>,
     body: Body,
 ) -> Result<Response, No> {
-    may(gives(&of, &headers).await?.0.may.topics)?;
+    gives(&of, &headers, Act::Archive).await?;
     let wrong = || No::Told(StatusCode::BAD_REQUEST, "Say whether it is archived");
     let body = to_bytes(body, 1024).await.map_err(|_| wrong())?;
     let said: Archived = serde_json::from_slice(&body).map_err(|_| wrong())?;
-    let all = read(&of, &headers, |door| door.conversations()).await?;
+    let all = read(&of, &headers, Act::Archive, |door| door.conversations()).await?;
     let one = all.into_iter().find(|c| c.topic.as_ref() == Some(&topic));
     let one = one.ok_or(No::Told(StatusCode::NOT_FOUND, "No such conversation"))?;
     if said.archived && Some(&one.id) == of.config.main.as_ref() {
         let why = "The general conversation stays in the list";
         return Err(No::Told(StatusCode::CONFLICT, why));
     }
-    let (device, store) = gives(&of, &headers).await?;
-    may(device.may.topics)?;
+    let (device, store) = gives(&of, &headers, Act::Archive).await?;
     let work = work(&of)?;
     let done = tokio::task::spawn_blocking(move || {
         let _work = work;
@@ -574,7 +580,9 @@ async fn text(
     headers: HeaderMap,
     Path(seq): Path<i64>,
 ) -> Result<Response, No> {
-    let answer = read(&of, &headers, move |door| door.answer(&Ask::Text { seq }));
+    let answer = read(&of, &headers, Act::See, move |door| {
+        door.answer(&Ask::Text { seq })
+    });
     Ok(private(Json(answer.await?)))
 }
 
@@ -583,9 +591,10 @@ async fn file(
     headers: HeaderMap,
     Path((seq, sha256)): Path<(i64, String)>,
 ) -> Result<Response, No> {
-    may(device(&of, &headers).await?.may.files)?;
-    let (file, body) = read(&of, &headers, move |door| door.file(seq, &sha256)).await?;
-    may(device(&of, &headers).await?.may.files)?;
+    let read = read(&of, &headers, Act::OpenFile, move |door| {
+        door.file(seq, &sha256)
+    });
+    let (file, body) = read.await?;
     let named = format!("attachment; filename*=UTF-8''{}", quoted(&file.name));
     Ok((
         [
@@ -613,21 +622,9 @@ fn quoted(name: &str) -> String {
     out
 }
 
-/// Who asks for something to be done: it says its token, as it does to the
-/// dashboard.
-async fn acts(of: &Serves, headers: &HeaderMap) -> Result<Device, No> {
-    let device = device(of, headers).await?;
-    let said = headers.get("x-dashboard-csrf").map(HeaderValue::as_bytes);
-    if said == Some(device.token.as_bytes()) {
-        Ok(device)
-    } else {
-        Err(No::Told(StatusCode::FORBIDDEN, "Action token missing"))
-    }
-}
-
-/// The same, of one that gives something.
-async fn gives(of: &Serves, headers: &HeaderMap) -> Result<(Device, PathBuf), No> {
-    let device = acts(of, headers).await?;
+/// The same, of one that gives something, and where it is kept.
+async fn gives(of: &Serves, headers: &HeaderMap, act: Act) -> Result<(Device, PathBuf), No> {
+    let device = allowed(of, headers, act).await?;
     let store = of.config.files.clone().ok_or(No::Told(
         StatusCode::NOT_FOUND,
         "Nothing is taken by this door",
@@ -638,7 +635,7 @@ async fn gives(of: &Serves, headers: &HeaderMap) -> Result<(Device, PathBuf), No
 /// What the next original names as where it was written. Those that there are,
 /// the stream has.
 async fn originals(State(of): State<Serves>, headers: HeaderMap) -> Result<Response, No> {
-    device(&of, &headers).await?;
+    allowed(&of, &headers, Act::See).await?;
     Ok(private(Json(OriginalPage {
         schema: "telecodex.conversation-input-list/v1".into(),
         binding: give::binding(&of.config),
@@ -654,7 +651,7 @@ const ORIGINAL: usize = 256 * 1024;
 async fn submit(State(of): State<Serves>, headers: HeaderMap, body: Body) -> Result<Response, No> {
     // What it takes to come in is part of how long ago it was given.
     let came = Instant::now();
-    gives(&of, &headers).await?;
+    gives(&of, &headers, Act::Write).await?;
     let wrong = || Not::Asked("Provide one original message of at most 32 KiB");
     let body = to_bytes(body, ORIGINAL).await.map_err(|_| wrong())?;
     let late = since(came);
@@ -682,16 +679,19 @@ async fn given(
     recorded: Option<Recorded>,
     late: u64,
 ) -> Result<Response, No> {
-    let all = read(of, headers, |door| door.conversations()).await?;
-    // Who it is now that it is whole.
-    let (device, store) = gives(of, headers).await?;
+    let act = give::act(&original);
+    let all = read(of, headers, act, |door| door.conversations()).await?;
+    // Who it is now that it is whole, before any of it is kept or given.
+    let (device, store) = gives(of, headers, act).await?;
     let (config, said) = (of.config.clone(), original.clone());
     let work = work(of)?;
     let given = tokio::task::spawn_blocking(move || {
         let _work = work;
-        let sound = (recorded.as_ref()).map(|r| give::sound(&store, &r.mime, &r.audio));
-        let sound = sound.transpose()?;
-        let message = give::message(&config, &store, &all, &device, &said, sound, late)?;
+        let sound = recorded.as_ref().map(|r| give::sound(&r.mime, &r.audio));
+        let message = give::message(&config, &store, &all, &device, &said, sound.as_ref(), late)?;
+        if let Some(of) = &recorded {
+            give::hold(&store, &of.audio)?;
+        }
         give::give(&message)?;
         // It is there already: the app is not told that it is not for this.
         if let (Some(sounds), Some(of)) = (&config.sounds, recorded) {
@@ -765,9 +765,10 @@ async fn recording(
     body: Body,
 ) -> Result<Response, No> {
     let came = Instant::now();
-    gives(&of, &headers).await?;
+    gives(&of, &headers, Act::Write).await?;
     let wrong = || Not::Asked("Provide one finalized recording of at most 20 MiB");
     let original = spoken(&headers).ok_or_else(wrong)?;
+    gives(&of, &headers, give::act(&original)).await?;
     let most = usize::try_from(give::FILE).unwrap_or(usize::MAX);
     let audio = to_bytes(body, most).await.map_err(|_| wrong())?;
     let late = since(came);
@@ -792,7 +793,7 @@ async fn alerts(
     headers: HeaderMap,
     Query(asked): Query<Spoken>,
 ) -> Result<Response, No> {
-    may(device(&of, &headers).await?.may.alerts)?;
+    allowed(&of, &headers, Act::SeeAlerts).await?;
     let path = of
         .config
         .alerts
@@ -801,7 +802,7 @@ async fn alerts(
     let read = move || crate::wrong::wrong(&path, asked.language.as_deref());
     let said = tokio::task::spawn_blocking(read).await;
     let said = said.map_err(|_| LOST)?;
-    may(device(&of, &headers).await?.may.alerts)?;
+    allowed(&of, &headers, Act::SeeAlerts).await?;
     Ok(private(Json(said)))
 }
 
@@ -824,7 +825,7 @@ async fn speech(State(of): State<Serves>, headers: HeaderMap, body: Body) -> Res
         StatusCode::CONFLICT,
         "Selected result changed or is unavailable; refresh the conversation",
     );
-    acts(&of, &headers).await?;
+    allowed(&of, &headers, Act::Listen).await?;
     let config = of.config.clone();
     let reads = config.reads.ok_or(No::Told(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -839,7 +840,7 @@ async fn speech(State(of): State<Serves>, headers: HeaderMap, body: Body) -> Res
         StatusCode::CONFLICT,
         "This voice is not available here",
     ))?;
-    let text = read(&of, &headers, move |door| {
+    let text = read(&of, &headers, Act::Listen, move |door| {
         Ok(match door.aloud(seq) {
             Err(Refusal::Unavailable(why)) => return Err(Refusal::Unavailable(why)),
             text => text.ok(),
@@ -852,16 +853,20 @@ async fn speech(State(of): State<Serves>, headers: HeaderMap, body: Body) -> Res
     }
     // It is made to its end also if the app goes away: it is asked for again
     // when they come back, and who is at it now is not stopped halfway.
-    let (its, name, turns) = (reads.clone(), voice.to_owned(), of.clone());
+    let (its, name, turns, who) = (reads.clone(), voice.to_owned(), of.clone(), headers.clone());
     let sound = tokio::spawn(async move {
-        let _turn = turns.reading.acquire().await.map_err(|e| e.to_string())?;
+        let turn = turns.reading.acquire().await;
+        // It waited for its turn: one that may not be heard any more costs nothing.
+        allowed(&turns, &who, Act::Listen).await?;
         // One that did not begin is not begun by who ends.
-        let _work = turns.works.begin().ok_or("the door ends")?;
-        (its.read(&name, &asked.source, &text, asked.offset)).await
+        let (Ok(_turn), Some(_work)) = (turn, turns.works.begin()) else {
+            return Ok(Err("the door ends".into()));
+        };
+        Ok::<_, No>(its.read(&name, &asked.source, &text, asked.offset).await)
     });
-    let sound = sound.await.map_err(|_| LOST)?;
+    let sound = sound.await.map_err(|_| LOST)??;
     // The sound goes only to who can still ask for it.
-    device(&of, &headers).await?;
+    allowed(&of, &headers, Act::Listen).await?;
     Ok(match sound {
         Ok(sound) => sounds(sound),
         Err(why) => {
@@ -909,7 +914,7 @@ async fn receipt(
         "Nothing is taken by this door",
     ))?;
     let id = OriginalId(id);
-    let stands = read(&of, &headers, move |door| {
+    let stands = read(&of, &headers, Act::See, move |door| {
         let stands = door.stands(&config, &store, &id)?;
         Ok(match stands {
             Stands::Here(here) => Ok(here.receipt(&config, id)),
@@ -931,13 +936,13 @@ async fn receipt(
 
 /// Keeps a file that an original will name.
 async fn upload(State(of): State<Serves>, headers: HeaderMap, body: Body) -> Result<Response, No> {
-    gives(&of, &headers).await?;
+    gives(&of, &headers, Act::Attach).await?;
     let wrong = || Not::Asked("Original file unavailable, changed or above twenty MiB");
     let named = said(&headers, "x-file-reference").ok_or_else(wrong)?;
     let named = named.to_owned();
     let most = usize::try_from(give::FILE).unwrap_or(usize::MAX);
     let bytes = to_bytes(body, most).await.map_err(|_| wrong())?;
-    let (_, store) = gives(&of, &headers).await?;
+    let (_, store) = gives(&of, &headers, Act::Attach).await?;
     let work = work(&of)?;
     let kept = tokio::task::spawn_blocking(move || {
         let _work = work;
@@ -950,7 +955,7 @@ async fn upload(State(of): State<Serves>, headers: HeaderMap, body: Body) -> Res
 
 /// Says that something changed, as it happens: the app asks for what it is.
 async fn changes(State(of): State<Serves>, headers: HeaderMap) -> Result<Response, No> {
-    device(&of, &headers).await?;
+    allowed(&of, &headers, Act::See).await?;
     let (give, gives) = mpsc::channel::<Result<Event, Infallible>>(1);
     tokio::spawn(async move {
         let mut told = of.told.clone();
@@ -969,7 +974,7 @@ async fn changes(State(of): State<Serves>, headers: HeaderMap) -> Result<Respons
                 Err(_) => false,
             };
             // Nothing is told without looking right before at who it is.
-            let theirs = device(&of, &headers).await.is_ok();
+            let theirs = allowed(&of, &headers, Act::See).await.is_ok();
             let event = if !theirs {
                 Event::default().event("expired").data("{}")
             } else if changed {
@@ -1057,29 +1062,36 @@ fn entry(of: &Serves) -> Result<String, No> {
 /// The person in their own browser, and the token of what they do there. No
 /// device is them.
 async fn person(of: &Serves, headers: &HeaderMap) -> Result<String, No> {
+    const NOBODY: No = No::Told(
+        StatusCode::FORBIDDEN,
+        "This account has no receiving conversation grant",
+    );
     entry(of)?;
     if headers.contains_key(header::AUTHORIZATION) {
         return Err(No::Told(StatusCode::FORBIDDEN, "Do this from your Home"));
     }
-    let cookies = said(headers, "cookie").unwrap_or_default();
-    let token = accept::person(&of.config, cookies).await;
     // Their Home knows them, and they may not be let in here any more.
-    kept(of, |of| {
-        Ok(match of.grants.may(of.person) {
-            Err(Unknown::Nobody) => Err(No::Told(
-                StatusCode::FORBIDDEN,
-                "This account has no receiving conversation grant",
-            )),
-            other => other.map(|_| Ok(()))?,
+    let now = || {
+        tokio::task::spawn_blocking({
+            let of = of.clone();
+            move || of.grants.now(of.person)
         })
-    })
-    .await??;
+    };
+    let is = |now: Result<Authority, Unknown>| match now {
+        Err(Unknown::Nobody) => Err(NOBODY),
+        other => Ok(other?),
+    };
+    let authority = is(now().await.map_err(|_| LOST)?)?;
+    let accepts = of.config.accepts.as_ref().ok_or(NOBODY)?;
+    let cookies = said(headers, "cookie").unwrap_or_default();
+    let token = accept::person(accepts, &authority, cookies).await;
+    // The same one, after the Home answered.
+    if is(now().await.map_err(|_| LOST)?)? != authority {
+        return Err(NOBODY);
+    }
     token.map_err(|who| match who {
         Who::Nobody => No::Told(StatusCode::UNAUTHORIZED, "Sign in to your conversation"),
-        Who::Other => No::Told(
-            StatusCode::FORBIDDEN,
-            "This account has no receiving conversation grant",
-        ),
+        Who::Other => NOBODY,
         Who::Now(why) => {
             eprintln!("daimon-reception: the Home: {why}");
             No::Told(
@@ -1093,7 +1105,8 @@ async fn person(of: &Serves, headers: &HeaderMap) -> Result<String, No> {
 /// The same, of one that changes something: it says it from the Home, with the
 /// token that it was given.
 async fn person_acts(of: &Serves, headers: &HeaderMap) -> Result<(), No> {
-    if said(headers, "origin") != Some(of.grants.origin.as_str()) {
+    let its = kept(of, |of| Ok(of.grants.now(of.person)?)).await?;
+    if said(headers, "origin") != Some(its.origin.as_str()) {
         return Err(No::Told(StatusCode::FORBIDDEN, "Wrong request origin"));
     }
     let token = person(of, headers).await?;
@@ -1129,7 +1142,9 @@ async fn kept<T: Send + 'static>(
 async fn asks(State(of): State<Serves>, body: Body) -> Result<Response, No> {
     let entry = entry(&of)?;
     let ask: accept::Ask = short(body).await?;
-    let said = kept(&of, move |of| of.asks.ask(&of.grants, &entry, ask));
+    let said = kept(&of, move |of| {
+        of.asks.ask(&of.grants, of.person, &entry, ask)
+    });
     Ok(private(Json(said.await?)))
 }
 
@@ -1142,7 +1157,9 @@ struct Claim {
 async fn claims(State(of): State<Serves>, body: Body) -> Result<Response, No> {
     let entry = entry(&of)?;
     let Claim { secret } = short(body).await?;
-    let said = kept(&of, move |of| of.asks.claim(&of.grants, &entry, &secret));
+    let said = kept(&of, move |of| {
+        of.asks.claim(&of.grants, of.person, &entry, &secret)
+    });
     Ok(private(Json(said.await?)))
 }
 

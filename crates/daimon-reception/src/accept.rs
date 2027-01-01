@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::Unknown;
 use crate::grants::{DEVICES, Grants, now, sha256};
-use crate::{Config, Unknown};
+use crate::permits::Authority;
 
 /// How many may wait at once, and for how long.
 const WAITING: usize = 16;
@@ -92,7 +93,13 @@ impl Asks {
     }
 
     /// An app asks to be a device. It is told where the person decides.
-    pub(crate) fn ask(&self, grants: &Grants, entry: &str, ask: Ask) -> Result<Value, Not> {
+    pub(crate) fn ask(
+        &self,
+        grants: &Grants,
+        person: i64,
+        entry: &str,
+        ask: Ask,
+    ) -> Result<Value, Not> {
         let Ask {
             challenge,
             label,
@@ -103,6 +110,7 @@ impl Asks {
         if !is_name(&challenge) || !plain || !DEVICES.contains(&device.as_str()) {
             return Err(Not::Asked);
         }
+        let origin = grants.now(person)?.origin;
         let mut all = self.open();
         if !all.contains_key(&challenge) {
             if grants.has(&challenge) {
@@ -123,7 +131,7 @@ impl Asks {
         }
         let ends = all.get(&challenge).map(|one| one.ends);
         Ok(json!({"code": code(&challenge), "expires": ends,
-            "page": format!("{}{entry}pair?device={challenge}", grants.origin)}))
+            "page": format!("{}{entry}pair?device={challenge}", origin)}))
     }
 
     /// What the person sees before they decide.
@@ -143,12 +151,12 @@ impl Asks {
         accept: bool,
     ) -> Result<Value, Not> {
         // Who is not let in any more lets in no app.
-        grants.may(person)?;
+        let authority = grants.now(person)?;
         let mut all = self.open();
         let one = all.get_mut(challenge);
         let one = one.filter(|o| o.stands == Stands::Waiting).ok_or(NOBODY)?;
         one.stands = if accept {
-            grants.accept(person, challenge, &one.label, &one.device)?;
+            grants.accept(&authority, challenge, &one.label, &one.device)?;
             Stands::Accepted
         } else {
             Stands::Refused
@@ -157,7 +165,13 @@ impl Asks {
     }
 
     /// The app learns, once, what was decided. Who asks shows the secret.
-    pub(crate) fn claim(&self, grants: &Grants, entry: &str, secret: &str) -> Result<Value, Not> {
+    pub(crate) fn claim(
+        &self,
+        grants: &Grants,
+        person: i64,
+        entry: &str,
+        secret: &str,
+    ) -> Result<Value, Not> {
         let challenge = sha256(secret);
         let mut all = self.open();
         let stands = all.get(&challenge).map(|one| one.stands);
@@ -169,10 +183,10 @@ impl Asks {
             }
             Stands::Accepted => {}
         }
-        let expires = grants.expires(&challenge)?;
+        let (origin, expires) = (grants.now(person)?.origin, grants.expires(&challenge)?);
         all.remove(&challenge);
         Ok(
-            json!({"state": "accepted", "origin": grants.origin, "grant_id": challenge,
+            json!({"state": "accepted", "origin": origin, "grant_id": challenge,
             "prefix": entry.trim_end_matches('/'), "expires": expires}),
         )
     }
@@ -208,15 +222,16 @@ pub(crate) enum Who {
 
 /// The token of what the person does in their browser, if the session of the
 /// Home that its cookies have is theirs.
-pub(crate) async fn person(config: &Config, cookies: &str) -> Result<String, Who> {
-    let (Some(grants), Some(home)) = (&config.devices, &config.accepts) else {
-        return Err(Who::Nobody);
-    };
+pub(crate) async fn person(
+    home: &Accepts,
+    authority: &Authority,
+    cookies: &str,
+) -> Result<String, Who> {
     let session = (cookies.split(';')).find_map(|c| c.trim().strip_prefix("__Host-home="));
     let session = session.filter(|s| crate::grants::is_secret(s));
     let session = session.ok_or(Who::Nobody)?;
     let unknown = |e: reqwest::Error| Who::Now(e.without_url().to_string());
-    let at = home.identity.as_ref().unwrap_or(&grants.origin);
+    let at = home.identity.as_ref().unwrap_or(&authority.origin);
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
@@ -247,11 +262,11 @@ pub(crate) async fn person(config: &Config, cookies: &str) -> Result<String, Who
         return Err(Who::Nobody);
     }
     let is = said["contract"] == "dm.home-session/v1"
-        && said["origin"] == grants.origin.as_str()
+        && said["origin"] == authority.origin.as_str()
         && said["actor"]["kind"] == "human"
-        && said["actor"]["ref"] == grants.human_ref.as_str();
+        && said["actor"]["ref"] == authority.human_ref.as_str();
     if is {
-        let of = format!("shared-conversation:{}:{session}", grants.binding);
+        let of = format!("shared-conversation:{}:{session}", authority.binding);
         Ok(sha256(of))
     } else {
         Err(Who::Other)

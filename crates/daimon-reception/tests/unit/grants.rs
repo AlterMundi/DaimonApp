@@ -9,10 +9,7 @@ const AUTHORITY: &str = "6d60e8385be660614df7a6ea17bb5559dbef276e9378aec159c7dba
 fn grants(dir: &tempfile::TempDir) -> Grants {
     Grants {
         folder: dir.path().into(),
-        origin: "https://h.example".into(),
-        binding: "https://h.example/x:app:human:1".into(),
-        human_ref: "human:1".into(),
-        permits: crate::permits::tests::says(&beside(dir), &crate::permits::tests::ALL, true),
+        settings: crate::permits::tests::says(&beside(dir), &crate::permits::tests::ALL, true),
     }
 }
 
@@ -131,7 +128,8 @@ fn a_device_may_what_its_person_may_at_each_moment() {
     let may = || {
         grants
             .device(100, &whose)
-            .map(|d| (d.may.files, d.may.alerts, d.may.topics))
+            .map(|d| d.authority.gives)
+            .map(|g| (g.files, g.alerts, g.topics))
     };
     assert_eq!(may(), Ok((true, true, true)));
     says(&beside(&dir), &["enabled", "alerts_access"], true);

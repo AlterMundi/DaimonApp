@@ -1108,7 +1108,7 @@ impl App {
         if direct_human_text
             && !forwarded
             && !message.has_own_attachment()
-            && crate::stop_phrase::is_stop_order(text)
+            && daimon_engine_flag::is_stop_order(text)
             && self
                 .stop_order_interrupt(topic_key, Some(update.update_id))
                 .await

@@ -1566,8 +1566,8 @@ of that turn, as described under session requests.
 A typed stop order from the paired human interrupts only the running turn of
 the topic it was written in, for every harness and independently of the
 aggressive steering modes below. Gateway recognizes it at ingress, before
-admission, with the same data lexicon (`adapters/claude/steer_lexicon.json`,
-`stop` phrases only; `src/stop_phrase.rs`): one stop phrase after fillers and a
+admission, with the same data lexicon (`crates/daimon-engine-flag/src/typed_lexicon.json`,
+`stop` phrases only; `crates/daimon-engine-flag/src/stop_phrase.rs`): one stop phrase after fillers and a
 separated vocative ("pará", "Oliva, frená!"), only stop phrases each in its own
 clause ("para. pará ! PARÁ !"), or a closing clause that is exactly one stop
 phrase, shouted or exclaimed ("probemos si anda: PARA!!!"). Questions,
@@ -1613,7 +1613,7 @@ as a retained file reference after the packet of a steer
 The console classifies each marked message as `stop`, `urgent` or `normal`
 without a model and without logic tied to a language
 (`adapters/claude/steer_intent.py`). Every language lives in the data file
-`adapters/claude/steer_lexicon.json` (stop, voice_stop, urgent, negation,
+`crates/daimon-engine-flag/src/typed_lexicon.json` (stop, voice_stop, urgent, negation,
 question and filler phrases; es, en, pt, fr, de, it, ru, ja and zh today), so a
 language or phrase is added without code changes. Matching is case- and
 accent-insensitive on whole words, or on substrings in scripts written without

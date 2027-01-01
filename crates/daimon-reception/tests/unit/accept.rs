@@ -8,6 +8,7 @@ use axum::{Json, Router};
 use daimon_client::{Asking, Client, Decision};
 
 use super::*;
+use crate::Config;
 use crate::permits::tests::{ALL, says_at};
 
 const SESSION: &str = "hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh";
@@ -61,10 +62,7 @@ impl Home {
             listen: None,
             devices: Some(Grants {
                 folder,
-                origin: origin.clone(),
-                binding: "b".into(),
-                human_ref: "human:1".into(),
-                permits: says_at(&origin, dir.path(), &ALL, true),
+                settings: says_at(&origin, dir.path(), &ALL, true),
             }),
             accepts: Some(Accepts {
                 entry: "/i/".into(),
@@ -190,6 +188,17 @@ async fn nobody_else_decides_and_a_refusal_leaves_nothing() {
         .browser(SESSION, "api/interaction/access", None, None)
         .await;
     assert_eq!(code, 403);
+    // somebody that the Home knows, and another than the paired person
+    let asking = Asking::new(&format!("{}/i", other.at)).unwrap();
+    let page = asking.ask("A phone", "phone").await.unwrap();
+    let name = page.split_once("pair?device=").unwrap().1.to_owned();
+    let waits = format!("api/gateway/v1/devices/waiting/{name}");
+    for body in [None, Some(json!({"accept": true}))] {
+        let (code, _) = other.browser(SESSION, &waits, Some("any"), body).await;
+        assert_eq!(code, 403);
+    }
+    let grants = std::fs::read_dir(other.dir.path().join("grants")).unwrap();
+    assert_eq!(grants.count(), 0);
 
     let home = Home::of("human:1").await;
     let asking = Asking::new(&format!("{}/i", home.at)).unwrap();
@@ -214,10 +223,7 @@ fn only_so_many_wait_and_only_what_says_what_it_is() {
     let dir = tempfile::tempdir().unwrap();
     let grants = Grants {
         folder: dir.path().to_owned(),
-        origin: "https://h.example".into(),
-        binding: "b".into(),
-        human_ref: "human:1".into(),
-        permits: says_at("https://h.example", dir.path(), &ALL, true),
+        settings: says_at("https://h.example", dir.path(), &ALL, true),
     };
     let asks = Asks::default();
     let ask = |n: usize, label: &str, device: &str| {
@@ -226,7 +232,7 @@ fn only_so_many_wait_and_only_what_says_what_it_is() {
             label: label.into(),
             device: device.into(),
         };
-        asks.ask(&grants, "/i/", one)
+        asks.ask(&grants, 100, "/i/", one)
     };
     for (label, device) in [("", "phone"), ("a\nb", "phone"), ("a", "car")] {
         assert_eq!(ask(0, label, device), Err(Not::Asked));
@@ -241,7 +247,7 @@ fn only_so_many_wait_and_only_what_says_what_it_is() {
     asks.decide(&grants, 100, &first, true).unwrap();
     assert!(grants.has(&first));
     assert_eq!(
-        asks.claim(&grants, "/i/", "0").unwrap()["state"],
+        asks.claim(&grants, 100, "/i/", "0").unwrap()["state"],
         "accepted"
     );
     assert_eq!(ask(0, "a", "phone"), Err(Not::Already));

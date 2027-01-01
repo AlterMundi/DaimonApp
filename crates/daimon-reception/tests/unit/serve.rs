@@ -5,7 +5,7 @@ use daimon_stream::{FILE, Index, Line};
 use rusqlite::Connection;
 
 use super::*;
-use crate::permits::tests::{ALL, says};
+use crate::permits::tests::{ACTS, ALL, authority, says, takes as needs};
 use crate::voice::Reads;
 
 const SECRET: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -24,6 +24,7 @@ fn one(
     }
     let grants = dir.path().join("grants");
     std::fs::create_dir(&grants).unwrap();
+    let settings = says(dir.path(), &ALL, true);
     let config = Config {
         person: "100".into(),
         index: dir.path().join(FILE),
@@ -31,10 +32,7 @@ fn one(
         listen: None,
         devices: Some(Grants {
             folder: grants.clone(),
-            origin: "https://h.example".into(),
-            binding: "b".into(),
-            human_ref: "human:1".into(),
-            permits: says(dir.path(), &ALL, true),
+            settings: settings.clone(),
         }),
         accepts: None,
         files: gives.then(|| dir.path().join("flag.sqlite")),
@@ -47,7 +45,7 @@ fn one(
         let digest = daimon_core::files::digest_of(text.as_bytes()).unwrap().0;
         digest.trim_start_matches("sha256:").to_owned()
     };
-    let authority = of(r#"["app","https://h.example","b","human:1",100]"#);
+    let authority = authority(&settings);
     let grant = json!({"schema": "telecodex.companion-grant/v1", "kind": "app",
         "scope": "interaction_only", "label": "A phone", "device": "phone", "human": 100,
         "authority": authority, "made": 1, "expires": 1, "csrf": SECRET});
@@ -126,26 +124,7 @@ impl Served {
 
     /// What is asked and answered, as it is: `says` are headers.
     async fn raw(&self, path: &str, says: &[(&str, &str)], body: Option<&[u8]>) -> (u16, Value) {
-        let http = reqwest::Client::new();
-        let url = format!("{}/api/gateway/v1{path}", self.at);
-        let mut ask = match body {
-            Some(body) => http.post(url).body(body.to_vec()),
-            None => http.get(url),
-        };
-        let who = format!("Companion {SECRET}");
-        for (name, value) in [
-            ("authorization", who.as_str()),
-            ("x-dashboard-csrf", SECRET),
-        ]
-        .iter()
-        .chain(says)
-        {
-            ask = ask.header(*name, *value);
-        }
-        let answer = ask.send().await.unwrap();
-        let code = answer.status().as_u16();
-        let body = answer.bytes().await.unwrap();
-        (code, serde_json::from_slice(&body).unwrap_or_default())
+        raw(&self.at, path, says, body).await
     }
 
     /// The general conversation, and where its entry is.
@@ -201,6 +180,29 @@ impl Served {
             std::fs::remove_file(one.unwrap().path()).unwrap();
         }
     }
+}
+
+async fn raw(at: &str, path: &str, says: &[(&str, &str)], body: Option<&[u8]>) -> (u16, Value) {
+    let http = reqwest::Client::new();
+    let url = format!("{at}/api/gateway/v1{path}");
+    let mut ask = match body {
+        Some(body) => http.post(url).body(body.to_vec()),
+        None => http.get(url),
+    };
+    let who = format!("Companion {SECRET}");
+    for (name, value) in [
+        ("authorization", who.as_str()),
+        ("x-dashboard-csrf", SECRET),
+    ]
+    .iter()
+    .chain(says)
+    {
+        ask = ask.header(*name, *value);
+    }
+    let answer = ask.send().await.unwrap();
+    let code = answer.status().as_u16();
+    let body = answer.bytes().await.unwrap();
+    (code, serde_json::from_slice(&body).unwrap_or_default())
 }
 
 impl Drop for Served {
@@ -771,6 +773,331 @@ async fn an_app_loses_what_its_person_loses_and_has_it_again() {
         ("/originals", Some(&b"{}"[..])),
     ] {
         assert_eq!(served.raw(path, &[], body).await.0, 401, "{path}");
+    }
+}
+
+/// Each path, and what is asked with it: one that is added is added here too
+/// (`every_path_is_in_the_table`).
+fn paths(binding: &str, chosen: &Value) -> Vec<(Act, &'static str, String, Option<Value>)> {
+    let id = |n: u8| format!("0190aaaa-0000-4000-8000-0000000001{n:02}");
+    let text = |n: u8, reply: Option<&Value>| {
+        let mut it = json!({"binding": binding, "id": id(n), "text": "Hola", "given_ago_ms": 1});
+        if let Some(reply) = reply {
+            it["reply"] = reply.clone();
+        }
+        Some(it)
+    };
+    let voice = |n: u8, reply: Option<&Value>| {
+        let mut it = json!({"content-type": "audio/wav", "x-input-id": id(n),
+            "x-input-binding": binding, "x-audio-sha256": sha256(SOUND)});
+        if let Some(reply) = reply {
+            it["x-reply-source"] = reply["source"].clone();
+            it["x-reply-revision"] = reply["revision"].clone();
+        }
+        Some(json!({ "says": it }))
+    };
+    let file = json!({"file_id": id(9), "sha256": sha256(SOUND), "name": "a", "mime": "audio/wav",
+        "size": SOUND.len()});
+    let aloud = json!({"source": "stream:1", "revision": sha256("Hola"), "offset": 0});
+    let gone = id(8);
+    vec![
+        (Act::See, "", String::new(), None),
+        (Act::See, "/stream", "/stream".into(), None),
+        (
+            Act::See,
+            "/stream/{seq}/text",
+            "/stream/1/text".into(),
+            None,
+        ),
+        (
+            Act::OpenFile,
+            "/stream/{seq}/files/{sha256}",
+            format!("/stream/1/files/{}", "a".repeat(64)),
+            None,
+        ),
+        (Act::SeeTopics, "/topics", "/topics".into(), None),
+        (
+            Act::Archive,
+            "/topics/{topic}/archive",
+            "/topics/t2/archive".into(),
+            Some(json!({"archived": true})),
+        ),
+        (Act::See, "/originals", "/originals".into(), None),
+        (
+            Act::See,
+            "/originals/{original}",
+            format!("/originals/{gone}"),
+            None,
+        ),
+        (Act::Write, "/originals", "/originals".into(), text(1, None)),
+        (
+            Act::WriteTo,
+            "/originals",
+            "/originals".into(),
+            text(2, Some(chosen)),
+        ),
+        (Act::Write, "/voice", "/voice".into(), voice(3, None)),
+        (
+            Act::WriteTo,
+            "/voice",
+            "/voice".into(),
+            voice(4, Some(chosen)),
+        ),
+        (
+            Act::Attach,
+            "/files",
+            "/files".into(),
+            Some(json!({"says": {"x-file-reference": file.to_string().replace('"', "%22")}})),
+        ),
+        (Act::Listen, "/speech", "/speech".into(), Some(aloud)),
+        (Act::SeeAlerts, "/alerts", "/alerts".into(), None),
+        (Act::See, "/changes", "/changes".into(), None),
+    ]
+}
+
+/// Those of the apps, as they are served.
+#[test]
+fn every_path_is_in_the_table() {
+    let source = include_str!("../../src/serve.rs");
+    let served = source.split("\"/api/gateway/v1").skip(1);
+    let served: std::collections::BTreeSet<_> = (served.filter_map(|s| s.split_once('"')))
+        .map(|(path, _)| path)
+        .filter(|path| !path.starts_with("/devices"))
+        .collect();
+    let table = paths("b", &json!({}));
+    let table: std::collections::BTreeSet<_> = table.iter().map(|(_, path, ..)| *path).collect();
+    assert_eq!(served, table);
+    let acts = paths("b", &json!({}));
+    for act in ACTS {
+        assert!(acts.iter().any(|(its, ..)| *its == act), "{act:?}");
+    }
+}
+
+/// Each path with each permission taken away, one by one and with the same
+/// device: what it takes is refused, leaves nothing behind and is not announced;
+/// the rest goes on. With who the person is changed in any part, none answers.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn each_path_does_what_the_person_may_now_and_no_more() {
+    let (dir, mut index, mut config) = one(&[], true, |dir| {
+        let script = "cat > /dev/null; printf sound > \"$3\"; d=$(sha256sum \"$3\" | cut -c1-64) && printf \
+             '{\"audio_path\":\"%s\",\"audio_sha256\":\"%s\",\"provider\":\"own\",\"next_offset\":null}' \"$3\" $d";
+        Some(Reads {
+            command: sh(script),
+            voices: [("local".to_owned(), dir.join("local"))].into(),
+            voice: "local".into(),
+            timeout_seconds: 20,
+        })
+    });
+    index.knows(&general()).unwrap();
+    let other = daimon_stream::Conversation {
+        id: "1:2".into(),
+        topic: Some("t2".into()),
+        name: "Two".into(),
+        ..general()
+    };
+    index.knows(&other).unwrap();
+    config.alerts = Some(dir.path().join("person.json"));
+    let binding = give::binding(&config).0;
+    let (app, follows, _) = app(config).unwrap();
+    let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = format!("http://{}", listen.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listen, app).await });
+    let mut served = Served {
+        dir,
+        index,
+        at,
+        follows,
+    };
+    let entry = served.entry();
+    served.says(1, "answer", "Hola");
+    served.index.knows(&other).unwrap();
+    let taken = Arc::new(Mutex::new(Vec::new()));
+    let tells = taken.clone();
+    std::thread::spawn(move || {
+        use std::io::{BufRead as _, Write as _};
+        for to in entry.incoming() {
+            let Ok(to) = to else { return };
+            let mut line = String::new();
+            std::io::BufReader::new(&to).read_line(&mut line).unwrap();
+            let it: Value = serde_json::from_str(&line).unwrap();
+            let id = it["submit"]["id"].clone();
+            tells.lock().unwrap().push(id.clone());
+            writeln!(&to, "{}", json!({ "submitted": id })).unwrap();
+        }
+    });
+    let kept = served.dir.path().join("flag.sqlite");
+    let kept = daimon_engine_flag::gateway_files(&kept);
+    let chosen = json!(give::destination(&other));
+    let asks = async |path: &str, body: Option<&Value>| {
+        let Some(body) = body else {
+            let all = served.raw(path, &[], None);
+            // the news do not end
+            let all = tokio::time::timeout(Duration::from_secs(1), all);
+            return all.await.map_or(200, |(code, _)| code);
+        };
+        let Some(says) = body["says"].as_object() else {
+            return served
+                .raw(path, &[], Some(body.to_string().as_bytes()))
+                .await
+                .0;
+        };
+        let says: Vec<_> = (says.iter())
+            .map(|(n, v)| (n.as_str(), v.as_str().unwrap()))
+            .collect();
+        served.raw(path, &says, Some(SOUND)).await.0
+    };
+    let home = served.dir.path().to_owned();
+    for lost in [None, Some(ALL[1]), Some(ALL[2]), Some(ALL[3])] {
+        let gives: Vec<_> = ALL.into_iter().filter(|g| Some(*g) != lost).collect();
+        says(&home, &gives, true);
+        let (_, about) = served.raw("", &[], None).await;
+        for (act, _, path, body) in paths(&binding, &chosen) {
+            let _ = std::fs::remove_dir_all(&kept);
+            taken.lock().unwrap().clear();
+            let code = asks(&path, body.as_ref()).await;
+            let may = needs(act).is_none_or(|needs| Some(needs) != lost);
+            assert_eq!(code == 403, !may, "{act:?} {path} without {lost:?}: {code}");
+            assert!(![401, 503].contains(&code), "{act:?} {path} {code}");
+            if !may {
+                assert!(!kept.exists(), "{act:?} {path} left something");
+                assert!(taken.lock().unwrap().is_empty(), "{act:?} {path}");
+            }
+            if matches!(act, Act::Write | Act::WriteTo) {
+                assert_eq!(
+                    taken.lock().unwrap().len(),
+                    usize::from(may),
+                    "{act:?} {path}"
+                );
+            }
+        }
+        // what is announced is what may be done
+        let told = about["operations"].as_object().unwrap();
+        for name in told.keys() {
+            let needs = needs(Act::of(name));
+            assert!(
+                needs.is_none_or(|needs| Some(needs) != lost),
+                "{name} without {lost:?}"
+            );
+        }
+        assert!(told.contains_key(operation::ORIGINAL_SUBMIT));
+    }
+    let settings = says(&home, &ALL, true).0;
+    let was = std::fs::read_to_string(&settings).unwrap();
+    for (from, to) in [
+        ("home_origin = \"https://h", "home_origin = \"https://other"),
+        ("\"/x\"", "\"/y\""),
+        ("\"app\"", "\"other\""),
+        ("human:1", "human:2"),
+        ("enabled = true", "enabled = false"),
+    ] {
+        assert!(was.contains(from));
+        std::fs::write(&settings, was.replace(from, to)).unwrap();
+        for (_, _, path, body) in paths(&binding, &chosen) {
+            let _ = std::fs::remove_dir_all(&kept);
+            taken.lock().unwrap().clear();
+            assert_eq!(asks(&path, body.as_ref()).await, 401, "{from} {path}");
+            assert!(!kept.exists() && taken.lock().unwrap().is_empty());
+        }
+    }
+    std::fs::write(&settings, was).unwrap();
+    assert_eq!(asks("/stream", None).await, 200);
+}
+
+/// What was begun while they might, and is done when they may not any more, goes
+/// to nobody.
+#[tokio::test]
+async fn what_is_read_aloud_is_not_handed_over_once_it_may_not_be() {
+    let mut served = Served::with(&[], false, |dir| {
+        let script = format!(
+            "cat > /dev/null; cd {}; : > begun; while [ ! -e go ]; do sleep 0.05; done; \
+             printf sound > \"$3\"; d=$(sha256sum \"$3\" | cut -c1-64) && printf \
+             '{{\"audio_path\":\"%s\",\"audio_sha256\":\"%s\",\"provider\":\"own\",\"next_offset\":null}}' \"$3\" $d",
+            dir.display()
+        );
+        Some(Reads {
+            command: sh(&script),
+            voices: [("local".to_owned(), dir.join("local"))].into(),
+            voice: "local".into(),
+            timeout_seconds: 60,
+        })
+    })
+    .await;
+    served.says(1, "answer", "Hola");
+    let dir = served.dir.path().to_owned();
+    let aloud = json!({"source": "stream:1", "revision": sha256("Hola"), "offset": 0});
+    for (gives, code) in [(&ALL[..], 200), (&["enabled"], 403)] {
+        for name in ["begun", "go"] {
+            let _ = std::fs::remove_file(dir.join(name));
+        }
+        says(&dir, &ALL, true);
+        let body = aloud.to_string();
+        let asks = served.raw("/speech", &[], Some(body.as_bytes()));
+        let loses = async {
+            while !dir.join("begun").exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            says(&dir, gives, true);
+            std::fs::write(dir.join("go"), "").unwrap();
+        };
+        let ((said, _), ()) = tokio::join!(asks, loses);
+        assert_eq!(said, code, "{gives:?}");
+    }
+}
+
+/// An app that heard no answer says it again at once, and so do others with the
+/// same sound: each one is told the same of the same, and its bytes are whole.
+#[tokio::test]
+async fn the_same_recording_many_times_at_once_is_kept_whole() {
+    let mut served = Served::that(&[1], true).await;
+    let entry = served.entry();
+    std::thread::spawn(move || {
+        use std::io::{BufRead as _, Write as _};
+        for to in entry.incoming() {
+            let Ok(to) = to else { return };
+            let mut line = String::new();
+            std::io::BufReader::new(&to).read_line(&mut line).unwrap();
+            let it: Value = serde_json::from_str(&line).unwrap();
+            let said = json!({"submitted": it["submit"]["id"]});
+            writeln!(&to, "{said}").unwrap();
+        }
+    });
+    let (_, page) = served.raw("/originals", &[], None).await;
+    let binding = page["binding"].as_str().unwrap();
+    let store = served.dir.path().join("flag.sqlite");
+    for round in 0..6_u8 {
+        let sound: Vec<u8> = (0..400_000_u32).map(|n| (n % 251) as u8 ^ round).collect();
+        let digest = sha256(&sound);
+        let ids: Vec<_> = (0..12)
+            .map(|n| {
+                // half of them are the same one
+                let its = if n % 2 == 0 { 0 } else { n };
+                format!("0190aaaa-0000-4000-80{round:02}-0000000000{its:02}")
+            })
+            .collect();
+        let mut all = tokio::task::JoinSet::new();
+        for id in ids {
+            let (at, binding) = (served.at.clone(), binding.to_owned());
+            let (sound, digest) = (sound.clone(), digest.clone());
+            all.spawn(async move {
+                let says = [
+                    ("content-type", "audio/wav"),
+                    ("x-input-id", id.as_str()),
+                    ("x-input-binding", binding.as_str()),
+                    ("x-audio-sha256", digest.as_str()),
+                    ("x-given-ago-ms", "1"),
+                ];
+                raw(&at, "/voice", &says, Some(&sound)).await
+            });
+        }
+        for (code, said) in all.join_all().await {
+            assert_eq!((code, &said["phase"]), (200, &json!("journaled")), "{said}");
+        }
+        let kept = daimon_engine_flag::read_gateway_file(&store, &digest, 1 << 20);
+        assert_eq!(kept.unwrap(), sound);
+        let folder = daimon_engine_flag::gateway_files(&store);
+        let there = std::fs::read_dir(folder).unwrap().count();
+        assert_eq!(there, usize::from(round) + 1, "a part was left behind");
     }
 }
 

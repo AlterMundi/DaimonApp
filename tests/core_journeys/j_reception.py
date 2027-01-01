@@ -31,14 +31,20 @@ R6. beside the messages: where each one stands, for who gave it and never
 R7. what was said aloud keeps its place: what is written after it waits until it
     is written down, which is asked once. One that another start of the entry cut,
     or that cannot be written down, is given as a file in its place, and that is said.
+R8. an order is none of its words: what the Gateway makes of each thing that a
+    person types (crates/daimon-engine-flag/tests/what-a-person-types.json), the
+    door makes too, in the conversation that it says or in none. A stop phrase
+    stops what works there. The same recording many times at once is one.
 
 usage: j_reception.py <daimon-entry> <daimon-reference-adapter> <telecodex (release)> [<earlier programs>]
 (daimon-engine-flag, daimon-reception and daimon-stream are taken from beside daimon-entry)
 """
+import concurrent.futures
 import hashlib
 import io
 import json
 import pathlib
+import re
 import shutil
 import socket
 import sqlite3
@@ -129,7 +135,7 @@ class Door:
         self.unit = f'daimon-reception-{uuid.uuid4().hex[:8]}'
         self.root.mkdir()
         (self.root / 'grants').mkdir()
-        authority = sha(json.dumps(['app', ORIGIN, 'b', 'human:1', HUMAN], separators=(',', ':')))
+        authority = sha(json.dumps(['app', ORIGIN, f'{ORIGIN}/x:app:human:1', 'human:1', HUMAN], separators=(',', ':')))
         grant = self.root / 'grants' / f'{sha(SECRET)}.json'
         grant.write_text(json.dumps({'schema': 'telecodex.companion-grant/v1', 'kind': 'app', 'scope': 'interaction_only', 'label': 'A phone',
                                      'device': 'phone', 'human': HUMAN, 'authority': authority, 'made': 1, 'expires': 1, 'csrf': SECRET}))
@@ -147,12 +153,10 @@ class Door:
         (self.root / 'reception-config.json').write_text(json.dumps({
             'person': str(HUMAN), 'index': str(self.index), 'main': main.key, 'listen': f'127.0.0.1:{self.port}', 'files': str(main.root / 'flag.sqlite'),
             'sounds': {'folder': str(self.root / 'sounds'), 'days': 30, 'most': 1 << 20},
-            'alerts': str(self.root / 'person.json'), 'devices': {'folder': str(self.root / 'grants'), 'origin': ORIGIN, 'binding': 'b', 'human_ref': 'human:1',
-                                                                  'permits': {'settings': str(self.root / 'web.toml'), 'people': str(g.db)}},
+            'alerts': str(self.root / 'person.json'), 'devices': {'folder': str(self.root / 'grants'), 'settings': str(self.root / 'web.toml')},
             'state': str(self.root / 'state')}))
         (self.root / 'state').mkdir(mode=0o700)
-        with closing(sqlite3.connect(g.db)) as people, people:
-            people.execute("INSERT OR REPLACE INTO users VALUES(?, 'owner', 1, '', '')", (HUMAN,))
+        (self.root / 'gateway.toml').write_text(f'startup_admin_ids = [{HUMAN}]\n[session_control]\nhuman_id = {HUMAN}\n')
         self.permits('artifact_access', 'alerts_access', 'workspace_access')
         for x in (main, *others):
             self.names(x, general=x is main)
@@ -160,7 +164,9 @@ class Door:
     def permits(self, *what):
         """What the person may do now, as the web says it."""
         says = '\n'.join(f'{name} = true' for name in ('enabled', *what))
-        (self.root / 'web.toml').write_text(f'[shared_auth]\nhome_origin = "{ORIGIN}"\n{says}\n')
+        (self.root / 'web.toml').write_text(
+            f'origin = "{ORIGIN}"\nprefix = "/x"\napplication_id = "app"\nreceiver_config = "{self.root}/gateway.toml"\n'
+            f'[shared_auth]\nhome_origin = "{ORIGIN}"\nhuman_ref = "human:1"\n{says}\n')
 
     def names(self, x, **more):
         (x.root / 'entry/reception.json').write_text(json.dumps({'unit': f'{self.unit}.service', **more}))
@@ -218,16 +224,27 @@ class Door:
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read())
 
-    def give(self, text, id=None, to=None, ago=10):
+    def places(self):
+        """Each conversation, as an app names it to write there."""
+        code, topics = self.ask('/topics')
+        assert code == 200, topics
+        return {t['id']: t['destination'] for t in topics['sessions']}
+
+    def leaves(self, name, data):
+        """A file that a message will name."""
+        said = {'file_id': str(uuid.uuid4()), 'sha256': hashlib.sha256(data).hexdigest(), 'name': name, 'mime': 'text/plain', 'size': len(data)}
+        headers = {'authorization': f'Companion {SECRET}', 'x-dashboard-csrf': SECRET, 'x-file-reference': json.dumps(said).replace('"', '%22')}
+        with urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{self.port}/api/gateway/v1/files', data, headers), timeout=40) as r:
+            return json.loads(r.read())
+
+    def give(self, text, id=None, to=None, ago=10, **more):
         """What the app sends, to the general conversation or to another."""
         id = id or str(uuid.uuid4())
         code, page = self.ask('/originals')
         assert code == 200, page
-        body = {'binding': page['binding'], 'id': id, 'text': text, 'client': {'surface': 'daimonapp', 'device': 'phone'}, 'given_ago_ms': ago}
+        body = {'binding': page['binding'], 'id': id, 'text': text, 'client': {'surface': 'daimonapp', 'device': 'phone'}, 'given_ago_ms': ago, **more}
         if to is not None:
-            code, topics = self.ask('/topics')
-            assert code == 200, topics
-            [body['reply']] = [t['destination'] for t in topics['sessions'] if t['id'] == to]
+            body['reply'] = self.places()[to]
         return id, *self.ask('/originals', body)
 
     def stream(self):
@@ -481,6 +498,12 @@ def beside_the_messages():
         door.permits('artifact_access', 'alerts_access', 'workspace_access')
         assert has() == before
 
+        # it is taken back at the Home: the next thing that it asks is refused, and nothing of it is given
+        (door.root / 'grants' / f'{sha(SECRET)}.json').unlink()
+        assert [door.ask(path)[0] for path in ('', '/topics', '/stream?before=0')] == [401, 401, 401]
+        late = {**late, 'id': str(uuid.uuid4()), 'text': 'After it was taken back'}
+        assert door.ask('/originals', late)[0] == 401 and not originals(y, late['text']) and not originals(x, late['text'])
+
 
 def spoken_in_order():
     with Gateway() as g, rig(g) as x, Door(g, x) as door:
@@ -527,6 +550,75 @@ def spoken_in_order():
         lost = door.speak(sound(2))
         wait('it is given as a file', lambda: len(first_words()) == 5 and a_file(lost))
         wait('the app says so', lambda: [e for e in door.stream() if 'No se pudo transcribir' in (e['text'] or '')])
+
+
+TYPED = pathlib.Path(__file__).resolve().parents[2] / 'crates/daimon-engine-flag/tests/what-a-person-types.json'
+
+
+def orders():
+    with Gateway() as g, rig(g) as x, Beside(x, app_stream={'store': str(g.db)}, door=listens) as y, Door(g, x, y) as door:
+        other, store = g.topics[g.other], x.root / 'flag.sqlite'
+
+        def came(id):
+            """What was written of it, wherever: the conversation, and what it is."""
+            with closing(sqlite3.connect(store)) as flag:
+                rows = [row for table in ('journal', 'commands') for row in flag.execute(
+                    f'SELECT conversation, kind, payload FROM {table} WHERE dedup = ?', (f'web:{id}',))]
+            found = []
+            for where, kind, it in rows:
+                it = json.loads(it)
+                what = f"{it['command']} {it['args']}".strip() if it.get('op') == 'command' else it.get('op') or 'words'
+                assert it['author'] == HUMAN and (kind == 'human') == (what == 'words'), (kind, it)
+                found.append((where, what))
+            return found
+
+        # it works there, and a phrase stops it
+        held, code, said = door.give('Long work [fixture:hold]', to=other)
+        assert code == 200, said
+        wait('it works', lambda: (door.ask(f'/originals/{held}')[1]['turn'] or {}).get('state') == 'running')
+        for refused in (f'#t{THREAD + 900} /stop', f'#{NAMED}x pará'):
+            _, code, said = door.give(refused, to=other)
+            assert code == 409 and 'nothing was changed' in said['detail'], said
+        assert door.ask(f'/originals/{held}')[1]['turn']['state'] == 'running'
+        stop, code, said = door.give('pará', to=other)
+        assert code == 200, said
+        wait('it stopped', lambda: door.ask(f'/originals/{held}')[1]['turn']['state'] == 'interrupted')
+        assert not originals(y, 'pará') and not originals(x, 'pará'), 'the model has the order as words'
+        code, here = door.ask(f'/originals/{stop}')
+        assert (code, here['conversation'], here['text'], here['sha256']) == (200, y.key, 'pará', sha('pará')), here
+        assert door.give('pará', stop, to=other)[1] == 200 and len(came(stop)) == 1
+
+        # each thing that a person types: these two are the general one and Bee
+        table = json.loads(TYPED.read_text())
+        ids = {'7': (x.key, g.topic), '8': (y.key, other)}
+        gone = {'source': 'session:' + 'a' * 32, 'revision': 'b' * 64}
+        names = {'#Bee': f'#{NAMED}', '#bee': f'#{NAMED.lower()}', '#Home': '#Files', '#t7': f'#t{THREAD}', '#t8': f'#t{THREAD + 1}', '#t9 ': f'#t{THREAD + 800} '}
+        places, file = door.places(), door.leaves('a.txt', b'abc')
+        for row in table['rows']:
+            text = row['text']
+            text = re.sub('|'.join(names), lambda of: names[of.group()], text)  # At once: one is named as another was.
+            more = {'files': [file]} if row.get('file') else {}
+            if row.get('chosen'):
+                more['reply'] = places[ids[row['chosen']][1]] if row['chosen'] in ids else gone
+            id, code, said = door.give(text, ago=row.get('ago', 5), **more)
+            want = [(ids[row['to']][0], row['as'])] if 'to' in row else []
+            assert (code == 200, came(id)) == (bool(want), want), (row, text, code, said, came(id))
+
+        # one that the app says again before it hears the answer, and others with the same sound
+        same, many = str(uuid.uuid4()), sound(3)
+        ids = [same] * 4 + [str(uuid.uuid4()) for _ in range(4)]
+        with concurrent.futures.ThreadPoolExecutor(len(ids)) as at_once:
+            told = list(at_once.map(lambda id: door.speaks(many, id), ids))
+        assert [(code, said.get('phase')) for code, said in told] == [(200, 'journaled')] * len(ids), told
+        for id in ids:
+            assert came(id) == [(x.key, 'words')] and door.ask(f'/originals/{id}')[0] == 200, came(id)
+        [kept] = [p for p in (x.root / 'flag.sqlite.files').iterdir() if p.name == hashlib.sha256(many).hexdigest()]
+        assert kept.read_bytes() == many
+        # the recordings of what was said: one receipt for each, also said again
+        receipts = lambda: len(list((door.root / 'sounds').glob('*.json')))  # noqa: E731
+        assert receipts() == 5, receipts()
+        time.sleep(1.1)
+        assert door.speaks(many, same)[0] == 200 and receipts() == 5, receipts()
 
 
 def with_the_earlier():
@@ -577,4 +669,5 @@ if __name__ == '__main__':
         ('R3 another version of the door, and back: the same device, and nothing twice', another_version),
         ('R4 a conversation that sleeps gets its words, and the general one has none of them', asleep),
         ('R6 where a message stands, a conversation that is put away, what is wrong, and what the person may', beside_the_messages),
-        ('R7 what is said aloud keeps its place, and is written down once', spoken_in_order)])
+        ('R7 what is said aloud keeps its place, and is written down once', spoken_in_order),
+        ('R8 an order is none of its words, and the same recording at once is one', orders)])
