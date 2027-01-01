@@ -282,15 +282,34 @@ class Case(unittest.TestCase):
             (at / 'relay.env').write_text('')
             self.assertEqual(releases.lacks('t60', at), [])
 
-    def test_the_copies_are_what_a_release_writes_and_of_the_last_ones(self):
+    def test_the_copy_is_what_a_release_writes_and_of_the_last_one(self):
         for d in ('core/adapter', 'core/workspace', 'backup-1-core-x'):
             (self.at / d).mkdir()
         for n, release in enumerate(('a', 'b', 'c', 'a', 'd')):
             releases.copy_core(self.at, release)
             os.utime(self.at / 'before' / release, (n, n))
-        self.assertEqual(sorted(p.name for p in self.at.glob('before/*')), ['a', 'd'])
+        self.assertEqual(sorted(p.name for p in self.at.glob('before/*')), ['d'])
         self.assertEqual(sorted(p.name for p in self.at.glob('before/d/*')), ['adapter', 'core.sqlite'])
         self.assertTrue((self.at / 'backup-1-core-x').is_dir() and (self.at / 'core/workspace').is_dir())
+
+    def test_the_copy_goes_a_day_after_the_release_it_was_taken_for_opened(self):
+        def dropped(record, *, copy='a', later=releases.KEPT):
+            releases.copy_core(self.at, copy)
+            releases.keep(self.at, record)
+            return releases.drop_copies((self.at / 'before' / copy).stat().st_mtime + later)
+        name = self.at.name.removeprefix('daimon-')
+        with mock.patch.object(releases, 'STATE', self.at.parent):
+            serves = {'opened': 'b', 'ran': 'b'}
+            for why, record, more in (('too soon', serves, {'later': releases.KEPT - 1}), ('it did not open yet', {'opened': 'a', 'ran': 'b', 'trying': {}}, {}),
+                                      ('a try goes on', {**serves, 'trying': {'release': 'c'}}, {}), ('it was refused', {**serves, 'refused': {'release': 'c'}}, {}),
+                                      ('it went back to the one of the copy', {'opened': 'a', 'ran': 'a'}, {}), ('no record', {}, {})):
+                with self.subTest(why):
+                    self.assertEqual(dropped(record, **more), [])
+                    self.assertTrue((self.at / 'before/a/core.sqlite').exists())
+            self.assertEqual(dropped(serves), [name])
+            self.assertFalse((self.at / 'before').exists())
+            self.assertTrue((self.at / 'core/core.sqlite').exists())
+            self.assertEqual(releases.drop_copies(9e9), [])
 
     def test_one_that_does_not_read_the_topic_writes_nothing_there(self):
         releases.keep(self.at, {'opened': 'core-old'})

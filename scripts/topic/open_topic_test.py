@@ -116,6 +116,18 @@ class Case(unittest.TestCase):
         at.mkdir(exist_ok=True)
         return at
 
+    def test_one_that_publishes_has_the_folder_of_its_socket_before_it_starts(self):
+        """The general of a being: its entry does not make the folder, and does not start without it."""
+        at = self.at()
+        self.host().stage('t60', at, NEW('100:60', 'Garden'))
+        self.assertFalse((at / 'owner').exists(), 'this one publishes nothing')
+        self.entry['publication_socket'] = f'{self.model}/owner/publication.sock'
+        (self.model / 'owner').mkdir()  # what the model has is its own, never shared
+        for _ in range(2):
+            self.host().stage('t60', at, NEW('100:60', 'Garden'))
+        self.assertEqual(json.loads((at / 'entry.json.next').read_text())['publication_socket'], f'{at}/owner/publication.sock')
+        self.assertEqual((at / 'owner').stat().st_mode & 0o777, 0o700)
+
     def test_a_new_topic_takes_the_settings_of_its_model_and_nothing_that_is_its_own(self):
         at = self.at()
         self.host().stage('t60', at, NEW('100:60', 'Garden'))
@@ -525,6 +537,19 @@ class Case(unittest.TestCase):
             self.assertEqual((tell.call_args.args[2], record['state']), ('stuck', 'open'))
             host.look(at, record, None)
         self.assertEqual((record['state'], record['seen']), ('served', 0))
+
+    def test_what_came_days_after_another_look_is_not_late_since_that_look(self):
+        """A look may find a message on its way to a Topic that works. Nothing waits at the next one, and its time ends there."""
+        host, at, clock = self.host(), self.at(), [1000000.0]
+        self.core(at)
+        (at / 'entry.json').write_text(json.dumps({'conversation': {'id': '100:60'}}))
+        (at / 'opening.json').write_text(json.dumps({**NEW('100:60', 'Garden'), 'state': 'served', 'opened': [5]}))
+        units = ['daimon-t60', 'daimon-t60-relay']
+        with mock.patch.object(open_topic.Host, 'tell') as tell, mock.patch.object(open_topic.time, 'time', lambda: clock[0]):
+            for waits in (['100:60'], [], ['100:60']):
+                self.tick(host, waits, units)
+                clock[0] += open_topic.TAKES + 1
+            self.assertEqual(tell.call_count, 0)
 
     def test_a_stop_whose_end_nobody_saw_is_gone_on_with_also_in_one_set_up_by_hand(self):
         for name in ('t60', 'by-hand', 't61', 't62', 't63'):

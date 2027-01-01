@@ -237,6 +237,59 @@ def verified(binary, account, home, workspace):
     return first_party(auth) and auth.get("email") == account["email"]
 
 
+# `claude auth status` reads only files of the host, and a seat is taken before
+# every turn with the pool's one transaction open: each check held up that turn
+# and every other session's. A check that passed stands while nothing it reads
+# has changed, and for this long at most.
+SIGNED_IN_SECONDS = 3600
+# What the sign-in of a directory depends on, besides its account's own record.
+# One that is not there counts as such: it may appear.
+SIGN_IN_FILES = (".credentials.json", "settings.json", "remote-settings.json")
+MANAGED_SETTINGS = "/etc/claude-code/managed-settings.json"
+
+
+def sign_in_stamp(binary, directory):
+    """What a check of this directory's sign-in depends on, as one digest; None
+    where it cannot be told, and then nothing is remembered."""
+    def seen(path):
+        try:
+            info = os.stat(path)
+        except FileNotFoundError:
+            return None
+        return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+    try:
+        root = Path(private_directory(directory))
+        credentials = seen(root / ".credentials.json")
+        # Claude writes this file all the time; only the account in it counts.
+        account = json.loads((root / ".claude.json").read_bytes()).get("oauthAccount")
+        if credentials is None or not isinstance(account, dict):
+            return None
+        files = [seen(root / name) for name in SIGN_IN_FILES] + [seen(MANAGED_SETTINGS), seen(binary)]
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
+    return hashlib.sha256(json.dumps([binary, files, account], sort_keys=True).encode()).hexdigest()
+
+
+def remembered(db, now):
+    """`verified`, which asks Claude only where its last yes does not stand.
+    A no is never remembered."""
+    def authenticate(binary, account, home, workspace):
+        directory = account["configurationDirectory"]
+        stamp = sign_in_stamp(binary, directory) if directory is not None else None
+        if stamp is None:
+            return verified(binary, account, home, workspace)
+        row = db.execute("SELECT email, stamp, at FROM signed_in WHERE config=?", (directory,)).fetchone()
+        if row is not None and row[:2] == (account["email"], stamp) and 0 <= now - row[2] < SIGNED_IN_SECONDS:
+            return True
+        if not verified(binary, account, home, workspace):
+            db.execute("DELETE FROM signed_in WHERE config=?", (directory,))
+            return False
+        # The files as they were before the check: what changed during it is checked again.
+        db.execute("INSERT OR REPLACE INTO signed_in VALUES(?,?,?,?)", (directory, account["email"], stamp, now))
+        return True
+    return authenticate
+
+
 def database(pool, read_only=False):
     path = Path(pool["stateDirectory"]) / "rotation.sqlite3"
     flags = os.O_RDONLY if read_only else os.O_CREAT | os.O_RDWR
@@ -297,6 +350,8 @@ def database(pool, read_only=False):
                 email TEXT NOT NULL, config TEXT, transition INTEGER, at INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS move_blocks(native TEXT PRIMARY KEY, reason TEXT NOT NULL,
                 since INTEGER NOT NULL, last INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS signed_in(config TEXT PRIMARY KEY, email TEXT NOT NULL,
+                stamp TEXT NOT NULL, at INTEGER NOT NULL);
         """)
     except Exception:
         db.close()
@@ -998,7 +1053,7 @@ def latest_session_owner(path):
         with open(path, "rb") as stream:
             if os.fstat(stream.fileno()).st_size == 0:
                 return None
-            with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as text:
+            with mmap.mmap(stream.fileno(), 0, flags=mmap.MAP_PRIVATE, prot=mmap.PROT_READ) as text:
                 end = len(text)
                 while (found := text.rfind(OWNER_RECORD, 0, end)) >= 0:
                     start = text.rfind(b"\n", 0, found) + 1
@@ -1159,6 +1214,8 @@ def select_account(pool, *, home, workspace, native, resumed, original, scope=No
     now = int(time.time()) if now is None else now
     accounts = {a["email"]: a for a in named(pool)["accounts"]}
     with Transaction(pool) as db:
+        if authenticate is verified:
+            authenticate = remembered(db, now)
         pin = db.execute("SELECT email,config,binary FROM pins WHERE native=?", (native,)).fetchone()
         if pin is None and resumed:
             # The legacy session already chose this identity before pooling.

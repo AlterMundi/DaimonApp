@@ -23,7 +23,7 @@ UNITS = HOME / '.config/systemd/user'
 # This file is RELEASES/REL/scripts/topic/releases.py, whatever link it was read by.
 RELEASES = pathlib.Path(os.environ.get('DAIMON_CORE_RELEASES') or pathlib.Path(__file__).resolve().parents[3])
 ANSWERS = 60  # seconds for an answer (docs/core-rewrite-entry.md, One pointer, has the measure)
-COPIES = 2  # of core/ in a Topic: as the last releases that opened there left it
+KEPT = 24 * 3600  # seconds that the copy of core/ stays, which a crossing takes, once the release it was taken for serves the Topic
 LOOKS = 3  # PROJECTS of crates/daimon-entry/src/rollback.rs: the first number whose `rollback-check` may write, and takes `--look`
 WAITS = 10  # seconds between two questions, while only time is in the way
 TOLD = {False: 'The person was not told yet', True: 'The person was told', 'unknown': 'It is not known whether the person was told',
@@ -98,7 +98,7 @@ def keep(at, value):
 
 def copy_core(at, release):
     """What a release writes of its own, as this one left it, with the entry stopped: core/ without workspace/, which is the work of the Topic and
-    has nothing of a release. In STATE/before/RELEASE, one of each and the last ones; the backup-* of before are not of here, and stay."""
+    has nothing of a release. In STATE/before/RELEASE, the last one alone; the backup-* of before are not of here, and stay."""
     core, before, part = at / 'core', at / 'before', at / 'copying-core'
     if not core.is_dir():
         return
@@ -116,8 +116,28 @@ def copy_core(at, release):
     shutil.rmtree(before / release, ignore_errors=True)
     part.rename(before / release)
     os.utime(before / release)
-    for old in sorted(before.iterdir(), key=lambda p: p.stat().st_mtime)[:-COPIES]:
-        shutil.rmtree(old)
+    for old in before.iterdir():
+        if old.name != release:
+            shutil.rmtree(old)
+
+
+def drop_copies(now):
+    """The copy of a crossing is its way back, and no more: it goes once the release that it was taken for opened and served the Topic for a day.
+    The names of the Topics whose copies went."""
+    gone = []
+    for before in sorted(STATE.glob('daimon-*/before')):
+        try:
+            kept, copies = record(before.parent), list(before.iterdir())
+            serves = kept.get('opened') and kept['opened'] == kept.get('ran') and not kept.get('trying') and not kept.get('refused')
+            if before.is_symlink() or not serves or any(p.name == kept['opened'] or now - p.stat().st_mtime < KEPT for p in copies):
+                continue
+            for copy in copies:
+                shutil.rmtree(copy)
+            before.rmdir()
+            gone.append(before.parent.name.removeprefix('daimon-'))
+        except (OSError, ValueError):  # one that cannot be read or removed is looked at again in an hour
+            continue
+    return gone
 
 
 def state(unit):

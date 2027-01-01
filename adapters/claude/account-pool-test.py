@@ -2204,8 +2204,103 @@ class AccountOwnerTest(unittest.TestCase):
                     {"type": "assistant", "uuid": "a", "note": "session-owner"}]
             private_write(path, "".join(json.dumps(row) + "\n" for row in rows).encode())
             self.assertEqual(pooler.latest_session_owner(path), {"accountUuid": "second", "organizationUuid": "o"})
+            # A folder that the host shares (virtiofs) refuses a shared map and takes a private one.
+            real = pooler.mmap.mmap
+
+            def refuses(*args, flags=pooler.mmap.MAP_SHARED, **rest):
+                if not flags & pooler.mmap.MAP_PRIVATE:
+                    raise OSError(19, "No such device")
+                return real(*args, flags=flags, **rest)
+            with unittest.mock.patch.object(pooler.mmap, "mmap", refuses):
+                self.assertEqual(pooler.latest_session_owner(path), {"accountUuid": "second", "organizationUuid": "o"})
             private_write(path, b'{"type":"user","uuid":"u"}\n')
             self.assertIsNone(pooler.latest_session_owner(path))
+
+
+class SignedInTest(unittest.TestCase):
+    """A seat is taken before every turn: Claude is asked of its sign-in once,
+    and again only where something it reads has changed."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        self.config = self.root / "config"
+        self.config.mkdir(mode=0o700)
+        (self.root / "state").mkdir(mode=0o700)
+        self.claude = self.root / "claude"
+        self.claude.write_text("one")
+        self.write(".credentials.json", {"token": "a"})
+        self.account()
+        self.pool = {"stateDirectory": str(self.root / "state"), "binary": str(self.claude), "accounts": [
+            {"email": "a@example.invalid", "configurationDirectory": str(self.config)}]}
+        self.native = str(uuid4())
+        self.original = {**self.pool["accounts"][0], "binary": str(self.claude)}
+        self.asked, self.signed = 0, True
+        status = patch.object(pooler, "auth_status", self.status)
+        status.start()
+        self.addCleanup(status.stop)
+
+    def write(self, name, value):
+        private_write(self.config / name, json.dumps(value).encode())
+
+    def account(self, **more):
+        self.write(".claude.json", {"oauthAccount": {"emailAddress": "a@example.invalid", **more}, "startups": 1})
+
+    def status(self, *_args):
+        self.asked += 1
+        return {"loggedIn": self.signed, "authMethod": "claude.ai", "apiProvider": "firstParty",
+                "email": "a@example.invalid"}
+
+    def take(self, later=0):
+        return pooler.select_account(self.pool, home=str(self.root), workspace=str(self.root), native=self.native,
+                                     resumed=True, original=self.original, sdk=True, now=1_800_000_000 + later)
+
+    def test_it_is_asked_once_while_nothing_changes(self):
+        self.assertEqual(self.take()["email"], "a@example.invalid")
+        self.write(".claude.json", {"oauthAccount": {"emailAddress": "a@example.invalid"}, "startups": 2})
+        for later in (1, 60, 3599):
+            self.assertEqual(self.take(later)["email"], "a@example.invalid")
+        self.assertEqual(self.asked, 1)
+        self.take(3600)
+        self.assertEqual(self.asked, 2)
+        self.take(-5)  # a clock that went back proves nothing
+        self.assertEqual(self.asked, 3)
+
+    def test_it_is_asked_again_where_something_it_reads_changed(self):
+        changes = {
+            "credentials": lambda: self.write(".credentials.json", {"token": "another"}),
+            "account": lambda: self.account(organizationRole="other"),
+            "settings": lambda: self.write("settings.json", {"apiKeyHelper": "x"}),
+            "remote settings": lambda: self.write("remote-settings.json", {}),
+            "claude": lambda: self.claude.write_text("another one"),
+        }
+        self.take()
+        for number, (name, change) in enumerate(changes.items(), 2):
+            with self.subTest(name):
+                change()
+                self.take()
+                self.take()
+                self.assertEqual(self.asked, number)
+
+    def test_a_no_is_never_remembered(self):
+        self.take()
+        self.signed = False
+        self.write(".credentials.json", {"token": "another"})
+        for _ in range(2):
+            self.assertEqual(self.take()["reason"], "claude_pinned_subscription_unavailable")
+        self.assertEqual(self.asked, 3)
+        self.signed = True
+        self.assertEqual(self.take()["email"], "a@example.invalid")
+
+    def test_without_its_files_it_is_asked_every_time(self):
+        (self.config / ".claude.json").write_text("{")
+        self.take()
+        self.take()
+        (self.config / ".credentials.json").unlink()
+        self.account()
+        self.take()
+        self.assertEqual(self.asked, 3)
 
 
 if __name__ == "__main__":
