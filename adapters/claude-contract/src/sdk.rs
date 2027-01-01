@@ -1047,8 +1047,8 @@ impl Sdk {
                 "before the turn: {} ms (seat {}, Claude {}, servers {})",
                 all.as_millis(),
                 seated.as_millis(),
-                (revived - seated).as_millis(),
-                (all - revived).as_millis()
+                revived.saturating_sub(seated).as_millis(),
+                all.saturating_sub(revived).as_millis()
             );
         }
         Ok(())
