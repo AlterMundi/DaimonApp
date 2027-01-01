@@ -6,8 +6,10 @@ S1. an entry opens a core with what the pass moved there: it begins no turn and 
     sent over Matrix is there under its own name, and the index that it goes on writing has every row of the old store.
 S2. another entry serves meanwhile, and writes the same store, its core and the index: the pass leaves its core alone, says so and ends with 3. Nothing that
     the entry wrote is lost or changed, and when it is closed another run does the rest.
+S3. (only with the earlier release's programs) the earlier entry, with its own adapter, opens a core with every kind of document that the pass moves: it begins
+    no turn, sends nothing by it and serves. This release goes on after it, and each of those documents is as the pass wrote it.
 
-usage: j_seed_index.py <daimon-entry> <daimon-reference-adapter>
+usage: j_seed_index.py <daimon-entry> <daimon-reference-adapter> [<earlier programs>]
 (daimon-engine-flag and daimon-stream are taken from beside daimon-entry)
 """
 import json
@@ -24,7 +26,7 @@ sys.path[1:1] = [str(REPO / 'scripts/topic')]
 import seed_being_index_test as real
 
 from harness import run
-from j_files import BIN, CHAT, THREAD, Rig, wait
+from j_files import BIN, CHAT, THREAD, Rig, kept, wait
 
 HUMAN = 100
 SENT = 'a' * 64
@@ -122,6 +124,7 @@ def record(x):
 def answers(x, n):
     x.say(f'A new one {n} [fixture:reply=Answer {n}]')
     wait(f'the answer {n}', lambda: any(text.endswith(f'Answer {n}') for text in x.texts(f'Answer {n}')))
+    kept(x)  # killed before that, it would tell the person that it does not know whether it arrived
 
 
 def opens_with_it():
@@ -193,6 +196,50 @@ def while_another_serves():
         assert len(set(documents.values())) == len(documents), 'two rows share a document'
 
 
+def with_the_earlier():
+    earlier = pathlib.Path(sys.argv[3]).resolve()
+    with Being() as b:
+        answers(b.x, 1)
+        b.history(1)
+        with closing(sqlite3.connect(b.old, timeout=30)) as db, db:  # and of the other kinds
+            for n, (kind, source, text, doc) in enumerate([
+                    ('original', 'interaction_sources', 'from a session', {'role': 'authored'}), ('original', 'conversation_inputs', 'of a peer', {'role': 'peer'}),
+                    ('original', 'interaction_sources', 'by Telegram', {'role': 'human', 'channel': 'telegram:1', 'voice': True}), ('reply', 'audit_log', 'a notice', {}),
+                    ('reply', 'interaction_native_messages', 'a native one', {'local_turn': 7}), ('status', 'gateway_goals', 'an objective', {'goal': 'g'}),
+                    ('status', 'interaction_voice_inputs', 'by voice', {})]):
+                db.execute('INSERT INTO integrator_stream(human_id,session_id,kind,source,source_key,at,text,doc) VALUES(?,1,?,?,?,?,?,?)',
+                           (HUMAN, kind, source, f'k{n}', f'2026-10-02T10:00:0{n}.000Z', text, json.dumps(doc)))
+        stops(b.x)
+        stops(b.y)
+        code, said = b.ended(b.seeds())
+        assert (code, said['total']['moved']) == (0, 10), said
+
+        def moved():
+            with closing(sqlite3.connect(b.x.root / 'entry/core.sqlite')) as db:
+                return dict(db.execute("SELECT id, body FROM docs WHERE kind IN ('original','delivery') AND (id LIKE '%-moved-%' OR id LIKE 'm-%')"))
+        before, config = moved(), b.x.root / 'entry.json'
+        assert len(before) == 10, before.keys()
+        ours = config.read_text()
+        theirs = json.loads(ours)
+        theirs['adapter']['program'] = str(earlier / 'daimon-reference-adapter')
+        for n, (program, settings) in enumerate(((earlier / 'daimon-entry', json.dumps(theirs)), (None, ours)), 2):
+            config.write_text(settings)
+            sent = len(b.x.bot.sent)
+            b.x.start(program)
+            assert pathlib.Path(f'/proc/{b.x.entry.pid}/exe').resolve() == pathlib.Path(program or BIN / 'daimon-entry').resolve()
+            deliveries, originals = record(b.x)
+            assert set(before) <= {*deliveries, *originals}, set(before) - {*deliveries, *originals}
+            answers(b.x, n)
+            # What it began or sent by itself would be before this answer.
+            assert [m.get('text') for m in b.x.bot.sent[sent:]] == [b.x.texts(f'Answer {n}')[-1]], b.x.bot.sent[sent:]
+            assert len(b.x.observe()['turns']) == n, b.x.observe()['turns']
+            stops(b.x)
+            assert moved() == before, [id for id in before if moved().get(id) != before[id]]
+        code, said = b.ended(b.seeds())
+        assert (code, said['total']['moved'], said['total']['differs'], said['total']['waits']) == (0, 0, 0, 0), said['total']
+
+
 if __name__ == '__main__':
-    run([('S1 an entry opens a core with what the pass moved, and goes on as before', opens_with_it),
-         ('S2 another entry serves and writes meanwhile: its core is left for another run', while_another_serves)])
+    run([('S3 the earlier release opens what the pass moved and serves, and this one goes on', with_the_earlier)] if len(sys.argv) > 3 else [
+        ('S1 an entry opens a core with what the pass moved, and goes on as before', opens_with_it),
+        ('S2 another entry serves and writes meanwhile: its core is left for another run', while_another_serves)])
