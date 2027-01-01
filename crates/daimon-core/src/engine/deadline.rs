@@ -406,7 +406,9 @@ impl Core {
             address: &address,
             audience: &audience,
             covers: &[],
+            // Of a turn that goes on nobody can say yet all that it takes.
             whom: (turn.and_then(|t| self.state.turns.get(t)))
+                .filter(|t| !t.is_live())
                 .map_or(SpeaksTo::Unknown, |t| self.turn_speaks_to(t)),
         };
         let late = Late {

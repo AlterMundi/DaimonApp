@@ -183,7 +183,16 @@ fn only_what_is_for_everyone_and_of_the_paired_person_is_copied() {
     assert!(!copied(&all, json!({"speaks_to": "unknown"})));
     assert!(!copied(&all, json!({})), "of an earlier release");
     let late = json!({"speaks_to": "paired", "late": "l1"});
-    assert!(!copied(&all, late), "after its turn");
+    assert!(copied(&all, late), "after its turn");
+    for whom in [json!("another"), json!("unknown"), Value::Null] {
+        let late = json!({"speaks_to": whom, "late": "l1"});
+        assert!(!copied(&all, late), "after the turn of somebody else");
+    }
+    let held = json!({"speaks_to": "paired", "late": "l1", "state": {"state": "pending"}});
+    assert!(matches!(
+        verdict(&core, &delivery(&all, held)),
+        Verdict::Wait
+    ));
     let pending = json!({"speaks_to": "paired", "state": {"state": "pending"}});
     assert!(matches!(
         verdict(&core, &delivery(&all, pending)),
