@@ -3796,8 +3796,9 @@ still refuses the archive. Dismissal and archive commit together. The receipt
 records the owner, decision, attempt, and unknown preservation; it does not
 claim non-delivery. Neither archiving nor restoring resubmits that original.
 
-With the old engine switched off (`old_engine_off`), a topic that still sleeps
-may keep messages that never ended, and nothing is left that could end them.
+With the old engine switched off (`old_engine_off`), a topic that still sleeps,
+or that moved to the new engine, may keep messages that never ended in the old
+one, and nothing is left that could end them.
 The owner can archive that one topic and close them:
 
 ```sh
@@ -3816,7 +3817,9 @@ it asked of the topic, in either store (`open_request` in the receipt when this
 one has it): archiving settles no request. Nothing can come in for the topic from
 that check until the decision is written. A request that was answered gets its
 receipt again, whatever waits by then. This option also counts only before
-`--reason`.
+`--reason`. In a topic that moved it changes nothing of the new engine: a turn
+that runs there ends and answers as always, and what the person writes there in
+Telegram reaches the new engine also while the topic is archived.
 
 Default lists omit archived sessions: controller `targets` and capabilities,
 `topics list`, and the observer candidate and inventory views. A
