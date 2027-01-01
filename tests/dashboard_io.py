@@ -286,7 +286,7 @@ class DashboardHTTP(unittest.TestCase):
         self.assertEqual(self.client.get('/api/interaction/events').status_code,401)
         self.login()
         self.provider.receiver={'db_path':str(Path(self.tmp.name)/'source.db')}
-        async def events(paths, subscriptions):
+        async def events(paths, subscriptions, **_):
             self.assertEqual(paths,[Path(self.tmp.name)/'source.db'])
             self.assertEqual(set(subscriptions),{'conversation'})
             self.assertTrue(callable(subscriptions['conversation']))
@@ -307,7 +307,7 @@ class DashboardHTTP(unittest.TestCase):
                 if isinstance(value,Exception):raise value
                 return value
             def close(self):Look.closed+=1
-        async def notices(paths, subscriptions):
+        async def notices(paths, subscriptions, **_):
             yield {'conversation'}
             yield {'alerts'}
             for _ in range(2):yield {'conversation'}
