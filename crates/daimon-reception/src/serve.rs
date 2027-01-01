@@ -24,6 +24,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use crate::accept::{self, Asks, Who};
 use crate::give::{self, Not};
 use crate::grants::sha256;
+use crate::seen::Seen;
 use crate::stands::Stands;
 use crate::voice::Sound;
 use crate::works::{Work, Works};
@@ -52,6 +53,8 @@ struct Shared {
     config: Config,
     person: i64,
     grants: Grants,
+    /// Which devices come by here. None: this door has no folder of its own.
+    seen: Option<Seen>,
     doors: Mutex<Vec<Door>>,
     topics: Topics,
     /// The greatest number that is told.
@@ -145,10 +148,12 @@ pub(crate) fn app(config: Config) -> Result<(Router, tokio::task::JoinHandle<()>
     let (count, missed) = watch::channel(tail.counted());
     let follows = tokio::spawn(follow(config.clone(), (kept, tail), tell, count));
     let works = Works::default();
+    let seen = config.state.as_deref().map(Seen::new);
     let shared = Arc::new(Shared {
         config,
         person,
         grants,
+        seen,
         doors: Mutex::new(vec![door]),
         topics: Topics::default(),
         told,
@@ -275,6 +280,10 @@ impl IntoResponse for No {
     }
 }
 
+/// What is said of a message of which nobody here knows whether it arrived.
+const NOT_KNOWN: &str =
+    "It is not known whether it arrived. Look at the conversation before you write it again";
+
 impl From<Not> for No {
     fn from(e: Not) -> Self {
         match e {
@@ -282,9 +291,7 @@ impl From<Not> for No {
             Not::Given(why) => Self::Given(why),
             Not::Sure(why) => {
                 eprintln!("daimon-reception: {why}");
-                let why =
-                    "Submission unconfirmed. Check this message status before sending it again";
-                Self::Told(StatusCode::SERVICE_UNAVAILABLE, why)
+                Self::Told(StatusCode::SERVICE_UNAVAILABLE, NOT_KNOWN)
             }
         }
     }
@@ -339,7 +346,13 @@ async fn device(of: &Serves, headers: &HeaderMap) -> Result<Device, No> {
     let one = one.and_then(|one| one.to_str().ok());
     let one = one.ok_or(Unknown::Nobody)?.to_owned();
     let of = of.clone();
-    let known = tokio::task::spawn_blocking(move || of.grants.device(of.person, &one));
+    let known = tokio::task::spawn_blocking(move || {
+        let device = of.grants.device(of.person, &one)?;
+        if let Some(seen) = &of.seen {
+            seen.came(&device.id);
+        }
+        Ok::<_, Unknown>(device)
+    });
     Ok(known.await.map_err(|_| LOST)??)
 }
 
@@ -919,17 +932,22 @@ async fn receipt(
         Ok(match stands {
             Stands::Here(here) => Ok(here.receipt(&config, id)),
             Stands::Foreign => Err("original_foreign"),
-            Stands::Nowhere => Err("original_unknown"),
+            Stands::NotKnown => Err("original_not_known"),
         })
     });
     Ok(match stands.await? {
         Ok(receipt) => private(Json(receipt)),
+        // Neither is an absence: who reads the number alone does not send it again.
         Err(code) => {
-            let (number, detail) = match code {
-                "original_foreign" => (StatusCode::CONFLICT, "It is of another person"),
-                _ => (StatusCode::NOT_FOUND, "No such message was taken here"),
+            let detail = match code {
+                "original_foreign" => "It is of another person",
+                _ => NOT_KNOWN,
             };
-            (number, Json(json!({"detail": detail, "code": code}))).into_response()
+            (
+                StatusCode::CONFLICT,
+                Json(json!({"detail": detail, "code": code})),
+            )
+                .into_response()
         }
     })
 }

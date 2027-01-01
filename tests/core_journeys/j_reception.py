@@ -265,7 +265,7 @@ print(s.makefile().readline())"""
 
 
 def gives(x, text, group=''):
-    said = {'submit': {'to': x.key, 'id': str(uuid.uuid4()), 'person': str(HUMAN), 'text': text, 'grant': 'none', 'given_ago_ms': 1}}
+    said = {'submit': {'to': x.key, 'id': str(uuid.uuid4()), 'person': str(HUMAN), 'text': text, 'is': 'words', 'grant': 'none', 'given_ago_ms': 1}}
     p = subprocess.run([sys.executable, '-c', GIVES, str(x.root / 'entry.sock'), json.dumps(said), group], capture_output=True, text=True, timeout=40)
     assert p.returncode == 0, p.stderr
     return json.loads(p.stdout)
@@ -429,6 +429,59 @@ def asleep():
         assert NAMED not in o['text'] and len(x.observe()['originals']) == 1, o
 
 
+def by_the_gateway(door, x, y, other):
+    """What the Gateway gave before the app came to this door: while its row is there, when its person was told
+    of it, and when only the core has it. This door does not know whether it arrived, and gives nothing again."""
+    store, files = x.root / 'flag.sqlite', x.root / 'flag.sqlite.files'
+    spoken, at = sound(7), {x.key: None, y.key: other}
+    files.mkdir(0o700, exist_ok=True)
+    (files / sha256(spoken)).write_bytes(spoken)
+    (files / sha256(spoken)).chmod(0o600)
+    beside = {'name': 'voice.wav', 'media_type': 'audio/wav', 'sha256': sha256(spoken)}
+    for rig_, dedup, entry, kind, more in (
+            (y, 'instruction:{}', 'session_request', 'return', {}),
+            (x, 'web:{}', 'web', 'human', {}),
+            (x, 'web:{}', 'web', 'human', {'voice': True, 'files': [beside]})):
+        id, text = str(uuid.uuid4()), f'By the Gateway {uuid.uuid4().hex} [fixture:reply=Por el Gateway]'
+        own = str(uuid.uuid4()) if entry == 'session_request' else id
+        item = {'text': text, 'author': HUMAN, 'client': {'surface': 'daimonapp'}, 'return': {'surface': 'web', 'conversation': x.key, 'message': id},
+                **({'instruction': own, 'dedup': dedup.format(own)} if own != id else {'client_id': id}), **more}
+        with closing(sqlite3.connect(store, timeout=10)) as flag, flag:
+            flag.execute('INSERT INTO journal(conversation,entry,kind,dedup,payload,at) VALUES(?,?,?,?,?,?)',
+                         (rig_.key, entry, kind, dedup.format(own), json.dumps(item), int(time.time() * 1000)))
+        def there(text=text, rig_=rig_):
+            return [o for o in rig_.observe()['originals'] if text in o['text']]
+        wait('its conversation has it', there)
+
+        def not_known(when):
+            code, said = door.ask(f'/originals/{id}')
+            assert (code, said['code']) == (409, 'original_not_known'), (when, said)
+            tries = [door.give(text, id, to=at[rig_.key])[1:], door.give('Another thing', id, to=at[rig_.key])[1:]]
+            if more:
+                tries.append(door.speaks(spoken, id))  # The file that went with it is not what was said.
+            for code, said in tries:
+                assert code == 503 and 'not known' in said['detail'], (when, code, said)
+            assert len(there()) == 1, when
+        not_known('its row is there')
+        wait('it was applied', lambda: flagged(store, 'SELECT 1 FROM journal WHERE dedup=? AND applied=1', dedup.format(own)))
+        with closing(sqlite3.connect(store, timeout=10)) as flag, flag:
+            flag.execute("INSERT INTO told SELECT seq,conversation,entry,kind,dedup,payload,at,'x',at FROM journal WHERE dedup=?", (dedup.format(own),))
+            flag.execute('DELETE FROM journal WHERE dedup=?', (dedup.format(own),))
+        not_known('its person was told')
+        with closing(sqlite3.connect(store, timeout=10)) as flag, flag:
+            flag.execute('DELETE FROM told WHERE dedup=?', (dedup.format(own),))
+        not_known('only the core has it')
+
+
+def flagged(store, sql, *of):
+    with closing(sqlite3.connect(store, timeout=10)) as flag:
+        return flag.execute(sql, of).fetchone()
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
 def beside_the_messages():
     with Gateway() as g, rig(g) as x, Beside(x, app_stream={'store': str(g.db)}, door=listens) as y, Door(g, x, y) as door:
         other = g.topics[g.other]
@@ -440,7 +493,8 @@ def beside_the_messages():
         assert (code, here['id'], here['conversation'], here['topic'], here['sha256']) == (200, id, y.key, other, sha(text)), here
         assert here['turn']['state'] == 'completed', here
         code, said = door.ask(f'/originals/{uuid.uuid4()}')
-        assert (code, said['code']) == (404, 'original_unknown'), said
+        assert (code, said['code']) == (409, 'original_not_known'), said
+        by_the_gateway(door, x, y, other)
         # without its journal it is not known, and not said to be lost
         store, hidden = x.root / 'flag.sqlite', x.root / 'flag.hidden'
         store.rename(hidden)
@@ -497,6 +551,11 @@ def beside_the_messages():
         assert [door.ask(path)[0] for path in ('/alerts', '/topics', '/stream?before=0')] == [403, 403, 200]
         door.permits('artifact_access', 'alerts_access', 'workspace_access')
         assert has() == before
+
+        # who takes care of the home sees that this one comes by here, and not with what credential
+        said = subprocess.run([str(BIN / PROGRAM), 'devices', str(door.root / 'reception-config.json')], capture_output=True, text=True, timeout=20)
+        one = json.loads(said.stdout)
+        assert (one['label'], one['by']) == ('A phone', 'door') and sha(SECRET) not in said.stdout, said
 
         # it is taken back at the Home: the next thing that it asks is refused, and nothing of it is given
         (door.root / 'grants' / f'{sha(SECRET)}.json').unlink()
@@ -579,6 +638,10 @@ def orders():
         for refused in (f'#t{THREAD + 900} /stop', f'#{NAMED}x pará'):
             _, code, said = door.give(refused, to=other)
             assert code == 409 and 'nothing was changed' in said['detail'], said
+        for words in ('#Stop now', '#Stop'):
+            id, code, said = door.give(words, to=other)
+            assert code == 200 and came(id) == [(y.key, 'words')], (said, came(id))
+        time.sleep(1)
         assert door.ask(f'/originals/{held}')[1]['turn']['state'] == 'running'
         stop, code, said = door.give('pará', to=other)
         assert code == 200, said

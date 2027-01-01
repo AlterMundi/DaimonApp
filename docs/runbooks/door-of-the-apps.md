@@ -1,7 +1,7 @@
 # The door of a being for the apps (`daimon-reception`)
 
-It takes the place of the part of the web that the apps of the person use. Until the
-address changes (step 5), the apps go on with the web, and nothing here touches it: both
+It takes the place of the part of the web that the apps of the person use. Until the Home
+serves its path ("Use it"), the apps go on with the web, and nothing here touches it: both
 read the same conversations, and both write in the same journals.
 
 Nothing of this needs root but the address, which is in the proxy.
@@ -82,14 +82,33 @@ Then the same with one that sleeps, a file, and a recording.
 
 ## Use it
 
-The proxy of the Home sends here `/interaction/api/gateway/v1*`, `/interaction/pair*`,
-`/interaction/assets/pair*` and `/interaction/api/interaction/access`, and the rest to the web.
-The prefix is taken off before, as now. No app changes, and no device is asked again.
+The door says "arrived" only of what it gave, so what an app sent by the web has to be asked
+of the web. Only the app knows what it has in doubt, so it is the app that changes, one by one:
+
+1. An app that knows of the door is installed first. At each connection, with nothing on its
+   way or in doubt, it looks for the door at `/app`, beside `/interaction`, and goes over to it
+   if there is one. What it finds is kept, also when the app ends.
+2. The proxy of the Home sends `/app/*` here, with the prefix taken off. `/interaction` stays as
+   it is: apps before that one, and those with a message in doubt, go on with the web.
+   An app that finds nobody at the door goes on with the web and says nothing. Once it went
+   over, the door is its only way: then it is without connection, as with the web today.
+3. No device is asked again. Who still goes by the web:
+
+       bin/daimon-reception devices ~/.config/daimon-reception/door.json
+
+   One line for each device that has access, with its name, its kind, `by` (`door` or `web`)
+   and when it was used. One that is not used any more is there until its access ends, 30 days
+   after the last time.
+4. With all the devices in use seen at the door, and not before, the proxy sends here also
+   `/interaction/api/gateway/v1*`, `/interaction/pair*`, `/interaction/assets/pair*` and
+   `/interaction/api/interaction/access`, and the web may be turned off. New devices ask there.
 
 ## The way back
 
-- **The address**: the lines of the proxy as they were. What was written by the door is in
-  the same journals and the same stream, so the web shows it.
+- **The address**: without `/app` in the proxy (it has to answer 404, not 502) the apps go back
+  to the web by themselves. What was written by the door is in the same journals and the same
+  stream, so the web shows it. An app with a message in doubt stays, and without connection,
+  until the door is there or the person deletes that message.
 - **The door alone**: `systemctl --user disable --now daimon-reception`. Without the
   `reception.json` no entry takes anything from it.
 - **The release**: the one before does not have the program. Change the address first: the

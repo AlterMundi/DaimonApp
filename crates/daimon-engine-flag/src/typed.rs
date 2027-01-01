@@ -9,6 +9,8 @@
 
 use std::borrow::Cow;
 
+use serde::{Deserialize, Serialize};
+
 use crate::{explicit_selector, is_stop_order, typed_command};
 
 /// Those commands that the general conversation takes as such also where the
@@ -16,6 +18,25 @@ use crate::{explicit_selector, is_stop_order, typed_command};
 pub const OWN_COMMANDS: [&str; 8] = [
     "/status", "/pending", "/model", "/effort", "/think", "/rename", "/new", "/clear",
 ];
+
+/// What a text is, once it was read whole. It goes with the text wherever that is
+/// handed, and whoever takes it reads no words for it again: a part of them may
+/// say another thing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Is {
+    /// Words, for the conversation.
+    Words,
+    /// A control: `stop` or `resume`.
+    Control(String),
+    /// Another command, with its arguments.
+    Command {
+        /// Its name, with its `/`.
+        name: String,
+        /// What follows it.
+        args: String,
+    },
+}
 
 /// A text, as it was typed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +76,19 @@ impl<'t> Typed<'t> {
         self.control.is_some() || self.command.is_some()
     }
 
+    /// What it is, for who takes it.
+    #[must_use]
+    pub fn is(&self) -> Is {
+        match (self.control, &self.command) {
+            (Some(op), _) => Is::Control(op.into()),
+            (None, Some((name, args))) => Is::Command {
+                name: name.clone(),
+                args: (*args).into(),
+            },
+            (None, None) => Is::Words,
+        }
+    }
+
     /// What it asks of everything at once, which is of no one conversation.
     #[must_use]
     pub fn of_all(&self) -> Option<OfAll> {
@@ -75,7 +109,8 @@ pub fn for_a_harness(words: &str) -> bool {
 /// (`/interrupt`, `/stop` or a stop phrase) or `resume`.
 #[must_use]
 pub fn control(text: &str, plain: bool) -> Option<&'static str> {
-    if !plain {
+    // One that begins with a name was said to somebody, or of something.
+    if !plain || explicit_selector(text).is_some() {
         return None;
     }
     if is_stop_order(text) {

@@ -1300,7 +1300,10 @@ impl Store {
         }
         let inherited = selected_focus.filter(|f| !f.requests.is_empty());
         // A typed stop order for the selected topic is its scoped /interrupt.
-        if interrupt || order && daimon_engine_flag::is_stop_order(body) {
+        // Its beginning may name a conversation also where one was chosen: what it
+        // is, is of what comes after that.
+        let typed = daimon_engine_flag::Typed::read(&input.text, order);
+        if interrupt || typed.control == Some("stop") {
             input.phase = "interruption".into();
             input.routing = Some(ConversationRouting {
                 subscription_limit: None,

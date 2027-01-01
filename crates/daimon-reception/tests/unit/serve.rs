@@ -447,17 +447,24 @@ async fn an_app_of_today_writes_and_is_told_what_came_of_it() {
     // it does not know whether it arrived, and asks
     let named = OriginalId(id.into());
     assert!(client.receipt(&named).await.is_err());
-    let (key, dedup) = (
-        daimon_engine_flag::ConversationKey::new("1:1"),
-        format!("web:{id}"),
-    );
-    let (point, kind) = (
-        daimon_engine_flag::EntryPoint::Web,
-        daimon_engine_flag::IngressKind::Human,
-    );
     let item = json!({"text": "Hola", "author": "100"});
+    let it = daimon_engine_flag::Giving {
+        dedup: &format!("web:{id}"),
+        gave: daimon_engine_flag::Gave {
+            person: "100",
+            to: "1:1",
+            chosen: false,
+            text: "Hola",
+            typed: None,
+            recording: None,
+            files: &[],
+        },
+        way: daimon_engine_flag::Way::Words,
+        item: &item,
+        refused: None,
+    };
     daimon_engine_flag::FlagStore::open(&served.dir.path().join("flag.sqlite"))
-        .and_then(|mut s| s.journal_for_owner(&key, point, kind, &dedup, &item, 1))
+        .and_then(|mut s| s.give(it, 1))
         .unwrap();
     let receipt = client.receipt(&named).await.unwrap();
     assert_eq!(

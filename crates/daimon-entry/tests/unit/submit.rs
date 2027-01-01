@@ -1,7 +1,7 @@
 use std::sync::Mutex;
 
 use daimon_core::model::{AuthorEvidence, InputKind};
-use daimon_engine_flag::{Engine, FlagStore, IngressKind};
+use daimon_engine_flag::{Engine, FlagStore, IngressKind, Typed};
 
 use super::*;
 use crate::ingress::{self, Item};
@@ -40,6 +40,12 @@ fn said(more: &Value) -> Submission {
         "given_ago_ms": 1000});
     for (k, v) in more.as_object().into_iter().flatten() {
         it[k] = v.clone();
+    }
+    if it["is"].is_null() {
+        // as the door reads it
+        let all = it["typed"].as_str().or(it["text"].as_str()).unwrap();
+        let plain = it["recording"].is_null() && it["files"].is_null();
+        it["is"] = json!(Typed::read(all, plain).is());
     }
     serde_json::from_value(it).unwrap()
 }
@@ -196,6 +202,19 @@ fn an_order_is_written_as_what_it_is_and_not_as_words() {
     );
     let stop = &here.journal()[0];
     assert!(matches!(ingress::item(&here.config, stop), Item::Control(op) if op == "stop"));
+    // what it is, is what the door read, whatever its words look like
+    let other = "3b1f0c2e-0000-4000-8000-000000000020";
+    let it = json!({"id": other, "text": "stop", "named": true, "is": "words"});
+    here.gives(&it).unwrap();
+    let last = here.journal().pop().unwrap();
+    assert_eq!((last.kind, last.is_stop()), (IngressKind::Human, false));
+    let file = json!({"name": "a", "media_type": "text/plain", "sha256": "a".repeat(64)});
+    for no in [
+        json!({"text": "x", "is": {"control": "other"}}),
+        json!({"text": "/stop", "files": [file], "is": {"control": "stop"}}),
+    ] {
+        assert!(here.gives(&no).is_err(), "{no}");
+    }
     // what is of everything is of no one conversation
     for text in ["/stop all", "/resume all"] {
         assert!(here.gives(&json!({"text": text})).is_err(), "{text}");

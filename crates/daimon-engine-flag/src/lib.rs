@@ -65,7 +65,7 @@ pub use gateway::{
     GatewayDelivery, GatewayFile, JournalOutcome, gateway_files, read_gateway_file,
     stage_gateway_file,
 };
-pub use given::{Gave, Given, Giving, Known, Several, Way, author, one};
+pub use given::{Gave, Given, Giving, Known, Way};
 pub use handover::{Handover, Step, StopOutcome, WriterEvidence};
 pub use holds::{HoldRow, HoldSaid};
 pub use intent::WithdrawalIntent;
@@ -89,7 +89,7 @@ pub use result::{
 pub use stop_phrase::is_stop_order;
 pub use store::{FlagStore, Held, canonical_key, explicit_key};
 pub use typed::{
-    Chosen, OWN_COMMANDS, OfAll, Typed, called, control, for_a_harness, meant, of_all,
+    Chosen, Is, OWN_COMMANDS, OfAll, Typed, called, control, for_a_harness, meant, of_all,
 };
 
 /// An engine that can own a conversation.

@@ -1681,18 +1681,29 @@ pub(crate) fn with_identity(
     for table in ["journal", "told", "commands"] {
         all.extend(entries(conn, &of(table), &[&dedup])?);
     }
-    // What the Gateway sent on to a conversation that they chose is there under
-    // an identity of its own, and says which message of the app it is.
-    if let Some(id) = dedup.strip_prefix("web:") {
-        let sent = format!(
-            "SELECT {ENTRY_COLUMNS} FROM journal
-             WHERE dedup >= 'instruction:' AND dedup < 'instruction;'
-               AND json_extract(payload, '$.return.message') = ?1"
-        );
-        all.extend(entries(conn, &sent, &[&id])?);
-    }
     all.sort_by_key(|e| e.seq);
     Ok(all)
+}
+
+/// [`FlagStore::has_identity`], also within a write.
+pub(crate) fn has_identity(conn: &Connection, dedup: &str) -> Result<bool, FlagError> {
+    if !with_identity(conn, dedup)?.is_empty() {
+        return Ok(true);
+    }
+    // What the Gateway sent on to a conversation that they chose is there under
+    // an identity of its own, and says which message of the app it is.
+    let Some(id) = dedup.strip_prefix("web:") else {
+        return Ok(false);
+    };
+    let sent = |table: &str| {
+        format!(
+            "EXISTS(SELECT 1 FROM {table}
+                    WHERE dedup >= 'instruction:' AND dedup < 'instruction;'
+                      AND json_extract(payload, '$.return.message') = ?1)"
+        )
+    };
+    let sent = format!("SELECT {} OR {}", sent("journal"), sent("told"));
+    Ok(conn.query_row(&sent, [id], |r| r.get(0))?)
 }
 
 /// A Stop comes before a move that did not end: it goes no further.
@@ -2040,6 +2051,12 @@ impl FlagStore {
     /// nobody takes. Each one that there is, the first first.
     pub fn with_identity(&self, dedup: &str) -> Result<Vec<JournalEntry>, FlagError> {
         with_identity(&self.conn, dedup)
+    }
+
+    /// Whether anything came under an identity, also what the Gateway sent on
+    /// under one of its own.
+    pub fn has_identity(&self, dedup: &str) -> Result<bool, FlagError> {
+        has_identity(&self.conn, dedup)
     }
 
     /// The position up to which an engine took a conversation's items.

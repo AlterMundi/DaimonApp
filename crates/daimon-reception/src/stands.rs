@@ -1,17 +1,16 @@
 //! Where one message that the person gave stands now: `original.receipt`.
 //!
 //! It is read from who has it at that moment, and never from the index, since
-//! somebody may act on it. Four answers that nobody takes for one another: it is
-//! here, it is of another person, it is not here, and it is not known. Whether
-//! all that is there under its identity is one thing, and whose, is what
-//! `daimon_engine_flag` says to who gives one too; the order in which things are
-//! found decides nothing.
+//! somebody may act on it. Only what a door gave is told (`FlagStore::known`): it
+//! is here, or it is of another person. Of any other, also one that came by the
+//! Gateway, this door says that it does not know whether it arrived: neither that
+//! it did, nor that there is no such message.
 
 use std::path::Path;
 
 use daimon_client::v1::{OriginalId, OriginalReceipt};
 use daimon_core::model::{Author, Original, Turn, TurnResult, TurnState};
-use daimon_engine_flag::{FlagStore, author, one};
+use daimon_engine_flag::{FlagError, FlagStore};
 use daimon_stream::{Conversation, words};
 use serde_json::{Map, Value, json};
 
@@ -27,8 +26,8 @@ pub(crate) enum Stands {
     Here(Box<Here>),
     /// It is here, and another person wrote it.
     Foreign,
-    /// Nobody has it.
-    Nowhere,
+    /// No door gave it: whether it arrived is not known here.
+    NotKnown,
 }
 
 /// What is known of it.
@@ -42,8 +41,8 @@ pub(crate) struct Here {
     turn: Option<(String, &'static str)>,
 }
 
-/// Looks for it: in the journal, where it is written first and which says whose
-/// it is and where it went, and if that says nothing of it, in each core.
+/// Looks for it: whose it is and where it went, as it was given, and how far it is,
+/// in the core of that conversation.
 pub(crate) fn stands(
     config: &Config,
     journal: &Path,
@@ -60,48 +59,32 @@ pub(crate) fn stands(
     if !journal.exists() {
         return Err(unknown("there is no journal".into()));
     }
-    let journal = FlagStore::read_only(journal)
-        .and_then(|s| Ok((s.known(&dedup)?, s.with_identity(&dedup)?)));
-    let (given, items) = journal.map_err(|e| unknown(e.to_string()))?;
-    let item = one(&items).map_err(|_| unknown("more than one thing has its identity".into()))?;
-    let went = (given.as_ref().map(|g| g.conversation.as_str()))
-        .or_else(|| item.map(|i| i.conversation.as_str()));
-    let Some(went) = went else {
-        let mut found = None;
-        for of in all {
-            let Some(original) = cores.original(of, &dedup).map_err(unknown)? else {
-                continue;
-            };
-            if found.replace((of, original)).is_some() {
-                return Err(unknown("more than one conversation has it".into()));
-            }
-        }
-        return match found {
-            Some((of, original)) => here(config, of, cores, &original),
-            None => Ok(Stands::Nowhere),
-        };
+    let read = || {
+        let journal = FlagStore::read_only(journal)?;
+        Ok((journal.known(&dedup)?, journal.with_identity(&dedup)?))
     };
-    let of = all.iter().find(|c| c.id == went);
+    let (given, items) = read().map_err(|e: FlagError| unknown(e.to_string()))?;
+    let Some(given) = given else {
+        return Ok(Stands::NotKnown);
+    };
+    if given.person != config.person {
+        return Ok(Stands::Foreign);
+    }
+    let of = all.iter().find(|c| c.id == given.conversation);
     if let Some(of) = of
         && let Some(original) = cores.original(of, &dedup).map_err(unknown)?
     {
         return here(config, of, cores, &original);
     }
-    // It is there, and no engine has it: none took it yet, or it was an order,
-    // which none keeps.
-    let whose = (given.as_ref().map(|g| g.person.clone())).or_else(|| author(item?));
-    match whose {
-        None => return Err(unknown("it does not say whose it is".into())),
-        Some(whose) if whose != config.person => return Ok(Stands::Foreign),
-        Some(_) => {}
-    }
+    // No engine has it: none took it yet, or it was an order, which none keeps.
+    let item = (items.iter()).find(|i| i.conversation.as_str() == given.conversation);
     let text = item.and_then(|i| {
         let wrote = [&i.payload["typed"], &i.payload["text"]];
         wrote.into_iter().find_map(Value::as_str)
     });
     Ok(Stands::Here(Box::new(Here {
         topic: of.and_then(|c| c.topic.clone()),
-        conversation: went.to_owned(),
+        conversation: given.conversation,
         text: text.map(str::to_owned),
         phase: "journaled".into(),
         turn: None,

@@ -49,11 +49,34 @@ impl Being {
         }
     }
 
-    fn gives(&mut self, to: &str, author: &Value) {
-        let payload = json!({"text": "Hello", "author": author});
-        let (key, dedup) = (ConversationKey::new(to), format!("web:{ID}"));
+    /// As a door gives it.
+    fn gives(&mut self, to: &str, person: &str) {
+        let item = json!({"text": "Hello", "author": person});
+        let gave = Gave {
+            person,
+            to,
+            chosen: false,
+            text: "Hello",
+            typed: None,
+            recording: None,
+            files: &[],
+        };
+        let it = Giving {
+            dedup: &format!("web:{ID}"),
+            gave,
+            way: Way::Words,
+            item: &item,
+            refused: None,
+        };
+        self.journal.give(it, 1).unwrap();
+    }
+
+    /// As the Gateway writes it.
+    fn came(&mut self, to: &str, dedup: &str) {
+        let payload = json!({"text": "Hello", "author": 100, "return": {"message": ID}});
         let (point, kind) = (EntryPoint::Web, IngressKind::Human);
-        let given = (self.journal).journal_for_owner(&key, point, kind, &dedup, &payload, 1);
+        let key = ConversationKey::new(to);
+        let given = (self.journal).journal_for_owner(&key, point, kind, dedup, &payload, 1);
         given.unwrap();
     }
 
@@ -105,8 +128,8 @@ fn attempt() -> Value {
 #[test]
 fn it_says_how_far_a_message_went_as_its_core_has_it_now() {
     let mut being = Being::new();
-    assert_eq!(being.asks(ID), Ok(Stands::Nowhere));
-    being.gives("1:8", &json!("100"));
+    assert_eq!(being.asks(ID), Ok(Stands::NotKnown));
+    being.gives("1:8", "100");
     let said = being.here();
     assert_eq!(
         (&said["phase"], &said["turn"], &said["topic"], &said["text"]),
@@ -143,9 +166,12 @@ fn it_says_how_far_a_message_went_as_its_core_has_it_now() {
 
 /// The journal forgets what was applied long ago, and the core does not.
 #[test]
-fn it_is_found_in_any_core_when_the_journal_has_it_no_more() {
-    let being = Being::new();
+fn it_is_where_it_was_given_when_the_journal_has_it_no_more() {
+    let mut being = Being::new();
     drop(Store::open(&being.all[1].store).unwrap());
+    being.gives("1:9", "100");
+    let raw = Connection::open(being.dir.path().join("flag.sqlite")).unwrap();
+    raw.execute("DELETE FROM journal", []).unwrap();
     being.keeps(1, "original", &original("100", "answered", &json!(["a-1"])));
     let said = being.here();
     assert_eq!(
@@ -160,16 +186,16 @@ fn it_is_found_in_any_core_when_the_journal_has_it_no_more() {
 fn another_persons_and_not_known_are_no_absence() {
     let mut being = Being::new();
     assert_eq!(being.asks("x"), Err(Refusal::Invalid));
+    being.gives("1:8", "100");
     being.keeps(0, "original", &original("200", "answered", &json!([])));
-    assert_eq!(being.asks(ID), Ok(Stands::Foreign));
-    being.gives("1:8", &json!(100));
     assert_eq!(being.asks(ID), Ok(Stands::Foreign));
 
     let mut being = Being::new();
-    being.gives("1:9", &json!(200));
+    being.gives("1:9", "200");
     assert_eq!(being.asks(ID), Ok(Stands::Foreign));
 
-    let being = Being::new();
+    let mut being = Being::new();
+    being.gives("1:9", "100");
     std::fs::write(&being.all[1].store, "this is no store of anything at all").unwrap();
     assert!(matches!(being.asks(ID), Err(Refusal::Unavailable(_))));
     let being = Being::new();
@@ -177,30 +203,23 @@ fn another_persons_and_not_known_are_no_absence() {
     assert!(matches!(being.asks(ID), Err(Refusal::Unavailable(_))));
 }
 
-/// The order in which they are found says nothing: two that are not one thing,
-/// and one that does not say whose it is, are not known.
+/// What came by the Gateway is there, and this door says neither that it arrived
+/// nor that there is no such message: with its row, and when only a core has it.
 #[test]
-fn what_cannot_be_told_is_not_known_and_none_is_chosen() {
-    let unknown = |being: &Being| {
-        let it = being.asks(ID);
-        assert!(matches!(it, Err(Refusal::Unavailable(_))), "{it:?}");
-    };
-    for (one, two) in [(100, 200), (200, 100), (100, 100)] {
+fn of_what_no_door_gave_it_says_that_it_does_not_know() {
+    for dedup in [format!("web:{ID}"), "instruction:another".into()] {
         let mut being = Being::new();
-        being.gives("1:8", &json!(one));
-        being.gives("1:9", &json!(two));
-        unknown(&being);
+        being.came("1:8", &dedup);
+        assert_eq!(being.asks(ID), Ok(Stands::NotKnown), "{dedup}");
+        let mut there = original("100", "answered", &json!([]));
+        there["dedup"] = json!(dedup);
+        there["return_address"]["message"] = json!(ID);
+        being.keeps(0, "original", &there);
+        assert_eq!(being.asks(ID), Ok(Stands::NotKnown), "{dedup}");
+        let raw = Connection::open(being.dir.path().join("flag.sqlite")).unwrap();
+        raw.execute("DELETE FROM journal", []).unwrap();
+        assert_eq!(being.asks(ID), Ok(Stands::NotKnown), "{dedup}");
     }
-    let mut being = Being::new();
-    being.gives("1:9", &Value::Null);
-    unknown(&being);
-    // two cores have it, and the journal none
-    let being = Being::new();
-    drop(Store::open(&being.all[1].store).unwrap());
-    for core in 0..2 {
-        being.keeps(core, "original", &original("100", "answered", &json!([])));
-    }
-    unknown(&being);
 }
 
 /// An order is kept by no core: it is here, as it was typed, and also after the

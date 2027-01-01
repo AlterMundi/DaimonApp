@@ -344,6 +344,22 @@ fn what_a_person_types_goes_where_it_says_as_the_gateway_has_it() {
         let (said, typed) = (&it.says["submit"]["text"], &it.says["submit"]["typed"]);
         let whole = typed.as_str().or(said.as_str());
         assert_eq!(whole, row["text"].as_str(), "{row}");
+        // what it is goes with it: nobody reads it again
+        let is = match &it.says["submit"]["is"] {
+            Value::String(words) => words.clone(),
+            order => {
+                if let Some(op) = order["control"].as_str() {
+                    op.into()
+                } else {
+                    let of = |name: &str| order["command"][name].as_str().unwrap().to_owned();
+                    format!("{} {}", of("name"), of("args")).trim().into()
+                }
+            }
+        };
+        // the general one has this as its text, and its entry reads it
+        if !is.starts_with("/goal") {
+            assert_eq!(row["as"], is, "{row}");
+        }
         // an order is told without the name of who it is for
         if row["as"] != "words" {
             let first = said.as_str().unwrap().chars().next();
@@ -407,7 +423,7 @@ fn a_name_that_cannot_be_looked_for_is_of_nobody() {
 #[test]
 fn one_that_was_given_is_there_when_it_comes_again() {
     use daimon_engine_flag::{Giving, Way};
-    let mut of = Typed::new();
+    let of = Typed::new();
     let row = json!({"text": "#Bee hola"});
     let first = of.asks(&row, &phone()).unwrap();
     assert!(!first.again);
@@ -438,11 +454,40 @@ fn one_that_was_given_is_there_when_it_comes_again() {
     assert_eq!(give(&again), Ok(()));
     let other = of.asks(&json!({"text": "#Bee adios"}), &phone());
     assert!(matches!(other, Err(Not::Given(_))), "{other:?}");
-    // one that came by another way is compared by who takes it, which is asked
-    of.config.main = Some("100:7".into());
+}
+
+/// What came by another way may be this one: it is not told as arrived, nor as
+/// refused, and it is not given. Its row says it, or the core that has it.
+#[test]
+fn one_that_came_by_another_way_is_neither_told_nor_given() {
+    use daimon_engine_flag::{EntryPoint, IngressKind};
+    let mut of = Typed::new();
+    let bee = of.store.with_file_name("bee.sqlite");
+    for c in of.all.iter_mut().filter(|c| c.id == "100:8") {
+        c.store.clone_from(&bee);
+    }
+    let row = json!({"text": "#Bee hola"});
+    let unsure = |at: &str| {
+        let it = of.asks(&row, &phone());
+        assert!(matches!(it, Err(Not::Sure(_))), "{at}: {it:?}");
+    };
+    let key = ConversationKey::new("100:8");
+    let item = json!({"text": "hola", "author": 100, "return": {"message": ID}});
     let raw = rusqlite::Connection::open(&of.store).unwrap();
-    raw.execute("DELETE FROM given", []).unwrap();
-    assert!(!of.asks(&json!({"text": "hola"}), &phone()).unwrap().again);
-    let nobody = of.asks(&json!({"text": "hola", "chosen": "gone"}), &phone());
-    assert!(matches!(nobody, Err(Not::Sure(_))), "{nobody:?}");
+    for dedup in [format!("web:{ID}"), "instruction:another".into()] {
+        let mut flag = FlagStore::open(&of.store).unwrap();
+        let (by, kind) = (EntryPoint::Web, IngressKind::Human);
+        flag.journal_for_owner(&key, by, kind, &dedup, &item, 1)
+            .unwrap();
+        unsure("in the journal");
+        raw.execute("DELETE FROM journal", []).unwrap();
+        assert!(!of.asks(&row, &phone()).unwrap().again);
+    }
+    // only the core has it
+    drop(daimon_core::store::Store::open(&bee).unwrap());
+    let core = rusqlite::Connection::open(&bee).unwrap();
+    let there = json!({"dedup": "instruction:another", "return_address": {"message": ID}});
+    let sql = "INSERT INTO docs(kind,id,body) VALUES('original','o-1',?1)";
+    core.execute(sql, [there.to_string()]).unwrap();
+    unsure("in the core");
 }

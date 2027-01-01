@@ -5,7 +5,7 @@
 use std::sync::{Arc, Barrier};
 
 use daimon_engine_flag::{
-    ConversationKey, Engine, EntryPoint, FlagStore, Gave, Given, Giving, IngressKind, Way, one,
+    ConversationKey, Engine, EntryPoint, FlagStore, Gave, Given, Giving, IngressKind, Way,
 };
 use serde_json::{Value, json};
 
@@ -120,6 +120,35 @@ fn of_those_that_come_at_once_one_is_taken() {
     }
 }
 
+/// The same bytes with another name, of another type or with another point marked are
+/// another thing.
+#[test]
+fn what_is_said_of_a_file_is_part_of_what_it_is() {
+    let (_dir, path) = store();
+    let mut s = FlagStore::open(&path).unwrap();
+    let file =
+        json!({"name": "a", "media_type": "image/png", "sha256": "a".repeat(64), "point": [1, 2]});
+    let item = item("a");
+    let mut gives = |file: &Value| {
+        let gave = Gave {
+            files: std::slice::from_ref(file),
+            ..gave("100:1", "a")
+        };
+        s.give(words("web:1", gave, &item), 5).unwrap()
+    };
+    assert_eq!(gives(&file), Given::Taken);
+    assert_eq!(gives(&file), Given::Again);
+    for (field, other) in [
+        ("name", json!("b")),
+        ("media_type", json!("image/gif")),
+        ("point", json!([2, 1])),
+    ] {
+        let mut it = file.clone();
+        it[field] = other;
+        assert_eq!(gives(&it), Given::Other, "{field}");
+    }
+}
+
 /// Puts in the journal what came by another way, as it says it of itself.
 fn came(s: &mut FlagStore, to: i64, dedup: &str, item: &Value) {
     let (by, kind) = (EntryPoint::Web, IngressKind::Human);
@@ -127,142 +156,47 @@ fn came(s: &mut FlagStore, to: i64, dedup: &str, item: &Value) {
     s.journal_for_owner(&key, by, kind, dedup, item, 1).unwrap();
 }
 
-/// Who gave it, where, of what kind and what: each one of them by itself makes it
-/// another thing, and each one that is not said leaves it unknown.
+/// Also where all that it says is the same: only what was given here is told.
 #[test]
-fn what_came_by_another_way_is_this_only_if_all_of_it_is() {
-    let file = json!({"name": "a", "media_type": "text/plain", "sha256": "a".repeat(64)});
-    let other = json!({"name": "a", "media_type": "text/plain", "sha256": "b".repeat(64)});
-    let files = [file.clone()];
-    let text = gave("100:1", "a");
-    let chosen = Gave {
-        chosen: true,
-        ..text
-    };
-    let with = Gave {
-        files: &files,
-        ..text
-    };
+fn what_came_by_another_way_is_not_known_and_is_not_taken_as_new() {
+    let sent_on = json!({"text": "a", "author": 100, "return": {"surface": "web", "message": "1"}});
+    let sound = json!({"name": "a", "media_type": "audio/wav", "sha256": "a".repeat(64)});
+    // the Gateway keeps the words of a voice, and the file that went with it
+    let voice = json!({"text": "a", "author": 100, "voice": true, "files": [sound]});
     let spoken = Gave {
         text: "",
-        recording: Some(&file),
-        ..text
+        recording: Some(&sound),
+        ..gave("100:1", "")
     };
-    let typed = Gave {
-        text: "a",
-        typed: Some("#One a"),
-        ..text
-    };
-    let it = json!({"text": "a", "author": 100});
-    let sound = json!({"text": "", "author": "100", "voice": true, "files": [file]});
-    let (yes, no, doubt) = (Given::Again, Given::Other, Given::Unsure);
-    for (gave, to, there, says) in [
-        (text, 1, it.clone(), yes),
-        (text, 1, json!({"text": "a", "author": "100"}), yes),
-        (chosen, 1, it.clone(), yes),
-        // another conversation, also where they chose none
-        (text, 2, it.clone(), no),
-        (chosen, 2, it.clone(), no),
-        // another person, or nobody says who
-        (text, 1, json!({"text": "a", "author": 101}), no),
-        (text, 1, json!({"text": "a"}), doubt),
-        (text, 2, json!({"text": "a"}), no),
-        // other words, or none are said
-        (text, 1, json!({"text": "b", "author": 100}), no),
-        (text, 1, json!({"author": 100}), doubt),
-        // files
-        (with, 1, it.clone(), no),
-        (
-            with,
-            1,
-            json!({"text": "a", "author": 100, "files": [file]}),
-            yes,
-        ),
-        (
-            with,
-            1,
-            json!({"text": "a", "author": 100, "files": [other]}),
-            no,
-        ),
-        (
-            with,
-            1,
-            json!({"text": "a", "author": 100, "files": [{"name": "a"}]}),
-            doubt,
-        ),
-        (
-            text,
-            1,
-            json!({"text": "a", "author": 100, "files": [file]}),
-            no,
-        ),
-        // what was said aloud
-        (spoken, 1, sound.clone(), yes),
-        (text, 1, sound.clone(), no),
-        (spoken, 1, it.clone(), no),
-        (
-            spoken,
-            1,
-            json!({"text": "x", "author": 100, "voice": true, "files": [other]}),
-            no,
-        ),
-        (
-            spoken,
-            1,
-            json!({"text": "x", "author": 100, "voice": true}),
-            doubt,
-        ),
-        // its words chose the conversation, by the names of then
-        (typed, 1, json!({"typed": "#One a", "author": 100}), yes),
-        (typed, 1, json!({"typed": "#Two a", "author": 100}), no),
-        (typed, 2, json!({"typed": "#One a", "author": 100}), doubt),
+    for (dedup, there) in [
+        ("web:1", item("a")),
+        ("web:1", voice),
+        ("instruction:x", sent_on),
     ] {
         let (_dir, path) = store();
         let mut s = FlagStore::open(&path).unwrap();
-        came(&mut s, to, "web:1", &there);
-        let (mine, late) = (item("a"), Some("late"));
-        let asked = Giving {
-            refused: late,
-            ..words("web:1", gave, &mine)
+        came(&mut s, 1, dedup, &there);
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        let mut unsure = |at: &str| {
+            for (to, text, late) in [(1, "a", None), (2, "a", None), (1, "b", Some("late"))] {
+                assert_eq!(gives(&mut s, to, text, late), Given::Unsure, "{dedup} {at}");
+            }
+            let it = words("web:1", spoken, &there);
+            assert_eq!(s.give(it, 5).unwrap(), Given::Unsure, "{dedup} {at}");
+            assert!(s.has_identity("web:1").unwrap() && !s.has_identity("web:2").unwrap());
+            assert_eq!(s.known("web:1").unwrap(), None);
         };
-        assert_eq!(s.give(asked, 5).unwrap(), says, "{gave:?} {to} {there}");
-        // the receipt says it of the same one
-        let all = s.with_identity("web:1").unwrap();
-        assert_eq!(one(&all).unwrap(), all.first());
-        assert_eq!(all.len(), 1, "nothing was written");
+        unsure("it waits");
+        // its person was told that nobody takes it
+        raw.execute_batch(
+            "INSERT INTO told SELECT seq, conversation, entry, kind, dedup, payload, at, 'x', 1 FROM journal;
+             DELETE FROM journal",
+        )
+        .unwrap();
+        unsure("told");
+        let left = raw.query_row("SELECT count(*) FROM journal", [], |r| r.get::<_, i64>(0));
+        assert_eq!(left.unwrap(), 0, "nothing was written");
     }
-}
-
-/// Several under one identity are it only if they are one thing: the order in
-/// which they came says nothing.
-#[test]
-fn of_several_with_one_identity_none_is_chosen() {
-    let (a, b) = (item("a"), item("b"));
-    for turned in [false, true] {
-        for (first, second, says) in [
-            ((1, &a), (2, &a), Given::Unsure),
-            ((1, &a), (2, &b), Given::Unsure),
-        ] {
-            let (one_, two) = if turned {
-                (second, first)
-            } else {
-                (first, second)
-            };
-            let (_dir, path) = store();
-            let mut s = FlagStore::open(&path).unwrap();
-            came(&mut s, one_.0, "web:1", one_.1);
-            came(&mut s, two.0, "web:1", two.1);
-            assert!(one(&s.with_identity("web:1").unwrap()).is_err());
-            assert_eq!(gives(&mut s, 1, "a", None), says);
-        }
-    }
-    // what the Gateway sent on to another has its own, and names it
-    let (_dir, path) = store();
-    let mut s = FlagStore::open(&path).unwrap();
-    let sent = json!({"text": "a", "author": 100, "return": {"message": "1"}});
-    came(&mut s, 2, "instruction:x", &sent);
-    assert_eq!(gives(&mut s, 2, "a", None), Given::Again);
-    assert_eq!(gives(&mut s, 1, "a", None), Given::Other);
 }
 
 /// An order is for who serves the conversation: a control as the Gateway writes

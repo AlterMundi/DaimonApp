@@ -7,20 +7,17 @@
 //! one is written with what it was, in the same transaction as its item: under it
 //! nothing else is taken, in that conversation or in another.
 //!
-//! Whether two things are one is decided here alone, for who gives one, for who
-//! gives it again and for who asks where it is: by its author, by where it went,
-//! by what kind it is and by what it has. What cannot be told of one of them is
-//! not known of the whole, and the order in which they are found says nothing.
+//! Only what was given here is told, as taken or as another thing. What came by
+//! another way under the same identity is not looked into: whether it is this is
+//! not known, and it is not taken as new either.
 
 use rusqlite::{Connection, OptionalExtension as _, params};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use crate::commands::admit_command_in;
-use crate::store::{FlagStore, i, journal_in, stop_first_in, with_identity};
-use crate::{
-    Admission, CommandAdmission, ConversationKey, EntryPoint, FlagError, IngressKind, JournalEntry,
-};
+use crate::store::{FlagStore, has_identity, i, journal_in, stop_first_in};
+use crate::{Admission, CommandAdmission, ConversationKey, EntryPoint, FlagError, IngressKind};
 
 /// The table, created with the store.
 pub(crate) const GIVEN: &str = "CREATE TABLE IF NOT EXISTS given(
@@ -68,101 +65,6 @@ impl Gave<'_> {
         let it = json!([to, self.person, self.wrote(), self.recording, self.files]);
         format!("sha256:{:x}", Sha256::digest(it.to_string().as_bytes()))
     }
-
-    /// Whether an item that came by another way, which says no digest, is this.
-    /// None where one part of it cannot be told.
-    #[must_use]
-    pub fn is(&self, there: &JournalEntry) -> Option<bool> {
-        let p = &there.payload;
-        let whose = author(there).map(|a| a == self.person);
-        let went = match there.conversation.as_str() == self.to {
-            true => Some(true),
-            // Its words chose it then, by the names that there were.
-            false if self.typed.is_some() => None,
-            false => Some(false),
-        };
-        let spoken = p["voice"] == true;
-        let kind = Some(spoken == self.recording.is_some());
-        let mine: Vec<_> = self.recording.into_iter().chain(self.files).collect();
-        let theirs: Vec<_> = p["files"].as_array().into_iter().flatten().collect();
-        let files = if spoken && theirs.is_empty() {
-            None // it was written down, and its sound is not here
-        } else if mine.len() != theirs.len() {
-            Some(false)
-        } else {
-            let same = |(a, b): (&&Value, &&Value)| {
-                let of = |f: &Value| f["sha256"].as_str().map(str::to_owned);
-                Some(of(a)? == of(b)?)
-            };
-            all(mine.iter().zip(&theirs).map(same))
-        };
-        let words = if spoken {
-            Some(true) // those that were heard in it
-        } else {
-            let (typed, text) = (p["typed"].as_str(), p["text"].as_str());
-            // One that was sent on says only what was for that conversation.
-            (typed.or(text))
-                .map(|said| said == self.wrote() || typed.is_none() && said == self.text)
-        };
-        all([whose, went, kind, files, words])
-    }
-}
-
-/// Whether all of them are so: one that is not says it for all, and one that is
-/// not known leaves the rest unknown.
-fn all(of: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
-    let mut so = Some(true);
-    for one in of {
-        match one {
-            Some(true) => {}
-            Some(false) => return Some(false),
-            None => so = None,
-        }
-    }
-    so
-}
-
-/// Who wrote an item, as it says it: the number of a person.
-#[must_use]
-pub fn author(of: &JournalEntry) -> Option<String> {
-    match &of.payload["author"] {
-        Value::Number(n) => Some(n.to_string()),
-        Value::String(s) if !s.is_empty() => Some(s.clone()),
-        _ => None,
-    }
-}
-
-/// There are several under one identity, and they are not one thing, or it cannot
-/// be told.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Several;
-
-/// The one thing that all of these are, if there is any.
-pub fn one(of: &[JournalEntry]) -> Result<Option<&JournalEntry>, Several> {
-    let Some((first, others)) = of.split_first() else {
-        return Ok(None);
-    };
-    let of = |e: &JournalEntry| {
-        let p = &e.payload;
-        let files = p["files"].as_array().into_iter().flatten();
-        let files: Vec<_> = files.map(|f| f["sha256"].clone()).collect();
-        let wrote = [&p["typed"], &p["text"]]
-            .into_iter()
-            .find(|t| t.is_string());
-        (
-            e.conversation.clone(),
-            author(e),
-            wrote.cloned(),
-            p["voice"] == true,
-            files,
-        )
-    };
-    let (this, known) = (of(first), author(first).is_some());
-    if others.is_empty() || known && others.iter().all(|e| of(e) == this) {
-        Ok(Some(first))
-    } else {
-        Err(Several)
-    }
 }
 
 /// How it is taken.
@@ -200,7 +102,8 @@ pub enum Given {
     Again,
     /// Another thing has its identity, here or in another conversation.
     Other,
-    /// Something has its identity that does not say whether it is this.
+    /// Something came under its identity by another way: whether it is this is not
+    /// known.
     Unsure,
     /// It is not there, and it is not taken.
     Refused(&'static str),
@@ -254,16 +157,8 @@ impl FlagStore {
                 Given::Other
             });
         }
-        match one(&with_identity(&tx, it.dedup)?) {
-            Ok(None) => {}
-            Ok(Some(there)) => {
-                return Ok(match it.gave.is(there) {
-                    Some(true) => Given::Again,
-                    Some(false) => Given::Other,
-                    None => Given::Unsure,
-                });
-            }
-            Err(Several) => return Ok(Given::Unsure),
+        if has_identity(&tx, it.dedup)? {
+            return Ok(Given::Unsure);
         }
         if let Some(why) = it.refused {
             return Ok(Given::Refused(why));

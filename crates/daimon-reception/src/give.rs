@@ -23,12 +23,13 @@ use std::time::Duration;
 
 use daimon_client::v1::{Binding, OriginalFile, OriginalSubmit, Reference};
 use daimon_engine_flag::{
-    Chosen, ConversationKey, FlagStore, Gave, Typed, called, for_a_harness, meant,
+    Chosen, ConversationKey, FlagStore, Gave, Is, Typed, called, for_a_harness, meant,
     read_gateway_file, stage_gateway_file,
 };
 use daimon_stream::Conversation;
 use serde_json::{Value, json};
 
+use crate::cores::Cores;
 use crate::grants::sha256;
 use crate::{Act, Config, Device};
 
@@ -235,8 +236,7 @@ pub(crate) fn message(
         recording,
         files: &named,
     };
-    let found = known(store, &id.0, &gave, chosen == Chosen::Gone)?;
-    if let Found::Here(went) = found {
+    if let Some(went) = known(store, &id.0, &gave, chosen == Chosen::Gone)? {
         return Ok(Message {
             doors: Vec::new(),
             says: json!({ "submit": {"to": went} }),
@@ -252,12 +252,7 @@ pub(crate) fn message(
         still(store, &files)?;
         Ok(it)
     };
-    // Something has its identity, and who takes it tells whether it is this: where
-    // it is not known who that is, nor is it that it was not given.
-    let it = goes().map_err(|why| match (why, found) {
-        (Not::Given(why), Found::Something) => Not::Sure(why),
-        (why, _) => why,
-    })?;
+    let it = goes()?;
     let main = all.iter().find(|c| Some(&c.id) == config.main.as_ref());
     // Their words reach into another conversation as what they choose in the app
     // does, and take the same permission.
@@ -266,12 +261,19 @@ pub(crate) fn message(
             "this app writes only in the general conversation now. Nothing was sent".into(),
         ));
     }
+    // One that came by another way, and that the journal does not have any more.
+    let mut cores = Cores::of(&config.person);
+    for of in [Some(it.to), main].into_iter().flatten() {
+        if cores.names(of, &id.0).map_err(Not::Sure)? {
+            return Err(another_way());
+        }
+    }
     let doors = doors(store, it.to, main).map_err(|e| {
         eprintln!("daimon-reception: where the entries are: {e}");
         Not::Given("the conversation cannot be reached now".into())
     })?;
     let mut says = json!({
-        "to": it.to.id, "id": id.0, "person": config.person, "text": it.text, "files": named,
+        "to": it.to.id, "id": id.0, "person": config.person, "text": it.text, "is": it.is, "files": named,
         "named": named_one,
         "client": {"surface": "daimonapp", "device": device.kind}, "grant": device.id,
     });
@@ -291,33 +293,30 @@ pub(crate) fn message(
     })
 }
 
-/// What has the identity of a message already.
-enum Found {
-    Nothing,
-    /// It is this, given by a door, and the conversation where it is.
-    Here(String),
-    /// What came by another way, which who takes it compares with this.
-    Something,
+/// Of what came by another way it is not known whether it is this one, and it is not
+/// taken as new.
+fn another_way() -> Not {
+    Not::Sure("its identity came by another way".into())
 }
 
-/// Looks for it. `lost`: the conversation that they chose is not there any more.
-fn known(store: &Path, id: &str, gave: &Gave<'_>, lost: bool) -> Result<Found, Not> {
+/// Where it went, if a door gave it already. `lost`: the conversation that they chose
+/// is not there any more.
+fn known(store: &Path, id: &str, gave: &Gave<'_>, lost: bool) -> Result<Option<String>, Not> {
     let unknown = |e: daimon_engine_flag::FlagError| Not::Sure(format!("an identity: {e}"));
     let dedup = format!("web:{id}");
     let store = FlagStore::read_only(store).map_err(unknown)?;
     let Some(there) = store.known(&dedup).map_err(unknown)? else {
-        let all = store.with_identity(&dedup).map_err(unknown)?;
-        return Ok(if all.is_empty() {
-            Found::Nothing
+        return if store.has_identity(&dedup).map_err(unknown)? {
+            Err(another_way())
         } else {
-            Found::Something
-        });
+            Ok(None)
+        };
     };
     if lost {
         return Err(Not::Sure("it went to a conversation that changed".into()));
     }
     if there.content == gave.content() {
-        Ok(Found::Here(there.conversation))
+        Ok(Some(there.conversation))
     } else {
         Err(Not::Given("another one has this identity".into()))
     }
@@ -327,6 +326,7 @@ fn known(store: &Path, id: &str, gave: &Gave<'_>, lost: bool) -> Result<Found, N
 struct Goes<'a, 't> {
     to: &'a Conversation,
     text: &'t str,
+    is: Is,
 }
 
 /// Reads it as the Gateway does.
@@ -357,12 +357,16 @@ fn goes<'a, 't>(
         return Ok(Goes {
             to,
             text: typed.body,
+            is: typed.is(),
         });
     }
+    let is = Is::Words;
     // What they chose in the app gets all that they wrote, as it is.
     match chosen {
         Chosen::Nothing => {}
-        Chosen::One(to) if main.is_some_and(|m| m.id == to.id) => return Ok(Goes { to, text }),
+        Chosen::One(to) if main.is_some_and(|m| m.id == to.id) => {
+            return Ok(Goes { to, text, is });
+        }
         Chosen::One(to) => return words(to, text),
         Chosen::Gone => {
             let why = "that conversation is not there, or it changed";
@@ -376,7 +380,7 @@ fn goes<'a, 't>(
         return words(to, typed.body);
     }
     // One that names none of them, or more than one, is a word like another.
-    Ok(Goes { to: main, text })
+    Ok(Goes { to: main, text, is })
 }
 
 /// Words for a conversation beside the general one.
@@ -385,7 +389,8 @@ fn words<'a, 't>(to: &'a Conversation, text: &'t str) -> Result<Goes<'a, 't>, No
         let why = "what begins with / is taken by another conversation only as an order, with nothing attached. Nothing was sent";
         return Err(Not::Given(why.into()));
     }
-    Ok(Goes { to, text })
+    let is = Is::Words;
+    Ok(Goes { to, text, is })
 }
 
 /// The conversations beside the general one that a name is of, as each one is

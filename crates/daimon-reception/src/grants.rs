@@ -20,7 +20,7 @@ use sha2::{Digest as _, Sha256};
 use crate::permits::{Authority, Permits};
 
 /// How long an app that is not used keeps its access, in seconds.
-const LIFE: i64 = 30 * 86_400;
+pub(crate) const LIFE: i64 = 30 * 86_400;
 /// What an app may say that it is.
 pub(crate) const DEVICES: [&str; 4] = ["phone", "tablet", "desktop", "headset"];
 /// The largest grant that is read.

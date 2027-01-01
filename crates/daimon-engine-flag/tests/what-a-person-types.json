@@ -63,6 +63,13 @@
     {"text": "#Bee /stop", "file": true},
     {"text": "/stop", "file": true, "chosen": "8"},
     {"text": "#Bee pará", "file": true, "to": "8", "as": "words"},
-    {"text": "#Bee"}
+    {"text": "#Bee"},
+    {"text": "#Stop now", "chosen": "8", "to": "8", "as": "words"},
+    {"text": "#Stop", "chosen": "8", "to": "8", "as": "words"},
+    {"text": "#Stop now", "to": "7", "as": "words"},
+    {"text": "#Stop", "to": "7", "as": "words"},
+    {"text": "#pará", "to": "7", "as": "words"},
+    {"text": "#Bee #Stop now", "to": "8", "as": "words"},
+    {"text": "#Stop pará", "chosen": "8"}
   ]
 }

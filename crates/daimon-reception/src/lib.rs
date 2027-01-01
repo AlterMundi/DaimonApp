@@ -17,6 +17,7 @@ mod give;
 mod grants;
 mod permits;
 mod program;
+mod seen;
 pub mod serve;
 mod sounds;
 mod stands;
@@ -91,6 +92,16 @@ pub struct Config {
     /// Where the recordings are kept for some time. Without it, none is.
     #[serde(default)]
     pub sounds: Option<Sounds>,
+}
+
+/// The devices that have access now, and by where each one goes: `door`, or still
+/// the `web`. With their names and no credential.
+pub fn devices(config: &Config) -> Result<Vec<serde_json::Value>, String> {
+    let person = (config.person.parse())
+        .map_err(|_| format!("the person {} is not a number", config.person))?;
+    let grants = config.devices.as_ref().ok_or("the devices are not said")?;
+    let state = config.state.as_ref().ok_or("its own folder is not said")?;
+    seen::devices(grants, person, state).map_err(|e| format!("{e:?}"))
 }
 
 /// What an app asks.

@@ -219,9 +219,11 @@ in the journal, and the same one sent again gets the same answer.
 The web does not find it by `original.receipt` (503); its status and answers come
 in `stream.events`. `daimon-reception` does: `phase` is that of the new core,
 `turn` is `{id, state}` with `state` `running`, `not_started`, `completed`,
-`failed`, `interrupted` or `uncertain`, and there is no `local_turn`. One that
-nobody has is 404 `original_unknown`, one of another person 409
-`original_foreign`, and when it cannot be known, 503. A receipt has no `instructions` when they could not be read
+`failed`, `interrupted` or `uncertain`, and there is no `local_turn`. It
+tells only what it gave itself. Of any other, also one that the Gateway gave, it
+says 409 `original_not_known`: neither that it arrived nor that there is none,
+and submitted again under that ID it is not taken and the answer is 503. One of
+another person is 409 `original_foreign`, and when it cannot be read now, 503. A receipt has no `instructions` when they could not be read
 after the original was written.
 
 `POST /api/interaction/inputs/{id}/voice-again` with `{binding, audio_sha256,

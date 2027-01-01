@@ -154,6 +154,23 @@ impl Cores {
         body.map(read).transpose()
     }
 
+    /// Whether anything that came to a conversation names this identity of an app, as
+    /// what it is or as what it answers.
+    pub fn names(&mut self, of: &Conversation, id: &str) -> Result<bool, String> {
+        if !of.store.try_exists().map_err(|e| e.to_string())? {
+            return Ok(false); // nothing was said in it yet
+        }
+        let conn = self.store(&of.store).map_err(|e| format!("{e:?}"))?;
+        let find = || {
+            conn.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM docs
+                   WHERE kind IN ('original','project_original') AND instr(body,?1)>0)",
+            )?
+            .query_row([id], |r| r.get(0))
+        };
+        find().map_err(|e| format!("{}: {e}", of.id))
+    }
+
     /// The turn that an attempt was made for.
     pub fn turn(&mut self, of: &Conversation, attempt: &str) -> Result<Turn, Lacks> {
         let attempt: daimon_core::model::Attempt = self.document(&of.store, "attempt", attempt)?;

@@ -3,6 +3,8 @@
 //! - `daimon-reception ask CONFIG`: answers what comes on its input, a JSON object
 //!   on each line (`{"operation": "stream.events", "before": 0}`), with one line
 //!   each. It opens no port.
+//! - `daimon-reception devices CONFIG`: the devices that have access, one on each
+//!   line, and whether each one comes by this door or still goes by the web.
 
 #![forbid(unsafe_code)]
 
@@ -18,8 +20,9 @@ fn main() -> ExitCode {
         ["serve", config] => read(config).and_then(serves),
         ["check", config] => read(config).and_then(|config| checks(&config)),
         ["ask", config] => read(config).and_then(|config| ask(&config)),
+        ["devices", config] => read(config).and_then(|config| devices(&config)),
         _ => {
-            eprintln!("usage: daimon-reception serve|check|ask CONFIG");
+            eprintln!("usage: daimon-reception serve|check|ask|devices CONFIG");
             return ExitCode::from(2);
         }
     };
@@ -60,6 +63,14 @@ fn serves(config: Config) -> Result<(), String> {
         let listen = tokio::net::TcpListener::bind(at).await;
         serve::run(config, listen.map_err(|e| format!("{at}: {e}"))?).await
     })
+}
+
+fn devices(config: &Config) -> Result<(), String> {
+    let mut out = std::io::stdout().lock();
+    for one in daimon_reception::devices(config)? {
+        writeln!(out, "{one}").map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 fn ask(config: &Config) -> Result<(), String> {

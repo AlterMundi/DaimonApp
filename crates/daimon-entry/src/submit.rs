@@ -23,7 +23,8 @@
 //!   (`daimon_engine_flag::FlagStore::give`).
 //! - **An order is none of its words.** A Stop, what takes it back and a command
 //!   are written as what they are, as the Gateway writes them: who serves the
-//!   conversation takes them, and its model reads none.
+//!   conversation takes them, and its model reads none. Which of these it is, the
+//!   door says ([`Is`]): it read all that was typed, and nobody reads it again here.
 //! - **One that sleeps.** A conversation with no entry running has nobody to
 //!   take it. The entry of the general one does, and only it: it writes the item
 //!   in the journal of the other, which is what wakes it, and keeps nothing of
@@ -38,8 +39,7 @@ use std::time::Duration;
 
 use daimon_core::model::{ReturnAddress, Surface};
 use daimon_engine_flag::{
-    ConversationKey, Gave, Given as Came, Giving, OWN_COMMANDS, Way, canonical_key, control,
-    of_all, typed_command,
+    ConversationKey, Gave, Given as Came, Giving, Is, OWN_COMMANDS, Way, canonical_key, of_all,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -104,6 +104,8 @@ pub(crate) struct Submission {
     named: bool,
     /// The words, for that conversation.
     text: String,
+    /// What they are, as the door read them.
+    is: Is,
     /// All that they wrote, where its beginning chose the conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     typed: Option<String>,
@@ -153,11 +155,11 @@ impl Submission {
     /// What it asks of who serves the conversation, if it is an order, and how it
     /// is taken.
     fn order(&self) -> Option<(Way, Value)> {
-        let plain = self.recording.is_none() && self.files.is_empty();
-        if let Some(op) = control(&self.text, plain) {
-            return Some((Way::Control, json!({ "op": op })));
-        }
-        let (name, args) = typed_command(&self.text).filter(|_| plain)?;
+        let (name, args) = match &self.is {
+            Is::Words => return None,
+            Is::Control(op) => return Some((Way::Control, json!({ "op": op }))),
+            Is::Command { name, args } => (name, args),
+        };
         // Where they chose no conversation, the general one has some of them as
         // its text, and its entry reads them there.
         let chosen = self.named || self.typed.is_some();
@@ -174,7 +176,7 @@ impl Submission {
     fn late(&self) -> Option<&'static str> {
         const LATE: &str = "it came too late: it was not given";
         let words = self.recording.is_none() && self.files.is_empty();
-        let order = || control(&self.text, true).is_some() || typed_command(&self.text).is_some();
+        let order = || self.is != Is::Words;
         let late = self.given_ago_ms.map_or_else(order, |ago| ago > ORDERS);
         (words && late).then_some(LATE)
     }
@@ -203,13 +205,18 @@ impl Submission {
         {
             return Err("a file has no digest".into());
         }
-        // It is of no one conversation: here nobody takes it for a word of theirs.
         let plain = self.recording.is_none() && self.files.is_empty();
-        let command = typed_command(&self.text).filter(|_| plain);
-        if command.is_some_and(|(name, args)| of_all(&name, args).is_some()) {
-            return Err("it is not for one conversation".into());
+        match &self.is {
+            Is::Words => Ok(()),
+            _ if !plain => Err("an order has nothing attached".into()),
+            Is::Control(op) if op == "stop" || op == "resume" => Ok(()),
+            Is::Control(_) => Err("it is no order that there is".into()),
+            // It is of no one conversation: here nobody takes it for a word of theirs.
+            Is::Command { name, args } if of_all(name, args).is_some() => {
+                Err("it is not for one conversation".into())
+            }
+            Is::Command { .. } => Ok(()),
         }
-        Ok(())
     }
 
     /// The item of the journal: what `ingress` reads. An earlier release does not
