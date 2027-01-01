@@ -45,6 +45,9 @@ use crate::binding::Body;
 use crate::door::{self, SessionRequest};
 use crate::{Config, Flag, Reports, call, now};
 
+/// What whoever commissioned something to a stopped conversation reads.
+const STOPPED: &str = "[Gateway] It cannot be done now: the person of this conversation stopped it, and nothing runs in it until their /resume there. Your commission is kept, and is done after that: do not send it again. Withdraw it if it is not needed any more.";
+
 static LEDGER: OnceLock<Arc<Flag>> = OnceLock::new();
 
 /// Installs the process's flag (once, at start).
@@ -159,6 +162,23 @@ pub(crate) fn pass(
     deliver(handle, config, flag);
     take_direct(handle, config, flag, &|| known.is_tried());
     release_closed(handle, config, flag);
+    tell_stopped(handle, config, flag);
+}
+
+/// Executor: whoever commissioned something to a conversation that its person
+/// stopped is told, once for each, as of one that does not open. It stays, and
+/// is done after their `/resume`.
+fn tell_stopped(handle: &HostHandle, config: &Config, flag: &Flag) {
+    let home = ConversationId::new(&config.conversation.id);
+    if call(handle, move |core, _| core.stopped(&home)) != Some(true) {
+        return;
+    }
+    let me = ConversationKey::new(&config.conversation.id);
+    if let Some(Err(e)) = flag.with(|s| s.tell_asked(&me, "stopped", true, STOPPED, now())) {
+        eprintln!(
+            "daimon-entry: who asked something of this stopped conversation is not told yet: {e}"
+        );
+    }
 }
 
 /// Writes what this conversation answered and withdrew, with no entry running.
