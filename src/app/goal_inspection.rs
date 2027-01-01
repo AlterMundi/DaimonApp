@@ -83,6 +83,13 @@ pub(super) async fn inspect_shared(
             "meaning":"The new core serves this topic and keeps its goal; this Gateway has no record of it. Read it with goal_get and its `conversation`. pending_human_actions counts only what this Gateway retains. No goal change or new turn was requested."}),
         );
     }
+    if shared.engine_flag.old_engine_off() {
+        return Ok(
+            json!({"kind":"goal_inspection","target":target,"label":super::routing::label(shared,target),
+            "availability":"not_served","native_thread":session.codex_thread_id,"target_binding":binding,"read_only":true,
+            "meaning":"Nobody serves this topic now: the old engine is switched off and the new core does not have it. No goal runs here. Its history stays readable. No goal change or new turn was requested."}),
+        );
+    }
     if let Some(harness) = super::goals::portable_goal_unavailable(shared, target) {
         return super::portable_goal_controls::inspect(
             shared,
