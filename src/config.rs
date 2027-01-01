@@ -38,11 +38,43 @@ pub struct Config {
     /// engine's and no flag store is opened.
     #[serde(default)]
     pub engine_flag: Option<crate::engine_flag::EngineFlagConfig>,
-    /// Retired: the Cluster preventive SysOps pass runs from its own daily
-    /// user timer (`daimon-cluster-preventive-sysops.timer`), not from
-    /// Heartbeat Reports. Read only so that a stale key is reported as ignored.
-    #[serde(default)]
-    pub heartbeat_preventive_sysops: Option<bool>,
+}
+
+/// Settings that this release no longer has, as they are written in a file:
+/// taken out before it is read, and said once. A body reads one same file on
+/// this release and on the one before, so nothing is taken out of the file, and
+/// the way back needs nothing. Who takes a setting away adds its name here; a
+/// name that was never known goes on being an error where it was one.
+const RETIRED: &[&str] = &[
+    // The daily pass has its own timer, daimon-cluster-preventive-sysops.
+    "heartbeat_preventive_sysops",
+    // Every handoff starts its work in the first turn of the topic.
+    "interaction.handoff_acknowledgement_topics",
+    // Another provider answers only when the person says so (2026-12-08).
+    "interaction.provider_fallback",
+    "nexus",
+];
+
+/// The same configuration without `names`, and which of them it had.
+fn without_retired(
+    mut table: toml::Table,
+    names: &[&'static str],
+) -> (toml::Table, Vec<&'static str>) {
+    fn take(table: &mut toml::Table, path: &str) -> bool {
+        match path.split_once('.') {
+            None => table.remove(path).is_some(),
+            Some((section, rest)) => table
+                .get_mut(section)
+                .and_then(toml::Value::as_table_mut)
+                .is_some_and(|inner| take(inner, rest)),
+        }
+    }
+    let had = names
+        .iter()
+        .copied()
+        .filter(|name| take(&mut table, name))
+        .collect();
+    (table, had)
 }
 
 /// Configuration consumed by the polling process. The same file may also
@@ -349,8 +381,20 @@ impl Config {
     fn load_with_role(path: PathBuf, dedicated_gateway: bool, prepare: bool) -> Result<Self> {
         let raw = fs::read_to_string(&path)
             .with_context(|| format!("failed to read config {}", path.display()))?;
-        let mut config: Config = toml::from_str(&raw)
-            .with_context(|| format!("failed to parse config {}", path.display()))?;
+        let parsed = || format!("failed to parse config {}", path.display());
+        let (table, had) = without_retired(raw.parse().with_context(parsed)?, RETIRED);
+        if !had.is_empty() {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(settings = ?had, "These settings are no longer used and are ignored")
+            });
+        }
+        // Read from the text where nothing was taken out: an error names its line.
+        let mut config: Config = match had.is_empty() {
+            true => toml::from_str(&raw),
+            false => table.try_into(),
+        }
+        .with_context(parsed)?;
         if dedicated_gateway {
             let telegram = &config.telegram;
             anyhow::ensure!(
@@ -414,14 +458,6 @@ impl Config {
             if !profile_keys.insert(profile.key()) {
                 bail!("Duplicate native model profile for a conversation");
             }
-        }
-        if self.heartbeat_preventive_sysops.is_some() {
-            static RETIRED: std::sync::Once = std::sync::Once::new();
-            RETIRED.call_once(|| {
-                tracing::warn!(
-                    "heartbeat_preventive_sysops is ignored: the Cluster preventive SysOps pass runs from its own daily user timer (daimon-cluster-preventive-sysops.timer); remove the key"
-                )
-            });
         }
         if let Some(voice) = &self.voice {
             voice.validate()?;
@@ -946,22 +982,44 @@ mod tests {
     }
 
     #[test]
-    fn retired_preventive_sysops_key_still_parses_and_is_ignored() {
-        let config: Config = toml::from_str(
-            "heartbeat_preventive_sysops = true\n[telegram]\nbot_token = 'synthetic'\n[codex]\ndefault_cwd = '/tmp'\n",
-        )
-        .unwrap();
-        assert_eq!(config.heartbeat_preventive_sysops, Some(true));
+    fn an_installed_file_with_retired_settings_starts_and_is_left_as_it_is() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("gateway.toml");
+        let installed = |more: &str| {
+            format!(
+                "heartbeat_preventive_sysops = true\ndb_path = '{0}/db'\ntmp_dir = '{0}'\n\
+                 [telegram]\nenabled = false\n[codex]\nshared_app_server = true\nbinary = '{1}'\ndefault_cwd = '{0}'\n\
+                 [nexus]\noperator = '/r/nexus.py'\n[[nexus.routes]]\ntable_id = 'table'\n\
+                 [interaction]\nhuman_id = 100\nchat_id = 100\ntopic_id = 1\n\
+                 handoff_acknowledgement_topics = [7]\n{more}\
+                 [interaction.provider_fallback]\nenabled = true\nmin_wait_seconds = 5\n",
+                root.path().display(),
+                std::env::current_exe().unwrap().display(),
+            )
+        };
+        let text = installed("");
+        fs::write(&path, &text).unwrap();
+        let config = Config::load_gateway_preflight(path.clone()).unwrap();
+        assert_eq!(config.interaction.unwrap().human_id, 100);
+        // The release before reads this same file.
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        // Only what the list names: a name that was never a setting is still refused.
+        fs::write(&path, installed("handoff_acknowledgment_topics = [7]\n")).unwrap();
+        let refused = Config::load_gateway_preflight(path).unwrap_err();
+        assert!(format!("{refused:#}").contains("handoff_acknowledgment_topics"));
     }
 
     #[test]
-    fn an_installed_nexus_section_still_loads() {
-        let loaded: Result<Config, _> = toml::from_str(
-            "[telegram]\nbot_token = 'synthetic'\n[codex]\ndefault_cwd = '/tmp'\n\
-             [nexus]\noperator = '/r/scripts/nexus_operator.py'\npoll_seconds = 3\n\
-             [[nexus.routes]]\ntable_id = 'table'\nhuman_user_id = 100\n",
-        );
-        assert!(loaded.is_ok(), "{loaded:?}");
+    fn a_retired_setting_is_taken_out_of_its_section_only() {
+        let names = &["old", "interaction.worker.command", "interaction.gone"];
+        let table: toml::Table =
+            "old = 1\n[interaction]\nkept = 1\n[interaction.worker]\ncommand = 'x'\ntransport = 2\n"
+                .parse()
+                .unwrap();
+        let (left, had) = without_retired(table, names);
+        assert_eq!(had, ["old", "interaction.worker.command"]);
+        let kept = "[interaction]\nkept = 1\n[interaction.worker]\ntransport = 2\n";
+        assert_eq!(left, kept.parse::<toml::Table>().unwrap());
     }
 
     #[test]
@@ -970,7 +1028,6 @@ mod tests {
             toml::from_str("[telegram]\nbot_token = 'synthetic'\n[codex]\ndefault_cwd = '/tmp'\n")
                 .unwrap();
         assert!(!config.background_maintenance);
-        assert!(config.heartbeat_preventive_sysops.is_none());
         assert!(!config.telegram.lifecycle_notifications);
         assert!(!config.telegram.capture_message_reactions);
         assert!(config.telegram.acknowledge_human_messages);
