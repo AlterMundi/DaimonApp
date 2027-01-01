@@ -2230,7 +2230,7 @@ class SignedInTest(unittest.TestCase):
         (self.root / "state").mkdir(mode=0o700)
         self.claude = self.root / "claude"
         self.claude.write_text("one")
-        self.write(".credentials.json", {"token": "a"})
+        self.write(".credentials.json", self.login("a"))
         self.account()
         self.pool = {"stateDirectory": str(self.root / "state"), "binary": str(self.claude), "accounts": [
             {"email": "a@example.invalid", "configurationDirectory": str(self.config)}]}
@@ -2243,6 +2243,9 @@ class SignedInTest(unittest.TestCase):
 
     def write(self, name, value):
         private_write(self.config / name, json.dumps(value).encode())
+
+    def login(self, token, end=1_800_000_000 + 30 * 86400):
+        return {"claudeAiOauth": {"accessToken": token, "refreshTokenExpiresAt": end * 1000}}
 
     def account(self, **more):
         self.write(".claude.json", {"oauthAccount": {"emailAddress": "a@example.invalid", **more}, "startups": 1})
@@ -2269,7 +2272,7 @@ class SignedInTest(unittest.TestCase):
 
     def test_it_is_asked_again_where_something_it_reads_changed(self):
         changes = {
-            "credentials": lambda: self.write(".credentials.json", {"token": "another"}),
+            "credentials": lambda: self.write(".credentials.json", self.login("another")),
             "account": lambda: self.account(organizationRole="other"),
             "settings": lambda: self.write("settings.json", {"apiKeyHelper": "x"}),
             "remote settings": lambda: self.write("remote-settings.json", {}),
@@ -2286,12 +2289,28 @@ class SignedInTest(unittest.TestCase):
     def test_a_no_is_never_remembered(self):
         self.take()
         self.signed = False
-        self.write(".credentials.json", {"token": "another"})
+        self.write(".credentials.json", self.login("another"))
         for _ in range(2):
             self.assertEqual(self.take()["reason"], "claude_pinned_subscription_unavailable")
         self.assertEqual(self.asked, 3)
         self.signed = True
         self.assertEqual(self.take()["email"], "a@example.invalid")
+
+    def test_a_yes_does_not_outlast_the_login(self):
+        end = 1_800_000_000 + 60
+        self.write(".credentials.json", self.login("a", end + pooler.LOGIN_END_MARGIN))
+        self.take()
+        self.take(59)
+        self.assertEqual(self.asked, 1)
+        self.signed = False
+        self.assertEqual(self.take(60)["reason"], "claude_pinned_subscription_unavailable")
+        self.assertEqual(self.asked, 2)
+
+    def test_a_login_whose_end_cannot_be_read_is_asked_every_time(self):
+        self.write(".credentials.json", {"claudeAiOauth": {"accessToken": "a"}})
+        self.take()
+        self.take(1)
+        self.assertEqual(self.asked, 2)
 
     def test_without_its_files_it_is_asked_every_time(self):
         (self.config / ".claude.json").write_text("{")

@@ -15,7 +15,8 @@ import unittest
 HERE = pathlib.Path(__file__).resolve().parent
 SESSION = '11111111-2222-3333-4444-555555555555'
 # What an entry's process does here: it may start another, and is ready once it did.
-STARTS = ('import os, subprocess, sys; child = os.environ.get("starts") and subprocess.Popen([os.environ["starts"], "60"]); '
+STARTS = ('import os, subprocess, sys; child = os.environ.get("starts") and '
+          'subprocess.Popen([os.environ["starts"], *(["-f", os.environ["holds"]] if "holds" in os.environ else ["60"])], stdout=subprocess.DEVNULL); '
           'print(flush=True); sys.stdin.read(); child and child.kill()')
 END = {'type': 'assistant', 'message': {'stop_reason': 'end_turn'}}
 
@@ -86,6 +87,23 @@ class Case(unittest.TestCase):
             with self.subTest(kinds):
                 shutil.rmtree(self.root / 'daimon-t60', ignore_errors=True)
                 main = self.entry(*kinds, starts=str(self.root / 'codex'))
+                self.assertEqual(self.asked('codex', SESSION, main), said)
+
+    def test_what_codex_holds_open_is_work_also_before_the_first_turn_of_the_core(self):
+        shutil.copy(shutil.which('tail'), self.root / 'codex')
+        held = self.root / 'rollout-held.jsonl'
+        for last, said in (('task_started', '1'), ('task_complete', '0')):
+            with self.subTest(last):
+                shutil.rmtree(self.root / 'daimon-t60', ignore_errors=True)
+                held.unlink(missing_ok=True)
+                held.write_text(json.dumps({'type': 'event_msg', 'payload': {'type': last}}) + '\n')
+                os.utime(held, (time.time() - 300,) * 2)
+                main = self.entry('conversation', starts=str(self.root / 'codex'), holds=str(held))
+                for _ in range(50):  # it opens the file a moment after it starts
+                    child = subprocess.run(['pgrep', '-P', str(main)], capture_output=True, text=True).stdout.split()
+                    if child and any(os.path.realpath(fd) == str(held.resolve()) for fd in pathlib.Path(f'/proc/{child[0]}/fd').iterdir()):
+                        break
+                    time.sleep(0.1)
                 self.assertEqual(self.asked('codex', SESSION, main), said)
 
     def test_a_session_outside_the_rotation_of_accounts_is_read_where_its_unit_keeps_it(self):

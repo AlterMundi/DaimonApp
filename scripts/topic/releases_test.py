@@ -13,6 +13,7 @@ import signal
 import socket
 import subprocess
 import tempfile
+import time
 import unittest
 import urllib.error
 from unittest import mock
@@ -296,7 +297,7 @@ class Case(unittest.TestCase):
         def dropped(record, *, copy='a', later=releases.KEPT):
             releases.copy_core(self.at, copy)
             releases.keep(self.at, record)
-            return releases.drop_copies((self.at / 'before' / copy).stat().st_mtime + later)
+            return releases.drop_copies((self.at / 'release.json').stat().st_mtime + later)
         name = self.at.name.removeprefix('daimon-')
         with mock.patch.object(releases, 'STATE', self.at.parent):
             serves = {'opened': 'b', 'ran': 'b'}
@@ -306,6 +307,11 @@ class Case(unittest.TestCase):
                 with self.subTest(why):
                     self.assertEqual(dropped(record, **more), [])
                     self.assertTrue((self.at / 'before/a/core.sqlite').exists())
+            releases.copy_core(self.at, 'a')
+            long_ago = time.time() - 2 * releases.KEPT
+            os.utime(self.at / 'before/a', (long_ago,) * 2)
+            releases.keep(self.at, serves)  # it opened now, two days after the copy
+            self.assertEqual(releases.drop_copies(time.time() + 1), [], 'the day counts from the opening')
             self.assertEqual(dropped(serves), [name])
             self.assertFalse((self.at / 'before').exists())
             self.assertTrue((self.at / 'core/core.sqlite').exists())

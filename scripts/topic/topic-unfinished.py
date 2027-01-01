@@ -73,10 +73,9 @@ def codex(session, main):
         raise LookupError('no codex app-server under the unit')
     own = glob.glob(f'{HOME}/.codex/sessions/*/*/*/rollout-*-{session}.jsonl')
     if not own:
-        if never_ran(main):  # Codex writes none before the first turn
-            say('no turn yet')
-            return 0
-        raise LookupError('no rollout of the session')
+        if not never_ran(main):
+            raise LookupError('no rollout of the session')
+        say('no turn yet')  # Codex writes none before the first; what its app-server holds open is work all the same
     held = set()
     for pid in servers:
         for fd in os.listdir(f'/proc/{pid}/fd'):

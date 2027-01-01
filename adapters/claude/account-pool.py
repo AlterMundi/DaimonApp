@@ -240,7 +240,7 @@ def verified(binary, account, home, workspace):
 # `claude auth status` reads only files of the host, and a seat is taken before
 # every turn with the pool's one transaction open: each check held up that turn
 # and every other session's. A check that passed stands while nothing it reads
-# has changed, and for this long at most.
+# has changed, for this long at most, and never past the end of its login.
 SIGNED_IN_SECONDS = 3600
 # What the sign-in of a directory depends on, besides its account's own record.
 # One that is not there counts as such: it may appear.
@@ -279,7 +279,8 @@ def remembered(db, now):
         if stamp is None:
             return verified(binary, account, home, workspace)
         row = db.execute("SELECT email, stamp, at FROM signed_in WHERE config=?", (directory,)).fetchone()
-        if row is not None and row[:2] == (account["email"], stamp) and 0 <= now - row[2] < SIGNED_IN_SECONDS:
+        if row is not None and row[:2] == (account["email"], stamp) and 0 <= now - row[2] < SIGNED_IN_SECONDS \
+                and login_status(account, now)["state"] in ("ok", "ending"):
             return True
         if not verified(binary, account, home, workspace):
             db.execute("DELETE FROM signed_in WHERE config=?", (directory,))

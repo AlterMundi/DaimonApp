@@ -310,8 +310,8 @@ its journal, a turn by the alerts module and never the person's words; a Stop or
 a held conversation treats it as any other alert. Its key is
 `alert:voice_failure:ID`, so a restart or another failed attempt gives no second
 one. What is owed is read again from the failed clips of the last 24 hours in
-each pass of the alert loop; older ones, as all that failed before this existed,
-are never told. None is given for a clip with no sound, of the Avatar or of the
+each pass of the alert loop, so the first pass after an update also tells what
+failed in the day before it; older ones are never told. None is given for a clip with no sound, of the Avatar or of the
 deploy canary, nor to a conversation of the old engine.
 
 #### Transcribe again

@@ -123,13 +123,14 @@ def copy_core(at, release):
 
 def drop_copies(now):
     """The copy of a crossing is its way back, and no more: it goes once the release that it was taken for opened and served the Topic for a day.
-    The names of the Topics whose copies went."""
+    The day counts from the last time the Topic's record was written, which an opening does: never from before it. The names of the Topics whose copies went."""
     gone = []
     for before in sorted(STATE.glob('daimon-*/before')):
         try:
             kept, copies = record(before.parent), list(before.iterdir())
             serves = kept.get('opened') and kept['opened'] == kept.get('ran') and not kept.get('trying') and not kept.get('refused')
-            if before.is_symlink() or not serves or any(p.name == kept['opened'] or now - p.stat().st_mtime < KEPT for p in copies):
+            since = (before.parent / 'release.json').stat().st_mtime if serves else now
+            if before.is_symlink() or now - since < KEPT or any(p.name == kept['opened'] or now - p.stat().st_mtime < KEPT for p in copies):
                 continue
             for copy in copies:
                 shutil.rmtree(copy)

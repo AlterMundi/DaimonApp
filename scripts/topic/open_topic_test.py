@@ -4,6 +4,7 @@ import contextlib
 import fcntl
 import io
 import json
+import os
 import pathlib
 import socket
 import sqlite3
@@ -46,7 +47,7 @@ class Case(unittest.TestCase):
             patch = mock.patch.object(open_topic, name, value)
             patch.start()
             self.addCleanup(patch.stop)
-        for name, value in (('UNITS', self.units), ('RELEASES', self.releases)):
+        for name, value in (('STATE', self.state), ('UNITS', self.units), ('RELEASES', self.releases)):
             patch = mock.patch.object(releases, name, value)
             patch.start()
             self.addCleanup(patch.stop)
@@ -448,6 +449,16 @@ class Case(unittest.TestCase):
                 mock.patch.object(host, 'flagged', return_value={'on': True}), mock.patch.object(host, 'unused'), contextlib.redirect_stderr(io.StringIO()):
             open_topic.tick(host)
         return opened
+
+    def test_a_tick_removes_the_old_copies_of_this_state_and_no_other(self):
+        at = self.at()
+        (at / 'before/core-a').mkdir(parents=True)
+        (at / 'release.json').write_text('{"opened": "core-b", "ran": "core-b"}')
+        for path in (at / 'before/core-a', at / 'release.json'):
+            os.utime(path, (1, 1))
+        self.assertEqual(releases.STATE, self.state, 'never the one of who runs the tests')
+        self.tick(self.host())
+        self.assertFalse((at / 'before').exists())
 
     def test_what_a_topic_asked_of_itself_is_not_waited_for(self):
         flag, old = self.state / 'flag', self.state / 'old'
