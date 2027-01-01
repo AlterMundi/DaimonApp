@@ -24,7 +24,7 @@ one: who reads them is the door of the apps (crates/daimon-reception/src/cores.r
 What the index does not have is kept as text, a file of `history-as-text/` beside STORE for each conversation: the rows of one with no core, those of a session
 that is not there any more, what came to no conversation, and a row whose number the index has for another. The first line says which it is, its title and how
 many rows; each other line is a row with all that the source says of it. Each file is written whole beside and renamed, and never made smaller. In `files/` there
-are the bytes of what came with a message and only the old engine kept for some time.
+are the bytes of every file that a row names, which the old engine and the entries keep for some time only.
 
 What the person put away goes to the store of the entries (`daimon-engine-flag put-away`, where the latest that they said stands), as of the last thing that was
 said there, so that no history brings it back. What is known of a conversation that does not run goes to the index (`daimon-stream knows`).
@@ -698,6 +698,9 @@ class Seed:
                     sources[source].update(counts)
             conversations, texts = self.tell(does), self.as_text(lost)
             ended = {which: (len(what[3]), self.text(*what, does)) for which, what in texts.items()}
+            if does:  # also of what the cores sent and got: where they are now they are for some time only, and no document of a core is for the bytes
+                self.keeps([f for links, in self.old.execute("SELECT doc FROM integrator_stream WHERE human_id = ? AND json_array_length(doc, '$.files') > 0", (self.person,))
+                            for f in json.loads(links)['files']])
             compared = {} if action == 'plan' else self.compared(texts, self.waits)
         total = {what: sum(c.get(what, 0) for c in cores.values()) for what in ('rows', 'waits', 'moved', 'sown', 'number taken')}
         return {'total': {**total, 'as text': sum(n for n, _ in ended.values()), 'put away': len(self.away)}, 'compared': compared,

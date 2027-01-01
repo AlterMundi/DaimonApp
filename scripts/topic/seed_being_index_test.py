@@ -364,6 +364,14 @@ class Sown(unittest.TestCase):
     def test_a_photo_with_no_words_is_opened_where_it_was_seen(self):
         self.photos(program())
 
+    def test_the_bytes_of_what_a_core_sent_are_kept_though_its_row_was_there(self):
+        file = self.staged(b'6')
+        self.doc('d-e0000000001', 'here', 5, file=self.attached(file, path='a.png')[0])
+        self.row('reply', 'core_deliveries', f'{ME}/{TOPIC}/d-e0000000001', 'here', files=[file])
+        for _ in range(2):
+            self.assertEqual(self.run_()['compared']['files that the door does not open, of a core'], 1)
+            self.assertEqual((self.at / 'history-as-text/files' / file['sha256']).read_bytes(), b'6')
+
     def test_without_the_files_of_a_row_they_would_be_lost(self):
         for change in (("if row.text.strip() or files_of(row):", "if row.text.strip():"), ('or not any(self.bytes(f) for f in lacks)', 'or True')):
             with self.subTest(change), self.assertRaises(AssertionError):
