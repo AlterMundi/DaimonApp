@@ -137,6 +137,11 @@ const hung = (options) => new Promise((resolve, reject) => {
   alertSnapshot={...answered,person:{...answered.person,valid_for:0}};
   await settle();await vm.runInContext('refreshConversationAlerts()',alertView.context);
   assert.equal(badge.textContent,'⚪','one that holds no more when it comes is not shown');
+  // Nothing of it stays to end later where the alerts are no more of this view.
+  alertSnapshot=answered;await vm.runInContext('refreshConversationAlerts()',alertView.context);
+  const ending=()=>[...alertView.timers.values()].filter(t=>t.milliseconds<=1000&&t.milliseconds>0).length,open=ending();
+  vm.runInContext('clearConversationAlerts()',alertView.context);
+  assert.equal(ending(),open-1);assert.equal(badge.hidden,true);
   alertSnapshot={...answered,person:{...answered.person,valid_for:undefined}};
   await vm.runInContext('refreshConversationAlerts()',alertView.context);assert.equal(badge.textContent,'🔴');
   badge.handlers.click();await settle();
@@ -396,6 +401,16 @@ const hung = (options) => new Promise((resolve, reject) => {
   await acknowledge.handlers.click();
   assert.equal(acknowledge.textContent,"Acknowledged");
   assert.equal(independent.nodes.get("#operations").dataset.attention,"false");
+  assert.equal(independent.nodes.get("#operations-summary").textContent,"Alerts · nothing for you");
+  // It goes when the service has it, and not when the next reading comes, however long that takes.
+  answer = answers(operations); await vm.runInContext("sessionAlerts()",independent.context);
+  assert.match(independent.nodes.get("#operations-summary").textContent,/1 for you/);
+  let read; answer = () => new Promise((resolve) => { read = resolve; });
+  const marking = activeArticle().children.at(-1).handlers.click(); await settle(); await settle();
+  assert.equal(independent.nodes.get("#operations-summary").textContent,"⚪ Alerts · not known now");
+  assert.equal(independent.nodes.get("#operations").dataset.attention,"false");
+  assert(!texts(independent.nodes.get("#incidents")).includes(forPerson.title));
+  read({ok:true,json:async () => acknowledged}); await marking;
   assert.equal(independent.nodes.get("#operations-summary").textContent,"Alerts · nothing for you");
   // What the daimon handles asks nothing of the person, also while many are open.
   vm.runInContext('alerts('+JSON.stringify({...operations,incidents:[incident,incident],attention:{symbol:""},person:{state:"known",alerts:[]}})+')',independent.context);

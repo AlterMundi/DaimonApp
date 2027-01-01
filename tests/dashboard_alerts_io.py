@@ -728,6 +728,57 @@ class Receiving(unittest.TestCase):
                 self.receiver.tick()
                 self.assertEqual((count(), self.receiver.accepted), ((0, 0), {}))
 
+    def between(self, route, happens):
+        """Lets it happen once, just after the open list was read and before the look goes on."""
+        whole, done = self.receiver.client.collection, []
+        def collection(asked, *args, **fields):
+            result = whole(asked, *args, **fields)
+            if asked == route and fields.get('processing_state') == 'open' and not done:
+                done.append(1)
+                happens()
+            return result
+        return patch.object(self.receiver.client, 'collection', collection)
+
+    def test_what_comes_after_a_look_is_told_by_the_next_one_in_every_place(self):
+        self.publish({**self.projection, 'revision': 2, 'processing_state': 'resolved'})
+        shown = lambda: (len(self.receiver.snapshot()['person']['alerts']),
+                         attention_projection(self.receiver.snapshot())['count'], self.told('attention-x'))
+        with self.between('/v1/incidents', lambda: self.publish(self.attention_incident('attention-x'))):
+            self.receiver.tick()
+        self.assertEqual(shown(), (0, 0, []))
+        [waits] = self.deliveries_of('attention-x')
+        self.assertEqual(waits['state'], 'pending', 'nothing was claimed')
+        for _ in range(2):
+            self.receiver.tick()
+            self.assertEqual(shown(), (1, 1, ['attention-x']))
+
+    def test_what_is_outside_a_list_that_was_cut_is_still_told(self):
+        whole = self.receiver.client.collection
+        def cut(route, *args, **fields):
+            items, truncated = whole(route, *args, **fields)
+            if route == '/v1/incidents' and fields.get('processing_state') == 'open':
+                return [], True
+            return items, truncated
+        self.publish(self.attention_incident('attention-x'))
+        with patch.object(self.receiver.client, 'collection', cut):
+            self.receiver.tick()
+        self.assertEqual(self.told('attention-x'), ['attention-x'])
+        self.assertEqual(self.receiver.snapshot()['person']['state'], 'unknown')
+
+    def test_what_got_worse_after_a_look_is_not_left_to_the_daimon_for_ever(self):
+        self.publish({**self.projection, 'revision': 2, 'processing_state': 'resolved'})
+        self.receiver.grace, clock = 180, time.time
+        self.publish(self.attention_incident('attention-x', severity='warning', resource_ref='index', phase='index'))
+        worse = self.attention_incident('attention-x', revision=2, resource_ref='index', phase='index', summary='Worse.')
+        with patch('dashboard.alerts.time.time', lambda: clock() + 190):
+            with self.between('/v1/incidents', lambda: self.publish(worse)):
+                self.receiver.tick()
+            self.assertEqual(self.told('attention-x'), [])
+            for _ in range(2):
+                self.receiver.tick()
+                self.assertEqual(self.told('attention-x'), ['attention-x'])
+                self.assertEqual(len(self.receiver.snapshot()['person']['alerts']), 1)
+
     def test_what_the_person_saw_in_sessions_is_still_told_once_in_telegram(self):
         """An acknowledgment takes the card away from the screens. It withholds no first notice."""
         self.receiver.grace, clock = 180, time.time

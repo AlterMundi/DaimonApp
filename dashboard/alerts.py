@@ -523,7 +523,7 @@ class Receiver:
                         break
                     if delivery['receiving_scope'] == self.scope and delivery['adapter_id'] == self.adapter:
                         try:
-                            decision = self.triage(delivery, now, open_keys, told)
+                            decision = self.triage(delivery, now, open_keys, told, truncated)
                             if decision == 'wait':
                                 continue
                             self.dispatch(delivery, withhold=None if decision == 'send' else decision)
@@ -608,7 +608,7 @@ class Receiver:
                 return None
             raise
 
-    def triage(self, delivery, now, open_keys, told):
+    def triage(self, delivery, now, open_keys, told, truncated=False):
         """send, wait, or a withholding reason; the human only hears what concerns them."""
         value = delivery['projection']
         if value['processing_state'] == 'resolved':
@@ -627,9 +627,16 @@ class Receiver:
                             else 'already_resolved')
                 # Possible work loss is never hidden, not even within the grace: the open
                 # notice is sent once and its wording carries the unconfirmed work.
+            elif not truncated:
+                return 'wait'  # It came after this look: the next one selects it, for here and for the screens.
         # The current severity decides, so a later escalation still reaches the human. Each update has its
         # own grace; what of the open list concerns them was selected once, for here and everywhere else.
         decision = self.concerns_human(current, delivery['created_at'], now)
+        if decision == 'daimon_handles' and key in open_keys:
+            # It is final, and what this look saw may have got worse since: then the next one selects it.
+            latest = self.reread(value)['projection']
+            if latest['processing_state'] == 'open' and self.notices.notify_human(latest):
+                return 'wait'
         if decision != 'send' or key in told:
             return decision
         if key in open_keys or (self.by_channel(current) and any(map(self.notices.channel, told.values()))):

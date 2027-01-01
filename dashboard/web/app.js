@@ -489,7 +489,9 @@ function alerts(data) {
           await api("alerts/acknowledge", {producer_id:p.producer_id, incident_id:p.incident_id, request_id:requestId});
           if (conversationMode || modeGeneration !== conversationAlertsGeneration) return;
           button.textContent = "Acknowledged";
-          // The receiver already counts it. What is here may be older than what came meanwhile.
+          // The receiver already counts it. What is here may be older than what came meanwhile; while
+          // the next reading comes, what was seen is not shown as if it still waited.
+          if (stillAsks(p)) alerts(lastAlerts = unknownAlerts(lastAlerts));
           await sessionAlerts();
         } catch (e) {
           if (conversationMode || modeGeneration !== conversationAlertsGeneration) return;
@@ -509,6 +511,9 @@ function alerts(data) {
 // What was wrong and cannot be read now is not known: no card, number or symbol of before stays.
 const unknownAlerts = (before) => ({...before, state:"unavailable", person:{state:"unknown", alerts:[]},
   attention:{symbol:"⚪"}});
+/** Whether what is shown in Sessions still tells the person of this one. */
+const stillAsks = (p) => (lastAlerts?.incidents || []).some((i) => i.person_alert
+  && i.projection.producer_id === p.producer_id && i.projection.incident_id === p.incident_id);
 let alertsAsked = 0, lastAlerts, alertsHeld;
 /** An answer holds for `valid_for` seconds, counted from when it was asked for: one that comes later than that is not now. */
 function datedAlerts(data, asked) {
@@ -546,6 +551,7 @@ function closeConversationAlerts() {
 }
 function clearConversationAlerts() {
   heartbeatView?.reset();
+  clearTimeout(alertsHeld);alertsHeld=undefined;
   conversationAlertsGeneration++;conversationAlertsRead=undefined;conversationAlertsAgain=false;conversationAlertsDenied=false;lastConversationAlerts=undefined;
   closeConversationAlerts();delete $("#operations").dataset.conversationOverlay;$("#operations").hidden=true;
   $("#conversation-alerts-toggle").hidden=true;$("#conversation-alerts-close").hidden=true;
