@@ -53,6 +53,22 @@ pub(super) fn validate(sources: &[HeartbeatReportSource]) -> Result<()> {
     Ok(())
 }
 
+/// The report of who watches the alerts, which says until when it holds.
+const DATED: &str = "telecodex.daimon-alert-report/v2";
+
+/// Whether a report is of now: one that says until when it holds (`valid_until`,
+/// in seconds since 1970) does not after that, nor does one that has to say it
+/// and does not. What nobody writes any more is not known, never "all is well".
+fn holds(document: &Value) -> bool {
+    match document.get("valid_until") {
+        Some(until) => until.as_f64().is_some_and(|until| {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+            now.is_ok_and(|now| now.as_secs_f64() <= until)
+        }),
+        None => document["schema"] != DATED,
+    }
+}
+
 fn selected(source: &HeartbeatReportSource) -> Result<Value> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -67,6 +83,7 @@ fn selected(source: &HeartbeatReportSource) -> Result<Value> {
     file.take(262145).read_to_end(&mut bytes)?;
     anyhow::ensure!(bytes.len() <= 262144, "Report document capacity");
     let document: Value = serde_json::from_slice(&bytes)?;
+    anyhow::ensure!(holds(&document), "Report out of its time");
     let mut value = serde_json::Map::new();
     for pointer in &source.pointers {
         let part = document
@@ -324,6 +341,34 @@ mod tests {
                 json!({"state":"unavailable"})
             );
         }
+    }
+
+    #[test]
+    fn a_report_that_its_writer_let_grow_old_is_unavailable() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let source = HeartbeatReportSource {
+            id: "alerts".into(),
+            path: file.path().to_path_buf(),
+            pointers: vec!["/incidents".into()],
+        };
+        let state = |schema: &str, until: Option<Value>| {
+            let mut report = json!({"schema": schema, "incidents": []});
+            if let Some(until) = until {
+                report["valid_until"] = until;
+            }
+            std::fs::write(file.path(), report.to_string()).unwrap();
+            snapshot(&source).unwrap().0["state"] == "available"
+        };
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs_f64();
+        let of_before = "telecodex.daimon-alert-report/v1";
+        for schema in [of_before, DATED] {
+            assert!(state(schema, Some(json!(now + 60.5))));
+            assert!(!state(schema, Some(json!(now - 1.0))));
+            assert!(!state(schema, Some(json!("tomorrow"))));
+            assert!(!state(schema, Some(Value::Null)));
+        }
+        assert!(state(of_before, None));
+        assert!(!state(DATED, None));
     }
 
     fn incident(id: &str, state: &str, severity: &str, summary: &str, revision: u64) -> Value {
