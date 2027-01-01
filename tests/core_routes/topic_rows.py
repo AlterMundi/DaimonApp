@@ -1977,13 +1977,20 @@ def written_by_turns(x, steers, tag, moment, lead, places):
         replies = [QUOTED.sub('', t.replace(' (I remember ', '\n(I remember ').replace(' Also incorporated: ', '\nAlso incorporated: '))
                    for t in posts if t.startswith('Reply:')]
         return {name: (sum(name in t for t in replies), sum(t.startswith('DaimonApp\n') and name in t for t in posts)) for name, _ in sent}
+
+    # An answer of the app is in the app alone where its turn ended with no word
+    # of its harness on a message sent into it (`Turn::took_unsaid`): it says so.
+    seen = x.observe()
+    unsaid = {name for name, place in sent if place == 'A' and any(
+        d['kind'] == 'answer' and d['destination']['surface'] == 'web' and d.get('speaks_to') == 'unknown' and o['id'] in d['covers']
+        for o in seen['originals'] if name in o['text'] for d in seen['deliveries'])}
     # Each copy is one more post, and a chat takes only so many a minute.
-    wait('the answers in Telegram', lambda: all(answers for answers, _ in counted().values()), 90)
+    wait('the answers in Telegram', lambda: all(answers or name in unsaid for name, (answers, _) in counted().items()), 90)
     whole = '\n'.join(history(x))
     text = QUOTED.sub('', whole)
     order, times = sorted(names, key=text.find), [text.count(n) for n in names]
     told = [whole.count(n) - text.count(n) for n in names]
-    shown, once = counted(), {name: (1, int(place == 'A')) for name, place in sent}
+    shown, once = counted(), {name: (int(name not in unsaid), int(place == 'A')) for name, place in sent}
     # One that ends takes the first of them, or none any more.
     allowed = [names] if not steers else [in_two_queues(messages, lead), *([in_two_queues(messages, None)] if moment == 'one ends' else [])]
     # Each is told once to the one before it that was read after it.
