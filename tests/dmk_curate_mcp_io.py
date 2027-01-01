@@ -280,9 +280,12 @@ class Curation(unittest.TestCase):
             con.close()
 
     def test_a_record_says_where_it_happened(self):
-        if '--location-json' not in subprocess.run([PYTHON, '-B', self.memoryctl, 'update', '--help'], env=self.env,
-                                                   capture_output=True, text=True).stdout:
-            self.skipTest('this DMK runtime keeps no place')
+        if RUNTIME:  # the stand-in always keeps a place
+            asked = subprocess.run([PYTHON, '-B', self.memoryctl, 'update', '--help'], capture_output=True, text=True,
+                                   env={**self.env, f'{self.NAME}_DB_PATH': str(self.db)})
+            self.assertEqual(asked.returncode, 0, asked.stderr)
+            if '--location-json' not in asked.stdout:
+                self.skipTest('this DMK runtime keeps no place')
         there = {'place': 'Lisboa', 'country': 'Portugal', 'timezone': 'Europe/Lisbon'}
         _, [added, home, *wrong] = self.serve(
             ('dmk_remember', {'shelf': 'episodes', 'title': 'A walk', 'text': 'By the river.', 'event_ts': 1700000000, 'place': there}),
