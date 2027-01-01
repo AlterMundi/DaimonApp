@@ -411,7 +411,7 @@ readers are not switched yet.
   being, `heard` also has `cap`, with `hour` and `day` (how many may be heard
   there) and `past`: with `past: true` it came past that, and is kept with no
   answer yet; its statuses say when it has one. `author` and `name` are not there. Its answer is a
-  `reply` like any other, with no `asked_by`.
+  `reply` like any other, and shown like any other.
   What was heard of a `reply` that was read aloud comes later, as a `status` of
   `core_deliveries` with that reply's `doc.delivery` in `delivery`, and in `aloud`
   its `outcome` (`spoken`, `not_spoken` or `cut`) and `at`. A `cut` has the `text`
@@ -438,7 +438,13 @@ readers are not switched yet.
   What it says in a turn that serves nothing of the person has `asked_by`, with
   whose it is in `kind`: `topic` (another conversation, with `conversation` and
   `name`), `being` (another being, or somebody of the tribe, with `author` and
-  `name` when they are known) or `heartbeat` (its own rounds and alerts). The
+  `name` when they are known) or `heartbeat` (its own rounds and alerts). One
+  more is `heard`: every original of the turn was heard by a microphone, and the
+  answer is read aloud there. It is of this conversation, and a client shows it
+  as any answer; it only does not read it aloud again by itself. Each text has
+  it, also those of `progress`; where the person wrote into the turn too, what
+  comes from then on has none, and neither has what a request of such a turn
+  brings back later, since nobody reads that there. The
   result of a request that it made has whom that request was made for, also its
   own rounds. An answer that the app's general shows for a home with no Telegram
   has it too, from the Gateway's sources. A client

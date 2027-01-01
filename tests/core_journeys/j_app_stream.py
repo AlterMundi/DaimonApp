@@ -1208,7 +1208,7 @@ def heard_aloud():
         assert (came['source'], doc['role'], doc['channel'], doc['client']) == ('core_originals', 'peer', 'heard', {'surface': 'heard'}), came
         assert doc['heard'] == {'place': 'kitchen', 'microphone': 'table', 'at': at, 'seems': 'Ana', 'sure': 0.82}, came
         [answer] = [e for e in events if e['kind'] == 'reply' and 'Here I am' in e['text']]
-        assert answer['doc']['kind'] == 'answer' and 'asked_by' not in answer['doc'], answer
+        assert answer['doc']['kind'] == 'answer' and answer['doc']['asked_by'] == {'kind': 'heard'}, answer
         item = g.thread()[2]
         assert (item['role'], item['receipt']) == ('user', 'done') and item['from'].startswith('Heard in kitchen (table)'), item
         # In Telegram the same, and the answer after it.

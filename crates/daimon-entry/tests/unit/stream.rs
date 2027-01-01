@@ -1560,6 +1560,61 @@ fn an_answer_to_another_conversation_says_whose_request_it_was() {
     }
 }
 
+/// #2189: the answer of a turn on nothing but what microphones heard says so,
+/// since it is read aloud where they are; also each text on the way. One that a
+/// person wrote into too is theirs, and so is what a request of such a turn
+/// brings back.
+#[test]
+fn an_answer_to_what_was_heard_says_so_unless_a_person_wrote_too() {
+    let module = |name: &str| Author::Module { name: name.into() };
+    let voice = |id: &str| {
+        let by = module("heard, on somebody else's words");
+        let mut o = written(id, by, Surface::Internal, "Are you there?");
+        o.heard = ok(serde_json::from_value(
+            json!({"place": "kitchen", "microphone": "table", "at": 1}),
+        ));
+        o
+    };
+    let person = Author::Human {
+        id: daimon_core::ids::HumanId::new("100"),
+    };
+    let person = written("o-e0000000003", person, Surface::Telegram, "And mine?");
+    let result = module("session_result from -1001:7");
+    let result = written("o-e0000000004", result, Surface::Internal, "It is ready");
+    let of = |originals: Vec<OriginalView>, kind: DeliveryKind| {
+        let mut said = answer(&[], published());
+        said.kind = kind;
+        let mut obs = observed(vec![said]);
+        let over = (kind != DeliveryKind::Progress).then(completed);
+        let mut turn = turn(2, false, over);
+        turn.originals = originals.iter().map(|o| o.id.clone()).collect();
+        obs.turns = vec![turn];
+        obs.originals = originals;
+        obs.consultations = vec![ok(serde_json::from_value(json!({
+            "id": "c-e0000000001", "from": "-1001:8", "to": "-1001:7", "original": null,
+            "effective_author": module("heard, on somebody else's words"),
+            "return_to": "-1001:8", "visibility": "shared", "scope": "conversation",
+            "question": "Is it?", "request": "o-e0000000099", "state": {"state": "open"},
+            "deadline": 1, "opened_at": 1, "answer": null, "goal_revision": null,
+            "chain_revoked": false, "depth": 0,
+            "commission": {"state": "progress", "returns": ["o-e0000000004"]}
+        })))];
+        let rows = rows(&obs, "-1001:8", "e", "100", Timestamp(20));
+        let reply = ok(rows.into_iter().find(|r| r.kind == "reply").ok_or("none"));
+        assert_eq!(reply.text.as_deref(), Some("World"), "it is shown");
+        reply.doc.get("asked_by").cloned()
+    };
+    let (one, two) = (voice("o-e0000000001"), voice("o-e0000000002"));
+    let heard = Some(json!({"kind": "heard"}));
+    for kind in [DeliveryKind::Progress, DeliveryKind::Answer] {
+        assert_eq!(of(vec![one.clone(), two.clone()], kind), heard);
+    }
+    for with in [person, result.clone()] {
+        assert_eq!(of(vec![one.clone(), with], DeliveryKind::Answer), None);
+    }
+    assert_eq!(of(vec![result], DeliveryKind::Answer), None);
+}
+
 /// What the heartbeat, another being or a request made for one of them brought
 /// is not said to the person; what they asked for, or their goal, is. A notice
 /// is always for them.

@@ -125,9 +125,9 @@ if(require.main===module)(async()=>{
   // 0c. What it said on its own rounds, or for another, is not offered to be heard.
   {
     const k=journal(),say=(id,more)=>k.add('b','reply','core_deliveries',id,id,{delivery:id,kind:'answer',local_turn:'t-1',...more});
-    say('For you');say('Its round',{asked_by:{kind:'heartbeat'}});
+    say('For you');say('Its round',{asked_by:{kind:'heartbeat'}});say('For who spoke',{asked_by:{kind:'heard'}});
     k.add('b','reply','audit_log','9','A round in the general',{kind:'original_notice',notice:true,asked_by:{kind:'heartbeat'}});
-    assert.deepEqual(topicThread(k.events).map(item=>[item.text,item.spoken===true]),[['For you',true],['Its round',false],['A round in the general',false]]);
+    assert.deepEqual(topicThread(k.events).map(item=>[item.text,item.spoken===true]),[['For you',true],['Its round',false],['For who spoke',true],['A round in the general',false]]);
   }
   // 0d. What a microphone heard comes in, from where it was heard: nobody's own.
   {

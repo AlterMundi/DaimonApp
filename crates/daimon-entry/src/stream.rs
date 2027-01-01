@@ -434,6 +434,11 @@ pub(crate) fn asked_by(obs: &Observation, home: &str, d: &Delivery) -> Option<Va
 /// said to the person. What a request of its own brought back is of whom that
 /// request was made for. A turn that serves the person too, a step of the goal,
 /// or one that has anything of which that is not known goes on with the person.
+///
+/// So is told one on nothing but what microphones heard: its answer is for
+/// whoever is there, and is read aloud there ([`crate::heard`]). It is of the
+/// conversation all the same, and every client shows it. What a request of such
+/// a turn brings back later is not: nobody reads that one there.
 fn for_others(obs: &Observation, home: &str) -> HashMap<TurnId, Value> {
     let originals: HashMap<_, _> = obs.originals.iter().map(|o| (&o.id, o)).collect();
     let mut brought = HashMap::new();
@@ -455,7 +460,11 @@ fn for_others(obs: &Observation, home: &str) -> HashMap<TurnId, Value> {
         let by = anothers(&o.author, o.surface, o.obligation.is_some())?;
         Some((by, Some(o)))
     };
+    let heard = |id: &OriginalId| originals.get(id).is_some_and(|o| o.heard.is_some());
     let of = |t: &TurnView| {
+        if !t.originals.is_empty() && t.originals.iter().all(heard) {
+            return Some(json!({"kind": "heard"}));
+        }
         let (by, o) = whose_turn(t.originals.iter().map(whose))?;
         let mut who = presented(&by);
         let wrote = o.filter(|_| matches!(&by, Author::Module { name } if name == PEER_MESSAGES));

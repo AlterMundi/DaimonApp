@@ -283,7 +283,8 @@
         role: "assistant", text, timestamp: event.at, ...rest(event), ...files };
       // What the daimon said in the new core is heard from its own event.
       // Not what it said for another conversation, for another being or on its own rounds.
-      if (text.trim() && !d.asked_by && (event.source === "core_deliveries" ? d.kind === "answer" || d.kind === "progress" : noticed(event))) item.spoken = true;
+      // What was read aloud where a microphone heard the question can be heard here too, if asked for.
+      if (text.trim() && (!d.asked_by || d.asked_by.kind === "heard") && (event.source === "core_deliveries" ? d.kind === "answer" || d.kind === "progress" : noticed(event))) item.spoken = true;
       const turn = key(d.local_turn);
       // A core notice (a quota refusal, a stop) answers nothing: only an
       // answer completes its turn's originals.
