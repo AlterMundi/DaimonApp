@@ -13,14 +13,19 @@
 4. No host specifics (§7.9): no absolute home or host paths and nothing
    that looks like a secret in the new code, tests or fixtures.
 5. #![forbid(unsafe_code)] in every crate root (§7.4).
+6. What is left of the old engine is what scripts/old_engine_left.toml says,
+   each with who needs it and when it ends, and it never grows: not past its
+   own count, nor past the one of --base-ref.
 
-usage: scripts/core_boundaries.py   (exit 1 on any finding)
+usage: scripts/core_boundaries.py [--base-ref REF]   (exit 1 on any finding)
 """
+import argparse
 import json
 import pathlib
 import re
 import subprocess
 import sys
+import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ADAPTERS = ['adapters/kit', 'adapters/claude-contract', 'adapters/codex-contract', 'adapters/acp-contract', 'adapters/antigravity-sdk']
@@ -64,8 +69,47 @@ def files(paths, suffixes=CODE):
                 yield f
 
 
+LEFT = 'scripts/old_engine_left.toml'
+
+
+def tracked():
+    """Every file of the repository, as git has it or would take it."""
+    out = subprocess.check_output(['git', 'ls-files', '-co', '--exclude-standard'], cwd=ROOT, text=True)
+    return [f for f in dict.fromkeys(out.splitlines()) if f != LEFT and (ROOT / f).is_file()]
+
+
+def left(text, read, paths, base=None):
+    """What is wrong with the one list of what is left of the old engine."""
+    data, out, covered = tomllib.loads(text), [], set()
+    under = lambda f, places: any(f == p or f.startswith(p + '/') for p in places)  # noqa: E731
+    lines = {f: read(f).splitlines() for f in paths if under(f, {*data['code'], *(p for e in data['left'] for p in e['in'])})}
+    for e in data['left']:
+        if not e['needed_by'].strip() or not e['ends'].strip():
+            out.append(f'old engine: {e["name"]!r} does not say who needs it and when it ends')
+        trace = re.compile(e['trace'], re.I)
+        mine = {(f, i) for f, all_ in lines.items() if under(f, e['in']) for i, line in enumerate(all_) if trace.search(line)}
+        covered |= mine
+        if len(mine) != e['lines']:
+            out.append(f'old engine: {e["name"]!r} has {len(mine)} lines and its count says {e["lines"]}'
+                       + (': it only goes down' if len(mine) > e['lines'] else f': lower it in {LEFT}'))
+    names = re.compile(data['names'], re.I)
+    for f, all_ in lines.items():
+        if under(f, data['code']):
+            out += [f'old engine: {f}:{i + 1} is of no entry of {LEFT}: {line.strip()[:100]}' for i, line in enumerate(all_) if names.search(line) and (f, i) not in covered]
+    if base is not None:
+        was = {e['name']: e['lines'] for e in tomllib.loads(base)['left']}
+        out += [f'old engine: {e["name"]!r} grew from {was.get(e["name"], 0)} to {e["lines"]} lines' for e in data['left'] if e['lines'] > was.get(e['name'], 0)]
+    return out
+
+
 def main():
-    findings = []
+    args = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    args.add_argument('--base-ref')
+    ref, base = args.parse_args().base_ref, None
+    if ref:
+        shown = subprocess.run(['git', 'show', f'{ref}:{LEFT}'], cwd=ROOT, capture_output=True, text=True)
+        base = shown.stdout if shown.returncode == 0 else None  # a base from before this list
+    findings = left((ROOT / LEFT).read_text(), lambda f: (ROOT / f).read_text(errors='replace'), tracked(), base)
     meta = json.loads(subprocess.check_output(['cargo', 'metadata', '--format-version', '1', '--no-deps', '--offline'], cwd=ROOT))
     names = {p['name'] for p in meta['packages']}
     for p in meta['packages']:

@@ -1272,7 +1272,12 @@ jobs:
       - name: Lints, clippy pedantic (§7.4)
         run: cargo clippy --locked -p daimon-core -p daimon-continuity-bridge -p daimon-engine-flag -p daimon-publication -p daimon-telegram-text -p daimon-stream -p daimon-reception -p daimon-client -p daimon-entry -p daimon-test-entry -p daimon-adapter-reference -p daimon-conformance -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-adapter-agy-sdk -p daimon-attention --all-targets -- -D warnings
       - name: Boundaries, harness names, unwrap, host specifics (§7.1-§7.3, §7.9)
-        run: python3 -B scripts/core_boundaries.py
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          git fetch --quiet --depth=1 origin "$BASE_SHA"
+          python3 -B scripts/core_boundaries.py --base-ref "$BASE_SHA"
+          python3 -B scripts/core_boundaries_test.py
       - name: The v1 acceptance list is well formed and loses nothing against the base branch; the live probes (#1638)
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}

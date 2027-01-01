@@ -1,0 +1,79 @@
+# Everything of the old engine that is still here, or that outlives it under one
+# of its names. There is no other list: scripts/core_boundaries.py counts from
+# this one, fails on a line that says one of its names and is of no entry, and
+# on one that has more lines than it says. A count is only ever lowered.
+#
+# trace: what a line of it looks like; in: where; lines: how many there are.
+# needed_by: who cannot do without it. ends: the release in which it goes. What
+# has no end is not listed: it gets a name of its own.
+#
+# "the release of the tables" is the one after the cut: it drops the tables that
+# nobody reads and takes the settings below out of the installed files. Until it
+# is installed, the release before the cut starts with the same stores and files.
+
+names = 'old[ _-]engine|engine::old|engine viejo|motor viejo'
+code = ["src", "crates", "adapters", "modules", "scripts", "deploy", "dashboard", "tests", ".github"]
+
+[[left]]
+name = "the old engine"
+trace = 'old[ _-]engine|engine::old|engine viejo|motor viejo'
+in = ["src", "crates", "adapters", "modules", "scripts", "deploy", "dashboard", "tests", ".github"]
+lines = 1440
+needed_by = "nobody: every being is on the new core since 2027-01-01"
+ends = "the cut (feat/the-old-engine-goes), which takes this entry out"
+
+[[left]]
+name = "the settings of an installed file that nobody reads (RETIRED)"
+trace = '^    "[a-z_.]+",$'
+in = ["src/config.rs"]
+lines = 4
+needed_by = "the installed gateway.toml of the seven beings: the release before reads the same file and needs them"
+ends = "the release of the tables, which takes them out of the installed files"
+
+[[left]]
+name = "goal_recovery.alerts and goal_recovery.interval_seconds"
+trace = 'goal_recovery\.(alerts|interval_seconds)'
+in = ["src"]
+lines = 7
+needed_by = "the installed gateway.toml: where the incidents go is written there, and the release before reads it only there"
+ends = "the release of the tables, which moves them to [alerts] in the installed files"
+
+[[left]]
+name = "sessions.codex_thread_id"
+trace = 'codex_thread_id'
+in = ["src", "crates", "scripts", "dashboard"]
+lines = 483
+needed_by = "the history of the conversations that stay as text, and the release before"
+ends = "the release of the tables, which writes each of those conversations once in plain text first"
+
+[[left]]
+name = "the tables of functions that are gone"
+trace = 'retired_(tables|binding|input_target)'
+in = ["src"]
+lines = 14
+needed_by = "the release before, which opens the same store"
+ends = "the release of the tables"
+
+[[left]]
+name = "the runner of Codex in the Gateway"
+trace = 'CodexRunner'
+in = ["src"]
+lines = 41
+needed_by = "native voice (`voice-codex`)"
+ends = "the release after Nicolás answers about `voice-codex`"
+
+[[left]]
+name = "the key `handover` of an entry.json"
+trace = "\\.handover\\b|['\"]handover['\"]"
+in = ["crates/daimon-entry/src", "scripts/topic"]
+lines = 14
+needed_by = "the installed entry.json of every Topic that moved: its conversation begins with the history that it names, also when it opens for the first time"
+ends = "the release of the tables, which takes it out of each entry.json once its Topic had a turn"
+
+[[left]]
+name = "the goals that a move took off and their person was not told of"
+trace = 'taken-off'
+in = ["crates/daimon-entry/src", "scripts/topic"]
+lines = 6
+needed_by = "the Topics that a sweep moved asleep and nobody opened since: the first turn tells their person"
+ends = "the release of the tables: before it, who still sleeps is told in their Topic"
