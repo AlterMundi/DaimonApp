@@ -2,10 +2,10 @@
 //! conversation, the same text on Telegram and in the app (the ingress' one
 //! command path), read from the core's own records.
 //!
-//! What waits is the commissions that are blocked, one kind of line for all:
-//! what the daimon opened for the person, and what it asked of others or left
-//! running that needs somebody (each was shown to the person once). Each has
-//! its number, also the older ones, and `/pending done NUMBER` takes it off with
+//! What waits for them is what the daimon opened for the person. The other
+//! commissions that are blocked, asked of another conversation or left running,
+//! are listed apart and not counted: nothing is asked of the person there.
+//! Each has its number, also the older ones, and `/pending done NUMBER` takes it off with
 //! no turn of the model ([`done`]). Then a Stop or the loop brake, which only
 //! the person lifts, and, apart, the requests the daimon holds until their
 //! conditions hold, with what each waits for, and what was not confirmed: messages with no
@@ -59,6 +59,8 @@ const CARRIED: usize = 64;
 const LIST: &str = "Waiting for you in ";
 const HISTORY: &str = "Historial · History: ";
 const CARD: &str = "Te espera · It waits for you: ";
+/// The same, of one that waits for somebody else.
+const OURS: &str = "Entre nosotros · Between us: ";
 const ASK: &str = "Tu respuesta a · Your answer to: ";
 const PAST: &str = "Ya no te espera · It does not wait any more: ";
 /// The line of `/status` that says how many wait.
@@ -157,7 +159,7 @@ pub(crate) fn view(text: &str) -> Option<View> {
     } else if line.starts_with(status::BEGINS) {
         let counts = text.lines().nth(2)?.starts_with(COUNT);
         counts.then_some(View::Status)
-    } else if let Some(rest) = line.strip_prefix(CARD) {
+    } else if let Some(rest) = line.strip_prefix(CARD).or(line.strip_prefix(OURS)) {
         until(rest, ". ").map(View::One)
     } else if let Some(rest) = line.strip_prefix(ASK) {
         until(rest, ". ").map(View::Write)
@@ -169,7 +171,7 @@ pub(crate) fn view(text: &str) -> Option<View> {
 /// Whether a text is one that `/pending` answers only to show: it changed
 /// nothing and tells of nothing that happened.
 fn only_shows(text: &str) -> bool {
-    [LIST, HISTORY, CARD, ASK, PAST, status::BEGINS]
+    [LIST, HISTORY, CARD, OURS, ASK, PAST, status::BEGINS]
         .iter()
         .any(|begins| text.starts_with(begins))
 }
@@ -178,8 +180,13 @@ fn only_shows(text: &str) -> bool {
 /// how many wait for them here, if any does. A Stop or the loop brake is
 /// already in its state.
 pub(crate) fn count(core: &Core, conv: &ConversationId) -> Option<String> {
-    let waits = core.blocked_commissions(conv).len();
+    let waits = for_them(&core.blocked_commissions(conv));
     (waits > 0).then(|| format!("{COUNT}{waits} ({COMMAND})"))
+}
+
+/// How many of them wait for the person.
+fn for_them(blocked: &[Blocked]) -> usize {
+    blocked.iter().filter(|b| b.for_person).count()
 }
 
 /// The buttons under a message of `/pending`, as the Bot API takes them: what
@@ -206,7 +213,10 @@ pub(crate) fn buttons(core: &Core, conv: &ConversationId, view: &View) -> Option
             .filter_map(|(text, to)| button(text.into(), format!("{COMMAND} {command} {}", to?)))
             .collect::<Vec<Value>>()
     };
-    let waits = core.blocked_commissions(conv);
+    // Shown from the last: what waits for the person, and then the others.
+    let mut waits = core.blocked_commissions(conv);
+    waits.sort_by_key(|b| b.for_person);
+    let them = for_them(&waits);
     let to_list = |count: usize| {
         let row = button(format!("Pendientes · Pending ({count})"), COMMAND.into());
         row.into_iter().collect::<Vec<Value>>()
@@ -215,7 +225,10 @@ pub(crate) fn buttons(core: &Core, conv: &ConversationId, view: &View) -> Option
     match view {
         View::List(page) => {
             let on = waits.iter().rev().skip((page - 1) * PAGE).take(PAGE);
-            rows.extend(on.filter_map(|b| named("", &b.number, &b.what, &b.id.0)));
+            rows.extend(on.filter_map(|b| {
+                let mark = if b.for_person { "" } else { "↔ " };
+                named(mark, &b.number, &b.what, &b.id.0)
+            }));
             rows.push(turning("page", *page, waits.len()));
             let settled = core.settled_items(conv).len();
             let text = format!("Historial · History ({settled})");
@@ -233,7 +246,7 @@ pub(crate) fn buttons(core: &Core, conv: &ConversationId, view: &View) -> Option
                 named(&mark, s.number(), &s.what, &s.id.0)
             }));
             rows.push(turning("history", *page, settled.len()));
-            rows.push(to_list(waits.len()));
+            rows.push(to_list(them));
         }
         View::One(item) => {
             if let Some(b) = core.blocked_item(conv, item) {
@@ -247,10 +260,10 @@ pub(crate) fn buttons(core: &Core, conv: &ConversationId, view: &View) -> Option
                 ];
                 rows.push(ends.into_iter().flatten().collect());
             }
-            rows.push(to_list(waits.len()));
+            rows.push(to_list(them));
         }
-        View::Status if waits.is_empty() => return None,
-        View::Status => rows.push(to_list(waits.len())),
+        View::Status if them == 0 => return None,
+        View::Status => rows.push(to_list(them)),
         // The app opens the reply by itself.
         View::Write(item) => {
             core.blocked_item(conv, item)?;
@@ -405,7 +418,7 @@ pub(crate) fn asked_for(
         .into_iter()
         .find_map(|d| match view(&d.text)? {
             View::Write(item) => Some((d, item)),
-            View::One(item) if d.text.starts_with(CARD) => {
+            View::One(item) if !d.text.starts_with(SHOWN_ONCE) => {
                 opened.push(item);
                 None
             }
@@ -509,7 +522,8 @@ fn card(b: &Blocked, surface: Surface) -> String {
              /pending cancel {n}: ya no lo querés · you do not want it any more"
         )
     };
-    format!("{CARD}{n}. {what}\n\n{why}\n\n{ways}")
+    let begins = if b.for_person { CARD } else { OURS };
+    format!("{begins}{n}. {what}\n\n{why}\n\n{ways}")
 }
 
 /// One that does not wait any more, whole. It is only read.
@@ -561,7 +575,10 @@ pub(crate) fn text(core: &Core, config: &Config, chosen: &Chosen, reply: &Return
     let view = seen.iter().find(|c| c.id == id);
     let cut = |text: &str| shortened(text.trim(), SHOWN, "…").replace('\n', " ");
 
-    let items = core.blocked_commissions(&id);
+    let (items, ours): (Vec<Blocked>, Vec<Blocked>) = core
+        .blocked_commissions(&id)
+        .into_iter()
+        .partition(|b| b.for_person);
     let mut waits = Vec::new();
     if view.is_some_and(|c| c.stopped) {
         waits.push("The conversation is stopped: /resume continues it.".to_string());
@@ -614,6 +631,13 @@ pub(crate) fn text(core: &Core, config: &Config, chosen: &Chosen, reply: &Return
     lines.extend(numbered(&items));
     if !items.is_empty() {
         lines.push("Answer here, or take one off with /pending done NUMBER.".into());
+    }
+    if !ours.is_empty() {
+        lines.push(format!(
+            "\nEntre nosotros · Between us, nothing for you to do: {}",
+            ours.len()
+        ));
+        lines.extend(numbered(&ours));
     }
     let held = core.held_requests(&id);
     if !held.is_empty() {

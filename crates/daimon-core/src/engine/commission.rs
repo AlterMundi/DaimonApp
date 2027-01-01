@@ -427,7 +427,7 @@ impl Core {
     }
 
     /// The commissions of a conversation that are blocked now, oldest first:
-    /// what waits for the person, whoever or whatever it was asked of.
+    /// what was opened for the person, and what waits for somebody else.
     #[must_use]
     pub fn blocked_commissions(&self, conv: &ConversationId) -> Vec<Blocked> {
         let blocked = self.blocked(conv);
@@ -449,6 +449,7 @@ impl Core {
                     } else {
                         self.why_blocked(c)
                     },
+                    for_person: for_person(c),
                 }
             })
             .collect()
@@ -2083,7 +2084,12 @@ impl Core {
                     self.show(&c, &by.tells(text).shortened(|t| clip(t, SHOWN)));
                 }
                 format!(
-                    "Commission {cid} is blocked and was shown to the human. An answer or the end of the work reopens it; report closes it."
+                    "Commission {cid} is blocked and was shown to the human. An answer or the end of the work reopens it; report closes it.{}",
+                    if for_person(&c) {
+                        ""
+                    } else {
+                        " /pending lists it apart from what waits for the human: if it needs them, open that for them too (report with what, and no commission)."
+                    }
                 )
             }
         }
@@ -2216,7 +2222,7 @@ impl Core {
     }
 }
 
-/// A commission that waits for the person, as `/pending` lists it.
+/// A blocked commission, as `/pending` lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Blocked {
     /// Its id.
@@ -2228,6 +2234,9 @@ pub struct Blocked {
     pub what: String,
     /// Why it waits.
     pub why: String,
+    /// Whether it was opened for the person: the others wait for another
+    /// conversation, or for work that runs.
+    pub for_person: bool,
 }
 
 /// How one that waited for the person ended.

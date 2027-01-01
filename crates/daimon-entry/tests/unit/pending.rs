@@ -77,6 +77,7 @@ fn every_one_that_waits_shows_its_number() {
         number: n.to_string(),
         what: format!("task {n}\n{}", "x".repeat(200)),
         why: "because".into(),
+        for_person: true,
     };
     let items: Vec<Blocked> = (1..=LINES + 3).map(item).collect();
     let out = numbered(&items);
@@ -178,6 +179,7 @@ fn each_message_is_known_by_its_first_line() {
         number: "42".into(),
         what: "Pay. Then, publish".into(),
         why: "x".repeat(9_000),
+        for_person: true,
     };
     for surface in [Surface::Telegram, Surface::Web] {
         let shown = card(&b, surface);
@@ -188,6 +190,13 @@ fn each_message_is_known_by_its_first_line() {
             surface == Surface::Web
         );
     }
+    let ours = Blocked {
+        for_person: false,
+        ..b.clone()
+    };
+    let shown = card(&ours, Surface::Telegram);
+    assert!(shown.starts_with("Entre nosotros · Between us: 42. Pay"));
+    assert_eq!(view(&shown), Some(View::One("42".into())));
     assert_eq!(
         view("Blocked: commission c-e0000000042, «Pay»: x"),
         Some(View::One("c-e0000000042".into()))

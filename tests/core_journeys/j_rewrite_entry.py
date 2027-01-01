@@ -1704,10 +1704,10 @@ def app_pending(x):
     line = f'- {number(work)}. your worker «Deploy»: the key of the server'
     before, turns = len(x.posts('Waiting for you')), len(x.observe()['turns'])
     app.send('/pending', app.topic(x.rewrite))
-    [told] = wait('the app shows it', lambda: [t for t in app.answers() if 'Waiting for you in Rewrite: 1' in t], 60)
+    [told] = wait('the app shows it', lambda: [t for t in app.answers() if 'nothing for you to do: 1' in t], 60)
     posted = len(x.posts('Waiting for you')) - before
     x.say('/pending')
-    [post] = wait('and Telegram, its own', lambda: x.posts('Waiting for you in Rewrite: 1'), 60)
+    [post] = wait('and Telegram, its own', lambda: x.posts('Waiting for you in Rewrite: 0'), 60)
     counts = {'names_the_commission': line in told, 'posted_on_telegram': posted,
               'says_where_not_what': 'A message you sent from Telegram' in told and 'F lost' not in told}
     assert counts == {'names_the_commission': True, 'posted_on_telegram': 0, 'says_where_not_what': True}, (counts, told)
@@ -1734,7 +1734,7 @@ def app_pending(x):
     x.start()
     turns = len(x.observe()['turns'])
     app.send('/pending', app.topic(x.rewrite))
-    [told] = wait('the app lists the four', lambda: [t for t in app.answers() if 'Waiting for you in Rewrite: 4' in t], 60)
+    [told] = wait('the app lists the three', lambda: [t for t in app.answers() if 'Waiting for you in Rewrite: 3' in t], 60)
     app.send(f'/pending done {number(pay)}', app.topic(x.rewrite))
     taken = f'Taken off your list: {number(pay)}. Pay the domain.'
     wait('taken off in the app', lambda: [t for t in app.answers() if taken in t], 60)
@@ -1752,7 +1752,7 @@ def app_pending(x):
     x.say('F and now')
     wait('answered', lambda: x.harness_read('F and now'), 60)
     x.say('/pending')
-    wait('only the worker is left', lambda: len(x.posts('Waiting for you in Rewrite: 1')) == 2, 60)
+    wait('only the worker is left', lambda: len(x.posts('Waiting for you in Rewrite: 0')) == 2, 60)
     note = 'the person took off their list, as done'
     counts = {'turns_of_its_own': quiet, 'item': state(name), 'told': x.harness_read(note),
               'names_both': x.harness_read(f'commission {pay}, «Pay the domain»; commission {name}, «Choose a name»'),

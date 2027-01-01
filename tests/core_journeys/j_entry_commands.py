@@ -21,8 +21,8 @@ C7. /new opens a new native session at rest (the renewal of /renew), names the
     topic when a name is given, and changes nothing while a turn runs.
 C8. A command this entry does not offer is still answered.
 C9. /pending lists what waits for the person, from the core's records: a
-    blocked commission until it is closed, also across a restart, a Stop, and
-    apart what is not confirmed (a message with no outcome, an answer whose
+    Stop; apart, a commission that is blocked and not theirs, not counted,
+    until it is closed, also across a restart; and apart what is not confirmed (a message with no outcome, an answer whose
     send was lost; an earlier list is not one). It says what it leaves out, changes nothing and answers
     the paired human alone.
 C10. /clear does what /new does.
@@ -382,7 +382,7 @@ def pending():
         nothing = told()
         assert nothing.startswith('Waiting for you in Files: 0\n\nNot confirmed: 0\n'), nothing
         assert 'What the daimon only asks in an answer is not listed' in nothing, nothing
-        # A worker whose work waits for the person.
+        # A worker that is blocked: listed apart, and not counted.
         x.say(f'Start it [fixture:worker=Deploy|{x.root}/never]')
         [work] = wait('the worker', lambda: x.observe()['consultations'])
         x.say(f'On commission {work["id"]}, which is still open [fixture:report=blocked:the key of the server]')
@@ -398,8 +398,9 @@ def pending():
         for again in range(2):
             text = told()
             waits, unconfirmed = text.split('\nNot confirmed: ')
-            assert waits.startswith('Waiting for you in Files: 1\n'), text
-            assert f'- {number(work["id"])}. your worker «Deploy»: the key of the server' in waits, text
+            theirs, ours = waits.split('\n\nEntre nosotros · Between us, nothing for you to do: 1\n')
+            assert theirs == 'Waiting for you in Files: 0', text
+            assert f'- {number(work["id"])}. your worker «Deploy»: the key of the server' in ours, text
             assert unconfirmed.startswith('2\n') and 'Your message «Lost p1' in unconfirmed, text
             assert 'Dropped p2' in unconfirmed and 'may not have arrived' in unconfirmed, text
             if not again:
@@ -408,6 +409,17 @@ def pending():
                 wait('acknowledged', lambda: all(d['state']['state'] not in ('pending', 'sending')
                                                  for d in x.observe()['deliveries']))
                 x.restart()
+        asked = command(x, '/status')
+        [counts] = wait('the status', lambda: replies(x, asked))
+        assert 'Te esperan' not in counts, counts
+        # It can still be opened from there.
+        before = last(x)
+        command(x, '/pending')
+        menu = shown(x, 'Waiting for you in Files: 0', before)
+        [data] = [d for t, d in keys(menu).items() if t.startswith('↔ ') and t.endswith('your worker «Deploy»')]
+        press(x, menu, data)
+        card = shown(x, 'Entre nosotros · Between us: ', menu)
+        assert list(keys(card)) == ['Responder · Answer', 'Hecho · Done', 'Cancelar · Cancel', 'Pendientes · Pending (0)'], card
         # A list whose send was lost, across a restart, is not in the next one.
         x.bot.drop_when = lambda body: body.get('text', '').startswith('Waiting for you in')
         command(x, '/pending')
