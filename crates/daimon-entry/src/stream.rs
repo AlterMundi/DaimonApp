@@ -773,6 +773,7 @@ pub(crate) fn rows(
                 doc: json!({"conversation": home, "engine": "new", "delivery": d.id.0,
                     "aloud": how}),
                 only: Only::Always,
+                batch: None,
             });
         }
         let (kind, answers) = match d.kind {
