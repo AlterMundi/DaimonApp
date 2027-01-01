@@ -88,10 +88,11 @@ STATEMENT = re.compile(r'Given \S.*\bthen \S.*')
 # catalog may lose by it. A topic's move without a row is not one: that word is
 # given at the move (`topic_acceptance.py --word`). One citation decides one row; a word given in bulk decides none. A
 # numbered answer, `telegram:QUESTION/ANSWER#N`, is one word: the item N of the person's message ANSWER, to the item N of
-# the daimon's message QUESTION, which names the row (the script of a move reads both; here only the form is checked). A
-# message has one way to be written, with no leading zero (as acceptance.rs).
+# the daimon's message QUESTION, which names the row (the script of a move reads both; here only the form is checked). What
+# the person wrote in DaimonApp has no number there: `daimonapp:UUID` is the id of that message. A message has one way to
+# be written: a number with no leading zero (as acceptance.rs), an id in lower case.
 DECISION = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2} '
-                      r'(telegram:[1-9][0-9]*(?:/[1-9][0-9]*#[1-9][0-9]*)?|https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:issues|pull)/[1-9][0-9]*'
+                      r'(telegram:[1-9][0-9]*(?:/[1-9][0-9]*#[1-9][0-9]*)?|daimonapp:[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:issues|pull)/[1-9][0-9]*'
                       r'#(?:issuecomment-|discussion_r)[1-9][0-9]*)'
                       r' ((?:class|missing|scenario|open|surface|used|set)(?:, (?:class|missing|scenario|open|surface|used|set))*)')
 RECORD = 'daimon-acceptance-record/1'
@@ -334,7 +335,7 @@ def check(ran=None, not_run=(), text=None):
         if r.decision not in EMPTY:
             m = DECISION.fullmatch(r.decision)
             if not m:
-                fail(f'decision {r.decision!r}: want `YYYY-MM-DD CITATION WHAT`, CITATION telegram:MESSAGE, telegram:QUESTION/ANSWER#N or a GitHub comment link, '
+                fail(f'decision {r.decision!r}: want `YYYY-MM-DD CITATION WHAT`, CITATION telegram:MESSAGE, telegram:QUESTION/ANSWER#N, daimonapp:UUID or a GitHub comment link, '
                      'WHAT of class, missing, scenario, open, surface, used, set')
             elif by := spent(citation(m[1]), cited):
                 fail(f'its citation already decides {cited[by]}: one word decides one row')
@@ -373,6 +374,8 @@ def citation(text):
     """What a citation cites, however its link is written: one message, or one
     comment (its number is GitHub's own, the same under issues and pull), or one
     numbered answer (`telegram:ANSWER#N`, whatever the question it names)."""
+    if text.startswith('daimonapp:'):
+        return text
     if text.startswith('telegram:'):
         return 'telegram:' + text.removeprefix('telegram:').rsplit('/', 1)[-1]
     return text.rsplit('#', 1)[1]

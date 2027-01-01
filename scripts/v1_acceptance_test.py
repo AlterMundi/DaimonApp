@@ -140,6 +140,20 @@ class Status(unittest.TestCase):
         bulk = '\n'.join(row(rid=r, decision=SAID + 'set') for r in ('r1', 'r2'))
         self.assertTrue(any('one word decides one row' in e for e in errors(bulk, None)))
 
+    def test_a_message_of_the_app_decides_one_row(self):
+        said = 'daimonapp:11111111-2222-5333-8444-555555555555'
+        for bad in ('daimonapp:', 'daimonapp:7', said[:-1], said + '5', said.replace('-', ''), said.replace('8444', '4444'),
+                    said.replace('5333', '0333'), said.replace('1111-', '111A-'), said.replace('1111-', '111g-'), said + '#1', 'app:' + said[10:]):
+            self.assertTrue(errors(row(decision=f'2026-12-23 {bad} set'), None), bad)
+        self.assertEqual(errors(row(decision=f'2026-12-23 {said} set'), None), [])
+        for other, fine in ((said, False), (said.replace('1111-', '1112-'), True), ('telegram:7', True)):
+            two = '\n'.join(row(rid=r, decision=f'2026-12-23 {c} set') for r, c in (('r1', said), ('r2', other)))
+            self.assertEqual(not any('one word decides one row' in e for e in errors(two, None)), fine, other)
+        # Nor is it a new word once the base cites it, in any row.
+        base = shown(S1, settings='voice') + '\n' + row(rid='r2', decision=f'2026-12-22 {said} set')
+        self.assertTrue(gate.compare(base, shown(S1, decision=f'2026-12-23 {said} set') + '\n' + row(rid='r2')))
+        self.assertEqual(gate.compare(shown(S1, settings='voice'), shown(S1, decision=f'2026-12-23 {said} set')), [])
+
     def test_the_catalog_grants_no_move(self):
         self.assertTrue(any('want `YYYY' in e for e in errors(row(decision=SAID + 'move'), None)))
         # One change that hands a citation of the base to another row, and one

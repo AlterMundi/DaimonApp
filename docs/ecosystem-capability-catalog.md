@@ -48,7 +48,8 @@ receipts; this file keeps the scenario, the owner and the class.
 - **set** (v1 rows): what an entry's configuration needs for the row to work
   there. Merged code that no entry turns on is not a live capability.
 - **decision**: a person's word about this row, as `YYYY-MM-DD CITATION WHAT`.
-  CITATION is `telegram:MESSAGE_ID`, a numbered answer (below) or the link of a GitHub comment, never the
+  CITATION is `telegram:MESSAGE_ID`, a numbered answer (below), `daimonapp:UUID` (the id of
+  a message written in DaimonApp) or the link of a GitHub comment, never the
   person's words. WHAT names what the catalog may lose by it: `class`, `missing`,
   `scenario`, `open`, `surface`, `used`, `set` (the losses below). One citation
   decides one row. The word to move a conversation without a row is not written
