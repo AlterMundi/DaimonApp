@@ -221,13 +221,12 @@ processing, delivery and acknowledgment separately.
 
 **What concerns the person is decided once.** Of each look at the service there is one selection
 (`Receiver.select`), published together with the rows that it came from. Telegram's sending, the Sessions summary, the Conversation badge and its
-list, the Telegram menu and the launcher all read it and none selects again, in the
+list, the Telegram menu, the launcher and the app (`alert.list`) all read it and none selects again, in the
 words of the lexicon. None of them counts what the daimon handles. The Conversation gets only
 that. In Sessions, the incidents as their producers wrote them are in a closed "Technical
 record", with their open, acknowledgment and delivery state and without a count. An
 acknowledgment takes the notice away from all of these places after confirmed acceptance; it
-does not resolve the incident, and it withholds no first notice in Telegram: one acknowledged within
-its grace is still told there once. Only a look that began after it can say else. When the last look is old or failed they say that it is not
+does not resolve the incident. When the last look is old or failed they say that it is not
 known, and repeat nothing.
 
 Refreshing reads the service's durable acknowledgment state.

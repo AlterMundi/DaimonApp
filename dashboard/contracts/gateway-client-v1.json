@@ -1,5 +1,97 @@
 {
   "$defs": {
+    "alert": {
+      "additionalProperties": false,
+      "description": "Something that is wrong, while it is.",
+      "properties": {
+        "id": {
+          "description": "The same each time for the same one. It has no meaning.",
+          "pattern": "^[a-f0-9]{32}$",
+          "type": "string"
+        },
+        "meaning": {
+          "description": "What it means for the person.",
+          "type": "string"
+        },
+        "needs_you": {
+          "description": "Whether it ends only with something that the person does.",
+          "type": "boolean"
+        },
+        "next": {
+          "description": "Who does what next.",
+          "type": "string"
+        },
+        "since": {
+          "description": "Since when, in seconds since 1970.",
+          "format": "int64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "title": {
+          "description": "What is affected.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "since",
+        "needs_you",
+        "title",
+        "meaning",
+        "next"
+      ],
+      "type": "object"
+    },
+    "alerts": {
+      "additionalProperties": false,
+      "description": "What is wrong now that concerns the person, in plain words.",
+      "properties": {
+        "alerts": {
+          "description": "Each one, the oldest first. Never what the daimon handles by itself, nor how much that is.",
+          "items": {
+            "$ref": "#/$defs/alert"
+          },
+          "type": "array"
+        },
+        "observed_at": {
+          "description": "When it was last looked at, in seconds since 1970; null before the first look.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "schema": {
+          "const": "daimon.gateway-alerts/v1",
+          "description": "The version of this document.",
+          "type": "string"
+        },
+        "state": {
+          "description": "`known`, or `unknown` when the last look is old or failed: then none is here,\nand it is not said that all is well.",
+          "enum": [
+            "known",
+            "unknown"
+          ],
+          "type": "string"
+        },
+        "valid_for": {
+          "description": "For how many seconds from this answer it holds without another one, as the Gateway decides;\nnull when it is not known. After them it cannot be known, since `observed_at`.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "schema",
+        "state",
+        "observed_at",
+        "valid_for",
+        "alerts"
+      ],
+      "type": "object"
+    },
     "binding": {
       "description": "The conversation as it is now; a write names the one it was read with.",
       "pattern": "^[a-f0-9]{64}$",
@@ -398,7 +490,8 @@
               "request.list",
               "request.read",
               "request.receipt",
-              "request.decide"
+              "request.decide",
+              "alert.list"
             ]
           },
           "type": "object"

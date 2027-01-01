@@ -151,7 +151,7 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
         self.assertEqual(limited['client'], {'kind': 'device'})
         self.assertEqual(set(limited['operations']), {'original.list', 'original.submit', 'original.receipt',
                                                       'original.trace', 'original.updates', 'stream.events', 'event.text'}
-                         | (APP_OPERATIONS - {'topic.list', 'request.decide'}))
+                         | (APP_OPERATIONS - {'topic.list', 'request.decide', 'alert.list'}))
         grants.workspace(enrolled['grant_id'], True)
         widened = self.client.get('/api/gateway/v1', headers=device).json()
         self.assertIn('topic.history', widened['operations'])

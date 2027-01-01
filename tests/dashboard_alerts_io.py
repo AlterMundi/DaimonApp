@@ -17,6 +17,8 @@ import time
 import unittest
 from unittest.mock import patch
 
+import jsonschema
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from dashboard.alerts import Client, Receiver, Sender, AlertsUnavailable
@@ -473,25 +475,40 @@ class Receiving(unittest.TestCase):
                 'action': 'Inspect the Gateway heartbeat status, then resume it through the supported control.',
                 **changes}
 
-    def test_the_web_shows_what_telegram_tells_and_nothing_of_what_the_daimon_handles(self):
-        read = lambda: self.receiver.snapshot()['person']
+    def test_the_app_is_told_what_telegram_is_and_nothing_of_what_the_daimon_handles(self):
+        schema = json.loads((ROOT / 'dashboard/contracts/gateway-client-v1.json').read_text())
+        app = create_app(self.config, self.provider, lambda raw, bot: int(raw), alerts=self.receiver)
+        client = TestClient(app, base_url='https://example.test')
+        self.addCleanup(client.close)
+        def read(query=''):
+            response = client.get('/api/gateway/v1/alerts' + query)
+            self.assertEqual(response.status_code, 200, response.text)
+            value = response.json()
+            jsonschema.validate(value, {**schema, '$ref': '#/$defs/alerts'})
+            return value
+        self.assertEqual(client.get('/api/gateway/v1/alerts').status_code, 401)
+        session = client.post('/api/session', headers={'origin': 'https://example.test'}, json={'init_data': '100'})
+        client.headers['authorization'] = 'Bearer ' + session.json()['session_token']
         # Before the first look nothing is said, neither that all is well.
         self.assertEqual(read(), {'schema': 'daimon.gateway-alerts/v1', 'state': 'unknown',
                                   'observed_at': None, 'valid_for': None, 'alerts': []})
         self.publish(self.attention_incident('quiet-1', severity='error', resource_ref='index', phase='index'))
         self.publish(self.attention_incident('critical-1'))
         self.receiver.tick()
-        value = read()
+        value = read('?language=es-AR')
         self.assertEqual(value['state'], 'known')
         self.assertEqual(sorted(a['needs_you'] for a in value['alerts']), [False, True])
         self.assertEqual({p['incident_id'] for p in self.sender.calls}, {'credit-1', 'critical-1'})
         [credit] = [a for a in value['alerts'] if a['needs_you']]
-        words = self.receiver.notices.render(self.projection).split('\n')
+        words = load_notices('es').render(self.projection).split('\n')
         self.assertEqual(['⚠️ ' + credit['title'], credit['meaning'], credit['next']], words)
+        self.assertEqual([read('?language=en')['alerts'][0]['id'], read()['alerts'][0]['id']], [value['alerts'][0]['id']] * 2)
+        self.assertNotEqual(read('?language=en')['alerts'][0]['title'], value['alerts'][0]['title'])
         for private in ('fixture', 'credit-1', 'payment_required', self.projection['summary'], 'quiet'):
             self.assertNotIn(private, json.dumps(value))
-        # It marks which ones those are.
+        # The web shows the same, and marks which ones those are.
         shown = self.receiver.snapshot()
+        self.assertEqual(shown['person']['alerts'], read()['alerts'])
         self.assertEqual({r['projection']['incident_id'] for r in shown['incidents'] if r['person_alert']},
                          {'credit-1', 'critical-1'})
         self.assertEqual(attention_projection(shown)['count'], 2)
@@ -499,12 +516,27 @@ class Receiving(unittest.TestCase):
         self.publish({**self.projection, 'revision': 2, 'processing_state': 'resolved'})
         self.receiver.tick()
         self.assertEqual([a['needs_you'] for a in read()['alerts']], [False])
+        # A device is woken only when this changes; a page, each time that the receiver looked.
+        woken, seen = [], []
+        ends = [self.receiver.subscribe_person(lambda: woken.append(1)), self.receiver.subscribe(lambda: seen.append(1))]
+        self.receiver.tick()
+        self.publish(self.attention_incident('quiet-2', severity='error', resource_ref='index', phase='index'))
+        self.receiver.tick()
+        self.assertEqual((woken, seen), ([], [1, 1]))
+        self.publish(self.attention_incident('critical-1', revision=2, processing_state='resolved'))
+        self.receiver.tick()
+        self.assertEqual((woken, read()['alerts']), ([1], []))
+        for end in ends:
+            end()
+        self.publish(self.attention_incident('critical-2'))
+        self.receiver.tick()
+        self.assertEqual(woken, [1])
         # An old look is not repeated as if it were now.
         with self.receiver.lock:
             self.receiver.view = {**self.receiver.view, 'observed_at': time.time() - 3600}
         self.assertEqual((read()['state'], read()['alerts']), ('unknown', []))
 
-    def test_the_web_waits_the_same_grace_and_tells_one_stall_once(self):
+    def test_the_app_waits_the_same_grace_and_tells_one_stall_once(self):
         now, channel = time.time(), ('^stuck-',)
         self.receiver.notices = load_notices('es', channel)
         def incident(name, ago, **changes):
@@ -513,7 +545,7 @@ class Receiving(unittest.TestCase):
         def told(*incidents, truncated=False):
             self.receiver.publish({**self.receiver.view, 'state': 'available', 'observed_at': time.time(),
                                    'incidents': list(incidents), 'truncated': truncated})
-            value = self.receiver.snapshot()['person']
+            value = self.receiver.for_person()
             return value['state'], [int(now) - a['since'] for a in value['alerts']]
         self.receiver.grace = 180
         paid = {'problem_code': 'payment_required'}
@@ -554,17 +586,51 @@ class Receiving(unittest.TestCase):
             self.assertEqual((len(shown['person']['alerts']), attention['count'], len(attention['summaries']),
                               attention['level'] != 'unknown' and attention['level'] != 'clear'), (count, count, count, bool(count)))
 
+    def test_a_device_is_woken_when_what_it_read_is_not_so_any_more(self):
+        self.publish(self.projection)
+        self.receiver.tick()
+        woken = []
+        self.addCleanup(self.receiver.subscribe_person(lambda: woken.append(1)))
+        read = lambda: (lambda v: (v['state'], len(v['alerts'])))(self.receiver.for_person())
+        def look(**changes):
+            self.receiver.publish({**self.receiver.view, **changes})
+        # The same answer as long as it is of the same look: no grace ends between two of them.
+        self.receiver.grace = 180
+        now = time.time()
+        row = {'projection': {**self.projection, 'source_at': int(now) - 175}, 'deliveries': [], 'acknowledgments': []}
+        look(incidents=[row], observed_at=now - 10)
+        self.receiver.notify_views(); woken.clear()
+        self.assertEqual(read(), ('known', 0))
+        look(observed_at=now + 6)
+        self.assertEqual(read(), ('known', 1))
+        look(incidents=[], observed_at=now + 7)
+        self.receiver.notify_views()
+        self.assertEqual(woken, [1], 'one that was read between two notifications ends')
+        # One that was old when it was read, and the next look says the same as before it.
+        self.receiver.notify_views()
+        self.assertEqual(woken, [1])
+        look(observed_at=now - 3600)
+        self.assertEqual(read(), ('unknown', 0))
+        look(observed_at=now)
+        self.receiver.notify_views()
+        self.assertEqual((woken, read()), ([1, 1], ('known', 0)))
+        for _ in range(3):
+            self.receiver.notify_views()
+        self.assertEqual(woken, [1, 1], 'nothing changed')
+
     def test_what_the_person_saw_counts_at_once_and_in_a_look_that_began_before(self):
         self.publish(self.projection)
         self.receiver.tick()
-        count = lambda: len(self.receiver.snapshot()['person']['alerts'])
+        count = lambda: len(self.receiver.for_person()['alerts'])
+        woken = []
+        self.addCleanup(self.receiver.subscribe_person(lambda: woken.append(1)))
         self.assertEqual(count(), 1)
         whole = self.receiver.client.collection
         def before(route, *args, **fields):
             result = whole(route, *args, **fields)
             if route == '/v1/incidents' and fields.get('processing_state') == 'open':
                 self.receiver.acknowledge('fixture', 'credit-1', 'seen-1')
-                self.assertEqual(count(), 0)
+                self.assertEqual((count(), woken), (0, [1]))
             return result
         with patch.object(self.receiver.client, 'collection', before):
             self.receiver.tick()
@@ -607,12 +673,12 @@ class Receiving(unittest.TestCase):
         row = next(r for r in self.receiver.view['incidents'] if r['projection']['incident_id'] == 'credit-2')
         later = {**row, 'acknowledgments': [], 'projection': {**row['projection'], 'revision': 3}}
         self.receiver.publish({**self.receiver.view, 'incidents': [later], 'observed_at': time.time()})
-        self.assertEqual((len(self.receiver.snapshot()['person']['alerts']), self.receiver.accepted), (1, {}))
+        self.assertEqual((len(self.receiver.for_person()['alerts']), self.receiver.accepted), (1, {}))
 
     def test_only_a_look_that_began_after_what_was_acknowledged_can_say_else(self):
         """What happens while the service takes an acknowledgment, in each order in which the two can end."""
         call, client = self.receiver.client.call, self.receiver.client
-        count = lambda: (len(self.receiver.snapshot()['person']['alerts']), attention_projection(self.receiver.snapshot())['count'])
+        count = lambda: (len(self.receiver.for_person()['alerts']), attention_projection(self.receiver.snapshot())['count'])
         def news(revision):
             self.publish({**self.projection, 'revision': revision, 'summary': f'Now {revision}.'})
         self.publish(self.projection)
@@ -678,25 +744,33 @@ class Receiving(unittest.TestCase):
     def test_one_reading_looks_at_the_clock_once(self):
         self.publish(self.projection)
         self.receiver.tick()
+        woken = []
+        self.addCleanup(self.receiver.subscribe_person(lambda: woken.append(1)))
         limit = self.receiver.view['observed_at'] + max(30, self.receiver.interval * 2)
-        self.assertAlmostEqual(self.receiver.snapshot()['person']['valid_for'], limit - time.time(), delta=5)
+        self.assertAlmostEqual(self.receiver.for_person()['valid_for'], limit - time.time(), delta=5)
         for clock in ([limit - 5e-3, limit + 1e-5, limit + 2e-5], [limit + 1e-5, limit - 5e-3], [limit - 1e-5, limit - 5e-3]):
             left = iter(clock)
             with patch('dashboard.alerts.time.time', lambda: next(left)):
-                shown = self.receiver.snapshot()
-            value, count = shown['person'], len(shown['person']['alerts'])
+                value = self.receiver.for_person()
+            count = len(value['alerts'])
             self.assertEqual((value['state'], value['valid_for'] is None), (('known', False) if count else ('unknown', True)))
             self.assertNotEqual(value['valid_for'], 0, 'what does not hold is not known')
+            left = iter(clock)
+            with patch('dashboard.alerts.time.time', lambda: next(left)):
+                shown = self.receiver.snapshot()
             self.assertEqual((shown['person']['state'], shown['state'], attention_projection(shown)['level']),
                              ('known', 'available', 'error') if count else ('unknown', 'stale', 'unknown'))
+        # It was read as not known: the next look wakes, though it says the same as the one before.
+        self.receiver.tick()
+        self.assertEqual(woken, [1])
 
-    def test_telegram_and_the_web_tell_the_same_of_one_look_also_a_late_one(self):
+    def test_telegram_and_the_app_tell_the_same_of_one_look_also_a_late_one(self):
         self.receiver.grace, self.receiver.channel_grace = 180, 600
         clock = time.time
         for turn in (1, 2):  # In whatever order they came, and at once, the first time that it looks.
             reports, messaging = f'heartbeat-reports-{turn}', f'heartbeat-messaging-{turn}'
             names = {self.receiver.person_id({'producer_id': 'fixture', 'incident_id': n}): n for n in (reports, messaging)}
-            shown = lambda: {names[a['id']] for a in self.receiver.snapshot()['person']['alerts'] if a['id'] in names}
+            shown = lambda: {names[a['id']] for a in self.receiver.for_person()['alerts'] if a['id'] in names}
             severe = {'severity': 'critical'}
             for name in (reports, messaging)[::1 if turn == 1 else -1]:
                 self.publish(self.lane_incident(name, **(severe if name == messaging else {})))

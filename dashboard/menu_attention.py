@@ -13,7 +13,7 @@ SYMBOLS = {'clear':'', 'info':'🔵', 'warning':'🟠', 'error':'🔴', 'unknown
 
 
 def attention(view):
-    """Of what concerns the person, which the receiver marked (`person_alert`): what the daimon handles
+    """Of what concerns the person, which the receiver marked (`for_person`): what the daimon handles
     has no symbol and no count here."""
     ranks = {'info': 1, 'warning': 2, 'error': 3, 'critical': 3}
     pending = [row['projection'] for row in view.get('incidents', []) if row.get('person_alert')]

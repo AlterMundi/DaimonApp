@@ -363,6 +363,9 @@ class Receiver:
         self.tick_lock = threading.Lock()
         self.thread = None
         self.listeners = set()
+        self.person_listeners = set()  # Devices: only what concerns the person, and only when it changed.
+        self.person_told = None
+        self.person_read = set()  # What devices were answered since the last time they were woken.
         self.accepted = {}  # Acknowledged here: (when, receipt), until a look at the service that began after it.
         self.view = {'state': 'checking', 'observed_at': None, 'incidents': [], 'personal': [], 'observers': [],
                      'observer_state': 'unobserved', 'truncated': False, 'delivery_enabled': self.deliver}
@@ -430,9 +433,23 @@ class Receiver:
                 self.listeners.discard(listener)
         return unsubscribe
 
+    def subscribe_person(self, listener):
+        """As `subscribe`, for a device: it is woken only when what it may have read is not so any more."""
+        with self.lock:
+            self.person_listeners.add(listener)
+        def unsubscribe():
+            with self.lock:
+                self.person_listeners.discard(listener)
+        return unsubscribe
+
     def notify_views(self):
         with self.lock:
+            told = self.mark(self.view, *self.reading(self.view, self.accepted))
             listeners = tuple(self.listeners)
+            # Also what was answered in between: a look that failed after it, or one that was old by then.
+            if self.person_read | {self.person_told} != {told}:
+                listeners += tuple(self.person_listeners)
+            self.person_told, self.person_read = told, set()
         for listener in listeners:
             try:
                 listener()
@@ -635,7 +652,7 @@ class Receiver:
 
     def publish(self, view, began=None):
         """The look at the service and what of it concerns the person, selected once, as one thing. All that
-        tells them reads it: Telegram's sending, the web, the menu and the launcher.
+        tells them reads it: Telegram's sending, the web, the menu, the launcher and the app.
         What was acknowledged here stays so until a look that `began` after it: only that one can say else."""
         view = {**view, 'personal': self.select(view['incidents'], view['observed_at'])}
         began = time.monotonic_ns() if began is None else began
@@ -670,6 +687,16 @@ class Receiver:
                            'acknowledgments': row['acknowledgments']})
         return sorted(chosen, key=lambda row: (row['since'], row['id']))
 
+    def for_person(self, language=None):
+        """What is wrong now that concerns the person, in plain words, as it was last selected. What the
+        daimon handles is not in it, nor how much that is, nor what the person said that they saw. It is
+        `unknown` when the last look is old or failed: nothing is then said to be wrong, nor to be well."""
+        with self.lock:
+            view = self.view
+            reading = self.reading(view, self.accepted)
+            self.person_read.add(self.mark(view, *reading))
+        return self.answer(view, *reading, language)
+
     def reading(self, view, accepted):
         """For how many more seconds this look holds (0: not any more), and what of it the person did not
         say that they saw. One look at the clock for all that is said of one reading."""
@@ -680,10 +707,9 @@ class Receiver:
         known = fresh and view['state'] == 'available'
         return fresh, [row for row in view['personal'] if not self.seen(row, accepted)] if known else []
 
-    def answer(self, view, fresh, told):
-        """A reading in plain words. It decides nothing. What the daimon handles is not in it, nor how much that is.
-        It is `unknown` when the look is old or failed: nothing is then said to be wrong, nor to be well."""
-        notices = self.notices
+    def answer(self, view, fresh, told, language=None):
+        """A reading in words of a language. It decides nothing."""
+        notices = self.notices.in_language(language)
         # An open list that was cut may hold one of the person's: none found is not none.
         known = bool(fresh) and view['state'] == 'available' and not (view['truncated'] and not told)
         return {'schema': 'daimon.gateway-alerts/v1', 'state': 'known' if known else 'unknown',
@@ -691,6 +717,11 @@ class Receiver:
                 'alerts': [{'id': row['id'], 'since': row['since'],
                             'needs_you': notices.owner(row['projection']) == 'human',
                             **notices.told(row['projection'])} for row in told]}
+
+    def mark(self, view, fresh, told):
+        """The same while the person is told the same, in whatever language."""
+        said = self.answer(view, fresh, told)
+        return json.dumps([said['state'], said['alerts']], sort_keys=True)
 
     @staticmethod
     def key_of(projection):
