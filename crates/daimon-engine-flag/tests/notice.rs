@@ -137,6 +137,125 @@ fn the_command_says_where_it_stands() {
     is(&["notice-withdraw", "100:8", "b"], "taken");
 }
 
+/// Another store in the place of one, also in the same file, knows nothing of it:
+/// that it does not have a notice does not say that nobody took it.
+#[test]
+fn a_store_answers_only_for_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("flag.sqlite");
+    let run = |args: &[&str]| -> (Option<i32>, Value) {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_daimon-engine-flag"))
+            .arg(&path)
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            serde_json::from_slice(&out.stdout).unwrap(),
+        )
+    };
+    // Who asks makes none.
+    assert_eq!(run(&["identity"]), (Some(0), Value::Null));
+    assert_eq!(run(&["of", "x", "notice", "100:8", "a", "x"]).0, Some(1));
+    assert!(!path.exists());
+    drop(store(&dir));
+    let first = FlagStore::identity(&path).unwrap().unwrap();
+    assert_eq!(run(&["identity"]), (Some(0), json!(first)));
+    let commands = ["notice", "notice-state", "notice-withdraw", "bot-write"];
+    let asks = |of: &str, command: &str| {
+        let args: &[&str] = match command {
+            "notice" => &["of", of, command, "100:8", "a", "x"],
+            "bot-write" => &["of", of, command, "telegram"],
+            _ => &["of", of, command, "100:8", "a"],
+        };
+        run(args)
+    };
+    let another = (Some(0), json!({"state": "another_store"}));
+    for command in commands {
+        assert_eq!(asks("another", command), another, "{command}");
+    }
+    assert_eq!(asks(&first, "notice").1["state"], "written");
+    // It is the same one when it is opened again, and when it is moved.
+    drop(store(&dir));
+    let away = dir.path().join("away");
+    std::fs::rename(&path, &away).unwrap();
+    assert_eq!(FlagStore::identity(&away).unwrap(), Some(first.clone()));
+    // Another one in the same place, and one that is opened already.
+    let mut open = FlagStore::of(&away, &first).unwrap();
+    drop(store(&dir));
+    for command in commands {
+        assert_eq!(asks(&first, command), another, "{command}");
+    }
+    assert_eq!(
+        store(&dir).notice_stands(&key(), "a").unwrap(),
+        Stands::None
+    );
+    let other = rusqlite::Connection::open(&away).unwrap();
+    other
+        .execute(
+            "UPDATE meta SET value = 'another' WHERE key = 'identity'",
+            [],
+        )
+        .unwrap();
+    assert!(open.notice_stands(&key(), "a").is_err());
+    assert!(open.withdraw_notice(&key(), "a", 3).is_err());
+    assert!(open.journal_notice(&key(), "b", "x", 3).is_err());
+    // One that no release gave an identity to is of nobody.
+    other
+        .execute("DELETE FROM meta WHERE key = 'identity'", [])
+        .unwrap();
+    assert!(FlagStore::of(&away, &first).is_err());
+    assert_eq!(FlagStore::identity(&away).unwrap(), None);
+}
+
+/// A store that goes away and comes back, as a disk or a folder does: who asks
+/// which one it is hears of that one or of none, never of one made meanwhile.
+#[test]
+fn a_store_that_goes_away_comes_back_as_the_same_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, away) = (dir.path().join("flag.sqlite"), dir.path().join("away"));
+    drop(store(&dir));
+    let first = FlagStore::identity(&path).unwrap().unwrap();
+    let notice = || {
+        let mut that = FlagStore::of(&path, &first).map_err(|e| e.to_string())?;
+        that.journal_notice(&key(), "a", "x", 3)
+    };
+    assert_eq!(notice().unwrap(), Stands::Written);
+    let end = std::sync::atomic::AtomicBool::new(false);
+    let (mut there, mut none) = (0, 0);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !end.load(std::sync::atomic::Ordering::Relaxed) {
+                std::fs::rename(&path, &away).unwrap();
+                std::fs::rename(&away, &path).unwrap();
+            }
+        });
+        let began = std::time::Instant::now();
+        while began.elapsed() < std::time::Duration::from_secs(20) && (there < 500 || none < 500) {
+            match FlagStore::identity(&path) {
+                Ok(Some(is)) => {
+                    assert_eq!(is, first);
+                    there += 1;
+                }
+                Ok(None) => none += 1,
+                // it came back before it was known that it was not there
+                Err(_) => {}
+            }
+        }
+        end.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+    assert!(there > 0 && none > 0, "{there} {none}");
+    std::fs::rename(&path, &away).unwrap();
+    assert_eq!(FlagStore::identity(&path).unwrap(), None);
+    assert!(notice().is_err() && !path.exists());
+    std::fs::rename(&away, &path).unwrap();
+    // it has the one that it was given, and no other
+    assert_eq!(FlagStore::identity(&path).unwrap(), Some(first.clone()));
+    assert_eq!(notice().unwrap(), Stands::Written);
+    let taken = take(&mut store(&dir));
+    assert_eq!(taken.iter().map(|e| &e.dedup).collect::<Vec<_>>(), ["a"]);
+}
+
 /// An earlier release would begin a turn with one: it finds none, of before nor
 /// of meanwhile. Who wrote it may take it back all the same, and what nobody took
 /// back is told once by the one that knows it.

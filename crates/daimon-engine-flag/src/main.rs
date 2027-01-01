@@ -11,6 +11,8 @@
 //! daimon-engine-flag STORE new-topics
 //! daimon-engine-flag STORE bot-write BOT
 //! daimon-engine-flag STORE bot-limited BOT SECONDS
+//! daimon-engine-flag STORE identity
+//! daimon-engine-flag STORE of IDENTITY COMMAND ...
 //! daimon-engine-flag acceptance
 //! daimon-engine-flag acceptance KEY REPORT
 //! daimon-engine-flag STORE birth KEY REPORT
@@ -86,6 +88,10 @@
 //! how it went there, `pending`, `delivered`, `dropped`, `in_doubt`, and `taken`
 //! while that is not known. `notice-withdraw` takes back one that is `written`:
 //! only after it says `withdrawn` may it be told in another way.
+//!
+//! `identity` says which store this is, or `null`. With `of IDENTITY` a command is
+//! for that store alone: with another one in its place it does nothing and says
+//! `another_store`. Where there is none it makes none and fails.
 //!
 //! `heard` gives it, by the same door, what a microphone heard that calls the
 //! daimon ([`daimon_engine_flag::heard`]): it is shown in the conversation as a
@@ -497,6 +503,18 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
     }
 }
 
+/// A command for one store and no other.
+fn only(path: &Path, args: &[String]) -> Result<Value, String> {
+    let [identity, command_of @ ..] = args else {
+        return Err("of IDENTITY COMMAND".into());
+    };
+    match FlagStore::of(path, identity) {
+        Err(FlagError::AnotherStore) => Ok(json!({"state": "another_store"})),
+        Err(e) => Err(e.to_string()),
+        Ok(mut store) => command(&mut store, command_of),
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(path) = args.first() else {
@@ -509,6 +527,10 @@ fn main() {
         // Whether they open by themselves here, as `/v1/health` says it. A
         // report asks it of the live store, before its release is installed.
         value(FlagStore::read_only(Path::new(path)).and_then(|s| s.new_topics(now())))
+    } else if args.get(1).is_some_and(|a| a == "identity") {
+        value(FlagStore::identity(Path::new(path)))
+    } else if args.get(1).is_some_and(|a| a == "of") {
+        only(Path::new(path), &args[2..])
     } else {
         FlagStore::open(Path::new(path))
             .map_err(|e| e.to_string())

@@ -95,7 +95,10 @@ impl FlagStore {
 
     /// Where it stands.
     pub fn notice_stands(&self, key: &ConversationKey, dedup: &str) -> Result<Stands, FlagError> {
-        Ok(there(&self.conn, key, dedup)?.0)
+        // One reading: which store it is, and what it has.
+        let tx = self.conn.unchecked_transaction()?;
+        self.is_that()?;
+        Ok(there(&tx, key, dedup)?.0)
     }
 
     /// Takes it back, if nobody took it. Where it stands then: only when that is

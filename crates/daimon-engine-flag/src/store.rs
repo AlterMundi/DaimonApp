@@ -111,7 +111,12 @@ fn any_handover(conn: &Connection) -> Result<bool, FlagError> {
 /// The flag store.
 pub struct FlagStore {
     pub(crate) conn: Connection,
+    /// Which one who opened it asked for, where they said it ([`FlagStore::of`]).
+    of: Option<String>,
 }
+
+/// What `meta` calls which store this is: random, and made with it.
+const IDENTITY: &str = "identity";
 
 pub(crate) fn u(v: i64) -> u64 {
     u64::try_from(v).unwrap_or(0)
@@ -267,6 +272,11 @@ pub(crate) fn kept_in(conn: &Connection, key: &str) -> Result<Option<Value>, Fla
 /// Whether the old engine is switched off here ([`FlagStore::old_engine_off`]).
 pub(crate) fn off_in(conn: &Connection) -> Result<bool, FlagError> {
     Ok(kept_in(conn, "old_engine_off")? == Some(Value::Bool(true)))
+}
+
+fn identity_in(conn: &Connection) -> Result<Option<String>, FlagError> {
+    let sql = "SELECT value FROM meta WHERE key = ?1";
+    Ok(conn.query_row(sql, [IDENTITY], |r| r.get(0)).optional()?)
 }
 
 /// [`FlagStore::opener_works`], also within a write.
@@ -894,7 +904,53 @@ impl FlagStore {
         }
         let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         conn.busy_timeout(Duration::from_secs(10))?;
-        Ok(Self { conn })
+        Ok(Self { conn, of: None })
+    }
+
+    /// The store of this identity, for who knows something of that one and of no
+    /// other. A path, or a file, does not say which it is: another one may be in
+    /// its place, and what it does not have says nothing of the one that was
+    /// there. It is looked at in each transaction. None is made here, nor is the
+    /// schema of the one that is there.
+    ///
+    /// # Errors
+    /// [`FlagError::AnotherStore`], also where it has no identity; or none is there.
+    pub fn of(path: &Path, identity: &str) -> Result<Self, FlagError> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.busy_timeout(Duration::from_secs(10))?;
+        let of = Some(identity.to_owned());
+        let store = Self { conn, of };
+        store.is_that()?;
+        Ok(store)
+    }
+
+    /// Which store this is. None: one that no release that gives it opened yet, or
+    /// there is none. A copy of a store is the same one, as it was then.
+    pub fn identity(path: &Path) -> Result<Option<String>, FlagError> {
+        // The file is opened once and as it is. To look first whether it is there says
+        // nothing of when it is opened, and a store made meanwhile would be another one.
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+        let conn = match Connection::open_with_flags(path, flags) {
+            Ok(conn) => conn,
+            Err(e) => {
+                let why = std::fs::metadata(path).err().map(|e| e.kind());
+                let none = why == Some(std::io::ErrorKind::NotFound);
+                return if none { Ok(None) } else { Err(e.into()) };
+            }
+        };
+        conn.busy_timeout(Duration::from_secs(10))?;
+        identity_in(&conn)
+    }
+
+    pub(crate) fn is_that(&self) -> Result<(), FlagError> {
+        match &self.of {
+            Some(of) if identity_in(&self.conn)?.as_ref() != Some(of) => {
+                Err(FlagError::AnotherStore)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// An in-memory store for tests.
@@ -956,14 +1012,21 @@ impl FlagStore {
              ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE meta.value <> excluded.value",
             params![SCHEMA_VERSION],
         )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO meta(key, value) VALUES(?1, lower(hex(randomblob(16))))",
+            [IDENTITY],
+        )?;
         tx.commit()?;
-        Ok(Self { conn })
+        Ok(Self { conn, of: None })
     }
 
     pub(crate) fn tx(&mut self) -> Result<Transaction<'_>, FlagError> {
-        Ok(self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?)
+        let Self { conn, of } = self;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if of.is_some() && identity_in(&tx)? != *of {
+            return Err(FlagError::AnotherStore);
+        }
+        Ok(tx)
     }
 
     // ---- conversations of the new engine (#1778) -------------------------

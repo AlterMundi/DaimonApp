@@ -223,6 +223,9 @@ pub enum FlagError {
     /// The store failed.
     #[error("flag store")]
     Store(#[from] rusqlite::Error),
+    /// Who asks knows of another store than the one that is there.
+    #[error("another flag store is there")]
+    AnotherStore,
     /// A record could not be encoded or decoded.
     #[error("encoding")]
     Encoding(#[from] serde_json::Error),
