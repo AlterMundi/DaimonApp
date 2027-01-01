@@ -22,7 +22,7 @@ pub(super) fn topic(args: &Args) -> Result<(i64, i64)> {
 
 pub(super) fn config(args: &Args) -> Result<crate::config::Config> {
     let path = args.options.get("config").context(USAGE)?;
-    Ok(toml::from_str(&std::fs::read_to_string(path)?)?)
+    crate::config::Config::read(path.as_ref())
 }
 
 /// `{gateway: its whole row | null, native: {harness, session} | null,

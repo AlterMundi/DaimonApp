@@ -378,8 +378,10 @@ impl Config {
         Self::load_with_role(path, true, false)
     }
 
-    fn load_with_role(path: PathBuf, dedicated_gateway: bool, prepare: bool) -> Result<Self> {
-        let raw = fs::read_to_string(&path)
+    /// The settings of an installed file as they are, without checking or
+    /// preparing anything of the host: those that are retired taken out.
+    pub(crate) fn read(path: &Path) -> Result<Self> {
+        let raw = fs::read_to_string(path)
             .with_context(|| format!("failed to read config {}", path.display()))?;
         let parsed = || format!("failed to parse config {}", path.display());
         let (table, had) = without_retired(raw.parse().with_context(parsed)?, RETIRED);
@@ -390,11 +392,15 @@ impl Config {
             });
         }
         // Read from the text where nothing was taken out: an error names its line.
-        let mut config: Config = match had.is_empty() {
+        match had.is_empty() {
             true => toml::from_str(&raw),
             false => table.try_into(),
         }
-        .with_context(parsed)?;
+        .with_context(parsed)
+    }
+
+    fn load_with_role(path: PathBuf, dedicated_gateway: bool, prepare: bool) -> Result<Self> {
+        let mut config = Self::read(&path)?;
         if dedicated_gateway {
             let telegram = &config.telegram;
             anyhow::ensure!(
@@ -1001,6 +1007,8 @@ mod tests {
         fs::write(&path, &text).unwrap();
         let config = Config::load_gateway_preflight(path.clone()).unwrap();
         assert_eq!(config.interaction.unwrap().human_id, 100);
+        // Whoever only reads it, as what moves a topic does.
+        assert!(Config::read(&path).is_ok());
         // The release before reads this same file.
         assert_eq!(fs::read_to_string(&path).unwrap(), text);
         // Only what the list names: a name that was never a setting is still refused.
