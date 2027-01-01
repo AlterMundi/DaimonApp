@@ -79,11 +79,10 @@ import sys
 import time
 import tomllib
 import traceback
-import urllib.error
-import urllib.request
 import uuid
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import bot_message  # noqa: E402
 import move_topic  # noqa: E402
 import releases  # noqa: E402
 import sweep  # noqa: E402
@@ -567,25 +566,7 @@ class Host:
         relay = self.relay or relay_of(f't{key.split(":")[1]}', entry)
         arg = lambda name, other=None: (m := re.search(rf'--{name} (\S+)', relay)) and m[1] or other  # noqa: E731
         token = pathlib.Path(arg('token-file').replace('%h', str(HOME))).read_text().strip()
-        bot, (chat, thread) = self.entry.get('telegram_bot', 'telegram'), map(int, key.split(':'))
-        # The writes of the bot are counted together, and a limit of Telegram holds every entry.
-        if until := self.flagged('bot-write', bot):
-            return None, max(1, until / 1000 - time.time())
-        ask = urllib.request.Request(f'{arg("api", "https://api.telegram.org")}/bot{token}/sendMessage', method='POST',
-                                     data=json.dumps({'chat_id': chat, 'message_thread_id': thread, 'text': text}).encode(),
-                                     headers={'Content-Type': 'application/json'})
-        leaves()
-        sent, code, body = releases.send(ask)
-        if code == 429:
-            try:
-                seconds = max(1, int(json.loads(body)['parameters']['retry_after']))
-            except (ValueError, KeyError, TypeError):
-                seconds = 60
-            self.flagged('bot-limited', bot, seconds)
-            return None, seconds
-        if sent is not False:
-            return 'said' if sent else 'unknown', None
-        return (None, 60) if code is None else ('gone' if code == 400 and b'thread not found' in body else None, None)
+        return bot_message.say(arg('api', 'https://api.telegram.org'), token, key, text, self.flagged, self.entry.get('telegram_bot', 'telegram'), leaves)
 
     # ---- one Topic -----------------------------------------------------
 

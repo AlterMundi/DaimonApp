@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from alerts.client import AlertsUnavailable, Client
 from alerts.receiver import Receiver
-from alerts.sender import Sender
+from alerts import sender
 from dashboard.alerts_told import Told
 from alerts.contract import validate
 from alerts.notice import LEXICON_PATH, Notices, load as load_notices
@@ -50,9 +50,10 @@ class NoticeSender:
     def __init__(self):
         self.calls = []
         self.outcome = {'outcome': 'delivered', 'message_ref': 'message-17', 'destination_ref': 'human-100'}
-    def verify(self): pass
     def assert_binding(self): pass
-    def send(self, projection):
+    def settled(self): return []
+    def forget(self, db, name): pass
+    def send(self, name, projection, card=None):
         self.calls.append(projection)
         return dict(self.outcome)
 
@@ -350,6 +351,7 @@ class Receiving(unittest.TestCase):
         journal.bind_bot(private_token(token).hex())
         grants = root / 'grants'
         config = {**self.config, 'bot_username': 'FixtureBot', 'receiver_config': str(old_profile),
+                  'alerts': {**self.config['alerts'], 'core': {'flag_store': '/fictional', 'conversation': '100:7'}},
                   'state_dir': str(root / 'sessions'), 'traffic': {'enabled': True, 'meter_config': str(meter)},
                   'companion': {'enabled': True, 'grants_dir': str(grants)}}
         legacy = Provider(config)
@@ -379,40 +381,6 @@ class Receiving(unittest.TestCase):
         with new_alerts.database() as db:
             self.assertEqual(tuple(db.execute("SELECT request_id,state FROM attempts WHERE delivery_id='held'").fetchone()),
                              ('request-held','sending'))
-        self.assertIsNone(new_alerts.sender.call('getMe', {}))
-        self.assertEqual(new_alerts.sender.send(self.projection), {'outcome':'failed'})
-        new_alerts.sender.next_send = 0
-        from unittest.mock import patch
-        online = True
-        sends = []
-
-        def owner_request(path, *, envelope):
-            self.assertEqual(path, str(socket_path))
-            if not online:
-                raise FileNotFoundError('Adapter is stopped')
-            request = envelope['sessions_telegram']
-            fingerprint = candidate.telegram_split['credential_fingerprint']
-            if request['operation'] == 'status':
-                return {'id':123, 'username':'FixtureBot', 'credential_fingerprint':fingerprint}
-            self.assertEqual(request['operation'], 'alert')
-            self.assertEqual(request['credential_fingerprint'], fingerprint)
-            sends.append(request)
-            return {'ok':True, 'result':{'message_id':17, 'chat':{'id':100}}}
-
-        with patch('alerts.sender.control', side_effect=owner_request):
-            new_alerts.sender.verify()
-            online = False
-            new_alerts.tick()
-            self.assertEqual(self.incident()['deliveries'][0]['state'], 'pending')
-            self.assertEqual(sends, [])
-            online = True
-            new_alerts.tick()
-            new_alerts.tick()
-            self.assertEqual(self.incident()['deliveries'][0]['state'], 'delivered')
-            self.assertEqual(len(sends), 1)
-        with patch('alerts.sender.control', side_effect=ConnectionResetError('Lost response')):
-            new_alerts.sender.next_send = 0
-            self.assertEqual(new_alerts.sender.send(self.projection), {'outcome':'uncertain'})
         new_traffic = Meter(new_config, candidate, health=lambda:{'ok':True,'dropped_records':0})
         self.assertEqual(traffic.state['binding'], new_traffic.state['binding'])
         new_app = create_app(new_config, candidate)
@@ -434,15 +402,45 @@ class Receiving(unittest.TestCase):
         self.receiver.tick()
         self.assertEqual(self.receiver.snapshot()['error'], 'credential_binding_changed')
 
-    def test_real_bot_http_binding_plain_text_and_malformed_receipts(self):
-        calls = []
-        reply = {'ok': True, 'result': {'id': 123, 'username': 'TestBot'}}
+    def core(self, **last_resort):
+        """A receiver that tells by the core: its `daimon-engine-flag` is a file that says what each one answers."""
+        self.answers = self.root / 'answers.json'
+        self.answers.write_text(json.dumps({'notice': {'state': 'written'}, 'notice-withdraw': {'state': 'withdrawn'},
+                                            'bot-write': None, 'bot-limited': None}))
+        flag = self.root / 'flag'
+        flag.write_text(f'''#!/usr/bin/python3
+import json, sys
+with open({str(self.root / 'asked')!r}, 'a') as asked: asked.write(json.dumps(sys.argv[1:]) + chr(10))
+said = json.load(open({str(self.answers)!r}))[sys.argv[2]]
+sys.exit(1) if said == 'down' else print(json.dumps(said))
+''')
+        flag.chmod(0o700)
+        self.config['alerts']['core'] = {'flag_store': '/fictional/flag.sqlite', 'conversation': '100:7',
+                                         **({'last_resort': last_resort} if last_resort else {})}
+        patched = patch('alerts.sender.FLAG', flag)
+        patched.start()
+        self.addCleanup(patched.stop)
+        self.sender, self.config['state_dir'] = None, str(self.root / 'by-the-core')
+        return self.make_receiver()
+
+    def says(self, **answers):
+        self.answers.write_text(json.dumps({**json.loads(self.answers.read_text()), **{k.replace('_', '-'): v for k, v in answers.items()}}))
+
+    def asked(self, command):
+        rows = [json.loads(line) for line in (self.root / 'asked').read_text().splitlines()]
+        return [row[2:] for row in rows if row[1] == command]
+
+    def bot(self, *replies):
+        """A Telegram that answers these in order: (code, body), or None, which breaks the answer."""
+        calls, replies = [], list(replies)
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_POST(handler):
-                calls.append((handler.path.rsplit('/', 1)[-1], json.loads(handler.rfile.read(int(handler.headers['Content-Length'])))))
-                raw = json.dumps(reply).encode()
-                handler.send_response(200)
-                handler.send_header('Content-Type', 'application/json')
+                calls.append(json.loads(handler.rfile.read(int(handler.headers['Content-Length']))))
+                reply = replies.pop(0)
+                if reply is None:
+                    return handler.connection.close()
+                raw = json.dumps(reply[1]).encode()
+                handler.send_response(reply[0])
                 handler.send_header('Content-Length', str(len(raw)))
                 handler.end_headers()
                 handler.wfile.write(raw)
@@ -451,35 +449,128 @@ class Receiving(unittest.TestCase):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
-        self.provider.receiver = {'telegram': {'bot_token_file': str(self.token),
-            'api_base': f'http://127.0.0.1:{server.server_port}'}}
-        config = {**self.config, 'bot_username': 'TestBot'}
-        sender = Sender(self.provider, config)
-        sender.verify()
-        reply = {'ok': True, 'result': {'chat': {'id': 100}, 'message_id': 17}}
-        self.assertEqual(sender.send(self.projection)['outcome'], 'delivered')
-        self.assertEqual(calls[-1][1]['chat_id'], 100)
-        # The human reads a plain notice; producer text and identifiers stay diagnostic.
+        return calls, {'token_file': str(self.token), 'api_base': f'http://127.0.0.1:{server.server_port}'}
+
+    def state(self, receiver):
+        [local] = receiver.snapshot()['local_deliveries']
+        return self.incident()['deliveries'][0]['state'], local['told']
+
+    def older(self, receiver, seconds):
+        with receiver.database() as db:
+            db.execute('UPDATE given SET at=at-?, again=max(0, again-?)', (seconds, seconds))
+
+    def test_the_core_tells_it_once_and_how_it_went_is_read_later(self):
+        receiver = self.core()
+        receiver.tick()
+        self.assertEqual(self.state(receiver), ('uncertain', 'not_known'))
+        [[key, name, text]] = self.asked('notice')
+        self.assertEqual(key, '100:7')
         for diagnostic in (self.projection['summary'], self.projection['action'], 'fixture', 'payment_required'):
-            self.assertNotIn(diagnostic, calls[-1][1]['text'])
-        self.assertNotIn('parse_mode', calls[-1][1])
-        self.assertNotIn('message_thread_id', calls[-1][1])
-        reply = {'ok': True, 'result': {'chat': 'malformed', 'message_id': 17}}
-        sender.next_send = 0
-        self.assertEqual(sender.send(self.projection)['outcome'], 'uncertain')
-        reply = {'ok': False, 'error_code': 400, 'description': self.token.read_text()}
-        sender.next_send = 0
-        self.assertEqual(sender.send(self.projection), {'outcome': 'failed'})
-        reply = []
-        with self.assertRaises(AlertsUnavailable): Sender(self.provider, config).verify()
-        # Permission can be revoked during the cadence wait; no external send.
-        count = len(calls)
-        sender.next_send = time.monotonic() + .1
-        timer = threading.Timer(.02, lambda: setattr(self.provider, 'allowed', False))
-        timer.start()
-        with self.assertRaises(AlertsUnavailable): sender.send(self.projection)
-        timer.join()
-        self.assertEqual(len(calls), count)
+            self.assertNotIn(diagnostic, text)
+        # With no bot to tell it by it stays written, for when the entry is back: also after a restart, and with no answer.
+        receiver = self.make_receiver()
+        self.older(receiver, sender.WAIT)
+        for answer in ({'state': 'written'}, 'down', {'state': 'taken'}, {'state': 'pending'}):
+            self.says(notice=answer)
+            receiver.tick()
+            self.assertEqual(self.state(receiver), ('uncertain', 'not_known'), answer)
+        self.assertEqual(self.asked('notice-withdraw'), [])
+        self.says(notice={'state': 'delivered'})
+        receiver.tick()
+        self.assertEqual(self.state(receiver), ('delivered', 'core'))
+        count = len(self.asked('notice'))
+        self.assertEqual({tuple(row) for row in self.asked('notice')}, {(key, name, text)})
+        receiver.tick()
+        self.assertEqual(len(self.asked('notice')), count)
+
+    def test_what_the_entry_does_not_take_is_taken_back_and_then_told_by_the_bot(self):
+        calls, bot = self.bot((200, {'ok': True}))
+        receiver = self.core(**bot)
+        receiver.tick()
+        self.older(receiver, sender.WAIT - 30)
+        receiver.tick()
+        self.assertEqual((calls, self.asked('notice-withdraw')), ([], []))
+        self.older(receiver, 30)
+        # Also with the service of the alerts down: its receipt goes when it is back.
+        call, self.client.call = self.client.call, lambda *_: (_ for _ in ()).throw(AlertsUnavailable('service_unavailable'))
+        receiver.tick()
+        self.client.call = call
+        [sent] = calls
+        self.assertEqual((sent['chat_id'], sent['message_thread_id']), (100, 7))
+        self.assertTrue(sent['text'].endswith(receiver.notices.last_resort()))
+        for _ in range(2):
+            receiver.tick()
+        self.assertEqual((self.state(receiver), len(calls)), (('delivered', 'last_resort'), 1))
+
+    def test_what_the_entry_took_is_never_told_by_the_bot(self):
+        calls, bot = self.bot()
+        receiver = self.core(**bot)
+        receiver.tick()
+        self.older(receiver, sender.WAIT)
+        # It takes it between the look and the taking back; and then it ends, and nobody knows.
+        self.says(notice_withdraw={'state': 'taken'})
+        receiver.tick()
+        self.says(notice='down')
+        receiver.tick()
+        self.assertEqual((self.state(receiver), calls), (('uncertain', 'not_known'), []))
+        self.older(receiver, sender.ASKED)
+        receiver.tick()
+        self.assertEqual((self.state(receiver), calls), (('uncertain', 'not_known'), []))
+        with receiver.database() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM given').fetchone()[0], 0)
+
+    def asked_more(self, ended, *replies):
+        """The bot answers each time as in `replies`; asked no more than that, it ended so."""
+        calls, bot = self.bot(*replies)
+        receiver = self.core(**bot)
+        receiver.tick()
+        self.older(receiver, sender.WAIT)
+        for _ in range(2):
+            receiver.tick()
+        self.assertEqual(len(calls), 1)
+        receiver = self.make_receiver()
+        self.older(receiver, 60)
+        for _ in range(2):
+            receiver.tick()
+        self.assertEqual((len(calls), self.state(receiver)), (len(replies), ended))
+
+    LIMIT = 429, {'ok': False, 'parameters': {'retry_after': 40}}
+
+    def test_the_bot_is_asked_once_more_after_the_time_that_telegram_says(self):
+        self.asked_more(('delivered', 'last_resort'), self.LIMIT, (200, {}))
+
+    def test_the_bot_is_asked_no_third_time(self):
+        self.asked_more(('failed', 'not_told'), self.LIMIT, self.LIMIT)
+
+    def test_what_may_have_arrived_by_the_bot_is_not_sent_again(self):
+        self.asked_more(('uncertain', 'not_known'), None)
+
+    def test_what_telegram_refuses_was_not_told(self):
+        self.asked_more(('failed', 'not_told'), (400, {}))
+
+    def test_one_that_was_cut_as_it_was_sent_is_not_sent_again(self):
+        calls, bot = self.bot()
+        receiver = self.core(**bot)
+        receiver.tick()
+        self.older(receiver, sender.WAIT)
+        with patch('scripts.topic.bot_message.send', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            receiver.tick()
+        receiver = self.make_receiver()
+        receiver.tick()
+        self.assertEqual((self.state(receiver), calls), (('uncertain', 'not_known'), []))
+
+    def test_a_bot_that_may_not_write_now_is_asked_later_and_that_is_no_try(self):
+        calls, bot = self.bot((200, {}))
+        receiver = self.core(**bot)
+        receiver.tick()
+        self.older(receiver, sender.WAIT)
+        self.says(bot_write=(time.time() + 50) * 1000)
+        receiver.tick()
+        self.assertEqual(calls, [])
+        self.older(receiver, 60)
+        self.says(bot_write=None)
+        receiver.tick()
+        self.assertEqual((self.state(receiver), len(calls)), (('delivered', 'last_resort'), 1))
 
     def attention_incident(self, incident_id, **changes):
         return {**self.projection, 'producer_id': 'fixture', 'incident_id': incident_id, 'operation_id': 'attention',
@@ -1374,7 +1465,7 @@ class Receiving(unittest.TestCase):
         self.assertEqual(delivery['state'], self.held)
         report = json.loads(self.receiver.daimon_report_path.read_text())
         self.assertEqual(self.receiver.daimon_report_path.stat().st_mode & 0o077, 0)
-        self.assertEqual(report['schema'], 'telecodex.daimon-alert-report/v1')
+        self.assertEqual(report['schema'], 'telecodex.daimon-alert-report/v2')
         [item] = report['incidents']  # The human-actionable credit incident is not the daimon's.
         self.assertEqual((item['incident_id'], item['human_notified']), ('attention-3', False))
         self.assertIn('Gateway heartbeat', item['action'])
@@ -1555,7 +1646,6 @@ class Receiving(unittest.TestCase):
         bot_token.chmod(0o600)
         self.provider.receiver = {'telegram': {'bot_token_file': str(bot_token)}}
         config = {**self.config, 'bot_username': 'TestBot'}
-        self.receiver.sender = Sender(self.provider, config)
         self.receiver.deliver = False
         self.receiver.tick()
         client = self.web(config)

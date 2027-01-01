@@ -119,9 +119,10 @@ class NoticeSender:
     token = 'fictional-bot-binding'
     def __init__(self):
         self.calls, self.notices = [], load_notices('es')
-    def verify(self): pass
     def assert_binding(self): pass
-    def send(self, projection, card=None):
+    def settled(self): return []
+    def forget(self, db, name): pass
+    def send(self, name, projection, card=None):
         self.calls.append((projection, card, self.notices.render(projection, card=card)))
         return {'outcome': 'delivered', 'message_ref': 'message-17', 'destination_ref': 'human-100'}
 

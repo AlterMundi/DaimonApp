@@ -48,19 +48,52 @@ In each home, in this order, by its release:
 3. `python3 -I RELEASE/alerts --config FILE --state` says `available`, and one real notice was
    seen delivered or withheld. Only then is the web turned off there.
 
-## Who sends by the bot, and its meter
+## Who tells the person, and the last resort
 
-Everything that goes out by the bot of a being goes through `scripts/bot_traffic.py`, a
-process of its own that writes each request in a journal: the core's relay, the old
-Gateway and the notices of this. `alerts/meter.py` reads that journal, so it sees them all
-wherever it runs; it is what holds a notice while Telegram asks to wait. It does not limit
-any other sender.
+Who decides is this; who talks to the person is the core. `alerts/sender.py` gives each
+notice to the entry of the conversation with `daimon-engine-flag STORE notice`, which says
+it there as any notice of its own, for every client, and begins no turn. How it went is read
+at each look, also after a restart.
 
-The sending to the person from here (`alerts/sender.py`) is a bridge: who decides is this,
-and who talks to the person is to be the core, by the ways it has and with its one rule of
-audience. It ends with the crossing of Telegram to the core (#1787, step 3). **Where
-`telegram_split_binding` is set, the notice goes out through the control socket of the old
-Gateway: it has to have another way before that Gateway is turned off.** Owner: DaimonApp.
+An alert may be that this entry is down, so there is one exception, and it stays:
+
+- **One way for each notice, and which one is a fact of the flag store.** One that the
+  entry did not take in 120 seconds (`WAIT`, the one place) is taken back with
+  `notice-withdraw`, and only when that says `withdrawn` is it told by the bot. What the
+  entry took is never told by the bot, also if the entry ended with it: it is not known
+  until the entry is back, and after a day it stays so.
+- **Once.** What may have arrived is not sent again. Telegram that asks to wait is asked
+  once more after that time.
+- **Its text says so** (`last_resort` in the lexicon).
+- The sending itself is `scripts/topic/bot_message.py`, the one piece of this host for a
+  message by the bot without an entry, and it counts in the same limit of the bot.
+- A being with no bot has none: its notice stays written, and the entry tells it when it
+  is back.
+
+`local_deliveries` of `view.json` has one answer for every reader, `told`: `core`,
+`last_resort`, `not_told` or `not_known`.
+
+```toml
+[alerts.core]
+flag_store = "/home/USER/.local/state/daimon-engine-flag/FLAG.sqlite"
+conversation = "CHAT:THREAD"   # the general one
+
+[alerts.core.last_resort]      # only with Telegram
+token_file = "/home/USER/.config/BEING/bot.token"
+api_base = "http://127.0.0.1:PORT"   # the meter of the bot
+```
+
+Nothing of the old Gateway is asked: its control socket is not used here, and where
+`telegram_split_binding` is set it only says that the journal of deliveries is the same one.
+
+`alerts/meter.py` reads the journal of `scripts/bot_traffic.py`, by which all that goes out
+by the bot goes. It limits no sender. What it holds is written at each look, so a restart
+loses nothing of it.
+
+It ends between one act and the next, never in the middle of a write or of a sending, when
+it is asked to or when another release is `current`. Nothing of the entries finds that for
+it: they are started again by who sets the release. `--state` says the `release` that
+runs and the `current` one.
 
 ## Configure and qualify
 
@@ -79,10 +112,8 @@ wrote, without asking or sending anything:
 python3 -I RELEASE/alerts --config FILE --state
 ```
 
-Set `deliver = true` after grants and destination qualify. Before claiming an
-intent, the adapter checks `getMe` against the configured bot ID/username. Delivery
-goes only to its currently allowed control human's private bot chat; v1 has no
-verified topic/session association, so it never invents one. Credential rotation
+Set `deliver = true` after grants and `[alerts.core]` are there. A notice goes only to
+the conversation that it names, of the control human. Credential rotation
 or receiving-authority changes require requalification; old journal history is
 preserved. No token, private error or endpoint enters frontend data or logs.
 
@@ -96,7 +127,7 @@ also checks the exact scope, adapter and captured projection association.
 
 ## What the human reads
 
-Telegram notices are for the paired human, not operators. Each one is a short
+Notices are for the paired human, not operators. Each one is a short
 plain message in the human's language: what is affected, the consequence for
 them and whether they need to do anything ("No hace falta que hagas nada; me estoy
 ocupando." when the daimon handles it). Producer summaries and actions, incident
@@ -201,7 +232,7 @@ confirmed card the complete plain notice is sent as before.
 ## Daimon report
 
 Each successful observation also writes the owner-only
-`state_dir/alerts/daimon-report.json` (`telecodex.daimon-alert-report/v1`): the
+`state_dir/alerts/daimon-report.json` (`telecodex.daimon-alert-report/v2`): the
 open daimon-handled incidents of this scope with their producer summary, action,
 codes and whether the human was told, bounded to 40 with explicit truncation.
 When they are more, it takes the gravest of every producer, then the second of each, and
@@ -228,25 +259,21 @@ a read-only receiver can carry the daimon's report beside another one that
 delivers to the human. Adding a daimon scope does not change the delivery
 journal binding.
 
-A body whose human chose no Telegram bot can still run this read-only
-receiver: with `deliver = false` and no bot in the receiving configuration it
-has no sender, so it carries only the daimon report and the Sessions view.
-Delivery refuses to start there instead of guessing a bot.
-A web-only application (`application_id`, Telegram disabled) accepts exactly
-this receiver with `alerts.enabled = true`; it still refuses `deliver` or a bot in
-the receiving configuration.
+A body whose human chose no Telegram bot tells them by the core all the same, with no last
+resort. With `deliver = false` it has no sender, so it carries only the daimon report and
+the Sessions view. With `deliver` and no `[alerts.core]` it refuses to start.
+A web-only application (`application_id`, Telegram disabled) accepts exactly the one that
+only reads, with `alerts.enabled = true`.
 
 ## Delivery and uncertainty
 
 The owner-only `state_dir/alerts/delivery.sqlite3` journal binds credentials,
 service, scope, adapter, bot and receiving authority. A local intent and the
-service's atomic uncertain claim precede Telegram. Only a fresh successful claim
-permits sending. Restart, parallel workers, read refresh and lost claim replies
-never permit a second send. Telegram calls are plain text and use the existing
-private-chat cadence; successful replies must identify the expected chat and a
-positive message ID. API acceptance is delivery evidence, not human reading.
+service's atomic uncertain claim precede what is told. Only a fresh successful claim
+permits it. Restart, parallel workers, read refresh and lost claim replies
+never permit a second one. What its surface accepted is delivery evidence, not human reading.
 
-Persist the safe Telegram outcome before returning it to the service. Lost
+Persist the safe outcome before returning it to the service. Lost
 receipt replies are reconciled from that journal, without another send. A crash
 between sending and recording its reply stays uncertain. Preserve those records
 for explicit reconciliation; no automatic replay or paid recovery is provided.

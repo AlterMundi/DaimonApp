@@ -1,6 +1,7 @@
 scripts/topic/start-topic
 scripts/topic/daimon-release
 scripts/topic/releases.py
+scripts/topic/bot_message.py
 scripts/topic/open_topic.py
 scripts/topic/move_topic.py
 scripts/topic/sweep.py

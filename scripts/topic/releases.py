@@ -3,19 +3,15 @@ of its own is STATE/release.json: the last release that opened there (`opened`),
 tried, one that did not open and is not tried again until `current` is set again (`refused`: the one before goes on), when the last starts were
 (`starts`), and that nothing could start and why (`silent`), and what was said of that (`said`). Read by start-topic, daimon-release and the scripts that open a Topic."""
 import contextlib
-import http.client
 import json
 import os
 import pathlib
 import re
 import shutil
-import socket
 import sqlite3
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 
 HOME = pathlib.Path.home()
 STATE = HOME / '.local/state'
@@ -273,34 +269,6 @@ def receipts(store, key):
 def shown(receipt):
     """Whether the Gateway says that the app shows it: True, False once it gave up, None while it is on its way."""
     return receipt and receipt.startswith(('native:', 'notice:'))
-
-
-def not_begun(code, body):
-    """Whether the relay of an entry says that nothing of it was sent (telegram_relay.py). Only its own word for it, as the entry reads it (telegram.rs,
-    `refused`): any other 502 may have arrived."""
-    try:
-        return code == 502 and json.loads(body)['relay'] == 'not_sent'
-    except (ValueError, KeyError, TypeError):
-        return False
-
-
-def send(ask, relay=False):
-    """(whether it was sent, the code of the answer, its text) of one message for a Topic. `None` for the first where the answer was lost or is of one
-    that cannot know: it may have arrived, and nobody sends it again. Only what surely was not sent, or was refused, is `False`. `relay`: it goes by the
-    relay of an entry, and not to Telegram itself, which has no such word."""
-    try:
-        with urllib.request.urlopen(ask, timeout=20):
-            return True, 200, b''
-    except urllib.error.HTTPError as e:
-        try:
-            body = e.read()
-        except (OSError, http.client.HTTPException):
-            body = b''
-        return (None if e.code >= 500 and not (relay and not_begun(e.code, body)) else False), e.code, body
-    except urllib.error.URLError as e:
-        return (False if isinstance(e.reason, (ConnectionRefusedError, socket.gaierror)) else None), None, b''
-    except (OSError, http.client.HTTPException):
-        return None, None, b''
 
 
 def held_until(release, at, tmp=None):

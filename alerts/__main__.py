@@ -40,8 +40,6 @@ def watch(config):
     being = Being(config)
     receiver = Receiver(config, being)
     meter = Meter(config, being) if config.get('traffic', {}).get('enabled') is True else None
-    if meter is not None:
-        receiver.dispatch_ready = meter.notification_ready
     ended = threading.Event()
     for name in (signal.SIGTERM, signal.SIGINT):
         signal.signal(name, lambda *_: ended.set())
@@ -70,7 +68,8 @@ def main():
         if not args.state:
             return watch(config)
         found = looked(config)
-        print(json.dumps({'state': found['state'], 'observed_at': found['observed_at'],
+        serves = HERE.resolve().parent.name
+        print(json.dumps({'state': found['state'], 'release': found.get('release'), 'current': serves, 'observed_at': found['observed_at'],
                           'observer_state': found.get('observer_state'), 'error': found.get('error'),
                           'open_incidents': len(found.get('incidents', ())),
                           'deliveries_behind_since': found.get('deliveries_behind_since')}))

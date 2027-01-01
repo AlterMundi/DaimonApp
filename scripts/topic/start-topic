@@ -34,6 +34,7 @@ import urllib.request
 import uuid
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import bot_message  # noqa: E402
 import releases  # noqa: E402
 
 TRIES = 3
@@ -205,7 +206,7 @@ def tell(at, text, one=None):
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as e:
         say(f'it was not said in the Topic: {type(e).__name__}')
         return False
-    sent, code, _ = releases.send(ask, relay=value['telegram'].startswith('http://127.0.0.1:'))
+    sent, code, _ = bot_message.send(ask, relay=value['telegram'].startswith('http://127.0.0.1:'))
     if not sent:
         say(f'it {"may not have been" if sent is None else "was not"} said in the Topic: {code or "no answer"}')
     if sent is None:

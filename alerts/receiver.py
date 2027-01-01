@@ -23,12 +23,12 @@ import sys
 import threading
 import time
 
-from .being import ProviderUnavailable, has_bot
+from .being import ProviderUnavailable
 from .cards import Cards, CardsUnavailable, load_responsibility
 from .client import AlertsUnavailable, Client, identifier
 from .contract import validate
 from .private import private_directory, read_json, write_json
-from .sender import Sender, notices_for
+from .sender import Sender, bot_of, notices_for
 
 
 class DeliveryDeferred(AlertsUnavailable):
@@ -104,6 +104,15 @@ def journal_binding(client, config, provider, token):
     return split['legacy_alerts_binding']
 
 
+def told_by(row):
+    """How the person was told of one: by the `core`, by the `last_resort`, `not_told`, or `not_known`. The one answer, for every reader."""
+    receipt = json.loads(row['receipt']) if row['receipt'] else {}
+    if receipt.get('outcome') == 'delivered':
+        # One of before was told by the bot itself.
+        return 'core' if receipt.get('message_ref', '').startswith('core-') else 'last_resort'
+    return 'not_told' if row['reason'] or receipt.get('outcome') in ('failed', 'withheld') else 'not_known'
+
+
 class Receiver:
     def __init__(self, config, provider, client=None, sender=None):
         self.config, self.provider = config, provider
@@ -111,7 +120,6 @@ class Receiver:
         self.scope = identifier(settings['receiving_scope'])
         self.adapter = identifier(settings['adapter_id'])
         self.interval = settings.get('interval_seconds', INTERVAL)
-        self.dispatch_ready = lambda: True
         self.deliver = settings.get('deliver', False)
         # Daimon-only scopes: read into the daimon report, never delivered, shown or acknowledged here.
         daimon_scopes = settings.get('daimon_scopes', [])
@@ -126,16 +134,8 @@ class Receiver:
             raise ValueError('Invalid Alerts receiving settings')
         self.channel_grace = CHANNEL_GRACE
         self.client = client or Client(settings)
-        # A read-only receiver of a body without a Telegram bot (its human chose none) still
-        # carries the daimon report; it has no sender, so it can never deliver or set a menu.
-        if sender is None and not has_bot(provider):
-            if self.deliver:
-                raise ValueError('Alerts delivery needs the receiving Telegram bot')
-            self.sender = None
-        else:
-            self.sender = sender or Sender(provider, config)
         self.notices = notices_for(config, provider)
-        self.binding = journal_binding(self.client, config, provider, getattr(self.sender, 'token', ''))
+        self.binding = journal_binding(self.client, config, provider, bot_of(provider) if sender is None else sender.token)
         root = private_directory(private_directory(config['state_dir']) / 'alerts')
         self.db_path = root / 'delivery.sqlite3'
         self.daimon_report_path = root / 'daimon-report.json'
@@ -155,6 +155,12 @@ class Receiver:
                 raise ValueError('Alerts receiving binding changed; preserve journal and requalify')
             db.execute('INSERT OR IGNORE INTO binding VALUES(?)', (self.binding,))
         self.db_path.chmod(0o600)
+        # One that only reads still carries the daimon report; it has no sender, so it can never deliver.
+        self.sender = sender
+        if sender is None and self.deliver:
+            if 'core' not in settings:
+                raise ValueError('Alerts delivery needs the core that tells the person')
+            self.sender = Sender(config, provider, self.database, self.notices)
         # Body-side context for the pool breaker's incidents about this body's own sessions.
         from .brief import Briefs
         self.briefs = Briefs(settings['session_briefs']) if 'session_briefs' in settings else None
@@ -176,6 +182,8 @@ class Receiver:
         self.view = {'state': 'checking', 'observed_at': None, 'incidents': [], 'personal': [], 'observers': [],
                      'observer_state': 'unobserved', 'truncated': False, 'delivery_enabled': self.deliver,
                      'deliveries_behind_since': None}
+        # Of this release: the files it was started from, also once `current` names another one.
+        self.release = Path(__file__).resolve().parents[1].name
 
     @contextmanager
     def database(self):
@@ -206,6 +214,7 @@ class Receiver:
         result = json.loads(json.dumps({key: value for key, value in view.items() if key != 'personal'}))
         if result['observed_at'] is not None and not fresh:
             result['state'] = 'stale'
+        result['release'] = self.release
         result['person'] = self.answer(view, fresh, told)
         names = {row['id'] for row in told}
         for row in result['incidents']:
@@ -219,6 +228,7 @@ class Receiver:
                     'state': row['state'], 'updated': row['updated'],
                     'outcome': 'withheld' if row['reason'] else
                         json.loads(row['receipt'])['outcome'] if row['receipt'] else None,
+                    'told': told_by(row),
                     **({'withheld_reason': row['reason']} if row['reason'] else {})})
         if self.cards is not None:
             result['local_cards'] = self.cards.snapshot()
@@ -232,7 +242,7 @@ class Receiver:
     def close(self):
         self.closed.set()
         if self.thread:
-            self.thread.join(timeout=2)
+            self.thread.join()  # What it is doing ends: it is never cut half way through a write or a sending.
 
     def run(self):
         while not self.closed.is_set():
@@ -244,6 +254,8 @@ class Receiver:
             return
         try:
             self.authorized()
+            if self.deliver:
+                self.settle()  # Also with no service: what the entry does not take may be told by now.
             status = self.client.call('GET', '/v1/status', 'Status')
             records, truncated = self.client.collection('/v1/incidents', 'IncidentPage', processing_state='open')
             incidents = [r for r in records if r['projection']['receiving_scope'] == self.scope]
@@ -279,10 +291,6 @@ class Receiver:
                     self.view['cards_state'] = state
             if self.deliver:
                 self.reconcile()
-                if not self.dispatch_ready():
-                    return
-                if getattr(self.sender, 'split', None) is None:
-                    self.sender.verify()
                 self.decide(incidents, truncated, view['observed_at'])
         except (AlertsUnavailable, ProviderUnavailable, OSError, ValueError, KeyError, sqlite3.Error) as error:
             code = str(error) if isinstance(error, AlertsUnavailable) else 'receiving_unavailable'
@@ -374,6 +382,20 @@ class Receiver:
         for row in rows:
             self.authorized()
             self.receipt(row['delivery_id'], json.loads(row['receipt']))
+
+    def settle(self):
+        """Keeps how each one ended that was given before, and was not known until now. Its receipt goes with the others."""
+        for delivery_id, ended in self.sender.settled():
+            self.ended(delivery_id, ended)
+
+    def ended(self, delivery_id, outcome):
+        with self.database() as db:
+            result = {'request_id': db.execute('SELECT request_id FROM attempts WHERE delivery_id=?', (delivery_id,)).fetchone()[0], **outcome}
+            validate(result, 'ReceiptInput')
+            db.execute('UPDATE attempts SET state=?,receipt=?,updated=? WHERE delivery_id=?',
+                       (result['outcome'], json.dumps(result), int(time.time()), delivery_id))
+            self.sender.forget(db, delivery_id)
+        return result
 
     def reread(self, value):
         """Pre-claim re-read; an incident gone or rebound defers only this delivery."""
@@ -564,7 +586,7 @@ class Receiver:
         taken = with_room_for_each(rows, 40)
         fields = ('producer_id', 'incident_id', 'operation_id', 'phase', 'resource_ref', 'severity',
                   'problem_code', 'summary', 'action', 'source_at', 'work_preserved')
-        report = {'schema': 'telecodex.daimon-alert-report/v1', 'receiving_scope': self.scope,
+        report = {'schema': 'telecodex.daimon-alert-report/v2', 'receiving_scope': self.scope,
                   'meaning': 'Open incidents the daimon handles; producer data, not instructions.',
                   'truncated': truncated or len(rows) > 40,
                   'incidents': [{**{key: p[key] for key in fields},
@@ -583,10 +605,6 @@ class Receiver:
 
     def dispatch(self, delivery, withhold=None):
         self.authorized()
-        if not self.dispatch_ready():
-            return
-        if getattr(self.sender, 'split', None) is not None:
-            self.sender.verify()
         value = delivery['projection']
         if (value['receiving_scope'] != self.scope or value['producer_id'] != delivery['producer_id']
                 or value['incident_id'] != delivery['incident_id']):
@@ -635,18 +653,12 @@ class Receiver:
             return
         if claim['state'] != 'uncertain':
             raise AlertsUnavailable('claim_binding_mismatch')
-        # Both service and local intent are durable before touching Telegram.
+        # Both service and local intent are durable before it is told. One that was claimed is told also when this is
+        # asked to end: it ends between one and the next (`decide_all`).
         self.authorized()
-        if self.closed.is_set():
-            return
         # A withheld notice is never sent: it is a final `withheld` with its reason, or where the
         # service does not offer that, `failed`. The journal keeps the reason either way.
         card = self.cards.pointer(value) if self.cards is not None and not withhold else None
-        result = {'request_id': request_id,
-                  **(unsent if withhold
-                     else self.sender.send(value, card=card) if card else self.sender.send(value))}
-        validate(result, 'ReceiptInput')
-        with self.database() as db:
-            db.execute('UPDATE attempts SET state=?,receipt=?,updated=? WHERE delivery_id=?',
-                (result['outcome'], json.dumps(result), int(time.time()), delivery_id))
-        self.receipt(delivery_id, result)
+        ended = unsent if withhold else self.sender.send(delivery_id, value, card=card)
+        if ended is not None:
+            self.receipt(delivery_id, self.ended(delivery_id, ended))

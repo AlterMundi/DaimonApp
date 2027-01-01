@@ -16,6 +16,7 @@ import urllib.error
 from unittest import mock
 
 import app_fake
+import bot_message
 import open_topic
 import releases
 from owed import owed
@@ -210,7 +211,7 @@ class Case(unittest.TestCase):
             record['said']['full']['next'] = 0
             host.tell(at, record, 'full', {'es': 'poco', 'en': 'another cause'})
             return record['said']['full']['end'], record['alert']['value']['summary']
-        with mock.patch.object(releases.urllib.request, 'urlopen', side_effect=AssertionError('Telegram was asked')), mock.patch.object(open_topic, 'publish', return_value=True):
+        with mock.patch.object(bot_message.urllib.request, 'urlopen', side_effect=AssertionError('Telegram was asked')), mock.patch.object(open_topic, 'publish', return_value=True):
             for how in ('before', 'after'):
                 with self.subTest(cut=how):
                     pathlib.Path(store).unlink(missing_ok=True)
@@ -355,7 +356,7 @@ class Case(unittest.TestCase):
             host, at, record, clock, flagged = self.host(), self.at(), NEW('100:60', 'Garden'), [1000000.0], []
             record['state'] = 'failed'
             sent = mock.MagicMock() if answer is None else mock.Mock(side_effect=lambda *a, **k: (_ for _ in ()).throw(answer()))
-            with mock.patch.object(open_topic.urllib.request, 'urlopen', sent), mock.patch.object(open_topic, 'publish', return_value=True) as publish, \
+            with mock.patch.object(bot_message.urllib.request, 'urlopen', sent), mock.patch.object(open_topic, 'publish', return_value=True) as publish, \
                     mock.patch.object(host, 'flagged', side_effect=lambda *a: flagged.append(a)), mock.patch.object(open_topic.time, 'time', lambda: clock[0]):
                 for _ in range(1440):
                     if record['state'] == 'gone':
@@ -400,7 +401,7 @@ class Case(unittest.TestCase):
 
     def test_one_that_ends_while_it_says_it_does_not_say_it_twice(self):
         host, at, record = self.host(), self.at(), NEW('100:60', 'Garden')
-        with mock.patch.object(host, 'flagged', return_value=None), mock.patch.object(open_topic.urllib.request, 'urlopen', side_effect=KeyboardInterrupt) as sent:
+        with mock.patch.object(host, 'flagged', return_value=None), mock.patch.object(bot_message.urllib.request, 'urlopen', side_effect=KeyboardInterrupt) as sent:
             with self.assertRaises(KeyboardInterrupt):
                 host.tell(at, record, 'failed')
             found = json.loads((at / 'opening.json').read_text())
@@ -420,7 +421,7 @@ class Case(unittest.TestCase):
 
     def test_nothing_is_said_past_the_budget_of_the_bot(self):
         host, record = self.host(), NEW('100:60', 'Garden')
-        with mock.patch.object(host, 'flagged', return_value=(time.time() + 30) * 1000), mock.patch.object(open_topic.urllib.request, 'urlopen') as sent:
+        with mock.patch.object(host, 'flagged', return_value=(time.time() + 30) * 1000), mock.patch.object(bot_message.urllib.request, 'urlopen') as sent:
             host.tell(self.at(), record, 'failed')
         self.assertEqual((sent.call_count, record['said']['failed']['end'], record['said']['failed']['posts']), (0, None, 0))
         self.assertGreater(record['said']['failed']['next'], time.time() + 20)

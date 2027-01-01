@@ -270,19 +270,6 @@ class Meter:
         except (OSError, ValueError) as error:
             print(f'alerts: the view of the meter was not written: {type(error).__name__}', file=sys.stderr)
 
-    def notification_ready(self):
-        # Deferral happens BEFORE a delivery claim; it never retries a claimed send.
-        with self.lock:
-            if self.view.get('state') != 'available' or not self.view.get('meter_healthy'):
-                return False
-            if time.time()-self.view['observed_at'] > max(30, self.interval*2):
-                return False
-            if (self.view.get('shared_write_cooldown_until') or 0) > time.time():
-                return False
-            blocked = dict(self.state['blocked'])
-        return not any((row['until'] or 0) > time.time() for method, row in blocked.items()
-                       if method in ('sendMessage', 'unknown'))
-
     def run(self):
         while not self.closed.is_set():
             self.tick()
@@ -296,4 +283,4 @@ class Meter:
     def close(self):
         self.closed.set()
         if self.thread:
-            self.thread.join(timeout=2)
+            self.thread.join()

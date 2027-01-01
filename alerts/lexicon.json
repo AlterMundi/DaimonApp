@@ -104,6 +104,7 @@
       "card_pointer": "I left a card in your Questbook with what is needed.",
       "card_pointer_other": "I left a card in the Questbook of the person responsible for it; you don't need to do anything.",
       "channel_consequence": "Messages from other daimons, my reviews and the alerts I take care of may not be reaching me.",
+      "last_resort": "I am telling you by this way because my conversation did not take it.",
       "channel_next": "I may not notice this by myself: please write to me and ask me to check it."
     },
     "es": {
@@ -147,6 +148,7 @@
       "card_pointer": "Te dejé una tarjeta en tu Questbook con lo que hace falta.",
       "card_pointer_other": "Le dejé una tarjeta en su Questbook a la persona responsable; no hace falta que hagas nada.",
       "channel_consequence": "Puede que no me estén llegando los mensajes de otros daimons, mis revisiones ni las alertas de las que me ocupo.",
+      "last_resort": "Te lo digo por acá porque mi conversación no lo tomó.",
       "channel_next": "Puede que yo no me dé cuenta: escribime y pedime que lo revise."
     }
   },

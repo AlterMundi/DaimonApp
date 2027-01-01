@@ -56,11 +56,10 @@ class TrafficHTTP(fixture.Receiving):
         return [r for r in rows if r['projection']['phase']=='bot-traffic']
     def test_traffic_cooldown_requires_same_method_recovery_and_recurrence(self):
         self.attempt(limited=True);self.attempt('sendChatAction');self.attempt('sendChatAction',topic=999)
-        self.assertFalse(self.meter.notification_ready())
         self.meter.tick();view=self.shown()
         self.assertEqual(view['alerts_state'],'available')
         self.assertEqual(self.client.call('GET','/v1/status','Status')['observers'][0]['source_state'],'healthy')
-        self.assertEqual(view['cooldown']['state'],'active');self.assertFalse(self.meter.notification_ready())
+        self.assertEqual(view['cooldown']['state'],'active')
         self.assertEqual(view['totals']['requests'],3);self.assertEqual(view['topics'],[{'name':'Owned topic','requests':2,'rate_limited':1}])
         self.assertNotIn('chat_id',json.dumps(view))
         incident=self.own_incidents()[0]['projection'];self.assertEqual(incident['processing_state'],'open')
@@ -69,7 +68,6 @@ class TrafficHTTP(fixture.Receiving):
         # Expiring a deadline is not successful sending.
         self.meter.state['blocked']['sendMessage']['until']=time.time()-1
         self.meter.tick();self.assertEqual(self.shown()['cooldown']['state'],'awaiting_recovery')
-        self.assertTrue(self.meter.notification_ready())
         self.attempt();self.meter.tick()
         result=self.own_incidents()[0]['projection']
         self.assertEqual(result['incident_id'],incident['incident_id']);self.assertGreater(result['revision'],incident['revision'])
@@ -131,11 +129,11 @@ class TrafficHTTP(fixture.Receiving):
         self.journal.db.execute("UPDATE settings SET value='other' WHERE key='bot_fingerprint'");self.journal.db.commit()
         self.meter.tick();self.assertEqual(self.shown()['state'],'unavailable')
 
-    def test_shared_edit_cooldown_defers_alert_claim_without_false_local_incident(self):
+    def test_shared_edit_cooldown_is_no_local_incident(self):
         until=time.time()+120
         self.journal.db.execute("INSERT INTO outbound_control VALUES('cooldown:writes',?)",(until,))
         self.journal.db.commit()
-        self.meter.tick();self.assertFalse(self.meter.notification_ready())
+        self.meter.tick()
         ident=self.journal.start('activity',123,'sendMessage')
         self.journal.finish(ident,{},json.dumps({'ok':False,'error_code':429,'parameters':{'retry_after':1}}).encode(),
                             (10,20),429,1,'deferred_local',True)
@@ -145,20 +143,12 @@ class TrafficHTTP(fixture.Receiving):
         self.assertEqual(view['cooldown']['state'],'none')
         self.assertEqual(self.own_incidents(),[])
         self.journal.db.execute("DELETE FROM outbound_control");self.journal.db.commit()
-        self.meter.tick();self.assertTrue(self.meter.notification_ready())
+        self.meter.tick()
     def test_prior_state_without_transport_map_reopens(self):
         from alerts.private import write_json
         self.meter.state.pop('transport_failed');write_json(self.meter.state_path,self.meter.state)
         self.make_meter();self.meter.tick()
         self.assertEqual(self.shown()['state'],'available')
-
-    def test_delivery_defers_before_claim_and_resumes_once(self):
-        self.receiver.dispatch_ready=lambda:False
-        self.receiver.tick();self.assertEqual(self.sender.calls,[])
-        self.assertEqual(self.incident()['deliveries'][0]['state'],'pending')
-        self.receiver.dispatch_ready=lambda:True
-        self.receiver.tick();self.receiver.tick()
-        self.assertEqual(len(self.sender.calls),1)
 
 
 # Inherited Alerts cases have their own suite; this suite runs only affected traffic cases.
