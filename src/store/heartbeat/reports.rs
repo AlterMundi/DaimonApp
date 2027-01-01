@@ -53,19 +53,27 @@ pub(super) fn validate(sources: &[HeartbeatReportSource]) -> Result<()> {
     Ok(())
 }
 
-/// The report of who watches the alerts, which says until when it holds.
-const DATED: &str = "telecodex.daimon-alert-report/v2";
+/// The reports of who watches the alerts, of any version: each one has to say
+/// until when it holds, and whose it is, which is the end of its name too: who
+/// chose the file chose what is selected for it.
+const DATED: &str = "telecodex.daimon-alert-report/";
 
 /// Whether a report is of now: one that says until when it holds (`valid_until`,
 /// in seconds since 1970) does not after that, nor does one that has to say it
 /// and does not. What nobody writes any more is not known, never "all is well".
-fn holds(document: &Value) -> bool {
+fn holds(document: &Value, path: &std::path::Path) -> bool {
+    let of_alerts = (document["schema"].as_str()).is_some_and(|schema| schema.starts_with(DATED));
+    let name = path.file_stem().and_then(std::ffi::OsStr::to_str);
+    let its = name.and_then(|name| name.strip_prefix("daimon-report-"));
+    if of_alerts && (its.is_none() || its != document["receiving"].as_str()) {
+        return false;
+    }
     match document.get("valid_until") {
         Some(until) => until.as_f64().is_some_and(|until| {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
             now.is_ok_and(|now| now.as_secs_f64() <= until)
         }),
-        None => document["schema"] != DATED,
+        None => !of_alerts,
     }
 }
 
@@ -83,7 +91,10 @@ fn selected(source: &HeartbeatReportSource) -> Result<Value> {
     file.take(262145).read_to_end(&mut bytes)?;
     anyhow::ensure!(bytes.len() <= 262144, "Report document capacity");
     let document: Value = serde_json::from_slice(&bytes)?;
-    anyhow::ensure!(holds(&document), "Report out of its time");
+    anyhow::ensure!(
+        holds(&document, &source.path),
+        "Report not of now, or not its own"
+    );
     let mut value = serde_json::Map::new();
     for pointer in &source.pointers {
         let part = document
@@ -344,31 +355,41 @@ mod tests {
     }
 
     #[test]
-    fn a_report_that_its_writer_let_grow_old_is_unavailable() {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let source = HeartbeatReportSource {
+    fn a_report_of_the_alerts_is_of_now_and_of_what_is_selected_or_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let named = |name: &str| HeartbeatReportSource {
             id: "alerts".into(),
-            path: file.path().to_path_buf(),
+            path: dir.path().join(name),
             pointers: vec!["/incidents".into()],
         };
+        let source = named("daimon-report-a1.json");
         let state = |schema: &str, until: Option<Value>| {
-            let mut report = json!({"schema": schema, "incidents": []});
+            let mut report = json!({"schema": schema, "receiving": "a1", "incidents": []});
             if let Some(until) = until {
                 report["valid_until"] = until;
             }
-            std::fs::write(file.path(), report.to_string()).unwrap();
+            std::fs::write(&source.path, report.to_string()).unwrap();
             snapshot(&source).unwrap().0["state"] == "available"
         };
         let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs_f64();
-        let of_before = "telecodex.daimon-alert-report/v1";
-        for schema in [of_before, DATED] {
+        let of = |version: &str| format!("{DATED}{version}");
+        for schema in [&of("v1"), &of("v2"), "another"] {
             assert!(state(schema, Some(json!(now + 60.5))));
             assert!(!state(schema, Some(json!(now - 1.0))));
             assert!(!state(schema, Some(json!("tomorrow"))));
             assert!(!state(schema, Some(Value::Null)));
         }
-        assert!(state(of_before, None));
-        assert!(!state(DATED, None));
+        // one without it says nothing of now, if it is of the alerts
+        assert!(!state(&of("v1"), None));
+        assert!(!state(&of("v2"), None));
+        assert!(state("another", None));
+        // nor one of another selection, with the name of this one or its own
+        assert!(state(&of("v2"), Some(json!(now + 60.0))));
+        for name in ["daimon-report-b2.json", "daimon-report.json", "a1.json"] {
+            std::fs::copy(&source.path, dir.path().join(name)).unwrap();
+            let other = snapshot(&named(name)).unwrap().0;
+            assert_eq!(other, json!({"state": "unavailable"}), "{name}");
+        }
     }
 
     fn incident(id: &str, state: &str, severity: &str, summary: &str, revision: u64) -> Value {

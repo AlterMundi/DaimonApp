@@ -20,7 +20,7 @@ from alerts.being import Being  # noqa: E402
 from alerts.client import AlertsUnavailable, Client  # noqa: E402
 from alerts.meter import Meter  # noqa: E402
 from alerts.private import private_directory  # noqa: E402
-from alerts.receiver import Receiver, looked, person_file, receiving_of  # noqa: E402
+from alerts.receiver import Receiver, daimon_file, looked, person_file, receiving_of  # noqa: E402
 
 
 def release():
@@ -52,6 +52,8 @@ def watch(config):
         while release() in (of, None) and not ended.wait(5):
             if not all(each.thread.is_alive() for each in running):
                 return 1
+            if receiver.moved():
+                return 0
         return 0
     finally:
         for each in reversed(running):
@@ -76,7 +78,7 @@ def main():
                           'observer_state': found.get('observer_state'), 'error': found.get('error'),
                           'open_incidents': len(found.get('incidents', ())),
                           'deliveries_behind_since': found.get('deliveries_behind_since'), 'deliveries_held': found.get('deliveries_held'),
-                          'person_file': str(person_file(config, receiving))}))
+                          'person_file': str(person_file(config, receiving)), 'daimon_file': str(daimon_file(config, receiving))}))
         return 0 if found['state'] == 'available' else 1
     except (ValueError, KeyError, OSError, AlertsUnavailable, sqlite3.Error) as error:
         # A network error may carry a credential in its address: only its kind is said.

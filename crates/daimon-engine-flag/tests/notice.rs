@@ -132,6 +132,16 @@ fn the_command_says_where_it_stands() {
     is(&["notice-withdraw", "100:8", "a"], "withdrawn");
     is(&["notice-state", "100:8", "a"], "withdrawn");
     is(&["notice", "100:8", "b", "x"], "written");
+    // Who only asks moves nothing: its entry is told when one is given.
+    let at = dir.path().join("door.sock");
+    store(&dir).say_door(&key(), &at).unwrap();
+    let door = std::os::unix::net::UnixListener::bind(&at).unwrap();
+    door.set_nonblocking(true).unwrap();
+    is(&["notice-state", "100:8", "b"], "written");
+    assert!(door.accept().is_err(), "its entry was told");
+    is(&["notice", "100:8", "b", "x"], "written");
+    assert!(door.accept().is_ok());
+    drop(door);
     take(&mut store(&dir));
     // No entry is there to say more.
     is(&["notice-withdraw", "100:8", "b"], "taken");

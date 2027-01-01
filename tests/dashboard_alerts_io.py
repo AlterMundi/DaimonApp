@@ -16,7 +16,7 @@ import threading
 import time
 import unittest
 import urllib.error
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import jsonschema
 
@@ -425,7 +425,9 @@ said = said[sys.argv[2] if sys.argv[2] in said else 'notice']  # Where it stands
 sys.exit(1) if said == 'down' else print(json.dumps(said))
 ''')
         flag.chmod(0o700)
-        self.config['alerts']['core'] = {'flag_store': '/fictional/flag.sqlite', 'conversation': '100:7',
+        for name in ('flag.sqlite', 'other.sqlite'):
+            (self.root / name).touch()
+        self.config['alerts']['core'] = {'flag_store': str(self.root / 'flag.sqlite'), 'conversation': '100:7',
                                          **({'last_resort': last_resort} if last_resort else {})}
         patched = patch('alerts.sender.FLAG', flag)
         patched.start()
@@ -674,7 +676,7 @@ sys.exit(1) if said == 'down' else print(json.dumps(said))
         receiver = self.core(**bot)
         receiver.tick()
         core = self.config['alerts']['core']
-        others = ({**core, 'conversation': '100:8'}, {**core, 'flag_store': '/fictional/other.sqlite'})
+        others = ({**core, 'conversation': '100:8'}, {**core, 'flag_store': str(self.root / 'other.sqlite')})
         for other in others:
             self.config['alerts']['core'] = other
             receiver = self.make_receiver()
@@ -698,6 +700,92 @@ sys.exit(1) if said == 'down' else print(json.dumps(said))
         receiver.tick()
         self.assertEqual((self.state(receiver), len(calls)), (('delivered', 'last_resort'), 1))
 
+    def test_one_that_the_bot_tells_again_goes_nowhere_else(self):
+        calls, bot = self.bot(self.LIMIT, SAID)
+        receiver = self.core(**bot)
+        receiver.tick()
+        self.older(receiver, sender.WAIT)
+        receiver.tick()
+        self.older(receiver, 60)
+        core, store = self.config['alerts']['core'], self.root / 'flag.sqlite'
+        before = len(self.asked('bot-write'))
+        for other in ({**core, 'conversation': '100:8'}, {**core, 'flag_store': str(self.root / 'other.sqlite')}):
+            self.config['alerts']['core'] = other
+            receiver = self.make_receiver()
+            receiver.tick()
+            self.assertEqual((len(calls), receiver.snapshot()['deliveries_held'], len(self.asked('bot-write'))), (1, 1, before), other)
+        # Another file in its place is another store, also before this starts again.
+        self.config['alerts']['core'] = core
+        receiver = self.make_receiver()
+        store.rename(self.root / 'away')
+        store.touch()
+        receiver.tick()
+        self.assertEqual((len(calls), receiver.snapshot()['deliveries_held']), (1, 1))
+        (self.root / 'away').replace(store)
+        receiver.tick()
+        self.assertEqual((self.state(receiver), [sent['message_thread_id'] for sent in calls]), (('delivered', 'last_resort'), [7, 7]))
+
+    def test_a_store_that_moves_while_this_runs_is_told_nothing_of_the_one_before(self):
+        receiver = self.core()
+        link = self.root / 'store'
+        link.symlink_to('flag.sqlite')
+        self.config['alerts']['core']['flag_store'] = str(link)
+        receiver = self.make_receiver()
+        receiver.tick()
+        self.assertEqual(len(self.asked('notice')), 1)
+        self.assertFalse(receiver.moved())
+        link.unlink()
+        self.assertFalse(receiver.moved(), 'What is not there is no other one')
+        link.symlink_to('other.sqlite')
+        self.assertTrue(receiver.moved())
+        self.resolve(work_preserved=False)
+        self.says(notice_withdraw={'state': 'none'})
+        for again in range(2):
+            receiver.tick()
+            self.assertEqual((len(self.asked('notice')), self.asked('notice-withdraw')), (1, []))
+            self.assertEqual(receiver.snapshot()['deliveries_held'], 1)
+            receiver = self.make_receiver() if not again else receiver
+        link.unlink()
+        link.symlink_to('flag.sqlite')
+        receiver = self.make_receiver()
+        self.says(notice_withdraw={'state': 'withdrawn'})
+        receiver.tick()
+        self.assertEqual([name.endswith('-loss') for _, name, _ in self.asked('notice')], [False, True])
+
+    def test_a_day_that_ends_while_it_is_looked_at_ends_it_too(self):
+        for at, way in (('incident_of', 'core'), ('incident_of', 'last_resort'), ('bot-write', 'last_resort')):
+            with self.subTest(at=at, way=way):
+                calls, bot = self.bot(SAID)
+                receiver = self.core(**bot)
+                self.config['state_dir'] = str(self.root / f'by-the-core-{at}-{way}')
+                receiver = self.make_receiver()
+                self.publish({**self.projection, 'incident_id': f'{at}-{way}'.replace('_', '-')})
+                receiver.tick()
+                with receiver.database() as db:
+                    db.execute("DELETE FROM given WHERE incident_id != ?", (f'{at}-{way}'.replace('_', '-'),))
+                    db.execute('UPDATE given SET way=?, at=at-?', (way, sender.WAIT + 1))
+                count = {command: len(self.asked(command)) for command in ('notice', 'notice-withdraw')}
+
+                clock = Mock(wraps=time)
+
+                def ages(whole, when=lambda *_: True):
+                    def does(*args):
+                        said = whole(*args)
+                        if when(*args):
+                            clock.time = lambda: time.time() + sender.ASKED
+                        return said
+                    return does
+                if at == 'incident_of':
+                    receiver.incident_of = ages(receiver.incident_of)
+                else:
+                    patch_at = patch.object(sender, 'asked', ages(sender.asked, lambda store, file, command, *_: command == 'bot-write'))
+                    patch_at.start()
+                    self.addCleanup(patch_at.stop)
+                with patch.object(sender, 'time', clock):
+                    receiver.settle()
+                self.assertEqual((calls, {command: len(self.asked(command)) for command in count}), ([], count))
+                self.assertEqual(self.waits_for(receiver), set())
+
     def test_one_that_waits_for_the_bot_is_held_without_it_and_with_another_credential(self):
         calls, bot = self.bot(self.LIMIT, SAID)
         receiver = self.core(**bot)
@@ -706,7 +794,9 @@ sys.exit(1) if said == 'down' else print(json.dumps(said))
         receiver.tick()
         self.older(receiver, 60)
         # Also as it runs: the credential is looked at as it is used.
+        self.assertFalse(receiver.moved())
         Path(bot['token_file']).write_text('123:another')
+        self.assertTrue(receiver.moved())
         receiver.tick()
         receiver.tick()
         self.assertEqual((len(calls), receiver.snapshot()['deliveries_held']), (1, 1))
@@ -726,6 +816,9 @@ sys.exit(1) if said == 'down' else print(json.dumps(said))
         self.config['alerts']['core']['conversation'] = '100:7'
         Path(bot['token_file']).write_text('124:fictional')
         with self.assertRaises(ValueError): self.make_receiver()
+        named = self.config.pop('bot_id')
+        with self.assertRaises(ValueError): self.make_receiver()
+        self.config['bot_id'] = named
         Path(bot['token_file']).write_text('123:fictional')
         receiver = self.make_receiver()
         # Nothing is claimed while another conversation is the one of the being, nor while the store does not answer.
@@ -800,6 +893,18 @@ sys.exit(1) if said == 'down' else print(json.dumps(said))
         self.assertEqual([words['work_preserved'] in sent['text'] for sent in calls], [True, False])
         self.assertIn(words['work_unconfirmed'], calls[1]['text'])
 
+    def test_that_nothing_was_lost_is_said_only_while_it_is_known(self):
+        calls, bot = self.bot(SAID)
+        receiver = self.core(**bot)
+        receiver.tick()
+        words = receiver.notices.languages[receiver.notices.language]
+        self.older(receiver, sender.WAIT)
+        with patch.object(receiver, 'incident_of', side_effect=AlertsUnavailable('service_unavailable')):
+            receiver.settle()
+        [sent] = calls
+        self.assertNotIn(words['work_preserved'], sent['text'])
+        self.assertIn(words['work_unconfirmed'], sent['text'])
+
     def test_after_its_day_nothing_more_is_given_taken_back_or_sent(self):
         calls, bot = self.bot()
         receiver = self.core(**bot)
@@ -826,6 +931,10 @@ sys.exit(1) if said == 'down' else print(json.dumps(said))
                      {'ok': True, 'result': {**number, 'message_thread_id': 8}}, {'ok': True, 'result': {**number, 'message_id': True}}, []):
             self.assertIsNone(bot_message.message_of(json.dumps(body).encode(), 100, 7), body)
         self.assertEqual(bot_message.message_of(json.dumps(SAID[1]).encode(), 100, 7), 17)
+        # One that does not say in which Topic may be in any; where there is none, it says none.
+        alone = json.dumps({'ok': True, 'result': {k: v for k, v in number.items() if k != 'message_thread_id'}}).encode()
+        self.assertEqual([bot_message.message_of(alone, 100, thread) for thread in (7, 0)], [None, 17])
+        self.assertIsNone(bot_message.message_of(json.dumps(SAID[1]).encode(), 100, 0))
         self.asked_more(('uncertain', 'not_known'), (200, {'ok': False}))
 
     def test_a_bot_that_nobody_answers_for_is_asked_a_few_times_ever_later_and_telegram_once(self):
@@ -880,7 +989,7 @@ sys.exit(1) if said == 'down' else print(json.dumps(said))
         self.publish({**self.projection, 'incident_id': 'new'})
         for _ in range(4):
             receiver.tick()
-        self.assertEqual((len(looked), len(set(looked))), (4, 4))  # One in each, and the new one in the first.
+        self.assertEqual((len(looked), len(set(looked))), (5, 4))  # One in each, and the new one as it is given.
 
     def test_what_ended_is_kept_at_once_also_if_this_is_asked_to_end(self):
         receiver = self.several_given(3)
@@ -895,16 +1004,25 @@ sys.exit(1) if said == 'down' else print(json.dumps(said))
             self.assertEqual((db.execute("SELECT count(*) FROM attempts WHERE state='delivered'").fetchone()[0],
                               db.execute('SELECT count(*) FROM given').fetchone()[0]), (1, 2))
 
+    def refuses(self):
+        raise AlertsUnavailable('receipt_conflict')
+
     def test_a_receipt_that_the_service_refuses_holds_nothing(self):
         receiver = self.core()
         self.says(notice={'state': 'delivered'})
-        call = self.client.call
-        self.client.call = lambda method, route, *rest: call(method, route, *rest) if not route.endswith('/receipt') else (
-            _ for _ in ()).throw(AlertsUnavailable('receipt_conflict'))
+        call, given = self.client.call, []
+        self.client.call = lambda method, route, *rest: call(method, route, *rest) if not route.endswith('/receipt') else next(
+            given.append(route) or self.refuses() for _ in range(1))
         receiver.tick()
         self.publish({**self.projection, 'incident_id': 'new'})
         receiver.tick()
         self.assertEqual((len(self.asked('notice')), receiver.snapshot()['state']), (2, 'available'))
+        # Nor is it given again, also after this starts again.
+        receiver.tick()
+        self.assertEqual((len(given), len(set(given))), (2, 2))
+        receiver = self.make_receiver()
+        receiver.tick()
+        self.assertEqual(len(given), 2)
 
     def test_what_another_receiver_wrote_is_not_known(self):
         self.receiver.tick()
@@ -921,12 +1039,21 @@ sys.exit(1) if said == 'down' else print(json.dumps(said))
             theirs.path.chmod(0o600)
         # Who watches now takes it away, and a report with no clock too: nothing is said before its first look.
         report = self.receiver.daimon_report_path
-        report.write_text(json.dumps({'schema': 'telecodex.daimon-alert-report/v1', 'incidents': []}))
+        of_the_web = report.with_name('daimon-report.json')
+        of_the_web.write_text(json.dumps({'schema': 'telecodex.daimon-alert-report/v1', 'incidents': []}))
         self.make_receiver()
-        self.assertEqual((theirs.path.exists(), told.path.exists(), report.exists()), (False, True, False))
-        self.receiver.tick()
-        self.make_receiver()
-        self.assertTrue(report.exists())
+        self.assertEqual([path.exists() for path in (theirs.path, of_the_web, told.path, report)], [False, False, True, True])
+        self.assertEqual(report.stem, 'daimon-report-' + json.loads(report.read_text())['receiving'])
+        whole = report.read_text()
+        for change in ({'receiving_scope': 'other'}, {'daimon_scopes': ['daimon']}):
+            # Its journal is of another one and this one does not start, or the scopes of the report are others.
+            report.write_text(whole)
+            with patch.dict(self.config['alerts'], change):
+                try:
+                    self.make_receiver()
+                except ValueError:
+                    self.assertIn('receiving_scope', change)
+            self.assertFalse(report.exists(), change)
 
     def test_an_old_look_marks_nothing_as_of_the_person(self):
         self.receiver.tick()
@@ -1087,7 +1214,7 @@ sys.exit(1) if said == 'down' else print(json.dumps(said))
     def test_what_is_written_says_until_when_it_holds_and_a_look_that_failed_says_nothing(self):
         began = time.time()
         self.receiver.tick()
-        person, report, view = map(self.written, (self.receiver.person_path.name, 'daimon-report.json', 'view.json'))
+        person, report, view = map(self.written, (self.receiver.person_path.name, self.receiver.daimon_report_path.name, 'view.json'))
         self.assertTrue(began <= person['observed_at'] <= time.time())
         self.assertEqual(person['valid_until'], person['observed_at'] + 30)
         self.assertEqual((report['observed_at'], report['valid_until']), (person['observed_at'], person['observed_at'] + 300))
@@ -1104,7 +1231,7 @@ sys.exit(1) if said == 'down' else print(json.dumps(said))
         self.receiver.tick()
         after = self.written(self.receiver.person_path.name)
         self.assertEqual((after['valid_until'], set(map(len, after['alerts'].values()))), (None, {0}))
-        self.assertEqual(self.written('daimon-report.json'), report)
+        self.assertEqual(self.written(self.receiver.daimon_report_path.name), report)
         self.assertEqual(self.written('view.json')['state'], 'unavailable')
         self.assertEqual(Told(self.config, self.provider).for_person()['state'], 'unknown')
 
@@ -1581,6 +1708,20 @@ sys.exit(1) if said == 'down' else print(json.dumps(said))
         reasons = {d['withheld_reason'] for d in self.receiver.snapshot()['local_deliveries']
                    if d['delivery_id'] in {x['delivery_id'] for x in self.deliveries_of('attention-5')}}
         self.assertEqual(reasons, {'already_resolved', 'resolution_silent'})
+
+    def test_what_is_still_open_when_work_may_be_lost_is_told_first_with_that(self):
+        self.receiver = self.make_receiver()
+        original = self.receiver.dispatch
+
+        def lost_meanwhile(delivery, withhold=None):
+            if delivery['incident_id'] == 'attention-9':
+                self.publish(self.attention_incident('attention-9', revision=2, work_preserved=False))
+            return original(delivery, withhold=withhold)
+        self.publish(self.attention_incident('attention-9'))
+        self.receiver.dispatch = lost_meanwhile
+        self.receiver.tick()
+        [sent] = [p for p in self.sender.calls if p['incident_id'] == 'attention-9']
+        self.assertEqual((sent['processing_state'], sent['work_preserved']), ('open', False))
 
     def test_resolved_outage_with_unconfirmed_work_is_told_once(self):
         self.config['alerts']['human_grace_seconds'] = 180

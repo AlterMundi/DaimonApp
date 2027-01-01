@@ -591,7 +591,7 @@ client settings plus `producer_id`, `receiving_scope` and
 **Audience.** No tier is `critical` and `rate_limited` is not a human-action
 code, so the Alerts receiver hands these incidents to the daimon, never to
 the human. They appear in the receiving body's daimon report
-(`daimon-report.json`). Set `receiving_scope` to the scope of the body that
+(`daimon-report-SELECTION.json`, see [alerts](alerts.md)). Set `receiving_scope` to the scope of the body that
 runs the session.
 
 The report reaches the being's attention through Gateway's heartbeat

@@ -45,9 +45,11 @@ def message_of(body, chat, thread):
     try:
         said = json.loads(body)
         message = said['result']
-        number = message['message_id']
-        there = said['ok'] is True and message['chat']['id'] == chat and message.get('message_thread_id', thread) == thread
-        return number if there and type(number) is int and number > 0 else None
+        number, topic = message['message_id'], message.get('message_thread_id')
+        # A Topic is only the one that it names: one that it does not say may be any.
+        whole = all(type(n) is int for n in (number, message['chat']['id'])) and (topic is None or type(topic) is int)
+        there = said['ok'] is True and message['chat']['id'] == chat and topic == (thread or None)
+        return number if whole and there and number > 0 else None
     except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
         return None
 
@@ -62,7 +64,7 @@ def attempt(api, token, key, text, flagged, bot='telegram', leaves=lambda: None)
     if until := flagged('bot-write', bot):
         return 'held', max(1, until / 1000 - time.time()), b''
     ask = urllib.request.Request(f'{api}/bot{token}/sendMessage', method='POST',
-                                 data=json.dumps({'chat_id': chat, 'message_thread_id': thread, 'text': text}).encode(),
+                                 data=json.dumps({'chat_id': chat, **({'message_thread_id': thread} if thread else {}), 'text': text}).encode(),
                                  headers={'Content-Type': 'application/json'})
     leaves()
     sent, code, body = send(ask)

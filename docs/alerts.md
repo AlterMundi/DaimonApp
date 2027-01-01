@@ -22,13 +22,20 @@ died is seen by what it stopped writing:
 | File | Who reads it | It holds |
 | --- | --- | --- |
 | `person-RECEIVING.json` | the door of the apps (`alert.list`) and the old web: what concerns the person, in the words of each language | two looks, at least 30 s; not at all after a look that failed |
-| `daimon-report.json` | the heartbeat of the daimon | two looks, at least 300 s |
+| `daimon-report-SELECTION.json` | the heartbeat of the daimon | two looks, at least 300 s |
 | `view.json` | `--state`, and the technical record of the old web | two looks, at least 30 s |
 
 `RECEIVING` names whose they are without saying it: another scope, person, service or
-credential has another. It is in each file too, and each reader looks for its own: what
-another receiver wrote is not known. As it starts, who watches takes away what is of another
-one, and a report with no clock, as the web left it: until the first look there is none.
+credential has another. It is in each file too. The web and the door of the apps look for
+their own, so what another receiver wrote is not known to them. `SELECTION` is of that and
+of the `daimon_scopes`: the heartbeat is told this file, and takes a report of the alerts, of any
+version, only if the name of the file is the one that it says inside and it says until when
+it holds. Anything else is that the alerts are not known. As it starts, who watches takes away
+the files of others, which nobody believes.
+
+So in a home this watches first, and then the heartbeat is told the file (`daimon_file` of
+`--state`) and gets a release that asks for it; until both are so the daimon is told that
+its alerts are not known, which is so. The same when a scope is added or taken away.
 `--state` says the name of the file for the person (`person_file`), which the door takes in
 its settings; it changes when any of those does.
 
@@ -81,23 +88,28 @@ An alert may be that this entry is down, so there is one exception, and it stays
   that time. The limit that the entries share is waited for, and is no try. Where nobody answers
   for the bot, nothing was asked of Telegram: it is asked three times more, after one, two and
   four minutes. Anything else is final.
-- **Where it was first given, and nowhere else.** The store, the conversation, the bot, its
-  address and its credential (as a digest) are kept with each one. With others in the settings
-  it is held: it is told in no other place, goes on if they come back, and is counted in
+- **Where it was first given, and nowhere else.** The store and which file it is, the conversation,
+  the bot, its address and its credential (as a digest) are kept with each one, and are looked at
+  right before each thing that is done with it, by any way. With others it is held, also when the
+  store is replaced as this runs (it then ends and is started again, as with another release): it
+  is told in no other place, goes on if they come back, and is counted in
   `deliveries_held`. What is new goes by the new ones. To change them, wait until none is given
   (`deliveries_held` 0 and no `not_known` of today), or accept that those end as not known.
-- **Only to the person.** The conversation is of the person alone, the bot is that of `bot_id`,
+- **Only to the person.** The conversation is of the person alone, the bot is that of `bot_id`
+  (with a last resort it has to be said),
   and where the flag store names the conversation of the being (`receives`) it is that one. Before
   one is claimed this is asked; if it is not so nothing is claimed.
-- **For a day.** After that nothing more is given, taken back or sent, and what is known of it is
+- **For a day.** It is looked at in the same place, so one whose day ends halfway ends there. After that nothing more is given, taken back or sent, and what is known of it is
   its end.
 - **Its text says so** (`last_resort` in the lexicon).
 - **What ended is not told late.** Before one that nobody took is given again, and before each
   asking of the bot for one that surely was not sent, its incident is read. If it ended with
-  nothing lost, it is taken back and withheld (`already_resolved`). If work may be lost by then,
-  it is taken back and given again with the words for that, under its name and `-loss`: nobody is
-  told that nothing was lost when it is not known. With the service of Alerts down neither is
-  known, and it goes on.
+  nothing lost, it is taken back and withheld (`already_resolved`). The words are made as they
+  are offered, in one place: that nothing was lost is said only if it is known then, open or not,
+  so not with the service of Alerts down. If work may be lost by now and it said that it was
+  not, it is taken back and given again with other words, under its name and `-loss`. Its limit:
+  what the entry took already stays as it was said, and only a later notice of that incident
+  says more.
 - **They take turns.** How those of before went is looked at for ten seconds in each look, one at
   least, the longest not looked at first, and each end is kept as it is known.
 - **Its limit:** if what fails is the way from the entry to Telegram, the entry took the
@@ -270,7 +282,7 @@ confirmed card the complete plain notice is sent as before.
 ## Daimon report
 
 Each successful observation also writes the owner-only
-`state_dir/alerts/daimon-report.json` (`telecodex.daimon-alert-report/v2`): the
+`state_dir/alerts/daimon-report-SELECTION.json` (`telecodex.daimon-alert-report/v2`): the
 open daimon-handled incidents of this scope with their producer summary, action,
 codes, whether it is one for the person (`for_the_person`) and how they were told
 (`told`, as in `view.json`; null while no notice was given), bounded to 40 with explicit truncation.
