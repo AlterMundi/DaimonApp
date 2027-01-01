@@ -268,16 +268,14 @@ impl Door {
 
     /// Opens the index. What it points to is opened when it is asked for.
     pub fn open(config: &Config) -> Result<Self, Refusal> {
-        let mut door = Self::at(&config.index, &config.person)?;
-        door.store.clone_from(&config.files);
-        Ok(door)
+        Self::at(&config.index, &config.person, config.files.clone())
     }
 
-    fn at(index: &Path, person: &str) -> Result<Self, Refusal> {
+    fn at(index: &Path, person: &str, store: Option<PathBuf>) -> Result<Self, Refusal> {
         Ok(Self {
             index: Reader::open(index, person)?,
-            cores: Cores::of(person),
-            store: None,
+            cores: Cores::of(person, store.clone()),
+            store,
         })
     }
 

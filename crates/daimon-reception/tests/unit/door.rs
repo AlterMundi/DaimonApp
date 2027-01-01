@@ -331,6 +331,40 @@ fn a_file_is_the_one_that_its_event_names() {
     assert_eq!(door.file(1, &beside).unwrap_err(), Refusal::Gone);
 }
 
+/// The core let go of it once it was sent, and the 30 days are over.
+#[test]
+fn a_file_that_a_row_names_is_given_from_where_the_entries_keep_it() {
+    use daimon_engine_flag::{FlagStore, gateway_files, keep_gateway_file, stage_gateway_file};
+    let mut being = Being::new();
+    let store = being.dir.path().join("flag.sqlite");
+    let flags = FlagStore::open(&store).unwrap();
+    for (seq, body, named) in [(1, b"named", true), (2, b"other", false)] {
+        let sha = stage_gateway_file(&store, body).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60 * 24 * 3600);
+        std::fs::File::open(gateway_files(&store).join(&sha))
+            .and_then(|f| f.set_modified(old))
+            .unwrap();
+        if named {
+            assert!(keep_gateway_file(&store, &sha).unwrap());
+        }
+        let id = format!("d-{seq}");
+        let mut sent = said(&id, &human(), "");
+        sent["file"] = json!({"path": "r", "name": "r", "media_type": "text/plain", "bytes": 5,
+            "digest": format!("sha256:{sha}")});
+        being.keeps("delivery", &sent);
+        let links = json!({"files": [{"name": "r", "media_type": "text/plain", "bytes": 5,
+            "sha256": sha}]});
+        being.linked(seq, "reply", "1:8", Some(("delivery", &id)), None, &links);
+    }
+    flags.bound_gateway_files(&store).unwrap();
+    let mut door = Door::at(&being.dir.path().join(FILE), "100", Some(store)).unwrap();
+    let named = daimon_core::files::digest(b"named");
+    let other = daimon_core::files::digest(b"other");
+    let bare = |d: &str| d.trim_start_matches("sha256:").to_owned();
+    assert_eq!(door.file(1, &bare(&named)).unwrap().1, b"named");
+    assert_eq!(door.file(2, &bare(&other)).unwrap_err(), Refusal::Gone);
+}
+
 #[test]
 fn what_is_not_asked_as_the_contract_says_is_refused() {
     let being = Being::new();

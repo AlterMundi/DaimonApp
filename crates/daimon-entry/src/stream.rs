@@ -1365,27 +1365,34 @@ fn said(was: &str, now: &Value) -> bool {
     })
 }
 
-/// Keeps for the app a copy of the bytes of a file, beside the flag store, for
-/// as long as the bound lets it. What is too large is only named.
+/// Keeps for the app a copy of the bytes of a file, beside the flag store: for 30
+/// days, or for good once a row names it ([`stage_files`]). What is too large is only named.
 pub(crate) fn stage(flag_store: &Path, name: &str, bytes: &[u8]) {
     if let Err(e) = daimon_engine_flag::stage_gateway_file(flag_store, bytes) {
         eprintln!("daimon-entry: app_stream: {name} is not kept for the app: {e}");
     }
 }
 
-/// The files of the messages about to be written: this entry has them until a
-/// day after their message is settled.
+/// The files of the rows about to be written, which are kept from now on for as
+/// long as these are. Those of a message this entry has only until a day after it
+/// is settled; those of a delivery were staged before they were sent.
 fn stage_files(config: &Config, rows: &[&Row]) {
-    let originals = rows.iter().filter(|r| r.kind == "original");
-    for f in originals.flat_map(|r| r.doc["files"].as_array().into_iter().flatten()) {
-        let Some(sha) = f["sha256"].as_str() else {
-            continue;
-        };
-        if f["bytes"].as_u64().is_none_or(|n| n > MAX_FILE_BYTES) {
-            continue;
-        }
-        if let Ok(bytes) = std::fs::read(config.attachments().join(sha)) {
-            stage(&config.flag_store, sha, &bytes);
+    for row in rows {
+        for f in row.doc["files"].as_array().into_iter().flatten() {
+            let Some(sha) = f["sha256"].as_str() else {
+                continue;
+            };
+            if f["bytes"].as_u64().is_none_or(|n| n > MAX_FILE_BYTES) {
+                continue;
+            }
+            if row.kind == "original"
+                && let Ok(bytes) = std::fs::read(config.attachments().join(sha))
+            {
+                stage(&config.flag_store, sha, &bytes);
+            }
+            if let Err(e) = daimon_engine_flag::keep_gateway_file(&config.flag_store, sha) {
+                eprintln!("daimon-entry: app_stream: {sha}: {e}");
+            }
         }
     }
 }

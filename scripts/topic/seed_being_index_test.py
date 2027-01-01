@@ -8,11 +8,13 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -220,8 +222,9 @@ class Sown(unittest.TestCase):
         sha256 = hashlib.sha256(body).hexdigest()
         if kept:
             at = self.at / ('telegram.sqlite3.files' if body == b'3' else 'flag.sqlite.files')
-            at.mkdir(exist_ok=True)
+            at.mkdir(mode=0o700, exist_ok=True)
             (at / sha256).write_bytes(body)
+            (at / sha256).chmod(0o600)
         return {'name': 'a.png', 'media_type': 'image/png', 'bytes': len(body), 'sha256': sha256}
 
     def attached(self, file, **more):
@@ -340,23 +343,30 @@ class Sown(unittest.TestCase):
     # ---- files ------------------------------------------------------------
 
     def photos(self, module):
-        """One that its core has and opens; one that it has and does not; one that no core has; one of no conversation; and one that nobody has."""
-        a, b, c, d, e = (self.staged(body, body != b'5') for body in (b'1', b'2', b'3', b'4', b'5'))
-        self.doc('o-web-a', '', attachments=self.attached(a, kept_at=str(self.at / 'flag.sqlite.files' / a['sha256'])))
-        self.doc('o-web-b', '', attachments=self.attached(b))
+        """With no words: one that its core has; one that it has without the file; one that no core has; one of no conversation; one that nobody has; and one that a
+        core sent, whose row was there. Long after, and when the entries swept what nobody names, the person opens them."""
+        a, b, c, d, e, f, g = (self.staged(body, body != b'5') for body in (b'1', b'2', b'3', b'4', b'5', b'6', b'nobody names it'))
+        self.doc('o-web-a', '', attachments=self.attached(a))
+        self.doc('o-web-b', '')
+        self.doc('d-e0000000001', 'here', 5, file=self.attached(f, path='a.png')[0])
         rows = [self.row('original', 'conversation_inputs', key, None, role='human', files=[file]) for key, file in (('a', a), ('b', b), ('c', c), ('e', e))]
+        rows.append(self.row('reply', 'core_deliveries', f'{ME}/{TOPIC}/d-e0000000001', 'here', files=[f]))
         self.row('original', 'conversation_inputs', 'd', None, at=None, role='human', files=[d])
+        for path in self.at.glob('*.files/*'):
+            os.utime(path, (1_000_000_000, 1_000_000_000))
         said = self.run_(module)
-        self.assertEqual(self.sown(), dict(zip(rows, ('o-web-a', *(f'o-moved-conversation_inputs-{n}-original' for n in 'bce')))))
-        self.assertEqual((said['compared']['files'], said['compared']['files that nobody has'], said['compared']['as text']), (3, 1, 1))
-        for path in self.at.glob('*.files/*'):  # they are kept there for some time only
-            if path.name != a['sha256']:
+        self.assertEqual(self.sown(), dict(zip(rows, ('o-web-a', *(f'o-moved-conversation_inputs-{n}-original' for n in 'bce'), 'd-e0000000001'))))
+        self.assertEqual((said['compared']['files'], said['compared']['files that nobody has'], said['compared']['as text']), (4, 1, 1))
+        shutil.rmtree(self.at / 'telegram.sqlite3.files')  # with the old engine
+        folder = self.at / 'flag.sqlite.files'
+        for path in folder.iterdir():  # `bound_files` of crates/daimon-engine-flag/src/gateway.rs, of any release
+            if time.time() - path.stat().st_mtime > 30 * 24 * 3600:
                 path.unlink()
-        asked = [{'operation': 'file.read', 'seq': seq, 'sha256': file['sha256']} for seq, file in zip(rows, (a, b, c, e))]
-        self.assertEqual(['answer' in one for one in self.door(*asked)], [True, True, True, False])
+        self.assertEqual({path.name for path in folder.iterdir()}, {file['sha256'] for file in (a, b, c, d, f)})
+        asked = [{'operation': 'file.read', 'seq': seq, 'sha256': file['sha256']} for seq, file in zip(rows, (a, b, c, e, f))]
+        self.assertEqual(['answer' in one for one in self.door(*asked, files=str(self.at / 'flag.sqlite'))], [True, True, True, False, True])
         [line] = [json.loads(line) for line in self.texts()['no-conversation.jsonl'].splitlines()][1:]
-        self.assertEqual((line['files'], (self.at / 'history-as-text/files' / d['sha256']).read_bytes()), ([d], b'4'))
-        self.assertEqual({p.stat().st_mode & 0o777 for p in (self.at / 'history-as-text', self.at / 'history-as-text/files')}, {0o700})
+        self.assertEqual(line['files'], [d])
         before = self.all()
         self.assertEqual(self.run_(module)['total']['moved'], 0)
         self.assertEqual(self.all(), before)
@@ -364,19 +374,16 @@ class Sown(unittest.TestCase):
     def test_a_photo_with_no_words_is_opened_where_it_was_seen(self):
         self.photos(program())
 
-    def test_the_bytes_of_what_a_core_sent_are_kept_though_its_row_was_there(self):
-        file = self.staged(b'6')
-        self.doc('d-e0000000001', 'here', 5, file=self.attached(file, path='a.png')[0])
-        self.row('reply', 'core_deliveries', f'{ME}/{TOPIC}/d-e0000000001', 'here', files=[file])
-        for _ in range(2):
-            self.assertEqual(self.run_()['compared']['files that the door does not open, of a core'], 1)
-            self.assertEqual((self.at / 'history-as-text/files' / file['sha256']).read_bytes(), b'6')
-
     def test_without_the_files_of_a_row_they_would_be_lost(self):
-        for change in (("if row.text.strip() or files_of(row):", "if row.text.strip():"), ('or not any(self.bytes(f) for f in lacks)', 'or True')):
+        for change in (("if row.text.strip() or files_of(row):", "if row.text.strip():"), (' and docs.names(id, files_of(row)):', ':'), ('os.utime(folder / path.name, (FOR_GOOD, FOR_GOOD))', 'pass'),
+                       ('os.link(path, folder / path.name)', 'continue')):
             with self.subTest(change), self.assertRaises(AssertionError):
                 self.setUp()
                 self.photos(program(change))
+
+    def test_the_time_of_what_stays_is_that_of_the_entries(self):
+        [said] = re.findall(r'Duration::from_secs\(([\d_]+)\) // the year 2100', (REPO / 'crates/daimon-engine-flag/src/gateway.rs').read_text())
+        self.assertEqual(int(said), program().FOR_GOOD)
 
     # ---- who said it --------------------------------------------------------
 
@@ -666,14 +673,14 @@ class Sown(unittest.TestCase):
         self.assertEqual(ended, self.all(), 'as if nobody had killed it')
 
     def test_one_killed_anywhere_goes_on(self):
-        for where in ('puts_away', 'put', 'sow', 'tell', 'whole', 'compared'):
+        for where in ('puts_away', 'keeps', 'put', 'sow', 'tell', 'whole', 'compared'):
             with self.subTest(where):
                 self.setUp()
                 self.killed_and_again(where)
 
     def test_with_the_index_first_a_kill_would_leave_a_row_with_no_document(self):
         with self.assertRaisesRegex(AssertionError, 'a row with no document'):
-            self.killed_and_again('put', ('self.put(db, new, files)', 'self.sow(key, sown); self.put(db, new, files)'))
+            self.killed_and_again('put', ('self.put(db, new)', 'self.sow(key, sown); self.put(db, new)'))
 
     def test_what_an_entry_wrote_stays_and_what_differs_fails(self):
         for n in (1, 2, 3):

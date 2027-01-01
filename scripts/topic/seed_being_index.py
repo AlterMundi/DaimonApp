@@ -23,8 +23,10 @@ one: who reads them is the door of the apps (crates/daimon-reception/src/cores.r
 
 What the index does not have is kept as text, a file of `history-as-text/` beside STORE for each conversation: the rows of one with no core, those of a session
 that is not there any more, what came to no conversation, and a row whose number the index has for another. The first line says which it is, its title and how
-many rows; each other line is a row with all that the source says of it. Each file is written whole beside and renamed, and never made smaller. In `files/` there
-are the bytes of every file that a row names, which the old engine and the entries keep for some time only.
+many rows; each other line is a row with all that the source says of it. Each file is written whole beside and renamed, and never made smaller.
+
+The files that a row names are where the entries keep them for the apps, beside their store, and there they stay for good: this marks those that are there, as an
+entry does with its own (`keep_gateway_file` of crates/daimon-engine-flag/src/gateway.rs), and puts there what only the old engine has, with no second copy.
 
 What the person put away goes to the store of the entries (`daimon-engine-flag put-away`, where the latest that they said stands), as of the last thing that was
 said there, so that no history brings it back. What is known of a conversation that does not run goes to the index (`daimon-stream knows`).
@@ -64,6 +66,7 @@ RESULT = '<daimon-result>', '</daimon-result>'
 EXCHANGES = 'portable_general_exchange', 'portable_topic_exchange', 'portable_entry_exchange'  # the publications that are the answer of their turn
 NOTES = '\n[Gateway kept the Telegram ', "\n[Gateway kept the app's "  # crates/daimon-stream/src/words.rs, as the next one
 TRIBE_NOTE = "\n\n[This is the paired human's own deliberate @ request"
+FOR_GOOD = 4_102_444_800  # the time of a file that stays: `for_good` of crates/daimon-engine-flag/src/gateway.rs
 CHUNK = 1000  # rows of the index in one transaction: the entries write it too
 PAGE = 256  # STREAM_PAGE of crates/daimon-client/src/v1.rs
 OVER_MATRIX = re.compile(r'[^/]*/[^/]*/matrix:(.+)')  # the obligation of what was sent; of a message that came, its id
@@ -149,7 +152,6 @@ class Docs:
                         self.batch.setdefault(message, id)
         for id, kind, body in db.execute("SELECT id, kind, body FROM docs WHERE kind LIKE 'past\\_%' ESCAPE '\\'"):
             self.past[kind, id] = body
-        self.bytes = {digest for digest, in db.execute('SELECT digest FROM files')}
 
     def reads(self, id, part=None):
         """What the person reads there, as `Cores::text` of crates/daimon-reception/src/cores.rs, or None."""
@@ -173,11 +175,10 @@ class Docs:
         by = doc['author']
         return by['kind'] == 'human' if author['kind'] == 'human' else by != {'kind': 'human', 'id': self.person}
 
-    def opens(self, id, file):
-        """Whether the person can open this file there."""
+    def names(self, id, files):
+        """Whether it has all these files, by their digest: the door gives no other."""
         kind, doc = self.all[id]
-        named = [f for f in (doc.get('attachments') or [] if kind == 'original' else [doc.get('file') or {}]) if f.get('digest') == f'sha256:{file["sha256"]}']
-        return bool(named) and (named[0]['digest'] in self.bytes or digest_of(named[0].get('kept_at')) == file['sha256'])
+        return {f'sha256:{f["sha256"]}' for f in files} <= {f.get('digest') for f in (doc.get('attachments') or [] if kind == 'original' else [doc.get('file') or {}])}
 
 
 def digest_of(path):
@@ -316,10 +317,8 @@ class Seed:
     def place(self, key, row, docs):
         """(how, where): the document that it has by its id, if the person reads there this row; else its own; none where it has nothing to read."""
         for id, part in self.by_id(key, row, docs):
-            if id in docs.all and docs.is_of(row, id, self.author(row)) and (text := docs.reads(id, part)) is not None and alike(row, text):
-                lacks = [f for f in files_of(row) if not docs.opens(id, f)]
-                if row.source.startswith('core_') or not any(self.bytes(f) for f in lacks):
-                    return 'by its id, in parts' if PARTS.fullmatch(id) and docs.all[id][1]['parts'] > 1 else 'by its id', Place(key, docs.all[id][0], id, part)
+            if id in docs.all and docs.is_of(row, id, self.author(row)) and (text := docs.reads(id, part)) is not None and alike(row, text) and docs.names(id, files_of(row)):
+                return 'by its id, in parts' if PARTS.fullmatch(id) and docs.all[id][1]['parts'] > 1 else 'by its id', Place(key, docs.all[id][0], id, part)
         if row.text.strip() or files_of(row):
             return 'its own', Place(key, 'original' if spoken(row) else 'delivery', moved_id(row))
         return 'nothing to read', None
@@ -338,12 +337,8 @@ class Seed:
     # ---- what a core gets ------------------------------------------------
 
     def bytes(self, file):
-        """Where the bytes of a file are for good (the second: and from where they have to be copied), or None."""
-        sha256, kept = file['sha256'], self.texts / 'files' / file['sha256']
-        for path in (kept, *(pathlib.Path(f'{store}.files') / sha256 for store in (self.store, self.flags))):  # `gateway_files` of crates/daimon-engine-flag/src/gateway.rs
-            if digest_of(path) == sha256:
-                return kept, path
-        return None
+        """Where the bytes of a file are: where the entries keep them, or in the old engine; or None."""
+        return next((path for store in (self.flags, self.store) if digest_of(path := pathlib.Path(f'{store}.files') / file['sha256']) == file['sha256']), None)
 
     def document(self, key, row):
         """What the source records of it. It is for the person, whose row it is; for all of a group only where it is known that it was written there."""
@@ -356,22 +351,20 @@ class Seed:
                     'part': 0, 'parts': 1, 'kind': 'answer' if row.source in ('turns', NATIVE) else 'notice', 'state': {'state': 'published', 'message': None, 'at': at}, 'created_at': at}
         author = self.author(row)
         surface = 'telegram' if channel.startswith('telegram:') else 'matrix' if channel == 'matrix' else 'web' if author['kind'] == 'human' else 'internal'
-        files = [{'name': f['name'], 'media_type': f['media_type'], 'bytes': f['bytes'], 'digest': f'sha256:{f["sha256"]}', **({'kept_at': str(kept[0])} if (kept := self.bytes(f)) else {})}
-                 for f in files_of(row)]
+        files = [{'name': f['name'], 'media_type': f['media_type'], 'bytes': f['bytes'], 'digest': f'sha256:{f["sha256"]}'} for f in files_of(row)]
         return {**common, 'author': author, 'surface': surface, 'kind': {'kind': 'voice_transcript' if links.get('voice') else 'file' if files else 'text'}, 'attachments': files,
                 'return_address': {'surface': surface, 'conversation': key, 'message': None}, 'receipts': {'reception': at, 'incorporation': None, 'publication': None},
                 'obligation': {'owner': key, 'state': {'state': 'released'}}, 'refers_to': None, 'consultation': None, 'phase': {'phase': 'answered'}, 'attempts': [], 'declined_by': []}
 
     def writes(self, key, docs, found):
-        """[(kind, id, document)] that the core does not have as they are, and the files that they name."""
-        new, files = [], []
+        """[(kind, id, document)] that the core does not have as they are."""
+        new = []
         for row, (how, place) in found.items():
             if how == 'its own':
                 body = json.dumps(self.document(key, row), ensure_ascii=False, separators=(',', ':'))
                 if docs.past.get((f'past_{place.doc}', place.id)) != body:
                     new.append((f'past_{place.doc}', place.id, body))
-                    files += files_of(row)
-        return new, files
+        return new
 
     @contextlib.contextmanager
     def closed(self, key):
@@ -391,20 +384,30 @@ class Seed:
                 return
             yield None
 
-    def put(self, db, new, files):
-        """All of one core in one transaction, and durable before the index names any of it; the bytes that it names before."""
-        self.keeps(files)
+    def put(self, db, new):
+        """All of one core in one transaction, and durable before the index names any of it."""
         db.execute('PRAGMA synchronous = FULL')
         with db:
             db.execute('BEGIN IMMEDIATE')
             db.executemany('INSERT INTO docs(kind, id, body) VALUES(?, ?, ?) ON CONFLICT(kind, id) DO UPDATE SET body = excluded.body', new)
 
-    def keeps(self, files):
-        for file in files:
-            if (found := self.bytes(file)) and found[0] != found[1]:
-                for folder in (self.texts, found[0].parent):
-                    folder.mkdir(mode=0o700, exist_ok=True)
-                self.whole(found[0], found[1].read_bytes())
+    def keeps(self):
+        """The bytes of all that a row names stay, before anything names them in another place."""
+        files = [f for links, in self.old.execute("SELECT doc FROM integrator_stream WHERE human_id = ? AND json_array_length(doc, '$.files') > 0", (self.person,))
+                 for f in json.loads(links)['files']]
+        if not files:
+            return
+        (folder := pathlib.Path(f'{self.flags}.files')).mkdir(mode=0o700, exist_ok=True)
+        held = os.open(folder, os.O_RDONLY)
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX)  # no entry sweeps it meanwhile
+            for path in filter(None, map(self.bytes, files)):
+                if path.parent != folder:
+                    os.link(path, folder / path.name)
+                os.utime(folder / path.name, (FOR_GOOD, FOR_GOOD))
+            os.fsync(held)
+        finally:
+            os.close(held)
 
     @staticmethod
     def whole(path, said):
@@ -517,7 +520,6 @@ class Seed:
         if not does:
             return 'to write'
         self.texts.mkdir(mode=0o700, exist_ok=True)
-        self.keeps([f for row in rows for f in files_of(row)])
         self.whole(path, said.encode())
         return 'written'
 
@@ -552,7 +554,7 @@ class Seed:
     def door(self):
         """Asks the door of the apps: (its answer, or None and why not)."""
         with tempfile.NamedTemporaryFile('w', suffix='.json') as config:
-            json.dump({'person': self.person, 'index': str(self.index)}, config)
+            json.dump({'person': self.person, 'index': str(self.index), 'files': self.flags}, config)
             config.flush()
             with subprocess.Popen([str(self.programs / 'daimon-reception'), 'ask', config.name], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as p:
                 def ask(operation, **of):
@@ -625,8 +627,8 @@ class Seed:
         for file in files_of(row):
             if ask('file.read', seq=row.seq, sha256=file['sha256'])[0]:
                 ends['files'] += 1
-            elif row.source.startswith('core_') or not self.bytes(file):
-                ends['files that the door does not open, of a core' if row.source.startswith('core_') else 'files that nobody has'] += 1
+            elif not self.bytes(file):
+                ends['files that nobody has'] += 1
             else:
                 wrong.append('files')
         for what in set(wrong):
@@ -659,7 +661,7 @@ class Seed:
                 self.troubles.append(f'{key}: its core cannot be read now')
                 self.waits |= {row.seq for row in rows}
                 return {'rows': len(rows), 'waits': len(rows)}, {}, []
-            lost, found, sown, (new, files) = look(db)
+            lost, found, sown, new = look(db)
         waits = 0
         if does and (new or sown):
             with self.closed(key) as why:
@@ -669,8 +671,8 @@ class Seed:
                     self.waits |= {row.seq for row, _ in sown}
                 else:
                     with contextlib.closing(sqlite3.connect(core, timeout=30, isolation_level=None)) as db:
-                        lost, found, sown, (new, files) = look(db)  # it may have served since
-                        self.put(db, new, files)
+                        lost, found, sown, new = look(db)  # it may have served since
+                        self.put(db, new)
                     self.sow(key, sown)
         ends = collections.defaultdict(collections.Counter)
         for row, (how, _) in found.items():
@@ -687,6 +689,7 @@ class Seed:
             if does:
                 self.knows()  # it is there, of this person and of this release, before anything is written
                 self.puts_away()
+                self.keeps()
             self.by = self.there()
             self.numbers = {held['seq']: of for of, held in self.by.items()}
             sources, cores, lost = collections.defaultdict(collections.Counter), {}, {}
@@ -698,9 +701,6 @@ class Seed:
                     sources[source].update(counts)
             conversations, texts = self.tell(does), self.as_text(lost)
             ended = {which: (len(what[3]), self.text(*what, does)) for which, what in texts.items()}
-            if does:  # also of what the cores sent and got: where they are now they are for some time only, and no document of a core is for the bytes
-                self.keeps([f for links, in self.old.execute("SELECT doc FROM integrator_stream WHERE human_id = ? AND json_array_length(doc, '$.files') > 0", (self.person,))
-                            for f in json.loads(links)['files']])
             compared = {} if action == 'plan' else self.compared(texts, self.waits)
         total = {what: sum(c.get(what, 0) for c in cores.values()) for what in ('rows', 'waits', 'moved', 'sown', 'number taken')}
         return {'total': {**total, 'as text': sum(n for n, _ in ended.values()), 'put away': len(self.away)}, 'compared': compared,

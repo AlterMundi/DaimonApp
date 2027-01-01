@@ -6,6 +6,8 @@ S1. an entry opens a core with what the pass moved there: to it all is as it was
     apps reads every row of the old store, those of before and those that the entry goes on writing.
 S2. another entry serves meanwhile, and writes the same store, its core and the index: the pass leaves that conversation alone, says so and ends with 3. Nothing that
     the entry wrote is lost or changed, and when it is closed another run does the rest.
+S4. a file that the person sends and one that the entry sends are named by their rows: they stay for good where the entries keep them, and once the core has let go
+    of them the door of the apps gives both.
 S3. (only with the earlier release's programs) the earlier entry, with its own adapter, opens a core with every kind of document that the pass moves: it begins
     no turn, sends nothing by it, sees none of it and serves. This release goes on after it, and each of those documents is as the pass wrote it.
 
@@ -207,6 +209,27 @@ def while_another_serves():
         assert len(set(documents.values())) == len(documents), 'two rows share a document'
 
 
+def files_stay():
+    body = b'%PDF of the person'
+    with Being() as b:
+        b.x.bot.files['up'] = body
+        b.x.say(document={'file_id': 'up', 'file_size': len(body), 'file_name': 'plano.pdf', 'mime_type': 'application/pdf'}, caption='Look [fixture:file=modelo.glb]')
+
+        def named():
+            if not b.index.exists():
+                return []
+            with closing(sqlite3.connect(b.index)) as db:
+                return [f['sha256'] for links, in db.execute("SELECT links FROM stream WHERE json_array_length(links, '$.files') > 0 ORDER BY seq") for f in json.loads(links)['files']]
+        wait('both rows', lambda: len(named()) == 2)
+        folder = b.x.root / 'flag.sqlite.files'
+        assert {name: (folder / name).stat().st_mtime for name in named()} == dict.fromkeys(named(), real.program().FOR_GOOD)
+        kept(b.x)
+        stops(b.x)
+        stops(b.y)
+        code, said = b.ended(b.seeds())
+        assert (code, said['compared']['files']) == (0, 2), said['compared']
+
+
 def with_the_earlier():
     earlier = pathlib.Path(sys.argv[3]).resolve()
     with Being() as b:
@@ -250,4 +273,5 @@ def with_the_earlier():
 if __name__ == '__main__':
     run([('S3 the earlier release opens what the pass moved and serves, and this one goes on', with_the_earlier)] if len(sys.argv) > 3 else [
         ('S1 an entry opens a core with what the pass moved, and goes on as before', opens_with_it),
-        ('S2 another entry serves and writes meanwhile: its core is left for another run', while_another_serves)])
+        ('S2 another entry serves and writes meanwhile: its core is left for another run', while_another_serves),
+        ('S4 a file that a row names stays for good and the door gives it', files_stay)])

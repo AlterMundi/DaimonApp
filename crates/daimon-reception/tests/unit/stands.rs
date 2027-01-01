@@ -88,7 +88,7 @@ impl Being {
     }
 
     fn asks(&self, id: &str) -> Result<Stands, Refusal> {
-        let mut cores = Cores::of(&self.config.person);
+        let mut cores = Cores::of(&self.config.person, None);
         let journal = self.dir.path().join("flag.sqlite");
         let id = OriginalId(id.into());
         stands(&self.config, &journal, &self.all, &mut cores, &id)

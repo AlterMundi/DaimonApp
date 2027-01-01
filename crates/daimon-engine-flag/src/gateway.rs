@@ -115,7 +115,12 @@ pub fn stage_gateway_file(store: &Path, bytes: &[u8]) -> Result<String, FlagErro
     let touched = {
         let _held = hold(&dir, FlockOperation::LockExclusive)
             .map_err(|e| file_error("the staging directory", e))?;
-        std::fs::File::open(&path).and_then(|f| f.set_modified(SystemTime::now()))
+        std::fs::File::open(&path).and_then(|f| {
+            if f.metadata()?.modified()? == for_good() {
+                return Ok(());
+            }
+            f.set_modified(SystemTime::now())
+        })
     };
     if touched.is_ok() {
         let kept = read_gateway_file(store, &sha, bytes.len() as u64)?;
@@ -152,6 +157,30 @@ pub fn stage_gateway_file(store: &Path, bytes: &[u8]) -> Result<String, FlagErro
         file_error("the staged file cannot be kept", e)
     })?;
     Ok(sha)
+}
+
+/// The time that a staged file has when a message names it: it is kept for as
+/// long as the message is. Every entry of the host sweeps this one directory,
+/// some of an earlier release, and to all of them a time that is still to come is
+/// of one staged just now: this is the one mark that none of them removes.
+fn for_good() -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(4_102_444_800) // the year 2100
+}
+
+/// A message names this staged file: it does not go with the others. Whether it
+/// is there.
+pub fn keep_gateway_file(store: &Path, sha256: &str) -> Result<bool, FlagError> {
+    let failed = |e| file_error("the staged file is not kept for good", e);
+    let dir = gateway_files(store);
+    let marked = hold(&dir, FlockOperation::LockExclusive).and_then(|_held| {
+        // To read it is enough to change its time.
+        std::fs::File::open(dir.join(sha256))?.set_modified(for_good())
+    });
+    match marked {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(failed(e)),
+    }
 }
 
 /// The staging directory, held for as long as what it gives is kept.
@@ -369,8 +398,9 @@ impl FlagStore {
 
     /// Bounds the files staged beside `store`: those older than 30 days go,
     /// and past 5 GB the oldest, never one that a delivery not shown yet or a
-    /// message not taken yet still needs, nor one staged in the last hour: the
-    /// 5 GB are what a sweep goes back to, not a ceiling at every moment. One
+    /// message not taken yet still needs, nor one staged in the last hour, nor one
+    /// that a message names ([`keep_gateway_file`]): where those alone are more
+    /// than 5 GB it says so, and they all stay. The 5 GB are what a sweep goes back to, not a ceiling at every moment. One
     /// sweep at a time: another one meanwhile does nothing.
     pub fn bound_gateway_files(&self, store: &Path) -> Result<(), FlagError> {
         self.bound_files(store, MOST_BYTES)
@@ -407,7 +437,12 @@ impl FlagStore {
                  OR EXISTS(SELECT 1 FROM outbox WHERE state <> 'settled' AND instr(document, ?1))
                  OR EXISTS(SELECT 1 FROM journal WHERE applied = 0 AND instr(payload, ?1))",
         )?;
+        let mut kept = 0;
         for (old, bytes, path) in files {
+            if std::fs::metadata(&path).and_then(|m| m.modified()).ok() == Some(for_good()) {
+                kept += bytes;
+                continue;
+            }
             if old < FRESH || (old < KEPT && total <= most) {
                 break;
             }
@@ -417,6 +452,11 @@ impl FlagStore {
             }
             std::fs::remove_file(&path).map_err(failed)?;
             total -= bytes;
+        }
+        if kept > most {
+            return Err(FlagError::File(format!(
+                "the files that messages name are {kept} bytes, more than {most}: none of them was removed"
+            )));
         }
         Ok(())
     }
@@ -676,6 +716,41 @@ mod tests {
         s.gateway_delivered(&d.conversation, "d-f", "native:1", 3)?;
         s.bound_gateway_files(&store)?;
         assert!(!there(&shown) && there(&sent));
+        std::fs::remove_dir_all(&dir).map_err(|e| file_error("test", e))?;
+        Ok(())
+    }
+
+    /// A file that a message names stays, however old and however many they are,
+    /// also for a sweep that looks only at its age, as those of before do.
+    #[test]
+    fn what_a_message_names_is_kept_for_good() -> Result<(), FlagError> {
+        let dir = std::env::temp_dir().join(format!("flag-named-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(|e| file_error("test", e))?;
+        let store = dir.join("flag.sqlite");
+        let s = FlagStore::open(&store)?;
+        assert!(!keep_gateway_file(&store, &"0".repeat(64))?);
+        let (named, other) = (
+            stage_gateway_file(&store, b"named")?,
+            stage_gateway_file(&store, b"other")?,
+        );
+        for sha in [&named, &other] {
+            std::fs::File::open(gateway_files(&store).join(sha))
+                .and_then(|f| f.set_modified(SystemTime::now() - KEPT * 2))
+                .map_err(|e| file_error("test", e))?;
+        }
+        assert!(keep_gateway_file(&store, &named)?);
+        assert_eq!(stage_gateway_file(&store, b"named")?, named); // Once more: no less.
+        let time = std::fs::metadata(gateway_files(&store).join(&named))
+            .and_then(|m| m.modified())
+            .map_err(|e| file_error("test", e))?;
+        assert!(time.elapsed().unwrap_or_default() < FRESH);
+        s.bound_gateway_files(&store)?;
+        assert_eq!(read_gateway_file(&store, &named, 9)?, b"named");
+        assert!(read_gateway_file(&store, &other, 9).is_err());
+        // Past the bound it is told, and not removed.
+        let told = s.bound_files(&store, 4).map_err(|e| e.to_string());
+        assert!(told.is_err_and(|e| e.contains("5 bytes, more than 4")));
+        assert_eq!(read_gateway_file(&store, &named, 9)?, b"named");
         std::fs::remove_dir_all(&dir).map_err(|e| file_error("test", e))?;
         Ok(())
     }

@@ -7,7 +7,7 @@ use std::time::Duration;
 use daimon_core::files::digest_of;
 use daimon_core::history::PAST;
 use daimon_core::model::{Attachment, Audience, Delivery, Original, Turn};
-use daimon_engine_flag::identity;
+use daimon_engine_flag::{identity, read_gateway_file};
 use daimon_stream::{Conversation, Words, words};
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, params};
 use serde::de::DeserializeOwned;
@@ -35,14 +35,17 @@ impl From<rusqlite::Error> for Lacks {
 #[derive(Debug)]
 pub struct Cores {
     person: String,
+    /// The store of the entries: the files that a message names are kept beside it.
+    files: Option<PathBuf>,
     open: HashMap<PathBuf, Connection>,
 }
 
 impl Cores {
     /// Those of the being of `person`.
-    pub fn of(person: &str) -> Self {
+    pub fn of(person: &str, files: Option<PathBuf>) -> Self {
         Self {
             person: person.to_owned(),
+            files,
             open: HashMap::new(),
         }
     }
@@ -100,9 +103,15 @@ impl Cores {
         if let Some(body) = body {
             return Ok(body);
         }
-        // One that the harness opens by itself is beside, by its path.
-        let path = kept.ok_or(Lacks::Gone)?;
-        whole(Path::new(&path), &digest)
+        // One that the harness opens by itself is beside, by its path. A core lets go
+        // of the others once they are given: they are where the entries keep them.
+        let beside = kept.map(|path| whole(Path::new(&path), &digest));
+        let here = |store: &PathBuf| read_gateway_file(store, sha256, MAX_FILE).ok();
+        match (beside, self.files.as_ref().and_then(here)) {
+            (Some(Ok(body)), _) | (_, Some(body)) => Ok(body),
+            (Some(Err(why)), None) => Err(why),
+            (None, None) => Err(Lacks::Gone),
+        }
     }
 
     /// What was said, if it was to this person: that a row points to it gives no
