@@ -143,17 +143,17 @@ def stop(node):
     node.entry.wait(10)
 
 
-def asked_back(node, reads=0):
+def asked_back(node, reads=0, *look):
     """What `rollback-check` says, whole, for a release that says `reads` of itself, 0 before any said it. With nothing that keeps that one from taking
-    over, and the entry down, it leaves there what it needs."""
-    done = subprocess.run([str(BIN / 'daimon-entry'), 'rollback-check', str(node.root / 'entry.json'), *(('--for', str(reads)) if reads else ())],
+    over, and the entry down, it leaves there what it needs; with `--look` nothing, and the entry may run."""
+    done = subprocess.run([str(BIN / 'daimon-entry'), 'rollback-check', str(node.root / 'entry.json'), *(('--for', str(reads)) if reads else ()), *look],
                           capture_output=True, text=True, timeout=60)
     assert done.returncode in (0, 1), done
     return json.loads(done.stdout)
 
 
-def check(node, reads=0):
-    return asked_back(node, reads)['blockers']
+def check(node, reads=0, *look):
+    return asked_back(node, reads, *look)['blockers']
 
 
 def knows_projects(program_dir):
@@ -170,7 +170,7 @@ def left(node):
 def holds(node):
     """The commission that keeps an earlier release from taking over: one that follows `current` (1, 2) and does not see it; this one (3) does."""
     [named] = check(node, 1)
-    assert 'kept for one project' in named and 'commission' in named and named in check(node) and check(node, 2) == [named] and check(node, 3) == [], named
+    assert 'kept for one project' in named and 'commission' in named and named in check(node) and check(node, 2) == [named] and check(node, 3, '--look') == [], named
     return named
 
 

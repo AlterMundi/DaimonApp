@@ -502,7 +502,7 @@ def step_cut_with_its_harness(route):
             wait(f'step {n} at work', lambda: len(steps_of(x, 'Tidy the shed')) == n and any(
                 t['state'] == 'running' for t in x.observe()['turns']), 40)
         def noted():
-            p = subprocess.run([str(BIN / 'daimon-entry'), 'rollback-check', str(x.root / 'entry.json')], capture_output=True, text=True, timeout=60)
+            p = subprocess.run([str(BIN / 'daimon-entry'), 'rollback-check', str(x.root / 'entry.json'), '--look'], capture_output=True, text=True, timeout=60)
             return [n for n in json.loads(p.stdout).get('notes', []) if 'an earlier entry leaves it waiting' in n]
         x.say('Before [fixture:reply=First]')
         wait('the first answer', lambda: x.texts('First'))
