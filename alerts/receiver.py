@@ -7,7 +7,7 @@ survive a restart.
 
 What it found is left in files of this being, each with when it was looked at and until
 when it holds: one that is old, or cannot be read, says that it is not known.
-- `daimon-report.json`: what the daimon handles, for its heartbeat;
+- `daimon-report-RECEIVING.json`: what the daimon handles, for its heartbeat;
 - `person-RECEIVING.json`: what concerns the person, in the words of each language, for their apps;
 - `view.json`: the whole look with its deliveries, for who repairs.
 Each says whose it is (`receiving`): one of another scope, person or credential is of nobody here.

@@ -55,7 +55,7 @@ pub(super) fn validate(sources: &[HeartbeatReportSource]) -> Result<()> {
 
 /// The reports of who watches the alerts, of any version: each one has to say
 /// until when it holds, and whose it is, which is the end of its name too: who
-/// chose the file chose what is selected for it.
+/// chose the file chose what is selected for it. Nothing else has such a name.
 const DATED: &str = "telecodex.daimon-alert-report/";
 
 /// Whether a report is of now: one that says until when it holds (`valid_until`,
@@ -65,7 +65,7 @@ fn holds(document: &Value, path: &std::path::Path) -> bool {
     let of_alerts = (document["schema"].as_str()).is_some_and(|schema| schema.starts_with(DATED));
     let name = path.file_stem().and_then(std::ffi::OsStr::to_str);
     let its = name.and_then(|name| name.strip_prefix("daimon-report-"));
-    if of_alerts && (its.is_none() || its != document["receiving"].as_str()) {
+    if of_alerts != its.is_some() || (of_alerts && its != document["receiving"].as_str()) {
         return false;
     }
     match document.get("valid_until") {
@@ -368,8 +368,13 @@ mod tests {
             if let Some(until) = until {
                 report["valid_until"] = until;
             }
-            std::fs::write(&source.path, report.to_string()).unwrap();
-            snapshot(&source).unwrap().0["state"] == "available"
+            let at = if schema == "another" {
+                named("other.json")
+            } else {
+                source.clone()
+            };
+            std::fs::write(&at.path, report.to_string()).unwrap();
+            snapshot(&at).unwrap().0["state"] == "available"
         };
         let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs_f64();
         let of = |version: &str| format!("{DATED}{version}");
@@ -390,6 +395,12 @@ mod tests {
             let other = snapshot(&named(name)).unwrap().0;
             assert_eq!(other, json!({"state": "unavailable"}), "{name}");
         }
+        // nor a report of something else with the name of one of these
+        std::fs::copy(dir.path().join("other.json"), &source.path).unwrap();
+        assert_eq!(
+            snapshot(&source).unwrap().0,
+            json!({"state": "unavailable"})
+        );
     }
 
     fn incident(id: &str, state: &str, severity: &str, summary: &str, revision: u64) -> Value {
