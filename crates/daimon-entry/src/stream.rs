@@ -1019,17 +1019,26 @@ impl Writer {
 
     /// The order of the being follows from now on what the table has of this
     /// conversation, apart. `core`: the store with its words; `status`: where
-    /// this entry says how it is.
-    pub(crate) fn followed(mut self, home: &Home, core: PathBuf, status: &str) -> Self {
+    /// this entry says how it is; `being`: what the being is called. The folder
+    /// of the entry is the one of `core`.
+    pub(crate) fn followed(
+        mut self,
+        home: &Home,
+        being: &str,
+        core: PathBuf,
+        status: &str,
+    ) -> Self {
         self.order = Some(Order::follow(Place {
             store: self.path.clone(),
             human: self.human.to_string(),
             scope: self.scope.clone(),
             home: home.id.clone(),
+            dir: core.parent().unwrap_or(Path::new("")).to_owned(),
             core,
             chat: self.chat,
             thread: self.thread,
             name: home.name.clone(),
+            being: being.to_owned(),
             status: status.to_owned(),
         }));
         self

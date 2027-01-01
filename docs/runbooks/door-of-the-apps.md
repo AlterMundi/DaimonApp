@@ -136,6 +136,13 @@ on its way or in doubt. Only the app knows what it has in doubt, so it is the ap
    are accepted, listed and taken back here (above). An app that says nothing of what it
    understands (before 0.3.14) has no way in from then on.
 
+## What the general conversation is called
+
+The one whose `reception.json` says `"general": true` is called as the being (`being` in
+`entry.json`), unless the person gave it a name with `/rename`: that one stays. A title that was
+taken from what was said first is no name. Its entry writes it in the index, and the door shows
+what is there.
+
 ## The way back
 
 - **The address**: without `/app` in the proxy (it has to answer 404, not 502) the apps go back
