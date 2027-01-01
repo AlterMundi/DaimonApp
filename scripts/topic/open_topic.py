@@ -383,7 +383,7 @@ class Host:
                       'mcp-servers.json': pathlib.Path(servers).read_text() if servers else '{"mcpServers": {}}\n',
                       files[-1]: (UNITS / f'daimon-{model}.service').read_text(), **({files[2]: like.relay} if like.relay else {})}
             # What the model has beside its own files, a login for example, is one for all: it is not made for each Topic.
-            own = [like.entry.get(k) for k in ('dir', 'door', 'ready_file', 'relay_secret', 'control_secret')] + [like.entry['conversation'].get('seed_file'), servers]
+            own = [like.entry.get(k) for k in ('dir', 'door', 'publication_socket', 'ready_file', 'relay_secret', 'control_secret')] + [like.entry['conversation'].get('seed_file'), servers]
             own = {pathlib.Path(v).relative_to(like.at).parts[0] for v in own if v and pathlib.Path(v).is_relative_to(like.at)} | {'mcp-servers.json'}
             text = {}
             for f, t in source.items():
@@ -416,6 +416,9 @@ class Host:
             if not app:
                 private(at / 'relay.env', f'THREAD={thread}\n')
         (at / 'door').mkdir(mode=0o700, exist_ok=True)
+        socket = json.loads(text[files[0]]).get('publication_socket')
+        if socket and pathlib.Path(socket).is_relative_to(at):  # the general has one, and its entry does not start without the folder
+            pathlib.Path(socket).parent.mkdir(mode=0o700, exist_ok=True)
         for f, t in text.items():
             private(at / f'{f}.next', releases.follows(name, t))
 

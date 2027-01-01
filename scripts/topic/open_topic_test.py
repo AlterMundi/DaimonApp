@@ -116,6 +116,18 @@ class Case(unittest.TestCase):
         at.mkdir(exist_ok=True)
         return at
 
+    def test_one_that_publishes_has_the_folder_of_its_socket_before_it_starts(self):
+        """The general of a being: its entry does not make the folder, and does not start without it."""
+        at = self.at()
+        self.host().stage('t60', at, NEW('100:60', 'Garden'))
+        self.assertFalse((at / 'owner').exists(), 'this one publishes nothing')
+        self.entry['publication_socket'] = f'{self.model}/owner/publication.sock'
+        (self.model / 'owner').mkdir()  # what the model has is its own, never shared
+        for _ in range(2):
+            self.host().stage('t60', at, NEW('100:60', 'Garden'))
+        self.assertEqual(json.loads((at / 'entry.json.next').read_text())['publication_socket'], f'{at}/owner/publication.sock')
+        self.assertEqual((at / 'owner').stat().st_mode & 0o777, 0o700)
+
     def test_a_new_topic_takes_the_settings_of_its_model_and_nothing_that_is_its_own(self):
         at = self.at()
         self.host().stage('t60', at, NEW('100:60', 'Garden'))
