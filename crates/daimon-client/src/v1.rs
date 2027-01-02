@@ -8,6 +8,12 @@ use serde_json::{Map, Value};
 
 /// The identity of the API in its own answers.
 pub const API: &str = "daimon.gateway-client/v1";
+/// What this client understands of it. It goes up with a change that a client of
+/// before would not understand, or would take for something else.
+pub const UNDERSTANDS: u32 = 1;
+/// The header where each request says it: a program that serves it may refuse an
+/// older one.
+pub const UNDERSTANDS_HEADER: &str = "x-client-understands";
 /// The most events one page of the stream has.
 pub const STREAM_PAGE: usize = 256;
 /// The most instructions one read of `stream.events` may name.
