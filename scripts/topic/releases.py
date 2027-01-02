@@ -90,7 +90,7 @@ def record(at):
         kept = json.loads((at / 'release.json').read_text())
     except (FileNotFoundError, NotADirectoryError):
         return {}
-    if type(kept) is not dict or any(type(kept.get(what) or '') is not str for what in ('ran', 'opened')):
+    if type(kept) is not dict or any(type(kept.get(what, '')) is not str for what in ('ran', 'opened')):
         raise ValueError(f'{at / "release.json"} is no record of a Topic')
     return kept
 
