@@ -31,6 +31,8 @@ R6. beside the messages: where each one stands, for who gave it and never
     puts away, the same with another version of the door, comes back by itself
     with what they say there; what is wrong, until what was written is old; what
     the person may not do any more, which their device does not either.
+    Of two phones that ask, the one that who takes care of the home lets in by
+    its code, and no other, also if the door started again meanwhile.
 R7. what was said aloud keeps its place: what is written after it waits until it
     is written down, which is asked once. One that another start of the entry cut,
     or that cannot be written down, is given as a file in its place, and that is said.
@@ -52,6 +54,7 @@ import json
 import os
 import pathlib
 import re
+import secrets
 import shutil
 import socket
 import sqlite3
@@ -161,7 +164,7 @@ class Door:
             'person': str(HUMAN), 'index': str(self.index), 'main': main.key, 'listen': f'127.0.0.1:{self.port}', 'files': str(main.root / 'flag.sqlite'),
             'sounds': {'folder': str(self.root / 'sounds'), 'days': 30, 'most': 1 << 20},
             'alerts': str(self.root / 'person.json'), 'devices': {'folder': str(self.root / 'grants'), 'settings': str(self.root / 'web.toml')},
-            'state': str(self.root / 'state')}))
+            'accepts': {'entry': '/x/'}, 'state': str(self.root / 'state')}))
         (self.root / 'state').mkdir(mode=0o700)
         (self.root / 'gateway.toml').write_text(f'startup_admin_ids = [{HUMAN}]\n[session_control]\nhuman_id = {HUMAN}\n')
         self.permits('artifact_access', 'alerts_access', 'workspace_access')
@@ -617,6 +620,28 @@ def beside_the_messages():
         said = subprocess.run([str(BIN / PROGRAM), 'devices', str(door.root / 'reception-config.json')], capture_output=True, text=True, timeout=20)
         one = json.loads(said.stdout)
         assert (one['label'], one['by']) == ('A phone', 'door') and sha(SECRET) not in said.stdout, said
+
+        # two phones ask, the door starts again, and who takes care of the home lets one in by its code
+        def program(*args):
+            p = subprocess.run([str(BIN / PROGRAM), args[0], str(door.root / 'reception-config.json'), *args[1:]], capture_output=True, text=True, timeout=20)
+            return p.returncode, [json.loads(line) for line in p.stdout.splitlines()]
+        new = {name: secrets.token_urlsafe(32) for name in ('The phone of Amelie', 'Another')}
+        codes = {}
+        for name, secret in new.items():
+            code, said = door.ask('/devices/ask', {'challenge': sha(secret), 'label': name, 'device': 'phone'})
+            assert code == 200, said
+            codes[name] = said['code']
+        by = ('--operator', 'human:telegram:1', '--authorization', 'Nicolás, by CompAII')
+        door.version('second')
+        code, (said,) = program('accept', *by)
+        assert (code, said['state'], {o['label']: o['code'] for o in said['waiting']}) == (1, 'choose', codes), said
+        code, (said,) = program('accept', codes['The phone of Amelie'], *by)
+        assert (code, said['state'], said['device']['label']) == (0, 'accepted', 'The phone of Amelie'), said
+        claim = lambda name: door.ask('/devices/claim', {'secret': new[name]})[1]['state']  # noqa: E731
+        assert [claim(name) for name in new] == ['accepted', 'waiting']
+        assert [o['label'] for o in program('asks')[1]] == ['Another']
+        assert program('accept', codes['The phone of Amelie'], *by) == (1, [{'state': 'nobody'}])
+        assert {o['label']: o['approved'] and o['approved']['operator'] for o in program('devices')[1]} == {'A phone': None, 'The phone of Amelie': by[1]}
 
         # it is taken back at the Home: the next thing that it asks is refused, and nothing of it is given
         (door.root / 'grants' / f'{sha(SECRET)}.json').unlink()

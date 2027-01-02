@@ -76,6 +76,21 @@ const home = more => ({ devices: [], waits: true, calls: [], fail: () => null, .
   await page.press("#devices", "Try again");
   assert.match(page.list(), /Phone/);
 
+  // One that who takes care of the home let in says who and when; the others do not. What was said is no name.
+  const approved = { operator: "human:telegram:1", user: 1000, said: "Nicolás, by CompAII", at: 86400 * 40 + 60 * 90 };
+  const shown = async more => {
+    const device = { id: "c".repeat(64), label: "New", used: 1, expires: 2, approved: { ...approved, ...more } };
+    one = home({ waits: false, devices: [device, { id: "b".repeat(64), label: "Old", used: 1, expires: 2, approved: null }] });
+    page = await open(one, "");
+    assert.equal(page.list().split("takes care").length, 2);
+    return page.list();
+  };
+  const moment = new Date(approved.at * 1000).toLocaleString("en", { day: "numeric", month: "long", hour: "2-digit", minute: "2-digit" });
+  const first = await shown({}), second = await shown({ operator: "human:telegram:2" }), unsaid = await shown({ said: null });
+  for (const list of [first, unsaid]) assert.ok(list.includes(`by human:telegram:1, who takes care of this home, on ${moment}.`), list);
+  assert.ok(second.includes("by human:telegram:2,") && !second.includes("telegram:1"), second);
+  assert.ok(first.includes("Said then: “Nicolás, by CompAII”") && !unsaid.includes("Said then"), first);
+
   // The same when one is removed.
   one = home({ waits: false, devices: [{ id: "b".repeat(64), label: "Old", used: 1, expires: 2 }] });
   page = await open(one, "");

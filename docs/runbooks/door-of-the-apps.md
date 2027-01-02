@@ -197,6 +197,51 @@ taken from what was said first is no name. Its entry writes it in the index, and
 what is there. `being` in the same file is not a name: it is the key of the body and of the
 memory, and stays when a being is called in another way.
 
+## What the general conversation is called
+
+The one whose `reception.json` says `"general": true` is called as the being, which is
+`conversation.name` in its `entry.json`, unless the person gave it a name with `/rename`: that one stays. A title that was
+taken from what was said first is no name. Its entry writes it in the index, and the door shows
+what is there. `being` in the same file is not a name: it is the key of the body and of the
+memory, and stays when a being is called in another way.
+
+## Letting an app in by name
+
+An app that asks to be a device waits for half an hour. Its person accepts it on the page that
+the app opens, signed in at their Home. When they cannot, who takes care of the home lets it in
+for them, with no step of theirs: the app that is waiting comes in by itself.
+
+    bin/daimon-reception accept ~/.config/daimon-reception/door.json \
+        --operator human:telegram:160773344 --authorization "Nicolás, run by CompAII"
+
+- **Where**: on the machine where the door of that home is, as the user that it runs as. There
+  is no way to do it over the network: who may run it could already write the devices.
+  `home-sign-in approve NAME`, which lets a browser in at a home by the name of its person, does
+  not come here yet: it is of the homes of the cluster, and is to find the home of that name and
+  run there `accept CONFIG [CODE] --operator WHO [--authorization WORDS]`. Until it does, this one
+  is run by hand on that machine.
+- **What it says**: one line of JSON, and it ends well only with the first.
+  `{"state": "accepted", "device": …}`: that one is in. `{"state": "choose", "waiting": […]}`:
+  more than one waits and none was accepted; show the `label` and the hour (`asked`, in seconds)
+  of each one, and say the `code` of the right one after the configuration. `{"state": "nobody"}`:
+  nobody waits, or not with this code; the app has to ask again.
+- **Who did it** is kept in the grant that it made, with the hour: the `operator`, who is named as
+  for the sign-in (`human:telegram:…`); the user of the machine that ran it; and the words of
+  `--authorization`, only as what was said. One that its person accepts on the page has none of it.
+- **The home sees it**: its person on the page of their devices, with the operator, the day and the
+  hour, where they take one back, and its daimon with `devices CONFIG`, in `approved`.
+- **For whom**: always for the paired person of that home, and only while they are let in.
+- **Asking needs no credential**, so the only one that waits may be of somebody else. Look at the
+  `label`, the `code` and the hour of the one that was accepted, and say them to who asked for it.
+  The `label` is what the app says of itself: it decides nothing. The person takes a device back
+  on the page of their devices.
+- `bin/daimon-reception asks CONFIG` only shows those that wait, 16 at most. They are kept in
+  `asks`, in the folder of the door. Whether it is in, and who let it in, is said only by its
+  grant, in the folder of the devices. One that is taken back does not wait again: its app asks anew.
+
+It works for the apps that ask at the door. One that asks at the web waits in the web, and this
+command does not see it.
+
 ## The way back
 
 - **The address**: without `/app` in the proxy (it has to answer 404, not 502) the apps go back

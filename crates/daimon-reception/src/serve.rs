@@ -158,6 +158,7 @@ fn app_for(
     let follows = tokio::spawn(follow(config.clone(), (kept, tail), tell, count));
     let works = Works::default();
     let seen = config.state.as_deref().map(Seen::new);
+    let asks = Asks::new(config.state.as_deref());
     let shared = Arc::new(Shared {
         config,
         person,
@@ -168,7 +169,7 @@ fn app_for(
         told,
         missed,
         reading: Semaphore::new(READS),
-        asks: Asks::default(),
+        asks,
         works: works.clone(),
     });
     let app = Router::new()
@@ -1232,7 +1233,8 @@ async fn waiting(
     Path(name): Path<String>,
 ) -> Result<Response, No> {
     person(&of, &headers).await?;
-    Ok(private(Json(of.asks.waiting(&name)?)))
+    let said = kept(&of, move |of| of.asks.waiting(&of.grants, of.person, &name));
+    Ok(private(Json(said.await?)))
 }
 
 #[derive(Deserialize)]
@@ -1264,7 +1266,7 @@ async fn removes(
     if !accept::is_name(&name) {
         return Err(accept::Not::Nobody("No such device").into());
     }
-    kept(&of, move |of| Ok(of.grants.remove(of.person, &name)?)).await?;
+    kept(&of, move |of| of.asks.remove(&of.grants, of.person, &name)).await?;
     Ok(private(Json(json!({}))))
 }
 
