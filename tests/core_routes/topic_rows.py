@@ -1130,10 +1130,15 @@ def stopped_by_quota():
         assert 'stopped at that boundary: c1cut4, a1cut2. Resume' in prompt, prompt
 
 
+# An entry writes to Telegram a number of times a minute and no more
+# (telegram.rs): a row that says much in little time waits for the next one.
+A_MINUTE = 90
+
+
 def status(x):
     before = len(x.texts('Status of'))
     x.say('/status', control={'command': '/status', 'args': ''})
-    return wait('its status', lambda: x.texts('Status of')[before:])[0].splitlines()
+    return wait('its status', lambda: x.texts('Status of')[before:], A_MINUTE)[0].splitlines()
 
 
 def another_version():
@@ -1217,6 +1222,29 @@ def home_grants():
                 if state == 'configured':
                     line = used(x)['home']['command']
                     assert line[-4:] == ['--base', 'https://home.example.org', '--credential', str(grant)], line
+
+
+def codex_gives_it():
+    """The being's own text reaches Codex once: by the `AGENTS.md` of the home
+    its process is started with, or from the entry where that is not it."""
+    def given(put):
+        with tempfile.TemporaryDirectory(prefix='core-own-') as tmp:
+            home = pathlib.Path(tmp)
+            put(home / 'AGENTS.md')
+
+            def at(root):
+                return {'args': [*entry_adapter(BIN, 'codex')['args'], '--env', f'CODEX_HOME={home}']}
+            with topic('codex', at, standing_identity=standing) as x:
+                x.say('Work')
+                wait('the answer', lambda: settled(x, 'Work'))
+                [native] = [json.loads(p.read_text()) for p in (x.root / 'entry' / 'adapter').glob('native-*.json')]
+                assert x.health()['own_text_bytes'] == len(OWN)
+                return native['identity']
+    for put, times in ((lambda f: f.write_text(OWN + '\n'), 0), (lambda f: f.write_text('Another. ' + OWN), 1),
+                       (lambda f: None, 1), (os.mkfifo, 1)):
+        text = given(put)
+        assert text.startswith(f'{STANDING}\n\n' + OWN * times) and text.count(OWN) == times, text[:300]
+        assert '## Commissions' in text, text[:300]
 
 
 @contextlib.contextmanager
@@ -1440,7 +1468,7 @@ def what_pays(route):
         assert set(says(NOTHING, code='529 Overloaded')[told:]) == {'automatic'}, 'that was no turn by itself'
         assert paying(x) == ('unknown', 'unknown'), paying(x)
         x.say('/goal clear', control={'command': '/goal', 'args': 'clear'})
-        wait('the goal is cleared', lambda: x.texts('Goal cleared'))
+        wait('the goal is cleared', lambda: x.texts('Goal cleared'), A_MINUTE)
         wait('at rest', lambda: all(t['result'] for t in x.observe()['turns']))
         # Another Claude starts knowing nothing of this.
         x.restart()
@@ -1639,6 +1667,7 @@ def idle_logins():
 
 
 STANDING = 'I am Test, and this is who I am.'
+OWN = 'My own long story, whole. ' + 'I remember. ' * 2000 + 'Here it ends.'
 PICTURE = b'\x89PNG\r\n\x1a\n not really'
 
 
@@ -1663,6 +1692,11 @@ def standing(root):
     path = root / 'identity.md'
     path.write_text(STANDING)
     path.chmod(0o600)
+    # The being's own text, where its harness read it before, by a link.
+    own = root / 'AGENTS.md'
+    own.write_text(OWN)
+    own.chmod(0o600)
+    (root / 'OWN-TEXT.md').symlink_to(own)
     return str(path)
 
 
@@ -1690,7 +1724,7 @@ def as_the_old_worker(route, options, evidence, plugins=False):
         assert len(served) == 1 and workers(x) == served, f'another worker: {served}, {workers(x)}'
         [record] = [json.loads(p.read_text()) for p in state.glob('native-*.json')]
         assert (given(x, 'First, with a skill'), given(x, 'Look at it')) == (1, 1), history(x)
-        assert STANDING in (record.get('identity') or ''), record.get('identity')
+        assert f'{STANDING}\n\n{OWN}' in (record.get('identity') or ''), record.get('identity')
         assert not any(STANDING in text for text in history(x)), 'the identity at the rank of a message'
         servers, skills, model, effort, pictures = evidence(state, record, x)
         assert set(servers) == {'daimon', 'dmk', 'drive', *([] if plugins else ['shared_skills'])}, servers
@@ -2132,6 +2166,7 @@ if __name__ == '__main__':
          ('Y Codex: a memory writer its own configuration defines too signs nothing either while the body is not verified',
           lambda: body_unverified('codex', defined_too=True)),
          ('H Codex: a topic gets its own Home grant, another gets none', home_grants),
+         ("I Codex: the being's own text comes once, from its home or from the entry", codex_gives_it),
          ("P Claude: the pool's seat is the only way to pay, across a restart", seat),
          ("P Claude: a call of an owner's component is served by its pool, and the topic keeps its seat", owner_call),
          ('P Claude: a body with no login is lent a seat of its pool, and the topic keeps its own', lent_seat),

@@ -21,10 +21,11 @@ use crate::ids::{
 use crate::model::{
     Author, AuthorEvidence, BindingState, BoundAfter, ConsultScope, Consultation,
     ConsultationState, Conversation, Delivery, DeliveryKind, DeliveryState, Embodiment,
-    FenceReason, Goal, GoalStatus, Hold, HoldScope, InputKind, InterruptCause, InterruptReason,
-    Obligation, ObligationState, Original, Phase, ProgressText, ProjectMark, Receipts,
-    RefusalReason, ResolveAction, ReturnAddress, Session, SessionState, Spend, StopRecord, Surface,
-    SurfaceEnvelope, Turn, TurnClock, TurnKind, TurnResult, TurnState, WakeClass,
+    FenceReason, Goal, GoalStatus, Handoff, Hold, HoldScope, InputKind, InterruptCause,
+    InterruptReason, Obligation, ObligationState, Original, Phase, Producer, ProgressText,
+    ProjectMark, Receipts, RefusalReason, ResolveAction, ReturnAddress, Session, SessionState,
+    Spend, StopRecord, Surface, SurfaceEnvelope, Turn, TurnClock, TurnKind, TurnResult, TurnState,
+    WakeClass,
 };
 
 /// What a goal waits for, from its stored turns (#1823, design §10.1).
@@ -152,6 +153,7 @@ impl Core {
                 untold_cuts: Vec::new(),
                 home_surface: None,
                 told_closed: false,
+                left_out: Vec::new(),
             });
             Ok(())
         })
@@ -226,10 +228,29 @@ impl Core {
         seed: Option<String>,
         send_again: Vec<OriginalId>,
     ) -> Result<SessionId, CoreError> {
+        let handoff = Handoff::with(seed);
+        self.switch_handing(now, conversation, harness, by, reason, handoff, send_again)
+    }
+
+    /// [`Core::switch_harness`] with all that the new session is handed: what
+    /// is not carried on is kept in this same operation, or nothing is.
+    #[allow(clippy::too_many_arguments)]
+    pub fn switch_handing(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+        harness: HarnessName,
+        by: Author,
+        reason: String,
+        handoff: Handoff,
+        send_again: Vec<OriginalId>,
+    ) -> Result<SessionId, CoreError> {
         self.run(now, |core| {
             let previous = core.check_switch(conversation, &harness, &reason, &send_again)?;
             core.previous_ended(&previous, "switched")?;
-            let conv = core.conversation(conversation)?;
+            let mut conv = core.conversation(conversation)?;
+            conv.leave_out(handoff.left_out);
+            let seed = handoff.seed;
             let from = conv.harness.clone().unwrap_or_else(|| HarnessName::new("none"));
             let notice = format!(
                 "Harness switched from {from} to {harness}: this conversation continues in a new native session; the previous one is archived read-only. Reason: {reason}"
@@ -402,8 +423,21 @@ impl Core {
         reason: String,
         seed: Option<String>,
     ) -> Result<SessionId, CoreError> {
+        self.renew_handing(now, conversation, by, reason, Handoff::with(seed))
+    }
+
+    /// [`Core::renew_session`] with all that the new session is handed: what
+    /// is not carried on is kept in this same operation, or nothing is.
+    pub fn renew_handing(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+        by: Author,
+        reason: String,
+        handoff: Handoff,
+    ) -> Result<SessionId, CoreError> {
         self.run(now, |core| {
-            core.renew_told(conversation, by, reason, seed, None)
+            core.renew_told(conversation, by, reason, handoff, None)
         })
     }
 
@@ -457,17 +491,18 @@ impl Core {
         conversation: &ConversationId,
         by: Author,
         reason: String,
-        seed: Option<String>,
+        handoff: Handoff,
         reply: Option<ReturnAddress>,
     ) -> Result<SessionId, CoreError> {
         let previous = self.check_renew(conversation, &reason)?;
         self.previous_ended(&previous, "renewed")?;
-        let conv = self.conversation(conversation)?;
+        let mut conv = self.conversation(conversation)?;
+        conv.leave_out(handoff.left_out);
         let harness = conv
             .harness
             .clone()
             .ok_or_else(|| CoreError::NoHarness(conversation.clone()))?;
-        let sid = self.open_session(conv, harness, seed, None);
+        let sid = self.open_session(conv, harness, handoff.seed, None);
         // What the previous session refused is offered to the new one now. A
         // quota is the harness's, and this is the same one: it waits on.
         self.offer_retained(conversation, |r| r != RefusalReason::Quota);
@@ -512,7 +547,13 @@ impl Core {
         reply.surface.admitted()?;
         let reason = human_renew_reason(reason);
         self.run(now, |core| {
-            match core.renew_told(conversation, by, reason, None, Some(reply.clone())) {
+            match core.renew_told(
+                conversation,
+                by,
+                reason,
+                Handoff::default(),
+                Some(reply.clone()),
+            ) {
                 Ok(_) => Ok(true),
                 Err(e) => core
                     .tell_not_renewed(now, conversation, reply, e)
@@ -3356,6 +3397,53 @@ impl Core {
         })
     }
 
+    /// Keeps what the being sent over Matrix with its own hand (`obligation`
+    /// names it, #1829) in the conversation that sent it: a notice already
+    /// published there, of no turn, that answers nothing and waits for nothing.
+    /// The same one again changes nothing. Gives its id.
+    pub fn sent_over_matrix(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+        obligation: &str,
+        (text, at): (&str, Timestamp),
+    ) -> Result<DeliveryId, CoreError> {
+        let id = DeliveryId::over_matrix(obligation);
+        if self.state.deliveries.contains_key(&id) {
+            return Ok(id);
+        }
+        self.run(now, |core| {
+            core.put_delivery(Delivery {
+                id: id.clone(),
+                conversation: Some(conversation.clone()),
+                turn: None,
+                covers: Vec::new(),
+                destination: ReturnAddress {
+                    surface: Surface::Matrix,
+                    conversation: conversation.0.clone(),
+                    message: None,
+                },
+                audience: crate::model::Audience::Everyone,
+                part: 0,
+                parts: 1,
+                kind: DeliveryKind::Notice,
+                text: text.to_owned(),
+                file: None,
+                state: DeliveryState::Published { message: None, at },
+                created_at: at,
+                late: None,
+                said: None,
+                progress: None,
+                quiet: true,
+                speaks_to: Some(crate::model::SpeaksTo::Another),
+                cut: None,
+                aloud: None,
+            });
+            Ok(())
+        })?;
+        Ok(id)
+    }
+
     /// The state of `topic` that was told last, if any was.
     pub fn told_state(&self, topic: &str) -> Result<Option<String>, CoreError> {
         self.store.meta(&format!("told:{topic}"))
@@ -3400,8 +3488,10 @@ impl Core {
 
     /// The owner's standing identity as it is now: a session takes it when
     /// its next worker opens it. One that is open is not disturbed (#1605).
-    pub fn set_standing_identity(&mut self, text: String) {
+    /// `own`: where the being's own text is in it, in bytes.
+    pub fn set_standing_identity(&mut self, text: String, own: Option<(usize, usize)>) {
         self.config.adapter.standing_identity = Some(text);
+        self.config.adapter.own_text = own;
     }
 
     /// Deliveries a surface should publish, oldest first. A late text of a
@@ -3637,7 +3727,7 @@ impl Core {
         };
         let dedup = id.map(|id| format!("external:{id}"));
         if dedup.as_ref().is_some_and(|key| {
-            let key = (s.conversation.clone(), key.clone());
+            let key = (s.conversation.clone(), Producer::Own, key.clone());
             self.state.dedup.contains_key(&key)
         }) {
             return;

@@ -5,6 +5,8 @@ use serde_json::Value;
 
 pub(super) mod fence;
 mod readiness;
+#[cfg(test)]
+pub(super) use readiness::annotate as annotate_readiness;
 
 pub(super) async fn execute(
     app: &App,
@@ -80,6 +82,10 @@ pub(super) async fn execute(
             observations.push(serde_json::json!({"local":r["local"],"state":"unconfirmed","reason":"physical_identity_not_yet_observed"}));
             continue;
         };
+        if app.shared.engine_flag.old_engine_off() {
+            observations.push(serde_json::json!({"local":r["local"],"state":"unconfirmed","reason":"old_engine_off"}));
+            continue;
+        }
         let native = r["native"]
             .as_str()
             .context("Heartbeat native identity missing")?;
@@ -748,7 +754,10 @@ pub(super) async fn recover_terminals(app: &App) -> Result<()> {
     let Some(cfg) = app.shared.config.interaction.as_ref() else {
         return Ok(());
     };
-    if app.shared.shutdown.is_cancelled() || !app.shared.config.codex.shared_app_server {
+    if app.shared.shutdown.is_cancelled()
+        || !app.shared.config.codex.shared_app_server
+        || app.shared.engine_flag.old_engine_off()
+    {
         return Ok(());
     }
     let flag = &app.shared.engine_flag;

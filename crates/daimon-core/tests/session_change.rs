@@ -22,7 +22,9 @@ use daimon_core::contract::{
 };
 use daimon_core::host::{Host, Launcher};
 use daimon_core::ids::{HarnessName, RequestId, SessionId, SystemClock, Timestamp, TurnId};
-use daimon_core::model::{Author, GoalStatus, RefusalReason, ReturnAddress, TurnResult};
+use daimon_core::model::{
+    Author, GoalStatus, Handoff, LeftOut, RefusalReason, ReturnAddress, TurnResult,
+};
 use daimon_core::{Core, CoreConfig, CoreError, Store};
 
 fn operator() -> Author {
@@ -566,7 +568,12 @@ fn the_host_renews_only_once_the_previous_worker_is_seen_to_end() {
     // Its end is not seen within the session change's wait.
     host.set_switch_end_wait(Duration::from_millis(300));
     host.inject_wait_failures(1_000);
-    let refused = host.renew_session(&c("c1"), operator(), "refused thread".into(), None);
+    let refused = host.renew_session(
+        &c("c1"),
+        operator(),
+        "refused thread".into(),
+        Handoff::default(),
+    );
     assert!(
         matches!(&refused, Err(CoreError::Rejected(why)) if why.contains("not observed")),
         "{refused:?}"
@@ -585,7 +592,12 @@ fn the_host_renews_only_once_the_previous_worker_is_seen_to_end() {
         .unwrap();
     assert!(reaped, "{:?}", host.trace);
     let second = host
-        .renew_session(&c("c1"), operator(), "refused thread".into(), None)
+        .renew_session(
+            &c("c1"),
+            operator(),
+            "refused thread".into(),
+            Handoff::default(),
+        )
         .unwrap();
     assert_eq!(at(&host), (2, Some(second)));
 }
@@ -621,4 +633,58 @@ fn a_renewal_told_to_another_client_leaves_the_worker() {
         .unwrap();
     assert_eq!(host.starts.get(&first), Some(&1), "{:?}", host.trace);
     assert_eq!(host.core.observe().conversations[0].revision, 1);
+}
+
+/// What is not carried on is kept with the session change, or neither is: a
+/// change that fails leaves the conversation as it was, to be asked again.
+#[test]
+fn what_is_left_out_is_kept_with_the_change_or_not_at_all() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
+    let first = s.conversation("c1", "alpha");
+    s.say("c1", "forbidden");
+    s.serve(&first, "ok");
+    s.exit(&first);
+    let to = s.t();
+    let stretch = LeftOut {
+        from: Timestamp(0),
+        to,
+    };
+    let handoff = || Handoff {
+        seed: Some("go on".into()),
+        left_out: vec![stretch],
+    };
+    // As it is in the store.
+    let now = || {
+        let read = rusqlite::Connection::open(&path).unwrap();
+        let body: String = read
+            .query_row(
+                "SELECT body FROM docs WHERE kind = 'conversation'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let conv: daimon_core::model::Conversation = serde_json::from_str(&body).unwrap();
+        (conv.session, conv.left_out)
+    };
+    let before = now();
+    assert!(before.1.is_empty());
+    for switch in [false, true] {
+        s.core.inject_commit_failures(1);
+        let t = s.t();
+        let failed = if switch {
+            let beta = HarnessName::new("beta");
+            (s.core).switch_handing(t, &c("c1"), beta, operator(), "r".into(), handoff(), vec![])
+        } else {
+            (s.core).renew_handing(t, &c("c1"), operator(), "r".into(), handoff())
+        };
+        assert!(failed.is_err(), "{failed:?}");
+        assert_eq!(now(), before);
+    }
+    let t = s.t();
+    let second = (s.core)
+        .renew_handing(t, &c("c1"), operator(), "r".into(), handoff())
+        .unwrap();
+    assert_eq!(now(), (Some(second), vec![stretch]));
 }

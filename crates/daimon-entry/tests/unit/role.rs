@@ -23,11 +23,10 @@ fn the_general_role_is_configured_per_entry() {
 /// duties of its role; with neither there is no standing text at all.
 #[test]
 fn every_conversation_is_told_what_to_do_with_its_commissions() {
-    let plain = join(Some("I am.".into()), None, None).unwrap();
-    assert!(plain.starts_with("I am.\n\n## Commissions"), "{plain}");
-    let general = join(Some("I am.".into()), None, Some("Duties".into())).unwrap();
+    let plain = rest(None, None);
+    assert!(plain.starts_with("## Commissions"), "{plain}");
+    let general = rest(None, Some("Duties".into()));
     assert!(general.starts_with(&plain) && general.ends_with("\n\nDuties"));
-    assert_eq!(join(None, None, None), None);
     for tool in ["report", "register_worker", "goal_wait", "consult"] {
         assert!(COMMON.contains(tool), "{tool}");
     }

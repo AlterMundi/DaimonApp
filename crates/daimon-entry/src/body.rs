@@ -46,7 +46,7 @@ pub(crate) fn check(config: &Config) -> Result<(), String> {
             "a {what} is configured without a standing identity: it only follows one"
         ));
     }
-    for (what, file) in owner_files(config) {
+    for (what, file) in owner_files(config).filter(|(_, file)| !is_own_text(config, file)) {
         let text = crate::identity::owned_file(file)
             .map_err(|e| format!("the {what} {} is not valid: {e}", file.display()))?;
         keep(file, text);
@@ -186,6 +186,14 @@ fn owner_files(config: &Config) -> impl Iterator<Item = (&'static str, &PathBuf)
     orientation.chain(config.doctrine.iter().map(|f| ("doctrine", f)))
 }
 
+/// Whether the being's own text, given after the identity (identity.rs), is
+/// this same file: what a configuration names as `doctrine` is given once.
+fn is_own_text(config: &Config, file: &Path) -> bool {
+    let own = config.standing_identity.as_deref();
+    let own = own.and_then(|i| std::fs::canonicalize(crate::identity::own_text(i)).ok());
+    own.is_some() && own == std::fs::canonicalize(file).ok()
+}
+
 /// One of them as it is served now: the file, or its last valid revision.
 fn served(what: &str, file: &Path) -> Option<String> {
     match crate::identity::owned_file(file) {
@@ -209,16 +217,13 @@ fn served(what: &str, file: &Path) -> Option<String> {
     }
 }
 
-/// The standing identity followed by the body's orientation and the
-/// being's doctrine: the identity always first, and nothing without it.
-pub(crate) fn oriented(config: &Config, identity: Option<String>) -> Option<String> {
-    // No identity, none of what follows it: never composed as identity.
-    let identity = identity?;
-    let parts: Vec<String> = std::iter::once(identity)
-        .chain(owner_files(config).filter_map(|(what, file)| served(what, file)))
-        .map(|text| text.trim_end().to_string())
-        .collect();
-    (!parts.is_empty()).then(|| parts.join("\n\n"))
+/// The owner's texts that follow the standing identity and the being's own, as
+/// they are served now: the body's orientation and the being's doctrine.
+pub(crate) fn others(config: &Config) -> Vec<String> {
+    owner_files(config)
+        .filter(|(_, file)| !is_own_text(config, file))
+        .filter_map(|(what, file)| served(what, file))
+        .collect()
 }
 
 /// What the entry tells every adapter of the body.

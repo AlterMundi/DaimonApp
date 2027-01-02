@@ -242,7 +242,7 @@ async fn execute_mode(
         .spawn()
         .context("Private projection command unavailable")?;
     let pid = child.id().context("Projection process missing")?;
-    let group = super::foreground::OwnedProcessGroup(pid);
+    let group = super::support::OwnedProcessGroup(pid);
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as i32;
     if fd < 0 {
         return Err(std::io::Error::last_os_error().into());

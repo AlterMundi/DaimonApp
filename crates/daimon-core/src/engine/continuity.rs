@@ -22,9 +22,9 @@ use crate::direction::DirectionFile;
 use crate::ids::{ConversationId, DeliveryId, RequestId, SessionId, Timestamp, TurnId};
 use crate::margin;
 use crate::model::{
-    Author, Compacting, DeliveryKind, DeliveryState, FileGiven, GoalStatus, ObligationState,
-    Original, Phase, ProjectMark, ResolveAction, Restoration, RestoreCause, RestoreRoute,
-    RestoredFile, Session, Turn,
+    Author, Compacting, Delivery, DeliveryKind, DeliveryState, FileGiven, GoalStatus, LeftOut,
+    ObligationState, Original, Phase, ProjectMark, ResolveAction, Restoration, RestoreCause,
+    RestoreRoute, RestoredFile, Session, Turn,
 };
 
 use super::Core;
@@ -62,6 +62,10 @@ const REQUEST_CHARS: usize = 600;
 pub const BLOCK_MAX: usize = 70 * 1000;
 /// Receipts a session keeps, the latest ones.
 const RESTORATIONS: usize = 12;
+
+/// In place of what you answered in a stretch that is not carried on.
+const NOT_CARRIED: &str =
+    "[answered in a stretch of this conversation that you were asked not to carry on]";
 
 /// What begins the block: why it is there, and what it is worth.
 pub const HEAD: &str = "Your harness compacted this conversation's context: earlier messages are now its own summary, which can lose what the human said and what you answered. Below is the Gateway's record, verbatim and trimmed. Where the summary and this record differ, the record is right. Do not ask again for what the human already decided, and treat their requests as theirs.";
@@ -125,6 +129,8 @@ impl Core {
         head: &str,
         direction: &str,
     ) -> Option<String> {
+        let of = self.state.conversations.get(conv);
+        let left_out = of.map_or(&[][..], |c| &c.left_out);
         let mut humans: Vec<&Original> = self
             .state
             .originals
@@ -140,6 +146,7 @@ impl Core {
                 )
             })
             .filter(|o| o.again.is_none())
+            .filter(|o| !left_out.iter().any(|l| l.has(o.receipts.reception)))
             .filter(|o| {
                 !matches!(
                     o.phase,
@@ -154,7 +161,7 @@ impl Core {
             return None;
         }
         let window = &humans[humans.len().saturating_sub(WINDOW)..];
-        let exchanges = self.exchanges(window);
+        let exchanges = self.exchanges(window, left_out);
 
         let open: Vec<String> = window
             .iter()
@@ -221,7 +228,9 @@ impl Core {
 
     /// The human's messages grouped by the answer that covered them, oldest
     /// first. A message with no delivered answer is an exchange of its own.
-    fn exchanges<'a>(&self, humans: &[&'a Original]) -> Vec<Exchange<'a>> {
+    /// Of an answer, what is of a stretch that is not carried on is only
+    /// said to be so.
+    fn exchanges<'a>(&self, humans: &[&'a Original], left_out: &[LeftOut]) -> Vec<Exchange<'a>> {
         let mut out: Vec<Exchange<'a>> = Vec::new();
         for o in humans {
             let mut answers: Vec<_> = self
@@ -246,11 +255,16 @@ impl Core {
                 continue;
             }
             let answer = key.as_ref().map(|_| {
-                answers
+                let carried = |d: &&&Delivery| !left_out.iter().any(|l| l.has(d.created_at));
+                let mut text: Vec<&str> = answers
                     .iter()
+                    .filter(carried)
                     .map(|d| d.text.trim())
-                    .collect::<Vec<_>>()
-                    .join("\n")
+                    .collect();
+                if text.len() < answers.len() {
+                    text.push(NOT_CARRIED);
+                }
+                text.join("\n")
             });
             out.push(Exchange {
                 humans: vec![o],

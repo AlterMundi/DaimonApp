@@ -9,8 +9,10 @@ import io
 import json
 import os
 import pathlib
+import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -40,6 +42,13 @@ Restart=on-failure
 RestartSec=2
 '''
 ENTRY = releases.entry
+
+
+def runs_as(program):
+    """A process of this copy of a shell, until it is killed. Not one of `sleep`: where one program is many, as in uutils, a copy by another name ends at once."""
+    return subprocess.Popen(['x', '-c', 'read -r _'], executable=str(program), stdin=subprocess.PIPE)
+
+
 FLAG = '''#!/usr/bin/env python3
 import json, pathlib, sys
 me = {me!r}
@@ -64,6 +73,9 @@ class Case(unittest.TestCase):
         self.at = self.root / 'daimon-t60'
         for d in ('core-old', 'core-new', 'core-third', 'daimon-t60/core'):
             (self.root / d).mkdir(parents=True)
+        for release in ('core-old', 'core-new', 'core-third'):
+            self.installed(release)
+        (self.at / 'entry.json').write_text('{}')
         (self.at / 'core/core.sqlite').write_text('x')
         self.points('core-old', 100)
         self.no, self.asked = {}, []  # release: why it does not take the Topic; who was asked, and of whose store
@@ -72,6 +84,10 @@ class Case(unittest.TestCase):
             patch = mock.patch.object(of, name, value)
             patch.start()
             self.addCleanup(patch.stop)
+
+    def installed(self, release):
+        (self.root / release / 'bin').mkdir()
+        (self.root / release / 'bin/daimon-entry').write_text('')
 
     def asks(self, release, _, wrote=None, tmp=None):  # noqa: ARG002
         self.asked.append((release, wrote))
@@ -197,7 +213,7 @@ class Case(unittest.TestCase):
     def test_a_check_that_could_not_be_made_leaves_the_name_of_the_release(self):
         """The finding: an old release that could serve, and for a moment the reader of its acceptance does not run."""
         self.asks_the_releases()
-        run, there = subprocess.run, serves.there
+        run, there = subprocess.run, releases.there
 
         def fails(what, how):
             def runs(argv, *args, **more):
@@ -218,7 +234,7 @@ class Case(unittest.TestCase):
             return subprocess.CompletedProcess([], code, out, err)
         ways = [fails(program, how) for program in ('daimon-engine-flag', 'sha256sum', 'daimon-entry') for how in (busy, late, ended(-9), ended(1))]
         ways += [fails('daimon-entry', ended(0, 'x')), fails('daimon-engine-flag', ended(0, 'x')), fails('daimon-engine-flag', ended(1, '{"commit": "abc"}')), fails('daimon-engine-flag', ended(0, '{"commit": null}')), fails('daimon-engine-flag', ended(0, '[]')),
-                 fails('sha256sum', ended(1, 'bin/daimon-entry: FAILED open or read\n', 'Input/output error')), mock.patch.object(serves, 'there', cannot_look)]
+                 fails('sha256sum', ended(1, 'bin/daimon-entry: FAILED open or read\n', 'Input/output error')), mock.patch.object(releases, 'there', cannot_look)]
         self.package('core-old', 1)
         for n, way in enumerate(ways):
             with self.subTest(n=n):
@@ -235,7 +251,6 @@ class Case(unittest.TestCase):
 
     def test_a_release_says_which_sleeping_topics_it_no_longer_opens(self):
         for name in ('core-old', 'core-new'):
-            (self.root / name / 'bin').mkdir()
             flag = self.root / name / 'bin/daimon-engine-flag'
             flag.write_text(FLAG.format(me=name))
             flag.chmod(0o755)
@@ -384,25 +399,30 @@ class Answers(unittest.TestCase):
         (self.at / 'entry.json').write_text('{"conversation": {"id": "100:60"}, "telegram": "http://127.0.0.1:9/bot"}')
         for d in ('core-old', 'core-new'):
             (self.root / d).mkdir()
+            self.installed(d)
+            (self.root / d / 'bin/daimon-entry').chmod(0o755)
         self.points('core-new', 100)
         self.relays = start.relay_runs
         self.states = {'core-old': 1, 'core-new': 2}
+        self.keep = set()  # the releases that say that they keep where something was heard
         self.instead, self.open, self.asked = {}, False, []  # what one says in place of its answer; whether something is open; what was asked
         self.posts = mock.MagicMock()
-        for of, name, value in ((releases, 'RELEASES', self.root), (releases, 'STATE', self.root), (releases, 'topics', lambda: [('t60', self.at)]),
-                                (releases, 'entry', self.entry), (start, 'relay_runs', lambda *_: True), (start, 'say', mock.Mock()),
+        for of, name, value in ((releases, 'RELEASES', self.root), (releases, 'RETIRED', self.root / 'retired'), (releases, 'STATE', self.root),
+                                (releases, 'UNITS', self.root / 'units'), (releases, 'topics', lambda: [('t60', self.at)]), (releases, 'entry', self.entry), (start, 'relay_runs', lambda *_: True), (start, 'say', mock.Mock()),
                                 (start.time, 'sleep', mock.Mock()), (releases.urllib.request, 'urlopen', self.posts), (serves, 'whole', lambda _: None)):
             patch = mock.patch.object(of, name, value)
             patch.start()
             self.addCleanup(patch.stop)
 
-    points = Case.points
+    points, installed = Case.points, Case.installed
 
     def entry(self, release, what, _, *args, **__):
         self.asked.append((release, what, *args))
+        if not releases.program(release).exists():
+            raise FileNotFoundError(release)
         if instead := self.instead.get((release, what)):
             return instead()
-        said = {'takes-over': {'ok': True, 'state': self.states[release], 'error': None},
+        said = {'takes-over': {'ok': True, 'state': self.states[release], 'error': None, **({'heard': True} if release in self.keep else {})},
                 'rollback-check': {'ok': not self.open, 'blockers': ['open work'] * self.open}}.get(what, {'ok': True})
         return mock.Mock(returncode=int(not said['ok']), stdout=releases.json.dumps(said), stderr='')
 
@@ -646,6 +666,241 @@ class Answers(unittest.TestCase):
         # What opens the other one does ask for it.
         releases.takes('core-old', self.at, 'core-new')
         self.assertEqual(self.asked[-1], ('core-new', 'rollback-check', '--for', 1))
+
+    def asked_on_heard(self, *open_):
+        """The shared ledger: one request of a person, and one on something heard for each of these states."""
+        store = self.root / 'flag.sqlite'
+        store.unlink(missing_ok=True)
+        with contextlib.closing(sqlite3.connect(store)) as db, db:
+            db.execute('CREATE TABLE obligations(id TEXT, author TEXT, state TEXT)')
+            db.execute("INSERT INTO obligations VALUES('of a person', '{}', 'open')")
+            db.executemany('INSERT INTO obligations VALUES(?, ?, ?)', [(f'direct:{s}', '{"on_heard": {"place": "kitchen"}}', s) for s in open_])
+        (self.at / 'entry.json').write_text(json.dumps({'conversation': {'id': '100:60'}, 'telegram': 'http://127.0.0.1:9/bot', 'flag_store': str(store)}))
+        return store
+
+    def test_a_topic_does_not_go_on_in_one_that_would_lose_where_something_was_heard(self):
+        before = {'opened': 'core-old', 'ran': 'core-old'}
+        self.instead = {('core-new', 'takes-over'): self.says('no adapter of a')}
+        self.asked_on_heard('returned')
+        releases.keep(self.at, before)
+        self.assertEqual(self.started(), ['core-old'])
+        # It went back before that: nor does it go on there now. Nor if it is not known what is open.
+        store = self.asked_on_heard('open')
+        for record, seen in ((releases.record(self.at), 'request direct:open, made on'), (before, 'request direct:open, made on'), (before, 'is not known')):
+            if 'known' in seen:
+                store.write_text('no store')
+            releases.keep(self.at, record)
+            self.assertEqual(self.started(), [1], seen)
+            self.assertIn(seen, releases.record(self.at)['silent']['why'])
+        self.assertTrue(self.texts())
+        # One that keeps it, and once nothing is open.
+        self.asked_on_heard('open')
+        self.keep = {'core-old'}
+        self.assertEqual(self.started(), ['core-old'])
+        self.keep = set()
+        self.asked_on_heard()
+        releases.keep(self.at, before)
+        self.assertEqual(self.started(), ['core-old'])
+
+    def test_a_topic_does_not_go_on_in_one_that_was_retired(self):
+        self.instead = {('core-new', 'takes-over'): self.says('no adapter of a')}
+        releases.keep(self.at, {'opened': 'core-old', 'ran': 'core-old'})
+        self.assertEqual(self.started(), ['core-old'])
+        self.assertIn('core-old is retired, and its daimon-entry is kept', self.retire('core-old'))
+        self.assertEqual(self.started(2), [1] * 2)
+        self.assertIn('core-old is not installed', releases.record(self.at)['silent']['why'])
+        self.assertEqual(len(self.texts()), 1)
+        self.assertIn('core-old is not installed', self.use('core-old'))
+        # It is asked what it left, as if it were there: its no counts, and so does its silence.
+        self.instead.clear()
+        for self.open, self.instead in ((True, {}), (False, {('core-old', 'rollback-check'): self.times_out})):
+            self.assertEqual(self.started(), [1])
+        self.instead = {}
+        self.assertEqual(self.started(), ['core-new'])
+        self.assertEqual(self.asked[-1], ('core-old', 'rollback-check', '--for', 2))
+
+    def retire(self, release):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            try:
+                serves.retire(release)
+            except SystemExit as e:
+                return str(e)
+        return out.getvalue()
+
+    def test_only_what_nothing_needs_is_retired_and_what_no_topic_needs_is_deleted(self):
+        releases.keep(self.at, {'opened': 'core-old', 'ran': 'core-old'})
+        old, unit, kept = self.root / 'core-old', self.root / 'units/a.service', self.root / 'retired/core-old/bin'
+        for name, why in (('core-new', 'the one of `current`'), ('core-none', 'is no release'), ('..', 'is no release'), ('current', 'is no release')):
+            self.assertRegex(self.retire(name), f'{why}.*Nothing changed')
+        unit.parent.mkdir()
+        unit.write_text(f'ExecStart={old}/bin/daimon-engine-flag\n')
+        self.assertRegex(self.retire('core-old'), 'still needed: .*a.service. Nothing changed')
+        unit.write_text(f'ExecStart={self.root}/core-older/bin/daimon-engine-flag\n')
+        shutil.copy2('/bin/sh', old / 'bin/daimon-entry')
+        with runs_as(old / 'bin/daimon-entry') as runs:
+            self.assertIsNone(runs.poll())
+            self.assertRegex(self.retire('core-old'), f'still needed: process {runs.pid}. Nothing changed')
+            # One that starts just then: it is put back.
+            last = {'core-old': ['t60']}
+            with mock.patch.object(releases, 'inventory', mock.Mock(side_effect=[({}, last), ({'core-old': ['process 1']}, last)])):
+                self.assertIn('was started meanwhile: process 1', self.retire('core-old'))
+            self.assertEqual(((old / 'bin/daimon-entry').exists(), kept.exists()), (True, False))
+            runs.kill()
+        (self.root / 'daimon-t61').mkdir()
+        (self.root / 'daimon-t61/release.json').write_text('{')
+        self.assertRegex(self.retire('core-old'), 'is not known: .*Nothing changed')
+        (self.root / 'daimon-t61/release.json').unlink()
+        self.assertIn('is kept to say what it left', self.retire('core-old'))
+        self.assertEqual((old.exists(), [p.name for p in kept.iterdir()]), (False, ['daimon-entry']))
+        # One that no Topic names goes whole, and with it what none names any more.
+        (self.root / 'core-third').mkdir()
+        self.assertEqual(self.retire('core-third'), 'core-third is retired\n')
+        self.assertTrue(kept.exists())
+        releases.keep(self.at, {'opened': 'core-new', 'ran': 'core-new'})
+        (self.root / 'core-third').mkdir()
+        self.assertRegex(self.retire('core-third'), 'core-third is retired. Deleted, .*: core-old')
+        self.assertFalse(kept.exists())
+
+    def unseen(self, path):
+        """That nobody can look into this, for a moment."""
+        mode = path.stat().st_mode
+        path.chmod(0)
+        self.addCleanup(lambda: path.exists() and path.chmod(mode))
+        return lambda: path.chmod(mode)
+
+    def test_nothing_is_retired_nor_deleted_while_something_cannot_be_looked_at(self):
+        """The finding: the only reader of a Topic that sleeps was deleted, as its folder could not be looked into."""
+        releases.keep(self.at, {'opened': 'core-old', 'ran': 'core-old'})
+        third, kept, units = self.root / 'core-third', self.root / 'retired/core-old/bin/daimon-entry', self.root / 'units'
+        third.mkdir()
+        (units / 'a.service.d').mkdir(parents=True)
+        for name in ('a.service', 'a.service.d/b.conf'):
+            (units / name).write_text('[Service]\n')
+        hidden = (self.at, self.at / 'release.json', self.at / 'entry.json', units, units / 'a.service', units / 'a.service.d', units / 'a.service.d/b.conf')
+        for what in hidden:
+            with self.subTest(what=what.name, when='its program is installed'):
+                seen = self.unseen(what)
+                self.assertRegex(self.retire('core-old'), 'is not known: PermissionError.*Nothing changed')
+                seen()
+                self.assertEqual(((self.root / 'core-old/bin/daimon-entry').exists(), kept.exists()), (True, False))
+                self.assertEqual(releases.takes('core-new', self.at, 'core-old'), (None, None))
+        self.assertIn('is kept to say what it left', self.retire('core-old'))
+        for what in hidden:
+            with self.subTest(what=what.name, when='its program alone is kept'):
+                seen = self.unseen(what)
+                self.assertRegex(self.retire('core-third'), 'is not known: PermissionError.*Nothing changed')
+                seen()
+                self.assertEqual((third.exists(), kept.exists()), (True, True))
+                self.assertEqual(releases.takes('core-new', self.at, 'core-old'), (None, None))
+
+    def test_a_record_that_does_not_say_its_releases_is_not_one_that_names_none(self):
+        """The finding: with an empty one, or a byte of a name that was lost, the only reader of a Topic that sleeps was deleted."""
+        third, kept, path = self.root / 'core-third', self.root / 'retired/core-old/bin/daimon-entry', self.at / 'release.json'
+        third.mkdir()
+        releases.keep(self.at, {'opened': 'core-old', 'ran': 'core-old'})
+        whole = path.read_bytes()
+        hurt = (b'', b'{', b'[]', b'null', whole.replace(b'core', b'c\xffre'), b'{"opened": ["core-old"], "ran": "core-old"}', b'{"ran": 5}',
+                *(f'{{"ran": {ran}, "opened": {opened}}}'.encode() for ran, opened in (('0', '""'), ('false', '""'), ('""', '[]'), ('""', '{}'), ('null', '""'))))
+        for name, there in (('core-old', False), ('core-third', True)):
+            if there:
+                self.assertIn('is kept to say what it left', self.retire('core-old'))
+            for what in hurt:
+                with self.subTest(retired=name, what=what):
+                    path.write_bytes(what)
+                    self.assertRegex(self.retire(name), 'is not known: .*Nothing changed')
+                    path.write_bytes(whole)
+                    self.assertEqual(((self.root / name).exists(), kept.exists()), (True, there))
+                    self.assertEqual(releases.takes('core-new', self.at, 'core-old'), (None, None))
+        # A file that is not all text may name another release than it seems.
+        entry = self.at / 'entry.json'
+        entry.write_bytes(entry.read_bytes() + b'\xff')
+        self.assertRegex(self.retire('core-third'), 'is not known: UnicodeDecodeError.*Nothing changed')
+
+    def test_the_reader_that_is_kept_is_not_changed_for_one_that_is_not_it(self):
+        """The finding: a package that came back without its program took the place of the reader, and only then was retiring it refused."""
+        releases.keep(self.at, {'opened': 'core-old', 'ran': 'core-old'})
+        program, reader = self.root / 'core-old/bin/daimon-entry', self.root / 'retired/core-old/bin/daimon-entry'
+        program.write_bytes(was := b'what reads it')
+        self.assertIn('is kept to say what it left', self.retire('core-old'))
+        for what, mode in ((was + b'\n', 0o755), (was + b'\n', 0o644), (b'', 0o644)):
+            with self.subTest(size=len(what), mode=mode):
+                program.parent.mkdir(parents=True, exist_ok=True)
+                program.write_bytes(what)
+                program.chmod(mode)
+                self.assertRegex(self.retire('core-old'), 'is not the one that is kept in .*Nothing changed')
+                self.assertEqual((program.read_bytes(), reader.read_bytes(), os.access(reader, os.X_OK)), (what, was, True))
+        # The same one again, also where it lost that it runs: what is kept serves.
+        for mode in (0o644, 0o755):
+            program.parent.mkdir(parents=True, exist_ok=True)
+            program.write_bytes(was)
+            program.chmod(mode)
+            self.assertIn('is kept to say what it left', self.retire('core-old'))
+            self.assertEqual((program.exists(), reader.read_bytes(), os.access(reader, os.X_OK)), (False, was, True))
+        # One that is kept and does not run is none: it is put right.
+        reader.chmod(0o644)
+        program.parent.mkdir(parents=True)
+        program.write_bytes(was)
+        program.chmod(0o644)
+        self.assertRegex(self.retire('core-old'), 'does not run. Put it back first. Nothing changed')
+        self.assertEqual((program.exists(), sorted(p.name for p in (self.root / 'retired').iterdir())), (True, ['core-old']))
+        program.chmod(0o755)
+        self.assertIn('is kept to say what it left', self.retire('core-old'))
+        self.assertTrue(os.access(reader, os.X_OK))
+
+    def test_one_that_a_topic_needs_is_not_retired_where_its_program_is_nowhere(self):
+        releases.keep(self.at, {'opened': 'core-old', 'ran': 'core-old'})
+        (self.root / 'core-old/bin/daimon-entry').unlink()
+        self.assertRegex(self.retire('core-old'), 'the last one of t60, .* Put it back first. Nothing changed')
+        self.assertTrue((self.root / 'core-old').exists())
+        # What cannot be run is no reader either.
+        (self.root / 'core-old/bin/daimon-entry').write_text('')
+        self.assertRegex(self.retire('core-old'), 'Put it back first. Nothing changed')
+        self.assertEqual([p.name for p in (self.root / 'core-old').rglob('daimon-entry*')], ['daimon-entry'])
+        self.assertFalse((self.root / 'retired/core-old').exists())
+
+    def test_a_second_look_that_fails_leaves_the_program_where_it_was(self):
+        """The finding: it was left as `daimon-entry.retired`."""
+        releases.keep(self.at, {'opened': 'core-old', 'ran': 'core-old'})
+        unit, rename = self.root / 'units/a.service', pathlib.Path.rename
+        unit.parent.mkdir()
+        unit.write_text('[Service]\n')
+
+        def renames(path, to):
+            if to.name == 'daimon-entry.retired':
+                unit.chmod(0)
+            return rename(path, to)
+        with mock.patch.object(pathlib.Path, 'rename', renames), contextlib.suppress(PermissionError):
+            self.assertRegex(self.retire('core-old'), 'is not known: PermissionError.*Nothing changed')
+        unit.chmod(0o644)
+        self.assertEqual(sorted(str(p.relative_to(self.root / 'core-old')) for p in (self.root / 'core-old').rglob('*')), ['bin', 'bin/daimon-entry'])
+        self.assertFalse((self.root / 'retired/core-old').exists())
+        self.assertIn('is kept to say what it left', self.retire('core-old'))
+
+    def test_a_process_that_cannot_be_looked_at_holds_only_where_it_may_be_of_a_release(self):
+        releases.keep(self.at, {'opened': 'core-new', 'ran': 'core-new'})
+        shutil.copy2('/bin/sh', self.root / 'core-old/bin/daimon-entry')
+        other, readlink = shutil.copy2('/bin/sh', self.root / 'another'), os.readlink
+        for program, how, holds in ((self.root / 'core-old/bin/daimon-entry', PermissionError, True), (other, PermissionError, False), (other, FileNotFoundError, False),
+                                    (other, OSError, True)):
+            # Called by another name, as by a link: what it runs says only its program.
+            with self.subTest(program=program, how=how), runs_as(program) as runs:
+                def cannot(path, *more, runs=runs, how=how, **named):
+                    if str(path).startswith(f'/proc/{runs.pid}/'):
+                        raise how(5, 'no')
+                    return readlink(path, *more, **named)
+                (self.root / 'core-old').mkdir(exist_ok=True)
+                with mock.patch.object(os, 'readlink', cannot):
+                    said = self.retire('core-old')
+                runs.kill()
+                self.assertRegex(said, 'is not known: .*Nothing changed' if holds else '^core-old is retired\n')
+
+    def test_nobody_uses_one_that_would_lose_where_something_was_heard(self):
+        releases.keep(self.at, {'opened': 'core-new', 'ran': 'core-new'})
+        self.asked_on_heard('open')
+        self.assertRegex(self.use('core-old'), '(?s)^t60: request direct:open, made on .*core-old would lose where it was heard\nNothing changed')
+        self.keep = {'core-old'}
+        self.assertIn('core-old serves now', self.use('core-old'))
 
     def test_a_silence_stops_nothing_however_long_it_is(self):
         # core-new did not open in its tries: core-old is to go on.

@@ -65,12 +65,16 @@ mod ledger;
 mod maintenance;
 mod media;
 mod moved;
+mod notice;
 mod operator;
 mod order;
 mod pause;
 mod pending;
 mod project;
 mod publication;
+#[cfg(test)]
+#[path = "../../daimon-engine-flag/tests/releases/mod.rs"]
+mod releases;
 mod role;
 mod rollback;
 mod sessions;
@@ -78,6 +82,7 @@ mod settings;
 mod status;
 mod stream;
 mod stream_point;
+mod submit;
 mod switch;
 mod telegram;
 mod units;
@@ -188,7 +193,8 @@ pub(crate) struct Config {
     #[serde(skip)]
     pub open_at_birth: std::collections::BTreeMap<String, String>,
     /// The owner's standing identity, given to the harness (#1605). None: it
-    /// is told its name only.
+    /// is told its name only. An `OWN-TEXT.md` beside it, what the being
+    /// writes of itself, is given right after it (identity.rs).
     #[serde(default)]
     pub standing_identity: Option<PathBuf>,
     /// The being's orientation for this body (for `CompAII` its
@@ -1305,7 +1311,8 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
     let standing = config
         .standing_identity
         .as_ref()
-        .map(|file| Arc::new(identity::Identity::new(file, &config.dir)));
+        .map(|file| identity::Identity::new(file, &config.dir))
+        .map(Arc::new);
     // A role whose duties cannot be read refuses the start.
     if let Some(role) = &config.role {
         role.duties()?;
@@ -1347,7 +1354,7 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
     // writer lock, and with the flag naming this engine the owner, its
     // identity episode is opened first (#1848); a blocked duplicate never
     // gets here.
-    let text = match standing.as_ref().map(|i| i.read()).transpose() {
+    let text = match role::compose(&config, standing.as_deref()) {
         Ok(text) => text,
         Err(e) => {
             if let Some(a) = config.alerts.as_ref().filter(|_| !held) {
@@ -1368,7 +1375,6 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
             return Err(e);
         }
     };
-    let text = role::compose(&config, text);
     // An earlier process of this entry is gone (the lock says so): its direct
     // admissions for this conversation stop holding anything. Another
     // conversation's admissions belong to its own entry.
@@ -1437,7 +1443,7 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
         .ok_or("engine flag store poisoned")?
         .map_err(|e| e.to_string())?;
     if let Some(text) = text {
-        core.set_standing_identity(text);
+        core.set_standing_identity(text.text, text.own);
     }
     let seed = seed_text(&config)?;
     // It refuses, among others, another project than the one it has.
@@ -1546,7 +1552,8 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
     })
     .transpose()?;
     if let Some(app) = app.clone() {
-        let writer = app_writer(&config)?.followed(&config.conversation.id);
+        let core = config.dir.join("core.sqlite");
+        let writer = app_writer(&config)?.followed(&config.conversation, core, &config.status);
         // Before the socket serves: nothing is published that it does not see.
         let echoes = (publisher.as_ref())
             .map(|(publisher, _)| publication::Echoes::of(publisher))
@@ -1670,6 +1677,9 @@ fn health(
     let mut health = json!({ "ok": true, "processes": reports.processes() });
     if let Some(identity) = standing {
         health["standing_identity"] = identity.health();
+        if let Some(bytes) = identity.own_text_bytes() {
+            health["own_text_bytes"] = bytes.into();
+        }
     }
     if let Some(role) = role {
         health["role"] = role.health();
@@ -2134,10 +2144,10 @@ mod tests {
         let launcher = EntryLauncher::of(&c, &Arc::default()).unwrap_or_else(|e| panic!("{e}"));
         let limits = launcher.limits(&c);
         for (harness, value, why) in [
-            ("h", 50, "is of the pool"),
+            ("h", 200, "is of the pool"),
             ("outside", 500, "is not of the pool"),
-            ("unsure", 50, "cannot be told"),
-            ("silent", 50, "did not say"),
+            ("unsure", 200, "cannot be told"),
+            ("silent", 200, "did not say"),
         ] {
             let health = automatic_limit_health(&c, &limits, harness);
             assert_eq!(

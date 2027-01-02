@@ -92,7 +92,25 @@ fn loop_alive(app: &App) -> bool {
             .is_ok_and(|task| task.as_ref().is_some_and(|t| !t.is_finished()))
 }
 
-pub(super) async fn annotate(app: &App, human: i64, entry: SessionKey, value: &mut Value) {
+/// The session of this engine that would take a batch, proven idle.
+async fn native_idle(app: &App, entry: SessionKey) -> Result<crate::models::SessionRecord> {
+    let session = app
+        .shared
+        .store
+        .get_session(entry)?
+        .context("native_binding_unavailable")?;
+    anyhow::ensure!(!session.busy, "native_busy");
+    let reason = app
+        .shared
+        .codex
+        .bounded_idle_readiness(&session)
+        .await
+        .map_err(|_| anyhow::anyhow!("native_observation_unavailable"))?;
+    anyhow::ensure!(reason == "ready", reason);
+    Ok(session)
+}
+
+pub(in crate::app) async fn annotate(app: &App, human: i64, entry: SessionKey, value: &mut Value) {
     let start = app
         .shared
         .heartbeat_loop_started_at
@@ -100,19 +118,20 @@ pub(super) async fn annotate(app: &App, human: i64, entry: SessionKey, value: &m
     let result = async {
         anyhow::ensure!(loop_alive(app), "loop_unavailable");
         eligible(value, Utc::now().timestamp_millis(), start).map_err(anyhow::Error::msg)?;
-        let session = app
-            .shared
-            .store
-            .get_session(entry)?
-            .context("native_binding_unavailable")?;
-        anyhow::ensure!(!session.busy, "native_busy");
-        let reason = app
-            .shared
-            .codex
-            .bounded_idle_readiness(&session)
-            .await
-            .map_err(|_| anyhow::anyhow!("native_observation_unavailable"))?;
-        anyhow::ensure!(reason == "ready", reason);
+        // What the fence says of this entry, read just before (`execute`).
+        let fence = &value["fence"];
+        anyhow::ensure!(value["migration_hold"].is_null(), "migration_hold");
+        anyhow::ensure!(fence["producing"] == true, "native_admission_unavailable");
+        // The new core takes a batch in its journal whatever it does now: its
+        // general has no session of this engine to look at.
+        if fence["bridge"] == true {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            !app.shared.engine_flag.old_engine_off(),
+            "native_support_unavailable"
+        );
+        let session = native_idle(app, entry).await?;
         let fresh = app
             .shared
             .store
@@ -166,7 +185,8 @@ pub(super) async fn annotate(app: &App, human: i64, entry: SessionKey, value: &m
                 | "attention_pending"
                 | "native_observation_unavailable"
                 | "controls_changed"
-                | "native_binding_changed" => text,
+                | "native_binding_changed"
+                | "migration_hold" => text,
                 _ => "readiness_unavailable".to_string(),
             }
         }
@@ -177,7 +197,7 @@ pub(super) async fn annotate(app: &App, human: i64, entry: SessionKey, value: &m
         "generation":value["generation"],"observed_at_unix_ms":Utc::now().timestamp_millis(),
         "valid_for_seconds":15,"operational":operational,"reason":reason,
         "lanes":{"messaging":{"generation":value["lanes"]["messaging"]["generation"],"operational":operational}},
-        "meaning":"Live loop, fresh successful source check, finite remaining resources and current native support/profile/idle admission observation; not a promise of provider success or delivered work"});
+        "meaning":"Live loop, fresh successful source check, remaining resources and nothing that holds the producer; of a conversation of the new core its journal takes the batch and no native session is looked at, of another one its native session was seen idle; not a promise of provider success or delivered work"});
 }
 
 #[cfg(test)]

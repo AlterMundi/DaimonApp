@@ -285,6 +285,40 @@ pub struct SurfaceEnvelope {
     pub marked: Option<usize>,
 }
 
+/// Who gave something, by what the original itself says and never by its key:
+/// each chooses the keys of its own, and the same text in two of them is two
+/// things. It is not stored, so an earlier release reads what it always did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Producer {
+    /// A microphone.
+    Heard,
+    /// A module that brings something from outside: an alert, a mailbox, the
+    /// heartbeat.
+    Module,
+    /// The core and its ledger, a person, another conversation.
+    Own,
+}
+
+/// What an original is found by: its conversation, who gave it and the key that
+/// it had there.
+pub(crate) type Key = (ConversationId, Producer, String);
+
+/// How the names begin that the core and its ledger sign with, as a module: what
+/// became of a request, and its late result.
+const OWN: [&str; 3] = ["session_request", "session_result from ", "held request"];
+
+impl Producer {
+    pub(crate) fn of(author: &Author, envelope: Option<&SurfaceEnvelope>) -> Self {
+        if envelope.is_some_and(|e| e.heard.is_some()) {
+            return Self::Heard;
+        }
+        match author {
+            Author::Module { name } if !OWN.iter().any(|own| name.starts_with(own)) => Self::Module,
+            _ => Self::Own,
+        }
+    }
+}
+
 /// Where something said aloud was heard, as the module that listens says it.
 /// Who it seems to be is an inference: it is nobody's identifier and lends
 /// nobody's authority.
@@ -858,6 +892,20 @@ impl Original {
     /// Who wrote it and when, where its author only forwarded it.
     pub fn forwarded(&self) -> Option<&str> {
         self.envelope.as_ref()?.forwarded.as_deref()
+    }
+
+    /// Who gave it ([`Producer`]). One that is given again by the core is its own.
+    pub(crate) fn producer(&self) -> Producer {
+        if self.again.is_some() {
+            return Producer::Own;
+        }
+        Producer::of(&self.author, self.envelope.as_ref())
+    }
+
+    /// What it is found by, when it is given again.
+    pub(crate) fn key(&self) -> Option<Key> {
+        let dedup = self.dedup.clone()?;
+        Some((self.conversation.clone(), self.producer(), dedup))
     }
 
     /// Where it was heard, if a microphone did. Nobody wrote it: its author is
@@ -2954,6 +3002,59 @@ pub struct Conversation {
     /// the entry: a renewed session, or the next start, may be what ends it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub told_closed: bool,
+    /// Stretches its person asked not to carry on: the record given back after
+    /// a compaction and the `history` tool leave them out. All of it is kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<LeftOut>,
+}
+
+/// A stretch of a conversation that is not carried on, from its first moment
+/// to the one it was left out at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LeftOut {
+    /// Its first moment.
+    pub from: Timestamp,
+    /// Its last one.
+    pub to: Timestamp,
+}
+
+impl Conversation {
+    /// Its person asked not to carry these on: nothing is deleted.
+    pub(crate) fn leave_out(&mut self, stretches: Vec<LeftOut>) {
+        for l in stretches {
+            if !self.left_out.contains(&l) {
+                self.left_out.push(l);
+            }
+        }
+    }
+}
+
+/// What a new session of a conversation is handed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Handoff {
+    /// The text it begins with; the core's own continuity seed without one.
+    pub seed: Option<String>,
+    /// What is not carried on from now.
+    pub left_out: Vec<LeftOut>,
+}
+
+impl Handoff {
+    /// A seed alone.
+    #[must_use]
+    pub fn with(seed: Option<String>) -> Self {
+        Self {
+            seed,
+            left_out: Vec::new(),
+        }
+    }
+}
+
+impl LeftOut {
+    /// Whether that moment is in it.
+    #[must_use]
+    pub fn has(&self, at: Timestamp) -> bool {
+        (self.from..=self.to).contains(&at)
+    }
 }
 
 /// A text a native session wrote outside any turn, kept until the request

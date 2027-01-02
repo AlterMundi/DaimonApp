@@ -3,7 +3,7 @@
 //! served conversation to another harness while the entry runs, and back.
 //!
 //! - `POST /v1/switch-harness`
-//!   `{harness, reason, seed_file?, session?, send_again?}`
+//!   `{harness, reason, seed_file?, session?, send_again?, leave_out?}`
 //!   with `Authorization: Bearer <secret>`:
 //!   [`daimon_core::host::Host::switch_harness`] when the conversation is
 //!   wholly at rest: the previous session's worker is ended and its end
@@ -28,6 +28,8 @@
 //!   the decider sends again to the new session with the switch; anything
 //!   else named refuses the whole request. Nothing of unknown outcome is
 //!   sent again unless named.
+//!   `leave_out`: the stretches of the conversation that are not carried on,
+//!   as in a renewal ([`stretches`]).
 //!   `seed_file`: the handoff the new session starts from instead of the
 //!   one-line continuity seed, read by the entry (a handoff is larger than a
 //!   request body may be, [`http::MAX_BODY`]): an absolute path to a regular
@@ -38,7 +40,8 @@
 //!   when it is not an object, has a field it does not know, or one that is
 //!   not a string.
 //! - `daimon-entry switch-harness <config.json> --harness NAME --reason TEXT
-//!   [--seed-file PATH] [--session ID] [--send-again ID,ID]`: the
+//!   [--seed-file PATH] [--session ID] [--send-again ID,ID]
+//!   [--leave-out FROM-TO,FROM-]`: the
 //!   same request to the
 //!   running entry, found by its `ready_file`.
 //!
@@ -53,12 +56,12 @@ use std::path::Path;
 use daimon_core::CoreError;
 use daimon_core::host::{Host, HostHandle};
 use daimon_core::ids::{ConversationId, HarnessName, OriginalId, SessionId};
-use daimon_core::model::Author;
+use daimon_core::model::{Author, Handoff, LeftOut};
 use rustix::fs::OFlags;
 use serde_json::{Value, json};
 
 use crate::http;
-use crate::operator::{answer, ask, authorized, operator, status_of};
+use crate::operator::{answer, ask, authorized, operator, status_of, stretches};
 
 /// The most a seed file may hold (as #1838's renewal).
 pub(crate) const MAX_SEED_FILE: u64 = 4 * 1024 * 1024;
@@ -114,6 +117,7 @@ struct Fields {
     seed_file: Option<String>,
     session: Option<String>,
     send_again: Option<String>,
+    leave_out: Option<String>,
 }
 
 /// The request's fields, checked before anything changes.
@@ -132,6 +136,7 @@ fn request_fields(body: &[u8]) -> Result<Fields, String> {
             "seed_file" => &mut out.seed_file,
             "session" => &mut out.session,
             "send_again" => &mut out.send_again,
+            "leave_out" => &mut out.leave_out,
             _ => return Err(format!("{key} is not a field of this request")),
         };
         *slot = Some(text);
@@ -190,6 +195,10 @@ pub(crate) fn serve(
         Ok(seed) => seed,
         Err(e) => return Some(answer(400, &e)),
     };
+    let leave_out = match stretches(fields.leave_out.as_deref()) {
+        Ok(left) => left,
+        Err(e) => return Some(answer(400, &e)),
+    };
     let expected = fields.session.map(SessionId::new);
     let send_again: Vec<OriginalId> = fields
         .send_again
@@ -211,6 +220,7 @@ pub(crate) fn serve(
                 seed,
                 expected,
                 send_again,
+                leave_out,
             },
         )
     });
@@ -233,6 +243,7 @@ struct Switch {
     seed: Option<String>,
     expected: Option<SessionId>,
     send_again: Vec<OriginalId>,
+    leave_out: Vec<LeftOut>,
 }
 
 /// Switches if the session is still the one expected, in one operation of
@@ -258,7 +269,10 @@ fn switch(host: &mut Host, conv: &ConversationId, s: Switch) -> Result<Value, Co
         HarnessName::new(&s.harness),
         s.by.clone(),
         s.reason,
-        s.seed,
+        Handoff {
+            seed: s.seed,
+            left_out: s.leave_out,
+        },
         s.send_again.clone(),
     )?;
     let queued: Vec<OriginalId> = host
@@ -281,7 +295,8 @@ fn switch(host: &mut Host, conv: &ConversationId, s: Switch) -> Result<Value, Co
 }
 
 /// `daimon-entry switch-harness <config.json> --harness NAME --reason TEXT
-/// [--seed-file PATH] [--session ID] [--send-again ID,ID]`: asks the running entry;
+/// [--seed-file PATH] [--session ID] [--send-again ID,ID] [--leave-out FROM-TO,FROM-]`:
+/// asks the running entry;
 /// the exit code says how it went (0 switched, 1 refused or failed, 2 a bad
 /// invocation).
 pub(crate) fn cli(args: &[String]) -> i32 {
@@ -301,7 +316,7 @@ fn cli_inner(args: &[String]) -> Result<String, (i32, String)> {
     let usage = || {
         (
             2,
-            "usage: daimon-entry switch-harness <config.json> --harness NAME --reason TEXT [--seed-file PATH] [--session ID] [--send-again ID,ID]"
+            "usage: daimon-entry switch-harness <config.json> --harness NAME --reason TEXT [--seed-file PATH] [--session ID] [--send-again ID,ID] [--leave-out FROM-TO,FROM-]"
                 .to_string(),
         )
     };
@@ -315,6 +330,7 @@ fn cli_inner(args: &[String]) -> Result<String, (i32, String)> {
             "--reason" => body["reason"] = json!(value),
             "--session" => body["session"] = json!(value),
             "--send-again" => body["send_again"] = json!(value),
+            "--leave-out" => body["leave_out"] = json!(value),
             "--seed-file" => {
                 // Read by the entry; checked here first, so a file the entry
                 // would refuse is said before anything is sent.
@@ -358,7 +374,6 @@ mod tests {
     use daimon_core::events::EventKind;
     use daimon_core::host::{Host, Launcher};
     use daimon_core::ids::SystemClock;
-    use daimon_core::ids::Timestamp;
     use daimon_core::{Core, Store};
 
     use super::*;
@@ -412,8 +427,12 @@ mod tests {
             std::thread::spawn(move || {
                 let store =
                     Store::open(&config.dir.join("core.sqlite")).unwrap_or_else(|e| panic!("{e}"));
-                let mut core = Core::open(store, crate::core_config(&config), Timestamp::now())
-                    .unwrap_or_else(|e| panic!("{e}"));
+                let mut core = Core::open(
+                    store,
+                    crate::core_config(&config),
+                    daimon_core::ids::Timestamp::now(),
+                )
+                .unwrap_or_else(|e| panic!("{e}"));
                 crate::prepare(&mut core, &config, None).unwrap_or_else(|e| panic!("{e}"));
                 let mut host = Host::new(core, Box::new(NoHarness), Box::new(SystemClock));
                 let _ = tx.send(host.handle());
@@ -571,6 +590,16 @@ mod tests {
         ]))
         .unwrap_err();
         assert_eq!(named.0, 2, "{named:?}");
+        // Nor a moment that has not been.
+        let ahead = [
+            "--harness",
+            "alpha",
+            "--reason",
+            "r",
+            "--leave-out",
+            "1-99999999999999",
+        ];
+        assert_eq!(cli_inner(&args(&ahead)).unwrap_err().0, 1);
         // Back, by the operator, with the handoff: a new session on alpha.
         let back = [
             "--harness",
@@ -581,6 +610,8 @@ mod tests {
             "100:8~2",
             "--seed-file",
             &seed_arg,
+            "--leave-out",
+            "1-2,3-",
         ];
         let out = cli_inner(&args(&back)).unwrap_or_else(|e| panic!("{e:?}"));
         let out: Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}"));
@@ -636,8 +667,12 @@ mod tests {
     #[test]
     fn without_a_control_secret_no_switch_is_served() {
         let store = Store::memory().unwrap_or_else(|e| panic!("{e}"));
-        let core = Core::open(store, daimon_core::CoreConfig::default(), Timestamp::now())
-            .unwrap_or_else(|e| panic!("{e}"));
+        let core = Core::open(
+            store,
+            daimon_core::CoreConfig::default(),
+            daimon_core::ids::Timestamp::now(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
         let host = Host::new(core, Box::new(NoHarness), Box::new(SystemClock));
         let switching = Switching {
             home: "100:8".into(),

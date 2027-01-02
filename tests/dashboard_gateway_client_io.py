@@ -671,6 +671,29 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
                        for at in (0, 5, soft, soft + 1, real, real + 1, real + 2, second, second + 1)]
                 self.assertEqual(got, [True, False, False, False, True, True, True, True, True], source)
 
+    def test_the_answer_of_a_turn_of_the_gateway_is_heard(self):
+        # A home with only the app: the general's answers come from its turns, with no delivery of the core.
+        said = {'turns': 'Hola', 'interaction_native_messages': 'Hola de nuevo', 'interaction_results': 'Listo'}
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.executescript('''CREATE TABLE integrator_stream(seq INTEGER PRIMARY KEY AUTOINCREMENT,human_id INTEGER,
+                session_id INTEGER,kind TEXT,source TEXT,source_key TEXT,at TEXT,text TEXT,doc TEXT,whole TEXT);
+                CREATE TABLE audit_log(action TEXT,details_json TEXT);''')
+            put = "INSERT INTO integrator_stream(human_id,session_id,kind,source,source_key,at,text,doc,whole) VALUES(?,?,?,?,'109','t',?,?,NULL)"
+            db.executemany(put, [(100, 2, 'reply', source, text, json.dumps({'local_turn': 109})) for source, text in said.items()])
+            db.executemany(put, [
+                (100, 2, 'reply', 'interaction_native_messages', 'Inner', json.dumps({'local_turn': 109, 'internal': True})),
+                (100, 999, 'reply', 'turns', 'Of no Topic', '{}'), (101, 2, 'reply', 'turns', 'Of another person', '{}'),
+                (100, 2, 'status', 'turns', 'completed', '{}')])
+        def part(seq, text, who=self.owner):
+            return self.client.get('/api/interaction/part', headers=who, params={
+                'source': f'stream:{seq}', 'revision': hashlib.sha256(text.encode()).hexdigest(), 'offset': 0})
+        for seq, text in enumerate(said.values(), 1):
+            value = part(seq, text).json()
+            self.assertEqual((value['text'], value['entry_binding'][1]), (text, {'chat_id': 100, 'thread_id': 7}))
+        for seq, text in ((4, 'Inner'), (5, 'Of no Topic'), (6, 'Of another person'), (7, 'completed'), (1, 'Changed')):
+            self.assertEqual(part(seq, text).status_code, 409, text)
+        self.assertEqual(part(1, 'Hola', self.device()).status_code, 403, 'As the Topic itself')
+
     def test_what_the_gateway_shows_for_the_new_core_is_read_and_heard_whole(self):
         # A general with no native thread: the event keeps 4000 characters, and the Gateway's own row all of them.
         whole, origin = ('ñandú 🌟 ' * 700).strip(), {'chat_id': 100, 'thread_id': 7, 'message_id': None}

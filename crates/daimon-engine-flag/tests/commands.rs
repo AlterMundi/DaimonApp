@@ -2,11 +2,14 @@
 //! order, and how one nobody takes ends.
 #![allow(clippy::unwrap_used)]
 
+mod releases;
+
 use daimon_engine_flag::heard::Receives;
 use daimon_engine_flag::{
     COMMAND_WAIT_MS, CommandAdmission, ConversationKey, Engine, EntryPoint, FlagStore, IngressKind,
     WriterEvidence,
 };
+use releases::installed;
 use serde_json::json;
 
 fn key() -> ConversationKey {
@@ -326,6 +329,7 @@ fn what_was_heard_is_journaled_once_and_within_bounds() {
         &mut FlagStore::open(&path).unwrap(),
         &ConversationKey::new("100:9"),
     );
+    installed(dir.path(), &[("core-b", true)]);
     let given = |more: serde_json::Value| {
         let mut all = json!({"text": "Are you there?", "place": "kitchen", "microphone": "table",
             "at": 1_798_000_000_000_u64});
@@ -336,6 +340,7 @@ fn what_was_heard_is_journaled_once_and_within_bounds() {
     };
     let heard = |id: &str, given: &serde_json::Value| {
         std::process::Command::new(env!("CARGO_BIN_EXE_daimon-engine-flag"))
+            .env("DAIMON_CORE_RELEASES", dir.path().join("releases"))
             .arg(&path)
             .args(["heard", "100:9", id, &given.to_string()])
             .status()
@@ -395,8 +400,13 @@ fn knows_heard(s: &mut FlagStore, key: &ConversationKey) {
 #[test]
 fn what_is_heard_for_the_being_goes_where_it_was_written_and_is_counted_there() {
     const HOUR: u64 = 3_600_000;
+    let dir = tempfile::tempdir().unwrap();
+    let releases = installed(dir.path(), &[("core-c", true)]);
     let mut s = FlagStore::memory().unwrap();
-    assert_eq!(s.journal_heard(None, heard("m:0"), 1).unwrap(), None);
+    assert_eq!(
+        s.journal_heard(None, heard("m:0"), &releases, 1).unwrap(),
+        None
+    );
     assert_eq!(s.receives().unwrap(), None);
     let receives = Receives {
         conversation: key(),
@@ -409,7 +419,10 @@ fn what_is_heard_for_the_being_goes_where_it_was_written_and_is_counted_there() 
     knows_heard(&mut s, &ConversationKey::new("100:9"));
     let mut hear = |to: Option<&str>, id: &str, at: u64| {
         let to = to.map(ConversationKey::new);
-        let taken = s.journal_heard(to, heard(id), at).unwrap().unwrap();
+        let taken = s
+            .journal_heard(to, heard(id), &releases, at)
+            .unwrap()
+            .unwrap();
         (taken.conversation.to_string(), taken.held)
     };
     let (here, t) = (key().to_string(), 100 * HOUR);
@@ -446,17 +459,21 @@ fn what_is_heard_for_the_being_goes_where_it_was_written_and_is_counted_there() 
 fn what_was_heard_comes_in_only_where_it_is_counted() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("flag.sqlite");
-    let run = |args: &[&str]| {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_daimon-engine-flag"))
-            .arg(&path)
-            .args(args)
-            .output()
-            .unwrap();
+    installed(dir.path(), &[("core-b", true)]);
+    let run_of = |releases: Option<&str>, args: &[&str]| {
+        let mut flag = std::process::Command::new(env!("CARGO_BIN_EXE_daimon-engine-flag"));
+        flag.env_remove("DAIMON_CORE_RELEASES");
+        let releases = releases.map(|of| ("DAIMON_CORE_RELEASES", dir.path().join(of)));
+        let out = flag.envs(releases).arg(&path).args(args).output().unwrap();
         (out.status.code(), String::from_utf8(out.stdout).unwrap())
     };
     let given = json!({"text": "Are you there?", "place": "kitchen", "microphone": "table",
         "at": 1_767_225_600_000_u64})
     .to_string();
+    let run = |args: &[&str]| run_of(Some("releases"), args);
+    let (code, said) = run_of(None, &["heard", "mic:1", &given]);
+    assert_eq!(code, Some(1));
+    assert!(said.contains("is of no release"), "{said}");
     let (code, said) = run(&["heard", "mic:1", &given]);
     assert_eq!(code, Some(1));
     assert!(
@@ -508,22 +525,26 @@ fn an_idle_look_at_the_journal_waits_for_no_writer() {
 /// for the one that does.
 #[test]
 fn what_was_heard_waits_apart_while_an_earlier_release_serves() {
+    let dir = tempfile::tempdir().unwrap();
+    let releases = installed(dir.path(), &[("core-c", true)]);
     let mut s = FlagStore::memory().unwrap();
     s.assign(&key(), Engine::New, 0).unwrap();
     let here = || Some(key());
-    let no = s.journal_heard(here(), heard("m:0"), 1).unwrap_err();
+    let no = s
+        .journal_heard(here(), heard("m:0"), &releases, 1)
+        .unwrap_err();
     assert!(no.to_string().contains("knows what is `heard`"), "{no}");
     let now = daimon_engine_flag::READS_HEARD;
     assert_eq!(s.put_back(&key(), now).unwrap(), 0);
     // One that the engine took and did not apply yet, and one that it did not take.
-    s.journal_heard(here(), heard("m:1"), 1).unwrap();
+    s.journal_heard(here(), heard("m:1"), &releases, 1).unwrap();
     s.claim_conversation(Engine::New, &key(), 2, 9).unwrap();
-    s.journal_heard(here(), heard("m:2"), 3).unwrap();
+    s.journal_heard(here(), heard("m:2"), &releases, 3).unwrap();
     let whole = s.journal(&key()).unwrap();
     assert_eq!(s.set_aside(&key(), now - 1).unwrap(), 2);
     assert_eq!(s.set_aside(&key(), now - 1).unwrap(), 0, "twice is as once");
     assert!(s.journal(&key()).unwrap().is_empty());
-    assert!(s.journal_heard(here(), heard("m:3"), 4).is_err());
+    assert!(s.journal_heard(here(), heard("m:3"), &releases, 4).is_err());
     // The earlier one goes on: what comes later takes a later place.
     let other = json!({"kind": "alert", "module": "m", "text": "t", "dedup": "a"});
     let (door, kind) = (EntryPoint::Alert, IngressKind::Return);
@@ -544,5 +565,244 @@ fn what_was_heard_waits_apart_while_an_earlier_release_serves() {
         s.ack(Engine::New, e.seq).unwrap();
     }
     assert!(!s.waits(&key(), Engine::New).unwrap());
-    assert!(s.journal_heard(here(), heard("m:3"), 7).is_ok());
+    assert!(s.journal_heard(here(), heard("m:3"), &releases, 7).is_ok());
+}
+
+/// Gives one thing heard and says why not. It is in the journal where it was
+/// taken, and nowhere else.
+fn hears(s: &mut FlagStore, releases: &std::path::Path, id: &str) -> Result<(), String> {
+    let said = s.journal_heard(Some(key()), heard(id), releases, 1);
+    let journal = s.journal(&key()).unwrap();
+    let there = journal.iter().any(|e| e.payload["dedup"] == id);
+    assert_eq!(there, said.is_ok(), "{id}: {said:?}");
+    said.map(drop).map_err(|e| e.to_string())
+}
+
+/// What is heard is taken only while every release that is installed keeps where
+/// it was heard: one that does not is named, and is retired. What cannot be
+/// looked at is no yes.
+#[test]
+fn what_is_heard_is_not_taken_while_a_release_that_would_lose_it_is_installed() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = FlagStore::open(&dir.path().join("flag.sqlite")).unwrap();
+    knows_heard(&mut s, &key());
+    let releases = installed(dir.path(), &[("core-c", true), ("core-b", false)]);
+    installed(dir.path(), &[("core-a", false)]);
+    let no = hears(&mut s, &releases, "m:1").unwrap_err();
+    assert!(
+        no.contains(&format!("from {}: core-a, core-b.", releases.display())),
+        "{no}"
+    );
+    std::fs::remove_dir_all(releases.join("core-a")).unwrap();
+    // With no program it is none, and nobody starts it.
+    std::fs::remove_file(releases.join("core-b/bin/daimon-entry")).unwrap();
+    assert_eq!(hears(&mut s, &releases, "m:1"), Ok(()));
+    let may = |what: &str, mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(releases.join(what), mode).unwrap();
+    };
+    for what in ["use.lock", "core-b/bin", ""] {
+        may(what, 0o000);
+        let no = hears(&mut s, &releases, "m:2").unwrap_err();
+        assert!(no.contains("Permission denied"), "{what}: {no}");
+        may(what, 0o755);
+    }
+    assert_eq!(hears(&mut s, &releases, "m:2"), Ok(()));
+    std::fs::remove_file(releases.join("core-c/bin/daimon-entry")).unwrap();
+    let no = hears(&mut s, &releases, "m:3").unwrap_err();
+    assert!(no.contains("no release is in"), "{no}");
+    let nowhere = dir.path().join("nowhere");
+    assert!(hears(&mut s, &nowhere, "m:3").is_err());
+}
+
+/// The releases are looked at, and what was heard is written, with the lock of
+/// `daimon-release use`: not while that one changes them, nor it meanwhile.
+#[test]
+fn no_release_comes_to_serve_while_something_heard_is_taken() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("flag.sqlite");
+    let mut s = FlagStore::open(&path).unwrap();
+    knows_heard(&mut s, &key());
+    let releases = installed(dir.path(), &[("core-c", true)]);
+    let using = std::fs::File::create(releases.join("use.lock")).unwrap();
+    using.lock().unwrap();
+    let no = hears(&mut s, &releases, "m:1").unwrap_err();
+    assert!(no.contains("`daimon-release use` is under way"), "{no}");
+    using.unlock().unwrap();
+    // The store is busy, so it waits between what it read and what it writes.
+    let writes = rusqlite::Connection::open(&path).unwrap();
+    writes.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let hearing = std::thread::spawn({
+        let releases = releases.clone();
+        move || hears(&mut s, &releases, "m:1")
+    });
+    while !releases.join("core-c/bin/daimon-entry.asked").exists() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    for _ in 0..50 {
+        assert!(using.try_lock().is_err(), "`use` could change them now");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    writes.execute_batch("COMMIT").unwrap();
+    assert_eq!(hearing.join().unwrap(), Ok(()));
+    // It is let go of. A program that another test starts just now has it too
+    // until it runs, so this waits.
+    using.lock().unwrap();
+}
+
+/// Nor while a program that does not say so serves any conversation, whoever is
+/// named, or it is not known who does. One that nobody serves, or the old
+/// engine, holds nothing.
+#[test]
+fn what_is_heard_is_not_taken_while_another_program_serves() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("flag.sqlite");
+    let mut s = FlagStore::open(&path).unwrap();
+    knows_heard(&mut s, &key());
+    let releases = installed(dir.path(), &[("core-c", true)]);
+    let other = ConversationKey::new("100:9");
+    let lock = daimon_engine_flag::writer_lock(&std::fs::canonicalize(&path).unwrap(), &other);
+    let held = std::fs::File::create(&lock).unwrap();
+    held.lock().unwrap();
+    assert_eq!(hears(&mut s, &releases, "m:1"), Ok(()), "the old engine");
+    s.assign(&other, Engine::New, 1).unwrap();
+    // This program, which is of no release.
+    let no = hears(&mut s, &releases, "m:2").unwrap_err();
+    let process = format!("(process {},", std::process::id());
+    assert!(
+        no.contains("conversation 100:9 is served") && no.contains(&process),
+        "{no}"
+    );
+    drop(held);
+    assert_eq!(hears(&mut s, &releases, "m:2"), Ok(()), "closed");
+    // Its lock cannot be looked at: no file has such a name.
+    s.assign(&ConversationKey::new("9".repeat(300)), Engine::New, 1)
+        .unwrap();
+    let no = hears(&mut s, &releases, "m:3").unwrap_err();
+    assert!(no.contains("is served now is not known"), "{no}");
+}
+
+/// Each thing that waits in the journal: what it says, and the id that whoever
+/// brought it gave.
+fn waiting(s: &FlagStore) -> Vec<(String, String)> {
+    let said = |e: &daimon_engine_flag::JournalEntry, of: &str| {
+        e.payload[of].as_str().unwrap_or_default().to_owned()
+    };
+    let journal = s.journal(&key()).unwrap();
+    (journal.iter().map(|e| (said(e, "text"), said(e, "dedup")))).collect()
+}
+
+/// An alert, as `daimon-engine-flag STORE alert` writes it. Whether it is one that
+/// was given before.
+fn alert(s: &mut FlagStore, id: &str) -> bool {
+    let payload = json!({"module": "alerts", "kind": "alert", "dedup": id, "text": "An alert"});
+    let (door, kind) = (EntryPoint::Alert, IngressKind::Return);
+    let given = s.journal_for_owner(&key(), door, kind, id, &payload, 2);
+    again(&given.unwrap())
+}
+
+fn again(given: &daimon_engine_flag::Admission) -> bool {
+    use daimon_engine_flag::Admission;
+    match given {
+        Admission::Journaled { duplicate, .. } => *duplicate,
+        Admission::Direct { .. } => true,
+    }
+}
+
+/// Who gave something says which it is, and never its id: what a microphone heard
+/// and an alert under the same text are two, whichever comes first, and each given
+/// again is one. No text is of the microphone alone.
+#[test]
+fn what_was_heard_and_an_alert_of_the_same_id_are_two_in_any_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let releases = installed(dir.path(), &[("core-c", true)]);
+    for first in ["heard", "alert"] {
+        for id in ["tg:1", "heard:tg:1", "gone_back:c-e0000000004"] {
+            let mut s = FlagStore::memory().unwrap();
+            knows_heard(&mut s, &key());
+            let hear = |s: &mut FlagStore| {
+                let given = s.journal_heard(Some(key()), heard(id), &releases, 2);
+                again(&given.unwrap().unwrap().admission)
+            };
+            for round in [false, true] {
+                let orders = match first {
+                    "heard" => [hear(&mut s), alert(&mut s, id)],
+                    _ => [alert(&mut s, id), hear(&mut s)],
+                };
+                assert_eq!(orders, [round, round], "{first} {id}");
+            }
+            let mut there = vec![
+                ("Are you there?".to_owned(), id.to_owned()),
+                ("An alert".to_owned(), id.to_owned()),
+            ];
+            if first == "alert" {
+                there.reverse();
+            }
+            assert_eq!(waiting(&s), there, "{first} {id}");
+            let found = s.admitted(id).unwrap().unwrap();
+            assert_eq!(found.payload["text"], "An alert", "{first} {id}");
+        }
+    }
+}
+
+/// The text that the journal keeps of something heard is nobody's: who gives the
+/// same one, an alert or a command, has it, and it is another from then on. So is
+/// that of a release from before, which kept the id as it was given.
+#[test]
+fn no_id_that_another_gives_is_taken_by_the_row_of_something_heard() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("flag.sqlite");
+    let releases = installed(dir.path(), &[("core-c", true)]);
+    let mut s = FlagStore::open(&path).unwrap();
+    s.register_entry(&key(), "Bee", 0).unwrap();
+    knows_heard(&mut s, &key());
+    let hear = |s: &mut FlagStore, id: &str| {
+        let given = s.journal_heard(Some(key()), heard(id), &releases, 1);
+        again(&given.unwrap().unwrap().admission)
+    };
+    for id in ["mic:1", "mic:2", "mic:3"] {
+        assert!(!hear(&mut s, id));
+    }
+    let [one, two, three] = &s.journal(&key()).unwrap()[..] else {
+        panic!("three were heard");
+    };
+    let sql = rusqlite::Connection::open(&path).unwrap();
+    for (seq, as_before) in [(two.seq, "mic:2"), (three.seq, "command:c")] {
+        let row = rusqlite::params![as_before, i64::try_from(seq).unwrap()];
+        let n = sql.execute("UPDATE journal SET dedup = ?1 WHERE seq = ?2", row);
+        assert_eq!(n.unwrap(), 1);
+    }
+    assert_eq!(s.journal_applied(&key(), &one.dedup).unwrap(), None);
+    assert!(!alert(&mut s, &one.dedup));
+    assert!(!alert(&mut s, "mic:2"));
+    command(&mut s, "c", 2);
+    for id in ["mic:1", "mic:2", "mic:3"] {
+        assert!(hear(&mut s, id), "{id} was heard already");
+    }
+    assert!(alert(&mut s, "mic:2"), "it was given already");
+    let given: Vec<String> = waiting(&s).into_iter().map(|(_, id)| id).collect();
+    assert_eq!(given, ["mic:1", "mic:2", "mic:3", &one.dedup, "mic:2"]);
+    let all = s.claim_conversation(Engine::New, &key(), 3, 50).unwrap();
+    assert_eq!(all.len(), 6, "each is taken, and the command");
+}
+
+/// What was set aside comes back also where somebody gave its text meanwhile.
+#[test]
+fn what_was_heard_comes_back_beside_what_the_earlier_release_took_under_its_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let releases = installed(dir.path(), &[("core-c", true)]);
+    let mut s = FlagStore::memory().unwrap();
+    knows_heard(&mut s, &key());
+    s.journal_heard(Some(key()), heard("tg:1"), &releases, 1)
+        .unwrap();
+    let text = s.journal(&key()).unwrap()[0].dedup.clone();
+    let number = daimon_engine_flag::READS_HEARD;
+    s.set_aside(&key(), number - 1).unwrap();
+    for id in ["tg:1", &text] {
+        assert!(!alert(&mut s, id));
+    }
+    assert_eq!(s.put_back(&key(), number).unwrap(), 1);
+    let given: Vec<String> = waiting(&s).into_iter().map(|(_, id)| id).collect();
+    assert_eq!(given, ["tg:1", "tg:1", &text]);
 }

@@ -151,7 +151,8 @@ impl JournalEntry {
             (_, IngressKind::Control) => p["op"] == "stop",
             // Typed in the app, and journaled as a message by an older Gateway.
             (EntryPoint::Web, IngressKind::Human) => {
-                p["files"].as_array().is_none_or(Vec::is_empty)
+                !self.was_read()
+                    && p["files"].as_array().is_none_or(Vec::is_empty)
                     && p["voice"] != true
                     && p["text"]
                         .as_str()
@@ -161,18 +162,55 @@ impl JournalEntry {
             _ => false,
         }
     }
+
+    /// Whether a door read what the person typed, and wrote it as what it is
+    /// ([`crate::Is`]): nobody looks for an order in its words again.
+    #[must_use]
+    pub fn was_read(&self) -> bool {
+        was_read(&self.payload)
+    }
+}
+
+/// [`JournalEntry::was_read`], of what the item says.
+#[must_use]
+pub fn was_read(payload: &serde_json::Value) -> bool {
+    payload["door"].is_object()
 }
 
 /// A text typed in the app read as the Gateway reads every command
 /// (`normalize_command`): its name in any case, without the bot it may name,
-/// its arguments trimmed.
+/// its arguments trimmed. The path of a file (`/a/b.txt`) begins like one and is
+/// none: no command has another `/` in its name.
 #[must_use]
 pub fn typed_command(text: &str) -> Option<(String, &str)> {
     let text = text.trim();
     let (name, args) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
     let name = name.strip_prefix('/')?.trim_start_matches('/');
+    if name.contains('/') {
+        return None;
+    }
     let name = name.split_once('@').map_or(name, |(name, _)| name);
     Some((format!("/{}", name.to_lowercase()), args.trim()))
+}
+
+/// A selector is deliberate only at the beginning of the human's message.
+/// Quoted text, code blocks and incidental mentions remain ordinary content.
+#[must_use]
+pub fn explicit_selector(text: &str) -> Option<(&str, &str)> {
+    let text = text.trim_start();
+    let selected = text
+        .strip_prefix("/self#")
+        .or_else(|| text.strip_prefix('#'))?;
+    let end = selected.find(char::is_whitespace).unwrap_or(selected.len());
+    let selector = &selected[..end];
+    if selector.is_empty()
+        || selector
+            .chars()
+            .any(|c| matches!(c, '#' | '`' | '"' | '\'' | '<' | '>'))
+    {
+        return None;
+    }
+    Some((selector, selected[end..].trim_start()))
 }
 
 /// Where an entry point hands an ingress item.

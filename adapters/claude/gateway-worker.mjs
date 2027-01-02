@@ -15,6 +15,7 @@ import { bodyMatches, createMatrixStatusBroker, probeFoundation } from './matrix
 import { projectSlug, RelocationConflict, relocateTranscript } from './transcript-relocation.mjs';
 import { quotaStoppedAgents, runClaudeTurn, SKILL_NAMESPACE, validContinuitySeed } from './turn.mjs';
 
+import { EFFORTS, MODEL_LABEL, modelCatalog } from '../claude-contract/models.mjs';
 import { homePublisherRegistration, validHomePublisherSelection } from '../home/registration.mjs';
 import { SESSION_GOAL } from '../session-goal.mjs';
 import { closed, frames, privateBytes, UUID, writeFrame } from '../worker-pipes.mjs';
@@ -575,9 +576,6 @@ function applySubagentModel(env, profile) {
   return env;
 }
 
-const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
-const MODEL_LABEL = /^[a-zA-Z0-9._[\]-]{1,160}$/;
-
 // The owner's per-session choice, sent by Gateway for this turn only. It
 // changes neither the native session nor its continuity scope.
 function validSelection(selection) {
@@ -998,22 +996,6 @@ async function observeStatus(path, request) {
   }
   if (request.sessionId) status.context = await transcriptContext(configDirectory, workspace, request.sessionId);
   return Object.fromEntries(Object.entries(status).filter(([, value]) => value !== undefined));
-}
-
-function modelCatalog(models) {
-  const rows = [];
-  for (const model of Array.isArray(models) ? models : []) {
-    if (typeof model?.value !== 'string' || !MODEL_LABEL.test(model.value)
-        || rows.some(row => row.value === model.value)) continue;
-    rows.push({
-      value: model.value,
-      ...(typeof model.resolvedModel === 'string' && MODEL_LABEL.test(model.resolvedModel)
-        ? { resolved: model.resolvedModel } : {}),
-      efforts: Array.isArray(model.supportedEffortLevels)
-        ? EFFORTS.filter(level => model.supportedEffortLevels.includes(level)) : [],
-    });
-  }
-  return rows.slice(0, 32);
 }
 
 async function main() {

@@ -245,7 +245,7 @@ pub(super) async fn command(app: &App, human: i64, raw: &str) -> Result<Value> {
         "Expected bounded object arguments"
     );
     let native = app.shared.store.general_identity(key, human)?;
-    super::observer::tool_owner(&app.shared, key, human, &native)?;
+    super::support::tool_owner(&app.shared, key, human, &native)?;
     // The batches the new core holds were handed over through the journal:
     // that is their physical turn (`store::heartbeat::bridge`).
     let bound = crate::execution::ToolInvocation {

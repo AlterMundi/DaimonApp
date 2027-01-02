@@ -15,8 +15,8 @@ use crate::ids::{ConsultationId, ConversationId, OriginalId, Timestamp};
 use crate::model::{
     Attempt, AttemptState, AttemptVia, Author, ConsultScope, Conversation, Goal, GoalStatus, Heard,
     ON_ANOTHERS_WORDS, Obligation, ObligationState, Original, PEER_MESSAGES, PersonAsked, Phase,
-    Receipts, Report, ReportState, ResolveAction, ReturnAddress, Turn, TurnKind, TurnState,
-    Visibility, WordsOf,
+    Producer, Receipts, Report, ReportState, ResolveAction, ReturnAddress, Turn, TurnKind,
+    TurnState, Visibility, WordsOf,
 };
 
 use super::Core;
@@ -341,8 +341,8 @@ impl Core {
                 continue;
             }
             let key = format!("again:{m}");
-            let before = self.state.dedup.get(&(conversation.clone(), key.clone()));
-            if let Some(before) = before {
+            let given_as = (conversation.clone(), Producer::Own, key.clone());
+            if let Some(before) = self.state.dedup.get(&given_as) {
                 given |= (self.state.originals.get(before)).is_some_and(|b| waits(&b.phase));
                 continue;
             }

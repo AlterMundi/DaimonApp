@@ -65,9 +65,14 @@ impl FlagStore {
     /// Returns how many.
     ///
     /// # Errors
-    /// The store's: nothing is changed then.
+    /// A request made on something heard is open, or the store's: nothing is
+    /// changed then.
     pub fn set_aside(&mut self, key: &ConversationKey, number: u32) -> Result<u64, FlagError> {
         let tx = self.tx()?;
+        // In the write after which none is made to this one ([`reads`]).
+        if let Some(open) = crate::obligation::on_heard_in(&tx, number)?.pop() {
+            return Err(FlagError::OpenOnHeard(open.to_string()));
+        }
         let mut n = 0;
         for (kind, _) in SINCE.iter().filter(|(_, since)| number < *since) {
             let waits = "conversation = ?1 AND applied = 0 AND entry = 'alert' AND json_extract(payload, '$.kind') = ?2";
@@ -103,7 +108,12 @@ impl FlagStore {
             )?;
             let seqs = aside.query_map(params![key.as_str(), kind], |r| r.get::<_, i64>(0))?;
             for seq in seqs.collect::<Result<Vec<_>, _>>()? {
-                // Another under its id stays the one that there is: this one is kept.
+                // Another may have come under its label meanwhile.
+                tx.execute(
+                    "UPDATE journal_aside SET dedup = ?2 WHERE seq = ?1 AND EXISTS(SELECT 1 FROM journal j
+                     WHERE j.conversation = journal_aside.conversation AND j.dedup = journal_aside.dedup)",
+                    params![seq, crate::heard::label(&tx, key)?],
+                )?;
                 n += tx.execute(
                     &format!("INSERT OR IGNORE INTO journal({COLUMNS}) SELECT {COLUMNS} FROM journal_aside WHERE seq = ?1"),
                     [seq],

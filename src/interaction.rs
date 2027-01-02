@@ -320,16 +320,6 @@ pub struct InteractionConfig {
     /// Stop a topic that keeps sending the same reply. See docs/repetition-guard.md.
     #[serde(default)]
     pub repetition_guard: RepetitionGuardConfig,
-    /// Retired. Accepted so existing profiles still load, and ignored: every
-    /// handoff starts its work in the receiving topic's first turn.
-    #[serde(default, rename = "handoff_acknowledgement_topics")]
-    pub _retired_handoff_acknowledgement_topics: serde::de::IgnoredAny,
-    /// Retired. Gateway never answers a topic through another provider when
-    /// its own is exhausted (Nicolás, 2026-12-08): the topic keeps its quota
-    /// notice and waits; switching provider is only an explicit human
-    /// decision. Accepted so existing profiles still load, and ignored.
-    #[serde(default, rename = "provider_fallback")]
-    pub _retired_provider_fallback: serde::de::IgnoredAny,
     pub goose_foreground: Option<ForegroundConfig>,
     pub muse_foreground: Option<ForegroundConfig>,
     pub qwen_foreground: Option<ForegroundConfig>,
@@ -1416,18 +1406,11 @@ impl InteractionConfig {
     }
 
     pub fn resolve(&self, selector: &str) -> Vec<SessionKey> {
-        if let Some(id) = selector
-            .strip_prefix('t')
-            .or_else(|| selector.strip_prefix('T'))
-            .and_then(|id| id.parse::<i64>().ok())
-        {
-            return self.target(id).into_iter().collect();
-        }
-        self.targets
-            .iter()
-            .filter(|t| t.name.to_lowercase() == selector.to_lowercase())
-            .map(|t| SessionKey::new(self.chat_id, Some(t.topic_id)))
-            .collect()
+        let all = self.targets.iter().map(|t| {
+            let key = SessionKey::new(self.chat_id, Some(t.topic_id));
+            (t.topic_id, t.name.as_str().into(), key)
+        });
+        daimon_engine_flag::called(selector, all)
     }
 }
 
@@ -1507,24 +1490,7 @@ pub(crate) fn claude_live_goal_condition(text: &str) -> Option<String> {
         .then_some(condition)
 }
 
-/// A selector is deliberate only at the beginning of the human's message.
-/// Quoted text, code blocks and incidental mentions remain ordinary content.
-pub fn explicit_selector(text: &str) -> Option<(&str, &str)> {
-    let text = text.trim_start();
-    let selected = text
-        .strip_prefix("/self#")
-        .or_else(|| text.strip_prefix('#'))?;
-    let end = selected.find(char::is_whitespace).unwrap_or(selected.len());
-    let selector = &selected[..end];
-    if selector.is_empty()
-        || selector
-            .chars()
-            .any(|c| matches!(c, '#' | '`' | '"' | '\'' | '<' | '>'))
-    {
-        return None;
-    }
-    Some((selector, selected[end..].trim_start()))
-}
+pub use daimon_engine_flag::explicit_selector;
 
 /// Original Telegram update or authenticated conversation UUID. The wire type
 /// preserves the source namespace; conversation IDs never become fake updates.
@@ -1936,16 +1902,6 @@ pub fn worker_result(text: &str) -> (&str, Option<Coverage>) {
 mod tests {
     use super::*;
 
-    /// A profile that still names the retired provider fallback loads.
-    #[test]
-    fn a_retired_provider_fallback_section_still_loads() {
-        let cfg = toml::from_str::<InteractionConfig>(
-            "human_id=100\nchat_id=-5\ntopic_id=1\n[provider_fallback]\nenabled=true\nmin_wait_seconds=5\n",
-        )
-        .unwrap();
-        cfg.validate().unwrap();
-    }
-
     #[test]
     fn claude_quota_resume_topics_accept_all_or_a_list() {
         let parse =
@@ -2122,8 +2078,6 @@ mod tests {
             original_delivery: Default::default(),
             supervision: Default::default(),
             repetition_guard: Default::default(),
-            _retired_handoff_acknowledgement_topics: serde::de::IgnoredAny,
-            _retired_provider_fallback: serde::de::IgnoredAny,
             goose_foreground: None,
             muse_foreground: None,
             qwen_foreground: None,
@@ -2339,15 +2293,6 @@ mod native_host_restrictions_tests {
                 toml::from_str(&format!("{base}idle_status_card_seconds = {seconds}\n")).unwrap();
             assert!(config.validate().is_err(), "{seconds}");
         }
-    }
-
-    #[test]
-    fn retired_handoff_acknowledgement_topics_still_load() {
-        let config: InteractionConfig = toml::from_str(
-            "human_id = 100\nchat_id = 100\ntopic_id = 1\nhandoff_acknowledgement_topics = [7]\n",
-        )
-        .unwrap();
-        config.validate().unwrap();
     }
 
     #[test]

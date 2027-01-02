@@ -24,11 +24,16 @@ use crate::events::{CoreEvent, EventKind};
 use crate::ids::{ConversationId, HumanId, OriginalId, SessionId, Timestamp, TurnId};
 use crate::margin;
 use crate::model::{
-    Audience, Author, AuthorEvidence, Delivery, DeliveryKind, DeliveryState, InputKind,
+    Audience, Author, AuthorEvidence, Delivery, DeliveryKind, DeliveryState, InputKind, LeftOut,
     ON_ANOTHERS_WORDS, Original, PEER_MESSAGES, Session, SessionState, Surface, Turn, TurnResult,
     TurnState,
 };
 
+/// What the kind of a document begins with that the old Gateway had, and that
+/// was brought here for its words alone (`scripts/topic/seed_being_index.py`).
+/// It is read here and by the door of the apps: no rule of the core loads it, so
+/// nothing that is old is taken for something that came.
+pub const PAST: &str = "past_";
 /// The most one answer has of the record, in bytes.
 pub const PAGE_BYTES: usize = 12 * 1024;
 /// What a search gives at once.
@@ -62,6 +67,8 @@ pub struct Reader {
     pub live: Option<TurnId>,
     /// It is kept for a project, so its documents are stored apart.
     pub apart: bool,
+    /// What its person asked not to carry on: only a turn that is named gives it.
+    pub left_out: Vec<LeftOut>,
 }
 
 /// One read, ready to be done off the core's thread.
@@ -235,6 +242,8 @@ struct Record<'a> {
     unread: usize,
     /// Fragments one person alone may see, and not in this turn.
     hidden: usize,
+    /// Fragments of a stretch that is not carried on.
+    left: usize,
     /// From when what was looked at is, hidden or not.
     dates: Began,
     sessions: BTreeMap<SessionId, Session>,
@@ -252,6 +261,7 @@ impl<'a> Record<'a> {
             cut: false,
             unread: 0,
             hidden: 0,
+            left: 0,
             dates: Began::default(),
             sessions: BTreeMap::new(),
             turns: BTreeMap::new(),
@@ -295,8 +305,9 @@ impl<'a> Record<'a> {
     ) -> Result<(), rusqlite::Error> {
         let mut all = self
             .conn
-            .prepare("SELECT body FROM docs WHERE kind IN (?1, ?2) AND id NOT LIKE '%' || ?3 ORDER BY id DESC")?;
-        let mut rows = all.query(params![kind, self.apart(kind), STANDS])?;
+            .prepare("SELECT body FROM docs WHERE kind IN (?1, ?2, ?3) AND id NOT LIKE '%' || ?4 ORDER BY id DESC")?;
+        let past = format!("{PAST}{kind}");
+        let mut rows = all.query(params![kind, self.apart(kind), past, STANDS])?;
         while let Some(row) = rows.next()? {
             if Instant::now() >= self.until {
                 self.cut = true;
@@ -314,20 +325,39 @@ impl<'a> Record<'a> {
         Ok(())
     }
 
+    /// What the old Gateway had, by its id, with what its record said of who wrote
+    /// it (`recorded`): data that attributes nothing.
+    fn before(&self) -> Result<BTreeMap<OriginalId, String>, rusqlite::Error> {
+        let sql =
+            "SELECT id, coalesce(json_extract(body, '$.recorded'), '{}') FROM docs WHERE kind = ?1";
+        let mut all = self.conn.prepare(sql)?;
+        let all = all.query_map([format!("{PAST}original")], |r| {
+            Ok((OriginalId::new(r.get::<_, String>(0)?), r.get(1)?))
+        })?;
+        all.collect()
+    }
+
     /// Everything said here that `wanted` takes, by the turn it is of.
     fn fragments(
         &mut self,
+        named: Option<&TurnId>,
         wanted: impl Fn(Option<&TurnId>) -> bool,
     ) -> Result<Vec<Fragment>, rusqlite::Error> {
         let mut all = Vec::new();
         let reader = self.reader;
         let read_in = std::mem::take(&mut self.read_in);
         let mut asked_by = BTreeMap::new();
+        let before = self.before()?;
         self.each::<Original>("original", |o| {
             let turn = read_in.get(&o.id);
             asked_by.insert(o.id.clone(), Readers::of(&o.audience));
             if o.conversation == reader.conversation && wanted(turn) {
-                all.push(Fragment::received(o, turn.cloned(), reader.human.as_ref()));
+                let recorded = before.get(&o.id);
+                let mut one = Fragment::received(o, turn.cloned(), reader.human.as_ref());
+                if let Some(said) = recorded {
+                    one.who = unattributed(said);
+                }
+                all.push(one);
             }
         })?;
         self.read_in = read_in;
@@ -358,6 +388,9 @@ impl<'a> Record<'a> {
             }
         }
         self.turns = turns;
+        let of = all.len();
+        all.retain(|f| f.turn.as_ref().is_some_and(|t| named == Some(t)) || !self.leaves_out(f.at));
+        self.left = of - all.len();
         let alone = reader.alone.as_ref();
         self.dates = Began::of(all.iter().map(|f| f.at));
         let before = all.len();
@@ -385,7 +418,7 @@ impl<'a> Record<'a> {
             ));
         }
         let live = self.reader.live.clone();
-        let all = self.fragments(|t| t.is_none() || t != live.as_ref())?;
+        let all = self.fragments(None, |t| t.is_none() || t != live.as_ref())?;
         let mut found: Vec<(u8, usize, Fragment)> = all
             .into_iter()
             .filter_map(|f| query.finds(&f.text).map(|(how, at)| (how, at, f)))
@@ -431,7 +464,7 @@ impl<'a> Record<'a> {
                 margin::name(id.as_str())
             )));
         }
-        let all = self.fragments(|t| t == Some(id))?;
+        let all = self.fragments(Some(id), |t| t == Some(id))?;
         let title = format!("Turn {id}, whole:");
         Ok(self.page(&title, &all, from))
     }
@@ -449,12 +482,15 @@ impl<'a> Record<'a> {
             .filter(|(_, t)| &t.session == id)
             .map(|(t, _)| t.clone())
             .collect();
-        let mut all = self.fragments(|t| t.is_some_and(|t| of.contains(t)))?;
+        let mut all = self.fragments(None, |t| t.is_some_and(|t| of.contains(t)))?;
         // It may quote what was said before it, and nothing says for whom that
         // was: it is for the paired human alone.
         let seed = s.seed.filter(|t| !t.trim().is_empty());
         self.hidden += usize::from(seed.is_some() && !self.reader.paired);
-        if let Some(seed) = seed.filter(|_| self.reader.paired) {
+        // It says not what it quotes: with something left out, it may be that.
+        let quotes = !self.reader.left_out.is_empty();
+        self.left += usize::from(seed.is_some() && self.reader.paired && quotes);
+        if let Some(seed) = seed.filter(|_| self.reader.paired && !quotes) {
             let at = all.first().map_or(Timestamp(0), |f| f.at);
             let seed = Fragment {
                 at,
@@ -479,7 +515,11 @@ impl<'a> Record<'a> {
     fn page(&self, title: &str, all: &[Fragment], from: Offset) -> String {
         let mut out = format!("{HEAD}\n\n{title}\n");
         if all.is_empty() {
-            out.push_str("Nothing was said in it that is kept here.\n");
+            out.push_str(if self.left + self.hidden > 0 {
+                "Nothing of it is shown here.\n"
+            } else {
+                "Nothing was said in it that is kept here.\n"
+            });
         }
         let mut chars = from.chars;
         let mut next = None;
@@ -547,6 +587,13 @@ impl<'a> Record<'a> {
                 out.push_str("This call came from no turn that runs now, so nobody is known to be its only reader.\n");
             }
         }
+        if self.left > 0 {
+            let _ = writeln!(
+                out,
+                "\n{} more are of a stretch of this conversation that you were asked not to carry on. They are kept, and not shown here.",
+                self.left
+            );
+        }
         if self.cut {
             out.push_str("\nThe time for one read was over: the oldest part was not looked at.\n");
         }
@@ -560,7 +607,7 @@ impl<'a> Record<'a> {
     }
 
     fn list(&mut self, from: Offset) -> Result<String, Lacks> {
-        let loose = self.fragments(|t| t.is_none())?.len();
+        let loose = self.fragments(None, |t| t.is_none())?.len();
         let turns = self.turns.values().map(|t| t.started);
         let first = std::mem::take(&mut self.dates).and(&Began::of(turns));
         let mut spans: BTreeMap<&SessionId, (Timestamp, Timestamp, usize)> = BTreeMap::new();
@@ -620,7 +667,10 @@ impl<'a> Record<'a> {
                 );
             }
             if let Some(seed) = s.seed.as_deref().filter(|t| !t.trim().is_empty()) {
-                let seed = if self.reader.paired {
+                let seed = if !self.reader.left_out.is_empty() {
+                    "it may quote a stretch that you were asked not to carry on, so it is not shown."
+                        .into()
+                } else if self.reader.paired {
                     let seed = crate::engine::continuity::trim(seed, AROUND);
                     margin::indented(&seed, "    ")
                 } else {
@@ -682,6 +732,11 @@ impl<'a> Record<'a> {
             let who = by.map_or_else(String::new, |by| {
                 format!(" by {}", written_by(&by, Surface::Internal, None, None))
             });
+            let reason = if self.leaves_out(event.at) {
+                NOT_SHOWN
+            } else {
+                &reason
+            };
             out.insert(
                 session,
                 format!("{what}{who}, {}. Reason: {reason}", when(event.at)),
@@ -710,9 +765,25 @@ impl<'a> Record<'a> {
             .filter(|d| since.is_none_or(|t| d.created_at >= t))
             .filter(|d| until.is_none_or(|t| d.created_at <= t))
             .find(|d| CHANGED.iter().any(|c| d.text.starts_with(c)))
-            .map(|d| format!("{}: {}", when(d.created_at), d.text))
+            .map(|d| {
+                let text = if self.leaves_out(d.created_at) {
+                    NOT_SHOWN
+                } else {
+                    &d.text
+                };
+                format!("{}: {text}", when(d.created_at))
+            })
+    }
+
+    /// Whether that moment is of a stretch that is not carried on.
+    fn leaves_out(&self, at: Timestamp) -> bool {
+        self.reader.left_out.iter().any(|l| l.has(at))
     }
 }
+
+/// In place of a reason that was given in a stretch that is not carried on.
+const NOT_SHOWN: &str =
+    "not shown, it is of a stretch of this conversation that you were asked not to carry on.";
 
 /// How the notices of a session change begin.
 const CHANGED: [&str; 3] = [
@@ -871,6 +942,9 @@ impl Fragment {
 
     fn sent(d: Delivery, turn: Option<TurnId>) -> Self {
         let who = match d.kind {
+            DeliveryKind::Notice if d.destination.surface == Surface::Matrix => {
+                "you, over Matrix".into()
+            }
             DeliveryKind::Notice => "the core, a notice".into(),
             DeliveryKind::Progress => format!("you, {ON_HARNESS}, while you worked"),
             DeliveryKind::Answer => format!("you, {ON_HARNESS}"),
@@ -890,6 +964,24 @@ impl Fragment {
             readers: Readers::of(&d.audience),
         }
     }
+}
+
+/// Nobody is known to have written it, whatever the old record said, which goes
+/// beside it as what it is.
+fn unattributed(recorded: &str) -> String {
+    let said: serde_json::Value = serde_json::from_str(recorded).unwrap_or_default();
+    let of = |what: &str| {
+        let value = said[what].as_str()?;
+        Some(format!("{what} {}", margin::name(value)))
+    };
+    let said: Vec<_> = ["role", "name"].into_iter().filter_map(of).collect();
+    if said.is_empty() {
+        return "author unknown (the old record does not say; nobody's request)".into();
+    }
+    format!(
+        "author unknown (the old record says: {}; that proves nobody, and it is nobody's request)",
+        said.join(", ")
+    )
 }
 
 /// An author, in words that lend nobody the paired human's trust.

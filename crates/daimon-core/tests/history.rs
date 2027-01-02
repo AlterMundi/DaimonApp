@@ -12,10 +12,13 @@ use daimon_core::contract::{
 use daimon_core::engine::{HumanGoal, Incoming};
 use daimon_core::history::PAGE_BYTES;
 use daimon_core::host::{Host, Launcher};
-use daimon_core::ids::{HarnessName, HumanId, RequestId, SessionId, SystemClock, TurnId};
+use daimon_core::ids::{
+    HarnessName, HumanId, RequestId, SessionId, SystemClock, Timestamp, TurnId,
+};
 use daimon_core::model::{
-    Audience, Author, AuthorEvidence, InputKind, InterruptCause, ResultPart, ReturnAddress,
-    Surface, SurfaceEnvelope, TRIBE_MEMBER, TurnResult, WakeClass, WordsOf,
+    Audience, Author, AuthorEvidence, DeliveryState, Handoff, InputKind, InterruptCause, LeftOut,
+    ResultPart, ReturnAddress, Surface, SurfaceEnvelope, TRIBE_MEMBER, TurnResult, WakeClass,
+    WordsOf,
 };
 use daimon_core::{Core, CoreConfig, Store};
 
@@ -174,6 +177,102 @@ fn another_harness_finds_what_the_person_said_before() {
         told.contains("does not prove") && told.contains("old Gateway"),
         "{told}"
     );
+}
+
+/// A stretch that its person asked not to carry on is in no search and in no
+/// session, which say how much they leave out; a turn that is named has it.
+#[test]
+fn a_stretch_that_is_not_carried_on_is_not_shown() {
+    let (_dir, mut s, first) = kept();
+    s.say("c1", "the orchard is ours");
+    s.serve(&first, "ours, yes");
+    let from = s.t();
+    s.say("c1", "the orchard is forbidden");
+    let inside = s.serve(&first, "forbidden, I said");
+    // A change inside it, whose reason and text quote it.
+    s.exit(&first);
+    let by = || Author::Module {
+        name: "operator".into(),
+    };
+    let t = s.t();
+    let why = "what was forbidden".to_owned();
+    let seed = Some("you said: forbidden".to_owned());
+    let between = (s.core)
+        .renew_session(t, &c("c1"), by(), why, seed)
+        .unwrap();
+    s.drain();
+    s.boot(&between);
+    let to = s.t();
+    s.exit(&between);
+    let t = s.t();
+    let handoff = Handoff {
+        seed: Some("go on".into()),
+        left_out: vec![LeftOut { from, to }],
+    };
+    let second = (s.core)
+        .renew_handing(t, &c("c1"), by(), "it was asked".into(), handoff)
+        .unwrap();
+    s.drain();
+    s.boot(&second);
+    s.say("c1", "what about the orchard?");
+    let (turn, _) = s.start(&second);
+    for ask in [find("orchard"), of_session(&first)] {
+        let told = read(&mut s, &second, Some(&turn), ask).unwrap();
+        assert!(told.contains("the orchard is ours"), "{told}");
+        assert!(!told.contains("forbidden"), "{told}");
+        assert!(told.contains("more are of a stretch"), "{told}");
+    }
+    // Nor in what each session began with and why.
+    let told = read(&mut s, &second, Some(&turn), HistoryAsk::default()).unwrap();
+    assert!(!told.contains("forbidden"), "{told}");
+    assert!(told.contains("Reason: it was asked"), "{told}");
+    assert!(told.contains("Reason: not shown"), "{told}");
+    assert!(told.contains("it may quote a stretch"), "{told}");
+    let told = read(&mut s, &second, Some(&turn), of_session(&between)).unwrap();
+    assert!(!told.contains("forbidden"), "{told}");
+    assert!(told.contains("Nothing of it is shown here"), "{told}");
+    let told = read(&mut s, &second, Some(&turn), of_session(&first)).unwrap();
+    assert!(told.contains("ours, yes"), "{told}");
+    let told = read(&mut s, &second, Some(&turn), of_turn(&inside, None)).unwrap();
+    assert!(told.contains("the orchard is forbidden"), "{told}");
+}
+
+/// What it sent over Matrix is in the record of the conversation that sent it,
+/// once, as its own: it is published, answers nothing and waits for nothing.
+#[test]
+fn what_it_sent_over_matrix_is_kept_once_and_answers_nothing() {
+    let (dir, mut s, sid) = kept();
+    let asked = s.say("c1", "tell the others");
+    let (turn, _) = s.start(&sid);
+    let before = (s.obs().deliveries.len(), s.outcome_of(&asked));
+    let words = "the tide is at nine";
+    let sends = |s: &mut Sim, obligation: &str| {
+        let t = s.t();
+        s.core
+            .sent_over_matrix(t, &c("c1"), obligation, (words, Timestamp(7)))
+            .unwrap()
+    };
+    let first = sends(&mut s, "aa");
+    assert_eq!(sends(&mut s, "aa"), first);
+    assert_ne!(sends(&mut s, "bb"), first);
+    assert!(s.core.indexes_consistent());
+    assert_eq!(
+        (s.obs().deliveries.len(), s.outcome_of(&asked)),
+        (before.0 + 2, before.1)
+    );
+    let told = read(&mut s, &sid, Some(&turn), find("tide")).unwrap();
+    assert!(head(&told, words).contains("you, over Matrix"), "{told}");
+    // It is there after a restart, and is not made again.
+    let now = s.t().0;
+    drop(s);
+    let path = dir.path().join("core.sqlite");
+    let mut s = Sim::reopen(&path, described(), caps(), now);
+    sends(&mut s, "aa");
+    let kept = s.obs().deliveries;
+    let d = kept.iter().find(|d| d.id == first).unwrap();
+    assert_eq!((d.text.as_str(), d.created_at), (words, Timestamp(7)));
+    assert!(matches!(d.state, DeliveryState::Published { at, .. } if at == Timestamp(7)));
+    assert_eq!(kept.len(), before.0 + 2);
 }
 
 /// The harness may keep a copy for each time that a message was refused; the

@@ -60,7 +60,7 @@ jobs:
           avatar_model_tests = {'tests/avatar_layer_model.mjs', 'tests/avatar_layer_model_browser.cjs'}
           # These owner-rendered prompt files are covered by the always-run web/voice gates.
           voice_templates = {'templates/public-live-voice-brief.txt', 'templates/public-live-native-voice-brief.txt'}
-          common = any(p in {'Cargo.toml','Cargo.lock','build.rs'} or not p.startswith(('src/','tests/','activity/','dashboard/','docs/','.github/','clients/android/','clients/ios/')) and p not in native_handoff and p not in model_migration and p not in voice_templates and p not in {'README.md','AGENTS.md','CONTRIBUTING.md','LICENSE','.gitignore','config.example.toml','scripts/bot_traffic.py','scripts/routing_eval.py','scripts/speech_render.py','scripts/openai_speech.py','scripts/openai_live_speech.py','scripts/requirements-speech.lock','scripts/interaction_asr.py','scripts/turn_end.py','scripts/capture_turn.py','scripts/requirements-turn.lock','scripts/interaction_web_maintenance.py','scripts/interaction_access_probe.py','scripts/matrix_execution.py','scripts/matrix_operator.py','scripts/activity_indicator.py'} for p in files)
+          common = any(p in {'Cargo.toml','Cargo.lock','build.rs'} or not p.startswith(('src/','tests/','activity/','dashboard/','docs/','.github/','clients/android/','clients/ios/')) and p not in native_handoff and p not in model_migration and p not in voice_templates and p not in {'README.md','AGENTS.md','CONTRIBUTING.md','LICENSE','.gitignore','config.example.toml','scripts/bot_traffic.py','scripts/routing_eval.py','scripts/speech_render.py','scripts/speech_first.py','scripts/openai_speech.py','scripts/openai_live_speech.py','scripts/requirements-speech.lock','scripts/interaction_asr.py','scripts/turn_end.py','scripts/capture_turn.py','scripts/requirements-turn.lock','scripts/interaction_web_maintenance.py','scripts/interaction_access_probe.py','scripts/matrix_execution.py','scripts/matrix_operator.py','scripts/activity_indicator.py'} for p in files)
           def workflow_job(source, name):
               marker = '  ' + name + ':\n'
               if marker not in source:
@@ -75,7 +75,7 @@ jobs:
               return {name for name in re.findall(r'^  ([a-zA-Z0-9_-]+):\n', source.split('jobs:',1)[-1], re.M) if name == 'text' or name.startswith('text-')}
           text_ci_changed = header_changed or any(workflow_job(current,name) != workflow_job(previous,name) for name in text_jobs(current) | text_jobs(previous))
           # The catalog names cases of the text journeys: they run with it.
-          text = common or text_ci_changed or 'docs/ecosystem-capability-catalog.md' in files or any(p in {'scripts/matrix_execution.py','scripts/matrix_operator.py'} or p.startswith(('src/','crates/daimon-client/')) or p.startswith('tests/') and p not in native_handoff and p not in model_migration and p not in avatar_model_tests and not p.startswith(('tests/activity','tests/dashboard','tests/conversation_ui.js','tests/codex_conversation_ui.js','tests/session_workspace_browser.js','tests/side_rail_layout_browser.js','tests/session_workspace_ui.js','tests/session_workspace_stream_ui.js','tests/session_workspace_stream_browser.js','tests/session_workspace_scroll_browser.js','tests/topic_scroll_monotonic_browser.js','tests/conversation_header_ui.js','tests/live_speech_ui.js','tests/timing_ui.js','tests/markdown_ui.js','tests/companion_ui.js','tests/conversation_requests_ui.js','tests/microphone_ui.js','tests/voice_stream_ui.js','tests/visual_ui.js','tests/routing_graph_ui.js','tests/bot_traffic_io.py','tests/routing_eval.py','tests/speech_render.py','tests/openai_speech.py','tests/openai_live_speech.py','tests/local_command_speech.py','tests/interaction_asr.py','tests/turn_end.py','tests/capture_turn.py','tests/voice_mode_ui.js','tests/voice_session_ui.js','tests/native_conversation_ui.js','tests/presentation_io.py','tests/matrix_execution.py','tests/ci_matrix_host_scope.py','tests/fixtures/routing-eval-')) for p in files)
+          text = common or text_ci_changed or 'docs/ecosystem-capability-catalog.md' in files or any(p in {'scripts/matrix_execution.py','scripts/matrix_operator.py'} or p.startswith(('src/','crates/daimon-client/')) or p.startswith('tests/') and p not in native_handoff and p not in model_migration and p not in avatar_model_tests and not p.startswith(('tests/activity','tests/dashboard','tests/conversation_ui.js','tests/codex_conversation_ui.js','tests/session_workspace_browser.js','tests/side_rail_layout_browser.js','tests/session_workspace_ui.js','tests/session_workspace_stream_ui.js','tests/session_workspace_stream_browser.js','tests/session_workspace_scroll_browser.js','tests/topic_scroll_monotonic_browser.js','tests/conversation_header_ui.js','tests/live_speech_ui.js','tests/timing_ui.js','tests/markdown_ui.js','tests/companion_ui.js','tests/conversation_requests_ui.js','tests/microphone_ui.js','tests/voice_stream_ui.js','tests/visual_ui.js','tests/routing_graph_ui.js','tests/bot_traffic_io.py','tests/routing_eval.py','tests/speech_render.py','tests/speech_first_io.py','tests/openai_speech.py','tests/openai_live_speech.py','tests/local_command_speech.py','tests/interaction_asr.py','tests/turn_end.py','tests/capture_turn.py','tests/voice_mode_ui.js','tests/voice_session_ui.js','tests/native_conversation_ui.js','tests/presentation_io.py','tests/matrix_execution.py','tests/ci_matrix_host_scope.py','tests/fixtures/routing-eval-')) for p in files)
           def matrix_host_only(paths):
               owned = {'scripts/matrix_execution.py', 'scripts/matrix_operator.py',
                        'tests/matrix_execution.py', 'tests/matrix_conversation_http_io.py'}
@@ -210,6 +210,7 @@ jobs:
       - run: python3 -B deploy/daimon-deploy/test_daimon_deploy.py -v
       - run: python3 -B scripts/model_registry_test.py -v
       - run: python3 -B tests/core_journeys/own_processes_test.py -v
+      - run: python3 -B scripts/identity_audit_test.py -v
       - run: python3 -B scripts/old_engine_close_test.py -v
       - run: python3 -B scripts/ci_battery_test.py -v
   speech-rendering:
@@ -224,6 +225,7 @@ jobs:
         run: timeout 270s bash scripts/ci_media_tools.sh
       - run: python3 -m pip install -r scripts/requirements-speech.lock
       - run: python3 -B tests/speech_render.py
+      - run: python3 -B tests/speech_first_io.py
       - run: python3 -B tests/openai_speech.py
       - run: python3 -B tests/openai_live_speech.py
       - name: Enable unprivileged userns for local-command isolation tests
@@ -772,6 +774,11 @@ jobs:
     if: needs.scope.outputs.text == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # Two parts side by side: together they no longer fit in the hour.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [entry, topics]
     env:
       TELECODEX_TEST_WAIT_SCALE: "6"
     steps:
@@ -817,39 +824,56 @@ jobs:
       - run: python3 -m pip install -r dashboard/requirements.lock
       - run: python3 -m pip install cryptography==50.0.0 jsonschema==4.26.0 wasmtime==45.0.0 idna==3.20
       - name: The production entry of the new core with the real old engine (#Rewrite, requirement 3)
+        if: matrix.part == 'entry'
         run: |
           cargo build --locked -p daimon-entry -p daimon-adapter-reference -p daimon-engine-flag
           set -o pipefail
           python3 -B tests/core_journeys/j_rewrite_entry.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-production-entry.txt" j_rewrite_entry
       - name: Signed conversation publications to the tribe from the production entry (#1829)
+        if: matrix.part == 'entry'
         run: |
           cargo build --locked -p daimon-entry -p daimon-adapter-reference -p daimon-engine-flag
           set -o pipefail
           python3 -B tests/core_journeys/j_publication.py target/debug/daimon-entry target/debug/daimon-reference-adapter 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-production-entry.txt" j_publication
       - name: A conversation the production entry serves shows in DaimonApp and the Mini App (#1827)
+        if: matrix.part == 'entry'
         run: |
           cargo build --locked -p daimon-entry -p daimon-adapter-reference -p daimon-engine-flag
           set -o pipefail
           python3 -B tests/core_journeys/j_app_stream.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-production-entry.txt" j_app_stream
+      - name: The door of the apps, as its own unit, gives an entry what the person writes (#1788)
+        if: matrix.part == 'entry'
+        run: |
+          cargo build --locked -p daimon-entry -p daimon-adapter-reference -p daimon-engine-flag -p daimon-reception -p daimon-stream
+          set -o pipefail
+          # The door runs under a systemd manager of its own, which needs the one of this user (tests/own_manager.py).
+          sudo loginctl enable-linger "$USER"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          for _ in $(seq 30); do systemctl --user show -p Version >/dev/null 2>&1 && break; sleep 1; done
+          python3 -B tests/core_journeys/j_reception.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-production-entry.txt" j_reception
       - name: What a person writes in DaimonApp, and its answer, in the Telegram topic too
+        if: matrix.part == 'entry'
         run: |
           cargo build --locked -p daimon-entry -p daimon-adapter-reference -p daimon-engine-flag
           set -o pipefail
           python3 -B tests/core_journeys/j_copies.py target/debug/daimon-entry target/debug/daimon-reference-adapter 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-production-entry.txt" j_copies
       - name: A being with no Telegram, served by the new core and reached from DaimonApp
+        if: matrix.part == 'entry'
         run: |
           cargo build --locked -p daimon-entry -p daimon-adapter-reference -p daimon-engine-flag
           set -o pipefail
           python3 -B tests/core_journeys/j_app_only.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-production-entry.txt" j_app_only
       - name: The person pauses every conversation of the host, and it ends by itself (#1831)
+        if: matrix.part == 'entry'
         run: |
           cargo build --locked -p daimon-entry -p daimon-adapter-reference -p daimon-engine-flag
           set -o pipefail
           python3 -B tests/core_journeys/j_stop_all.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-production-entry.txt" j_stop_all
       - name: A topic born on the new core opens by itself (#1778)
+        if: matrix.part == 'topics'
         run: |
           command -v pstree >/dev/null || sudo apt-get install -y psmisc
-          cargo build --locked -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp
+          cargo build --locked -p daimon-entry -p daimon-adapter-reference -p daimon-engine-flag -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp
           set -o pipefail
           python3 -B tests/core_journeys/j_topic_open.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-production-entry.txt" j_topic_open
           python3 -B tests/core_journeys/j_app_topics.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-production-entry.txt" j_app_topics
@@ -857,18 +881,20 @@ jobs:
           python3 -B tests/core_routes/one_update.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-production-entry.txt" one_update
       # The same commit of DMK as in core-routes (kit-1).
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        if: matrix.part == 'topics'
         with:
           repository: AlterMundi/daimon-memory-kit
           ref: 8f1ae7c1c1d3db2c0adfa53bf65335d2510ba3dd
           path: daimon-memory-kit
       - name: A conversation that moved enters the harvest from its first day (#1828)
+        if: matrix.part == 'topics'
         run: |
           set -o pipefail
           python3 -B tests/core_journeys/j_harvest_move.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag daimon-memory-kit 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-production-entry.txt" j_harvest_move
       - name: Keep the cases that passed, for the v1 acceptance check (#1638)
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
-          name: v1-ran-text-io-production-entry
+          name: v1-ran-text-io-production-entry-${{ matrix.part }}
           path: ${{ runner.temp }}/v1-ran-text-io-production-entry.txt
           if-no-files-found: error
   text-io-matrix:
@@ -1242,9 +1268,9 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-core-rust195-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}-
       - name: Formatting (§7.4)
-        run: cargo fmt -p daimon-core -p daimon-continuity-bridge -p daimon-engine-flag -p daimon-publication -p daimon-telegram-text -p daimon-stream -p daimon-client -p daimon-entry -p daimon-test-entry -p daimon-adapter-reference -p daimon-conformance -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-adapter-agy-sdk -p daimon-attention --check
+        run: cargo fmt -p daimon-core -p daimon-continuity-bridge -p daimon-engine-flag -p daimon-publication -p daimon-telegram-text -p daimon-stream -p daimon-reception -p daimon-client -p daimon-entry -p daimon-test-entry -p daimon-adapter-reference -p daimon-conformance -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-adapter-agy-sdk -p daimon-attention --check
       - name: Lints, clippy pedantic (§7.4)
-        run: cargo clippy --locked -p daimon-core -p daimon-continuity-bridge -p daimon-engine-flag -p daimon-publication -p daimon-telegram-text -p daimon-stream -p daimon-client -p daimon-entry -p daimon-test-entry -p daimon-adapter-reference -p daimon-conformance -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-adapter-agy-sdk -p daimon-attention --all-targets -- -D warnings
+        run: cargo clippy --locked -p daimon-core -p daimon-continuity-bridge -p daimon-engine-flag -p daimon-publication -p daimon-telegram-text -p daimon-stream -p daimon-reception -p daimon-client -p daimon-entry -p daimon-test-entry -p daimon-adapter-reference -p daimon-conformance -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-adapter-agy-sdk -p daimon-attention --all-targets -- -D warnings
       - name: Boundaries, harness names, unwrap, host specifics (§7.1-§7.3, §7.9)
         run: python3 -B scripts/core_boundaries.py
       - name: The v1 acceptance list is well formed and loses nothing against the base branch; the live probes (#1638)
@@ -1258,13 +1284,17 @@ jobs:
           python3 -B scripts/topic/open_topic_test.py
           python3 -B scripts/topic/move_topic_test.py
           python3 -B scripts/topic/sweep_test.py
-          python3 -B scripts/m5/telegram_relay_test.py
+          python3 -B scripts/telegram_relay_test.py
           python3 -B scripts/topic/releases_test.py
           python3 -B scripts/topic/topic_unfinished_test.py
           python3 -B scripts/live_probes_test.py
           python3 -B scripts/core_handoff_seed_test.py
       - name: Build the adapters, the test entry, the suite, the engine flag and the bridge
-        run: cargo build --locked -p daimon-adapter-reference -p daimon-entry -p daimon-test-entry -p daimon-conformance -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-adapter-agy-sdk -p daimon-engine-flag -p daimon-continuity-bridge
+        run: cargo build --locked -p daimon-adapter-reference -p daimon-entry -p daimon-test-entry -p daimon-conformance -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-adapter-agy-sdk -p daimon-engine-flag -p daimon-continuity-bridge -p daimon-stream -p daimon-reception
+      - name: The one pass that gives the new engine the history of the old store, with the real programs
+        run: |
+          python3 -B scripts/topic/seed_being_index_test.py
+          python3 -B tests/core_journeys/j_seed_index.py target/debug/daimon-entry target/debug/daimon-reference-adapter
       - name: Core invariants, one regression per class F1-F16, property tests (§7.5)
         run: |
           set -o pipefail
@@ -1284,7 +1314,7 @@ jobs:
       - name: Unit tests of the entry, the adapters and the kit (scenarios of the v1 acceptance list, #1638)
         run: |
           set -o pipefail
-          cargo test --locked -p daimon-entry -p daimon-publication -p daimon-telegram-text -p daimon-stream -p daimon-client -p daimon-test-entry -p daimon-adapter-reference -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-adapter-agy-sdk -p daimon-attention 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" cargo
+          cargo test --locked -p daimon-entry -p daimon-publication -p daimon-telegram-text -p daimon-stream -p daimon-reception -p daimon-client -p daimon-test-entry -p daimon-adapter-reference -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-adapter-agy-sdk -p daimon-attention 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" cargo
       # The scenario needs the runner's own user manager, as a host has one. With
       # none this step fails: the row it shows is never skipped. These tests run
       # under managers of their own, in scopes of that one.
@@ -1361,7 +1391,10 @@ jobs:
       matrix:
         part: [journeys-old, journeys-new, parity-old, parity-new, kit-1, kit-2, stop-pool, agent-sdk, soak, rollback]
     env:
-      EARLIER_RELEASE: c8ddcf55634443199773cc5678389389c1d379c5
+      EARLIER_RELEASE: 3f0f63021ee13bd9c9d39dda92b534471194fe3a
+      # The last one that does not know what a microphone heard (#2189). This one
+      # stays: whoever goes back may still have it installed.
+      BEFORE_HEARD: 9158416333c87293c980fcff26db910a65f57d1b
       CARGO_INCREMENTAL: "0"
       # Journeys share a four-CPU runner; waits return as soon as their
       # condition holds, so this only lengthens a real failure.
@@ -1488,6 +1521,30 @@ jobs:
           git fetch --quiet --unshallow --filter=tree:0 origin "$HEAD_SHA"
           test "$EARLIER_RELEASE" != "$HEAD_SHA"
           git merge-base --is-ancestor "$EARLIER_RELEASE" "$HEAD_SHA"
+      - name: Restore the programs of the last release before what is heard
+        if: matrix.part == 'rollback'
+        id: before-heard
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: earlier-release/bin
+          key: ${{ runner.os }}-${{ runner.arch }}-earlier-release-rust195-${{ env.BEFORE_HEARD }}
+      - name: Build the programs of the last release before what is heard
+        if: matrix.part == 'rollback' && steps.before-heard.outputs.cache-hit != 'true'
+        run: |
+          git fetch --quiet --depth=1 origin "$BEFORE_HEARD"
+          git worktree add --quiet --detach "$RUNNER_TEMP/before-heard" "$BEFORE_HEARD"
+          (cd "$RUNNER_TEMP/before-heard" && CARGO_TARGET_DIR="$RUNNER_TEMP/before-heard-target" cargo build --locked -p daimon-entry -p daimon-engine-flag -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-reference)
+          mkdir -p earlier-release/bin
+          find "$RUNNER_TEMP/before-heard-target/debug" -maxdepth 1 -type f -name 'daimon-*' -executable -exec cp -t earlier-release/bin {} +
+      - name: Save the programs of the last release before what is heard
+        if: matrix.part == 'rollback' && steps.before-heard.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: earlier-release/bin
+          key: ${{ runner.os }}-${{ runner.arch }}-earlier-release-rust195-${{ env.BEFORE_HEARD }}
+      - name: They go beside, with the folder free for the release before
+        if: matrix.part == 'rollback'
+        run: mv earlier-release before-heard
       - name: Restore the programs of the release before
         if: matrix.part == 'rollback'
         id: earlier-release
@@ -1515,19 +1572,22 @@ jobs:
           set -o pipefail
           python3 -B tests/core_routes/project_rollback.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter earlier-release/bin 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" project_rollback
           python3 -B tests/core_routes/pause_rollback.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter earlier-release/bin 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" pause_rollback
+          python3 -B tests/core_routes/heard_brakes.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter before-heard/bin earlier-release/bin 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" heard_brakes
           # Its own systemd manager needs the one of this user (tests/own_manager.py).
           sudo loginctl enable-linger "$USER"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           for _ in $(seq 30); do systemctl --user show -p Version >/dev/null 2>&1 && break; sleep 1; done
           python3 -B tests/core_routes/project_crossing.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter earlier-release/bin 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" project_crossing
-          python3 -B tests/core_routes/heard_crossing.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter earlier-release/bin 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" heard_crossing
+          EARLIER_RELEASE=$BEFORE_HEARD python3 -B tests/core_routes/heard_crossing.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter before-heard/bin 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" heard_crossing
+          python3 -B tests/core_routes/heard_crossing.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter earlier-release/bin
       - name: A Topic that is set back to the release before in a pause waits for its end, by that release's own start-topic
         if: matrix.part == 'rollback'
         run: |
           set -o pipefail
           git fetch --quiet --depth=1 origin "$EARLIER_RELEASE"
           git archive "$EARLIER_RELEASE" scripts | tar -x -C earlier-release
-          cp earlier-release/scripts/m5/telegram_relay.py earlier-release/scripts/
+          # Releases up to the twenty-seventh have the relay in scripts/m5.
+          [ -f earlier-release/scripts/telegram_relay.py ] || cp earlier-release/scripts/m5/telegram_relay.py earlier-release/scripts/
           cargo build --locked -p telecodex
           python3 -B tests/core_routes/pause_crossing.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/debug/telecodex target/debug/daimon-engine-flag earlier-release 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" pause_crossing
       - name: The app's stream, whole texts included, is written and read by the release before too

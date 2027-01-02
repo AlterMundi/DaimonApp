@@ -273,7 +273,7 @@ async fn send_file(
             return Ok(Delivery::Unsent);
         }
     };
-    let mime = super::turns::mime_type_for_path(Path::new(&publication.body));
+    let mime = super::support::mime_type_for_path(Path::new(&publication.body));
     let caption = shared.store.topic_file_caption(publication.id)?;
     transport
         .file(

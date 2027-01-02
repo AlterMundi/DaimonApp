@@ -41,7 +41,7 @@ import time
 import urllib.request
 
 from acceptance import gated
-from harness import FakeBot, child, run
+from harness import FakeBot, Releases, child, run
 from j_files import ADAPTER, BIN, CHAT, RELAY, wait
 
 
@@ -90,11 +90,12 @@ class Node:
             (root / 'projects.json').write_text(json.dumps(self.projects))
         self.start()
 
-    def start(self):
+    def start(self, program=None):
+        """The entry: this release's, or `program` (an earlier one)."""
         ready = self.root / 'ready.json'
         ready.unlink(missing_ok=True)
         with open(self.root / 'entry.log', 'ab') as log:
-            self.entry = child([str(BIN / 'daimon-entry'), str(self.root / 'entry.json')],
+            self.entry = child([str(program or BIN / 'daimon-entry'), str(self.root / 'entry.json')],
                                stdout=log, stderr=log, env=dict(os.environ))
         self.procs.append(self.entry)
         wait(f'the entry of {self.name}', lambda: ready.exists() and ready.read_text().strip())
@@ -353,6 +354,7 @@ def arbiter():
 
 
 def heard():
+    releases = Releases(new=BIN)  # noqa: F841 - its folder is there while this is
     with pair('Gamma') as (alpha, beta, gamma, flag):
         forwards = script(alpha, 'f', '[fixture:consult=Gamma]')
         flag_cli(flag, 'heard', alpha.key, 'mic:1', json.dumps({

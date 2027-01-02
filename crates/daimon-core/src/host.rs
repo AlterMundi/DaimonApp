@@ -20,7 +20,7 @@ use crate::error::CoreError;
 use crate::history::Recall;
 use crate::ids::{Clock, ConversationId, HarnessName, OriginalId, RequestId, SessionId, Timestamp};
 use crate::lease;
-use crate::model::{Author, ReturnAddress, SessionState, TurnState};
+use crate::model::{Author, Handoff, ReturnAddress, SessionState, TurnState};
 use crate::process::ProcessId;
 use crate::report::{PendingReports, Report};
 
@@ -601,7 +601,7 @@ impl Host {
         harness: HarnessName,
         by: Author,
         reason: String,
-        seed: Option<String>,
+        handoff: Handoff,
         send_again: Vec<OriginalId>,
     ) -> Result<SessionId, CoreError> {
         let previous = self
@@ -611,7 +611,7 @@ impl Host {
         let now = self.now();
         let switched =
             self.core
-                .switch_harness(now, conversation, harness, by, reason, seed, send_again);
+                .switch_handing(now, conversation, harness, by, reason, handoff, send_again);
         self.apply();
         switched
     }
@@ -626,12 +626,14 @@ impl Host {
         conversation: &ConversationId,
         by: Author,
         reason: String,
-        seed: Option<String>,
+        handoff: Handoff,
     ) -> Result<SessionId, CoreError> {
         let previous = self.core.check_renew(conversation, &reason)?;
         self.end_previous(&previous, "renewed")?;
         let now = self.now();
-        let renewed = self.core.renew_session(now, conversation, by, reason, seed);
+        let renewed = self
+            .core
+            .renew_handing(now, conversation, by, reason, handoff);
         self.apply();
         renewed
     }

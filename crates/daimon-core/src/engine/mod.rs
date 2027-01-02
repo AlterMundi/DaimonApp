@@ -62,8 +62,9 @@ use crate::ids::{
 };
 use crate::model::{
     Attempt, Audience, BindingState, Consultation, ConsultationState, Conversation,
-    ConversationProject, Delivery, DeliveryKind, DeliveryState, Goal, Hold, ModuleRecord, Original,
-    Phase, ProgressText, ProjectMark, ResolveAction, Session, SpeaksTo, TopicCreation, Turn,
+    ConversationProject, Delivery, DeliveryKind, DeliveryState, Goal, Hold, Key, ModuleRecord,
+    Original, Phase, ProgressText, ProjectMark, ResolveAction, Session, SpeaksTo, TopicCreation,
+    Turn,
 };
 use crate::store::{DocWrite, Store};
 use crate::wake::Wake;
@@ -255,7 +256,7 @@ impl Default for CoreConfig {
             progress_message: false,
             app_home: None,
             shown_to: None,
-            automatic_limit: 50,
+            automatic_limit: 200,
             automatic_limits: BTreeMap::new(),
             failure_trials_ms: [30, 60, 120, 360].map(|m| m * 60 * 1000).into(),
             consult_chain_limit: 5,
@@ -402,8 +403,9 @@ pub(crate) struct State {
     /// Module records (#1823), by `module@conversation`.
     pub modules: BTreeMap<String, ModuleRecord>,
     pub counter: u64,
-    /// (conversation, surface dedup key) → original; rebuilt at load.
-    pub dedup: HashMap<(ConversationId, String), OriginalId>,
+    /// (conversation, who gave it, surface dedup key) → original; rebuilt at
+    /// load ([`Original::key`]).
+    pub dedup: HashMap<Key, OriginalId>,
     /// Indexes rebuilt at load and kept by the `put_*` writers, so the work
     /// done on every operation and tick looks only at what is live, not at
     /// the whole history (cross-check a1). Each iterates in id order, as the
@@ -875,6 +877,12 @@ struct Keyed<T> {
 }
 
 impl State {
+    /// What each original is found by, from the originals themselves.
+    fn index_keys(&mut self) {
+        let keyed = (self.originals.values()).filter_map(|o| Some((o.key()?, o.id.clone())));
+        self.dedup = keyed.collect();
+    }
+
     fn load(store: &Store) -> Result<Self, CoreError> {
         let mut state = State::default();
         for c in both::<Conversation>(store, "conversation")? {
@@ -895,14 +903,10 @@ impl State {
                 state.given_back = true;
                 continue;
             }
-            if let Some(key) = &o.dedup {
-                state
-                    .dedup
-                    .insert((o.conversation.clone(), key.clone()), o.id.clone());
-            }
             state.idx.original(&o, true);
             state.originals.insert(o.id.clone(), o);
         }
+        state.index_keys();
         for a in both::<Attempt>(store, "attempt")? {
             state.attempts.insert(a.id.clone(), a);
         }
@@ -1401,10 +1405,8 @@ impl Core {
         if v.author.is_human() {
             self.nowhere.remove(&v.conversation);
         }
-        if let Some(key) = &v.dedup {
-            self.state
-                .dedup
-                .insert((v.conversation.clone(), key.clone()), v.id.clone());
+        if let Some(key) = v.key() {
+            self.state.dedup.insert(key, v.id.clone());
         }
         if let Some(old) = self.state.originals.remove(&v.id) {
             self.state.idx.original(&old, false);

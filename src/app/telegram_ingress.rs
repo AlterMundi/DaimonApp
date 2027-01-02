@@ -644,7 +644,7 @@ fn engine_flag_route(app: &App, update: &Update) -> Result<Route> {
     let command =
         text.and_then(|text| normalize_command(text, app.shared.bot_username().as_deref()));
     // A typed stop order inside an ordinary message is a stop too.
-    let stop_phrase = command.is_none() && text.is_some_and(crate::stop_phrase::is_stop_order);
+    let stop_phrase = command.is_none() && text.is_some_and(daimon_engine_flag::is_stop_order);
     let stop = command
         .as_ref()
         .is_some_and(|(command, _)| matches!(command.as_str(), "/stop" | "/interrupt"))
@@ -711,7 +711,7 @@ async fn say_asleep(app: &App, update: &Update) {
         return;
     }
     let stop =
-        stops(app, update) || typed_text(update).is_some_and(crate::stop_phrase::is_stop_order);
+        stops(app, update) || typed_text(update).is_some_and(daimon_engine_flag::is_stop_order);
     // In one that stays, `tell_those_that_stay` tells them, and nobody else.
     if !matches!(
         super::new_core::untold(shared, key, from.id, |_| false),

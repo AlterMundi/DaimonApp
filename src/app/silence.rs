@@ -23,13 +23,6 @@ fn settings(shared: &AppShared) -> Option<(i64, crate::interaction::SupervisionC
         .then(|| (cfg.human_id, cfg.supervision.clone()))
 }
 
-pub(super) fn spanish(shared: &AppShared) -> bool {
-    matches!(
-        shared.config.telegram.human_request_language,
-        crate::config::HumanRequestLanguage::Es
-    )
-}
-
 pub(super) fn policy(settings: &crate::interaction::SupervisionConfig) -> CircuitPolicy {
     CircuitPolicy {
         threshold: settings.failure_threshold.clamp(2, 20),

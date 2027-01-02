@@ -2186,6 +2186,7 @@ impl<B: Backend> Driver<B> {
                 .standing_identity
                 .clone()
                 .unwrap_or_else(|| self.identity.clone()),
+            own: self.config.own_text,
             base: self.config.base_context.clone(),
             harness: self.kit.listed_as.into(),
             profile: self.kit.args.profile.clone(),

@@ -8,6 +8,15 @@ use serde_json::{Map, Value};
 
 /// The identity of the API in its own answers.
 pub const API: &str = "daimon.gateway-client/v1";
+/// What this client understands of it. It goes up with a change that a client of
+/// before would not understand, or would take for something else.
+pub const UNDERSTANDS: u32 = 1;
+/// The header where each request says it: a program that serves it may refuse an
+/// older one.
+pub const UNDERSTANDS_HEADER: &str = "x-client-understands";
+/// The code of the 409 that answers a receipt of an original that the home does not
+/// know of. No other answer says that one did not arrive.
+pub const NOT_KNOWN: &str = "original_not_known";
 /// The most events one page of the stream has.
 pub const STREAM_PAGE: usize = 256;
 /// The most instructions one read of `stream.events` may name.
@@ -52,6 +61,8 @@ pub mod operation {
     pub const FILE_READ: &str = "file.read";
     /// The conversations of the person, and how each one is now.
     pub const TOPIC_LIST: &str = "topic.list";
+    /// Takes a conversation out of the list, or brings it back.
+    pub const TOPIC_ARCHIVE: &str = "topic.archive";
     /// The commands that a conversation takes.
     pub const TOPIC_COMMANDS: &str = "topic.commands";
     /// Notices that something changed, as they happen.
@@ -130,7 +141,7 @@ pub struct Descriptor {
         operation::TOPIC_HISTORY, operation::TOPIC_EVENTS, operation::ORIGINAL_LIST,
         operation::ORIGINAL_SUBMIT, operation::ORIGINAL_RECEIPT, operation::ORIGINAL_TRACE,
         operation::ORIGINAL_UPDATES, operation::STREAM_EVENTS, operation::EVENT_TEXT,
-        operation::FILE_READ, operation::TOPIC_LIST, operation::TOPIC_COMMANDS, operation::CHANGES, operation::FILE_UPLOAD, operation::VOICE_SUBMIT, operation::SPEECH_READ, operation::REQUEST_LIST, operation::REQUEST_READ, operation::REQUEST_RECEIPT, operation::REQUEST_DECIDE, operation::ALERT_LIST]}))]
+        operation::FILE_READ, operation::TOPIC_LIST, operation::TOPIC_ARCHIVE, operation::TOPIC_COMMANDS, operation::CHANGES, operation::FILE_UPLOAD, operation::VOICE_SUBMIT, operation::SPEECH_READ, operation::REQUEST_LIST, operation::REQUEST_READ, operation::REQUEST_RECEIPT, operation::REQUEST_DECIDE, operation::ALERT_LIST]}))]
     pub operations: BTreeMap<String, Operation>,
     /// The routes of a topic's own being, which no client credential reaches.
     pub home_publisher: HomePublisher,
@@ -470,6 +481,15 @@ pub struct Conversations {
     pub more: Map<String, Value>,
 }
 
+/// Whether a conversation is out of the list: what is asked, and what came of it.
+/// It stops nothing of what goes on there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Archived {
+    /// Whether it is out.
+    pub archived: bool,
+}
+
 /// One conversation of the person and how it is now.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Conversation {
@@ -627,8 +647,9 @@ impl OriginalSubmitted {
 }
 
 /// An original in the journal of the new core. The same one sent again has the
-/// same answer. `original.receipt` does not find it there yet: its answers and
-/// where it stands come in `stream.events`. It has more fields than these.
+/// same answer. Its answers and where it stands come in `stream.events`, and
+/// `daimon-reception` also says it in `original.receipt`. It has more fields
+/// than these.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[schemars(rename = "originalJournaled")]
 pub struct OriginalJournaled {

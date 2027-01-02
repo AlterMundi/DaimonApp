@@ -297,6 +297,19 @@ class Case(unittest.TestCase):
         host.stage('t60', at, NEW('100:60', 'Garden'))
         self.assertFalse(list(at.glob('projects.json*')))
 
+    def test_the_door_of_the_model_gives_to_a_new_topic_too_and_never_as_the_general_one(self):
+        theirs, at = self.model / 'core/reception.json', self.at()
+        theirs.parent.mkdir(exist_ok=True)
+        theirs.write_text('{"unit": "door.service", "general": true}')
+        host = self.host()
+        host.stage('t60', at, NEW('100:60', 'Garden'))
+        mine = at / 'core/reception.json'
+        self.assertEqual((json.loads(mine.read_text()), mine.stat().st_mode & 0o777), ({'unit': 'door.service'}, 0o600))
+        # It did not open, and the model has none now.
+        theirs.unlink()
+        host.stage('t60', at, NEW('100:60', 'Garden'))
+        self.assertFalse(mine.exists())
+
     def test_a_model_whose_files_name_it_in_another_way_opens_nothing(self):
         (self.model / 'mcp-servers.codex.json').write_text('{"mcpServers": {"x": {"env": {"TOPIC": "77001"}}}}')
         with self.assertRaises(open_topic.Refused):
@@ -366,6 +379,36 @@ class Case(unittest.TestCase):
             with mock.patch.object(host, 'units', return_value={'daimon-t60'}), mock.patch.object(host, 'tell') as tell, mock.patch.object(host, 'open') as opens:
                 host.care('t60', {'conversation': '100:60', 'name': 'x'})
             self.assertEqual((tell.call_count, opens.call_count), (says, 0), told)
+
+    def test_whoever_asked_one_that_does_not_start_or_is_gone_reads_why_once(self):
+        """Its person was told before, or cannot be: that is no word to whoever commissioned something, also later."""
+        for no, told, says in ((True, True, 'no release can take it'), (True, 'unknown', 'no release can take it'), (False, 'queued', 'it is not known whether'), (None, None, 'does not exist any more')):
+            pathlib.Path(self.entry['flag_store']).unlink(missing_ok=True)
+            with contextlib.closing(sqlite3.connect(self.entry['flag_store'])) as db, db:
+                db.execute('CREATE TABLE obligations(executor, state)')
+            host, at = self.host(), self.at()
+            (at / 'opening.json').write_text(json.dumps({**NEW('100:60', 'Garden'), 'state': 'served' if told else 'gone', 'since': 7}))
+            (at / 'release.json').write_text(json.dumps({'opened': 'core-old', **({'silent': {'no': no, 'told': told}} if told else {})}))
+            given = []
+
+            def asked(state='open'):
+                with contextlib.closing(sqlite3.connect(self.entry['flag_store'])) as db, db:
+                    db.execute("INSERT INTO obligations VALUES('100:60', ?)", (state,))
+            with self.subTest(told=told), mock.patch.object(host, 'units', return_value={'daimon-t60'}), mock.patch.object(host, 'post') as post, mock.patch.object(host, 'open') as opens, \
+                    mock.patch.object(host, 'flagged', side_effect=lambda *a: given.append(a)):
+                def looks(times=3):
+                    for _ in range(times):
+                        host.care('t60', {'conversation': '100:60', 'name': 'x'})
+                    return len(given)
+                asked('withdrawn')
+                self.assertEqual(looks(), 0)
+                asked()
+                self.assertEqual(looks(), 1)
+                asked()  # one that comes later: the store tells each commission once for each name
+                self.assertEqual(looks(), 2)
+                verb, key, name, how, text = given[0]
+                self.assertEqual((verb, key, how, says in text, given[1]), ('tell-asked', '100:60', 'blocked', True, given[0]), text)
+                self.assertEqual((post.call_count, opens.call_count, host.troubles), (0, 0, []))
 
     def test_a_configuration_that_is_cut_is_in_the_alert_of_the_opener(self):
         """Its Topic does not start, and whoever would give the alert of that reads where from this file: nothing of it is guessed."""

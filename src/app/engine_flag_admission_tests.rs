@@ -1843,6 +1843,76 @@ async fn a_general_with_no_native_session_reaches_the_same_duties() {
     );
 }
 
+/// The Gateway of a fixture, with the old engine switched off.
+fn switch_off(app: &mut App, dir: &TempDir) {
+    let shared = Arc::get_mut(&mut app.shared).unwrap();
+    shared.engine_flag = EngineFlag::open(Some(&EngineFlagConfig {
+        store: dir.path().join("flag.sqlite"),
+        topics: vec!["*".into()],
+        cross_engine: false,
+        doors: Default::default(),
+        new_topic_door: None,
+        old_engine_off: true,
+        global_stop: None,
+        goes_on: Default::default(),
+    }))
+    .unwrap()
+    .into();
+}
+
+/// Whether the heartbeat can offer to a general of the new core is read from
+/// its source and its resources: it has no native
+/// session of this engine, and the native server is not asked.
+#[tokio::test]
+async fn the_heartbeat_is_ready_for_a_new_core_general_without_a_native_session() {
+    let (mut app, db, dir, _driver) = general_on(Engine::New);
+    // Born on the new core: no native session was ever bound to it here.
+    let conn = rusqlite::Connection::open(db.path()).unwrap();
+    conn.execute("UPDATE sessions SET codex_thread_id = NULL", [])
+        .unwrap();
+    switch_off(&mut app, &dir);
+    let pending = tokio::spawn(std::future::pending::<()>());
+    *app.shared.heartbeat_loop.lock().unwrap() = Some(pending.abort_handle());
+    let held = std::sync::atomic::Ordering::Release;
+    app.shared.heartbeat_owner_held.store(true, held);
+    let now = Utc::now().timestamp_millis();
+    app.shared.heartbeat_loop_started_at.store(now - 9000, held);
+    let status = || {
+        json!({"generation": 4, "admission_paused": false,
+            "lanes": {"messaging": {"generation": 2, "paused": false}},
+            "resources": {"state": "available", "mode": "continuous", "remaining_provider_attempts": 12,
+                "contract": {"provider_attempts_per_execution": 12}},
+            "producer": {"state": "configured", "mode": "continuous", "pending": false,
+                "contract": {"interval_seconds": 30},
+                "last_check": {"generation": 4, "activation": {"lane": "messaging", "generation": 2},
+                    "outcome": "succeeded", "started_at_unix_ms": now - 5000, "completed_at_unix_ms": now - 4000}}})
+    };
+    let told = async |entry| {
+        let mut value = status();
+        let store = &app.shared.store;
+        let fenced =
+            super::heartbeat::fence::status(&app.shared.engine_flag, store, 100, entry).unwrap();
+        for field in ["fence", "migration_hold"] {
+            value[field] = fenced[field].clone();
+        }
+        super::heartbeat::annotate_readiness(&app, 100, entry, &mut value).await;
+        value["operational_evidence"]["reason"].clone()
+    };
+    assert_eq!(told(A).await, "ready");
+    // One that nobody serves takes no batch.
+    assert_eq!(told(B).await, "native_support_unavailable");
+    // While its producer is held nothing is offered, and it does not say that it is.
+    let store = &app.shared.store;
+    store
+        .set_heartbeat_migration_hold(100, A, Some("moving"), now)
+        .unwrap();
+    assert_eq!(told(A).await, "migration_hold");
+    store
+        .set_heartbeat_migration_hold(100, A, None, now)
+        .unwrap();
+    assert_eq!(told(A).await, "ready");
+}
+
 /// The goal of a topic of the new core is that core's: reading it here says
 /// so, and asks nothing of the old engine's native server.
 #[tokio::test]
@@ -1879,6 +1949,16 @@ async fn the_goal_of_a_new_core_topic_is_read_without_the_old_engines_harness() 
     assert_eq!(old["availability"], "unknown", "{old}");
     assert!(asked.exists());
     std::fs::remove_file(&asked).unwrap();
+    // With that engine off, one that nobody serves has no goal that runs, and
+    // neither that question nor its new name starts the native server.
+    switch_off(&mut app, &dir);
+    let asleep = stopping::command(&app, 100, &call, None).await.unwrap();
+    assert_eq!(asleep["availability"], "not_served", "{asleep}");
+    assert_eq!(asleep["target_binding"], old["target_binding"]);
+    let named = super::rename::apply(&app.shared, B, "Orchard")
+        .await
+        .unwrap();
+    assert!(named.to_string().contains("saved"), "{named}");
     driver.assign(&key(B), Engine::New, now()).unwrap();
     let new = stopping::command(&app, 100, &call, None).await.unwrap();
     assert_eq!(new["availability"], "new_core", "{new}");
@@ -1972,6 +2052,31 @@ fn general_with_bee(b: Engine) -> (App, NamedTempFile, TempDir, FlagStore) {
     store.set_session_codex_thread(B, "native-bee").unwrap();
     if b == Engine::New {
         driver.assign(&key(B), Engine::New, now()).unwrap();
+    }
+    (app, db, dir, driver)
+}
+
+/// A general of the new core, the first of these, with the others beside it.
+fn with_conversations(all: &[(i64, &str)]) -> (App, NamedTempFile, TempDir, FlagStore) {
+    let (mut app, db, dir, mut driver) = general_on(Engine::New);
+    let of = |id: i64| SessionKey::new(100, Some(id));
+    let others = || all.iter().filter(|(id, _)| of(*id) != A);
+    let targets: Vec<_> = others()
+        .map(|(id, name)| json!({"name": name, "topic_id": id}))
+        .collect();
+    let profile =
+        json!({"human_id": 100, "chat_id": 100, "topic_id": A.thread_id, "targets": targets});
+    Arc::get_mut(&mut app.shared).unwrap().config.interaction =
+        Some(serde_json::from_value(profile).unwrap());
+    let store = &app.shared.store;
+    for (id, _) in others() {
+        store
+            .ensure_session(of(*id), 100, &app.shared.session_defaults)
+            .unwrap();
+        store
+            .set_session_codex_thread(of(*id), &format!("native-{id}"))
+            .unwrap();
+        driver.assign(&key(of(*id)), Engine::New, now()).unwrap();
     }
     (app, db, dir, driver)
 }
@@ -3750,7 +3855,7 @@ fn polled(update: i64, text: &str, forwarded: bool) -> crate::telegram::Update {
 #[tokio::test]
 async fn a_forwarded_stop_never_aborts_a_move_nor_passes_what_waits() {
     for text in ["/stop", "/interrupt", "Detente"] {
-        assert!(text.starts_with('/') || crate::stop_phrase::is_stop_order(text));
+        assert!(text.starts_with('/') || daimon_engine_flag::is_stop_order(text));
         let (app, _db, _dir, mut driver) = flagged_app();
         let h = driver.begin(&key(A), Engine::New, now(), 60_000).unwrap();
         for update in [
@@ -4105,3 +4210,5 @@ fn what_this_engine_served_of_a_topic_is_its_history() {
 
 #[path = "app_only_tests.rs"]
 mod app_only;
+#[path = "typed_in_app_tests.rs"]
+mod typed_in_app;

@@ -21,7 +21,6 @@ mod model_registry;
 mod models;
 mod render;
 mod repetition;
-mod stop_phrase;
 mod store;
 mod tele_daimon;
 mod telegram;

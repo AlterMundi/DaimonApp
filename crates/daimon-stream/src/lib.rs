@@ -5,7 +5,8 @@
 //! - **Of the being.** One file, beside what the being keeps. The entries of
 //!   its conversations write it; whoever serves the person only reads it.
 //! - **Order and pointers, never words.** A row says which document of which
-//!   core has its words. Where this and a core differ, the core is right.
+//!   core has its words, and [`words`] says how a person reads that document.
+//!   Where this and a core differ, the core is right.
 //! - **A number is for ever.** A client keeps `seq` as the place it read up
 //!   to, so a row never changes its own and none is used again. They cannot
 //!   be made again either: an index that was lost is another one, with
@@ -19,9 +20,15 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::Path;
-use std::time::Duration;
+mod read;
+pub mod words;
 
+pub use read::{Page, Reader};
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use daimon_core::files::digest_of;
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, TransactionBehavior, params};
 
 /// The name of the file, beside the store of the being.
@@ -54,6 +61,35 @@ CREATE TABLE being(
   epoch  TEXT NOT NULL
 ) STRICT;";
 
+/// What is known of each conversation. An index of before has none; it is made
+/// where it is missing, and who knew only the rest reads on.
+const CONVERSATIONS: &str = "
+CREATE TABLE IF NOT EXISTS conversations(
+  id      TEXT PRIMARY KEY,
+  topic   TEXT,
+  session INTEGER,
+  store   TEXT NOT NULL,
+  name    TEXT NOT NULL,
+  status  TEXT
+) STRICT;";
+
+/// A conversation, for who reads its rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Conversation {
+    /// What a row calls it.
+    pub id: String,
+    /// What the clients call it ([`topic`]). None: it has no session yet.
+    pub topic: Option<String>,
+    /// The number of its session in the Gateway.
+    pub session: Option<i64>,
+    /// The store of its core on this host, where its words are.
+    pub store: PathBuf,
+    /// Its title.
+    pub name: String,
+    /// Where its entry says how it is (`127.0.0.1:PORT`), while it is awake.
+    pub status: Option<String>,
+}
+
 /// Where the words of a row are.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Words {
@@ -81,8 +117,8 @@ pub struct Line {
     pub key: String,
     /// When it happened (UTC).
     pub at: String,
-    /// The conversation where it is seen.
-    pub shown: String,
+    /// The conversation where it is seen. None: it is of none.
+    pub shown: Option<String>,
     /// Where its words are. None: it has none.
     pub words: Option<Words>,
     /// What a client reads beside the words, in JSON: ids, states, and the
@@ -101,6 +137,8 @@ pub enum Error {
     Another(String),
     /// It is a database of something else.
     Other,
+    /// The path of a store is not text.
+    Name,
     /// The file is not made or looked at.
     File(std::io::Error),
 }
@@ -112,6 +150,7 @@ impl std::fmt::Display for Error {
             Self::Later(v) => write!(f, "a later release made it (version {v})"),
             Self::Another(person) => write!(f, "it is of another person, {person}"),
             Self::Other => write!(f, "it is a database of something else"),
+            Self::Name => write!(f, "the path of the store of a conversation is not text"),
             Self::File(e) => write!(f, "{e}"),
         }
     }
@@ -131,6 +170,25 @@ impl From<rusqlite::Error> for Error {
     }
 }
 
+/// What the clients call a conversation: by its session in the Gateway, as the
+/// dashboard works it out. They keep it, so it is the same for as long as its
+/// session and its native thread are.
+#[must_use]
+pub fn topic(session: i64, chat: i64, thread: Option<i64>, native: Option<&str>) -> String {
+    let thread = thread.map_or("null".into(), |t| t.to_string());
+    let native = serde_json::Value::from(native);
+    let name = format!("[{session}, {chat}, {thread}, {native}]");
+    let (digest, _) = digest_of(name.as_bytes()).unwrap_or_default();
+    digest
+        .trim_start_matches("sha256:")
+        .chars()
+        .take(24)
+        .collect()
+}
+
+/// How long it waits for another one that has it.
+const WAIT: Duration = Duration::from_secs(5);
+
 /// The index, open to write it.
 #[derive(Debug)]
 pub struct Index {
@@ -141,6 +199,23 @@ impl Index {
     /// Opens the one of `person`, and makes it where there is none. Several
     /// entries may do it at once. One that is refused stays as it was.
     pub fn open(path: &Path, person: &str) -> Result<Self, Error> {
+        // SQLite does not wait for the other ones while one of them turns it
+        // into a store that is read as it is written.
+        let end = Instant::now() + WAIT;
+        loop {
+            match Self::open_now(path, person) {
+                Err(Error::Store(e))
+                    if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                        && Instant::now() < end =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                done => return done,
+            }
+        }
+    }
+
+    fn open_now(path: &Path, person: &str) -> Result<Self, Error> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
@@ -154,8 +229,8 @@ impl Index {
         #[cfg(not(unix))]
         drop(Connection::open(path)?);
         let there = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        there.busy_timeout(Duration::from_secs(5))?;
-        Self::is_of(&there, person)?;
+        there.busy_timeout(WAIT)?;
+        Self::is_there(&there, person)?;
         drop(there);
         #[cfg(unix)]
         {
@@ -165,7 +240,7 @@ impl Index {
             }
         }
         let mut conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.busy_timeout(WAIT)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -178,8 +253,15 @@ impl Index {
             )?;
             tx.pragma_update(None, "user_version", VERSION)?;
         }
+        tx.execute_batch(CONVERSATIONS)?;
         tx.commit()?;
         Ok(Self { conn })
+    }
+
+    /// The same as [`Index::is_of`], of one moment: another entry may be making it.
+    fn is_there(conn: &Connection, person: &str) -> Result<bool, Error> {
+        let moment = conn.unchecked_transaction()?;
+        Self::is_of(&moment, person)
     }
 
     /// Whether the index of `person` is there. Not: there is nothing at all.
@@ -188,11 +270,6 @@ impl Index {
         if version > VERSION {
             return Err(Error::Later(version));
         }
-        let tables: i64 = conn.query_row(
-            "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('being','stream')",
-            [],
-            |r| r.get(0),
-        )?;
         if version == 0 {
             let all: i64 =
                 conn.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))?;
@@ -202,10 +279,27 @@ impl Index {
                 Err(Error::Other)
             };
         }
-        if tables != 2 {
+        // It has what this release reads and writes, and is of one person.
+        let strange = |e: rusqlite::Error| match e {
+            rusqlite::Error::SqliteFailure(ref why, _)
+                if why.code != rusqlite::ErrorCode::Unknown =>
+            {
+                Error::Store(e)
+            }
+            _ => Error::Other,
+        };
+        conn.prepare(
+            "SELECT seq,kind,source,key,at,shown,core,doc,id,part,links,moved FROM stream",
+        )
+        .map_err(strange)?;
+        let (whose, epoch): (String, String) = conn
+            .query_row("SELECT person,epoch FROM being WHERE one=1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .map_err(strange)?;
+        if epoch.is_empty() {
             return Err(Error::Other);
         }
-        let whose: String = conn.query_row("SELECT person FROM being", [], |r| r.get(0))?;
         if whose == person {
             Ok(true)
         } else {
@@ -220,10 +314,11 @@ impl Index {
     }
 
     /// Writes rows with the numbers that they have, all or none. One that is
-    /// there stays as it is, but for the place of its words where it had none.
+    /// there stays as it is, but for the place of its words where it had none,
+    /// and for its links: what is told now is what a client reads beside them.
     /// It gives those that could not be: their number is of another row, or they
-    /// are there with another number or other words. Nothing is locked where
-    /// there is nothing to write.
+    /// are there with another number, time, place or words. Nothing is locked
+    /// where there is nothing to write.
     pub fn put(&mut self, lines: &[Line]) -> Result<Vec<Line>, Error> {
         let mut news = Vec::new();
         for l in lines {
@@ -248,9 +343,13 @@ impl Index {
             );
             let done = match Self::there(&tx, l)? {
                 Some(There::Same) => 1,
-                Some(There::Wordless) => tx
-                    .prepare_cached("UPDATE stream SET core=?2,doc=?3,id=?4,part=?5 WHERE seq=?1")?
-                    .execute(params![l.seq, core, doc, id, part])?,
+                // What it has of its words is not taken from it.
+                Some(There::Less) => tx
+                    .prepare_cached(
+                        "UPDATE stream SET links=?6,core=ifnull(?2,core),doc=ifnull(?3,doc),
+                                id=ifnull(?4,id),part=ifnull(?5,part) WHERE seq=?1",
+                    )?
+                    .execute(params![l.seq, core, doc, id, part, l.links])?,
                 Some(There::Other) => 0,
                 None => tx
                     .prepare_cached(
@@ -270,33 +369,76 @@ impl Index {
         Ok(not)
     }
 
+    /// What is known of a conversation from now on.
+    pub fn knows(&mut self, one: &Conversation) -> Result<(), Error> {
+        let store = one.store.to_str().ok_or(Error::Name)?;
+        let all = params![one.id, one.topic, one.session, store, one.name, one.status];
+        let sql = "SELECT 1 FROM conversations WHERE id=?1 AND topic IS ?2 AND session IS ?3
+                   AND store=?4 AND name=?5 AND status IS ?6";
+        if !self.conn.prepare_cached(sql)?.exists(all)? {
+            self.conn.execute(
+                "INSERT INTO conversations(id,topic,session,store,name,status)
+                 VALUES(?1,?2,?3,?4,?5,?6)
+                 ON CONFLICT(id) DO UPDATE SET topic=?2, session=?3, store=?4, name=?5,
+                   status=?6",
+                all,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The same of several: all or none.
+    pub fn know_all(&mut self, all: &[Conversation]) -> Result<(), Error> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let done = all.iter().try_for_each(|one| self.knows(one));
+        let end = if done.is_ok() { "COMMIT" } else { "ROLLBACK" };
+        let ended = self.conn.execute_batch(end);
+        done?;
+        Ok(ended?)
+    }
+
     /// What is there under the key of a row.
     fn there(conn: &Connection, l: &Line) -> Result<Option<There>, Error> {
         let mut one = conn.prepare_cached(
-            "SELECT seq,core,doc,id,part FROM stream WHERE source=?1 AND key=?2 AND kind=?3",
+            "SELECT seq,at,shown,links,core,doc,id,part,moved FROM stream
+             WHERE source=?1 AND key=?2 AND kind=?3",
         )?;
         let found = one.query_row(params![l.source, l.key, l.kind], |r| {
-            let seq: i64 = r.get(0)?;
-            let words: [Option<String>; 4] = [r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?];
-            Ok((seq, words))
+            let place: (i64, String, Option<String>) = (r.get(0)?, r.get(1)?, r.get(2)?);
+            let links: String = r.get(3)?;
+            let words: [Option<String>; 4] = [r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?];
+            Ok((place, links, words, r.get::<_, bool>(8)?))
         });
-        let Some((seq, [core, doc, id, part])) = found.optional()? else {
+        let Some(((seq, at, shown), links, [core, doc, id, part], moved)) = found.optional()?
+        else {
             return Ok(None);
         };
-        if seq != l.seq {
+        if seq != l.seq || at != l.at || shown != l.shown {
             return Ok(Some(There::Other));
         }
-        Ok(Some(match (&l.words, core) {
-            // What it has is not taken from it.
-            (None, _) => There::Same,
-            (Some(_), None) => There::Wordless,
+        // What was brought of before has words of its own, and says of whoever wrote
+        // them only what was recorded: both stay.
+        if moved && core.is_some() {
+            return Ok(Some(There::Same));
+        }
+        let wordless = match (&l.words, core) {
+            (None, _) => false,
+            (Some(_), None) => true,
             (Some(w), Some(core)) => {
                 let same = core == w.core
                     && doc.as_deref() == Some(w.doc)
                     && id.as_ref() == Some(&w.id)
                     && part == w.part;
-                if same { There::Same } else { There::Other }
+                if !same {
+                    return Ok(Some(There::Other));
+                }
+                false
             }
+        };
+        Ok(Some(if wordless || links != l.links {
+            There::Less
+        } else {
+            There::Same
         }))
     }
 }
@@ -304,11 +446,11 @@ impl Index {
 /// What the index has of a row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum There {
-    /// It, with its number.
+    /// It, whole.
     Same,
-    /// It, and not where its words are.
-    Wordless,
-    /// It, with another number or other words.
+    /// It, without where its words are, or with the links of before.
+    Less,
+    /// It, with another number, time, place or words.
     Other,
 }
 

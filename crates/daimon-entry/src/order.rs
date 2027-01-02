@@ -11,22 +11,21 @@
 //!   index wrote comes too. After a failure it tries again by itself, each time
 //!   later, up to a minute.
 //! - **One thing the table does not say**: in which original of the core a
-//!   message of Matrix came. Who writes the row says it here. Only ids are
-//!   kept, and no more than [`MOST`]: what does not fit comes with the next
-//!   start, when the history tells it again.
+//!   message of Matrix came. Who writes the row says it here, for all that the
+//!   history has as it starts and for each new one. None is left out, since the
+//!   table alone cannot tell it later: what waits is two ids of a message that
+//!   the history of this process has whole.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use daimon_stream::{FILE, Index, Line, Words};
+use daimon_stream::{Conversation, FILE, Index, Line, Words, topic};
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, Row, params};
 
 /// How many rows are read and written at once.
 const PAGE: u32 = 500;
-/// How many messages of Matrix wait for the index, at most.
-const MOST: usize = 4096;
 /// The longest that it waits after a failure.
 const LATEST: Duration = Duration::from_secs(60);
 /// Who writes the rows of a conversation of the core.
@@ -41,6 +40,17 @@ pub(crate) struct Place {
     /// What every key of this conversation starts with. It ends with `/`.
     pub scope: String,
     pub home: String,
+    /// The store of its core.
+    pub core: PathBuf,
+    /// The chat and the thread of its session there.
+    pub chat: i64,
+    pub thread: Option<i64>,
+    /// Its title, where the store has none.
+    pub name: String,
+    /// The folder of its entry, where it says whether it is the general one.
+    pub dir: PathBuf,
+    /// Where its entry says how it is.
+    pub status: String,
 }
 
 #[derive(Default)]
@@ -83,11 +93,7 @@ impl Order {
     /// there, each with the original that has it. It never waits.
     pub(crate) fn more(&self, batches: impl IntoIterator<Item = (String, String)>) {
         let mut news = self.shared.news();
-        for (key, original) in batches {
-            if news.batches.len() < MOST || news.batches.contains_key(&key) {
-                news.batches.insert(key, original);
-            }
-        }
+        news.batches.extend(batches);
         news.some = true;
         self.shared.1.notify_one();
     }
@@ -116,6 +122,8 @@ struct Follower {
     table: Option<Connection>,
     index: Option<Index>,
     read: Option<Read>,
+    /// What the index was told of this conversation.
+    known: Option<Conversation>,
 }
 
 impl Follower {
@@ -127,6 +135,7 @@ impl Follower {
             table: None,
             index: None,
             read: None,
+            known: None,
         }
     }
 
@@ -139,39 +148,45 @@ impl Follower {
                 return;
             }
             news.some = false;
+            // What it lacks of before goes in before what is new.
+            let whole = matches!(self.read, Some(Read::After(_)));
             let batches: Vec<_> = (news.batches.iter().take(PAGE as usize))
+                .filter(|_| whole)
                 .map(|(key, original)| (key.clone(), original.clone()))
                 .collect();
             drop(news);
             let done = self.step(&batches);
-            let mut news = shared.news();
-            let failed = match done {
-                Ok(more) => {
-                    for (key, original) in &batches {
-                        if news.batches.get(key) == Some(original) {
-                            news.batches.remove(key);
-                        }
-                    }
+            // Nobody waits for what is said or closed here.
+            let failed = match &done {
+                Ok(_) => {
                     if told.take().is_some() {
                         eprintln!("daimon-entry: {FILE}: it is written again");
                     }
                     later = Duration::from_secs(1);
-                    if more || news.some || !news.batches.is_empty() {
-                        continue;
-                    }
                     None
                 }
                 Err(why) => {
-                    (self.table, self.index) = (None, None);
-                    if told.as_ref() != Some(&why) {
+                    (self.table, self.index, self.known) = (None, None, None);
+                    if told.as_ref() != Some(why) {
                         eprintln!("daimon-entry: {FILE}: {why}; it is tried again later");
                     }
-                    told = Some(why);
+                    told = Some(why.clone());
                     let wait = later;
                     later = (later * 2).min(LATEST);
                     Some(wait)
                 }
             };
+            let mut news = shared.news();
+            if let Ok(more) = done {
+                for (key, original) in &batches {
+                    if news.batches.get(key) == Some(original) {
+                        news.batches.remove(key);
+                    }
+                }
+                if more || news.some || !news.batches.is_empty() {
+                    continue;
+                }
+            }
             // After a failure, what comes does not hurry it.
             let _news = if let Some(wait) = failed {
                 let ends = (shared.1).wait_timeout_while(news, wait, |n| !n.ends);
@@ -196,6 +211,7 @@ impl Follower {
             return Ok(false);
         };
         let (mut lines, read, more) = self.page(table).map_err(failed)?;
+        let known = self.conversation(table).map_err(failed)?;
         for (key, original) in batches {
             let row = table
                 .prepare_cached(
@@ -207,11 +223,56 @@ impl Follower {
             let line = row.and_then(|row| self.line(row, Some(original)));
             lines.extend(line);
         }
-        if !lines.is_empty() {
-            self.give(&lines)?;
+        if !lines.is_empty() || self.known.as_ref() != Some(&known) {
+            self.give(&lines, &known)?;
+            self.known = Some(known);
         }
         self.read = Some(read);
         Ok(more)
+    }
+
+    /// What who reads the rows has to know of this conversation. Its session is
+    /// the person's own one only.
+    fn conversation(&self, table: &Connection) -> rusqlite::Result<Conversation> {
+        let of = &self.place;
+        let sql = "SELECT id,codex_thread_id,session_title FROM sessions
+                   WHERE chat_id=?1 AND thread_id IS ?2 AND creator_user_id=?3";
+        let found = (table.prepare_cached(sql)?)
+            .query_row(params![of.chat, of.thread, of.human], |r| {
+                let session: i64 = r.get(0)?;
+                let native: Option<String> = r.get(1)?;
+                Ok((session, native, r.get::<_, Option<String>>(2)?))
+            })
+            .optional()?;
+        let mut it = Conversation {
+            id: of.home.clone(),
+            topic: None,
+            session: None,
+            store: of.core.clone(),
+            name: of.name.clone(),
+            status: Some(of.status.clone()),
+        };
+        if let Some((session, native, title)) = found {
+            it.topic = Some(topic(session, of.chat, of.thread, native.as_deref()));
+            it.session = Some(session);
+            // The general one is where the person talks to the being: what its entry
+            // is called is the name of the being, and a title that was taken from
+            // what was said first is not.
+            if !crate::submit::is_general(&of.dir) || self.named(table)? {
+                it.name = title.filter(|t| !t.is_empty()).unwrap_or(it.name);
+            }
+        }
+        Ok(it)
+    }
+
+    /// Whether the person gave this conversation its name. Only the store of the
+    /// Gateway says it, and it is read only here.
+    fn named(&self, table: &Connection) -> rusqlite::Result<bool> {
+        let of = &self.place;
+        let sql = "SELECT EXISTS(SELECT 1 FROM bot_state b JOIN sessions s
+                   ON b.key='session_title_owner:'||s.chat_id||':'||s.thread_id
+                   WHERE s.chat_id=?1 AND s.thread_id IS ?2 AND s.session_title<>'')";
+        (table.prepare_cached(sql)?).query_row(params![of.chat, of.thread], |r| r.get(0))
     }
 
     fn page(&self, table: &Connection) -> rusqlite::Result<(Vec<Line>, Read, bool)> {
@@ -276,8 +337,10 @@ impl Follower {
         let words = match (row.kind.as_str(), matrix) {
             ("original", Some(message)) => Some(("original", batch?.clone(), Some(message))),
             ("original", None) => Some(("original", id.to_owned(), None)),
-            // What the being sent over Matrix has no document in the core yet.
             ("reply", None) => Some(("delivery", id.to_owned(), None)),
+            // What the being sent over Matrix says itself which document has
+            // it. One from before they were kept in the core has none.
+            ("reply", Some(_)) => sent_as(row.doc.as_deref()).map(|d| ("delivery", d, None)),
             _ => None,
         };
         let words = words.map(|(doc, id, part)| Words {
@@ -291,20 +354,21 @@ impl Follower {
             kind: row.kind,
             source: row.source,
             at: row.at,
-            shown: self.place.home.clone(),
+            shown: Some(self.place.home.clone()),
             words,
             links: row.doc?,
             key: row.key,
         })
     }
 
-    fn give(&mut self, lines: &[Line]) -> Result<(), String> {
+    fn give(&mut self, lines: &[Line], known: &Conversation) -> Result<(), String> {
         let mut index = if let Some(index) = self.index.take() {
             index
         } else {
             let path = self.place.store.with_file_name(FILE);
             Index::open(&path, &self.place.human).map_err(|e| e.to_string())?
         };
+        index.knows(known).map_err(|e| e.to_string())?;
         for l in index.put(lines).map_err(|e| e.to_string())? {
             eprintln!(
                 "daimon-entry: {FILE}: {} {} is not at {}: something else is there",
@@ -314,6 +378,12 @@ impl Follower {
         self.index = Some(index);
         Ok(())
     }
+}
+
+/// The document that a row names.
+fn sent_as(doc: Option<&str>) -> Option<String> {
+    let doc: serde_json::Value = serde_json::from_str(doc?).ok()?;
+    Some(doc["delivery"].as_str()?.to_owned())
 }
 
 /// A row of the table.

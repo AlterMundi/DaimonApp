@@ -378,8 +378,18 @@ class Curation(unittest.TestCase):
         error, text = self.result(added)
         self.assertFalse(error, text)
         self.assertEqual(json.loads(text)['source_instance'], 'compaii.claude@itaca')
+        # How a being chose to be called is shown, and never signs.
+        called = lambda names: json.dumps({**json.loads(live_shape), 'display_names': names})
+        _, [added] = self.serve(('dmk_remember', {'shelf': 'library', 'title': 'Called', 'text': 'Another way.'}),
+                                binding=claude, extra=('--labels', str(self.write_labels(
+                                    None, raw=called({ALPHA: 'กิตติ'}), name='called.json'))))
+        error, text = self.result(added)
+        self.assertFalse(error, text)
+        self.assertEqual(json.loads(text)['source_instance'], 'compaii.claude@itaca')
         before = self.rows()
         refused = {
+            'a name of no being of it': called({ALPHA[:-1] + 'z': 'L'}),
+            'a name that is no name': called({ALPHA: 'L\n'}),
             'no overrides key': json.dumps({'schema': 'dm.labels.registry/v1', 'beings': {ALPHA: 'compaii'}}),
             'an extra key': json.dumps({'schema': 'dm.labels.registry/v1', 'beings': {ALPHA: 'compaii'},
                                         'overrides': {}, 'note': 'x'}),

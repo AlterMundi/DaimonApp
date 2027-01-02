@@ -31,6 +31,7 @@ import pathlib
 import sqlite3
 import sys
 import tempfile
+import time
 
 
 def clip(text, most):
@@ -49,6 +50,22 @@ def when(ms):
     if not ms:
         return 'unknown time'
     return datetime.datetime.fromtimestamp(ms / 1000, datetime.timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
+
+
+def stretches(text):
+    """`FROM-TO`, or `FROM-` until now, comma-separated, as the entry takes
+    them (operator.rs): in the past, and in order."""
+    now, out = int(time.time() * 1000), []
+    for s in text.split(','):
+        a, dash, b = s.strip().partition('-')
+        if not (dash and a.isdecimal() and (b.isdecimal() or not b) and int(a) <= int(b or now) <= now):
+            raise argparse.ArgumentTypeError(f'{s!r} is not FROM-TO, or FROM-, in the past and in ms since 1970')
+        out.append((int(a), int(b) if b else None))
+    return out
+
+
+def left(args, ms):
+    return any(a <= (ms or 0) and (b is None or ms <= b) for a, b in args.leave_out)
 
 
 def number(doc_id):
@@ -118,6 +135,10 @@ def build(args):
     db, copy = snapshot(core_dir / 'core.sqlite')
     try:
         conv = next(c for c in docs(db, 'conversation') if c['id'] == home)
+        # What was left out before stays so.
+        args.leave_out = [*((l['from'], l['to']) for l in conv.get('left_out') or []), *args.leave_out]
+        if args.leave_out and (args.native_transcript or args.transcript_export):
+            sys.exit('a transcript has what is left out: give none where something is')
         sessions = {s['id']: s for s in docs(db, 'session')}
         session = sessions.get(conv.get('session')) or {}
         goals = [g for g in docs(db, 'goal') if g['conversation'] == home]
@@ -129,17 +150,26 @@ def build(args):
         consultations = [c for c in docs(db, 'consultation') if home in (c.get('from'), c.get('return_to'))]
         turns = sorted((t for t in docs(db, 'turn') if t['conversation'] == home),
                        key=lambda t: (t.get('started_at') or 0, number(t['id'])))
+        # Its person asked not to carry these on: nothing of them is named here.
+        turns = [t for t in turns if not left(args, t.get('started_at'))]
+        originals = [o for o in originals if not left(args, (o.get('receipts') or {}).get('reception'))]
+        hidden = [d for d in deliveries if left(args, d.get('created_at'))]
+        deliveries = [d for d in deliveries if not left(args, d.get('created_at'))]
+        consultations = [c for c in consultations if not left(args, c.get('opened_at'))]
     finally:
         db.close()
         copy.unlink(missing_ok=True)
         copy.parent.rmdir()
 
     now = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
+    named = args.native_transcript or args.transcript_export
+    native = f", the native transcript of harness {conv.get('harness')}" if named else ''
+    reader = 'the transcript' if named else 'the `history` tool'
     out = []
     w = out.append
     w(f'# {name}: handoff to {args.to}\n')
     w(f'> **Attribution.** Assembled by {args.operator} at {now}, read-only, from the records of this')
-    w(f'> conversation (the core store, the native transcript of harness {conv.get("harness")} and the')
+    w(f'> conversation (the core store{native} and the')
     w('> workspace), because the conversation itself could not write its handoff. It is attributed')
     w('> context, not a message from the human. Quotes of the human are marked as such. Records are')
     w('> copied as they stood at that time: check them live before you act on them.\n')
@@ -157,10 +187,20 @@ def build(args):
             w(f'- {line}')
         w('')
     w('## Why you are reading this\n')
-    w(f'This conversation moved from harness **{conv.get("harness")}** to **{args.to}**: a new native')
-    w(f'session, with the same workspace, MCP servers and standing identity. Reason: {args.reason}')
+    if args.to == conv.get('harness'):
+        w('This conversation goes on in a new native session, with the same workspace, MCP servers and')
+        w(f'standing identity. Reason: {args.reason}')
+    else:
+        w(f'This conversation moved from harness **{conv.get("harness")}** to **{args.to}**: a new native')
+        w(f'session, with the same workspace, MCP servers and standing identity. Reason: {args.reason}')
     w(f'The previous native session ({session.get("native_session") or "unknown"}, core session')
-    w(f'{conv.get("session")}) is archived read-only: its full transcript is named under Pointers.\n')
+    w(f'{conv.get("session")}) is archived read-only'
+      + ('.\n' if not named else ': its full transcript is named under Pointers.\n'))
+    if args.leave_out:
+        w('Some of what was said here is not carried on, because your person asked so:')
+        for a, b in args.leave_out:
+            w(f"- from {when(a)} to {when(b) if b else 'this change'}")
+        w('\nIt is kept in the record. What is open goes on: the core brings it to you.\n')
     if args.transcript_export:
         w(f'**The whole conversation so far is in `{args.transcript_export}`** (in your workspace): every')
         w('message you were given and every answer, in order, with tool steps condensed. This handoff')
@@ -174,7 +214,10 @@ def build(args):
         w('> Who you are and the work it describes still hold. What it says about your harness, model,')
         w('> account, tools, or how messages reach you is how it was then. The present is under')
         w('> "Your body now" above.\n')
-        text = pathlib.Path(seed_file).read_text(encoding='utf-8')
+        # One written since may quote what is left out: nothing in it says so.
+        since = args.leave_out and pathlib.Path(seed_file).stat().st_mtime * 1000 >= min(a for a, _ in args.leave_out)
+        text = pathlib.Path(seed_file).read_text(encoding='utf-8') if not since else (
+            '[Not given here: it was written after the beginning of what is not carried on.]')
         for title in args.drop_section:
             text = drop_section(text, title, seed_file)
         w(clip(text, args.identity_bytes))
@@ -216,7 +259,8 @@ def build(args):
 
     w('## The last turns, verbatim (from the core store)\n')
     w('Word for word, oldest first: what each turn was given and what this conversation said. Only')
-    w('the newest turns that fit are here; the transcript named under Pointers has every one.\n')
+    w('the newest turns that fit are here' + ('.\n' if not named else
+      '; the transcript named under Pointers has every one.\n'))
     by_id = {o['id']: o for o in originals}
     blocks = []
     used = 0
@@ -231,12 +275,15 @@ def build(args):
                 lines.append(quote((o.get('text') or '').strip()))
                 lines.append('')
         said = [d for d in deliveries if d.get('turn') == t['id'] and d.get('kind') in ('answer', 'progress')]
+        omitted = {d.get('turn') for d in hidden if d.get('kind') in ('answer', 'progress')}
         for d in said:
             label = 'Answer' if d['kind'] == 'answer' else 'Said while working'
             lines.append(f"**{label}** ({d['id']}, {when(d.get('created_at'))}):\n")
             lines.append(quote((d.get('text') or '').strip()))
             lines.append('')
-        if not said:
+        if t['id'] in omitted:
+            lines.append('*(what was said is of a stretch that is not carried on)*\n')
+        elif not said:
             lines.append('*(nothing said in this turn)*\n')
         block = '\n'.join(lines)
         size = len(block.encode())
@@ -264,8 +311,8 @@ def build(args):
     if unknown:
         w('## Of unknown outcome on the previous harness (not sent again)\n')
         w('The previous harness was given these and no outcome was recorded: it may have acted on them.')
-        w('They are not given to you again. If one matters now, read it (and what followed) in the')
-        w('transcript before you act, and never repeat something with effects without checking.\n')
+        w('They are not given to you again. If one matters now, read it (and what followed) in')
+        w(f'{reader} before you act, and never repeat something with effects without checking.\n')
         for o in unknown[-args.recent * 3:]:
             first = (o.get('text') or '').strip().splitlines()[:1]
             w(f"- {o['id']} ({o['phase'].get('phase')}), {author(o['author'])}: {clip(first[0] if first else '', 300)}")
@@ -288,6 +335,8 @@ def build(args):
     for path in workspace.rglob('*'):
         try:
             if path.is_file() and '.git' not in path.parts:
+                if left(args, path.stat().st_mtime * 1000):
+                    continue
                 files.append((path.stat().st_mtime, path.stat().st_size, path))
         except OSError:
             pass
@@ -320,6 +369,9 @@ def main(argv=None):
     p.add_argument('--operator', required=True, help='who assembles it (attribution)')
     p.add_argument('--native-transcript')
     p.add_argument('--transcript-export', help='the readable export in the workspace (core_native_transcript.py)')
+    p.add_argument('--leave-out', type=stretches, default=[], metavar='FROM-TO,FROM-',
+                   help='stretches (ms since 1970) that are not carried on, as its person asked;'
+                        ' give the same to `switch-harness` or `renew`')
     p.add_argument('--recent', type=int, default=8)
     p.add_argument('--item-bytes', type=int, default=2500)
     p.add_argument('--identity-bytes', type=int, default=20000)

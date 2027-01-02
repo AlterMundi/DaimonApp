@@ -51,6 +51,9 @@ impl Core {
             alone,
             live: live.map(|t| t.id),
             apart: self.state.is_child(conversation),
+            left_out: (self.state.conversations.get(conversation))
+                .map(|c| c.left_out.clone())
+                .unwrap_or_default(),
         }
     }
 
