@@ -4,7 +4,7 @@
 voice_check.py CONFIG, the configuration that is being installed: the JSON of an
 entry of the core or the TOML of a Gateway. Run it as the user that runs them and
 with their PATH. It refuses a transcription binding that names no `languages`, then
-has the configured command write down a clip generated here, as it would a person's.
+has the configured command write down a clip of its own, as it would a person's.
 That is one real call of the configured provider. Exit 0 only if words came back.
 It answers one line of JSON, with no path, no output of the command and no words.
 """
@@ -17,11 +17,13 @@ import sys
 import tempfile
 import tomllib
 import uuid
+import wave
 
 from interaction_asr import config as read_binding
 from speech_render import RenderError
 
-SAYS = 'This is a test of the voice messages. One, two, three.'
+# A synthetic voice: "This is a test of the voice messages. One, two, three."
+SAID = Path(__file__).with_suffix('.wav')
 
 
 class NotGood(Exception):
@@ -51,13 +53,14 @@ def check_languages(command):
         raise NotGood('the transcription binding names no languages, for example "languages": ["es"]')
 
 
-def generate(clip):
-    # Its own bytes each time: a result kept from an earlier check would answer
-    # without running what is checked.
-    made = subprocess.run(['ffmpeg', '-v', 'error', '-nostdin', '-f', 'lavfi', '-i', f"flite=text='{SAYS}'",
-                           '-metadata', f'comment={uuid.uuid4()}', str(clip)], stderr=subprocess.DEVNULL, timeout=30)
-    if made.returncode:
-        raise NotGood('ffmpeg cannot generate the clip (it needs its flite filter)')
+def write_clip(clip):
+    with wave.open(str(SAID)) as said:
+        about, sound = said.getparams(), said.readframes(said.getnframes())
+    # Its own bytes each time, a millisecond more at the end: a result kept from an
+    # earlier check would answer without running what is checked.
+    with wave.open(str(clip), 'wb') as made:
+        made.setparams(about)
+        made.writeframes(sound + uuid.uuid4().bytes)
 
 
 def write_down(command, clip, seconds):
@@ -96,7 +99,7 @@ def check(path):
         check_languages(one)
     with tempfile.TemporaryDirectory() as folder:
         clip = Path(folder) / 'clip.wav'
-        generate(clip)
+        write_clip(clip)
         write_down(command, clip, seconds)
 
 

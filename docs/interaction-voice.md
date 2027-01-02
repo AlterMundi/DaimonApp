@@ -252,7 +252,7 @@ python3 scripts/voice_check.py CONFIG   # an entry's JSON or a Gateway's TOML
 An installer runs this, as the user and with the `PATH` of the service, before it
 calls a voice installation good. It refuses a transcription binding without
 `languages` (`["es"]`: without it a real voice note came back with no words), and
-then has the configured command write down a clip it generates with FFmpeg's `flite`.
+then has the configured command write down a short clip of a synthetic voice, kept beside it.
 That is one real call of the provider. It exits 0 only if words came back.
 
 ## Ordinary Avatar feedback
