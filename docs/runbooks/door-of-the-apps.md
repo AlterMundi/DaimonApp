@@ -105,10 +105,12 @@ recorded: what was not recorded is not said.
   before in a conversation of a group is seen in the app by them and by nobody else: the others
   have it where they had it. `plan` counts, by conversation, what the old web showed to another
   person, and where there is any `apply` writes nothing until it is decided.
-- **Before the door of a house is opened, `left to their entries` is zero.** What an entry wrote, or puts
+- **Before the door of a house is opened, `check` ends with 0 and `left to their entries` is empty: both.**
+  Neither of them says it alone: with rows still left to their entries `check` can end with 0, and once the entries
+  have put theirs it can find one that has not the words of its source. What an entry wrote, or puts
   in the index as it starts, is its own, and the pass leaves it out. Where an entry did not start
   on this release yet, its rows are not in the index, and the door would not show them. So: that entry
-  has started on this release, and then `seed_being_index.py check STORE` says `"left to their entries": {}`.
+  has started on this release, and then `seed_being_index.py check STORE` ends with 0 and says `"left to their entries": {}`.
 - **Where its words are.** Every row that the pass writes with words or files has a document of its
   own. None is said to be one that the core had: where the core had the same words, the being finds
   them twice in its own record (`seen twice`). A row that an entry wrote stays as it wrote it; only where it does
