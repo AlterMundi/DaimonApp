@@ -475,11 +475,11 @@ fn taken() -> &'static Mutex<HashMap<String, Option<String>>> {
 /// project's conversation, and takes it itself.
 fn take_direct(handle: &HostHandle, config: &Config, flag: &Flag, tried: &dyn Fn() -> bool) {
     let home = config.conversation.id.as_str();
-    let Some(Ok(open)) = flag.with(|s| s.obligations_in("open")) else {
+    let Some(Ok(open)) = flag.with(|s| s.open_of(home)) else {
         return;
     };
     for o in open {
-        if o.executor.as_str() != home || o.author["direct"] != true {
+        if o.author["direct"] != true {
             continue;
         }
         let done = taken()
