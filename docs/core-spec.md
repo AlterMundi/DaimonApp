@@ -751,7 +751,7 @@ lifts a pause of these two, so the goal goes on with no human. It leaves the
 backstops as they are. Codex is not woken by such work and says nothing: there
 the pause stays, with its notice; so it does where a woken session writes no text. The rest are backstops:
 `human_goal_limit` (500) continuations of a goal a human set, who leaves it
-working on purpose, and `automatic_limit` (50) continuations of goals the
+working on purpose, and `automatic_limit` (200) continuations of goals the
 session set itself, or rounds of consultations. `automatic_limits` gives
 another value by harness, and a conversation has that of the harness it is on;
 an entry computes them from the account (core-rewrite-entry.md). Who lifts a

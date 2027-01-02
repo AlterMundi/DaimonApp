@@ -374,7 +374,7 @@ fn a_chain_that_feeds_itself_is_paused_on_a_harness_without_goals() {
     assert_eq!(inputs.len(), 2, "the held return and the human's message");
 }
 
-/// As an entry computes it (#1886): 50 on the pool, 500 on any other.
+/// Two bounds written by harness, as an entry computes them (#1886).
 fn by_account() -> Sim {
     let config = CoreConfig {
         automatic_limits: [("pool".into(), 50), ("other".into(), 500)].into(),
@@ -1049,9 +1049,9 @@ fn a_corrected_continuation_is_not_idle() {
 }
 
 /// A human leaves a goal working overnight: continuations that run tools go
-/// far past 50, also when one now and then only talks. The backstop is 500.
+/// far past 200, also when one now and then only talks. The backstop is 500.
 #[test]
-fn a_human_goal_that_works_goes_on_past_fifty() {
+fn a_human_goal_that_works_goes_on_past_the_automatic_limit() {
     let mut s = brake_only();
     let sid = with_goal(&mut s);
     for _ in 0..100 {
@@ -1178,12 +1178,12 @@ fn background_work_that_ends_lifts_a_stalled_pause() {
 fn background_work_does_not_lift_a_backstop() {
     let mut s = brake_only();
     let sid = with_goal(&mut s);
-    for i in 0..50 {
+    for i in 0..200 {
         work_times(&mut s, &sid, 1, Some(false));
         background_ends(&mut s, &sid, &format!("job {i}"));
     }
     assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
-    assert!(paused(&s).unwrap().starts_with("50 automatic turns"));
+    assert!(paused(&s).unwrap().starts_with("200 automatic turns"));
     background_ends(&mut s, &sid, "one more");
     assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
     assert_eq!(notices(&s), 1);
@@ -1202,22 +1202,22 @@ fn unknown_is_never_idle() {
     assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
 }
 
-/// A goal the session set itself stops at 50 even while it works, and the
+/// A goal the session set itself stops at 200 even while it works, and the
 /// turns it ran for the human's goal before that are not held against it.
 #[test]
-fn a_goal_the_session_set_itself_is_paused_at_fifty() {
+fn a_goal_the_session_set_itself_is_paused_at_two_hundred() {
     let mut s = brake_only();
     let sid = with_goal(&mut s);
     work_times(&mut s, &sid, 60, Some(true));
     // Each replacement goes on once (counted): in the core's own turn once
-    // the stop hook's grace has passed. One of the fifty per round.
-    for _ in 0..50 {
+    // the stop hook's grace has passed. One of the two hundred per round.
+    for _ in 0..200 {
         set_own_goal(&mut s);
         work_times(&mut s, &sid, 1, Some(true));
     }
     assert_eq!(paused(&s), None);
     assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
-    assert!(paused(&s).unwrap().starts_with("50 automatic turns"));
+    assert!(paused(&s).unwrap().starts_with("200 automatic turns"));
 }
 
 fn session() -> Author {

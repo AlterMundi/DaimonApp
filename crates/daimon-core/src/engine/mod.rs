@@ -256,7 +256,7 @@ impl Default for CoreConfig {
             progress_message: false,
             app_home: None,
             shown_to: None,
-            automatic_limit: 50,
+            automatic_limit: 200,
             automatic_limits: BTreeMap::new(),
             failure_trials_ms: [30, 60, 120, 360].map(|m| m * 60 * 1000).into(),
             consult_chain_limit: 5,
