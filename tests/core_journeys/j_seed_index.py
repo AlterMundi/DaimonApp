@@ -80,8 +80,12 @@ class Being:
         """What the old engine had of a conversation."""
         key = f'{CHAT}:{THREAD + session - 1}'
         with closing(sqlite3.connect(self.old, timeout=30)) as db, db:
+            for table, its in (('turns', {'id': session, 'session_id': session, 'from_user_id': HUMAN, 'status': 'completed', 'assistant_text': f'an old answer {session}'}),
+                               ('conversation_inputs', {'id': f'h{session}', 'session_id': session, 'human_id': HUMAN, 'doc': '{}'})):
+                must = {column: '' for _, column, _, must, default, of_key in db.execute(f'PRAGMA table_info({table})') if must and default is None and not of_key} | its
+                db.execute(f"INSERT INTO {table}({','.join(must)}) VALUES({','.join('?' * len(must))})", tuple(must.values()))
             for n, (kind, source, name, text, doc) in enumerate([
-                    ('original', 'conversation_inputs', f'h{session}', f'an old ask {session}', {'role': 'human'}), ('status', 'turns', f'{session}:completed', None, {}),
+                    ('original', 'conversation_inputs', f'h{session}', f'an old ask {session}', {'role': 'human', 'channel': 'conversation'}), ('status', 'turns', f'{session}:completed', None, {}),
                     ('reply', 'turns', f'{session}', f'an old answer {session}', {}), ('reply', 'core_deliveries', f'{HUMAN}/{key}/matrix:{session}{SENT[1:]}', f'an old echo {session}',
                                                                                      {'kind': 'notice', 'sent': 'matrix', 'publication': f'{session}{SENT[1:]}'})]):
                 db.execute('INSERT INTO integrator_stream(human_id,session_id,kind,source,source_key,at,text,doc) VALUES(?,?,?,?,?,?,?,?)',
@@ -122,8 +126,8 @@ class Beside(Rig):
 
 
 def echo(session):
-    """What the pass calls what the being had sent over Matrix there."""
-    return f'd-moved-core_deliveries-{HUMAN}/{CHAT}:{THREAD + session - 1}/matrix:{session}{SENT[1:]}-reply'
+    """What the pass calls what the being had sent over Matrix there: nobody has the document that would prove whose it is."""
+    return f'o-moved-core_deliveries-{HUMAN}/{CHAT}:{THREAD + session - 1}/matrix:{session}{SENT[1:]}-reply'
 
 
 def stops(x):
@@ -342,6 +346,8 @@ def with_the_earlier():
             # What it began or sent by itself would be before this answer.
             assert [m.get('text') for m in b.x.bot.sent[sent:]] == [b.x.texts(f'Answer {n}')[-1]], b.x.bot.sent[sent:]
             assert len(b.x.observe()['turns']) == n, b.x.observe()['turns']
+            if not program:
+                wait('the index has also what the earlier one wrote', b.whole)
             stops(b.x)
             assert past(b.x) == before, [id for id in before if past(b.x).get(id) != before[id]]
         code, said = b.ended(b.seeds())

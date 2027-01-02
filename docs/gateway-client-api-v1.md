@@ -413,6 +413,9 @@ readers are not switched yet.
   The door of the apps (`daimon-reception`) gives role `human` only where the
   document of the row is of the paired person: where it is of another, or there
   is none, the role is `peer` and `author` says whose it is or `author unknown`.
+  A `reply` of the old history that is not proven to be of the daimon says it in the
+  same way: role `peer` and `author unknown`, or role `gateway` where the Gateway itself wrote it. A client shows neither as the
+  daimon's. A row that an entry wrote stays as it wrote it.
   Who wrote over Matrix has `name` too, when the owner's labels registry names
   that being.
   What a microphone heard that calls the daimon is an `original` of
