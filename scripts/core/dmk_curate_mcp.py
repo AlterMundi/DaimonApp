@@ -54,7 +54,6 @@ import sqlite3
 import stat
 import subprocess
 import sys
-import unicodedata
 
 SCHEMAS = ('hmk.deep-recall.binding/v1', 'dmk.deep-recall.binding/v1')  # DMK v3's and v4's
 SHELVES = ('identity', 'library', 'episodes')
@@ -86,7 +85,7 @@ BEING_REF = re.compile(r'dm:being:v1:[A-Za-z0-9_-]{43}')
 DISCRIMINATOR = re.compile(r'[a-z0-9]{2,8}')
 EMBODIMENT_ID = re.compile(r'embodiment:[A-Za-z0-9:._-]{1,180}')
 OVERRIDE_FIELDS = frozenset({'discriminator', 'harness', 'host'})
-DISPLAY_NAME = re.compile(r"[^\W_](?:[^\W_]|[ '-](?=[^\W_])){0,39}")
+DISPLAY_NAME = re.compile(r'(?=.*\S)[^\x00-\x1f\x7f-\x9f]{1,40}')  # what else it may be, daimon-matrix says
 
 
 def validate_registry(value):
@@ -117,8 +116,7 @@ def validate_registry(value):
     if not isinstance(shown, dict):
         raise ValueError('labels_registry_invalid')
     for ref, name in shown.items():
-        if ref not in beings or not isinstance(name, str) or not DISPLAY_NAME.fullmatch(name) \
-                or unicodedata.normalize('NFC', name) != name:
+        if ref not in beings or not isinstance(name, str) or not DISPLAY_NAME.fullmatch(name):
             raise ValueError('labels_registry_invalid')
     for ref, name in shown.items():
         if name.casefold() in {n.casefold() for of in (beings, shown) for r, n in of.items() if r != ref}:

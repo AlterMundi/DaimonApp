@@ -22,7 +22,6 @@ use std::path::Path;
 
 use daimon_core::contract::BodyLabel;
 use serde_json::Value;
-use unicode_normalization::UnicodeNormalization as _;
 
 use crate::Config;
 
@@ -180,8 +179,10 @@ pub(crate) fn validate(value: &Value) -> Result<(), String> {
         .map_or(Ok(()), |v| chosen(v, beings))
 }
 
-/// How the beings that chose a name are called: free text in any script, of a
-/// being of this registry, and nobody is called as another one is.
+/// How the beings that chose a name are called. What a name may be is
+/// daimon-matrix's to say, and its rules follow the scripts of the world: here it
+/// is one short line, of a being of this registry, and nobody is called as
+/// another one is. So nothing that daimon-matrix takes is refused.
 fn chosen(value: &Value, beings: &serde_json::Map<String, Value>) -> Result<(), String> {
     let invalid = || "labels_registry_invalid".to_string();
     let rows = value.as_object().ok_or_else(invalid)?;
@@ -282,17 +283,8 @@ fn being_name(s: &str) -> bool {
     word(s, 30)
 }
 
-/// Up to 40 letters and digits, with one space, apostrophe or hyphen between two
-/// of them, in its composed form.
 fn display_name(s: &str) -> bool {
-    let chars: Vec<char> = s.chars().collect();
-    let joins = |c: char| matches!(c, ' ' | '\'' | '-');
-    let good = |i: usize| {
-        let c = chars[i];
-        c.is_alphanumeric()
-            || (joins(c) && i > 0 && chars.get(i + 1).is_some_and(|n| n.is_alphanumeric()))
-    };
-    (1..=40).contains(&chars.len()) && (0..chars.len()).all(good) && s.nfc().eq(s.chars())
+    !s.trim().is_empty() && s.chars().count() <= 40 && !s.contains(char::is_control)
 }
 
 fn label_part(s: &str) -> bool {

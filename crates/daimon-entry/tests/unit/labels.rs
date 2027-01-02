@@ -227,20 +227,19 @@ fn the_registry_is_validated_by_daimon_matrixs_rules() {
         r["display_names"] = names;
         validate(&r)
     };
-    for good in ["L", "kit", "C-137", "Año Dos", "Λ", &"k".repeat(40)] {
+    for good in [
+        "L",
+        "C-137",
+        "Ana María",
+        "O'Hara",
+        "美咲",
+        "सीता",
+        "กิตติ",
+        &"ก".repeat(40),
+    ] {
         assert_eq!(called(json!({BEING: good})), Ok(()), "{good}");
     }
-    for bad in [
-        "",
-        " L",
-        "L ",
-        "a  b",
-        "a_b",
-        "a\n",
-        "-L",
-        "Nin\u{303}a",
-        &"k".repeat(41),
-    ] {
+    for bad in ["", " ", "a\nb", "L\n", "L\u{1b}", &"k".repeat(41)] {
         assert_eq!(called(json!({BEING: bad})), invalid, "{bad:?}");
     }
     let nobody = "dm:being:v1:CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC";
