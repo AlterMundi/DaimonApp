@@ -284,6 +284,41 @@ async fn another_voice_reads_only_when_it_is_asked_for() {
 }
 
 #[tokio::test]
+async fn a_client_says_what_it_understands_and_knows_who_does_not_serve_it() {
+    let said = |api: u32| {
+        json!({"schema": v1::API, "api": api, "client": {"kind": "device", "person": "a".repeat(64)},
+            "operations": {"a.new.one": {"method": "GET", "path": "/api/gateway/v1/new"}},
+            "home_publisher": {"credential": "HomePublisher", "operations": {}, "surfaces": []}})
+        .to_string()
+    };
+    let (client, asked) = served(http("200 OK", &said(1))).await;
+    assert!(client.is_served().await.unwrap());
+    let asked = asked.await.unwrap().to_lowercase();
+    let says = format!("{}: {}\r\n", v1::UNDERSTANDS_HEADER, v1::UNDERSTANDS);
+    assert!(asked.contains(&says), "{asked}");
+    for (status, body) in [
+        ("200 OK", said(2)),
+        ("200 OK", "<html>".into()),
+        ("200 OK", "{}".into()),
+        ("404 Not Found", "nothing".into()),
+        ("403 Forbidden", "{}".into()),
+        ("426 Upgrade Required", "{}".into()),
+    ] {
+        let (client, _asked) = served(http(status, &body)).await;
+        assert!(!client.is_served().await.unwrap(), "{status} {body}");
+    }
+    // nobody knows
+    for status in [
+        "502 Bad Gateway",
+        "503 Service Unavailable",
+        "401 Unauthorized",
+    ] {
+        let (client, _asked) = served(http(status, "{}")).await;
+        assert!(client.is_served().await.is_err(), "{status}");
+    }
+}
+
+#[tokio::test]
 async fn what_a_later_gateway_adds_is_passed_over() {
     let page = json!({"schema": "daimon.gateway-stream/v1", "after": 7, "more": false, "new": 1,
         "instructions": {"i": {"status": "a_new_word", "local_turn": null, "new": 1}},

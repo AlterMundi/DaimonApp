@@ -151,6 +151,24 @@ impl Client {
         self.read("", &[]).await
     }
 
+    /// Whether what is at this address serves this client. An answer that says no,
+    /// and one that is not understood, are the same: it does not. An error is that
+    /// nobody knows: there was no answer, or the access ended.
+    pub async fn is_served(&self) -> Result<bool, Error> {
+        let lost = |e: reqwest::Error| Error::Unavailable(e.without_url().to_string());
+        let response = self.request(Method::GET, "").send().await.map_err(lost)?;
+        let status = response.status();
+        if status.is_success() {
+            let body = response.bytes().await.map_err(lost)?;
+            return Ok(serde_json::from_slice::<v1::Descriptor>(&body)
+                .is_ok_and(|said| said.schema == v1::API && said.api == 1));
+        }
+        match failure(status, v1::Failure::default()) {
+            Error::Refused(_) | Error::Denied(_) => Ok(false),
+            error => Err(error),
+        }
+    }
+
     /// `stream.events`: what came after a sequence, oldest first.
     pub async fn stream_after(&self, after: i64) -> Result<v1::StreamPage, Error> {
         self.read("/stream", &[("after", after.to_string())]).await
@@ -479,7 +497,12 @@ impl fmt::Debug for Spoken {
 
 /// What makes the requests.
 pub(crate) fn agent() -> Result<reqwest::Client, Error> {
+    let understands = [(
+        header::HeaderName::from_static(v1::UNDERSTANDS_HEADER),
+        header::HeaderValue::from(v1::UNDERSTANDS),
+    )];
     reqwest::Client::builder()
+        .default_headers(understands.into_iter().collect())
         .timeout(DEADLINE)
         .connect_timeout(CONNECT_DEADLINE)
         // The credential goes only where it was given.
