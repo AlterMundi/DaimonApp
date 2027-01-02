@@ -588,7 +588,11 @@ Every harness gets one standing text, composed in the kit
    changes it. A being the registry does not name, a harness without a DMK
    binding, or a registry with embodiment overrides (keyed by embodiment ID,
    which a binding does not name) gives no label, which the entry says at
-   start; a name is never invented. The adapter tells the label only once
+   start; a name is never invented. A being that chose how it is called
+   (`display_names` of that registry) is shown by that name here and in the app,
+   and its memory is signed with the registry's name as ever. An earlier release
+   refuses a registry with that section, and its memory is not written then: put it
+   only where no release older than this one is installed. The adapter tells the label only once
    the start's own offer of the owner's servers accepted that same binding
    (being and body, checked against the binding file); refused, missing or
    of another body, there is none, which the adapter says, and the turn's

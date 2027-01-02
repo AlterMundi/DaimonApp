@@ -54,6 +54,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import unicodedata
 
 SCHEMAS = ('hmk.deep-recall.binding/v1', 'dmk.deep-recall.binding/v1')  # DMK v3's and v4's
 SHELVES = ('identity', 'library', 'episodes')
@@ -85,14 +86,16 @@ BEING_REF = re.compile(r'dm:being:v1:[A-Za-z0-9_-]{43}')
 DISCRIMINATOR = re.compile(r'[a-z0-9]{2,8}')
 EMBODIMENT_ID = re.compile(r'embodiment:[A-Za-z0-9:._-]{1,180}')
 OVERRIDE_FIELDS = frozenset({'discriminator', 'harness', 'host'})
+DISPLAY_NAME = re.compile(r"[^\W_](?:[^\W_]|[ '-](?=[^\W_])){0,39}")
 
 
 def validate_registry(value):
     """daimon-matrix `labels.validate_registry`, mirrored rule for rule (rule 7.2): exactly the
-    keys schema, beings and overrides; valid being refs and names, no shared name; overrides
-    keyed by embodiment ID with only discriminator, harness and host. Patterns match whole
-    strings (a trailing newline is refused)."""
-    if not isinstance(value, dict) or set(value) != {'beings', 'overrides', 'schema'} \
+    keys schema, beings and overrides, and display_names where a being chose one (it is shown,
+    and never signs); valid being refs and names, no shared name; overrides keyed by embodiment
+    ID with only discriminator, harness and host. Patterns match whole strings (a trailing
+    newline is refused)."""
+    if not isinstance(value, dict) or set(value) - {'display_names'} != {'beings', 'overrides', 'schema'} \
             or value['schema'] != LABELS_SCHEMA:
         raise ValueError('labels_registry_invalid')
     beings, overrides = value['beings'], value['overrides']
@@ -110,6 +113,16 @@ def validate_registry(value):
             pattern = DISCRIMINATOR if field == 'discriminator' else LABEL_PART
             if not isinstance(text, str) or not pattern.fullmatch(text):
                 raise ValueError('labels_registry_invalid')
+    shown = value.get('display_names', {})
+    if not isinstance(shown, dict):
+        raise ValueError('labels_registry_invalid')
+    for ref, name in shown.items():
+        if ref not in beings or not isinstance(name, str) or not DISPLAY_NAME.fullmatch(name) \
+                or unicodedata.normalize('NFC', name) != name:
+            raise ValueError('labels_registry_invalid')
+    for ref, name in shown.items():
+        if name.casefold() in {n.casefold() for of in (beings, shown) for r, n in of.items() if r != ref}:
+            raise ValueError('labels_display_name_duplicated')
     return value
 
 
