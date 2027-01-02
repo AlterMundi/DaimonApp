@@ -1796,7 +1796,7 @@ def release(pool, key, now=None):
         return {"key": key, "released": reset_on(db, key, now, "owner")}
 
 
-# Alerts' answers that refuse a record itself (dashboard/alerts.py codes, daimon-alerts receiver):
+# Alerts' answers that refuse a record itself (alerts/client.py codes, daimon-alerts receiver):
 # retrying the same record can never be accepted.
 REJECTED_ALERTS = {"invalid_request", "payload_too_large", "unsupported_media_type", "stale_revision",
                    "revision_conflict", "provenance_conflict", "resolved_incident", "projection_too_large"}

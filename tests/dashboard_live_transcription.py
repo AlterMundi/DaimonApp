@@ -24,7 +24,7 @@ from dashboard.app import create_app
 from dashboard.provider import Provider
 from dashboard.companion import Grants
 from scripts.interaction_asr import streaming_result
-from dashboard.private_state import read_json
+from alerts.private import read_json
 from dashboard.live_transcription import bind_voice_actor, save_prepared, wav_bytes, VoiceInbox, VoiceActor
 from dashboard.transcription import TranscriptionUnavailable
 from dashboard_io import Receiver

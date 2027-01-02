@@ -45,8 +45,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 BODY_SCRIPT = HERE / "fleet_body.py"
-PACKAGE_TREES = ("adapters", "dashboard", "deploy", "scripts")
-CONVERSATION_TREES = ("dashboard", "scripts")
+PACKAGE_TREES = ("adapters", "alerts", "dashboard", "deploy", "scripts")
+CONVERSATION_TREES = ("alerts", "dashboard", "scripts")
 FAILED = {"rolled_back", "rollback_failed", "prep_failed", "verify_failed"}
 REMOTE_KIT = "/root/fleet-{tag}"
 
@@ -485,9 +485,9 @@ def _parse_iso(value):
 def alerts_publisher(config_path, release):
     """The existing daimon-alerts producer binding (as loop-guard-alerts.py): validated PUT."""
     sys.path.insert(0, str(release))
-    from dashboard.alerts import Client, identifier
-    from dashboard.alerts_contract import validate
-    from dashboard.private_state import read_json as private_json
+    from alerts.client import Client, identifier
+    from alerts.contract import validate
+    from alerts.private import read_json as private_json
     config = private_json(Path(config_path))
 
     def publish(value):

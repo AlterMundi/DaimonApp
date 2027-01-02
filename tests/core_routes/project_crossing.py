@@ -116,6 +116,11 @@ def commit_of(bins):
     return json.loads(done.stdout)['commit']
 
 
+def launcher(scripts):
+    """What a release starts a Topic with. A file that its launcher brings is there only in the releases that have it."""
+    return (*LAUNCHER, *(['bot_message.py'] if 'import bot_message' in scripts('scripts/topic/start-topic') else []))
+
+
 def package(at, bins, scripts):
     """A release whole enough for `daimon-release use`: its own programs, and its launcher (`scripts`: the words of each, by its path)."""
     (at / 'bin').mkdir(parents=True)
@@ -123,7 +128,7 @@ def package(at, bins, scripts):
         if program.is_file() and not program.suffix:
             shutil.copy(program, at / 'bin')
     (at / 'scripts/topic').mkdir(parents=True)
-    for name in (*LAUNCHER, *BESIDE):
+    for name in (*launcher(scripts), *BESIDE):
         (at / 'scripts/topic' / name).write_text(scripts(f'scripts/topic/{name}'))
     (at / 'scripts/telegram_relay.py').write_text(STANDS)
     (at / 'v1-acceptance-record.json').write_text(json.dumps({'complete': True, 'commit': commit_of(bins)}))
@@ -131,7 +136,8 @@ def package(at, bins, scripts):
 
 
 def summed(at):
-    sums = subprocess.run(['sha256sum', 'bin/daimon-entry', *(f'scripts/topic/{n}' for n in LAUNCHER)], cwd=at, capture_output=True, text=True, check=True)
+    names = launcher(lambda path: (at / path).read_text())
+    sums = subprocess.run(['sha256sum', 'bin/daimon-entry', *(f'scripts/topic/{n}' for n in names)], cwd=at, capture_output=True, text=True, check=True)
     (at / 'release.sha256').write_text(sums.stdout)
 
 

@@ -10,9 +10,9 @@ import time
 import tomllib
 import uuid
 
-from .alerts import has_bot
+from alerts.being import has_bot
 from .provider import Provider
-from .private_state import private_directory, read_json, write_json
+from alerts.private import private_directory, read_json, write_json
 from scripts.speech_render import directory, sync_directory, lock, RenderError
 
 
@@ -26,10 +26,9 @@ V1_NAMES = {'topics':'sessions', 'changes':'events', 'commands':'commands', 'fil
 
 def read_only_alerts(config, provider):
     """Alerts on a web-only application: only the read-only receiver that
-    carries the daimon report (no delivery, no menu attention, no bot)."""
+    carries the daimon report (no delivery, no bot)."""
     alerts = config.get('alerts', {})
-    return (alerts.get('deliver', False) is False and alerts.get('menu_attention', False) is False
-            and not has_bot(provider))
+    return alerts.get('deliver', False) is False and not has_bot(provider)
 
 
 def application_identity(config, provider):

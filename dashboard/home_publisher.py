@@ -23,7 +23,7 @@ import httpx
 
 from .companion import authority
 from .gateway_local import Refusal  # noqa: F401  (one typed refusal for every Gateway binding)
-from .private_state import private_directory, read_json, write_json
+from alerts.private import private_directory, read_json, write_json
 from .provider import ProviderUnavailable
 from scripts.speech_render import RenderError, directory, sync_directory, lock
 

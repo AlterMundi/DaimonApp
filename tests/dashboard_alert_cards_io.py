@@ -19,9 +19,10 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from dashboard.alerts import Client, Receiver, AlertsUnavailable
-from dashboard.alert_cards import RETRY_SECONDS, Responsibility
-from dashboard.alert_notice import load as load_notices
+from alerts.client import AlertsUnavailable, Client
+from alerts.receiver import Receiver
+from alerts.cards import RETRY_SECONDS, Responsibility
+from alerts.notice import load as load_notices
 
 CORE = Path(os.environ.get('ALERTS_CORE_SOURCE', ROOT.parent / 'daimon-alerts')).resolve()
 BEING = 'dm:being:v1:' + 'A' * 43
@@ -118,9 +119,12 @@ class NoticeSender:
     token = 'fictional-bot-binding'
     def __init__(self):
         self.calls, self.notices = [], load_notices('es')
-    def verify(self): pass
     def assert_binding(self): pass
-    def send(self, projection, card=None):
+    held, outage = (), None
+    def ready(self): pass
+    def settled(self, latest, goes_on): return []
+    def forget(self, db, name): pass
+    def send(self, name, request, projection, latest, card=None):
         self.calls.append((projection, card, self.notices.render(projection, card=card)))
         return {'outcome': 'delivered', 'message_ref': 'message-17', 'destination_ref': 'human-100'}
 

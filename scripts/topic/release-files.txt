@@ -1,6 +1,7 @@
 scripts/topic/start-topic
 scripts/topic/daimon-release
 scripts/topic/releases.py
+scripts/topic/bot_message.py
 scripts/topic/open_topic.py
 scripts/topic/move_topic.py
 scripts/topic/sweep.py
@@ -22,3 +23,18 @@ v1-acceptance-record.json
 scripts/units/systemd-run
 scripts/units/daimon-lease
 scripts/units/bash-env
+scripts/bot_traffic.py
+alerts/__init__.py
+alerts/__main__.py
+alerts/being.py
+alerts/brief.py
+alerts/cards.py
+alerts/client.py
+alerts/contract.json
+alerts/contract.py
+alerts/lexicon.json
+alerts/meter.py
+alerts/notice.py
+alerts/private.py
+alerts/receiver.py
+alerts/sender.py

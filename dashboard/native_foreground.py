@@ -14,7 +14,7 @@ import re
 import uuid
 
 from .live_transcription import save_prepared, wav_bytes
-from .private_state import private_directory
+from alerts.private import private_directory
 from .provider import Provider, ProviderUnavailable
 
 

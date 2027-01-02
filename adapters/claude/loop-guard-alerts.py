@@ -214,8 +214,8 @@ def probe(root, release, now=None, every=PROBE_EVERY, guard=None):
 
 def publisher(release):
     sys.path.insert(0, str(release))
-    from dashboard.alerts import Client, identifier
-    from dashboard.alerts_contract import validate
+    from alerts.client import Client, identifier
+    from alerts.contract import validate
 
     def publish(config, value):
         validate(value, "IncidentInput")
@@ -235,7 +235,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         sys.path.insert(0, str(args.release))
-        from dashboard.private_state import read_json as private_json
+        from alerts.private import read_json as private_json
         config = private_json(Path(args.config))
         publish = publisher(args.release)
     except Exception:  # noqa: BLE001 - no credential-bearing text in logs

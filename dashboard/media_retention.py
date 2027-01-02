@@ -14,7 +14,7 @@ import stat
 import uuid
 from functools import wraps
 
-from .private_state import private_directory, read_json
+from alerts.private import private_directory, read_json
 from scripts.speech_render import atomic, canonical, lock, private_bytes, sync_directory, RenderError
 
 MAX_BYTES = 256 * 1024 * 1024

@@ -608,7 +608,7 @@ fn newest_failure(obs: &Observation, conversation: &str) -> Option<u64> {
 fn problem_code(kind: Kind, reason: &str) -> &'static str {
     match kind {
         // Neither needs an act of the person: `authentication_failed` would
-        // promise them a card for it (`dashboard/alert_lexicon.json`).
+        // promise them a card for it (`alerts/lexicon.json`).
         Kind::MatrixBody => "service_unavailable",
         _ if reason.contains("quota") => "quota_exhausted",
         Kind::GoalRecovery => "provider_error",

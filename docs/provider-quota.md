@@ -27,7 +27,7 @@ native histories, and it switched without telling the human clearly.
 | Codex (a work topic) | the turn fails with the usage limit | Codex's own failure | stays with Codex |
 | Muse, Antigravity, Qwen, MiniMax, Goose | the adapter refuses with `provider_quota_exhausted` | one notice with the reset | stays saved; the owner-selected quota continuation of that adapter applies where configured, otherwise the human sends it again |
 
-The notice comes from `dashboard/alert_lexicon.json` (`provider_quota_wait`)
+The notice comes from `alerts/lexicon.json` (`provider_quota_wait`)
 in `telegram.human_request_language`. It is projected at most once per topic
 and reset. A notice that promises to continue also says from when to write again
 if there is no answer: nothing announces later that it did not happen.

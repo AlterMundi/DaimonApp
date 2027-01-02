@@ -14,7 +14,7 @@ import uuid
 
 from .codex_voice_history import history_lock
 from .openai_live import LiveCall, LiveUnavailable, creation_request, fork_request, _text
-from .private_state import private_directory
+from alerts.private import private_directory
 from scripts.speech_render import atomic, private_bytes, sync_directory, RenderError, LIVE_MODELS
 
 

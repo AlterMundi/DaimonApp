@@ -143,12 +143,18 @@ fn door(store: &FlagStore, key: &ConversationKey) -> Result<std::path::PathBuf, 
     door.ok_or_else(|| format!("no entry serves {key}"))
 }
 
-/// Where a notice stands, with what its entry knows of it. One that was written
-/// has its entry look at once.
-fn noticed(store: &FlagStore, key: &ConversationKey, dedup: &str, stands: Stands) -> Value {
+/// Where a notice stands, with what its entry knows of it. `given`: one that was
+/// written has its entry look at once. Who only asks where it stands moves nothing.
+fn noticed(
+    store: &FlagStore,
+    key: &ConversationKey,
+    dedup: &str,
+    stands: Stands,
+    given: bool,
+) -> Value {
     let door = store.door(key).ok().flatten();
     match (stands, door) {
-        (Stands::Written, Some(door)) => heard::ring(door, key),
+        (Stands::Written, Some(door)) if given => heard::ring(door, key),
         // What was told long ago is in the journal no more.
         (Stands::Taken | Stands::None, Some(door)) => {
             if let Ok(went) = notice::went(&door, key, dedup)
@@ -429,7 +435,7 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
                 "notice-withdraw" => (store.withdraw_notice(&key, dedup, t)).map_err(|e| e.to_string())?,
                 _ => store.notice_stands(&key, dedup).map_err(|e| e.to_string())?,
             };
-            Ok(json!({"state": noticed(store, &key, dedup, stands)}))
+            Ok(json!({"state": noticed(store, &key, dedup, stands, args[0] == "notice")}))
         }
         "heard" => {
             // With or without the conversation.

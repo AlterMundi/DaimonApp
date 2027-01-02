@@ -7,7 +7,7 @@ from pathlib import Path
 import signal
 import uuid
 
-from .private_state import read_json
+from alerts.private import read_json
 from .speech import retain_io
 
 

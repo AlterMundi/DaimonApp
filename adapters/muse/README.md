@@ -120,7 +120,7 @@ and `quotaResumeBound: true`. Any other evidence, or a missing log, reports
 
 Gateway records a bound refusal as rejected before work. It tells the paired
 human once per topic and quota window, in
-`telegram.human_request_language` from `dashboard/alert_lexicon.json`
+`telegram.human_request_language` from `alerts/lexicon.json`
 (`provider_quota_wait`), when Muse is available again (UTC). For topics in
 `[interaction] muse_quota_resume_topics` (a list or `"all"`), the existing
 recovery tick continues the work once after the reset: it observes the

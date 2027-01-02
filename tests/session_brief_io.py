@@ -12,10 +12,10 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from dashboard.alerts import Receiver
-from dashboard.alerts_contract import validate
-from dashboard.alert_notice import load as load_notices
-from dashboard.session_brief import Briefs, brief, operation_key
+from alerts.receiver import Receiver
+from alerts.contract import validate
+from alerts.notice import load as load_notices
+from alerts.brief import Briefs, brief, operation_key
 
 spec = importlib.util.spec_from_file_location("account_pool", ROOT / "adapters/claude/account-pool.py")
 pooler = importlib.util.module_from_spec(spec)
@@ -89,7 +89,7 @@ class SessionBriefTest(unittest.TestCase):
             validate(incident, "IncidentInput")
         self.assertEqual(operation_key(incidents[0]["operation_id"]), ("body-a", SESSION))
         notices = load_notices("en")
-        receiver = types.SimpleNamespace(notices=notices, daimon_report=None, scope="scope-a",
+        receiver = types.SimpleNamespace(notices=notices, daimon_report=None, scope="scope-a", receiving="a1", interval=15, told_of=lambda _: {}, unknown=lambda _: [], key_of=Receiver.key_of,
                                          daimon_report_path=self.root / "report.json",
                                          briefs=Briefs({"body": "body-a",
                                                         "configuration_directories": [str(self.config)]}))
@@ -98,7 +98,7 @@ class SessionBriefTest(unittest.TestCase):
         report = json.loads(receiver.daimon_report_path.read_text())
         by_operation = {item["operation_id"]: item for item in report["incidents"]}
         # Daimon-owned: the human is not notified; only this body's session gets its brief.
-        self.assertTrue(all(item["human_notified"] is False for item in report["incidents"]))
+        self.assertTrue(all(item["for_the_person"] is False for item in report["incidents"]))
         mine = by_operation[f"claude-pool_body-a_{SESSION}"]
         self.assertEqual(mine["session_brief"]["goalCondition"], "ship it")
         self.assertNotIn("session_brief", by_operation[f"claude-pool_body-b_{SESSION}"])

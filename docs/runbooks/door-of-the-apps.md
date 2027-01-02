@@ -35,7 +35,7 @@ out of the settings until then.
    | `devices` | `folder`: the `grants_dir` of the web, the same one; `settings`: the TOML of the web, which says for whom and for what they stand, below |
    | `state` | a folder of its own, 0700: until where the apps were told, for the next process |
    | `accepts` | leave it out for now, above: no new device asks here |
-   | `alerts` | `person.json` of who watches the alerts. While the web watches them, leave it out |
+   | `alerts` | the `person_file` that who watches the alerts says with `--state` (`docs/alerts.md`). While the web watches them, leave it out |
    | `reads` | `command`, `voices`, `voice`: who reads aloud, and the voices with the file of each |
    | `sounds` | `folder`, `days`, `most`: where the recordings are kept, and the bounds of it |
 

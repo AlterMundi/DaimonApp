@@ -9,7 +9,8 @@ import urllib.request
 from urllib.parse import urlsplit
 
 from scripts.activity_indicator import Telegram
-from .private_state import private_directory, read_json, write_json
+from alerts.being import Being, control
+from alerts.private import private_directory, read_json, write_json
 
 
 def menu_selection(config):
@@ -44,6 +45,26 @@ def sessions_selection(config):
     return {'type': 'web_app', 'text': 'Sessions', 'web_app': {'url': url}}
 
 
+def split_menu(provider, method, payload):
+    """The same for a bot that the Gateway has: it takes these of the menu alone, for its own person."""
+    split = provider.telegram_split
+    provider.assert_binding()
+    if method == 'getMe':
+        request = {'operation': 'status'}
+    else:
+        if payload['chat_id'] != provider.human:
+            raise ValueError('another person')
+        request = {'credential_fingerprint': split['credential_fingerprint'],
+                   **{'getChatMenuButton': {'operation': 'menu_read'},
+                      'setChatMenuButton': {'operation': 'menu_write', 'menu': payload.get('menu_button')}}[method]}
+    result = control(provider.receiver['session_control']['socket_path'], envelope={'sessions_telegram': request})
+    if method != 'getMe':
+        return result
+    if result.get('credential_fingerprint') != split['credential_fingerprint']:
+        raise ValueError('another bot')
+    return {'ok': True, 'result': result}
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--config', required=True)
@@ -68,13 +89,9 @@ def main():
         raise SystemExit('Web-only application has no Telegram menu')
     receiver_bytes = Path(config['receiver_config']).read_bytes()
     receiver = tomllib.loads(receiver_bytes.decode())
-    sender = None
     provider = None
     if config.get('telegram_split_binding') is not None:
-        from .alerts import Sender
-        from .provider import Provider
-        provider = Provider(config)
-        sender = Sender(provider, config)
+        provider = Being(config)
     else:
         telegram = Telegram(receiver['telegram'])  # Embedded compatibility path.
     human = receiver['session_control']['human_id']
@@ -85,8 +102,8 @@ def main():
 
     def api(method, payload):
         try:
-            if sender is not None:
-                result = sender.call(method, payload)
+            if provider is not None:
+                result = split_menu(provider, method, payload)
             else:
                 request = urllib.request.Request(f'{telegram.base}/bot{telegram.token}/{method}',
                             data=json.dumps(payload).encode(), headers={'Content-Type':'application/json'})

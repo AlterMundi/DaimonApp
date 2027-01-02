@@ -25,7 +25,7 @@ from .native_foreground import ForegroundBridge, ForegroundUnavailable
 from .native_context import NativeContext, ResumePending
 from .native_caption import CaptionAudio
 from .native_caption_recovery import CaptionRecovery
-from .private_state import private_directory
+from alerts.private import private_directory
 from .provider import Provider, ProviderUnavailable
 from .turn_detection import Detector, DetectionUnavailable
 

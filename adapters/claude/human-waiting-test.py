@@ -855,7 +855,7 @@ class Guard(unittest.TestCase):
         self.assertEqual(sorted((v["incident_id"].split("-")[2], v["revision"], v["processing_state"]) for v in sent),
                          [("review", 4, "resolved"), ("stop", 2, "resolved")])
         sys.path.insert(0, str(HERE.parents[1]))
-        from dashboard.alerts_contract import validate
+        from alerts.contract import validate
         for value in review + stops + sent:
             validate(value, "IncidentInput")
 

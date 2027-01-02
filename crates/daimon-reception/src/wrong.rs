@@ -2,7 +2,9 @@
 //!
 //! Nothing is decided here. Who watches the alerts of this being chooses what
 //! concerns the person and writes it, with until when it holds. What is old, or
-//! cannot be read, is not known: it is never said that all is well.
+//! cannot be read, is not known: it is never said that all is well. Neither is
+//! what another receiver wrote, of another scope or person: whose it is, is the
+//! name of its file, `person-RECEIVING.json`, and is said in it too.
 
 use std::collections::BTreeMap;
 use std::io::Read as _;
@@ -19,6 +21,8 @@ const MAX: u64 = 1024 * 1024;
 /// What was written for the person.
 #[derive(Debug, Deserialize)]
 struct Written {
+    /// Whose it is.
+    receiving: String,
     /// When it was looked at, and until when it holds, in seconds since 1970.
     /// None: that look did not say how things are.
     observed_at: Option<f64>,
@@ -48,9 +52,12 @@ fn read(path: &Path) -> Result<Option<Written>, String> {
     };
     let mut text = String::new();
     (file.take(MAX).read_to_string(&mut text)).map_err(|e| e.to_string())?;
-    serde_json::from_str(&text)
-        .map(Some)
-        .map_err(|e| e.to_string())
+    let written: Written = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let name = path.file_stem().and_then(|name| name.to_str());
+    if name.and_then(|name| name.strip_prefix("person-")) != Some(written.receiving.as_str()) {
+        return Err("it is of another receiver".into());
+    }
+    Ok(Some(written))
 }
 
 fn told(written: Option<Written>, language: Option<&str>, now: f64) -> Alerts {

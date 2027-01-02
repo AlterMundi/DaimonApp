@@ -9,9 +9,9 @@ import sqlite3
 import stat
 import tomllib
 
-from .private_state import read_json, write_json
+from alerts.being import SPLIT_SCHEMA, receiving_authority, verified_binding
+from alerts.private import read_json, write_json
 
-SCHEMA = 'daimon.sessions-telegram-split/v1'
 
 
 def digest(raw):
@@ -30,46 +30,12 @@ def private_toml(path):
     return raw, tomllib.loads(raw.decode())
 
 
-def verified_binding(record, provider):
-    from .provider import receiving_authority
-
-    if not isinstance(record, dict) or set(record) != {
-        'schema', 'bot_id', 'bot_username', 'human', 'credential_fingerprint',
-        'telegram_endpoint', 'gateway_authority_sha256', 'legacy_authority',
-        'legacy_receiver_sha256', 'legacy_alerts_binding', 'alerts_projection',
-        'traffic_config_sha256',
-    } or record['schema'] != SCHEMA:
-        raise ValueError('Invalid Sessions Telegram split binding')
-    for key in ('credential_fingerprint', 'gateway_authority_sha256', 'legacy_receiver_sha256'):
-        if not isinstance(record[key], str) or re.fullmatch(r'[0-9a-f]{64}', record[key]) is None:
-            raise ValueError('Invalid Sessions Telegram binding digest')
-    for key in ('legacy_alerts_binding', 'alerts_projection', 'traffic_config_sha256'):
-        if record[key] is not None and (
-                not isinstance(record[key], str) or re.fullmatch(r'[0-9a-f]{64}', record[key]) is None):
-            raise ValueError('Invalid Sessions Telegram binding digest')
-    gateway = provider.receiver.get('telegram', {})
-    legacy = json.loads(bytes.fromhex(record['legacy_authority']))
-    previously_selected = legacy.pop('telegram')
-    current = json.loads(provider.selected_binding)
-    current.pop('telegram')
-    current_legacy = json.loads(receiving_authority(provider.receiver, legacy_native_helpers=True))
-    current_legacy.pop('telegram')
-    if (legacy not in (current, current_legacy) or provider.human != record['human'] or provider.config['bot_id'] != record['bot_id']
-            or provider.config.get('bot_username') != record['bot_username']
-            or gateway.get('enabled', True) is not True or gateway.get('external_polling') is not True
-            or gateway.get('external_bot_id') not in (None, record['bot_id'])
-            or any(gateway.get(key) for key in ('bot_token', 'bot_token_file', 'bot_token_env'))
-            or previously_selected.get('bot_token') is not None
-            or digest(provider.selected_binding) != record['gateway_authority_sha256']):
-        raise ValueError('Sessions Telegram split authority changed')
-    return record
-
-
 def prepare(config, gateway_path, adapter_path, output, *, legacy_native_helpers=False):
     """Verify the two profiles and retained bindings without dispatching Telegram."""
     from scripts.bot_traffic import private_token as meter_fingerprint
-    from .alerts import Client, delivery_binding, private_token
-    from .provider import Provider, receiving_authority
+    from alerts.client import Client, private_token
+    from alerts.receiver import delivery_binding
+    from .provider import Provider
 
     old_bytes, old = private_toml(config['receiver_config'])
     _, gateway = private_toml(gateway_path)
@@ -118,7 +84,7 @@ def prepare(config, gateway_path, adapter_path, output, *, legacy_native_helpers
             raise ValueError('Traffic meter does not match the retained bot')
         traffic_digest = digest(meter_bytes)
     record = {
-        'schema': SCHEMA,
+        'schema': SPLIT_SCHEMA,
         'bot_id': config['bot_id'],
         'bot_username': config.get('bot_username'),
         'human': provider.human,

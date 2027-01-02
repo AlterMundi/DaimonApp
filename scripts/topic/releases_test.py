@@ -21,6 +21,7 @@ import urllib.error
 from unittest import mock
 
 import app_fake
+import bot_message
 import releases
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -409,7 +410,7 @@ class Answers(unittest.TestCase):
         self.posts = mock.MagicMock()
         for of, name, value in ((releases, 'RELEASES', self.root), (releases, 'RETIRED', self.root / 'retired'), (releases, 'STATE', self.root),
                                 (releases, 'UNITS', self.root / 'units'), (releases, 'topics', lambda: [('t60', self.at)]), (releases, 'entry', self.entry), (start, 'relay_runs', lambda *_: True), (start, 'say', mock.Mock()),
-                                (start.time, 'sleep', mock.Mock()), (releases.urllib.request, 'urlopen', self.posts), (serves, 'whole', lambda _: None)):
+                                (start.time, 'sleep', mock.Mock()), (bot_message.urllib.request, 'urlopen', self.posts), (serves, 'whole', lambda _: None)):
             patch = mock.patch.object(of, name, value)
             patch.start()
             self.addCleanup(patch.stop)

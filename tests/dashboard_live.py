@@ -8,7 +8,6 @@ import tempfile
 import unittest
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from dashboard.live import changes
-from dashboard.alerts import Receiver
 
 class Live(unittest.IsolatedAsyncioTestCase):
     async def test_cancel_during_source_wakeup_releases_watch_and_subscription(self):
@@ -108,37 +107,19 @@ class Live(unittest.IsolatedAsyncioTestCase):
             now,newest=look();self.assertNotEqual(now[0],before[0]);self.assertEqual(newest,9)
             db.unlink();self.assertRaises(OSError,look);self.assertIsNone(look.db)
 
-    async def test_existing_alert_tick_invalidates_only_subscribed_views(self):
-        class Provider:
-            human=100
-            binding_bytes=b'fixture'
-            def assert_binding(self): pass
-            def authorized(self,human): return human==100
-        class Client:
-            base='https://fixture.invalid'
-            fingerprint='fixture'
-            calls=0
-            def assert_binding(self): pass
-            def call(self,*args): self.calls+=1;return {'observers':[]}
-            def collection(self,*args,**kwargs): self.calls+=1;return [],False
-        class Sender:
-            token='fixture'
-            def assert_binding(self): pass
+    async def test_another_look_at_the_alerts_is_told_as_such_also_the_first_one(self):
+        from alerts.private import write_json
         with tempfile.TemporaryDirectory() as directory:
-            root=Path(directory);root.chmod(0o700)
-            client=Client()
-            receiver=Receiver({'state_dir':str(root),'bot_id':123,'alerts':{
-                'receiving_scope':'human','adapter_id':'telegram','deliver':False}},Provider(),client,Sender())
-            source=changes([root/'conversation.db'],heartbeat=.3,subscriptions={'alerts':receiver.subscribe})
+            root=Path(directory);db=root/'conversation.db';db.touch()
+            watched=root/'alerts/view.json';watched.parent.mkdir(mode=0o700)
+            source=changes([db],heartbeat=.3,watched={'alerts':watched})
             self.assertEqual(await anext(source),{'conversation','alerts'})
-            self.assertEqual(len(receiver.listeners),1)
-            self.assertEqual(client.calls,0,'Subscribing cannot start source observation or model work')
-            await asyncio.to_thread(receiver.tick)
-            self.assertEqual(await asyncio.wait_for(anext(source),1),{'alerts'})
-            self.assertEqual(receiver.snapshot()['state'],'available')
+            for state in ('unavailable','available'):
+                write_json(watched,{'state':state})
+                self.assertEqual(await asyncio.wait_for(anext(source),1),{'alerts'})
+            (watched.parent/'person.json').write_text('{}')
+            self.assertEqual(await asyncio.wait_for(anext(source),1),set())
+            db.write_text('more');self.assertEqual(await asyncio.wait_for(anext(source),1),{'conversation'})
             await source.aclose()
-            self.assertEqual(len(receiver.listeners),0,'A disconnected browser must release its receiving subscription')
-            await asyncio.to_thread(receiver.tick)
-            receiver.close()
 
 if __name__=='__main__':unittest.main()

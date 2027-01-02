@@ -502,9 +502,9 @@ def propagate(registry_text, registry, bodies, fleet_pins, stamp, dry_run=False,
 def alerts_publisher(config_path, release):
     """The existing daimon-alerts producer binding, as the fleet pass uses it."""
     sys.path.insert(0, str(release))
-    from dashboard.alerts import Client, identifier
-    from dashboard.alerts_contract import validate as validate_incident
-    from dashboard.private_state import read_json as private_json
+    from alerts.client import Client, identifier
+    from alerts.contract import validate as validate_incident
+    from alerts.private import read_json as private_json
     config = private_json(Path(config_path).expanduser())
 
     def publish(value):

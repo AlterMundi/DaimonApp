@@ -16,7 +16,7 @@ import stat
 import time
 import uuid
 
-from .private_state import private_directory, read_json, write_json
+from alerts.private import private_directory, read_json, write_json
 from .codex_voice import result_source_refs
 from scripts.speech_render import lock, RenderError
 

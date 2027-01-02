@@ -591,7 +591,7 @@ client settings plus `producer_id`, `receiving_scope` and
 **Audience.** No tier is `critical` and `rate_limited` is not a human-action
 code, so the Alerts receiver hands these incidents to the daimon, never to
 the human. They appear in the receiving body's daimon report
-(`daimon-report.json`). Set `receiving_scope` to the scope of the body that
+(`daimon-report-SELECTION.json`, see [alerts](alerts.md)). Set `receiving_scope` to the scope of the body that
 runs the session.
 
 The report reaches the being's attention through Gateway's heartbeat
@@ -604,7 +604,7 @@ incident is not implemented; it needs a Gateway change.
 Alerts receiver attaches a `session_brief` to its daimon report for breaker
 incidents about its own sessions. It is configured with
 `[alerts.session_briefs]` `body` and `configuration_directories`, and
-read from the body's own Claude transcripts (`dashboard/session_brief.py`).
+read from the body's own Claude transcripts (`alerts/brief.py`).
 The brief holds:
 
 - the last three assistant replies (trimmed);

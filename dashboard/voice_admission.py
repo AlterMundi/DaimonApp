@@ -12,7 +12,7 @@ import stat
 import threading
 from typing import NamedTuple
 
-from .private_state import private_directory
+from alerts.private import private_directory
 
 HEADER = 'X-DaimonApp-Voice-Admission'
 COVERAGE_HEADER = 'X-DaimonApp-Voice-Admission-Coverage'

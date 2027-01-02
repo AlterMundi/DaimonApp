@@ -21,7 +21,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from dashboard.alerts_contract import validate  # noqa: E402
+from alerts.contract import validate  # noqa: E402
 
 BOUND = {'producer_id': 'gateway-fixture', 'receiving_scope': 'fictional-human', 'resource_ref': 'fictional-gateway'}
 

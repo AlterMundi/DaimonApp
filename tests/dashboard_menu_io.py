@@ -1,13 +1,14 @@
-"""Per-human menu projection, bounded writes and preserved external selection."""
+"""What of the alerts concerns the person, in one sign and a number."""
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from dashboard.menu_attention import MenuAttention, MenuUnavailable, attention, attention_projection
-from dashboard.private_state import read_json
+from dashboard.menu_attention import attention, attention_projection
+from alerts.private import read_json
 
 
 def view(severity=None):
@@ -25,6 +26,39 @@ class MenuTests(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit,'no Telegram menu'):main()
                 telegram.assert_not_called()
 
+    def test_the_menu_of_a_bot_that_the_gateway_has_is_read_written_and_put_back(self):
+        from dashboard import operator
+        menus, asked, prints = [{'type': 'commands'}], [], 'f' * 64
+        def control(path, envelope):
+            request = envelope['sessions_telegram']
+            asked.append((path, request['operation']))
+            if request == {'operation': 'status'}:
+                return {'id': 123, 'username': 'TestBot', 'has_main_web_app': False, 'credential_fingerprint': prints}
+            self.assertEqual(request['credential_fingerprint'], prints)
+            if request['operation'] == 'menu_write':
+                menus.append(request['menu'])
+            return {'ok': True, 'result': menus[-1]}
+        with tempfile.TemporaryDirectory() as tmp:
+            receiver, config = Path(tmp) / 'receiver.toml', Path(tmp) / 'web.toml'
+            receiver.write_text('[session_control]\nhuman_id=100\nsocket_path="/fictional/control.sock"\n')
+            config.write_text(f'origin="https://example.test"\nbot_id=123\nbot_username="TestBot"\nstate_dir="{tmp}/state"\n'
+                              f'receiver_config="{receiver}"\ntelegram_split_binding="/fictional/split.json"\n')
+            provider = SimpleNamespace(human=100, assert_binding=lambda: None, telegram_split={'credential_fingerprint': prints, 'legacy_receiver_sha256': 'a' * 64},
+                            receiver={'session_control': {'socket_path': '/fictional/control.sock'}})
+            def run(operation):
+                with patch.object(sys, 'argv', ['operator', '--config', str(config), operation]), patch.object(operator, 'Being', return_value=provider), \
+                        patch.object(operator, 'control', control):
+                    operator.main()
+            run('inspect-menu')
+            self.assertEqual(len(menus), 1)
+            run('publish-menu')
+            self.assertEqual(menus[-1]['type'], 'web_app')
+            run('restore-menu')
+            self.assertEqual(menus[-1], {'type': 'commands'})
+            self.assertEqual({path for path, _ in asked}, {'/fictional/control.sock'})
+            prints = 'e' * 64
+            with self.assertRaisesRegex(SystemExit, 'unconfirmed'): run('inspect-menu')
+
     def test_severity_ack_history_and_unknown(self):
         self.assertEqual(attention(view()), 'clear')
         self.assertEqual(attention(view('critical')), 'error')
@@ -34,96 +68,13 @@ class MenuTests(unittest.TestCase):
         self.assertEqual(attention(v), 'clear')
         self.assertEqual(attention_projection(v)['count'], 0)
         self.assertEqual(attention(dict(view(), state='unavailable')), 'unknown')
+        for state in ('stale', 'unavailable'):
+            self.assertEqual([attention_projection(dict(view('critical'), state=state))[key] for key in ('level', 'count')], ['unknown', 0])
         self.assertEqual(attention(dict(view(), truncated=True)), 'unknown')
         # What is known to be wrong is said, however the observer is; only without any is it not known.
         for state in ('degraded', 'unobserved'):
             self.assertEqual(attention(dict(view('warning'), observer_state=state)), 'warning')
             self.assertEqual(attention(dict(view(), observer_state=state)), 'unknown')
-
-    def test_menu_target_preservation_throttle_rollback_and_external_change(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            provider = Mock(human=100); provider.authorized.return_value = True
-            sender = Mock(spec=['call', 'verify', 'assert_binding'])
-            current = {'type':'web_app','text':'Apps','web_app':{'url':'https://example.test/apps/'}}
-            original = dict(current)
-            calls = []
-            def call(method, data):
-                nonlocal current
-                calls.append((method, data))
-                if method == 'getChatMenuButton': return {'ok':True, 'result':current}
-                current = data['menu_button']; return {'ok':True, 'result':True}
-            sender.call.side_effect = call
-            path = Path(tmp)/'menu.json'
-            menu = MenuAttention(sender, provider, path, 'fictional-binding')
-            self.assertEqual(menu.tick(view('critical')), 'observed')
-            self.assertEqual(current['text'], '🔴 Apps')
-            self.assertEqual(current['web_app'], original['web_app'])
-            self.assertTrue(all(data['chat_id'] == 100 for _,data in calls))
-            self.assertEqual(read_json(path)['original'], original)
-            count = len(calls)
-            self.assertEqual(menu.tick(view('warning')), 'deferred')
-            self.assertEqual(len(calls), count)
-            menu.next_check = 0; menu.tick(view())
-            self.assertEqual(current, original)
-            current = {**original, 'web_app':{'url':'https://example.test/different/'}}
-            menu.next_check = 0
-            with self.assertRaises(MenuUnavailable): menu.tick(view('critical'))
-            self.assertEqual(current['web_app']['url'], 'https://example.test/different/')
-            provider.authorized.return_value = False
-            menu.next_check = 0
-            with self.assertRaises(MenuUnavailable): menu.tick(view('critical'))
-
-    def test_explicit_observed_launcher_migration_preserves_attention_and_binding(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            provider=Mock(human=100);provider.authorized.return_value=True
-            sender=Mock(spec=['call','verify','assert_binding'])
-            current={'type':'web_app','text':'Apps','web_app':{'url':'https://example.test/old/'}}
-            def call(method,data):
-                nonlocal current
-                if method=='getChatMenuButton':return {'ok':True,'result':current}
-                current=data['menu_button'];return {'ok':True,'result':True}
-            sender.call.side_effect=call
-            path=Path(tmp)/'menu.json'
-            MenuAttention(sender,provider,path,'binding').tick(view())
-            selected={**current,'web_app':{'url':'https://pair.example.test/apps/'}}
-            # Merely configuring another URL cannot authorize an external menu.
-            current={**current,'web_app':{'url':'https://unrelated.example/apps/'}}
-            replacement=MenuAttention(sender,provider,path,'binding',selected=selected)
-            with self.assertRaises(MenuUnavailable):replacement.tick(view('warning'))
-            current=selected  # Supported operator has observed this exact selection.
-            replacement.next_check=0
-            self.assertEqual(replacement.tick(view('warning')),'observed')
-            self.assertEqual(current['text'],'🟠 Apps')
-            self.assertEqual(current['web_app'],selected['web_app'])
-            self.assertEqual(read_json(path)['binding'],'binding')
-            self.assertEqual(read_json(path)['original'],selected)
-
-    def test_ambiguous_setter_reconciles_without_extra_write(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            provider = Mock(human=100); provider.authorized.return_value = True
-            sender = Mock(spec=['call', 'verify', 'assert_binding'])
-            current = {'type':'web_app','text':'Apps','web_app':{'url':'https://example.test/apps/'}}
-            writes = []
-            def call(method, data):
-                nonlocal current
-                if method == 'getChatMenuButton': return {'ok':True, 'result':current}
-                current = data['menu_button']; writes.append(current)
-                return None  # Accepted setter with lost reply.
-            sender.call.side_effect = call
-            menu = MenuAttention(sender, provider, Path(tmp)/'menu.json', 'fictional')
-            with self.assertRaises(MenuUnavailable): menu.tick(view('critical'))
-            menu.next_check = 0
-            self.assertEqual(menu.tick(view('critical')), 'observed')
-            self.assertEqual(len(writes), 1)
-            menu.next_check = 0
-            # A lost setter can be reconciled even if attention changes before retry.
-            with self.assertRaises(MenuUnavailable): menu.tick(view('warning'))
-            menu.next_check = 0
-            with self.assertRaises(MenuUnavailable): menu.tick(view())
-            self.assertEqual(current['text'], 'Apps')
-            menu.next_check = 0
-            self.assertEqual(menu.tick(view()), 'observed')
-            self.assertEqual(len(writes), 3)
 
 
 if __name__ == '__main__': unittest.main()

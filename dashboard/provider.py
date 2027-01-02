@@ -20,34 +20,10 @@ import tomllib
 from scripts.activity_indicator import Native, Rollout, linked_child, readonly, timestamp, read_topic_inventory, topic_activity_inventory, pending_requests, goal_recovery_state, read_owner_json, inventory_source, read_core_states
 from scripts.speech_render import RenderError, lock, opens_block, sync_directory
 from .media_retention import RetentionUnavailable
-from .private_state import read_json
-
-
-class ProviderUnavailable(Exception):
-    pass
-
-
-class OwnerControlUnavailable(ProviderUnavailable):
-    """The owner control socket could not be reached or did not finish replying."""
-
-
-class OwnerControlNotSubmitted(OwnerControlUnavailable):
-    """The owner socket was unavailable before any request bytes were written."""
-
-
-class OwnerControlReplyUnavailable(OwnerControlUnavailable):
-    """The owner socket closed before returning a complete acknowledgement."""
-
-
-class OwnerControlRefused(ProviderUnavailable):
-    """The owner answered with an explicit refusal (ok: false) and its reason."""
-    def __init__(self, reason):
-        super().__init__('Receiving operation was not confirmed; inspect its status')
-        self.reason = reason
-
-
-class OwnerControlIdentityMismatch(ProviderUnavailable):
-    """The owner control socket or reply does not match the configured receiving identity."""
+from alerts.being import (Being, OwnerControlIdentityMismatch, OwnerControlNotSubmitted, OwnerControlRefused,
+                         OwnerControlReplyUnavailable, OwnerControlUnavailable, ProviderUnavailable, control,
+                         receiving_authority)
+from alerts.private import read_json
 
 
 class SubmissionRefused(ProviderUnavailable):
@@ -79,82 +55,6 @@ def background_work(value):
         selected.append({'kind':item['kind'],'description':description,
                          'started_at':started if type(started) in (int,float) and math.isfinite(started) else None})
     return {'count':max(value['count'],len(selected)),'items':selected}
-
-
-def receiving_authority(receiver, *, legacy_native_helpers=False):
-    """Only dependencies that select this dashboard's actor/data/control scope."""
-    telegram = receiver.get('telegram', {})
-    interaction = receiver.get('interaction')
-    if legacy_native_helpers and isinstance(interaction, dict):
-        # Some installed Sessions profiles excluded native-only helper selectors.
-        interaction = {key: value for key, value in interaction.items()
-                       if key not in ('private_projection', 'alerts_repair')}
-    if isinstance(interaction, dict) and isinstance(interaction.get('matrix_transport'), dict):
-        # Resource/tool ceilings constrain native work, not dashboard identity.
-        # Keep all actor, route, credential and funding selectors in the binding.
-        transport = {key: value for key, value in interaction['matrix_transport'].items()
-                     if key != 'native_host_restrictions'
-                     and not (legacy_native_helpers and key == 'native_attention_host_restrictions')}
-        interaction = {**interaction, 'matrix_transport': transport}
-    return json.dumps({
-        'db_path': receiver.get('db_path'),
-        'session_control': receiver.get('session_control'),
-        'interaction': interaction,
-        'voice': receiver.get('voice'),
-        # Disabled transport is part of a web-only receiver's authority. Keep
-        # legacy enabled/omitted bindings byte-identical while fencing any
-        # post-start change away from explicitly disabled Telegram.
-        'telegram': {**{key: telegram.get(key) for key in
-                       ('api_base', 'bot_token', 'bot_token_file')},
-                     **({'enabled': False} if telegram.get('enabled') is False else {}),
-                     **({'external_polling': True, 'external_bot_id': telegram.get('external_bot_id')}
-                        if telegram.get('external_polling') is True else {})},
-        'native_binary': receiver.get('codex', {}).get('binary', 'codex'),
-    }, sort_keys=True, separators=(',', ':')).encode()
-
-
-def control(path, nonce=None, command=None, *, envelope=None, extra=None, timeout=12):
-    """One bounded connect-only request; a lost acknowledgement is not retried.
-
-    The command is always explicit, never a default. A Stop of everything is none:
-    only the person orders it, with their own `/stop all`.
-    """
-    if envelope is None and not (isinstance(command, str) and command.strip()):
-        raise ValueError('Control command required')
-    if envelope is None and command.strip() in ('all', 'stop all'):
-        raise ValueError('Everything is stopped only by /stop all, as a message of the person. Nothing was sent.')
-    with socket.socket(socket.AF_UNIX) as stream:
-        stream.settimeout(timeout)
-        try:
-            meta = Path(path).lstat()
-            parent = Path(path).parent.lstat()
-            if (not stat.S_ISSOCK(meta.st_mode) or meta.st_uid != os.getuid()
-                    or meta.st_mode & 0o077 or not stat.S_ISDIR(parent.st_mode)
-                    or parent.st_uid != os.getuid() or parent.st_mode & 0o077):
-                raise ProviderUnavailable('Receiving control socket unavailable')
-            stream.connect(str(path))
-            _, uid, _ = struct.unpack('3i', stream.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-            if uid != os.getuid():
-                raise OwnerControlIdentityMismatch('Receiving control owner mismatch')
-        except (OSError, ProviderUnavailable) as error:
-            if envelope is not None:
-                raise OwnerControlNotSubmitted('Receiving operation was not submitted') from error
-            raise
-        request = envelope if envelope is not None else {'command': command, 'nonce': nonce, **(extra or {})}
-        stream.sendall(json.dumps(request).encode() + b'\n')
-        data = bytearray()
-        while b'\n' not in data:
-            block = stream.recv(min(4096, 262145 - len(data)))
-            if not block:
-                raise OwnerControlReplyUnavailable('Receiving operation acknowledgement unavailable')
-            if len(data) + len(block) > 262144:
-                raise ProviderUnavailable('Receiving operation acknowledgement unavailable')
-            data.extend(block)
-        reply = json.loads(data)
-        if reply.get('ok') is not True:
-            reason = reply.get('error')
-            raise OwnerControlRefused(reason[:400] if isinstance(reason, str) else None)
-        return reply['result']
 
 
 class Host:
@@ -249,26 +149,11 @@ class StreamLook:
             db.close()
 
 
-class Provider:
+class Provider(Being):
     def __init__(self, config):
-        self.config = config
+        super().__init__(config)
         from .media_retention import MediaRetention
         self.media_retention = MediaRetention(config["media_retention"]) if config.get("media_retention") else None
-        self.receiver_path = Path(config['receiver_config'])
-        self.receiver_bytes = self.receiver_path.read_bytes()
-        self.receiver = tomllib.loads(self.receiver_bytes.decode())
-        self.selected_binding = receiving_authority(self.receiver)
-        self.binding_bytes = self.selected_binding
-        # Exact receiver bytes last verified against this selected binding.
-        self.verified_receiver = (self.receiver_bytes, self.selected_binding)
-        self.human = int(self.receiver['session_control']['human_id'])
-        self.telegram_split_path = None
-        self.telegram_split = None
-        if config.get('telegram_split_binding') is not None:
-            self.telegram_split_path = Path(config['telegram_split_binding'])
-            from .telegram_split import verified_binding
-            self.telegram_split = verified_binding(read_json(self.telegram_split_path), self)
-            self.binding_bytes = bytes.fromhex(self.telegram_split['legacy_authority'])
         self.native_home = Path(config.get('native_home', Path.home() / '.codex'))
         self.native = None
         self.lock = threading.Lock()
@@ -276,22 +161,6 @@ class Provider:
         self.readers = {}
         self.host = Host(config.get('storage', {'Host': '/'}))
 
-    def assert_binding(self):
-        # Every request and receiver tick checks the binding several times; a
-        # large receiver profile (an expression pack) costs ~20 ms of pure-Python
-        # TOML parsing per check. Re-read the bytes every time but parse them
-        # only when they differ from the bytes that last matched the binding.
-        try:
-            raw = self.receiver_path.read_bytes()
-            current = (self.selected_binding if (raw, self.selected_binding) == self.verified_receiver
-                       else receiving_authority(tomllib.loads(raw.decode())))
-            if self.telegram_split_path is not None and read_json(self.telegram_split_path) != self.telegram_split:
-                raise ValueError('Sessions Telegram binding changed')
-        except (OSError, ValueError):
-            raise ProviderUnavailable('Receiving configuration unavailable') from None
-        if current != self.selected_binding:
-            raise ProviderUnavailable('Receiving grant changed; operator must requalify the dashboard')
-        self.verified_receiver = (raw, current)
 
     def close(self):
         if self.native:
@@ -1936,7 +1805,6 @@ class Provider:
                 or command[2]!='--binding' or completed!=command+['--completed-only']):
             raise ProviderUnavailable('Recovery requires a completed-only result reader')
         if profile in ('openai-live','previous-live'):
-            from .private_state import read_json
             binding=read_json(Path(command[3]))
             if (not isinstance(binding,dict) or binding.get('provider')!='live-result'
                     or any(k in binding for k in ('key_file','helper','route_binding','model'))):

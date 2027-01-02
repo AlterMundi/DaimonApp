@@ -169,7 +169,7 @@ class History(unittest.TestCase):
         self.assertEqual(original.read_bytes(),before)
 
     def test_memory_catalog_accepts_reconciled_legacy_record_without_sequence(self):
-        from dashboard.private_state import write_json
+        from alerts.private import write_json
         record=self.history.read(self.visit,100,'a'*64);record.pop('sequence')
         write_json(self.history.root/(self.visit+'.json'),record)
         self.history.reconcile(100,self.frozen,{self.session:{'items':[

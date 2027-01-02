@@ -43,7 +43,7 @@ activity_receipts = "/private/receiving/activity/messages.json" # optional routi
 [sources]
 bridge = "receiving-telegram.service"
 activity = "receiving-telegram-activity.service"
-alerts_dashboard = "receiving-dashboard.service"
+alerts_dashboard = "receiving-dashboard.service" # the unit that watches the alerts, once it is out of the web
 ```
 
 Producer attribution uses Linux loopback socket ownership and explicit service

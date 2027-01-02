@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import zlib
 
-from .private_state import private_directory
+from alerts.private import private_directory
 from scripts.speech_render import sync_directory
 
 MAX_BYTES = 2*1024*1024

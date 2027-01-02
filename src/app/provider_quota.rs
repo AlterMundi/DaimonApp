@@ -9,7 +9,7 @@
 use super::*;
 use crate::execution::Harness;
 
-const LEXICON: &str = include_str!("../../dashboard/alert_lexicon.json");
+const LEXICON: &str = include_str!("../../alerts/lexicon.json");
 
 /// How long a Codex usage limit is assumed to last when Codex names no reset.
 pub(super) const UNKNOWN_RESET_SECONDS: i64 = 3600;

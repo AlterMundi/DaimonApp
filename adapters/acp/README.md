@@ -283,7 +283,7 @@ apart, then hourly, at most 24 times within a day, and then admits one
 attributed `quota_recovery` turn in the same native session that quotes the
 refused original as history. A newer human original supersedes it. Uncertain
 results are never replayed. The human receives the provider quota notice from
-`dashboard/alert_lexicon.json` (`provider_quota_wait`, with `Antigravity` as
+`alerts/lexicon.json` (`provider_quota_wait`, with `Antigravity` as
 the provider). It promises the automatic continuation only for a bound refusal
 in a selected topic; otherwise it asks the human to write again once
 Antigravity is available.
