@@ -167,14 +167,14 @@ pub(crate) fn pass(
 
 /// Executor: whoever commissioned something to a conversation that its person
 /// stopped is told, once for each, as of one that does not open. It stays, and
-/// is done after their `/resume`.
+/// is done after their `/resume`; a change of its goal is refused instead.
 fn tell_stopped(handle: &HostHandle, config: &Config, flag: &Flag) {
     let home = ConversationId::new(&config.conversation.id);
     if call(handle, move |core, _| core.stopped(&home)) != Some(true) {
         return;
     }
     let me = ConversationKey::new(&config.conversation.id);
-    if let Some(Err(e)) = flag.with(|s| s.tell_asked(&me, "stopped", true, STOPPED, now())) {
+    if let Some(Err(e)) = flag.with(|s| s.tell_stopped(&me, STOPPED, now())) {
         eprintln!(
             "daimon-entry: who asked something of this stopped conversation is not told yet: {e}"
         );
