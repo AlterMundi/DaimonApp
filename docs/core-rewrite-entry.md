@@ -299,7 +299,9 @@ the profile it selects there by default):
 over two minutes are not sent. The command gets the file's path last and answers
 `{"text": ...}`. Both commands end with the entry, however it ends, with all they
 started in their process group. It runs once: a failure, an entry that stopped meanwhile, or a
-receipt (`DIR/media`) that cannot be read, is told and not asked again. The person sees "Automatic voice transcript", the
+receipt (`DIR/media`) that cannot be read, is told and not asked again. Only a command that
+could not begin, and called no provider for sure, is
+[tried again by itself](interaction-voice.md#a-command-that-cannot-begin). The person sees "Automatic voice transcript", the
 conversation gets the words (`voice_transcript`), and the sound itself too only
 where the harness declares it, which is Claude. A clip over two minutes goes to
 Claude as a file (#1538); elsewhere it is told as not read. Without `voice` every

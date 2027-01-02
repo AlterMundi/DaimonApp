@@ -117,7 +117,9 @@ mode a verified completed text (result, mirror, late streaming receipt) is looke
 for before an unknown outcome is reported or called again, and the record of that
 outcome is kept. An unknown outcome is called once
 more only under `DAIMON_VOICE_NEW_ATTEMPT=1`, set by the Gateway for a new
-transcription the person asked for; a failed run answers a fixed `cause`. Cleanup interrupted after the
+transcription the person asked for; a failed run answers a fixed `cause` and
+`provider_called`, which is `false` only when neither this run nor an earlier or
+parallel one it knows of may have called. Cleanup interrupted after the
 completed receipt can finish on the same lookup. Changed bytes, unsafe paths and
 unconfirmed operations cannot become disposable audio or automatic provider
 retries. The adapter does not recursively clear the generic transcription cache
@@ -220,6 +222,38 @@ No failure starts ASR, resends an original or retries native work. Historical
 failures without this observation stay unexplained. Telegram normalization and
 forwarded-speaker provenance in #817 remain separate unfinished work; this change
 does not retroactively diagnose the reported phone or forwarded-audio failures.
+
+## A command that cannot begin
+
+`not_started` is the class of a command that lacks what it needs on its host: a
+module, a program or a binding it can read. The adapter answers it as `cause`; a
+program that cannot be started, and a command that ends with an error and no output
+at all, are the same class. So a transcription command that began must answer in
+JSON also when it fails.
+
+Only when no provider was called for sure (`"provider_called": false`, or no program to
+start) is it tried again by itself: three more times, after 3, 10 and 30 seconds.
+Any other failure is as before, and only the person asks for it again. What is
+waiting when the process stops is not taken up again by itself. The log has each
+try; the stored cause, the person's client and the daimon have the last one.
+
+Every later clip fails the same way, so the Gateway and the entries of the core that
+share its flag store say there that the command is broken, and one of them raises one
+alert (`voice_transcription`) for all: the first that looks, of the Gateway, where it
+has a service of alerts, and the entry of the general conversation. It ends when a
+clip is written down. Beings on one host each have their own.
+
+## Checking an installation
+
+```sh
+python3 scripts/voice_check.py CONFIG   # an entry's JSON or a Gateway's TOML
+```
+
+An installer runs this, as the user and with the `PATH` of the service, before it
+calls a voice installation good. It refuses a transcription binding without
+`languages` (`["es"]`: without it a real voice note came back with no words), and
+then has the configured command write down a clip it generates with FFmpeg's `flite`.
+That is one real call of the provider. It exits 0 only if words came back.
 
 ## Ordinary Avatar feedback
 
