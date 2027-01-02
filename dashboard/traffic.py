@@ -19,14 +19,15 @@ class Traffic:
         self.meter_path = Path(config['state_dir']) / 'traffic/view.json'
 
     def metered(self):
-        """What the meter found at its last look; one that does not look any more found nothing."""
+        """What the meter found at its last look. Of one that does not look any more nothing is known: that is not that
+        nothing stops a sending."""
         try:
             value = read_json(self.meter_path)
             if value['observed_at'] is not None and time.time() - value['observed_at'] <= self.holds:
                 return value
         except (OSError, ValueError, KeyError, TypeError):
             pass
-        return {'alerts_state': 'unavailable'}
+        return {'cooldown': {'state': 'unknown', 'methods': []}, 'alerts_state': 'unavailable'}
 
     def snapshot(self):
         try:

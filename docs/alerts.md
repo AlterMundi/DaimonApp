@@ -53,6 +53,7 @@ A Questbook card is a task of its person and has no clock: how the cards are is 
 `alerts/daimon-alerts-receiver.service` starts it from `RELEASES/current` of the core,
 whose package carries it (`scripts/topic/release-files.txt`). It needs Python alone. When
 another release is set as `current` it ends by itself and its unit starts that one.
+Of the two it runs what is `enabled`: a home with `[traffic]` and no `[alerts]` has the meter of its bot alone.
 Its settings are the `[alerts]` and `[traffic]` sections described below, with the same
 `state_dir`, `receiver_config`, `bot_id`, `bot_username` and `telegram_split_binding` that
 the web had, in `~/.config/daimon-alerts/receiver.toml`: the journal of deliveries stays

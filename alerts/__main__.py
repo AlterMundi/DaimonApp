@@ -16,7 +16,8 @@ import threading
 import tomllib
 
 HERE = Path(__file__).parent
-sys.path[0] = str(HERE.resolve().parent)  # Of this release, however it was started.
+ROOT = HERE.resolve().parent  # This release. What is imported from here on is of it, whatever is set as current meanwhile.
+sys.path[0] = str(ROOT)
 
 from alerts.being import Being  # noqa: E402
 from alerts.client import AlertsUnavailable, Client  # noqa: E402
@@ -25,23 +26,25 @@ from alerts.private import private_directory  # noqa: E402
 from alerts.receiver import Receiver, daimon_file, looked, person_file, receiving_of, settle  # noqa: E402
 
 
-def release():
-    """Which files serve at the path by which this was started: a release that is set as current changes them."""
+def serves():
+    """Whether the path by which this was started is of this release still: another one that is set as current changes it."""
     try:
-        at = os.stat(HERE)
-        return at.st_dev, at.st_ino
+        return os.path.samefile(HERE, ROOT / HERE.name)
     except FileNotFoundError:
-        return None
+        return False
+
+
+def on(config, name):
+    return config.get(name, {}).get('enabled') is True
 
 
 def watch(config):
     # One for each being. What it holds ends with this process.
     only = open(private_directory(private_directory(config['state_dir']) / 'alerts') / 'watching', 'w')
     fcntl.flock(only, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    of = release()
     being = Being(config)
-    receiver = Receiver(config, being)
-    meter = Meter(config, being) if config.get('traffic', {}).get('enabled') is True else None
+    # Each where it is enabled: a home may have the meter of its bot and no alerts.
+    receiver, meter = (kind(config, being) if on(config, name) else None for kind, name in ((Receiver, 'alerts'), (Meter, 'traffic')))
     ended = threading.Event()
     for name in (signal.SIGTERM, signal.SIGINT):
         signal.signal(name, lambda *_: ended.set())
@@ -51,7 +54,7 @@ def watch(config):
             each.start()
         # A thread that ended by itself leaves what it wrote to grow old. The unit starts it all again, as it does
         # when another release serves.
-        while release() in (of, None) and not ended.wait(5):
+        while serves() and not ended.wait(5):
             if not all(each.thread.is_alive() for each in running):
                 return 1
         return 0
@@ -68,18 +71,18 @@ def main():
     args = parser.parse_args()
     try:
         config = tomllib.loads(Path(args.config).read_text())
-        if config['alerts'].get('enabled') is not True:
+        watches = not (args.settle or args.state)
+        if not (on(config, 'alerts') or watches and on(config, 'traffic')):
             raise ValueError('not enabled')
         if args.settle:
             settled = settle(config, *args.settle)
             print(json.dumps({'state': 'settled' if settled else 'not_unknown'}))
             return 0 if settled else 1
-        if not args.state:
+        if watches:
             return watch(config)
         receiving = receiving_of(Client(config['alerts']), config, Being(config))
         found = looked(config, receiving)
-        serves = HERE.resolve().parent.name
-        print(json.dumps({'state': found['state'], 'release': found.get('release'), 'current': serves, 'observed_at': found['observed_at'],
+        print(json.dumps({'state': found['state'], 'release': found.get('release'), 'current': ROOT.name, 'observed_at': found['observed_at'],
                           'observer_state': found.get('observer_state'), 'error': found.get('error'),
                           'open_incidents': len(found.get('incidents', ())),
                           'deliveries_behind_since': found.get('deliveries_behind_since'), 'deliveries_held': found.get('deliveries_held'), 'outage': found.get('outage'),

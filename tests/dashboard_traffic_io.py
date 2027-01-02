@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import sqlite3
 import sys
+import subprocess
 import time
 import unittest
 
@@ -54,6 +55,32 @@ class TrafficHTTP(fixture.Receiving):
     def own_incidents(self):
         rows,_=self.client.collection('/v1/incidents','IncidentPage')
         return [r for r in rows if r['projection']['phase']=='bot-traffic']
+    def test_of_a_meter_that_looks_no_more_a_limit_is_not_known(self):
+        self.attempt(limited=True);self.meter.tick()
+        self.assertEqual(self.shown()['cooldown']['state'],'active')
+        for gone in (dict(self.meter.view,observed_at=time.time()-65),None):
+            self.meter.view_path.unlink() if gone is None else self.meter.view_path.write_text(json.dumps(gone))
+            view=self.shown()
+            self.assertEqual((view['cooldown'],view['alerts_state'],view['totals']['rate_limited'],view['meter_healthy']),
+                             ({'state':'unknown','methods':[]},'unavailable',1,True))
+    def test_a_home_with_no_alerts_has_its_meter(self):
+        self.attempt(limited=True)
+        receiver=self.root/'receiver.toml'
+        receiver.write_text(f'db_path="none"\n[session_control]\nhuman_id=100\n[telegram]\nbot_token_file="{self.bot_token}"\napi_base="http://127.0.0.1:8081"\n')
+        config=self.root/'alerts.toml'
+        config.write_text(f'state_dir="{self.root}/alone"\nreceiver_config="{receiver}"\n[traffic]\nenabled=true\nmeter_config="{self.meter_config}"\n')
+        running=subprocess.Popen(['/usr/bin/python3','-I','-B',str(ROOT/'alerts'),'--config',str(config)],stderr=subprocess.PIPE,text=True)
+        try:
+            for _ in range(200):
+                if (self.root/'alone/traffic/view.json').exists():
+                    break
+                time.sleep(.05)
+            running.terminate();_,said=running.communicate(timeout=20)
+        finally:
+            running.kill()
+        self.assertEqual((running.returncode,said),(0,''))
+        view=json.loads((self.root/'alone/traffic/view.json').read_text())
+        self.assertEqual((view['cooldown']['state'],view['alerts_state'],(self.root/'alone/alerts/view.json').exists()),('active','not_configured',False))
     def test_traffic_cooldown_requires_same_method_recovery_and_recurrence(self):
         self.attempt(limited=True);self.attempt('sendChatAction');self.attempt('sendChatAction',topic=999)
         self.meter.tick();view=self.shown()

@@ -638,14 +638,15 @@ function traffic(data) {
     $("#traffic-coverage").textContent = "No current statistics available.";
     return;
   }
-  const cooldown = data.cooldown || {state:"none", methods:[]};
-  const blocked = cooldown.state !== "none";
-  $("#traffic").dataset.attention = String(blocked || !data.meter_healthy || data.dropped_records > 0 || (data.failed_methods || []).length > 0 || data.alerts_state === "unavailable");
+  const cooldown = data.cooldown || {state:"unknown", methods:[]};
+  const blocked = ["active", "awaiting_recovery"].includes(cooldown.state);
+  $("#traffic").dataset.attention = String(blocked || cooldown.state === "unknown" || !data.meter_healthy || data.dropped_records > 0 || (data.failed_methods || []).length > 0 || data.alerts_state === "unavailable");
   $("#traffic-summary").textContent = `Bot traffic · ${Math.round(data.requests_last_5m / 5)}/min (5m)${blocked ? " · Telegram limited" : ""}`;
   const until = cooldown.until ? new Date(cooldown.until * 1000).toLocaleString() : "not reported";
   $("#traffic-status").textContent = !data.meter_healthy ? "Collector unavailable; showing retained journal data."
     : cooldown.state === "active" ? `Telegram rejected ${cooldown.methods.join(", ")}. Retry deadline: ${until}.`
     : cooldown.state === "awaiting_recovery" ? `Waiting for successful ${cooldown.methods.join(", ")} after the last rejection. The retry deadline alone does not confirm recovery.`
+    : cooldown.state !== "none" ? "Capture active, but nothing looks at it now: whether Telegram limits this bot is not known."
     : "Capture active. No unrecovered rate limit observed in this capture.";
   if ((data.failed_methods || []).length) $("#traffic-status").textContent += ` Repeated API failures: ${data.failed_methods.join(", ")}.`;
   if (data.alerts_state === "unavailable" || data.alerts_state === "backlog")
