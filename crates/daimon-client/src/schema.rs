@@ -3,7 +3,7 @@
 use schemars::{JsonSchema, SchemaGenerator, generate::SchemaSettings};
 use serde_json::{Value, json};
 
-use crate::{delivery, v1};
+use crate::{delivery, live, v1};
 
 /// The JSON Schema of every document of the API, under `$defs`.
 ///
@@ -21,6 +21,8 @@ pub fn schema() -> Value {
     root::<v1::EventText>(&mut generator);
     root::<v1::Alerts>(&mut generator);
     root::<v1::Voices>(&mut generator);
+    root::<live::Write>(&mut generator);
+    root::<live::Live>(&mut generator);
     root::<v1::OriginalSubmit>(&mut generator);
     root::<v1::OriginalSubmitted>(&mut generator);
     root::<v1::OriginalReceipt>(&mut generator);

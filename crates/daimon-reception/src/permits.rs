@@ -51,7 +51,9 @@ impl Act {
             operation::ALERT_LIST => Self::SeeAlerts,
             operation::TOPIC_LIST => Self::SeeTopics,
             operation::TOPIC_ARCHIVE => Self::Archive,
-            operation::ORIGINAL_SUBMIT | operation::VOICE_SUBMIT => Self::Write,
+            operation::ORIGINAL_SUBMIT | operation::VOICE_SUBMIT | operation::LIVE_WRITE => {
+                Self::Write
+            }
             operation::FILE_UPLOAD => Self::Attach,
             operation::SPEECH_READ | operation::VOICE_SAMPLE | operation::VOICE_CHOOSE => {
                 Self::Listen

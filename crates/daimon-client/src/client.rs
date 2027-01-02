@@ -444,6 +444,15 @@ impl Client {
         Ok(body.to_vec())
     }
 
+    /// `live.write`: says what is so now. Nobody waits for it: one that does not
+    /// arrive is not said again, and the next one says all.
+    pub async fn live(&self, what: &crate::live::Write) -> Result<(), Error> {
+        let _: Value = answered(self.act("/live").json(what))
+            .await
+            .map_err(unread)?;
+        Ok(())
+    }
+
     /// `original.receipt`: where one original stands.
     pub async fn receipt(&self, id: &v1::OriginalId) -> Result<v1::OriginalReceipt, Error> {
         let receipt: v1::OriginalReceipt = self.read(&format!("/originals/{}", id.0), &[]).await?;

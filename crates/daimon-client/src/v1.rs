@@ -70,6 +70,8 @@ pub mod operation {
     pub const VOICE_SAMPLE: &str = "voice.sample";
     /// The person chooses which one reads from now on.
     pub const VOICE_CHOOSE: &str = "voice.choose";
+    /// Says what is so now, for a few seconds ([`crate::live`]).
+    pub const LIVE_WRITE: &str = "live.write";
     /// What the conversations ask of the person.
     pub const REQUEST_LIST: &str = "request.list";
     /// One of them, whole.
@@ -138,7 +140,7 @@ pub struct Descriptor {
         operation::TOPIC_HISTORY, operation::TOPIC_EVENTS, operation::ORIGINAL_LIST,
         operation::ORIGINAL_SUBMIT, operation::ORIGINAL_RECEIPT, operation::ORIGINAL_TRACE,
         operation::ORIGINAL_UPDATES, operation::STREAM_EVENTS, operation::EVENT_TEXT,
-        operation::FILE_READ, operation::TOPIC_LIST, operation::TOPIC_ARCHIVE, operation::TOPIC_COMMANDS, operation::CHANGES, operation::FILE_UPLOAD, operation::VOICE_SUBMIT, operation::SPEECH_READ, operation::VOICE_LIST, operation::VOICE_SAMPLE, operation::VOICE_CHOOSE, operation::REQUEST_LIST, operation::REQUEST_READ, operation::REQUEST_RECEIPT, operation::REQUEST_DECIDE, operation::ALERT_LIST]}))]
+        operation::FILE_READ, operation::TOPIC_LIST, operation::TOPIC_ARCHIVE, operation::TOPIC_COMMANDS, operation::CHANGES, operation::FILE_UPLOAD, operation::VOICE_SUBMIT, operation::SPEECH_READ, operation::VOICE_LIST, operation::VOICE_SAMPLE, operation::VOICE_CHOOSE, operation::LIVE_WRITE, operation::REQUEST_LIST, operation::REQUEST_READ, operation::REQUEST_RECEIPT, operation::REQUEST_DECIDE, operation::ALERT_LIST]}))]
     pub operations: BTreeMap<String, Operation>,
     /// The routes of a topic's own being, which no client credential reaches.
     pub home_publisher: HomePublisher,
