@@ -147,6 +147,10 @@ pub(crate) fn app(config: Config) -> Result<(Router, tokio::task::JoinHandle<()>
     let (tell, told) = watch::channel(tail.told());
     let (count, missed) = watch::channel(tail.counted());
     let follows = tokio::spawn(follow(config.clone(), (kept, tail), tell, count));
+    if let Some(reads) = &config.reads {
+        // one that cannot be read now is said to who asks for it
+        let _ = reads.noticed(config.state.as_deref(), crate::grants::now());
+    }
     let works = Works::default();
     let seen = config.state.as_deref().map(Seen::new);
     let asks = Asks::new(config.state.as_deref());
@@ -941,7 +945,11 @@ async fn makes(
 /// The voice that the person chose, if they did.
 async fn chosen(of: &Serves) -> Result<Option<Chosen>, No> {
     let (reads, state) = (reader(of)?.clone(), of.config.state.clone());
-    let kept = tokio::task::spawn_blocking(move || reads.chosen(state.as_deref())).await;
+    let kept = tokio::task::spawn_blocking(move || {
+        let now = crate::grants::now();
+        reads.noticed(state.as_deref(), now)
+    });
+    let kept = kept.await;
     Ok(kept.map_err(|_| LOST)??)
 }
 

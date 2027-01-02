@@ -99,6 +99,22 @@ fn what_the_web_reads_with_is_the_same_choice() {
     assert_eq!(now(), ("coral".into(), None));
     puts("web", r#"{"voice": "sage"}"#);
     assert_eq!(now(), (OTHER.into(), None), "it reads with that file");
+    // it is written down once, for who tells the daimon how it sounds
+    let kept = || -> Value {
+        serde_json::from_slice(&std::fs::read(dir.path().join(CHOSEN)).unwrap()).unwrap()
+    };
+    assert_eq!(
+        kept(),
+        json!({"voice": "cedar", "called": "cedar", "by": "The tablet", "at": 7})
+    );
+    for at in [50, 60] {
+        let seen = reads.noticed(Some(dir.path()), at).unwrap().unwrap();
+        assert_eq!((seen.at, seen.by_them()), (50, false));
+        assert_eq!(
+            kept(),
+            json!({"voice": "", "called": "", "by": "", "at": 50})
+        );
+    }
     assert_eq!(reads.named(Some(OTHER), None), None);
     assert!(one("sage").keep(&reads, dir.path()).is_err());
     assert_eq!(now(), (OTHER.into(), None), "nothing was changed");

@@ -86,16 +86,17 @@ impl Voice {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Chosen {
     pub(crate) voice: String,
-    /// What the device is called, as the person accepted it.
+    /// What the device is called, as the person accepted it. Empty: it was changed
+    /// by hand, and who did it is not known.
     pub(crate) by: String,
-    /// In seconds since 1970.
+    /// In seconds since 1970: when it was chosen, or when that change was seen.
     pub(crate) at: i64,
 }
 
 impl Chosen {
     /// Whether the person chose it, and with what.
     pub(crate) fn by_them(&self) -> bool {
-        self.at > 0
+        !self.by.is_empty()
     }
 }
 
@@ -103,6 +104,8 @@ impl Chosen {
 const OTHER: &str = "";
 /// Where it is kept, in the folder of the door.
 const CHOSEN: &str = "voice.json";
+/// Who writes it at the same time waits: the last one stays.
+static ONE: Mutex<()> = Mutex::new(());
 
 impl Chosen {
     /// None: the person did not choose.
@@ -117,14 +120,20 @@ impl Chosen {
     }
 
     pub(crate) fn keep(&self, reads: &Reads, state: &Path) -> Result<(), Unknown> {
-        // who chooses at the same time waits: the last one stays
-        static ONE: Mutex<()> = Mutex::new(());
         let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(route) = &reads.route {
             let voice = reads.voices.get(&self.voice).ok_or(Unknown::Nobody)?;
             write(route, &read(voice.made())?)?;
         }
-        let all = json!({"voice": self.voice, "by": self.by, "at": self.at});
+        self.write(reads, state)
+    }
+
+    /// With how a person calls it: the entry of the general conversation reads this
+    /// file, to tell the daimon how it sounds.
+    fn write(&self, reads: &Reads, state: &Path) -> Result<(), Unknown> {
+        let called = reads.all().find(|(name, _)| *name == self.voice);
+        let called = called.map_or("", |(_, label)| label);
+        let all = json!({"voice": self.voice, "called": called, "by": self.by, "at": self.at});
         write(&state.join(CHOSEN), all.as_object().unwrap_or(&Map::new()))
     }
 }
@@ -174,6 +183,24 @@ impl Reads {
             by: String::new(),
             at: 0,
         })))
+    }
+
+    /// The same, and a change by hand is written down as it is seen, with this moment:
+    /// what is kept here is always the one that reads.
+    pub(crate) fn noticed(
+        &self,
+        state: Option<&Path>,
+        now: i64,
+    ) -> Result<Option<Chosen>, Unknown> {
+        let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut chosen = self.chosen(state)?;
+        if let (Some(state), Some(new)) = (state, chosen.as_mut().filter(|c| c.at == 0)) {
+            new.at = now;
+            if let Err(why) = new.write(self, state) {
+                eprintln!("daimon-reception: the voice that reads now was not written: {why:?}");
+            }
+        }
+        Ok(chosen)
     }
 
     /// The one that reads: what the person chose, while the home has it.

@@ -61,7 +61,13 @@ Nothing of this needs root but the address, which is in the proxy.
    (`[speech] binding` of its settings): that file is then the choice, for both. Who changes it
    by hand changes it for the apps, and the person in the app for the web. Choosing puts there
    what the file of that voice says, so after a voice is made in another way it is chosen again.
-   It goes away with the web. Nobody else keeps a copy: another program that reads aloud in that
+   It goes away with the web.
+   **The daimon knows how it sounds**: in the folder of its general conversation (the `dir` of
+   its `entry.json`), `ln -s STATE/voice.json voice.json`. Its entry tells it when a session
+   opens, and once with the next thing that it reads if it changed: which voice, with which
+   device the person chose it and when. A change by hand is seen at the next reading, and who
+   made it is not known. Without the link nothing is said; an earlier release does not read it.
+   Nobody else keeps a copy: another program that reads aloud in that
    home asks the door, or the choice goes to the home with that change. How each one sounds is
    made once and kept by the program that reads, until its file or `reads.sample` changes.
 3. **Who may give here what the person writes.** Beside the `entry.json` of each
