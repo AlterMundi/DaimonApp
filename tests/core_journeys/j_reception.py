@@ -778,7 +778,7 @@ def a_file_for_the_app():
         x.restart()
         wait('the sweep', lambda: not list(staged.iterdir()))
         with urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{door.port}/api/gateway/v1/stream/{seq}/files/{file["sha256"]}',
-                                                           headers={'authorization': f'Companion {SECRET}'}), timeout=40) as r:
+                                                           headers={'authorization': f'Companion {SECRET}', 'x-client-understands': '1'}), timeout=40) as r:
             assert hashlib.sha256(r.read()).hexdigest() == file['sha256']
 
 

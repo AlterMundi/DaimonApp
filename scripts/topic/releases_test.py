@@ -731,7 +731,8 @@ class Answers(unittest.TestCase):
         self.assertRegex(self.retire('core-old'), 'still needed: .*a.service. Nothing changed')
         unit.write_text(f'ExecStart={self.root}/core-older/bin/daimon-engine-flag\n')
         shutil.copy2('/bin/sleep', old / 'bin/daimon-entry')
-        with subprocess.Popen([str(old / 'bin/daimon-entry'), '60']) as runs:
+        # By its own name: where one program does as many, as uutils, the name says which.
+        with subprocess.Popen(['sleep', '60'], executable=str(old / 'bin/daimon-entry')) as runs:
             self.assertRegex(self.retire('core-old'), f'still needed: process {runs.pid}. Nothing changed')
             # One that starts just then: it is put back.
             last = {'core-old': ['t60']}
@@ -876,7 +877,7 @@ class Answers(unittest.TestCase):
         for program, how, holds in ((self.root / 'core-old/bin/daimon-entry', PermissionError, True), (other, PermissionError, False), (other, FileNotFoundError, False),
                                     (other, OSError, True)):
             # Called by another name, as by a link: what it runs says only its program.
-            with self.subTest(program=program, how=how), subprocess.Popen(['x', '60'], executable=str(program)) as runs:
+            with self.subTest(program=program, how=how), subprocess.Popen(['sleep', '60'], executable=str(program)) as runs:
                 def cannot(path, *more, runs=runs, how=how, **named):
                     if str(path).startswith(f'/proc/{runs.pid}/'):
                         raise how(5, 'no')

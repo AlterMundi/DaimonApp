@@ -2,6 +2,9 @@
 //! Gateway as by the door of a being for its apps: both run the same table.
 use super::*;
 
+#[path = "../../crates/daimon-engine-flag/tests/releases/mod.rs"]
+mod there;
+
 /// What one conversation has of it: an order as it is, or `words`.
 fn has(driver: &FlagStore, of: SessionKey) -> Vec<(String, String)> {
     let (journal, commands) = (
@@ -141,7 +144,8 @@ async fn what_a_door_has_under_the_same_id_is_not_taken_for_this_one() {
         item: &item,
         refused: None,
     };
-    driver.give(gave, now()).unwrap();
+    let releases = there::installed(dir.path(), &[("core-now", true)]);
+    driver.give(gave, &releases, now()).unwrap();
     let path = dir.path().join("different.txt");
     std::fs::write(&path, "different").unwrap();
     let file = crate::models::LocalAttachment {
