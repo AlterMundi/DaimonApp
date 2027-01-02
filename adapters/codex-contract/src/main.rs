@@ -315,6 +315,33 @@ fn skills(listed: Result<Value, Value>, plugins: bool) -> Value {
     json!({ "harness": "codex", "skills": given, "not_read": all("errors").len() })
 }
 
+/// The home Codex is started with.
+fn home_of(args: &Args) -> PathBuf {
+    let given = |name: &str| {
+        let own = args.env.iter().rev().find(|(k, _)| k == name);
+        own.map(|(_, v)| v.into())
+            .or_else(|| std::env::var_os(name))
+            .map(PathBuf::from)
+    };
+    given("CODEX_HOME").unwrap_or_else(|| given("HOME").unwrap_or_default().join(".codex"))
+}
+
+/// The standing text without what Codex gives its sessions by itself: the
+/// `AGENTS.md` of its home, whole, unless an `AGENTS.override.md` is there in
+/// its place. A being keeps its own text in that file, and the entry gives it
+/// to every harness.
+fn given_once(standing: String, home: &Path) -> String {
+    if home.join("AGENTS.override.md").exists() {
+        return standing;
+    }
+    match std::fs::read_to_string(home.join("AGENTS.md")) {
+        Ok(own) if !own.trim().is_empty() => {
+            standing.replacen(&format!("\n\n{}", own.trim_end()), "", 1)
+        }
+        _ => standing,
+    }
+}
+
 /// Places the standing text in a thread's parameters: as its base
 /// instructions where identity first applies, else at the start of its
 /// developer instructions. What was chosen, for the operation's receipt.
@@ -1113,6 +1140,7 @@ impl Codex {
         let standing = kit
             .standing_for(&offer)
             .unwrap_or_else(|| req.identity.clone());
+        let standing = given_once(standing, &home_of(&kit.args));
         self.placement =
             place_identity(&kit.args, &kit.version, &standing, &mut p).map_err(|e| json!(e))?;
         if let Some(o) = self.open_req.as_mut() {
@@ -1595,6 +1623,33 @@ mod tests {
             b.check_options(&daimon_adapter_kit::Args::default())
                 .is_ok()
         );
+    }
+
+    /// What Codex reads by itself from its home is not in the base text too.
+    #[test]
+    fn the_own_text_that_codex_reads_is_given_once() {
+        let home = std::env::temp_dir().join(format!("codex-own-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap_or_else(|e| panic!("{e}"));
+        let put = |name: &str, text: &str| {
+            std::fs::write(home.join(name), text).unwrap_or_else(|e| panic!("{e}"));
+        };
+        let standing = "I am Kit.\n\nMy story.\n\nIts end.\n\n# This body".to_string();
+        let given = || given_once(standing.clone(), &home);
+        assert_eq!(given(), standing, "no file of its own there");
+        put("AGENTS.md", "My story.\n\nIts end.\n");
+        assert_eq!(given(), "I am Kit.\n\n# This body");
+        put("AGENTS.md", "Another text.\n");
+        assert_eq!(given(), standing);
+        put("AGENTS.md", "My story.\n\nIts end.\n");
+        put("AGENTS.override.md", "x");
+        assert_eq!(given(), standing, "Codex reads the other one");
+        let _ = std::fs::remove_dir_all(&home);
+        let args = Args {
+            env: vec![("CODEX_HOME".into(), "/a".into())],
+            ..Args::default()
+        };
+        assert_eq!(home_of(&args), PathBuf::from("/a"));
     }
 
     /// Identity first: the standing text (identity, orientation, the block of

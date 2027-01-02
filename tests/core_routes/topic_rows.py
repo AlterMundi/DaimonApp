@@ -1639,6 +1639,7 @@ def idle_logins():
 
 
 STANDING = 'I am Test, and this is who I am.'
+OWN = 'My own long story, whole. ' + 'I remember. ' * 2000 + 'Here it ends.'
 PICTURE = b'\x89PNG\r\n\x1a\n not really'
 
 
@@ -1663,6 +1664,11 @@ def standing(root):
     path = root / 'identity.md'
     path.write_text(STANDING)
     path.chmod(0o600)
+    # The being's own text, where its harness read it before, by a link.
+    own = root / 'AGENTS.md'
+    own.write_text(OWN)
+    own.chmod(0o600)
+    (root / 'OWN-TEXT.md').symlink_to(own)
     return str(path)
 
 
@@ -1690,7 +1696,7 @@ def as_the_old_worker(route, options, evidence, plugins=False):
         assert len(served) == 1 and workers(x) == served, f'another worker: {served}, {workers(x)}'
         [record] = [json.loads(p.read_text()) for p in state.glob('native-*.json')]
         assert (given(x, 'First, with a skill'), given(x, 'Look at it')) == (1, 1), history(x)
-        assert STANDING in (record.get('identity') or ''), record.get('identity')
+        assert f'{STANDING}\n\n{OWN}' in (record.get('identity') or ''), record.get('identity')
         assert not any(STANDING in text for text in history(x)), 'the identity at the rank of a message'
         servers, skills, model, effort, pictures = evidence(state, record, x)
         assert set(servers) == {'daimon', 'dmk', 'drive', *([] if plugins else ['shared_skills'])}, servers

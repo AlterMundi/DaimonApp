@@ -193,7 +193,8 @@ pub(crate) struct Config {
     #[serde(skip)]
     pub open_at_birth: std::collections::BTreeMap<String, String>,
     /// The owner's standing identity, given to the harness (#1605). None: it
-    /// is told its name only.
+    /// is told its name only. An `OWN-TEXT.md` beside it, what the being
+    /// writes of itself, is given right after it (identity.rs).
     #[serde(default)]
     pub standing_identity: Option<PathBuf>,
     /// The being's orientation for this body (for `CompAII` its
@@ -1310,7 +1311,8 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
     let standing = config
         .standing_identity
         .as_ref()
-        .map(|file| Arc::new(identity::Identity::new(file, &config.dir)));
+        .map(|file| identity::Identity::new(file, &config.dir, body::beside(&config)))
+        .map(Arc::new);
     // A role whose duties cannot be read refuses the start.
     if let Some(role) = &config.role {
         role.duties()?;
@@ -1352,7 +1354,7 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
     // writer lock, and with the flag naming this engine the owner, its
     // identity episode is opened first (#1848); a blocked duplicate never
     // gets here.
-    let text = match standing.as_ref().map(|i| i.read()).transpose() {
+    let text = match standing.as_ref().map(|i| i.text()).transpose() {
         Ok(text) => text,
         Err(e) => {
             if let Some(a) = config.alerts.as_ref().filter(|_| !held) {
@@ -1676,6 +1678,9 @@ fn health(
     let mut health = json!({ "ok": true, "processes": reports.processes() });
     if let Some(identity) = standing {
         health["standing_identity"] = identity.health();
+        if let Some(bytes) = identity.own_text_bytes() {
+            health["own_text_bytes"] = bytes.into();
+        }
     }
     if let Some(role) = role {
         health["role"] = role.health();

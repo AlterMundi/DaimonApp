@@ -28,10 +28,12 @@ use daimon_core::contract::BaseContext;
 use crate::Args;
 
 /// Every standing text an adapter is given is at most this long: the owner's
-/// identity, the orientation, the doctrine and a role's duties (16 KiB each,
-/// the entry's limit), the project checkpoint (8 KiB), the body block and the
-/// rules (8 KiB for both).
-pub const MAX_STANDING_BYTES: usize = 80 * 1024;
+/// identity, the being's own text, the orientation, the doctrine and a role's
+/// duties (the entry keeps the own text within 96 KiB with the others), the
+/// project checkpoint (8 KiB), the body block and the rules (8 KiB for both).
+/// With a harness's appendix it stays under the 128 KiB Linux takes in one
+/// argument.
+pub const MAX_STANDING_BYTES: usize = 112 * 1024;
 
 /// The longest any one fact of the body block may be.
 const MAX_FACT: usize = 512;

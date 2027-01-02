@@ -572,7 +572,13 @@ engine still validate the same file.
 Every harness gets one standing text, composed in the kit
 (`adapters/kit/src/context.rs`), the identity always first:
 
-1. the standing identity, then (only with one: a `body_orientation` or
+1. the standing identity, then the being's own text (`OWN-TEXT.md` in the same
+   folder: what it writes of itself, up to 80 KiB and 96 KiB with the other files here, usually
+   a link to the file it keeps; no setting names it, and one that is not valid
+   is an `identity` incident, the being reads so in its context, and no turn is held;
+   `/v1/health` says `own_text_bytes`; the same file as `doctrine` is given once, and
+   the Codex adapter leaves out what Codex gives by itself, whole, from the
+   `AGENTS.md` of its home), then (only with one: a `body_orientation` or
    `doctrine` without `standing_identity` refuses the start, and never stands in
    for it) `body_orientation` (the being's orientation for
    this body, for CompAII its `EMBODIMENT.md`) and `doctrine` (an owner-held

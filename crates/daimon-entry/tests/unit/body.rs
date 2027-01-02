@@ -195,6 +195,21 @@ fn the_doctrine_and_the_paired_human_are_configured_per_entry() {
     assert_eq!(base.display_name.as_deref(), Some("CompAII · body@host"));
 }
 
+/// A being whose own text was configured as its doctrine and is now beside its
+/// identity has it once.
+#[test]
+fn the_own_text_that_is_also_the_doctrine_is_given_once() {
+    let d = dir("once");
+    let doctrine = d.0.join("DOCTRINE.md");
+    put(&doctrine, "Doctrine.", 0o600);
+    let c = config(&json!({"standing_identity": d.0.join("identity.md"), "doctrine": doctrine}));
+    let given = || oriented(&c, Some("I am Kit.".into()));
+    assert_eq!(given().as_deref(), Some("I am Kit.\n\nDoctrine."));
+    std::os::unix::fs::symlink(&doctrine, d.0.join("OWN-TEXT.md")).unwrap();
+    assert_eq!(given().as_deref(), Some("I am Kit."));
+    assert!(beside(&c).is_empty());
+}
+
 /// Who the paired human is comes from the owner's file: one person, with
 /// each client's identifier of them. A file that is not valid refuses the
 /// start; a name is never told without it.

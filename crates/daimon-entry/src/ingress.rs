@@ -655,7 +655,7 @@ fn apply(
                     let mut text =
                         status::text(core, now, &config, &known.reports, &known.settings.get());
                     if let Some(why) = known.identity.as_ref().and_then(|i| i.invalid()) {
-                        let line = "Standing identity: its file is not valid, so the last valid one is served. Reason:";
+                        let line = "Standing identity: a file of it is not valid. Reason:";
                         text = format!("{text}\n{line} {why}");
                     }
                     if let Some(waits) = own.then(|| pending::count(core, &conv)).flatten() {
