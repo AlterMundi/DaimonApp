@@ -17,7 +17,9 @@ version. Each line it prints is one case:
   being's own text whole and once. Resumed once more, after both texts changed,
   it has the new ones: first, but with Codex, which keeps what the thread began
   with and adds the new ones, whole, after its history. With Codex also where
-  its home has the own text in `AGENTS.md` and gives it by itself.
+  its home has the own text in `AGENTS.md` and gives it by itself: also beside an
+  empty `AGENTS.override.md`, and not beside one that says something, which Codex
+  gives instead, until both files are gone.
 
   python3 -B tests/core_routes/project_subagents_real.py TARGET_DIR \\
       [--claude EXECUTABLE --agent-sdk sdk.mjs] [--codex EXECUTABLE] \\
@@ -119,9 +121,10 @@ class Model(compaction_real.Model):
 
 
 @contextlib.contextmanager
-def real(o, harness, model, kinds, options=(), home=None):
+def real(o, harness, model, kinds, options=(), home=None, instead=None):
     """A project's list, a conversation that asks, Beta over the real harness,
-    and the stand-in. `home`: what the `AGENTS.md` of Codex's home says."""
+    and the stand-in. `home`: what the `AGENTS.md` of Codex's home says;
+    `instead`: its `AGENTS.override.md`."""
     from j_direct import Node
     from project_checks import entries
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Model)
@@ -139,6 +142,8 @@ def real(o, harness, model, kinds, options=(), home=None):
             args += ['--option', option]
         if home:
             (root / 'home' / 'AGENTS.md').write_text(home)
+        if instead is not None:
+            (root / 'home' / 'AGENTS.override.md').write_text(instead)
         servers = root / 'servers.json'
         servers.write_text(json.dumps({'servers': [{'name': 'notes', 'command': sys.executable, 'args': [str(MCP_SERVER)]}]}))
         servers.chmod(0o600)
@@ -221,11 +226,12 @@ def begins(harness, who, sent, name, own, by_home=False):
     assert sum(t.count(name) for t in sent) == 1, (who, 'the identity', [t[:80] for t in sent if name in t])
 
 
-def identity(o, harness, model, by_home=False):
+def identity(o, harness, model, home=None, instead=None):
     """The session, a helper, and the session again with the texts of then."""
     from project_checks import wait
+    by_home = bool(home) and not instead
     with real(o, harness, model, {'sub': 'general-purpose'},
-              ('subagent=deep:gemini-3-flash',) if harness == 'antigravity' else (), OWN if by_home else None) as (_, alpha, node, server):
+              ('subagent=deep:gemini-3-flash',) if harness == 'antigravity' else (), home, instead) as (_, alpha, node, server):
         server.ended.set()
         ready(alpha)
         asks(alpha, node, 'GO_WORK')
@@ -233,6 +239,7 @@ def identity(o, harness, model, by_home=False):
         wait('its helpers', lambda: all(h in server.first for h in helpers), 60)
         for who in ('main', *helpers):
             begins(harness, who, server.sent[who], WHO, OWN, by_home)
+            assert not instead or sum(instead in t for t in server.sent[who]) == 1, (who, 'what its home gives instead')
         node.restart()
         asks(alpha, node, 'GO_AGAIN')
         assert 'GO_WORK' in server.first['again'], 'not the same session'
@@ -240,6 +247,9 @@ def identity(o, harness, model, by_home=False):
         says(node.root.parent, WHO_NOW, OWN_NOW)
         if by_home:
             (node.root.parent / 'home' / 'AGENTS.md').write_text(OWN_NOW)
+        elif instead:
+            for name in ('AGENTS.md', 'AGENTS.override.md'):
+                (node.root.parent / 'home' / name).unlink()
         node.restart()
         asks(alpha, node, 'GO_LATER')
         sent = server.sent['later']
@@ -255,7 +265,7 @@ def identity(o, harness, model, by_home=False):
         given = '\n'.join(t for _, t in now)
         assert given.count(WHO_NOW) == given.count(OWN_NOW) == 1, 'the new texts, whole and once'
         assert now[0][0] > max(n for n, t in enumerate(sent) if 'GO_WORK' in t), 'after the history'
-        return f'{said}{" from its home" if by_home else ""}; resumed after they changed, it begins as it did, and has the new ones whole after its history'
+        return f'{said}{" from its home" if by_home else ""}{", beside an empty override" if instead == "" else ""}{", and another text from its home" if instead else ""}; resumed after they changed, it begins as it did, and has the new ones whole after its history'
 
 
 def project(o, harness, model, kind=''):
@@ -284,16 +294,17 @@ def main():
     sys.argv[1:] = [f'{o.target}/daimon-test-entry', f'{o.target}/daimon-reference-adapter']
     sonnet, astra, flash = 'claude-sonnet-5-5', 'gpt-6.3-astra', 'gemini-3-flash'
     cases = [(project, 'claude', sonnet, kind) for kind in o.kinds.split(',')] + [
-        (project, 'codex', astra), (identity, 'claude', sonnet), (identity, 'codex', astra), (identity, 'codex', astra, True),
+        (project, 'codex', astra), (identity, 'claude', sonnet), (identity, 'codex', astra), (identity, 'codex', astra, OWN),
+        (identity, 'codex', astra, OWN, ''), (identity, 'codex', astra, OWN, 'Another text of its home.'),
         (identity, 'antigravity', flash)]
     for case, harness, *how in cases:
         if not getattr(o, 'localharness' if harness == 'antigravity' else harness) or o.only not in (None, case.__name__):
             continue
         try:
-            print('PASS', case.__name__, harness, *how, '-', case(o, harness, *how), flush=True)
+            print('PASS', case.__name__, harness, *how[:2 if case is project else 1], '-', case(o, harness, *how), flush=True)
         except Exception as e:  # noqa: BLE001
             failed = True
-            print('FAIL', case.__name__, harness, *how, type(e).__name__, str(e)[:6000], flush=True)
+            print('FAIL', case.__name__, harness, *how[:2 if case is project else 1], type(e).__name__, str(e)[:6000], flush=True)
     sys.exit(failed)
 
 
