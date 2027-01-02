@@ -69,7 +69,8 @@ fn seconds(path: &Path) -> Option<i64> {
 pub(crate) fn devices(grants: &Grants, human: i64, state: &Path) -> Result<Vec<Value>, Unknown> {
     let seen = Seen::new(state);
     let all = grants.list(human)?.into_iter().map(|one| {
-        let here = seen.when(one["id"].as_str().unwrap_or_default());
+        let id = one["id"].as_str().unwrap_or_default();
+        let here = seen.when(id);
         let used = one["used"].as_i64().unwrap_or_default();
         // both are written at the same request, but not at each one
         let by = if here.is_some_and(|here| here + 2 * EVERY >= used) {
@@ -78,7 +79,7 @@ pub(crate) fn devices(grants: &Grants, human: i64, state: &Path) -> Result<Vec<V
             "web"
         };
         json!({"label": one["label"], "device": one["device"], "by": by,
-            "used": used, "door": here})
+            "used": used, "door": here, "approved": one["approved"]})
     });
     Ok(all.collect())
 }

@@ -31,6 +31,8 @@ R6. beside the messages: where each one stands, for who gave it and never
     puts away, the same with another version of the door, comes back by itself
     with what they say there; what is wrong, until what was written is old; what
     the person may not do any more, which their device does not either.
+    Of two phones that ask, the one that who takes care of the home lets in by
+    its code, and no other, also if the door started again meanwhile.
 R7. what was said aloud keeps its place: what is written after it waits until it
     is written down, which is asked once. One that another start of the entry cut,
     or that cannot be written down, is given as a file in its place, and that is said.
@@ -41,8 +43,14 @@ R8. an order is none of its words: what the Gateway makes of each thing that a
     no model reads it. The same recording many times at once is one.
 R9. a file that a turn makes for the app alone: the person opens it there once the turn
     is settled, the core has let go of it and the entry has swept what was staged.
+R10. (only with the programs of a release that has the door and does not write down a
+    recording that comes with words and files) one of those that waits when the home goes
+    back to it is given by it once, with the sound as a file, and is the same one after
+    this release comes again, which does not write it down. This one gives the next with
+    its sound as a file too if it cannot be written down, and says why.
 
-usage: j_reception.py <daimon-entry> <daimon-reference-adapter> <telecodex (release)> [<earlier programs>]
+usage: j_reception.py <daimon-entry> <daimon-reference-adapter> <telecodex (release)> [<earlier programs> [<programs of R10>]]
+With them R5 runs, and R10 with the last ones, and no other.
 (daimon-engine-flag, daimon-reception and daimon-stream are taken from beside daimon-entry)
 """
 import concurrent.futures
@@ -52,6 +60,7 @@ import json
 import os
 import pathlib
 import re
+import secrets
 import shutil
 import socket
 import sqlite3
@@ -161,7 +170,7 @@ class Door:
             'person': str(HUMAN), 'index': str(self.index), 'main': main.key, 'listen': f'127.0.0.1:{self.port}', 'files': str(main.root / 'flag.sqlite'),
             'sounds': {'folder': str(self.root / 'sounds'), 'days': 30, 'most': 1 << 20},
             'alerts': str(self.root / 'person.json'), 'devices': {'folder': str(self.root / 'grants'), 'settings': str(self.root / 'web.toml')},
-            'state': str(self.root / 'state')}))
+            'accepts': {'entry': '/x/'}, 'state': str(self.root / 'state')}))
         (self.root / 'state').mkdir(mode=0o700)
         (self.root / 'gateway.toml').write_text(f'startup_admin_ids = [{HUMAN}]\n[session_control]\nhuman_id = {HUMAN}\n')
         self.permits('artifact_access', 'alerts_access', 'workspace_access')
@@ -237,9 +246,9 @@ class Door:
         assert code == 200, topics
         return {t['id']: t['destination'] for t in topics['sessions']}
 
-    def leaves(self, name, data):
+    def leaves(self, name, data, mime='text/plain'):
         """A file that a message will name."""
-        said = {'file_id': str(uuid.uuid4()), 'sha256': hashlib.sha256(data).hexdigest(), 'name': name, 'mime': 'text/plain', 'size': len(data)}
+        said = {'file_id': str(uuid.uuid4()), 'sha256': hashlib.sha256(data).hexdigest(), 'name': name, 'mime': mime, 'size': len(data)}
         headers = {'authorization': f'Companion {SECRET}', 'x-dashboard-csrf': SECRET, 'x-client-understands': '1', 'x-file-reference': json.dumps(said).replace('"', '%22')}
         with urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{self.port}/api/gateway/v1/files', data, headers), timeout=40) as r:
             return json.loads(r.read())
@@ -571,6 +580,19 @@ def beside_the_messages():
         assert kept['source'] == {'id': said_id, 'conversation': x.key}, kept
         assert (door.root / 'sounds' / kept['audio_sha256']).read_bytes() == sound()
 
+        # said beside what was written and a file: one message with the three, and its sound is kept too
+        note = door.leaves('voice', sound(7), 'audio/wav')
+        picture = door.leaves('a.txt', b'what is in it')
+        both, code, said = door.give('Written', files=[{**note, 'spoken': True}, picture])
+        assert code == 200, said
+        answered(door, x, both, 'Oido')
+        [it] = [o for o in x.observe()['originals'] if (o['dedup'] or '').endswith(both)]
+        assert it['text'] == 'Written\n\nTranscripción automática · Automatic voice transcript:\nHablado [fixture:reply=Oido]', it
+        assert [f['name'] for f in it['attachments']] == ['a.txt'], it
+        assert door.give('Written', id=both, files=[note, picture])[1] == 200
+        assert len([o for o in x.observe()['originals'] if (o['dedup'] or '').endswith(both)]) == 1
+        wait('the sound of it', lambda: (door.root / 'sounds' / note['sha256']).exists())
+
         # put away, and brought back
         def lists():
             both = door.ask('/topics'), door.ask('/topics?archived=true')
@@ -617,6 +639,28 @@ def beside_the_messages():
         said = subprocess.run([str(BIN / PROGRAM), 'devices', str(door.root / 'reception-config.json')], capture_output=True, text=True, timeout=20)
         one = json.loads(said.stdout)
         assert (one['label'], one['by']) == ('A phone', 'door') and sha(SECRET) not in said.stdout, said
+
+        # two phones ask, the door starts again, and who takes care of the home lets one in by its code
+        def program(*args):
+            p = subprocess.run([str(BIN / PROGRAM), args[0], str(door.root / 'reception-config.json'), *args[1:]], capture_output=True, text=True, timeout=20)
+            return p.returncode, [json.loads(line) for line in p.stdout.splitlines()]
+        new = {name: secrets.token_urlsafe(32) for name in ('The phone of Amelie', 'Another')}
+        codes = {}
+        for name, secret in new.items():
+            code, said = door.ask('/devices/ask', {'challenge': sha(secret), 'label': name, 'device': 'phone'})
+            assert code == 200, said
+            codes[name] = said['code']
+        by = ('--operator', 'human:telegram:1', '--authorization', 'Nicolás, by CompAII')
+        door.version('second')
+        code, (said,) = program('accept', *by)
+        assert (code, said['state'], {o['label']: o['code'] for o in said['waiting']}) == (1, 'choose', codes), said
+        code, (said,) = program('accept', codes['The phone of Amelie'], *by)
+        assert (code, said['state'], said['device']['label']) == (0, 'accepted', 'The phone of Amelie'), said
+        claim = lambda name: door.ask('/devices/claim', {'secret': new[name]})[1]['state']  # noqa: E731
+        assert [claim(name) for name in new] == ['accepted', 'waiting']
+        assert [o['label'] for o in program('asks')[1]] == ['Another']
+        assert program('accept', codes['The phone of Amelie'], *by) == (1, [{'state': 'nobody'}])
+        assert {o['label']: o['approved'] and o['approved']['operator'] for o in program('devices')[1]} == {'A phone': None, 'The phone of Amelie': by[1]}
 
         # it is taken back at the Home: the next thing that it asks is refused, and nothing of it is given
         (door.root / 'grants' / f'{sha(SECRET)}.json').unlink()
@@ -849,10 +893,60 @@ def with_the_earlier():
         RELEASES.retire('another')
 
 
+def note_with_files_goes_back():
+    earlier = pathlib.Path(sys.argv[5]) / 'daimon-entry'
+    RELEASES.install('door', earlier.parent)  # it has the door: what is given may go back to it
+    with Gateway() as g, rig(g) as x, Door(g, x) as door:
+        def stops():
+            x.entry.kill()
+            x.entry.wait(10)
+
+        def gives(text, n):
+            files = [door.leaves('voice', sound(n), 'audio/wav') | {'spoken': True}, door.leaves('a.txt', b'what is in it')]
+            id, code, said = door.give(text, files=files)
+            assert code == 200, said
+            return id
+
+        def those(id):
+            return [(o['text'], sorted(f['name'] for f in o['attachments'])) for o in x.observe()['originals'] if (o['dedup'] or '').endswith(id)]
+        # it waits to be written down, and the home goes back
+        (x.root / 'slow').touch()
+        text = 'Written [fixture:reply=Visto]'
+        id = gives(text, 7)
+        wait('it is being written down', (x.root / 'heard').exists)
+        assert not those(id)
+        stops()
+
+        def asks(program, *args):
+            p = subprocess.run([str(program), *args], capture_output=True, text=True, timeout=40)
+            return json.loads(p.stdout)
+        config = str(x.root / 'entry.json')
+        said = asks(BIN / 'daimon-entry', 'rollback-check', config, '--for', str(asks(earlier, 'takes-over', config)['state']))
+        assert said['ok'], said
+        x.start(earlier)
+        answered(door, x, id, 'Visto')
+        once = [(text, ['a.txt', 'voice'])]
+        assert those(id) == once, those(id)
+        # this one comes again, and serves what is written after it
+        stops()
+        (x.root / 'slow').unlink()
+        (x.root / 'deaf').touch()
+        x.start()
+        then = gives('After [fixture:reply=Leido]', 9)
+        answered(door, x, then, 'Leido')
+        assert those(id) == once and (x.root / 'heard').read_text() == 'xx', (those(id), (x.root / 'heard').read_text())
+        # and that one could not be written down: nothing of it is lost
+        [(text, names)] = those(then)
+        assert text.startswith('After ') and names == ['a.txt', 'voice'], (text, names)
+        wait('the person reads why', lambda: [e for e in door.stream() if 'No se pudo transcribir la grabación' in (e['text'] or '')])
+    RELEASES.retire('door')
+
+
 if __name__ == '__main__':
     RELEASES = Releases(new=BIN)
     EARLIER = pathlib.Path(sys.argv[4]).resolve() if len(sys.argv) > 4 else None
-    run([('R5 nothing is given while an earlier release is installed, which is named, and going back to it leaves nothing aside', with_the_earlier)] if EARLIER else [
+    run([('R5 nothing is given while an earlier release is installed, which is named, and going back to it leaves nothing aside', with_the_earlier),
+          ('R10 a recording with words and files that waits is one message when the home goes back, and after', note_with_files_goes_back)][:len(sys.argv) - 4] if EARLIER else [
         ('R1 what the person writes in the app is answered, once, and says how it came', from_the_app),
         ('R2 only the main process of the unit of the door gives it', only_the_door),
         ('R3 another version of the door, and back: the same device, and nothing twice', another_version),

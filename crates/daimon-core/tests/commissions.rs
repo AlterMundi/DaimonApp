@@ -1,7 +1,7 @@
 //! Commissions: work handed over is not forgotten. A consultation stays open
 //! until somebody closes it with a report (or a declaration); external work
 //! comes back as a result; what nobody closes is checked, ever more rarely,
-//! and at the end blocked and shown to the human. One record, one clock.
+//! and at the end blocked. One record, one clock.
 
 mod common;
 
@@ -259,7 +259,7 @@ fn an_end_before_the_registration_counts() {
 }
 
 /// A worker that never ends: its owner is told ever more rarely, a bounded
-/// number of times; then it is blocked and shown to the human. Its end still
+/// number of times; then it is blocked. Its end still
 /// comes back if it happens, and its owner can close it by itself.
 #[test]
 fn a_worker_that_never_ends_is_blocked_and_shown() {
@@ -291,7 +291,7 @@ fn a_worker_that_never_ends_is_blocked_and_shown() {
     // After 1, 1+2, 1+2+4 and 1+2+4+8 times the first.
     assert_eq!(at, [1, 3, 7, 15], "each check comes twice as late");
     assert_eq!(stand(&s, &id), (CommissionState::Blocked, true));
-    assert_eq!(shown(&s, &format!("Blocked: commission {id}")), 1);
+    assert_eq!(shown(&s, "Blocked: "), 0, "nothing waits for the person");
     // The person can read them again for as long as they stay blocked.
     let waits = s.core.blocked_commissions(&c("c1"));
     assert_eq!(waits.len(), 2, "{waits:?}");
@@ -1158,7 +1158,7 @@ fn outlives_the_turn(s: &mut Sim, sid: &SessionId, turn: &TurnId, conv: &str, id
 }
 
 /// An executor that never reports: a bounded number of reminders, then
-/// blocked, told to whoever asked and shown to the human, and nothing more by
+/// blocked and told to whoever asked, not to the person, and nothing more by
 /// itself. A later answer still arrives, and whoever asked can close it.
 #[test]
 fn an_executor_that_never_reports_ends_blocked() {
@@ -1176,7 +1176,7 @@ fn an_executor_that_never_reports_ends_blocked() {
     assert_eq!(stand(&s, &id), (CommissionState::Blocked, true));
     assert_eq!(turns[1], 4, "the question and three reminders");
     assert_eq!(turns[0], 5, "each answer, and that it is blocked");
-    assert_eq!(shown(&s, &format!("Blocked: commission {id}")), 1);
+    assert_eq!(shown(&s, "Blocked: "), 0, "nothing waits for the person");
     let reply = report(&mut s, &asker, None, &id, ReportState::Done, "enough");
     assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
     assert!(!stand(&s, &id).1);
@@ -1212,7 +1212,7 @@ fn only_done_and_declined_close() {
         assert!(input.text.contains("because"), "{}", input.text);
         s.complete(&asker, &turn, "noted");
         let n = usize::from(state == ReportState::Blocked);
-        assert_eq!(shown(&s, "Blocked: commission"), n, "{state:?}");
+        assert_eq!(shown(&s, "Blocked: "), 0, "{state:?}");
         let waits = s.core.blocked_commissions(&c("c1"));
         assert_eq!(waits.len(), n, "{waits:?}");
         assert!(waits.iter().all(|w| w.why.contains("because")), "{waits:?}");
@@ -2008,23 +2008,6 @@ fn a_workers_end_does_not_end_a_wait_for_a_message() {
     let (turn, _) = next(&mut s, &sid).expect("the build ended");
     s.complete(&sid, &turn, "built");
     assert!(stand(&s, wait.as_str()).1, "still open");
-}
-
-/// A commission its owner reports blocked twice is shown once; one that went
-/// on in between is shown again.
-#[test]
-fn a_blocked_commission_is_shown_once() {
-    let (mut s, asker, _, id) = asked();
-    let blocked = |s: &mut Sim| {
-        let reply = report(s, &asker, None, &id, ReportState::Blocked, "no access");
-        assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
-    };
-    blocked(&mut s);
-    blocked(&mut s);
-    assert_eq!(shown(&s, "Blocked: commission"), 1);
-    report(&mut s, &asker, None, &id, ReportState::Progress, "access");
-    blocked(&mut s);
-    assert_eq!(shown(&s, "Blocked: commission"), 2);
 }
 
 /// What was asked of another conversation and is blocked there is listed, and

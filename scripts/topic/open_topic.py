@@ -368,8 +368,6 @@ class Host:
             theirs = [like.entry['conversation']['id'].split(':')[1], *(like.entry[k].split(':')[-1].split('/')[0] if like.entry.get(k) else relay for k in ('telegram', 'status'))]
             mine = [thread, relay, status]
             app = releases.in_app(like.entry)
-            # `adapters`, the other harnesses that a model may be switched to, each have a list of servers of their own, which is not installed
-            # here: with one that is not there the entry does not start.
             entry = {k: v for k, v in like.entry.items() if k not in ('handover', 'adapters', 'app_home', *self.conf['drop'])}
             if handover:
                 entry['handover'] = handover
@@ -378,16 +376,30 @@ class Host:
             servers = like.entry['adapter'].get('mcp_servers')
             if servers:
                 entry['adapter'] = {**entry['adapter'], 'mcp_servers': str(like.at / 'mcp-servers.json')}  # whatever its name was
+            # The other harnesses that it may be switched to, each with its own list of servers: an entry does not start with one that is not there.
+            lists, others = {}, {}
+            for harness, other in ({} if 'adapters' in self.conf['drop'] else like.entry.get('adapters') or {}).items():
+                if theirs_of := other.get('mcp_servers'):
+                    if not pathlib.Path(theirs_of).is_file():
+                        self.notes.append(f'{title} cannot be switched to {harness}: the list of servers of the model {model} for it is not there')
+                        continue
+                    f = f'mcp-servers.{harness}.json'
+                    lists[f] = theirs_of
+                    other = {**other, 'mcp_servers': str(like.at / f)}
+                others[harness] = other
+            if others:
+                entry['adapters'] = others
             entry['conversation'] = {'id': key, 'name': title, 'harness': like.entry['conversation']['harness']}
             source = {'entry.json': json.dumps(entry, indent=2, ensure_ascii=False) + '\n',
                       'mcp-servers.json': pathlib.Path(servers).read_text() if servers else '{"mcpServers": {}}\n',
+                      **{f: pathlib.Path(v).read_text() for f, v in lists.items()},
                       files[-1]: (UNITS / f'daimon-{model}.service').read_text(), **({files[2]: like.relay} if like.relay else {})}
             # What the model has beside its own files, a login for example, is one for all: it is not made for each Topic.
             own = [like.entry.get(k) for k in ('dir', 'door', 'publication_socket', 'ready_file', 'relay_secret', 'control_secret')] + [like.entry['conversation'].get('seed_file'), servers]
-            own = {pathlib.Path(v).relative_to(like.at).parts[0] for v in own if v and pathlib.Path(v).is_relative_to(like.at)} | {'mcp-servers.json'}
+            own = {pathlib.Path(v).relative_to(like.at).parts[0] for v in (*own, *lists.values()) if v and pathlib.Path(v).is_relative_to(like.at)} | {'mcp-servers.json', *lists}
             text = {}
             for f, t in source.items():
-                shared = [v for v in set(re.findall(re.escape(str(like.at)) + r'/[^\s"\\,]+', t)) if f in files[:2]
+                shared = [v for v in set(re.findall(re.escape(str(like.at)) + r'/[^\s"\\,]+', t)) if f in (*files[:2], *lists)
                           and pathlib.Path(v).relative_to(like.at).parts[0] not in own and pathlib.Path(v).exists()]
                 for i, v in enumerate(shared := sorted(shared, key=len, reverse=True)):
                     t = t.replace(v, f'\0{i}\0')

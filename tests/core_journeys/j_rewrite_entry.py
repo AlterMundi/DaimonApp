@@ -1696,8 +1696,8 @@ def app_pending(x):
     x.say(f'F start [fixture:worker=Deploy|{x.root}/never]')
     work = wait('the worker', lambda: x.observe()['consultations'])[0]['id']
     x.say(f'On commission {work}, which is still open [fixture:report=blocked:the key of the server]')
-    line = f'Blocked: commission {work}, your worker «Deploy»: the key of the server'
-    wait('shown once', lambda: x.posts(line))
+    wait('blocked', lambda: x.observe()['consultations'][0]['commission']['state'] == 'blocked')
+    assert not x.posts('Blocked: '), 'the person is told of what needs nothing of them'
     x.say('F lost [fixture:crash_after_accept_once]')
     wait('uncertain', lambda: any(o['outcome'] == 'uncertain' for o in x.observe()['originals']), 60)
     wait('the worker is back', lambda: all(t['state'] == 'finished' for t in x.observe()['turns']), 60)

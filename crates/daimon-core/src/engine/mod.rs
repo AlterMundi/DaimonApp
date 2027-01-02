@@ -43,6 +43,7 @@ mod topic_goal;
 pub use topic_goal::GIVEN_AGAIN;
 mod topics;
 mod turns;
+mod voice;
 mod wait;
 mod words;
 
@@ -134,7 +135,7 @@ pub struct CoreConfig {
     /// if nobody closed it. Each further check comes twice as late.
     pub consultation_deadline_ms: u64,
     /// The checks of one commission over its whole life: at the last one it
-    /// is `blocked`, shown to the human, and not checked again.
+    /// is `blocked`, its owner is told, and it is not checked again.
     pub commission_checks: u32,
     /// A consultation may name a conversation this core does not serve: the
     /// host asks it through the other engine (#1728). Off by default.
@@ -601,6 +602,9 @@ impl Indexes {
 pub(crate) struct Link {
     pub descriptor: Option<Descriptor>,
     pub open_sent: bool,
+    /// The voice that its model was told (voice.rs), and with what it was told
+    /// after it opened.
+    pub voice: voice::Told,
     pub opened: bool,
     /// When it opened.
     pub since: Option<Timestamp>,

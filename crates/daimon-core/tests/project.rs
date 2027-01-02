@@ -988,8 +988,19 @@ fn every_return_says_where_it_comes_from() {
     }
 }
 
-/// What a person is shown of a blocked commission is cut, and never what is
-/// said of its guide, which goes before it: with a project named or without.
+/// Why the one commission of `c1` is blocked, as its list tells it; the person
+/// was not written to.
+fn listed_apart(s: &Sim) -> String {
+    let told = posts(s, DeliveryKind::Notice);
+    assert!(!told.iter().any(|t| t.contains("Blocked")), "{told:?}");
+    let waits = s.core.blocked_commissions(&c("c1"));
+    assert!(waits.len() == 1 && !waits[0].for_person, "{waits:?}");
+    waits[0].why.clone()
+}
+
+/// Nobody writes to the person of a commission that waits for nothing of them.
+/// Their list has why, with what is said of its guide: with a project named or
+/// without.
 #[test]
 fn a_long_word_of_a_blocked_commission_keeps_its_provenance() {
     for named in [Some("alpha"), None] {
@@ -1006,10 +1017,9 @@ fn a_long_word_of_a_blocked_commission_keeps_its_provenance() {
         };
         call(&mut s, &two, Some(&turn), blocked);
         s.complete(&two, &turn, "");
-        let shown = posts(&s, DeliveryKind::Notice).join("\n");
-        assert!(shown.contains("no way") && shown.len() < 2_000, "{shown}");
-        let warning = shown.find("NOT CURRENT").expect("the warning");
-        assert!(Some(warning) < shown.find("no way"), "{shown}");
+        let shown = listed_apart(&s);
+        assert!(shown.contains("no way"), "{shown}");
+        assert_eq!(shown.matches("NOT CURRENT").count(), 1, "{shown}");
         assert!(shown.contains("(NORTE.md)"), "{shown}");
     }
 }
@@ -1028,32 +1038,13 @@ fn a_blocked_word_of_whoever_asked_is_unverified() {
         text: "the bench gave 42".into(),
     };
     call(&mut s, &one, None, blocked);
-    let shown = posts(&s, DeliveryKind::Notice).join("\n");
+    let shown = listed_apart(&s);
     assert!(shown.contains("the bench gave 42"), "{shown}");
     let says =
         "[Project alpha: UNVERIFIED: it was reported apart from the turn that worked on it.]";
     assert_eq!(shown.matches(says).count(), 1, "{shown}");
     assert!(!shown.contains("revision"), "{shown}");
     s.complete(&two, &turn, "done");
-}
-
-/// So are those words cut where they are long, as any other's, and what is
-/// said of them goes whole before them.
-#[test]
-fn a_long_blocked_word_of_whoever_asked_is_cut() {
-    let (mut s, _) = sim();
-    let (one, _) = two(&mut s);
-    ask(&mut s, &one, ConsultScope::Conversation, Some("alpha"));
-    let blocked = ControllerOp::Report {
-        commission: s.obs().consultations[0].id.0.clone(),
-        state: ReportState::Blocked,
-        text: "x".repeat(12_000),
-    };
-    call(&mut s, &one, None, blocked);
-    let shown = posts(&s, DeliveryKind::Notice);
-    assert_eq!(shown.len(), 1, "{shown:?}");
-    assert_eq!(shown[0].matches('x').count(), 1_000, "{shown:?}");
-    assert!(shown[0].find("UNVERIFIED") < shown[0].find("xxx"));
 }
 
 /// A warning longer than a message of Telegram goes in parts, whole and once.

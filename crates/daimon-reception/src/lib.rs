@@ -16,6 +16,7 @@ mod cores;
 mod files;
 mod give;
 mod grants;
+mod live;
 mod permits;
 mod program;
 mod seen;
@@ -40,7 +41,8 @@ use daimon_stream::{Conversation, Line, Page, Reader};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-pub use accept::Accepts;
+pub use accept::{Accepts, Operator};
+use accept::{Asks, Chosen};
 use cores::{Cores, Lacks};
 pub use files::{Files, files};
 pub use grants::{Device, Grants, Unknown};
@@ -49,7 +51,7 @@ pub use sounds::Sounds;
 use stands::{Stands, stands};
 pub use tail::{Kept, Missed, Tail};
 pub use topics::{Row, Topics, list};
-pub use voice::Reads;
+pub use voice::{Reads, Voice};
 
 /// The identity of the documents of the stream.
 const STREAM: &str = "daimon.gateway-stream/v1";
@@ -99,11 +101,50 @@ pub struct Config {
 /// The devices that have access now, and by where each one goes: `door`, or still
 /// the `web`. With their names and no credential.
 pub fn devices(config: &Config) -> Result<Vec<serde_json::Value>, String> {
+    let (person, grants, state) = kept(config)?;
+    seen::devices(grants, person, state).map_err(|e| format!("{e:?}"))
+}
+
+/// The voice that reads aloud here, and who chose it and when, if somebody did.
+pub fn voice(config: &Config) -> Result<serde_json::Value, String> {
+    let reads = config.reads.as_ref().ok_or("nobody reads aloud here")?;
+    let chosen = (reads.chosen(config.state.as_deref())).map_err(|e| format!("{e:?}"))?;
+    let now = reads.reads(chosen.as_ref());
+    let chosen = (chosen.as_ref()).filter(|c| c.voice == now && c.by_them());
+    Ok(serde_json::json!({"voice": now, "chosen": chosen}))
+}
+
+/// The apps that wait to be a device of the person: the code that each one shows,
+/// what it says that it is, and when it asked.
+pub fn asks(config: &Config) -> Result<Vec<serde_json::Value>, String> {
+    let (person, grants, state) = kept(config)?;
+    (Asks::new(Some(state)).all(grants, person)).map_err(|e| format!("{e:?}"))
+}
+
+/// Accepts one of them for the person, in the name of the operator: the one with
+/// this code, or the only one. What it says is `accepted` with which one it was,
+/// `choose` with those that wait, or `nobody`.
+pub fn approve(
+    config: &Config,
+    code: Option<&str>,
+    by: &Operator<'_>,
+) -> Result<serde_json::Value, String> {
+    let (person, grants, state) = kept(config)?;
+    let done = Asks::new(Some(state)).approve(grants, person, code, by);
+    Ok(match done.map_err(|e| format!("{e:?}"))? {
+        Chosen::Accepted(one) => serde_json::json!({"state": "accepted", "device": one}),
+        Chosen::Choose(all) => serde_json::json!({"state": "choose", "waiting": all}),
+        Chosen::Nobody => serde_json::json!({"state": "nobody"}),
+    })
+}
+
+/// Whose devices they are, where they are kept, and the folder of the door.
+fn kept(config: &Config) -> Result<(i64, &grants::Grants, &std::path::Path), String> {
     let person = (config.person.parse())
         .map_err(|_| format!("the person {} is not a number", config.person))?;
     let grants = config.devices.as_ref().ok_or("the devices are not said")?;
     let state = config.state.as_ref().ok_or("its own folder is not said")?;
-    seen::devices(grants, person, state).map_err(|e| format!("{e:?}"))
+    Ok((person, grants, state))
 }
 
 /// What an app asks.

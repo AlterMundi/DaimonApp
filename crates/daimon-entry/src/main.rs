@@ -86,6 +86,7 @@ mod submit;
 mod switch;
 mod telegram;
 mod units;
+mod voice;
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -845,6 +846,8 @@ impl Reports {
             ("skills", "skills.json", false),
             // Only one whose harness says it: its version and the qualified one.
             ("harness", "harness.json", false),
+            // Only one that places the identity before a text of ours.
+            ("identity_placement", "identity-placement.json", false),
             // Only of what chooses at the socket between ways to pay: the
             // seat of an account pool is told by `/status` alone.
             ("seat", "seat.json", false),
@@ -1568,6 +1571,10 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
     if let Some(identity) = standing.clone() {
         let (handle, config) = (handle.clone(), config.clone());
         std::thread::spawn(move || identity.watch(&handle, &config));
+    }
+    {
+        let (handle, dir) = (handle.clone(), config.dir.clone());
+        std::thread::spawn(move || voice::watch(&handle, &dir));
     }
     {
         let (handle, config, reports) = (handle.clone(), config.clone(), reports.clone());

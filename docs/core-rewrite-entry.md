@@ -743,7 +743,10 @@ whether it is exact, `base_sha256` of the base text the request actually sent,
 `standing_sha256`, why where it was not placed first, and the outcome:
 `accepted` (the harness acknowledged the request that carried that text;
 `placement: identity-first`) or `failed` with the error (`identity-first not
-placed`). Choosing a placement records nothing.
+placed`). Choosing a placement records nothing. The latest receipt is also the
+`identity_placement` of `GET /v1/health`, and `/status` has a line `Identity:` when the
+start was not taken, when the text was not placed first, or when the appendix is not
+of the version that runs.
 `--option identity-first=off` is the rollback. Antigravity takes it at its system-prompt rank (agy-sdk replaces
 "You are Antigravity"; ACP appends). Check the appendices against an installed
 harness with `scripts/harness_identity_appendix.py` (copy it with
@@ -925,6 +928,10 @@ command goes on (`tests/core_routes/project_crossing.py`, with each release's ow
 The real harnesses' own subagents, one that a
 subagent starts in the background among them, are checked by hand with a
 stand-in model and no account (`tests/core_routes/project_subagents_real.py`).
+The same run shows that each of them, the session and the session resumed begin
+with the being's identity and have its own text whole, for Claude, Codex and the
+Antigravity SDK. A Codex thread resumed after those texts changed still begins
+with the earlier ones: Codex adds the new ones, whole, after its history.
 Codex by default lets no subagent start another: its adapter sets
 `agents.max_depth` to 2, or to what the body's own configuration says if that is
 more.
@@ -3005,7 +3012,7 @@ somebody closes it.
 | `asked` | no answer yet | the answer; at the check date the owner is told; the owner's `report` closes it |
 | `answered` | answered without a report | the executor's `report` (it is reminded at the check date) or `<daimon-result>`; the owner's `report` |
 | `progress` | something still runs | the same; a worker registered for it wakes the executor at its end, and puts the check off meanwhile |
-| `blocked` | needs somebody, or its checks ran out; shown to the human | any later answer, report or end of the work reopens it; the owner's `report` closes it |
+| `blocked` | needs somebody, or its checks ran out; its owner is told, and `/pending` lists it apart. Only what was opened for the person is shown to them | any later answer, report or end of the work reopens it; the owner's `report` closes it |
 | `done`, `declined` | closed | a new consultation that names it (a `follow` that reopens the same one is a later change); the owner's `report` with `declined`, while its executor is not done |
 
 A request served here is reminded only while nothing works on it: while it waits

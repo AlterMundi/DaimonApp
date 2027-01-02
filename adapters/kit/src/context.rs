@@ -259,6 +259,12 @@ pub fn block(base: &BaseContext, facts: &Facts<'_>) -> String {
             fact(label)
         ));
     }
+    if let Some(voice) = &base.voice {
+        lines.push(format!(
+            "- The voice in which your answers are read aloud to your person is {}.",
+            voice.told()
+        ));
+    }
     lines.push(format!("- Engine: {}.", fact(&base.engine)));
     let harness = if facts.harness == facts.profile {
         fact(facts.harness)
@@ -644,6 +650,20 @@ pub const APPENDICES: &[Appendix] = &[
         [0, 177, 4],
         Some("gpt-6.3-astra")
     ),
+    // 0.180.0 has the same base prompts as 0.177.4, byte for byte (`same_in`
+    // of their sources), so the same files are its own.
+    appendix!(
+        "codex",
+        "codex-0.177.4-gpt-6.2-sol",
+        [0, 180, 0],
+        Some("gpt-6.2-sol")
+    ),
+    appendix!(
+        "codex",
+        "codex-0.177.4-gpt-6.3-astra",
+        [0, 180, 0],
+        Some("gpt-6.3-astra")
+    ),
 ];
 
 /// The first `X.Y.Z` in what a harness says its version is
@@ -785,6 +805,9 @@ pub struct Receipt<'a> {
     pub outcome: Result<(), String>,
 }
 
+/// The latest receipt, for the entry to show (`/status`, `/v1/health`).
+pub(crate) const PLACED: &str = "identity-placement.json";
+
 /// The longest the receipts grow before the older ones are kept aside once.
 const RECEIPTS_MAX: u64 = 1024 * 1024;
 
@@ -826,6 +849,7 @@ pub fn receipt(args: &Args, r: &Receipt<'_>) {
     if args.state_dir.as_os_str().is_empty() {
         return;
     }
+    crate::servers::write_report(args, PLACED, &line);
     let path = args.state_dir.join("identity-placement.jsonl");
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > RECEIPTS_MAX) {
         let _ = std::fs::rename(&path, args.state_dir.join("identity-placement.jsonl.1"));

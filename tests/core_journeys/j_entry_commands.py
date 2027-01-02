@@ -386,7 +386,8 @@ def pending():
         x.say(f'Start it [fixture:worker=Deploy|{x.root}/never]')
         [work] = wait('the worker', lambda: x.observe()['consultations'])
         x.say(f'On commission {work["id"]}, which is still open [fixture:report=blocked:the key of the server]')
-        wait('shown once', lambda: x.texts(f'Blocked: commission {work["id"]}'))
+        wait('blocked', lambda: x.observe()['consultations'][0]['commission']['state'] == 'blocked')
+        assert not x.texts('Blocked: '), 'the person is told of what needs nothing of them'
         # A message with no outcome, and an answer whose send was lost.
         x.say('Lost p1 [fixture:crash_after_accept_once]')
         wait('uncertain', lambda: any(o['outcome'] == 'uncertain' for o in x.observe()['originals']), 60)

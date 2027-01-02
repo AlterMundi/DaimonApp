@@ -626,8 +626,10 @@ impl Core {
         for turn in stopping {
             self.send(&session.id, Request::Interrupt { turn });
         }
+        let voice = self.voice_at_open();
         if let Some(link) = self.links.get_mut(&session.id) {
             link.open_sent = true;
+            link.voice = voice;
         }
         true
     }
@@ -945,7 +947,7 @@ impl Core {
             last.text.push_str(&note);
         }
         if let Some(first) = inputs.first_mut()
-            && let Some(note) = self.aloud_note(conv, &turn_id, None)
+            && let Some(note) = self.heard_note(sid, conv, &turn_id, None)
         {
             first.text = format!("{note}\n\n{}", first.text);
         }
@@ -1138,7 +1140,7 @@ impl Core {
             if let Some(note) = self.given_before(&o, sid, &[]) {
                 input.text.push_str(&note);
             }
-            if let Some(note) = self.aloud_note(conv, &turn.id, Some(&aid)) {
+            if let Some(note) = self.heard_note(sid, conv, &turn.id, Some(&aid)) {
                 input.text = format!("{note}\n\n{}", input.text);
             }
             o.attempts.push(aid);

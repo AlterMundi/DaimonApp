@@ -1,6 +1,7 @@
 {
   "harness": "codex",
   "version": "0.177.4",
+  "same_in": ["0.180.0"],
   "model": "gpt-6.2-sol",
   "capture": "codex exec base instructions (first developer message) against a loopback provider, with the 0.177.4 ChatGPT model catalog",
   "blocks": [
