@@ -1258,7 +1258,7 @@ jobs:
           python3 -B scripts/topic/open_topic_test.py
           python3 -B scripts/topic/move_topic_test.py
           python3 -B scripts/topic/sweep_test.py
-          python3 -B scripts/m5/telegram_relay_test.py
+          python3 -B scripts/telegram_relay_test.py
           python3 -B scripts/topic/releases_test.py
           python3 -B scripts/topic/topic_unfinished_test.py
           python3 -B scripts/live_probes_test.py
@@ -1528,7 +1528,8 @@ jobs:
           set -o pipefail
           git fetch --quiet --depth=1 origin "$EARLIER_RELEASE"
           git archive "$EARLIER_RELEASE" scripts | tar -x -C earlier-release
-          cp earlier-release/scripts/m5/telegram_relay.py earlier-release/scripts/
+          # Releases up to the twenty-seventh have the relay in scripts/m5.
+          [ -f earlier-release/scripts/telegram_relay.py ] || cp earlier-release/scripts/m5/telegram_relay.py earlier-release/scripts/
           cargo build --locked -p telecodex
           python3 -B tests/core_routes/pause_crossing.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/debug/telecodex target/debug/daimon-engine-flag earlier-release 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" pause_crossing
       - name: The app's stream, whole texts included, is written and read by the release before too

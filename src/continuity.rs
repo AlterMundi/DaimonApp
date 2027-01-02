@@ -2613,8 +2613,7 @@ pub(crate) fn cli(args: &[String]) -> Result<()> {
             let topic = args.options.get("topic").context(USAGE)?;
             let (chat, thread) = topic.split_once(':').context("--topic CHAT:THREAD")?;
             let (chat, thread): (i64, i64) = (chat.parse()?, thread.parse()?);
-            let config: crate::config::Config =
-                toml::from_str(&std::fs::read_to_string(config_path)?)?;
+            let config = crate::config::Config::read(config_path.as_ref())?;
             let flag = config
                 .engine_flag
                 .context("The profile has no [engine_flag]")?;

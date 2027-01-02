@@ -45,15 +45,16 @@ pub(super) async fn apply(
 ) -> Result<serde_json::Value> {
     let title = validate_title(title)?;
     shared.store.set_explicit_session_title(key, title)?;
-    let native = if routing::portable_topic(shared, key).is_some() {
-        "saved"
-    } else {
-        match sync_native_title(shared, key).await {
-            Ok(true) => "renamed",
-            Ok(false) => "pending_first_start",
-            Err(_) => "unconfirmed",
-        }
-    };
+    let native =
+        if shared.engine_flag.old_engine_off() || routing::portable_topic(shared, key).is_some() {
+            "saved"
+        } else {
+            match sync_native_title(shared, key).await {
+                Ok(true) => "renamed",
+                Ok(false) => "pending_first_start",
+                Err(_) => "unconfirmed",
+            }
+        };
     let topic = if key.thread_id > 0 {
         match shared
             .telegram

@@ -41,6 +41,10 @@ A10. a message to a topic that the engine before still serves begins its move, a
     once.
 A6. an entry whose configuration has both homes, or none, does not start and
     says why; the entry of an earlier release refuses the configuration.
+A14. daimon-deploy's own canary, with the engine before switched off: its target
+    is a conversation of the new core, served by this entry with the `canary`
+    profile, that costs nothing. It proves the Gateway's door, the journal, the
+    entry and the answer shown in the app, twice; with that entry gone it fails.
 Z.  the Bot API was asked nothing.
 
 usage: j_app_only.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag>
@@ -528,7 +532,39 @@ def refused(x, general):
     report('A6 a configuration has one home', said, {'both': (True, True), 'none': (True, True), 'back': True})
 
 
+def canary():
+    sys.path.insert(0, str(HERE.parents[1] / 'deploy' / 'daimon-deploy'))
+    import daimon_deploy
+    with App() as x:
+        x.j.stop()
+        text = x.j.config.read_text()
+        x.j.config.write_text(text.replace('cross_engine = false\n', 'cross_engine = false\nold_engine_off = true\n'))
+        # As in the beings that moved: their general keeps the thread it had, by
+        # which the canary finds the answer in the conversation.
+        with sqlite3.connect(x.db, timeout=5) as db:
+            db.execute("UPDATE sessions SET codex_thread_id='native-general', force_fresh_thread=0 WHERE thread_id=1")
+        x.j.start()
+        x.j.wait_control_socket(x.j.socket)
+        entry = x.entry(TOPIC, 'Beta', adapter={'program': ADAPTER, 'profile': 'canary', 'args': []})
+        natives = len(x.j.packets)
+
+        def run(timeout):
+            return daimon_deploy.canary(x.j.binary, str(x.j.config), {'target': 'Beta', 'timeout_seconds': timeout})
+        try:
+            served = [run(60), run(60)]
+            entry.kill()
+            gone = run(8)
+            report('A14 the deploy canary goes through the production entry', {
+                'state': [r['state'] for r in served], 'served by': [r.get('served_by') for r in served],
+                'entry gone': gone['state'], 'turns of the engine before': len(x.j.packets) - natives},
+                {'state': ['verified'] * 2, 'served by': ['new_core'] * 2, 'entry gone': 'failed', 'turns of the engine before': 0})
+        except BaseException:
+            print(entry.tail(), file=sys.stderr)
+            raise
+
+
 def main():
+    canary()
     with App() as x:
         general = x.entry(GENERAL, 'General')
         topic = x.entry(TOPIC, 'Beta', ask_outside=True)

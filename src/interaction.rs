@@ -320,16 +320,6 @@ pub struct InteractionConfig {
     /// Stop a topic that keeps sending the same reply. See docs/repetition-guard.md.
     #[serde(default)]
     pub repetition_guard: RepetitionGuardConfig,
-    /// Retired. Accepted so existing profiles still load, and ignored: every
-    /// handoff starts its work in the receiving topic's first turn.
-    #[serde(default, rename = "handoff_acknowledgement_topics")]
-    pub _retired_handoff_acknowledgement_topics: serde::de::IgnoredAny,
-    /// Retired. Gateway never answers a topic through another provider when
-    /// its own is exhausted (Nicolás, 2026-12-08): the topic keeps its quota
-    /// notice and waits; switching provider is only an explicit human
-    /// decision. Accepted so existing profiles still load, and ignored.
-    #[serde(default, rename = "provider_fallback")]
-    pub _retired_provider_fallback: serde::de::IgnoredAny,
     pub goose_foreground: Option<ForegroundConfig>,
     pub muse_foreground: Option<ForegroundConfig>,
     pub qwen_foreground: Option<ForegroundConfig>,
@@ -1936,16 +1926,6 @@ pub fn worker_result(text: &str) -> (&str, Option<Coverage>) {
 mod tests {
     use super::*;
 
-    /// A profile that still names the retired provider fallback loads.
-    #[test]
-    fn a_retired_provider_fallback_section_still_loads() {
-        let cfg = toml::from_str::<InteractionConfig>(
-            "human_id=100\nchat_id=-5\ntopic_id=1\n[provider_fallback]\nenabled=true\nmin_wait_seconds=5\n",
-        )
-        .unwrap();
-        cfg.validate().unwrap();
-    }
-
     #[test]
     fn claude_quota_resume_topics_accept_all_or_a_list() {
         let parse =
@@ -2122,8 +2102,6 @@ mod tests {
             original_delivery: Default::default(),
             supervision: Default::default(),
             repetition_guard: Default::default(),
-            _retired_handoff_acknowledgement_topics: serde::de::IgnoredAny,
-            _retired_provider_fallback: serde::de::IgnoredAny,
             goose_foreground: None,
             muse_foreground: None,
             qwen_foreground: None,
@@ -2339,15 +2317,6 @@ mod native_host_restrictions_tests {
                 toml::from_str(&format!("{base}idle_status_card_seconds = {seconds}\n")).unwrap();
             assert!(config.validate().is_err(), "{seconds}");
         }
-    }
-
-    #[test]
-    fn retired_handoff_acknowledgement_topics_still_load() {
-        let config: InteractionConfig = toml::from_str(
-            "human_id = 100\nchat_id = 100\ntopic_id = 1\nhandoff_acknowledgement_topics = [7]\n",
-        )
-        .unwrap();
-        config.validate().unwrap();
     }
 
     #[test]
