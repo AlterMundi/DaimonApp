@@ -92,16 +92,25 @@ recorded: what was not recorded is not said.
   before in a conversation of a group is seen in the app by them and by nobody else: the others
   have it where they had it. `plan` counts, by conversation, what the old web showed to another
   person, and where there is any `apply` writes nothing until it is decided.
-- **What is joined.** A row whose document the core already has is that document, where the source's
-  id, its author's identifier, its words and its files are the same. That document is not written:
-  who sees it stays as the core says, which may be everybody of that conversation. In the house where this was
-  measured (01/01/2027) the old web had shown nothing to another person; of 36,533 documents
-  joined, 33,266 were for everybody of their conversation and 3,267 for the paired person, and all those
-  conversations are of that person alone.
-- **What is seen twice.** Where one of those is not the same, the row has a document of its own
-  beside the one of the core: the app shows the row once, and the being finds the words twice in
-  its own record. `plan` and `apply` count them. A row that says it is of the person, where its
-  source's own table does not, is shown as of an author not known.
+- **Where its words are.** Every row with words or files has a document of its own. None is said to
+  be one that the core had, not even with the same id, author and words: those stay as they were.
+  Where the core had the same words, the app shows the row once and the being finds them twice in
+  its own record (`seen twice`). A row that an entry wrote in the index stays as it wrote it.
+- **Who wrote it.** The author is who the tables of the source say, by their identifier, also where
+  they were told after the row was written (a message received over Matrix). Where nobody is
+  recorded, or two tables contradict each other, it is not known, and the app shows it so: never
+  as of the person.
+- **Where it lives.** A row that is of another conversation now goes there, and what the pass had
+  written of it in the earlier one is taken away once the index says so. Where that core is open,
+  `apply` says how many stay and ends with 3: another run does the rest.
+- **Files that only the source's table names** (`only in their table`) are counted apart: their rows
+  do not link them, so the app cannot open them and nothing keeps them: a staged one goes after its
+  30 days.
+- **How much it is.** Measured on a copy of one house (02/01/2027), in 109 to 160 s: 157,042 rows, of which
+  150,337 are in the index and 6,705 are text. Of those in the index, 49,302 have a document of their own
+  (39,192 of them with words that the core had too: `seen twice`), 12,983 are as an entry wrote them, and 88,052
+  have nothing to read. The rows name 71 files, 82 MB. Another 405 rows have files in their source's table only: of those files,
+  366 are there yet and 62 are not. The old web had shown nothing to another person.
 - **The block for the machine** that an answer ended with is not in its words, as it was not in what
   was published; where the links did not have it as `claim` they have it as `block`.
 

@@ -7,7 +7,9 @@ S1. an entry opens a core with what the pass moved there: to it all is as it was
 S2. another entry serves meanwhile, and writes the same store, its core and the index: the pass leaves that conversation alone, says so and ends with 3. Nothing that
     the entry wrote is lost or changed, and when it is closed another run does the rest.
 S4. a file that the person sends and one that the entry sends are named by their rows: they are kept for as long as those, and once the core has let go of them and
-    the entry has swept what is staged, the door of the apps gives both.
+    the entry has swept what is staged, the door of the apps gives both. The person sends the same file again then: who serves the web has it too, as any new one.
+S6. the pass comes before the entry tells the index of its own rows, one of which is not of the person whatever it says: the entry finds them there as it starts,
+    complains of none and changes none.
 S3. (only with the earlier release's programs) the earlier entry, with its own adapter, opens a core with every kind of document that the pass moves: it begins
     no turn, sends nothing by it, sees none of it and serves. This release goes on after it, and each of those documents is as the pass wrote it.
 S5. (the same) the file of a row comes again to the earlier entry, which sweeps it 30 days later: the row still has it, by the door, and the pass agrees.
@@ -29,9 +31,10 @@ import time
 from contextlib import closing
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
-sys.path[1:1] = [str(REPO / 'scripts/topic')]
+sys.path[1:1] = [str(REPO / 'scripts/topic'), str(REPO)]
 import seed_being_index_test as real
 
+from dashboard.files import read_kept
 from harness import run
 from j_files import BIN, CHAT, THREAD, Rig, kept, wait
 
@@ -118,6 +121,11 @@ class Beside(Rig):
         return self.first.flag(*args)
 
 
+def echo(session):
+    """What the pass calls what the being had sent over Matrix there."""
+    return f'd-moved-core_deliveries-{HUMAN}/{CHAT}:{THREAD + session - 1}/matrix:{session}{SENT[1:]}-reply'
+
+
 def stops(x):
     x.entry.kill()
     x.entry.wait(10)
@@ -153,6 +161,7 @@ def opens_with_it():
         wait('the index has what was said', lambda: b.index.exists() and b.whole())
         b.history(1)
         b.history(2)
+        wait('its message shows that it is answered', lambda: all(o['receipts']['shown']['stage'] == 'answered' for o in record(b.x)[1].values()))
         seen = record(b.x)
         stops(b.x)
         stops(b.y)
@@ -162,8 +171,9 @@ def opens_with_it():
         assert before, b.rows()
         n = len(b.x.bot.sent)
         b.x.start()
-        assert record(b.x) == seen, 'to the core all is as it was'
-        assert set(past(b.x)) == {f'm-1{SENT[1:]}', 'd-moved-turns-1-reply', 'o-moved-conversation_inputs-h1-original'}, past(b.x).keys()
+        now = record(b.x)
+        assert now == seen, ('to the core all is as it was', [(was.get(id), its.get(id)) for was, its in zip(seen, now) for id in {*was, *its} if was.get(id) != its.get(id)])
+        assert set(past(b.x)) == {echo(1), 'd-moved-turns-1-reply', 'o-moved-conversation_inputs-h1-original'}, past(b.x).keys()
         answers(b.x, 2)
         assert [m.get('text') for m in b.x.bot.sent[n:]] == [b.x.texts('Answer 2')[-1]], b.x.bot.sent[n:]
         turns = b.x.observe()['turns']
@@ -208,9 +218,9 @@ def while_another_serves():
         b.y.start()
         deliveries, _ = record(b.y)
         assert sum(f'Answer {i}' == d['text'] for i in range(1, n + 1) for d in deliveries.values()) == n, 'each answer is there once'
-        assert f'm-2{SENT[1:]}' in past(b.y) and not set(past(b.y)) & set(deliveries), deliveries.keys()
+        assert echo(2) in past(b.y) and not set(past(b.y)) & set(deliveries), deliveries.keys()
         _, new, documents = b.rows()
-        assert [documents.get(row[0]) for row in new if row[2].endswith(SENT[1:])] == [f'm-{i}{SENT[1:]}' for i in (1, 2)], 'the entry left no place, and the pass filled it'
+        assert [documents.get(row[0]) for row in new if row[2].endswith(SENT[1:])] == [echo(i) for i in (1, 2)], 'the entry left no place, and the pass filled it'
         assert len(set(documents.values())) == len(documents), 'two rows share a document'
 
 
@@ -229,11 +239,47 @@ def files_stay():
         assert {path.name for path in kept_of(b.x).iterdir()} == set(named())
         kept(b.x)
         sweeps(b.x)
-        assert not list((b.x.root / 'flag.sqlite.files').iterdir()), 'what is kept is not staged again'
+        sent, made = named()
+        staged = b.x.root / 'flag.sqlite.files'
+        assert not (staged / made).exists(), 'what is kept is not staged again'
+        (staged / sent).unlink(missing_ok=True)  # the entry has it for a day yet, and stages it as it starts
+        b.x.bot.files['again'] = body
+        b.x.say(document={'file_id': 'again', 'file_size': len(body), 'file_name': 'plano.pdf', 'mime_type': 'application/pdf'}, caption='Again [fixture:reply=It came again]')
+        wait('the row of the same file', lambda: named() == [sent, made, sent])
+        assert read_kept(b.x.root / 'flag.sqlite', sent, len(body), len(body)) == body, 'who serves the web reads only what is staged'
+        assert (staged / sent).stat().st_ino == (kept_of(b.x) / sent).stat().st_ino, 'one file with two names'
+        wait('its answer', lambda: b.x.texts('It came again'))
+        kept(b.x)
         stops(b.x)
         stops(b.y)
         code, said = b.ended(b.seeds())
-        assert (code, said['compared']['files'], said['files']['files'], said['files']['not_named']) == (0, 2, 2, 0), said
+        assert (code, said['compared']['files'], said['files']['files'], said['files']['not_named']) == (0, 3, 2, 0), said
+
+
+def the_pass_before_its_entry():
+    with Being() as b:
+        answers(b.x, 1)
+        wait('the index has what was said', lambda: b.index.exists() and b.whole())
+        stops(b.x)
+        stops(b.y)
+        for path in b.at.glob('being-stream.sqlite3*'):
+            path.unlink()
+        with closing(sqlite3.connect(b.x.root / 'entry/core.sqlite')) as db, db:  # as in a group: somebody else wrote it
+            db.execute("UPDATE docs SET body = json_set(body, '$.author.id', '999') WHERE kind = 'original'")
+        code, said = b.ended(b.seeds())
+        assert (code, said['ways'].get('by its entry', 0), said['ways']['own document']) == (0, 0, 2), said
+
+        def index():
+            with closing(sqlite3.connect(b.index)) as db:
+                return db.execute('SELECT seq, core, doc, id, links, moved FROM stream ORDER BY seq').fetchall()
+        before = index()
+        assert ['peer'] == [json.loads(links)['role'] for _, _, doc, _, links, _ in before if doc == 'original'], before
+        b.x.start()
+        answers(b.x, 2)
+        wait('the index has what came later', lambda: b.whole() and len(index()) > len(before))
+        assert index()[:len(before)] == before, (before, index())
+        assert 'something else is there' not in (b.x.root / 'entry.log').read_text()
+        whole(b)
 
 
 def kept_of(x):
@@ -245,14 +291,21 @@ def sweeps(x, program=None):
     stops(x)
     staged, before = list((x.root / 'flag.sqlite.files').iterdir()), time.time() - 31 * 24 * 3600
     assert staged
-    for path in staged:
-        os.utime(path, (before, before))
-    x.start(program)
 
     def old(path):
         with contextlib.suppress(FileNotFoundError):
             return path.stat().st_mtime < before + 3600
-    wait('the sweep', lambda: not any(map(old, staged)))
+    for path in staged:
+        os.utime(path, (before, before))
+    for last in (False, False, True):
+        x.start(program)
+        # It looks once as it starts, and not while it stages a file itself: it looks again an hour later, or as it starts again.
+        try:
+            return wait('the sweep', lambda: not any(map(old, staged)), 20 if last else 5)
+        except AssertionError:
+            if last:
+                raise
+            stops(x)
 
 
 def with_the_earlier():
@@ -332,4 +385,5 @@ if __name__ == '__main__':
          ('S5 the file of a row comes again to the earlier release, which sweeps it, and the row still has it', the_same_file_again_in_the_earlier)] if len(sys.argv) > 3 else [
         ('S1 an entry opens a core with what the pass moved, and goes on as before', opens_with_it),
         ('S2 another entry serves and writes meanwhile: its core is left for another run', while_another_serves),
-        ('S4 a file that a row names is kept with its row and the door gives it', files_stay)])
+        ('S4 a file that a row names is kept with its row and the door gives it', files_stay),
+        ('S6 the rows that the pass brought before their entry told of them stay as they are', the_pass_before_its_entry)])
