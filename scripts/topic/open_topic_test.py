@@ -438,12 +438,10 @@ class Case(unittest.TestCase):
         self.assertEqual((sent.call_count, found['said']['failed']['end']), (1, 'unknown'))
 
     def test_who_repairs_reads_whether_the_person_was_told(self):
-        host, at = self.host(), self.at()
+        host, at = self.host(moves={'repairs': '100:1'}), self.at()
         for end, words in (('said', 'the person was told'), ('unknown', 'not known whether the person was told')):
             record = {**NEW('100:60', 'Garden'), 'moved': True, 'state': 'failed', 'why': 'x'}
-            moves = mock.Mock()
-            moves.wakes = lambda _, how: how
-            with mock.patch.object(host, 'post', return_value=(end, None)), mock.patch.object(open_topic.move_topic, 'Moves', return_value=moves), \
+            with mock.patch.object(host, 'post', return_value=(end, None)), \
                     mock.patch.object(host, 'flagged'), mock.patch.object(host, 'wake', return_value=True) as woke:
                 host.tell(at, record, 'failed')
             self.assertIn(words, woke.call_args.args[1])
@@ -503,25 +501,6 @@ class Case(unittest.TestCase):
         self.tick(self.host())
         self.assertFalse((at / 'before').exists())
 
-    def test_what_a_topic_asked_of_itself_is_not_waited_for(self):
-        flag, old = self.state / 'flag', self.state / 'old'
-        (self.at() / 'opening.json').write_text(json.dumps({**NEW('100:60', 'Garden'), 'moved': 'hv', 'state': 'open'}))
-        with contextlib.closing(sqlite3.connect(flag)) as db, db:
-            db.executescript('CREATE TABLE conversations(id, name); CREATE TABLE owners(conversation, engine, revision);'
-                             'CREATE TABLE obligations(id, requester, executor, instruction, author, state, withdrawn_at); CREATE TABLE obligation_events(obligation, kind)')
-        with contextlib.closing(sqlite3.connect(old)) as db, db:
-            db.executescript('CREATE TABLE interaction_session_requests(caller_chat, caller_topic, target_instruction, phase); CREATE TABLE interaction_instructions(id, phase, doc)')
-        host = self.host(old_store=str(old))
-        host.flag = ['flag', str(flag)]
-        moved = json.dumps({'target': {'chat_id': 100, 'thread_id': 60}, 'moved': {'as': 'asked'}})
-        with mock.patch.object(host, 'flagged', return_value=[]):
-            for by, waits in ((60, []), (61, ['100:60'])):
-                with contextlib.closing(sqlite3.connect(old)) as db, db:
-                    db.execute("INSERT INTO interaction_session_requests VALUES(100, ?, ?, 'requested')", (by, f'i{by}'))
-                    db.execute("INSERT INTO interaction_instructions VALUES(?, 'cancelled', ?)", (f'i{by}', moved))
-                self.assertEqual([w['conversation'] for w in host.waiting()], waits)
-        self.assertEqual(host.troubles, [])
-
     def test_one_topic_that_breaks_holds_no_other_and_is_told(self):
         (self.at('t61') / 'opening.json').write_text('{damaged')
         host = self.host()
@@ -569,14 +548,6 @@ class Case(unittest.TestCase):
             open_topic.fcntl.flock(lock, open_topic.fcntl.LOCK_EX)
             self.assertEqual(self.tick(self.host(), ['100:61', '100:62', '100:63']), ['t63'])
 
-    def test_the_sweep_has_its_turn_while_something_waits_in_one_set_up_under_another_name_that_runs(self):
-        (self.at('garden') / 'entry.json').write_text(json.dumps({'conversation': {'id': '100:61'}}))
-        for waits, units, turn in ((['100:61'], ['daimon-garden'], 1), (['100:61'], [], 0), (['100:62'], ['daimon-garden'], 0), ([], [], 1)):
-            with self.subTest(waits=waits, units=units), mock.patch.object(open_topic.sweep.Sweep, 'tick') as tick, mock.patch.object(open_topic.Host, 'care', return_value=False):
-                host = self.host()
-                self.tick(host, waits, units)
-                self.assertEqual((tick.call_count, host.troubles), (turn, []))
-
     def test_one_that_runs_and_does_not_give_what_came_is_told_after_its_time(self):
         host, at, clock = self.host(), self.at(), [1000000.0]
         self.core(at)
@@ -606,11 +577,10 @@ class Case(unittest.TestCase):
             self.assertEqual(tell.call_count, 0)
 
     def test_a_stop_whose_end_nobody_saw_is_gone_on_with_also_in_one_set_up_by_hand(self):
-        for name in ('t60', 'by-hand', 't61', 't62', 't63'):
+        for name in ('t60', 'by-hand', 't62', 't63'):
             at = self.at(name)
             if name != 't63':
                 (at / 'stopping').touch()
-        (self.at('t61') / 'move.json').write_text('{"state": "moving"}')  # its move ends it
         host = self.host()
         with open(self.at('t62') / 'switch.lock', 'a') as lock:  # who asked is still there
             fcntl.flock(lock, fcntl.LOCK_EX)

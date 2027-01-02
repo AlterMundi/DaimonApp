@@ -1,6 +1,6 @@
 //! The conversation's ingress, from the flag journal only.
 //!
-//! The old engine journals every item of a conversation the flag names
+//! The Gateway journals every item of a conversation the flag names
 //! `new`: Telegram updates (also a stop typed in a message, as a control),
 //! web and voice submissions and instructions routed from the app (answered
 //! in the app through the Gateway, gateway.rs), Tribu requests by a member
@@ -46,7 +46,7 @@ pub(crate) enum Item {
     Media(Box<Incoming>, Brought),
     /// The same, read: what is left of the message, and what its human is told.
     Read(Box<Option<Incoming>>, Option<String>),
-    /// A request of an old-engine conversation (`receive_request`).
+    /// A request of a conversation of the Gateway (`receive_request`).
     Request(Box<SessionRequest>),
     /// A conversation control (`stop`), applied once.
     Control(String),
@@ -163,7 +163,7 @@ fn asked(name: &str, args: &str) -> String {
 
 fn unavailable_text(command: &str) -> String {
     format!(
-        "{command} is not available in this conversation yet (it runs on the new engine). Nothing was changed; the conversation keeps serving."
+        "{command} is not available in this conversation yet. Nothing was changed; the conversation keeps serving."
     )
 }
 
@@ -944,7 +944,7 @@ fn who_asked(config: &Config, e: &JournalEntry) -> Option<(ReturnAddress, String
     Some((reply, name))
 }
 
-/// A request of an old-engine conversation, from the door or the journal:
+/// A request of a conversation of the Gateway, from the door or the journal:
 /// one original of that session, whatever is sent again, and in the same
 /// commit the post that shows it in this conversation's topic, unless the
 /// sender kept it private. Its answer stays internal and returns through the
@@ -1102,15 +1102,14 @@ fn named_author(p: &Value) -> Option<Author> {
     })
 }
 
-/// The longest objective `/goal` sets (the old engine's bound).
+/// The longest objective `/goal` sets.
 const MAX_OBJECTIVE: usize = 4_000;
 
-/// The `/goal` command's arguments, read as the old engine reads them
-/// (`src/app/goals.rs` and `session_goal.rs`' `human_action`: the arguments
+/// The `/goal` command's arguments (the arguments
 /// trimmed, the keywords in any case, `stop`, `off`, `reset`, `none` and
 /// `cancel` also clear): none shows the goal; `pause`, `resume`, `clear`;
 /// `edit OBJECTIVE` and any other text set the objective. `edit` alone
-/// opened the old engine's reply editor, which this entry does not have: it
+/// opened the Gateway's reply editor, which this entry does not have: it
 /// is answered, nothing changes.
 fn goal_op(args: &str) -> Result<HumanGoal, String> {
     let args = args.trim();
@@ -1231,7 +1230,7 @@ fn command(
             match paired(config, author, &reply, "open a new session here") {
                 Ok(author) => Item::New {
                     author,
-                    // Text after `/clear` names nothing, as in the old engine.
+                    // Text after `/clear` names nothing, as in the Gateway.
                     name: if new == "/new" { name } else { "" }.to_owned(),
                     reply,
                 },
@@ -1792,7 +1791,7 @@ pub(crate) fn web(config: &Config, p: &Value) -> Item {
 
 /// A public Tribu @mention by a member of the tribe: an original, with
 /// the Gateway's text (the request and how to answer it publicly); its answer
-/// is shown in this conversation's topic, where the old engine showed it.
+/// is shown in this conversation's topic, where the Gateway showed it.
 fn tribe(config: &Config, p: &Value) -> Item {
     let text = p["text"].as_str().unwrap_or_default();
     if text.trim().is_empty() {
@@ -1972,7 +1971,7 @@ fn returned(config: &Config, entry: EntryPoint, p: &Value, dedup: &str) -> Item 
     };
     let dedup = format!("instruction:{instruction}");
     match (p["obligation"].as_str(), p["from"].as_str()) {
-        // The old engine refuses it first, with the reason.
+        // The Gateway refuses it first, with the reason.
         (Some(_), Some(_)) if !config.cross_engine => {
             Item::Refused("a session request while coordination is off".into())
         }
@@ -2025,8 +2024,8 @@ fn album(u: &Value) -> bool {
 }
 
 /// A button pressed in this conversation's own topic. Those of `/pending`
-/// carry the command they stand for, from whoever pressed them; of the old
-/// engine's, the ones of its list open the one there is now.
+/// carry the command they stand for, from whoever pressed them; of the
+/// Gateway's, the ones of its list open the one there is now.
 fn pressed(config: &Config, q: &Value) -> Item {
     let m = &q["message"];
     let at = (m["chat"]["id"].as_i64(), m["message_thread_id"].as_i64());
@@ -2062,7 +2061,7 @@ fn pressed(config: &Config, q: &Value) -> Item {
         .unwrap_or_else(|| Item::Refused("a button with no command".into()))
 }
 
-/// A Telegram update journaled by the old engine for this conversation.
+/// A Telegram update journaled by the Gateway for this conversation.
 fn telegram(config: &Config, u: &Value, control: bool, stop: bool) -> Item {
     if u["callback_query"].is_object() {
         return pressed(config, &u["callback_query"]);
@@ -2088,7 +2087,7 @@ fn telegram(config: &Config, u: &Value, control: bool, stop: bool) -> Item {
     if stop {
         return Item::Control("stop".into());
     }
-    // The operation in `x_control` is the old engine's own recognition of a
+    // The operation in `x_control` is the Gateway's own recognition of a
     // command or a typed stop. State changes only on it, applied as it is: an
     // update without it is an ordinary message, whatever its text or caption
     // says (switch-on requires a Gateway that records it; review r3).
@@ -2110,7 +2109,7 @@ fn telegram(config: &Config, u: &Value, control: bool, stop: bool) -> Item {
         }
         return item;
     }
-    // A control the old engine did not name: no state change. It journals the
+    // A control the Gateway did not name: no state change. It journals the
     // members of an album as controls too (#1554).
     if control && !album(u) && !forwarded {
         return unavailable("This control");
@@ -2152,7 +2151,7 @@ fn telegram(config: &Config, u: &Value, control: bool, stop: bool) -> Item {
     incoming.envelope = Some(envelope);
     match brought {
         // What anyone sends in this conversation's own chat and thread is
-        // read (Nicolás, 2026-12-19); the old engine read only its human's.
+        // read (Nicolás, 2026-12-19); the Gateway read only its human's.
         Some(brought) => Item::Media(Box::new(incoming), brought),
         None => match answers(m).filter(|_| paired && !forwarded) {
             Some(item) => Item::Reply(Box::new(incoming), item),

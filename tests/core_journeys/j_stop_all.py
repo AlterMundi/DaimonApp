@@ -7,7 +7,7 @@ is short: the message that orders it has an older date.
 P1. switched off, which is how it ships: nothing is stopped, not even the topic
     where it is written, and the person reads that. Switched on, somebody
     else's words, a forwarded message and DaimonApp stop nothing.
-P2. the person orders it in a topic of the old engine. A turn that runs is cut
+P2. the person orders it in a Topic that nobody serves. A turn that runs is cut
     and says so; one line says how many stopped, on which host and until when,
     and another names what cannot be told and what has no process. Asked in a
     group, the group reads none of it.
@@ -34,8 +34,7 @@ import sys
 import time
 
 import j_rewrite_entry as rw
-from j_reverse_door import alpha_entry, down
-from j_rewrite_entry import cli, report, wait
+from j_rewrite_entry import another_entry, cli, down, report, wait
 
 WINDOW = 140  # seconds left of the fifteen minutes; the entries bound what they write in a chat in a minute
 HOST = pathlib.Path('/proc/sys/kernel/hostname').read_text().strip()
@@ -60,7 +59,7 @@ class Topic:
         self.start()
 
     def start(self):
-        self.proc, self.observe = alpha_entry(self.x, self.key, self.name, **self.extra)
+        self.proc, self.observe = another_entry(self.x, self.key, self.name, **self.extra)
 
     def say(self, text, **more):
         self.x.j.admit(text, topic=self.thread, message_fields=sent(), **more)
@@ -112,7 +111,7 @@ def state(x):
 
 
 def off():
-    x = rw.Rig(cross_engine=False)
+    x = rw.Rig()
     try:
         x.say('Work [fixture:slow=3000,reply=worked all along]')
         wait('its turn runs', lambda: any(t['state'] == 'running' for t in x.observe()['turns']))
@@ -157,7 +156,6 @@ def paused(x, nine, ten, eleven):
     assert summary.startswith(f'4 stopped on {HOST}.') and 'not known: #Eleven.' in summary, summary
     assert f'#{x.chat}:12' in summary.splitlines()[-1] and 'no process' in summary, summary
     x.j.admit('/stop all status', topic=7, message_fields={**sent(), 'chat': {'id': GROUP, 'type': 'supergroup'}})
-    x.j.sent_originals.pop()  # of the group: the check at the end looks for each one in the private chat
     wait('the group reads where the answer is', lambda: heard(x, GROUP))
     assert heard(x, GROUP) == ['I answered you in our private chat.'], heard(x, GROUP)
     assert len([t for t in heard(x, PERSON) if '#Eleven' in t]) == 2, heard(x, PERSON)
@@ -283,7 +281,7 @@ def releases(root):
 
 def main():
     off()
-    x = rw.Rig(cross_engine=False, app=True, flag=releases, settings={'ask_outside': True})
+    x = rw.Rig(app=True, flag=releases, settings={'ask_outside': True})
     topics = []
     try:
         x.kill()

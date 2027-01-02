@@ -11,7 +11,7 @@
 //! `crate::holds`), and, apart, the requests the daimon holds until their
 //! conditions hold, with what each waits for, and what was not confirmed: messages with no
 //! certain outcome and answers that may not have arrived. The native
-//! questions of a harness, which the old engine lists too, are not recorded:
+//! questions of a harness, which the Gateway lists too, are not recorded:
 //! the list says so.
 //!
 //! Each one can be opened whole, answered, said to be done or cancelled, and

@@ -1,6 +1,6 @@
 //! Custody validators of owner-selected MCP servers ([`crate::servers`]): the
-//! checks the old engine makes before it registers the same server, no more.
-//! Like the old engine, each writes the validated selector into the server's
+//! checks the Gateway makes before it registers the same server, no more.
+//! Like the Gateway, each writes the validated selector into the server's
 //! command line itself, so the server cannot be started with another.
 
 use std::io::Read as _;
@@ -55,7 +55,7 @@ pub enum Custody {
         /// The directory of credentials, `TOPIC.json` each.
         grants: PathBuf,
     },
-    /// The old Gateway's general duties for a conversation the new core owns
+    /// The Gateway's general duties for a conversation the new core owns
     /// (#1785): its `interaction_controller` (`daimon-gateway --new-core-mcp
     /// CONFIG CHAT:THREAD`), for the conversation's own topic in this chat.
     /// The Gateway authorizes every call (its configured general, owned by the

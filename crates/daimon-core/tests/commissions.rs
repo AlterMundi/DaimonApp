@@ -1092,7 +1092,7 @@ fn an_executor_that_forgets_is_reminded() {
 /// harness takes messages into a running turn: it is not put into that turn,
 /// whose end would leave it with nobody. It gets the next turn, with nobody's
 /// message in between, and one that closes without a report is woken again
-/// with the request (reported by another daimon of the old engine, where a
+/// with the request (reported by another daimon of the Gateway, where a
 /// request that entered a running turn was forgotten at its end).
 #[test]
 fn a_request_during_a_turn_is_not_lost_with_that_turn() {

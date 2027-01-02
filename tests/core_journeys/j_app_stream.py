@@ -3,7 +3,7 @@
 (#1827): the production entry writes its originals, replies and statuses to
 the paired human's integrator stream, which the dashboard reads.
 
-Fixture: the release build of the old engine creates its store (schema and
+Fixture: the release build of the Gateway creates its store (schema and
 the stream's triggers) and stops, as in tests/integrator_stream_topic_io.py;
 the paired human's topic -1001:8 is a session there, as a topic that moved
 keeps its session. daimon-entry serves that topic with the reference
@@ -20,8 +20,8 @@ S2. a Stop during a turn: the turn's interrupted status reaches the stream;
     the workspace shows the message with no working mark.
 S3. a restart writes the history again and adds nothing; a later message
     is appended after it, in order.
-S4. another topic's session gets nothing, and nothing is written to the old
-    engine's own sources.
+S4. another topic's session gets nothing, and nothing is written to the
+    Gateway's own sources.
 
 Review of #1849 (SabioAstra, 2967), each a reproduction that failed on the
 first head:
@@ -69,7 +69,7 @@ S19. a topic on a copy of another one's directory, first without the stream:
      operator starts it from here.
 S20. the topic's session belongs to someone else: /v1/health says whom, and
      the owner is not changed.
-S21. what the stream shows is never taken as input, by either engine: not
+S21. what the stream shows is never taken as input, by the Gateway or an entry: not
      when the app reads it, nor when the entry or the Gateway starts on it.
 
 S22. what a turn says while it runs is in the app while it runs, after the
@@ -157,7 +157,7 @@ def node(module, name, payload):
 
 
 class Gateway:
-    """The old engine's store, created by its release binary, with the
+    """The Gateway's store, created by its release binary, with the
     paired human's moved topic and one other topic as sessions; and the
     dashboard reading it."""
 
@@ -165,8 +165,8 @@ class Gateway:
         self.creator = creator
 
     def __enter__(self):
-        from conversation_requests_http_io import Requests
-        self.j = Requests(OLD)
+        from gateway_journey import Gateway as Real
+        self.j = Real(OLD)
         self.j.start()
         self.j.wait_control_socket(self.j.socket)
         self.j.stop()
@@ -210,7 +210,7 @@ class Gateway:
 
     @staticmethod
     def counts(db):
-        """Rows of the old engine's own stream sources (what it acts on)."""
+        """Rows of the Gateway's own stream sources (what it acts on)."""
         return {table: db.execute(f'SELECT count(*) FROM {table}').fetchone()[0]
                 for table in ('interaction_sources', 'conversation_inputs', 'interaction_instructions',
                               'turns', 'topic_publications', 'interaction_native_messages', 'interaction_results')}
@@ -583,15 +583,9 @@ def beside_the_earlier_release():
         before = g.mine()
         g.j.start()
         g.j.wait_control_socket(g.j.socket)
-        g.j.admit('Seed owned native context', topic=7)
-        wait('a row of the Gateway', lambda: [e for e in g.stream() if e['source'] == 'interaction_native_messages'
-                                              or e['source'] == 'turns'], 60)
+        time.sleep(3)
         g.j.stop()
         assert g.mine() == before, kinds(g.mine())
-        out = g.j.root / 'exported.json'
-        done_ = subprocess.run([OLD, 'continuity', 'export', '--store', str(g.db), '--topic', f'{CHAT}:{THREAD}',
-                                '--out', str(out), '--floor-gb', '0'], capture_output=True, text=True, timeout=60)
-        assert done_.returncode == 0 and out.exists(), done_.stdout + done_.stderr
         x.restart()
         third = long_answer(g, x, 4)
         assert noted in g.mine()
@@ -1391,7 +1385,7 @@ if __name__ == '__main__':
     run([("S1 a moved topic's message and answer reach the Mini App", answered),
          ("S2 a Stop's interrupted turn reaches the stream", stopped),
          ('S3 a restart adds nothing; a later turn follows in order', restarted),
-         ("S4 only the moved topic's session, never the old engine's sources", isolated),
+         ("S4 only the moved topic's session, never the Gateway's sources", isolated),
          ('S5 two entries with the same local ids each keep their topic, across restarts', two_entries),
          ('S6 an internal request and a part for another human are never copied', internal_hidden),
          ('S7 a topic without the paired human\'s binding gets no row', unbound),
@@ -1408,7 +1402,7 @@ if __name__ == '__main__':
          ('S18 answered while the start was not written, then a restart: it reaches the app', point_across_a_restart),
          ("S19 another topic's start in a copied directory: refused and told, nothing of before", another_topics),
          ("S20 a session of another owner: nothing written, said in health, its owner kept", another_owner),
-         ('S21 what the app shows is never taken as input, by either engine', never_input),
+         ('S21 what the app shows is never taken as input, by the Gateway or an entry', never_input),
          ('S22 what a turn says is in the app while it runs, and once', as_it_happens),
          ('S23 a delivery settled by hand ends the wait of its message', settled_by_hand),
          ('S24 a file of a message and of an answer, read by its event', files_both_ways),

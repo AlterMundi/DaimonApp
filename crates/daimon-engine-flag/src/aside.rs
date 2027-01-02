@@ -52,7 +52,7 @@ pub(crate) fn reads(
 ) -> Result<(), FlagError> {
     let number = crate::store::kept_in(conn, &of(key))?.and_then(|n| n.as_u64());
     let since = SINCE.iter().find(|(k, _)| *k == kind).map_or(0, |k| k.1);
-    let old = crate::store::owner_in(conn, key)?.engine == Some(Engine::Old);
+    let old = crate::store::owner_in(conn, key)?.engine == Some(Engine::Gateway);
     if old || number.is_none_or(|n| n < u64::from(since)) {
         return Err(FlagError::NotRead(key.clone(), kind));
     }

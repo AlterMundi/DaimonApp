@@ -1,7 +1,6 @@
 //! The conditional atomic module commit (#1823, heartbeat design §9.2): a
 //! module's record, an optional original and its budget charge are written
-//! together or not at all, only while every expectation of the poll holds;
-//! the record moves with the conversation in a handover.
+//! together or not at all, only while every expectation of the poll holds.
 
 mod common;
 
@@ -10,17 +9,10 @@ use daimon_core::engine::{
     BudgetCharge, Incoming, ModuleCommit, ModuleExpect, ModuleRefusal, ModuleSet,
 };
 use daimon_core::model::{Audience, Author, InputKind, ReturnAddress, Surface};
-use daimon_core::{CoreConfig, CoreError, Store};
+use daimon_core::{CoreError, Store};
 use serde_json::json;
 
 const M: &str = "attention";
-
-fn spaced(space: &str) -> CoreConfig {
-    CoreConfig {
-        id_space: space.into(),
-        ..config()
-    }
-}
 
 fn expect(revision: u64, epoch: u64) -> ModuleExpect {
     ModuleExpect {
@@ -460,77 +452,6 @@ fn malformed_and_oversized_commits_are_refused() {
     assert!(s.core.module_record(&c("t"), M).is_none());
 }
 
-/// The record is a conversation document: exported, verified and imported
-/// with the conversation; the import replaces the destination's records of
-/// that conversation (a stale one of another module is removed).
-#[test]
-fn the_record_moves_with_the_conversation_in_a_handover() {
-    let mut a = Sim::with(spaced("a"), Store::memory().unwrap(), caps());
-    a.conversation("t", "alpha");
-    let t = a.t();
-    a.core
-        .commit_module(
-            t,
-            commit(
-                expect(0, 1),
-                1,
-                set(json!({"cursor": 41}), None),
-                None,
-                None,
-            ),
-        )
-        .unwrap();
-    let t = a.t();
-    a.core.hold_for_handover(t, &c("t"), "out").unwrap();
-    let bundle = a.core.export_conversation(&c("t")).unwrap();
-    assert!(bundle.docs.get("module").is_some_and(|m| m.len() == 1));
-
-    // The destination holds a dormant copy with stale records.
-    let mut b = Sim::with(spaced("b"), Store::memory().unwrap(), caps());
-    b.conversation("t", "alpha");
-    for (module, body) in [("attention", json!({"cursor": 7})), ("other", json!({}))] {
-        let t = b.t();
-        b.core
-            .commit_module(
-                t,
-                ModuleCommit {
-                    module: module.into(),
-                    ..commit(expect(0, 1), 1, set(body, None), None, None)
-                },
-            )
-            .unwrap();
-    }
-    let t = b.t();
-    b.core.hold_for_handover(t, &c("t"), "dormant").unwrap();
-    let t = b.t();
-    b.core.import_conversation(t, &bundle).unwrap();
-    assert!(b.core.verify_conversation(&bundle).unwrap().is_empty());
-    let r = b.core.module_record(&c("t"), M).unwrap();
-    assert_eq!(r.body, json!({"cursor": 41}));
-    assert!(
-        b.core.module_record(&c("t"), "other").is_none(),
-        "a stale record of the destination is removed"
-    );
-    // The new owner commits under its own (later) ownership epoch.
-    let t = b.t();
-    b.core
-        .commit_module(
-            t,
-            commit(
-                expect(1, 2),
-                2,
-                set(json!({"cursor": 42}), None),
-                None,
-                None,
-            ),
-        )
-        .unwrap();
-    // A record the bundle does not carry is reported by verify.
-    let later = b.core.export_conversation(&c("t")).unwrap();
-    assert!(!b.core.verify_conversation(&bundle).unwrap().is_empty());
-    assert!(b.core.verify_conversation(&later).unwrap().is_empty());
-}
-
 /// The first write creates the record, state-only, with nothing pending
 /// and control generation 0 (#1823 review): a poll cannot create it with an
 /// original or under an expectation nothing established.
@@ -770,59 +691,4 @@ fn a_charge_at_time_zero_counts_for_its_whole_window() {
             ),
         )
         .unwrap();
-}
-
-/// An import adopts only the bundle's own conversation's records, canonical
-/// and bounded (#1823 review): a bundle for `t` carrying a self-consistent
-/// record of `u`, or an oversized body, is refused and neither conversation
-/// changes.
-#[test]
-fn an_import_refuses_foreign_or_oversized_module_records() {
-    let mut a = Sim::with(spaced("a"), Store::memory().unwrap(), caps());
-    a.conversation("t", "alpha");
-    init(&mut a);
-    let t = a.t();
-    a.core.hold_for_handover(t, &c("t"), "out").unwrap();
-    let bundle = a.core.export_conversation(&c("t")).unwrap();
-    let mine = bundle.docs["module"]["attention@t"].clone();
-
-    let mut b = Sim::with(spaced("b"), Store::memory().unwrap(), caps());
-    b.conversation("t", "alpha");
-    b.conversation("u", "beta");
-    let t = b.t();
-    b.core.hold_for_handover(t, &c("t"), "dormant").unwrap();
-    let before_t = b.core.export_conversation(&c("t")).unwrap();
-    let before_u = b.core.export_conversation(&c("u")).unwrap();
-
-    let mut foreign = mine.clone();
-    foreign["conversation"] = json!("u");
-    let mut big = mine.clone();
-    big["body"] = json!({"blob": "x".repeat(daimon_core::engine::MODULE_RECORD_MAX_BYTES)});
-    for (id, body) in [("attention@u", foreign), ("attention@t", big)] {
-        let mut docs = bundle.docs.clone();
-        docs.get_mut("module").unwrap().insert(id.into(), body);
-        let tampered = daimon_core::engine::ConversationBundle::new(c("t"), docs);
-        assert!(tampered.intact());
-        let t = b.t();
-        assert!(
-            matches!(
-                b.core.import_conversation(t, &tampered),
-                Err(CoreError::Import(_))
-            ),
-            "{id}"
-        );
-        assert!(
-            b.core.verify_conversation(&before_t).unwrap().is_empty(),
-            "{id}: t unchanged"
-        );
-        assert!(
-            b.core.verify_conversation(&before_u).unwrap().is_empty(),
-            "{id}: u unchanged"
-        );
-        assert!(b.core.module_record(&c("u"), M).is_none());
-    }
-    // The intact bundle imports.
-    let t = b.t();
-    b.core.import_conversation(t, &bundle).unwrap();
-    assert!(b.core.verify_conversation(&bundle).unwrap().is_empty());
 }

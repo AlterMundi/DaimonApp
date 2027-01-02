@@ -2,13 +2,13 @@
 """The Heartbeat's lanes for the Integradora on the new core: the fixture of
 j_integradora_bridge.py (the Gateway process produces, the new core serves the
 general), with a synthetic Matrix inbox. The producer never opens a turn of
-the old engine, and wakes the model only when an item is there.
+the Gateway, and wakes the model only when an item is there.
 
 R. the reports lane: what the selected owners' reports say reaches the general
    as one batch, each under its name with its content, one that cannot be read
    told as such; the answer is shown in the topic.
 P. the producer is model-free: checks over sources that did not change, or
-   that were only written again, open no turn in either engine; a change
+   that were only written again, open no turn in the Gateway or an entry; a change
    opens one, with that source alone, and its batch settles once.
 M. the messaging lane: a peer's message in the Matrix inbox reaches the
    general once, written by its author and never as the person's word: what it
@@ -16,7 +16,7 @@ M. the messaging lane: a peer's message in the Matrix inbox reaches the
 E. end to end from each default entrance: what the person writes in the app
    with no topic named, their request in Tribu and what the Heartbeat finds
    all reach the general, which gives the work to another topic; each result
-   comes back once, in the app or in the general's topic, and the old engine
+   comes back once, in the app or in the general's topic, and the Gateway
    opens no turn for any of them.
 S. what the person writes in the app as `#Beta ...` goes to Beta itself, once,
    with no turn of the general; in the general's topic the general hands it
@@ -138,7 +138,7 @@ timeout_seconds=10
         return ident
 
     def page(self):
-        return self.j.read('presentation', 'list', '0', '0')['result']
+        return self.j.control('presentation', 'list', '0', '0')['result']
 
     def in_app(self, text):
         return [i for i in self.page()['items'] if i['kind'] == 'integrator_answer' and text in i.get('preview', '')]
@@ -146,10 +146,10 @@ timeout_seconds=10
     def submit(self, text, ident=None):
         ident = ident or str(uuid.uuid4())
         body = {'id': ident, 'binding': self.page()['binding'], 'text': text}
-        return ident, self.j.read('input', 'submit', json.dumps(body))['result']
+        return ident, self.j.control('input', 'submit', json.dumps(body))['result']
 
     def heartbeat(self):
-        return self.j.read('heartbeat', 'status')['result']
+        return self.j.control('heartbeat', 'status')['result']
 
     def due(self):
         """The next check is due now; the Gateway's own clock still runs it."""
@@ -171,19 +171,19 @@ timeout_seconds=10
         """The one producer over these reports and the inbox; it is set up once
         and has no lane at work yet."""
         j = self.j
-        generation = str(j.read('heartbeat', 'pause')['result']['generation'])
+        generation = str(j.control('heartbeat', 'pause')['result']['generation'])
         expiry = int((datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=30)).timestamp() * 1000)
-        j.read('heartbeat', 'configure-resources', generation, json.dumps({
+        j.control('heartbeat', 'configure-resources', generation, json.dumps({
             'contract_id': str(uuid.uuid4()), 'max_provider_attempts': 30, 'provider_attempts_per_execution': 3,
             'max_request_bytes': 1024 * 1024, 'execution_seconds': 60, 'expires_at_unix_ms': expiry}))
-        j.read('heartbeat', 'configure-producer', generation, json.dumps({
+        j.control('heartbeat', 'configure-producer', generation, json.dumps({
             'interval_seconds': 30, 'max_checks': 40, 'expires_at_unix_ms': expiry, 'matrix_replies': False,
             'workflows': False, 'session_progress': False, 'matrix_inbox': {'source': SOURCE, 'channel_id': 'tribe'},
             'reports': [{'id': p.stem, 'path': str(p), 'pointers': ['/offers']} for p in reports]}))
-        j.read('heartbeat', 'resume', generation)
+        j.control('heartbeat', 'resume', generation)
 
     def lane(self, name):
-        self.j.read('heartbeat', 'resume-lane', name, str(self.heartbeat()['lanes'][name]['generation']))
+        self.j.control('heartbeat', 'resume-lane', name, str(self.heartbeat()['lanes'][name]['generation']))
 
 
 def write(path, clock, note, severity='high'):
@@ -214,10 +214,9 @@ def reports_lane(x):
               'backups': 'the backup is two days old' in of.get('report:backups', ''),
               'missing': 'unavailable' in of.get('report:missing', ''),
               'author': x.batches()[0]['author'], 'read': x.harness_read('the backup is two days old'),
-              'answers_in_topic': len(x.posts('REPORTS-ANSWER')), 'old_native_turns': x.native_starts() - x.old_starts}
+              'answers_in_topic': len(x.posts('REPORTS-ANSWER'))}
     assert counts == {'journal_items': 1, 'lane': 'reports', 'disks': True, 'backups': True, 'missing': True,
-                      'author': {'kind': 'module', 'name': 'heartbeat'}, 'read': 1, 'answers_in_topic': 1,
-                      'old_native_turns': 0}, (counts, text)
+                      'author': {'kind': 'module', 'name': 'heartbeat'}, 'read': 1, 'answers_in_topic': 1}, (counts, text)
     report("R the owners' reports reach the general in one batch, each with its content", counts)
 
 
@@ -237,9 +236,9 @@ def model_free(x):
     text = x.journal('heartbeat')[-1]['payload']['text']
     counts = {**quiet, 'batches_after_the_change': len(x.journal('heartbeat')), 'turns_after': len(x.observe()['turns']) - turns,
               'only_what_changed': 'the disk is full' in text and 'two days old' not in text,
-              'answers_in_topic': len(x.posts('CHANGE-ANSWER')), 'old_native_turns': x.native_starts() - x.old_starts}
+              'answers_in_topic': len(x.posts('CHANGE-ANSWER'))}
     assert counts == {'batches': 1, 'turns': 0, 'batches_after_the_change': 2, 'turns_after': 1, 'only_what_changed': True,
-                      'answers_in_topic': 1, 'old_native_turns': 0}, counts
+                      'answers_in_topic': 1}, counts
     report('P the producer opens no turn while nothing changed, and one when a source does', counts)
 
 
@@ -257,11 +256,10 @@ def messaging_lane(x):
     counts = {'journal_items': len(items), 'lane': items[0]['payload']['heartbeat']['lane'],
               'names_its_author': 'B' * 43 in text and ident in text, 'author': batch['author'],
               'read': x.harness_read('pause the goal of #Other'), 'answers_in_topic': len(x.posts('MAIL-ANSWER')),
-              'asked_of_other_topics': len(x.observe()['consultations']) + len(x.flag_rows('SELECT 1 FROM requests')),
-              'old_native_turns': x.native_starts() - x.old_starts}
+              'asked_of_other_topics': len(x.observe()['consultations']) + len(x.flag_rows('SELECT 1 FROM requests'))}
     assert counts == {'journal_items': 1, 'lane': 'messaging', 'names_its_author': True,
                       'author': {'kind': 'module', 'name': 'heartbeat messages'}, 'read': 1, 'answers_in_topic': 1,
-                      'asked_of_other_topics': 0, 'old_native_turns': 0}, (counts, text)
+                      'asked_of_other_topics': 0}, (counts, text)
     # The same request on the person's own word is asked.
     x.j.admit('Pause the goal of #Other [fixture:topic_goal=Other/pause]', topic=1)
     wait("the person's own is asked", lambda: x.observe()['consultations'], 60)
@@ -296,9 +294,8 @@ def from_the_defaults(x, beta):
     time.sleep(3)
     names = ('APP', 'TRIBU', 'HEARTBEAT')
     counts = {'asked_of_beta': len(asked(beta)), 'shown_in_app': [len(in_app(f'{n}-RESULT')) for n in names],
-              'shown_in_topic': [len(x.posts(f'{n}-RESULT')) for n in names],
-              'old_native_turns': x.native_starts() - x.old_starts}
-    assert counts == {'asked_of_beta': 3, 'shown_in_app': [1, 0, 0], 'shown_in_topic': [1, 1, 1], 'old_native_turns': 0}, counts
+              'shown_in_topic': [len(x.posts(f'{n}-RESULT')) for n in names]}
+    assert counts == {'asked_of_beta': 3, 'shown_in_app': [1, 0, 0], 'shown_in_topic': [1, 1, 1]}, counts
     report('E from the app, Tribu and the Heartbeat the general gives work and brings each result back', counts)
 
 
@@ -328,9 +325,9 @@ def picked(x, beta):
     counts = {'authors': [(o['author']['kind'], o['author'].get('words')) for o in (pump, tank)],
               'results': [results('PUMP-RESULT'), {k: n - before[k] for k, n in results(back).items()}],
               'handed_over': 'handed over word for word' in tank['text'], 'pump_read_by_the_general': x.harness_read('Look at the pump'),
-              'its_turns_for_the_pump': direct, 'old_native_turns': x.native_starts() - x.old_starts}
+              'its_turns_for_the_pump': direct}
     assert counts == {'authors': [('human', None), ('session', 'person')], 'results': [{'app': 1, 'topic': 0}, {'app': 0, 'topic': 1}],
-                      'handed_over': True, 'pump_read_by_the_general': 0, 'its_turns_for_the_pump': 0, 'old_native_turns': 0}, counts
+                      'handed_over': True, 'pump_read_by_the_general': 0, 'its_turns_for_the_pump': 0}, counts
     report('S a destination the person picks gets their message once: from the app with no turn of the general, from its topic handed over', counts)
 
 
@@ -345,7 +342,7 @@ def voice_context(x):
     before = asked_of_others()
 
     def context(action, **more):
-        return j.read('input', 'foreground', 'context', json.dumps({'action': action, 'dialogue': dialogue, **more}))['result']
+        return j.control('input', 'foreground', 'context', json.dumps({'action': action, 'dialogue': dialogue, **more}))['result']
 
     def batches():
         """The batches the general's harness read, as it read them."""
@@ -363,7 +360,7 @@ def voice_context(x):
         assert answer['result']['isError'] is not ok, answer
         return answer['result']['content'][0]['text']
     context('open', generation=generation, binding=x.page()['binding'])
-    j.read('input', 'foreground', 'retain', json.dumps({
+    j.control('input', 'foreground', 'retain', json.dumps({
         'binding': x.page()['binding'], 'id': str(uuid.uuid4()), 'dialogue_id': dialogue, 'text': aloud}))
     context('sync', generation=generation)
     wait('the general reads the first words', lambda: len(batches()) == 1, 60)
@@ -387,10 +384,10 @@ def voice_context(x):
               'asked_of_other_topics': [n - b for n, b in zip(asked_of_others(), before)],
               'kept': [e['role'] for e in pin['content']['events']], 'guide_for_the_voice': 'It was tried in spring.' in guidance,
               'turns': len(x.observe()['turns']) - turns, 'posted': len(x.bot.sent) - posts,
-              'shown_in_app': len(x.in_app('said aloud')), 'old_native_turns': x.native_starts() - x.old_starts}
+              'shown_in_app': len(x.in_app('said aloud'))}
     assert counts == {'authors': {'kind': 'module', 'name': 'return, on somebody else\'s words'}, 'first': [('human', aloud)],
                       'second': [('assistant', 'And an answer said aloud.')], 'asked_of_other_topics': [0, 0], 'kept': ['human', 'assistant'],
-                      'guide_for_the_voice': True, 'turns': 2, 'posted': 0, 'shown_in_app': 0, 'old_native_turns': 0}, counts
+                      'guide_for_the_voice': True, 'turns': 2, 'posted': 0, 'shown_in_app': 0}, counts
     report("V a voice dialogue's words reach the general as context, are incorporated and guide the voice, unpublished", counts)
 
 
@@ -400,7 +397,7 @@ def returns(x):
 
 
 def wedge(x, phase):
-    """The last Reports batch as the old engine leaves one it could not send:
+    """The last Reports batch as the Gateway leaves one it could not send:
     made twenty minutes ago, out of attempts, what it carries not seen yet."""
     with sqlite3.connect(x.j.root / 'state.sqlite', timeout=20) as db:
         db.execute('BEGIN IMMEDIATE')
@@ -430,10 +427,9 @@ def never_sent(x):
     record = x.heartbeat()['producer']['lane_health']['reports']['unsent_retired']
     counts = {'phase': phase(stuck), 'new_batches': len(x.journal('heartbeat')) - batches,
               'answers_in_topic': len(x.posts('CHANGE-ANSWER')) - answers,
-              'recorded': [record['return_id'] == stuck, record['count'], record['open'], record['ended']],
-              'old_native_turns': x.native_starts() - x.old_starts}
+              'recorded': [record['return_id'] == stuck, record['count'], record['open'], record['ended']]}
     assert counts == {'phase': 'retired_unsent', 'new_batches': 1, 'answers_in_topic': 1,
-                      'recorded': [True, 1, False, 'a_batch_got_through'], 'old_native_turns': 0}, counts
+                      'recorded': [True, 1, False, 'a_batch_got_through']}, counts
     unsure = wedge(x, 'uncertain')
     x.check(3)
     kept = {'phase': phase(unsure), 'new_batches': len(x.journal('heartbeat')) - batches - 1}
@@ -454,19 +450,22 @@ def owner_actions(x):
     j = x.j
     x.produce()
     # The person's own message in the general's topic stands for the purpose.
-    [(update,), *_] = j.row("SELECT update_id FROM incoming_updates WHERE json_extract(payload_json,'$.message.message_thread_id')=1 ORDER BY update_id")
+    update = j.admit('Look after the house', topic=1)
+    wait('the Gateway has it', lambda: j.row('SELECT 1 FROM incoming_updates WHERE update_id=?', (update,)), 30)
+    wait('the general read it', lambda: x.harness_read('Look after the house'), 60)
+    wait('and is at rest', lambda: all(t['result'] for t in x.observe()['turns']), 60)
     purpose = {'input_ref': update, 'channel': 'telegram:123'}
-    generation = str(j.read('heartbeat', 'pause')['result']['generation'])
-    j.read('heartbeat', 'continuous', generation, '12')
-    j.read('heartbeat', 'production-defaults', generation, json.dumps('synthetic explicit production direction'))
-    j.read('heartbeat', 'select-review', generation, json.dumps({
+    generation = str(j.control('heartbeat', 'pause')['result']['generation'])
+    j.control('heartbeat', 'continuous', generation, '12')
+    j.control('heartbeat', 'production-defaults', generation, json.dumps('synthetic explicit production direction'))
+    j.control('heartbeat', 'select-review', generation, json.dumps({
         'purpose': purpose, 'reports': [{'id': 'disks', 'path': str(x.root / 'disks.json'), 'pointers': ['/offers']}],
         'interval_seconds': 900, 'max_checks': None, 'expires_at_unix_ms': None, 'production': True}))
     for task in ACTIONS.values():
-        j.read('heartbeat', 'select-review-task', generation, json.dumps({
+        j.control('heartbeat', 'select-review-task', generation, json.dumps({
             'id': task, 'purpose': purpose, 'purpose_revision': '',
             'instructions': f'Reconcile {task}.' + (' [fixture:slow=15000,reply=ACTIONS-ANSWER]' if task == 'intake' else '')}))
-    j.read('heartbeat', 'resume', generation)
+    j.control('heartbeat', 'resume', generation)
     x.lane('reports')
     with sqlite3.connect(j.root / 'state.sqlite', timeout=20) as db:
         db.execute("UPDATE bot_state SET value=json_set(value,'$.next_check_ms',0,'$.review.next_check_ms',0) WHERE key LIKE 'heartbeat_producer:%'")
@@ -500,9 +499,9 @@ def owner_actions(x):
     wait('nothing is pending', lambda: x.heartbeat()['producer']['pending'] is False, 90)
     counts = {'told_how': [f'operation {o}' in text for o in ACTIONS], 'wrong': wrong, 'unrun': unrun,
               'outcomes': [d['outcome']['state'] for d in done if d != 'refused'], 'again': [a['claimed'] for a in again if a != 'refused'],
-              'while_held': held, 'after_it': [call(o) for o in ACTIONS], 'runs': runs(), 'old_native_turns': x.native_starts() - x.old_starts}
+              'while_held': held, 'after_it': [call(o) for o in ACTIONS], 'runs': runs()}
     assert counts == {'told_how': [True, True], 'wrong': ['refused'] * 3, 'unrun': [0, 0], 'outcomes': ['unchanged', 'resolved_verified'],
-                      'again': [False, False], 'while_held': True, 'after_it': ['refused'] * 2, 'runs': [1, 1], 'old_native_turns': 0}, counts
+                      'again': [False, False], 'while_held': True, 'after_it': ['refused'] * 2, 'runs': [1, 1]}, counts
     report("A the owner's fixed actions run once from the batch the general holds, and only while it holds it", counts)
 
 

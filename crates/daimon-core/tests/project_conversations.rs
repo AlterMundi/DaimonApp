@@ -1098,9 +1098,9 @@ fn a_conversation_that_did_nothing_waits_for_the_one_it_keeps() {
 }
 
 /// A request held for later goes to the project's conversation when its time
-/// comes, and a conversation is not handed over while one of them works.
+/// comes.
 #[test]
-fn a_held_request_keeps_its_project_and_a_handover_waits_for_it() {
+fn a_held_request_keeps_its_project() {
     let (mut s, main) = arbiter(3);
     s.say("s", "later, ask alpha");
     let (turn, _, _) = begin(&mut s, &main);
@@ -1121,8 +1121,6 @@ fn a_held_request_keeps_its_project_and_a_handover_waits_for_it() {
     let alpha = up(&mut s, "alpha");
     let (turn, inputs, _) = begin(&mut s, &alpha);
     assert!(inputs[0].text.contains("is it time?"));
-    let t = s.t();
-    assert!(s.core.end_writer(t, &c("s")).is_err());
     call(&mut s, &alpha, Some(&turn), report(ReportState::Done, ""));
     s.complete(&alpha, &turn, "it is");
     s.serve(&main, "alpha says it is time");
@@ -1394,7 +1392,6 @@ fn a_session_whose_probe_failed_is_tried_with_the_next_request() {
                 identity: "b@e".into(),
             },
             quota: None,
-            writer_yielded: None,
         };
         s.event(&alpha, AdapterEvent::Probed { result });
     };

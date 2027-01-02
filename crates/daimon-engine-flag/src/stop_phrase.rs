@@ -7,8 +7,8 @@
 //! receives the text as an ordinary message. The order never reaches another
 //! topic and never starts a global Stop.
 //!
-//! The phrases are data (`typed_lexicon.json`, which a console of the old engine
-//! reads too); this module takes its "stop" entries and is language-neutral. A message is a stop order when, after fillers and a
+//! The phrases are data (`typed_lexicon.json`) and this module is
+//! language-neutral. A message is a stop order when, after fillers and a
 //! separated vocative (a name), it is:
 //!
 //! - exactly one stop phrase ("pará", "Oliva, pará!", "frená por favor");

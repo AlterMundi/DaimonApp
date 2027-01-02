@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The person's Telegram commands on the production entry (#1825), through
 daimon-entry and its Telegram relay, with the reference adapter and a fake
-Bot API. The old engine's part (it recognizes the command and journals it
+Bot API. The Gateway's part (it recognizes the command and journals it
 with `x_control`) is played by `say`.
 
 C1. /model and /effort apply to the next turn: a turn running when they come
@@ -38,7 +38,7 @@ C13. /pending by its buttons: one is opened whole, then said to be done or
 C14. one is answered, as the next text after its button or as a reply to what
     shows it, once; a reply to one settled is a message as any other, and says
     so. The history tells how each ended, and opens it.
-C15. a button of the old engine's list, still in the chat, opens the new list
+C15. a button of the Gateway's list, still in the chat, opens the new list
     or says that it is of the old one; and a press that Telegram gives with no
     topic, as of an old message, is done.
 C16. after Answer, a text written before the question was in the chat (the
@@ -72,7 +72,7 @@ from j_files import CHAT, THREAD, Rig, wait
 
 
 def command(x, text):
-    """The person types a command the old engine recognized."""
+    """The person types a command the Gateway recognized."""
     name, _, args = text.partition(' ')
     return x.say(text, control={'command': name, 'args': args.strip()})
 
@@ -320,7 +320,7 @@ def renames():
             assert [r['name'] for r in x.bot.renames] == ['Plan B'], x.bot.renames
         asked = command(x, '/status')
         [text] = wait('the status', lambda: replies(x, asked))
-        assert text.startswith('Status of Plan B (new engine)'), text
+        assert text.startswith('Status of Plan B'), text
         # Posted, never answered, and the entry restarts: uncertain, once.
         x.bot.release.clear()
         x.bot.hold_when = lambda body: body.get('name') == 'Plan D'
@@ -815,7 +815,7 @@ def in_telegram():
         wait('the others know it', lambda: known_as() == [[('Plan H',)], [('Plan H',)]])
         wait('looked up', lambda: (settings(x).get('icon') or {}).get('emoji') == '🚀')
         got = status(x)
-        assert got.startswith('Status of Plan H (new engine)') and 'Icon: 🚀' in got, got
+        assert got.startswith('Status of Plan H') and 'Icon: 🚀' in got, got
         # Nobody else's, and never the bot's own.
         edit(999, name='Other')
         edit(7, True, name='Echo', icon_custom_emoji_id='2222')
@@ -823,14 +823,14 @@ def in_telegram():
         x.restart()
         wait('looked up', lambda: (settings(x).get('icon') or {}).get('emoji') == '')
         got = status(x)
-        assert got.startswith('Status of Plan H (new engine)') and 'Icon: a custom emoji' in got, got
+        assert got.startswith('Status of Plan H') and 'Icon: a custom emoji' in got, got
         asked = command(x, '/rename Plan B')
         wait('told', lambda: replies(x, asked) == ['Topic renamed to "Plan B".'])
         edit(7, True, name='Plan B')
         edit(name='Plan C', icon_custom_emoji_id='')
         wait('the last one', lambda: known_as()[0] == [('Plan C',)])
         got = status(x)
-        assert got.startswith('Status of Plan C (new engine)') and 'Icon: the default' in got, got
+        assert got.startswith('Status of Plan C') and 'Icon: the default' in got, got
         with x.bot.lock:
             said = [m['text'] for m in x.bot.sent if not m['text'].startswith(('Status of', 'Topic renamed'))]
             assert (said, len(x.bot.renames), x.bot.icons) == ([], 1, []), (said, x.bot.renames, x.bot.icons)

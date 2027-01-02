@@ -203,7 +203,7 @@ const MAX_STOPPED: usize = 8;
 const TAIL: u64 = 1024 * 1024;
 
 /// The subagents of the session with this transcript whose last reply was a
-/// quota refusal, newest first, as the old engine told them after a cut:
+/// quota refusal, newest first, as the Gateway told them after a cut:
 /// their work goes on from where it was, by a message to each.
 pub fn after_quota(transcript: &Path) -> String {
     let folder = transcript.with_extension("").join("subagents");

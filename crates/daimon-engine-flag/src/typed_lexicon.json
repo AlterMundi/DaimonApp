@@ -1,5 +1,5 @@
 {
- "_comment": "Multilingual steer lexicon. Data only: steer_intent.py is generic over it. Entries are matched case- and accent-insensitively on whole words (or as substrings in scripts written without spaces). Add a language or phrase here without code changes. stop: a message whose core is one of these phrases is a direct stop order. voice_stop: additional stop phrases for voice in 'reactive' mode. urgent: phrases that mark urgency anywhere in a message. negation / question: markers that keep a stop word from being an order. filler: words that may surround a stop phrase without changing it.",
+ "_comment": "The words of a typed stop order, in each language. Data only: stop_phrase.rs is generic over it. Entries are matched case- and accent-insensitively on whole words (or as substrings in scripts written without spaces). Add a language or phrase here without code changes. stop: a message whose core is one of these phrases is a stop order. question: what says that it is none. filler: words that may surround a stop phrase without changing it.",
  "languages": {
   "es": {
    "stop": [
@@ -26,33 +26,6 @@
     "no sigas",
     "no sigan",
     "no continúes"
-   ],
-   "voice_stop": [
-    "esperá",
-    "espera",
-    "espere",
-    "un momento",
-    "momento",
-    "pará un poco",
-    "para un poco",
-    "esperá un poco",
-    "espera un poco",
-    "para un segundo"
-   ],
-   "urgent": [
-    "urgente",
-    "no me escuchás",
-    "no me estás escuchando",
-    "escuchame",
-    "respondeme",
-    "contestame",
-    "prestá atención",
-    "ya mismo"
-   ],
-   "negation": [
-    "no",
-    "nunca",
-    "ni"
    ],
    "question": [
     "por qué",
@@ -87,33 +60,6 @@
     "stop everything",
     "cut it out"
    ],
-   "voice_stop": [
-    "wait",
-    "hold on",
-    "wait a second",
-    "wait a moment",
-    "one moment"
-   ],
-   "urgent": [
-    "urgent",
-    "asap",
-    "right now",
-    "immediately",
-    "listen to me",
-    "you're not listening",
-    "you are not listening",
-    "answer me",
-    "pay attention",
-    "emergency"
-   ],
-   "negation": [
-    "don't",
-    "dont",
-    "do not",
-    "not",
-    "never",
-    "no"
-   ],
    "question": [
     "why",
     "what",
@@ -146,25 +92,6 @@
     "interrompe",
     "basta"
    ],
-   "voice_stop": [
-    "espera",
-    "espere",
-    "um momento",
-    "momento",
-    "peraí"
-   ],
-   "urgent": [
-    "urgente",
-    "me escuta",
-    "você não está me ouvindo",
-    "responde",
-    "presta atenção",
-    "agora mesmo"
-   ],
-   "negation": [
-    "não",
-    "nunca"
-   ],
    "question": [
     "por que",
     "para que",
@@ -190,26 +117,6 @@
     "assez",
     "ça suffit"
    ],
-   "voice_stop": [
-    "attends",
-    "attendez",
-    "un moment",
-    "une seconde"
-   ],
-   "urgent": [
-    "urgent",
-    "c'est urgent",
-    "écoute-moi",
-    "tu ne m'écoutes pas",
-    "réponds-moi",
-    "tout de suite"
-   ],
-   "negation": [
-    "ne",
-    "pas",
-    "n'",
-    "jamais"
-   ],
    "question": [
     "pourquoi",
     "comment",
@@ -234,27 +141,6 @@
     "brich ab",
     "genug",
     "schluss"
-   ],
-   "voice_stop": [
-    "warte",
-    "warten sie",
-    "moment",
-    "einen moment",
-    "sekunde"
-   ],
-   "urgent": [
-    "dringend",
-    "hör mir zu",
-    "du hörst mir nicht zu",
-    "antworte",
-    "sofort",
-    "pass auf"
-   ],
-   "negation": [
-    "nicht",
-    "kein",
-    "keine",
-    "nie"
    ],
    "question": [
     "warum",
@@ -282,24 +168,6 @@
     "alt",
     "basta così"
    ],
-   "voice_stop": [
-    "aspetta",
-    "aspettate",
-    "un momento",
-    "momento"
-   ],
-   "urgent": [
-    "urgente",
-    "è urgente",
-    "ascoltami",
-    "non mi stai ascoltando",
-    "rispondimi",
-    "subito"
-   ],
-   "negation": [
-    "non",
-    "mai"
-   ],
    "question": [
     "perché",
     "come",
@@ -323,25 +191,6 @@
     "прекрати",
     "отмена",
     "отмени"
-   ],
-   "voice_stop": [
-    "подожди",
-    "погоди",
-    "минуту",
-    "секунду"
-   ],
-   "urgent": [
-    "срочно",
-    "это срочно",
-    "послушай",
-    "ты меня не слушаешь",
-    "ответь",
-    "немедленно"
-   ],
-   "negation": [
-    "не",
-    "нет",
-    "никогда"
    ],
    "question": [
     "почему",
@@ -369,24 +218,6 @@
     "やめろ",
     "止まって"
    ],
-   "voice_stop": [
-    "待って",
-    "まって",
-    "ちょっと待って"
-   ],
-   "urgent": [
-    "急いで",
-    "至急",
-    "緊急",
-    "聞いて",
-    "聞いてください",
-    "答えて"
-   ],
-   "negation": [
-    "ないで",
-    "ません",
-    "ない"
-   ],
    "question": [
     "なぜ",
     "どうして",
@@ -411,26 +242,6 @@
     "够了",
     "取消",
     "住手"
-   ],
-   "voice_stop": [
-    "等一下",
-    "等等",
-    "稍等"
-   ],
-   "urgent": [
-    "紧急",
-    "急",
-    "马上",
-    "立刻",
-    "听我说",
-    "你没在听",
-    "回答我"
-   ],
-   "negation": [
-    "不要停",
-    "别停",
-    "不",
-    "没"
    ],
    "question": [
     "为什么",

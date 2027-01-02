@@ -25,7 +25,6 @@ mod door;
 mod files;
 mod halt;
 mod hand_over;
-mod handover;
 mod heard_aside;
 mod held;
 mod holds;
@@ -36,6 +35,7 @@ mod project;
 mod queue;
 mod recall;
 mod restart;
+mod returned;
 mod sessions;
 mod speaks;
 pub mod status_line;
@@ -77,9 +77,6 @@ pub use control::{
     ControllerToken, GoalChange, GoalReport, HumanGoal, NewConversation, human_renew_reason,
 };
 pub use crossing::{Stands, Successor};
-pub use handover::{
-    BUNDLE_FORMAT, ConversationBundle, DORMANT_HOLD, HANDOVER_HOLD, Rest, ReturnKey, WriterYield,
-};
 pub use held::HeldRequest;
 pub use holds::{AskHoldings, HoldKind, Holding, HoldingSeen};
 pub use module::{
@@ -89,6 +86,7 @@ pub use module::{
 pub use pause::{PauseRow, Paused, PausedMs};
 pub use project::LOOK_MAX_MS;
 pub use queue::{Incoming, Received};
+pub use returned::ReturnKey;
 pub use turns::people_time;
 pub use wait::{Watch, look};
 
@@ -124,7 +122,7 @@ pub struct CoreConfig {
     /// Retry delay of a `retained_unsent` original without a reset time,
     /// after its first refusal. It doubles with each further refusal of the
     /// same original, up to `retry_backoff_max_ms`, so a cause that never
-    /// clears by itself is not retried at the same pace forever (old engine
+    /// clears by itself is not retried at the same pace forever (Gateway
     /// #1549, docs/core-forward-port.md).
     pub retry_backoff_ms: u64,
     /// The longest retry delay of a `retained_unsent` original. The retry
@@ -137,7 +135,7 @@ pub struct CoreConfig {
     /// is `blocked`, shown to the human, and not checked again.
     pub commission_checks: u32,
     /// A consultation may name a conversation this core does not serve: the
-    /// host asks it through the other engine (#1728). Off by default.
+    /// host asks it through the Gateway (#1728). Off by default.
     pub outside_consult: bool,
     /// This core's conversations may change the goal of others without the
     /// person's message behind each change. On by default: the person's
@@ -607,8 +605,6 @@ pub(crate) struct Link {
     pub probe: Option<ProbeResult>,
     /// When the last probe answered.
     pub probe_at: Option<Timestamp>,
-    /// The last answer to a writer yield: its handover, evidence and time.
-    pub writer_yield: Option<(Option<String>, Option<String>, Timestamp)>,
     /// When the core asked the host to end this worker, whose end it has not
     /// observed yet.
     pub ending: Option<Listened>,
@@ -759,12 +755,6 @@ pub struct Core {
     /// The number of the last Stop an adapter was asked for (not stored: no
     /// worker outlives the core that asked it).
     pub(crate) halt_order: u64,
-    /// Writer evidence taken by [`Core::end_writer`] for a handover in
-    /// progress (not stored: a restart takes it again).
-    pub(crate) handover_evidence: BTreeMap<ConversationId, handover::WriterYield>,
-    /// The handover a writer yield was asked for, by conversation (not
-    /// stored: after a restart the yield is asked again).
-    pub(crate) yield_requested: BTreeMap<ConversationId, String>,
     /// Goals the core continues by itself once their conversation is idle
     /// (not stored: `recover` derives them again).
     pub(crate) resume: BTreeMap<ConversationId, Resume>,
@@ -952,22 +942,6 @@ impl State {
         Ok(state)
     }
 
-    pub(crate) fn recompute_exchange(&mut self, conv: &ConversationId) {
-        self.idx.last_exchange.remove(conv);
-        for o in self.originals.values() {
-            if &o.conversation == conv && o.author.is_human() {
-                self.idx.note_exchange(conv, o.receipts.reception);
-            }
-        }
-        for d in self.deliveries.values() {
-            if let Some((_, at)) = Indexes::delivery_exchange(d, &self.conversations, &self.turns)
-                .filter(|(c, _)| c == conv)
-            {
-                self.idx.note_exchange(conv, at);
-            }
-        }
-    }
-
     /// Whether a conversation is one that another keeps for a project.
     pub(crate) fn is_child(&self, id: &ConversationId) -> bool {
         self.projects.get(id).is_some_and(|p| p.parent.is_some())
@@ -1103,8 +1077,6 @@ impl Core {
             ended_by_stop: BTreeSet::new(),
             restarts: BTreeMap::new(),
             halt_order: 0,
-            handover_evidence: BTreeMap::new(),
-            yield_requested: BTreeMap::new(),
             hook_window: BTreeMap::new(),
             resume: BTreeMap::new(),
             ingress_owed: BTreeSet::new(),
@@ -1208,8 +1180,6 @@ impl Core {
         let found = self.found.clone();
         let ended_by_stop = self.ended_by_stop.clone();
         let restarts = self.restarts.clone();
-        let evidence = self.handover_evidence.clone();
-        let requested = self.yield_requested.clone();
         let resume = self.resume.clone();
         let waits = self.waits.clone();
         let owed = self.ingress_owed.clone();
@@ -1233,8 +1203,7 @@ impl Core {
             self.file_writes.clear();
             // One recovery for a failed operation and a failed commit: no
             // effect of this operation reaches an adapter, the worker links
-            // are as they were, the handover evidence and yield requests are
-            // as they were, and the state is the committed one.
+            // are as they were, and the state is the committed one.
             self.effects.truncate(mark);
             self.events.clear();
             self.dirty.clear();
@@ -1244,8 +1213,6 @@ impl Core {
             self.found = found;
             self.ended_by_stop = ended_by_stop;
             self.restarts = restarts;
-            self.handover_evidence = evidence;
-            self.yield_requested = requested;
             self.resume = resume;
             self.waits = waits;
             self.ingress_owed = owed;
@@ -1398,8 +1365,8 @@ impl Core {
         }
         self.store_original(v);
     }
-    /// Stores an original without treating it as an arrival: a handover's
-    /// import restores history, which wakes no goal (#1823 review).
+    /// Stores an original without treating it as an arrival: what is
+    /// only kept wakes no goal (#1823 review).
     pub(crate) fn store_original(&mut self, v: Original) {
         self.dirty.insert(("original", v.id.0.clone()));
         if v.author.is_human() {

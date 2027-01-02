@@ -24,7 +24,7 @@ use crate::model::{
 };
 use crate::provenance::{Born, Provenance};
 
-/// The most files one turn sends, as the old engine, and their size together.
+/// The most files one turn sends, as the Gateway, and their size together.
 const MAX_FILES: usize = 10;
 const MAX_BYTES: u64 = 2 * MAX_FILE_BYTES;
 
@@ -127,7 +127,7 @@ impl Core {
     /// The digests of the files that originals not settled yet still carry,
     /// those a human may still send again included; and those of the voice
     /// notes that nobody wrote down, for good: the sound is all that is left
-    /// of what was said (the old engine lost 22 like that, 2026-11-05).
+    /// of what was said (the Gateway lost 22 like that, 2026-11-05).
     #[must_use]
     pub fn attached(&self) -> BTreeSet<String> {
         let originals = self.state.originals.values();

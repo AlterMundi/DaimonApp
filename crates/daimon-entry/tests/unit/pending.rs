@@ -35,7 +35,7 @@ fn opened() -> (tempfile::TempDir, Config, daimon_core::Core) {
 }
 
 /// Nothing waits, then a Stop that only the person lifts; and the list always
-/// says what this engine keeps no record of.
+/// says what this core keeps no record of.
 #[test]
 fn a_stop_waits_for_the_person_and_the_list_says_what_it_leaves_out() {
     let (_root, c, mut core) = opened();
@@ -202,7 +202,7 @@ fn each_message_is_known_by_its_first_line() {
         Some(View::One("c-e0000000042".into()))
     );
     assert_eq!(view("Pay the domain"), None);
-    let status = "Status of Topic (new engine)\n\nState: at rest";
+    let status = "Status of Topic\n\nState: at rest";
     assert_eq!(view(status), None);
     let counts = status.replace("State", "Te esperan · Waiting for you: 2 (/pending)\nState");
     assert_eq!(view(&counts), Some(View::Status));

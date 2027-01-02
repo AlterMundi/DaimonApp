@@ -7,7 +7,7 @@
 //! the session begins with a block built from it: the last exchanges with
 //! the human (their words and the answers delivered to them, verbatim and
 //! trimmed), their requests with no delivered answer, and the decisions they
-//! stated. The old engine's historySeed is the precedent, with its bound.
+//! stated. The Gateway's historySeed is the precedent, with its bound.
 //!
 //! Before the record goes what directs the work, read now: the goal, the
 //! owner's files that direct it, whole, and those it resumes from
@@ -29,7 +29,7 @@ use crate::model::{
 
 use super::Core;
 
-/// The largest block, in bytes: the old engine's historySeed bound.
+/// The largest block, in bytes: the Gateway's historySeed bound.
 pub const MAX_BYTES: usize = 12 * 1024;
 /// Exchanges with the human the block keeps at most, the latest ones.
 pub const EXCHANGES: usize = 6;

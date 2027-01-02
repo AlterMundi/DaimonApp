@@ -1,5 +1,5 @@
-//! `daimon-engine-flag`: the flag steps of a handover (R2/R3) and the
-//! flag's state, for the handover driver and the runbooks. Every command
+//! `daimon-engine-flag`: the state of the store that the Gateway and the
+//! entries share, for the opener of the topics and the runbooks. Every command
 //! prints one JSON document; the exit status is non-zero on refusal.
 //!
 //! ```text
@@ -16,37 +16,16 @@
 //! daimon-engine-flag acceptance
 //! daimon-engine-flag acceptance KEY REPORT
 //! daimon-engine-flag STORE birth KEY REPORT
-//! daimon-engine-flag STORE class KEY REPORT
 //! daimon-engine-flag STORE common KEY REPORT
 //! daimon-engine-flag STORE classes
 //! daimon-engine-flag STORE class-stop CLASS WHY
 //! daimon-engine-flag STORE class-go CLASS
-//! daimon-engine-flag STORE accepted ID REPORT
 //! daimon-engine-flag STORE assign KEY old
 //! daimon-engine-flag STORE assign KEY new REPORT
-//! daimon-engine-flag STORE handover KEY
 //! daimon-engine-flag STORE journal KEY
 //! daimon-engine-flag STORE history KEY
 //! daimon-engine-flag STORE obligations KEY
-//! daimon-engine-flag STORE begin KEY old LEASE_MS
-//! daimon-engine-flag STORE begin KEY new LEASE_MS REPORT
-//! daimon-engine-flag STORE may-move SECONDS [KEY...]
-//! daimon-engine-flag STORE moves
-//! daimon-engine-flag STORE begin-asleep KEY LEASE_MS closed|open [WITHDRAWN...]
-//! daimon-engine-flag STORE close-old KEY ID BEFORE_MS [TEXT]
-//! daimon-engine-flag STORE held HUMAN
 //! daimon-engine-flag STORE tell-asked KEY NAME waits|blocked TEXT
-//! daimon-engine-flag STORE renew ID LEASE_MS
-//! daimon-engine-flag STORE at-rest ID
-//! daimon-engine-flag STORE writer ID none|not-declared|EVIDENCE
-//! daimon-engine-flag STORE exported ID DIGEST
-//! daimon-engine-flag STORE positioned ID
-//! daimon-engine-flag STORE imported ID
-//! daimon-engine-flag STORE verified ID clean|discrepancies
-//! daimon-engine-flag STORE flip ID
-//! daimon-engine-flag STORE release ID
-//! daimon-engine-flag STORE abort ID REASON
-//! daimon-engine-flag STORE stop KEY
 //! daimon-engine-flag STORE admit KEY old|new ENTRY human|return|control DEDUP PAYLOAD_JSON
 //! daimon-engine-flag STORE alert KEY DEDUP TEXT
 //! daimon-engine-flag STORE notice KEY DEDUP TEXT
@@ -59,24 +38,16 @@
 //! daimon-engine-flag STORE heard-receipt KEY DEDUP PIECE cut TEXT
 //! daimon-engine-flag STORE put-away [KEY yes|no WHO [AT]]
 //! daimon-engine-flag STORE say-in-app KEY HOME ID TEXT
-//! daimon-engine-flag STORE recover
 //! ```
 //!
-//! What gives a conversation to the new core (`assign KEY new`, `begin KEY
-//! new`, and the flip of such a handover) refuses without the conversation's
-//! acceptance report for this binary's commit (`scripts/topic_acceptance.py`).
-//! `begin KEY old`, `abort`, `stop` and `recover` never ask for one.
+//! `assign KEY new` refuses without the acceptance report of the conversation
+//! for this binary's commit (`scripts/topic_acceptance.py`).
 //! `acceptance` alone prints what a report is made for; with KEY and REPORT it
-//! judges one and moves nothing. `birth` judges the report of a topic that was
+//! judges one and writes nothing. `birth` judges the report of a topic that was
 //! born on the new core, before its entry starts: a row not shown is open at its
-//! birth, and it refuses for one that moved, which this store says, or that the
-//! old engine served, which it reads in the store that the old engine named here.
-//!
-//! `class` says which class the topic of a report is of and judges it for all
-//! of that class in this release; `common` does it for a topic with no history,
-//! the class of one that a person opens. `accepted` gives a handover that began
-//! without a report its acceptance: that of the topic's class, or, with a report
-//! of its own (`--own`), the topic's alone.
+//! birth, and it refuses for one that the Gateway served, which it reads in the
+//! store that the Gateway named here. `common` judges it for every topic that uses the same, the class of one
+//! that a person opens.
 //!
 //! `alert` gives a conversation something to act on, as the alerts module's
 //! message: it waits in the journal of whichever engine owns it and begins a
@@ -123,12 +94,10 @@
 
 use std::path::Path;
 
-use daimon_engine_flag::acceptance::{self, Accepted};
+use daimon_engine_flag::acceptance::{self, Accepted, Born};
 use daimon_engine_flag::heard;
 use daimon_engine_flag::notice::{self, Stands};
-use daimon_engine_flag::{
-    BotBudget, ConversationKey, Engine, FlagError, FlagStore, WriterEvidence,
-};
+use daimon_engine_flag::{BotBudget, ConversationKey, Engine, FlagError, FlagStore};
 use serde_json::{Value, json};
 
 fn now() -> u64 {
@@ -179,80 +148,47 @@ fn value<T: serde::Serialize>(r: Result<T, FlagError>) -> Result<Value, String> 
         .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
 }
 
-/// The report at `args[n]`, judged for moving `key` to `to`: nothing for a
-/// move to the old engine.
-fn gate(
-    key: &ConversationKey,
-    to: Engine,
-    args: &[String],
-    n: usize,
-) -> Result<Option<Accepted>, String> {
-    if to == Engine::Old {
-        return Ok(None);
-    }
-    let path = args
-        .get(n)
-        .ok_or_else(|| acceptance::without_report(key.as_str()))?;
-    let report = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-    acceptance::accepted(key.as_str(), &report, now()).map(Some)
-}
-
 /// `acceptance`: what a report is made for, or the judgement of one.
 fn judged(args: &[String]) -> Result<Value, String> {
     if args.len() == 1 {
         return Ok(acceptance::wanted());
     }
-    let key = ConversationKey::new(arg(args, 1)?);
-    serde_json::to_value(gate(&key, Engine::New, args, 2)?).map_err(|e| e.to_string())
+    let (key, path) = (arg(args, 1)?, arg(args, 2)?);
+    let report = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    serde_json::to_value(acceptance::born(key, &report, now())?).map_err(|e| e.to_string())
 }
 
-/// The flip. A handover into the new core that did not begin under a report
-/// of this release does not flip; it can still be aborted.
-fn flip(store: &mut FlagStore, id: &str, t: u64) -> Result<Value, String> {
-    match store.unaccepted(id, t).map_err(|e| e.to_string())? {
-        Some(why) => Err(format!(
-            "handover {id} does not flip: {why}; abort it and begin again, with a new report of this release"
-        )),
-        None => value(store.flip(id, now)),
-    }
-}
-
-/// The acceptance of the class of the topic that a report is of. `common`: of
-/// one with no history.
-fn classed(
-    store: &FlagStore,
-    key: &ConversationKey,
-    path: &str,
-    common: bool,
-) -> Result<Accepted, String> {
+/// `common`: the acceptance of the class of a topic with no history.
+fn common(store: &FlagStore, key: &ConversationKey, path: &str) -> Result<Accepted, String> {
     let report = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let topic = acceptance::class(key.as_str(), &report, now())?;
-    if common && store.old_history(key)? > 0 {
-        return Err(format!(
-            "{key} is no common topic: the old engine served it"
-        ));
+    if store.old_history(key)? > 0 {
+        return Err(format!("{key} is no common topic: the Gateway served it"));
     }
     store
         .class_accepted(topic, now())
         .map_err(|e| e.to_string())
 }
 
-/// `birth`: the judgement of a topic that was born on the new core.
+/// The judgement of a topic at its birth.
+fn at_birth(key: &ConversationKey, path: &str) -> Result<Born, String> {
+    let report = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    acceptance::born(key.as_str(), &report, now())
+}
+
+/// `birth`: [`at_birth`] of one that is the new core's since it was created, and
+/// that the Gateway never served.
 fn birth(store: &FlagStore, key: &ConversationKey, path: &str) -> Result<Value, String> {
     if !store.born(key).map_err(|e| e.to_string())? {
-        return Err(format!(
-            "{key} was not born on the new core: it moves, with the report of a move"
-        ));
+        return Err(format!("{key} was not born on the new core"));
     }
     let served = store.old_history(key)?;
     if served > 0 {
         return Err(format!(
-            "{key} was not born on the new core: the old engine served it ({served}). It moves, with the report of a move"
+            "{key} was not born on the new core: the Gateway served it ({served})"
         ));
     }
-    let report = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-    let born = acceptance::born(key.as_str(), &report, now())?;
-    serde_json::to_value(born).map_err(|e| e.to_string())
+    serde_json::to_value(at_birth(key, path)?).map_err(|e| e.to_string())
 }
 
 fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
@@ -281,9 +217,8 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
             value(store.bot_rate_limited(arg(args, 1)?, until))
         }
         "birth" => birth(store, &key()?, arg(args, 2)?),
-        "class" => value(Ok(classed(store, &key()?, arg(args, 2)?, false)?)),
         "common" => {
-            let accepted = classed(store, &key()?, arg(args, 2)?, true);
+            let accepted = common(store, &key()?, arg(args, 2)?);
             // Refused, the one of an earlier release does not stand for it.
             let class = accepted.as_ref().ok().and_then(|a| a.class.as_deref());
             store.common_topic(class).map_err(|e| e.to_string())?;
@@ -292,78 +227,20 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
         "classes" => value(store.classes()),
         "class-stop" => value(store.class_stop(arg(args, 1)?, Some(arg(args, 2)?), t)),
         "class-go" => value(store.class_stop(arg(args, 1)?, None, t)),
-        "accepted" => {
-            let id = arg(args, 1)?;
-            let path = arg(args, 2)?;
-            let key = store
-                .handover_named(id)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("no handover {id} in progress"))?
-                .conversation;
-            let report = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-            let accepted = if acceptance::own(&report) {
-                acceptance::accepted(key.as_str(), &report, now())?
-            } else {
-                classed(store, &key, path, false)?
-            };
-            value(store.accept(id, &accepted, now()).map(|()| accepted))
-        }
-        // A conversation created for an engine owns it from its creation
-        // (refused once anything of it is recorded: that moves only by R2).
+        // A conversation created for the new core is its own from then on
+        // (refused once anything of it is recorded).
         "assign" => {
-            let to = Engine::parse(arg(args, 2)?).map_err(|e| e.to_string())?;
-            let accepted = gate(&key()?, to, args, 3)?;
-            value(store.assign_with(&key()?, to, now, accepted.as_ref()))
+            let (key, to) = (key()?, arg(args, 2)?);
+            let to = Engine::parse(to).map_err(|e| e.to_string())?;
+            let born = match to {
+                Engine::New => Some(at_birth(&key, arg(args, 3)?)?),
+                Engine::Gateway => None,
+            };
+            value(store.assign_with(&key, to, t, born.as_ref()))
         }
-        "handover" => value(store.handover(&key()?)),
         "journal" => value(store.journal(&key()?)),
         "history" => value(store.history(&key()?)),
         "obligations" => value(store.obligation_events(&key()?)),
-        "begin" => {
-            let to = Engine::parse(arg(args, 2)?).map_err(|e| e.to_string())?;
-            let lease = num(args, 3)?;
-            let accepted = gate(&key()?, to, args, 4)?;
-            value(store.begin_with(&key()?, to, t, lease, accepted.as_ref()))
-        }
-        // The mover (scripts/topic/open_topic.py): the conversations of the old
-        // engine that move at their next message for so long, and no other;
-        // and what became of the moves that began so.
-        "may-move" => {
-            let until = t.saturating_add(num(args, 1)?.saturating_mul(1_000));
-            let keys: Vec<_> = args[2..].iter().map(ConversationKey::new).collect();
-            value(store.may_move(&keys, until))
-        }
-        "moves" => value(store.moves_by_message()),
-        // The sweep of the ones that sleep (scripts/topic/sweep.py): it begins
-        // the move of one with nobody writing, which takes what it was never
-        // told but of what it withdrew, and closes what was asked of it before.
-        "begin-asleep" => {
-            let closed = arg(args, 3)? == "closed";
-            let begun = store.begin_asleep(&key()?, t, num(args, 2)?, closed, &args[4..]);
-            begun
-                .map_err(|e| e.to_string())?
-                .map_err(ToString::to_string)
-                .and_then(|h| value(Ok(h)))
-        }
-        "close-old" => {
-            let text = args.get(4).map(String::as_str);
-            let held = store.close_old(arg(args, 2)?, &key()?, text, num(args, 3)?, t);
-            Ok(json!({"held": held.map_err(|e| e.to_string())?}))
-        }
-        // The mover again, on each of its ticks: whether the old engine is
-        // switched off, and what waits for it: what this person said, and what
-        // other conversations commissioned.
-        "held" => {
-            let human = arg(args, 1)?.parse().map_err(|_| "HUMAN is no number")?;
-            store.mover_looked(t).map_err(|e| e.to_string())?;
-            let off = store.is_off().map_err(|e| e.to_string())?;
-            let held = if off { store.held(human) } else { Ok(Vec::new()) };
-            let stays = store.stays().map_err(|e| e.to_string())?;
-            Ok(json!({"off": off, "held": held.map_err(|e| e.to_string())?, "stays": stays}))
-        }
-        // And which conversations stay with the engine that is switched off:
-        // the Gateway says there that nobody answers.
-        "stays" => value(store.say_stays(&args[1..])),
         // How the opening of a conversation stands, for whoever commissioned
         // something to it.
         "tell-asked" => {
@@ -374,26 +251,6 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
             };
             value(store.tell_asked(&key()?, arg(args, 2)?, blocked, arg(args, 4)?, t))
         }
-        "renew" => value(store.renew(arg(args, 1)?, t, num(args, 2)?)),
-        "at-rest" => value(store.at_rest(arg(args, 1)?, t)),
-        "writer" => {
-            let evidence = match arg(args, 2)? {
-                "none" => None,
-                "not-declared" => Some(WriterEvidence::NotDeclared),
-                other => Some(WriterEvidence::Yielded {
-                    evidence: other.to_string(),
-                }),
-            };
-            value(store.writer_yielded(arg(args, 1)?, evidence, t))
-        }
-        "exported" => value(store.exported(arg(args, 1)?, arg(args, 2)?, t)),
-        "positioned" => value(store.positioned(arg(args, 1)?, t)),
-        "imported" => value(store.imported(arg(args, 1)?, t)),
-        "verified" => value(store.verified(arg(args, 1)?, arg(args, 2)? == "clean", t)),
-        "flip" => flip(store, arg(args, 1)?, t),
-        "release" => value(store.release(arg(args, 1)?, t)),
-        "abort" => value(store.abort(arg(args, 1)?, arg(args, 2)?, t)),
-        "stop" => value(store.stop(&key()?, t)),
         "admit" => {
             let receiving = Engine::parse(arg(args, 2)?).map_err(|e| e.to_string())?;
             let entry = daimon_engine_flag::EntryPoint::ALL
@@ -502,7 +359,6 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
             },
             t,
         )),
-        "recover" => value(store.recover(t)),
         other => Err(format!("unknown command {other}")),
     }
 }

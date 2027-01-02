@@ -5,7 +5,7 @@
 //! results, deliveries, consultations, goals and holds (A.3), behind one
 //! adapter contract ([`contract`]) that every harness implements.
 //!
-//! The core lives beside the old engine and is not wired into production.
+//! The core lives beside the Gateway and is not wired into production.
 //! It is reached through a [`host::Host`], which runs the state machine
 //! ([`engine::Core`]) on one thread and one adapter worker per session.
 //!

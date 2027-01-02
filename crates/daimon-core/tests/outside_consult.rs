@@ -1,6 +1,6 @@
 //! #1728: with `outside_consult` a conversation may consult one this core
 //! does not serve. The core opens the consultation and keeps its state; its
-//! entry publishes the committed consultation to the other engine. No
+//! entry publishes the committed consultation to the Gateway. No
 //! original is queued here. It must stand on the turn's own human original,
 //! fixed when it opens.
 
@@ -168,7 +168,7 @@ fn only_a_turn_with_its_own_human_original_asks_outside() {
 
 /// The turn that serves another session's request asks outside too
 /// (2026-12-19), with no human original; the chain-length limit and the
-/// loop brake still bound two engines' conversations that ask each other.
+/// loop brake still bound two conversations of different cores that ask each other.
 #[test]
 fn a_turn_that_serves_another_sessions_request_asks_outside() {
     let mut s = sim(true);
@@ -190,7 +190,7 @@ fn a_turn_that_serves_another_sessions_request_asks_outside() {
 }
 
 /// Past its deadline an outside consultation ends, stopped or not, and
-/// says the other engine still has it unless a Stop withdrew it.
+/// says the Gateway still has it unless a Stop withdrew it.
 #[test]
 fn outside_the_deadline_tells_whether_it_is_still_asked() {
     for stopped in [false, true] {

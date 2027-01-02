@@ -11,7 +11,7 @@ fixture resource (tests/fixtures/matrix-publication-v1.json, seed 0x70 x 32)
 and `publication_socket`.
 
 P1. the descriptor is the fixture's (same surface, audience and receipt key
-    as the old engine's code gives for that custody); a commit returns a
+    as the Gateway's code gives for that custody); a commit returns a
     receipt signed over its canonical body, bound to the request's digest
     and text; a repeat and an inspection return the same receipt; the host's
     acknowledgment is taken once and repeats safely; the page lists it.

@@ -13,9 +13,7 @@
 //! module's configuration digest, its control generation and its pending
 //! batch. A stale expectation is a typed refusal, and nothing is written.
 //!
-//! The record is a conversation document: a handover exports, verifies and
-//! imports it with the conversation, and an import replaces the
-//! destination's record of the same module.
+//! The record is a document of its conversation.
 
 use serde::{Deserialize, Serialize};
 
@@ -157,39 +155,6 @@ pub enum ModuleRefusal {
 /// The document id of a module record.
 pub(crate) fn record_id(conversation: &ConversationId, module: &str) -> String {
     format!("{module}@{}", conversation.0)
-}
-
-/// Why an imported module record may not be adopted for `conversation`
-/// (#1823 review): a bundle carries only its own conversation's records,
-/// under their canonical id, within the bounds a commit could have written.
-pub(crate) fn import_problem(
-    conversation: &ConversationId,
-    id: &str,
-    record: &ModuleRecord,
-) -> Option<String> {
-    if &record.conversation != conversation {
-        return Some(format!("module {id} belongs to another conversation"));
-    }
-    if !valid_name(&record.module) {
-        return Some(format!("module {id} has an invalid name"));
-    }
-    if record_id(&record.conversation, &record.module) != id {
-        return Some(format!("module {id} names another record"));
-    }
-    if record.revision == 0 {
-        return Some(format!("module {id} has revision 0"));
-    }
-    if record.charges.len() > MAX_CHARGES {
-        return Some(format!("module {id} holds over {MAX_CHARGES} charges"));
-    }
-    match serde_json::to_vec(&record.body) {
-        Ok(b) if b.len() <= MODULE_RECORD_MAX_BYTES => None,
-        Ok(b) => Some(format!(
-            "module {id} body is {} bytes, over the bound",
-            b.len()
-        )),
-        Err(e) => Some(format!("module {id} body: {e}")),
-    }
 }
 
 /// Whether a budget can be enforced: a limit the kept charges can reach

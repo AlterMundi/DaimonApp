@@ -136,11 +136,11 @@ pub fn approved(servers: &[Server]) -> Vec<String> {
 }
 
 /// Claude Code (seen in 2.1.354) leaves its file search tools out of its own
-/// catalog unless they are named; the old engine named them too.
+/// catalog unless they are named; the Gateway named them too.
 const SEARCH_TOOLS: [&str; 2] = ["Glob", "Grep"];
 
 /// Claude Code's tools that publish on claude.ai: a daimon publishes from its
-/// own home, as in the old engine (#1616).
+/// own home, as in the Gateway (#1616).
 const PUBLICATION_TOOLS: &str = "Artifact,ArtifactData,ArtifactComments,ArtifactCheck";
 
 /// Claude Code's native capabilities stay on (Nicolás, 2026-12-20: every
@@ -167,7 +167,7 @@ pub const KEEPS_ITS_MODEL: [(&str, &str); 2] = [
 /// Claude Code's auto-memory (its own memory directory under the seat's
 /// configuration, and its background consolidation, auto-dream) competes
 /// with DMK, our memory, which the daimon reads through the DMK MCP server.
-/// The old engine's SDK turns keep it off (`adapters/claude/turn.mjs`);
+/// The Gateway's SDK turns keep it off (`adapters/claude/turn.mjs`);
 /// its consoles leave it on. The new core has left it on so far, and
 /// daimons write durable feedback there, so the default stays as it was
 /// until those records move to DMK: `--option auto-memory=off` turns it off,

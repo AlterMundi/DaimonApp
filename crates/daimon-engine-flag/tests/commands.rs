@@ -7,7 +7,6 @@ mod releases;
 use daimon_engine_flag::heard::Receives;
 use daimon_engine_flag::{
     COMMAND_WAIT_MS, CommandAdmission, ConversationKey, Engine, EntryPoint, FlagStore, IngressKind,
-    WriterEvidence,
 };
 use releases::installed;
 use serde_json::json;
@@ -31,7 +30,7 @@ fn command(s: &mut FlagStore, dedup: &str, now: u64) -> CommandAdmission {
 fn message(s: &mut FlagStore, dedup: &str, now: u64) {
     s.admit(
         &key(),
-        Engine::Old,
+        Engine::Gateway,
         EntryPoint::Web,
         IngressKind::Human,
         dedup,
@@ -104,8 +103,6 @@ fn only_an_entry_that_said_so_is_given_commands() {
     s.register_conversation(&key(), "Bee", 6).unwrap();
     assert_eq!(command(&mut s, "b", 7), CommandAdmission::NotTaken);
     s.register_entry(&key(), "Bee", 8).unwrap();
-    s.begin(&key(), Engine::Old, 9, 1_000).unwrap();
-    assert_eq!(command(&mut s, "c", 10), CommandAdmission::Moving);
     assert_eq!(s.commands(&key()).unwrap().len(), 1);
 }
 
@@ -154,23 +151,6 @@ fn a_command_is_not_applied_late() {
     // Whoever looks first: the entry does not take it, the Gateway closes it.
     assert!(taken(&mut s, late, 50).is_empty());
     assert_eq!(s.closed_commands(late).unwrap().len(), 1);
-}
-
-#[test]
-fn a_conversation_that_changes_engine_leaves_none_behind() {
-    let mut s = served();
-    command(&mut s, "c", 20);
-    let h = s.begin(&key(), Engine::Old, 21, 1_000).unwrap();
-    assert!(taken(&mut s, 22, 50).is_empty());
-    assert!(s.closed_commands(22).unwrap().is_empty());
-    s.abort(&h.id, "test", 23).unwrap();
-    assert_eq!(taken(&mut s, 24, 50), ["c"]);
-    // Taken: the handover's rest waits until it is confirmed.
-    let h = s.begin(&key(), Engine::Old, 25, 1_000).unwrap();
-    assert!(s.at_rest(&h.id, 26).is_err());
-    let seq = s.commands(&key()).unwrap()[0].seq;
-    s.ack(Engine::New, seq).unwrap();
-    s.at_rest(&h.id, 27).unwrap();
 }
 
 /// #1922 review of a9c83e47, 1: reserved behind an item that waits, a command
@@ -240,32 +220,6 @@ fn a_started_command_is_uncertain_only_without_its_entry() {
     let (mut s, _) = started();
     assert!(s.closed_commands(23).unwrap().is_empty());
     assert!(s.closed_commands(late).unwrap()[0].uncertain);
-}
-
-/// #1922 review of a9c83e47, 2: a change of owner closes what waited, also
-/// when the conversation is back before anybody looks (an aborted one does
-/// not: `a_conversation_that_changes_engine_leaves_none_behind`).
-#[test]
-fn a_command_does_not_survive_a_change_of_owner() {
-    let mut s = served();
-    command(&mut s, "c", 20);
-    for (to, now) in [(Engine::Old, 21), (Engine::New, 41)] {
-        let h = s.begin(&key(), to, now, 1_000).unwrap();
-        s.at_rest(&h.id, now).unwrap();
-        s.writer_yielded(&h.id, Some(WriterEvidence::NotDeclared), now)
-            .unwrap();
-        s.exported(&h.id, "digest", now).unwrap();
-        s.positioned(&h.id, now).unwrap();
-        s.imported(&h.id, now).unwrap();
-        s.verified(&h.id, true, now).unwrap();
-        s.flip(&h.id, || now).unwrap();
-        s.release(&h.id, now).unwrap();
-    }
-    s.register_entry(&key(), "Bee", 50).unwrap();
-    assert!(taken(&mut s, 51, 50).is_empty());
-    let closed = s.closed_commands(52).unwrap();
-    assert_eq!(closed.len(), 1);
-    assert!(!closed[0].uncertain);
 }
 
 /// Named again as an entry names itself, the conversation would take no
@@ -652,8 +606,8 @@ fn no_release_comes_to_serve_while_something_heard_is_taken() {
 }
 
 /// Nor while a program that does not say so serves any conversation, whoever is
-/// named, or it is not known who does. One that nobody serves, or the old
-/// engine, holds nothing.
+/// named, or it is not known who does. One that is the
+/// Gateway's, or nobody's, holds nothing.
 #[test]
 fn what_is_heard_is_not_taken_while_another_program_serves() {
     let dir = tempfile::tempdir().unwrap();
@@ -665,7 +619,7 @@ fn what_is_heard_is_not_taken_while_another_program_serves() {
     let lock = daimon_engine_flag::writer_lock(&std::fs::canonicalize(&path).unwrap(), &other);
     let held = std::fs::File::create(&lock).unwrap();
     held.lock().unwrap();
-    assert_eq!(hears(&mut s, &releases, "m:1"), Ok(()), "the old engine");
+    assert_eq!(hears(&mut s, &releases, "m:1"), Ok(()), "nobody's");
     s.assign(&other, Engine::New, 1).unwrap();
     // This program, which is of no release.
     let no = hears(&mut s, &releases, "m:2").unwrap_err();
@@ -675,6 +629,8 @@ fn what_is_heard_is_not_taken_while_another_program_serves() {
         "{no}"
     );
     drop(held);
+    // A program that another test starts just now has it too until it runs.
+    std::fs::File::open(&lock).unwrap().lock().unwrap();
     assert_eq!(hears(&mut s, &releases, "m:2"), Ok(()), "closed");
     // Its lock cannot be looked at: no file has such a name.
     s.assign(&ConversationKey::new("9".repeat(300)), Engine::New, 1)

@@ -2,8 +2,8 @@
 //! reader of a worker's declaration and the one disposition rule.
 //!
 //! This file is compiled into `daimon-core` (`declaration`) and, by path,
-//! into `daimon-engine-flag` (its obligation ledger, which both engines
-//! use), so the core, the ledger and both engines read a declaration the
+//! into `daimon-engine-flag` (its obligation ledger, which the Gateway and the entry
+//! use), so the core, the ledger and the Gateway read a declaration the
 //! same way while neither crate depends on the other (§7.1). It needs
 //! nothing but `serde` and `serde_json`.
 //!
@@ -111,12 +111,12 @@ pub fn split(text: &str) -> (&str, Option<Declaration>) {
     (body.trim_end(), declaration)
 }
 
-/// The one disposition rule (the native rule, the old engine's
+/// The one disposition rule (the native rule, the Gateway's
 /// `result_status_on`), from `[declared, covered, completed, deferred]`: a
 /// declaration that does not cover the instruction returns nothing; a
 /// completed request is `Completed`; a deferred instruction is
 /// `Progress`; anything else is `FinalUnconfirmed`, evidence that leaves
-/// the dependency open. The old engine computes the four from its own
+/// the dependency open. The Gateway computes the four from its own
 /// records; [`disposition`] computes them from a declaration.
 #[must_use]
 pub fn rule(result: [bool; 4]) -> Option<Disposition> {
@@ -130,7 +130,7 @@ pub fn rule(result: [bool; 4]) -> Option<Disposition> {
 
 /// The disposition of a result for one instruction, from its valid
 /// declaration, by [`rule`]. `names` name the instruction (its ids on
-/// either engine), `requests` the requests it executes; a declaration covers
+/// the Gateway or an entry), `requests` the requests it executes; a declaration covers
 /// or defers the instruction by any of them, and completes it by one of the
 /// requests. No valid declaration is `FinalUnconfirmed`.
 #[must_use]

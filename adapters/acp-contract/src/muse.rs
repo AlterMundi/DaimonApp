@@ -185,7 +185,7 @@ impl Muse {
         kit.args.option("provider") != Some("echo")
     }
 
-    /// The command line of `muse serve`, as the old engine gives it: MCP
+    /// The command line of `muse serve`, as the Gateway gives it: MCP
     /// servers and the identity are settings of the process, and Muse starts
     /// those servers only in a trusted workspace.
     fn serve_args(&self, kit: &Kit, offer: &mut Offer) -> Result<Vec<String>, String> {

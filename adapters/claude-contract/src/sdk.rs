@@ -193,7 +193,7 @@ pub struct Sdk {
     pub refusal: Option<Refusal>,
     /// The seat proxy, where Claude goes out through one, and whether a person
     /// began the turn: a message that joins it counts as the turn does,
-    /// whoever wrote it, as in the old engine.
+    /// whoever wrote it, as in the Gateway.
     proxy: Option<Proxy>,
     /// The text shown and not given to Claude yet, and what pays for it, where
     /// the proxy is one that names it. [`Sdk::give`] takes it and tells of it;
@@ -328,12 +328,12 @@ fn parts_sparing(text: &str, spare: usize) -> Option<Vec<String>> {
     (n <= RESTORE_PARTS).then_some(parts)
 }
 
-/// The most picture bytes one message carries, as in the old engine. Claude
+/// The most picture bytes one message carries, as in the Gateway. Claude
 /// opens any other by the path its text gives.
 const MAX_PICTURE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// How long a new Claude may take to connect its MCP servers before the turn
-/// starts without them (the old engine's), and how long a later turn waits
+/// starts without them (the Gateway's), and how long a later turn waits
 /// for the ones that failed to connect again.
 const CONNECT: Duration = Duration::from_secs(15);
 const RECONNECT: Duration = Duration::from_secs(5);

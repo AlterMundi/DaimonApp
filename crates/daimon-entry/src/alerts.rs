@@ -41,8 +41,8 @@
 //!   session) keep failing for `goal_after_seconds` from the first failure
 //!   observed; a new revision or session supersedes the chain.
 //!
-//! The contract is the old engine's (`[goal_recovery.alerts]`,
-//! docs/goal-service.md): the same operator command (for example
+//! The contract is the Gateway's (`[goal_recovery.alerts]`):
+//! the same operator command (for example
 //! `scripts/goal_recovery_alerts.py --config PRIVATE_JSON`) is given one
 //! `daimon-alerts/v1` projection on its standard input and answers with the
 //! service's receipt, within 8 s. Revision 1 opens, revision 2 resolves.
@@ -60,7 +60,7 @@
 //! Each stage (open, resolved) is also given once to the daimon's general
 //! conversation (`general`), attributed to this module, never as human
 //! speech: an `alert` return journaled for whichever engine owns it, as the
-//! old engine's `topic_failure_alert` deliveries. The receiving new core
+//! Gateway's `topic_failure_alert` deliveries. The receiving new core
 //! takes it as routine attention (#1840): it never lifts that
 //! conversation's loop brake or ends a goal's wait. Nothing here starts,
 //! retries or replays work.
@@ -93,7 +93,7 @@ use crate::alert_store::{self, load, save};
 use crate::identity::Identity;
 use crate::{Config, Flag, Reports, call, now};
 
-/// Failed turns that open an episode (the old engine's streak), within
+/// Failed turns that open an episode (the Gateway's streak), within
 /// [`STREAK_WINDOW_MS`] of the newest, which is itself recent.
 pub(crate) const FAILURE_STREAK: usize = 3;
 /// The old guard's window (`src/store/turn_failure_guard.rs`).
@@ -105,17 +105,17 @@ pub(crate) const MAX_OUTBOX: usize = 64;
 /// How often the conversation is looked at.
 const EVERY: Duration = Duration::from_secs(5);
 /// How long the operator command may take, writing its input and ending
-/// included (the old engine's deadline).
+/// included (the Gateway's deadline).
 const DEADLINE: Duration = Duration::from_secs(8);
-/// The largest projection and answer (the old engine's bounds).
+/// The largest projection and answer (the Gateway's bounds).
 const MAX_INPUT: usize = 16_384;
 const MAX_OUTPUT: usize = 32_768;
-/// The general delivery kind, as the old engine names it.
+/// The general delivery kind, as the Gateway names it.
 pub(crate) const KIND: &str = "topic_failure_alert";
 /// The fence of a session whose identity was refused, as observed.
 const IDENTITY_FENCE: &str = "fenced:IdentityRefused";
 
-/// The Alerts client's configuration (the old engine's
+/// The Alerts client's configuration (the Gateway's
 /// `[goal_recovery.alerts]`, and the general to tell).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1265,7 +1265,7 @@ impl Relay {
 /// The entry refuses to start for its standing identity (no valid revision
 /// to serve): the identity episode is opened, written and offered before the
 /// refusal, so it is not silent (#1848). Called only once this process holds
-/// the conversation's writer lock and the flag names this engine its owner
+/// the conversation's writer lock and the flag names this core its owner
 /// (a blocked duplicate leaves the serving producer's state alone). The
 /// general is the configured one, as in `run`; what was owed to it before
 /// stays owed. The next start that serves resolves it; one that refuses

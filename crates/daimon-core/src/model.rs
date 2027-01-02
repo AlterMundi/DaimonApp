@@ -152,7 +152,7 @@ impl Author {
     }
 }
 
-/// A human original kept by another engine.
+/// A human original kept outside this core.
 #[derive(
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
 )]
@@ -226,7 +226,7 @@ pub struct Attachment {
 
 /// What a surface gave with an original beyond its text and files (review
 /// crosscheck 7f), kept from ingress as received: the original can then be
-/// handed back to another engine whole, and a move that cannot do so says
+/// handed back out of this core whole, and a move that cannot do so says
 /// what it would lose. The core reads only `author`, `forwarded`, `quoted`,
 /// `client`, `heard`, `on_heard`, `taken_at` and `order`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
@@ -1498,7 +1498,7 @@ pub enum DeliveryState {
         since: Timestamp,
         /// Which attempt, from the core's own sequence: a delivery sent
         /// again and lost again is another one. 0 on one written by an
-        /// earlier release or carried from the old engine.
+        /// earlier release or carried from the Gateway.
         #[serde(default, skip_serializing_if = "no_revision")]
         revision: u64,
     },
@@ -2068,8 +2068,8 @@ pub struct Commission {
     /// The results given to whoever asked, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub returns: Vec<OriginalId>,
-    /// What they said, on the copy whoever served it takes along in a
-    /// handover: the originals belong to whoever asked, who may be elsewhere.
+    /// What they said, on the copy of whoever served it: the originals
+    /// belong to whoever asked, who may be elsewhere.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub texts: BTreeMap<OriginalId, String>,
     /// The project and revision each of them was given with (#1914), carried
@@ -3185,8 +3185,7 @@ pub enum BindingState {
 
 /// A module's record of a conversation (#1823, heartbeat design §9.2): its
 /// cursors, backlog, controls and health, bounded and versioned, changed
-/// only by [`crate::Core::commit_module`]. A conversation document: it moves
-/// with the conversation in a handover.
+/// only by [`crate::Core::commit_module`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModuleRecord {
     /// The conversation.

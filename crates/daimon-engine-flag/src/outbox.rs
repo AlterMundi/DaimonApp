@@ -1,4 +1,4 @@
-//! What the conversations of the new engine say through a client of the
+//! What the conversations of the core say through a client of the
 //! Gateway (#1787, step 3): the owing half of the client contract.
 //!
 //! The entry of a conversation puts an item here and reads its result here.

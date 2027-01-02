@@ -7,28 +7,24 @@
 //! event returns its obligation; the same id never names two contents.
 //!
 //! Review r9: each engine keeps its own effects, under its own key for the
-//! event (the old engine `cross:<event>`, the new core `event:<event>`),
+//! event (the Gateway `cross:<event>`, the new core `event:<event>`),
 //! and a move carries the requester's effects by the R2/R3 rule (R2: the old
-//! return under `event:<event>`; R3: the old engine's receiver applied to
+//! return under `event:<event>`; R3: the Gateway's receiver applied to
 //! the carried event). A receipt lost after the effect, then a move, must
-//! still end in one return per event: the retry finds the carried one. The
-//! same cut with the real stores: `a_cross_session_return_keeps_its_event_id_both_ways`
-//! (bridge, new-core store) and the r9 rows of `j_flip_old.py` (both engines).
+//! still end in one return per event: the retry finds the carried one.
 //!
 //! Review r10: a withdrawal at any point. An event the requester's owner
-//! had not applied before it is suppressed with no return on either engine;
+//! had not applied before it is suppressed with no return on the Gateway or an entry;
 //! one it had applied keeps its receipt; a completion never returns a
 //! withdrawn obligation.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use daimon_engine_flag::{
-    ConversationKey, Engine, EventKind, FlagError, FlagStore, Obligation, Request, WriterEvidence,
+    ConversationKey, Engine, EventKind, FlagError, FlagStore, Obligation, Request,
 };
 use proptest::prelude::*;
 use serde_json::json;
-
-const LEASE: u64 = 60_000;
 
 fn alpha() -> ConversationKey {
     ConversationKey::topic(100, 7)
@@ -46,31 +42,11 @@ fn obligation() -> Obligation {
     }
 }
 
-/// Moves the requester to the other engine (R2/R3 on the flag).
-fn move_requester(s: &mut FlagStore, now: u64) -> Result<(), FlagError> {
-    let to = match s.owner(&alpha())?.engine.unwrap() {
-        Engine::Old => Engine::New,
-        Engine::New => Engine::Old,
-    };
-    let h = s.begin(&alpha(), to, now, LEASE)?;
-    s.at_rest(&h.id, now)?;
-    s.writer_yielded(&h.id, Some(WriterEvidence::NotDeclared), now)?;
-    s.exported(&h.id, "sha256:x", now)?;
-    s.positioned(&h.id, now)?;
-    s.imported(&h.id, now)?;
-    s.verified(&h.id, true, now)?;
-    s.flip(&h.id, || now)?;
-    s.release(&h.id, now)?;
-    Ok(())
-}
-
 #[derive(Debug, Clone)]
 enum Op {
     Emit(u8),
     Deliver(bool),
     CrashBeforeAck,
-    MoveRequester,
-    BeginAndStop,
     Withdraw,
 }
 
@@ -79,8 +55,6 @@ fn op() -> impl Strategy<Value = Op> {
         (0u8..4).prop_map(Op::Emit),
         any::<bool>().prop_map(Op::Deliver),
         Just(Op::CrashBeforeAck),
-        Just(Op::MoveRequester),
-        Just(Op::BeginAndStop),
         Just(Op::Withdraw),
     ]
 }
@@ -101,6 +75,7 @@ proptest! {
     #[test]
     fn every_event_is_received_once_by_the_requesters_owner_of_the_moment(ops in prop::collection::vec(op(), 1..40)) {
         let mut s = FlagStore::memory().unwrap();
+        s.assign(&alpha(), Engine::New, 1).unwrap();
         s.register_obligation(&obligation(), 1).unwrap();
         // Each engine's store of the requester's returns, under its own key
         // for the event: key -> (return id, the event's lineage).
@@ -110,7 +85,7 @@ proptest! {
         let mut emitted: BTreeSet<String> = BTreeSet::new();
         let mut now = 10;
         let key = |engine: Engine, id: &str| match engine {
-            Engine::Old => format!("cross:{id}"),
+            Engine::Gateway => format!("cross:{id}"),
             Engine::New => format!("event:{id}"),
         };
         let slot = |engine: Engine| usize::from(engine == Engine::New);
@@ -161,7 +136,7 @@ proptest! {
                 }
                 Op::Deliver(duplicate) => {
                     let owner = s.owner(&alpha()).unwrap().engine.unwrap();
-                    let other = if owner == Engine::Old { Engine::New } else { Engine::Old };
+                    let other = if owner == Engine::Gateway { Engine::New } else { Engine::Gateway };
                     prop_assert!(s.pending_events(other).unwrap().is_empty(), "only the owner sees pending events");
                     for e in s.pending_events(owner).unwrap() {
                         let r = receive(&mut stores, &mut fresh, owner, &e.event_id, state == "withdrawn");
@@ -184,37 +159,12 @@ proptest! {
                         receive(&mut stores, &mut fresh, owner, &e.event_id, state == "withdrawn");
                     }
                 }
-                Op::MoveRequester => {
-                    let from = s.owner(&alpha()).unwrap().engine.unwrap();
-                    move_requester(&mut s, now).unwrap();
-                    // The bundle carries the requester's returns by event id.
-                    let carried: Vec<(String, String)> = stores[slot(from)].values().cloned().collect();
-                    for (r, id) in carried {
-                        let to = from.other();
-                        if from == Engine::Old {
-                            // R2: the old return, under the new core's key.
-                            stores[slot(to)].entry(key(to, &id)).or_insert((format!("o-instr-{r}"), id));
-                        } else {
-                            // R3: the old engine's receiver applied to it.
-                            // (A translation, not a new return.)
-                            apply(&mut stores, &mut BTreeMap::new(), to, &id);
-                        }
-                    }
-                }
                 Op::Withdraw => {
                     let withdrawn = s.withdraw(&alpha(), None, now).unwrap();
                     prop_assert_eq!(withdrawn.len(), usize::from(state == "open"));
                     if state == "open" {
                         state = "withdrawn";
                     }
-                }
-                Op::BeginAndStop => {
-                    let to = if s.owner(&alpha()).unwrap().engine == Some(Engine::Old) { Engine::New } else { Engine::Old };
-                    s.begin(&alpha(), to, now, LEASE).unwrap();
-                    // Nobody delivers during a handover.
-                    prop_assert!(s.pending_events(Engine::Old).unwrap().is_empty());
-                    prop_assert!(s.pending_events(Engine::New).unwrap().is_empty());
-                    s.stop(&alpha(), now).unwrap();
                 }
             }
             // Receipts never change.
@@ -252,7 +202,7 @@ proptest! {
         for e in &events {
             let receipt = e.receipt.clone().unwrap();
             if receipt.starts_with("suppressed:") {
-                // Withdrawn first: no return exists for it on either engine.
+                // Withdrawn first: no return exists for it on the Gateway or an entry.
                 prop_assert!(!fresh.contains_key(&e.event_id));
                 prop_assert!(!stores.iter().flat_map(|s| s.values()).any(|(_, id)| *id == e.event_id));
                 continue;
@@ -276,9 +226,7 @@ proptest! {
 /// Crosscheck item 6: a stop's intent is written first; while it is open the
 /// requester's events wait (admission closed), whatever failed after it; its
 /// withdrawal applies once however often it is retried; resolved, the
-/// suppressed event is delivered. An R3 import's intent for one obligation
-/// closes admission only while its handover runs, and is resolved by that
-/// obligation's withdrawal (the old engine's reconciliation).
+/// suppressed event is delivered.
 #[test]
 fn a_withdrawal_intent_closes_admission_until_both_sides_agree() {
     use daimon_engine_flag::WithdrawalIntent;
@@ -289,22 +237,21 @@ fn a_withdrawal_intent_closes_admission_until_both_sides_agree() {
         "req-1:completed:o-1",
         EventKind::Completed,
         &json!({"text": "done"}),
-        Engine::Old,
+        Engine::Gateway,
         2,
     )
     .unwrap();
-    assert_eq!(s.pending_events(Engine::Old).unwrap().len(), 1);
+    assert_eq!(s.pending_events(Engine::Gateway).unwrap().len(), 1);
     let stop = WithdrawalIntent {
         id: "stop:100:7:5".into(),
         requester: alpha(),
         obligation: None,
         epoch: 5,
-        handover: None,
     };
     s.intend_withdrawal(&stop, 5).unwrap();
     s.intend_withdrawal(&stop, 6).unwrap();
     // The withdrawal write has not happened yet: nothing is delivered.
-    assert!(s.pending_events(Engine::Old).unwrap().is_empty());
+    assert!(s.pending_events(Engine::Gateway).unwrap().is_empty());
     assert_eq!(
         s.open_withdrawals(Some(&alpha())).unwrap(),
         vec![stop.clone()]
@@ -320,22 +267,15 @@ fn a_withdrawal_intent_closes_admission_until_both_sides_agree() {
         1,
         "a stop waits for its store"
     );
-    // The owner may not change while the stop settles (retryable).
-    assert!(matches!(
-        s.begin(&alpha(), Engine::New, 9, LEASE),
-        Err(FlagError::StopSettling(_))
-    ));
     s.resolve_withdrawal(&stop.id, 9).unwrap();
-    let h = s.begin(&alpha(), Engine::New, 9, LEASE).unwrap();
-    s.abort(&h.id, "the test only begins it", 9).unwrap();
     assert!(s.open_withdrawals(None).unwrap().is_empty());
-    let events = s.pending_events(Engine::Old).unwrap();
+    let events = s.pending_events(Engine::Gateway).unwrap();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].obligation.state, "withdrawn");
     assert_eq!(
         s.deliver(
             "req-1:completed:o-1",
-            Engine::Old,
+            Engine::Gateway,
             "suppressed:request withdrawn",
             10
         )
@@ -348,56 +288,11 @@ fn a_withdrawal_intent_closes_admission_until_both_sides_agree() {
         ..stop
     };
     assert!(s.intend_withdrawal(&other, 11).is_err());
-
-    // R3: one obligation, under a handover.
-    let mut s = FlagStore::memory().unwrap();
-    s.register_obligation(&obligation(), 1).unwrap();
-    s.emit(
-        "req-1",
-        "req-1:progress:1",
-        EventKind::Progress,
-        &json!({"text": "half"}),
-        Engine::Old,
-        2,
-    )
-    .unwrap();
-    let h = s.begin(&alpha(), Engine::New, 3, LEASE).unwrap();
-    let import = WithdrawalIntent {
-        id: format!("r3:{}:req-1", h.id),
-        requester: alpha(),
-        obligation: Some("req-1".into()),
-        epoch: 3,
-        handover: Some(h.id.clone()),
-    };
-    s.intend_withdrawal(&import, 3).unwrap();
-    s.abort(&h.id, "the import failed", 4).unwrap();
-    // The handover is over: its intent no longer holds the event.
-    assert_eq!(s.pending_events(Engine::Old).unwrap().len(), 1);
-    let h = s.begin(&alpha(), Engine::New, 5, LEASE).unwrap();
-    let again = WithdrawalIntent {
-        id: format!("r3:{}:req-1", h.id),
-        handover: Some(h.id.clone()),
-        ..import
-    };
-    s.intend_withdrawal(&again, 5).unwrap();
-    s.abort(&h.id, "a human stop", 6).unwrap();
-    s.register_obligation(&obligation(), 6).unwrap();
-    // The old engine's reconciliation withdraws it: the intent is resolved.
-    assert_eq!(
-        s.withdraw(&alpha(), Some("req-1"), 7).unwrap(),
-        vec!["req-1".to_string()]
-    );
-    assert!(
-        s.open_withdrawals(None)
-            .unwrap()
-            .iter()
-            .all(|w| w.id != again.id)
-    );
 }
 
-/// #1728: a consultation the new engine asks is a request keyed by its
+/// #1728: a consultation the new core asks is a request keyed by its
 /// requester and consultation, bound to one request. A Stop withdraws it
-/// whether or not the old engine took it yet: an obligation registered for
+/// whether or not the Gateway took it yet: an obligation registered for
 /// it after the Stop is withdrawn from the start, one registered before is
 /// withdrawn with it. A refusal stays until the requester closes it against
 /// its receipt; one not read before the Stop is withdrawn.
@@ -455,9 +350,9 @@ fn a_request_of_the_new_engine_is_ordered_against_its_stop() {
     assert!(!s.settle_request(&asked("c3"), false, "o2").unwrap());
 }
 
-/// #1778: an entry of the new engine names its conversation; the others
+/// #1778: an entry of the new core names its conversation; the others
 /// find it by key or name (case-insensitive, with or without `#`), only
-/// while the new engine owns it, and only when one matches.
+/// while the new core owns it, and only when one matches.
 #[test]
 fn a_conversation_of_the_new_engine_is_found_by_its_name() {
     let mut s = FlagStore::memory().unwrap();
@@ -466,7 +361,7 @@ fn a_conversation_of_the_new_engine_is_found_by_its_name() {
     assert_eq!(
         s.conversation_named("Beta").unwrap(),
         None,
-        "still the old engine's"
+        "still the Gateway's"
     );
     s.assign(&beta, Engine::New, 2).unwrap();
     for selector in ["Beta", "#beta", " BETA ", "100:8"] {
@@ -478,7 +373,7 @@ fn a_conversation_of_the_new_engine_is_found_by_its_name() {
     }
     assert_eq!(s.conversation_named("Gamma").unwrap(), None);
     assert_eq!(s.conversation_named("#").unwrap(), None);
-    // Two of the same name: the old engine resolves it.
+    // Two of the same name: the Gateway resolves it.
     let other = ConversationKey::topic(100, 9);
     s.register_conversation(&other, "beta", 3).unwrap();
     s.assign(&other, Engine::New, 4).unwrap();
@@ -491,7 +386,7 @@ fn a_conversation_of_the_new_engine_is_found_by_its_name() {
     );
 }
 
-/// #1778: a direct request is never pending for the old engine; it is
+/// #1778: a direct request is never pending for the Gateway; it is
 /// taken by its obligation with its content bound, once; another request
 /// under its key is left alone; a Stop first leaves its obligation
 /// withdrawn.
@@ -619,7 +514,7 @@ fn an_explicit_key_never_resolves_to_a_title() {
     assert_eq!(
         s.conversation_named("100:8").unwrap(),
         None,
-        "100:8 is the old engine's own conversation"
+        "100:8 is the Gateway's own conversation"
     );
     s.register_conversation(&old, "Old", 3).unwrap();
     s.assign(&old, Engine::New, 4).unwrap();

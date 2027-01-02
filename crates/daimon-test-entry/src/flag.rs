@@ -1,21 +1,14 @@
 //! The engine flag in the test entry (core-spec M4). With a `flag` section
-//! in its configuration the entry runs as one engine (`old` or `new`) beside
-//! another entry that runs as the other one, both reading the same flag
-//! store. Then every entry point resolves the owner of the conversation
+//! in its configuration every entry point resolves the owner of the conversation
 //! before it accepts anything:
 //!
 //! - Telegram, web messages, web controls and returns are admitted through
-//!   the flag: accepted here when this engine owns the conversation and no
-//!   handover is in progress, journaled otherwise;
-//! - a human stop goes to the flag first (it aborts a handover that has not
-//!   flipped), then to the owner;
-//! - a controller call is refused unless this engine owns the conversation.
+//!   the flag: accepted here when this core owns the conversation,
+//!   journaled otherwise;
+//! - a human stop goes to the flag first, then to the owner;
+//! - a controller call is refused unless this core owns the conversation.
 //!
-//! A background loop takes this engine's journal items, converges each
-//! conversation on the owner the flag names (activate a copy this engine
-//! now owns, release a handover hold left by an aborted handover). The driver
-//! of a handover (R2) uses the `/v1/handover/...` routes for the engine-side steps and the
-//! `daimon-engine-flag` command for the flag steps.
+//! A background loop takes this core's journal items.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -23,7 +16,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use daimon_core::engine::{ConversationBundle, Incoming, ReturnKey};
+use daimon_core::engine::{Incoming, ReturnKey};
 use daimon_core::host::HostHandle;
 use daimon_core::ids::{ConsultationId, ConversationId, OriginalId, Timestamp};
 use daimon_core::model::{Audience, Author, CommissionState, InputKind, ReturnAddress, Surface};
@@ -34,23 +27,21 @@ pub(crate) use daimon_engine_flag::{EntryPoint, IngressKind};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Config, bad, call, ok, telegram_item, web_incoming};
+use crate::{Config, call, telegram_item, web_incoming};
 use daimon_core::CoreError;
 use daimon_engine_flag::{EffectAdmission, EventKind, Obligation};
 
 /// The owner name a conversation carries in this core while it runs here.
 pub(crate) const LOCAL: &str = "test-entry";
-/// A handover hold's reason names its handover after this prefix.
-const HOLD_REASON: &str = "handover ";
 
 /// The `flag` section of the configuration.
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct FlagConfig {
-    /// The flag store shared with the other engine.
+    /// The flag store shared with the Gateway.
     store: PathBuf,
     /// The engine this entry runs as: `old` or `new`.
     engine: String,
-    /// Names this engine the owner of every configured conversation that
+    /// Names this core the owner of every configured conversation that
     /// has no owner record yet (a conversation created here).
     #[serde(default)]
     assign: bool,
@@ -60,7 +51,7 @@ pub(crate) struct FlagConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Admit {
     /// Accept it here now, then [`Flag::confirm`] (the direct admission's
-    /// id, none for a stop this engine owns).
+    /// id, none for a stop this core owns).
     Here(Option<u64>),
     /// Durably in the ingress journal for the owner.
     Journaled,
@@ -157,7 +148,6 @@ pub(crate) fn stop_conversation(
             requester: k,
             obligation: None,
             epoch: now.0,
-            handover: None,
         };
         ledger("DAIMON_TEST_STOP_INTENT_FAILS", |s| {
             s.intend_withdrawal(&w, self::now())
@@ -206,9 +196,6 @@ pub(crate) fn settle_stops(handle: &HostHandle) {
             let Some(c) = view.conversations.iter().find(|c| c.id == id) else {
                 return Ok(());
             };
-            if core.is_retired(&id, LOCAL) {
-                return Ok(());
-            }
             if !c.stopped {
                 stop_conversation(core, now, &id)?;
             }
@@ -300,16 +287,15 @@ impl Flag {
         }
     }
 
-    /// The entry point accepted (or refused) an item admitted directly: a
-    /// handover stops waiting for exactly this admission.
+    /// The entry point accepted (or refused) an item admitted directly:
+    /// exactly this admission is released.
     pub(crate) fn confirm(&self, admitted: &Admit) {
         if let Admit::Here(Some(id)) = admitted {
             let _ = self.with(|s| s.release_direct(*id));
         }
     }
 
-    /// A human stop: first the flag (a handover that has not flipped is
-    /// aborted), then the owner: `Here` when this engine must stop it now,
+    /// A human stop: first the flag, then the owner: `Here` when this core must stop it now,
     /// `Journaled` when it is durably journaled for the owner, `Failed`
     /// when neither could be recorded (never reported as received).
     pub(crate) fn stop_first(
@@ -322,12 +308,21 @@ impl Flag {
         if let Some(e) = injected_failure() {
             return Admit::Failed(e);
         }
-        // One flag transaction: a handover not flipped is aborted and the
-        // stop admitted; a direct admission holds any new handover's rest
-        // until the stop is applied and the caller confirms it.
-        match self.with(|s| s.stop_admit(&key(conv), self.me, entry, dedup, payload, now())) {
-            Some(Ok((_, Admission::Direct { id, .. }))) => Admit::Here(Some(id)),
-            Some(Ok((_, Admission::Journaled { .. }))) => Admit::Journaled,
+        // A direct admission is held until the stop is applied and the
+        // caller confirms it.
+        match self.with(|s| {
+            s.admit(
+                &key(conv),
+                self.me,
+                entry,
+                IngressKind::Control,
+                dedup,
+                payload,
+                now(),
+            )
+        }) {
+            Some(Ok(Admission::Direct { id, .. })) => Admit::Here(Some(id)),
+            Some(Ok(Admission::Journaled { .. })) => Admit::Journaled,
             Some(Err(e)) => Admit::Failed(e.to_string()),
             None => Admit::Failed("engine flag store unavailable".into()),
         }
@@ -346,7 +341,7 @@ pub(crate) fn apply_return(
         let answer = body["answer"].as_str().map(str::to_string);
         // One carried without a state (an earlier release) was the end.
         let state = serde_json::from_value(body["state"].clone()).unwrap_or(CommissionState::Done);
-        // The same answer may have come along in a handover meanwhile.
+        // The same answer may have come meanwhile.
         let key = body["original"]
             .as_str()
             .map(|o| ReturnKey::Given(OriginalId::new(o)));
@@ -439,7 +434,7 @@ fn apply(handle: &HostHandle, config: &Config, e: &JournalEntry, originals_only:
                 );
                 return true;
             };
-            // The old engine journals a typed stop order inside a message
+            // The Gateway journals a typed stop order inside a message
             // as a control: it is the human's stop of the conversation.
             let item = match item {
                 crate::TelegramItem::Original(_) if kind == IngressKind::Control => {
@@ -520,52 +515,6 @@ fn apply(handle: &HostHandle, config: &Config, e: &JournalEntry, originals_only:
     }
 }
 
-/// Makes this core match the owner the flag names for one conversation.
-fn converge(handle: &HostHandle, flag: &Flag, conv: &str) {
-    let Some(Ok((owner, handover))) = flag.with(|s| {
-        let k = key(conv);
-        s.owner(&k).and_then(|o| s.handover(&k).map(|h| (o, h)))
-    }) else {
-        return;
-    };
-    let me = flag.me;
-    let id = ConversationId::new(conv);
-    let current = handover.as_ref().map(|h| h.id.clone());
-    let _ = call(handle, move |core, now| {
-        let holds = core.holds_of(&id);
-        let dormant = holds
-            .iter()
-            .any(|h| h.owner == daimon_core::engine::DORMANT_HOLD);
-        // A hold placed for a handover that is no longer in progress (a
-        // stop, an expired lease or a restarted driver aborted it).
-        let orphans: Vec<_> = holds
-            .iter()
-            .filter(|h| h.owner == daimon_core::engine::HANDOVER_HOLD)
-            .filter(|h| {
-                h.reason
-                    .strip_prefix(HOLD_REASON)
-                    .is_some_and(|hid| !hid.is_empty() && Some(hid) != current.as_deref())
-            })
-            .map(|h| h.id.clone())
-            .collect();
-        let retired = core.is_retired(&id, LOCAL);
-        if owner.engine == Some(me) {
-            match handover {
-                // Ours and settled: a copy left dormant by the flip is
-                // activated; a hold left by an aborted handover is released.
-                None if dormant || retired => core.activate_conversation(now, &id, LOCAL),
-                // The holds go, and the worker ended for the handover comes back.
-                _ if !orphans.is_empty() => core.release_handover(now, &id),
-                _ => Ok(()),
-            }
-        } else {
-            // Another engine's: a copy being imported stays dormant until the
-            // flip, and one this core gave away stays held.
-            Ok(())
-        }
-    });
-}
-
 /// Applies journal items in their order and acknowledges each settled one.
 /// After a transient failure, the conversation's later items wait for the
 /// next pass (two human decisions are never inverted by a retry); the flag
@@ -610,7 +559,7 @@ fn obligation_of(author: &str) -> Option<(String, String)> {
 }
 
 /// The disposition of a result for an obligation, by the native rule
-/// (`daimon_engine_flag::disposition`, the old engine's `result_status_on`),
+/// (`daimon_engine_flag::disposition`, the Gateway's `result_status_on`),
 /// and the answer without its declaration; `None`: a declaration that does
 /// not cover the instruction returns nothing. The helper names its
 /// instruction by the obligation, the old instruction or this original.
@@ -633,7 +582,7 @@ fn disposition(
 /// gave to an obligation it executes (one turn's answer, its parts in order,
 /// once all are there) is one event in the shared ledger, under a stable id
 /// (idempotent; the ledger, not memory, holds what is pending). Its
-/// disposition is computed once, by the native rule both engines share.
+/// disposition is computed once, by the native rule the Gateway and the entry share.
 fn emit_obligation_events(handle: &HostHandle, flag: &Flag) {
     if let Some(view) = call(handle, |core, _| core.observe()) {
         emit_answers(&view, flag);
@@ -704,7 +653,7 @@ fn emit_answers(view: &Observation, flag: &Flag) {
 /// The requester's side (review r8): events of obligations whose requesting
 /// conversation this core owns, applied once each as a return original
 /// under the event's id (a redelivery finds the same original: the
-/// receipt), under a direct admission so a handover waits for it.
+/// receipt), under a direct admission.
 fn deliver_obligation_events(handle: &HostHandle, flag: &Flag) {
     let events = flag
         .with(|s| s.pending_events(flag.me))
@@ -756,7 +705,7 @@ fn deliver_obligation_events(handle: &HostHandle, flag: &Flag) {
                 return Ok(Applied::Found(o.id.0.clone()));
             }
             // The ledger's one decision for the event (cross-check item 5),
-            // which the old engine applies alike: admitted before any
+            // which the Gateway applies alike: admitted before any
             // withdrawal, the return is created (a stop since only holds
             // it); withdrawn first, it is suppressed. Unreadable, the event
             // stays pending.
@@ -822,9 +771,9 @@ fn deliver_obligation_events(handle: &HostHandle, flag: &Flag) {
     }
 }
 
-/// The entry's flag loop: take journal items, converge.
+/// The entry's flag loop: take journal items.
 pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
-    // After a restart: apply again what this engine reserved and did not
+    // After a restart: apply again what this core reserved and did not
     // confirm (a crash between the reservation and the effect); the dedup
     // keys make originals harmless to apply twice, and controls are
     // idempotent (stop, resume, pause, the same objective).
@@ -840,9 +789,6 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
         std::env::var_os("DAIMON_TEST_CRASH_AFTER_APPLY").map(std::path::PathBuf::from);
     loop {
         std::thread::sleep(Duration::from_millis(40));
-        for c in &config.conversations {
-            converge(handle, flag, &c.id);
-        }
         let taken = flag
             .with(|s| s.claim(flag.me, now(), 50))
             .and_then(Result::ok)
@@ -874,103 +820,6 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
         settle_stops(handle);
         emit_obligation_events(handle, flag);
         deliver_obligation_events(handle, flag);
-    }
-}
-
-/// The engine-side steps of a handover, for its driver.
-pub(crate) fn handover(handle: &HostHandle, op: &str, body: &Value) -> (u16, String) {
-    let conv = ConversationId::new(body["conversation"].as_str().unwrap_or_default());
-    let r: Option<Result<Value, String>> = match op {
-        // R2: place a hold on the outgoing engine.
-        "hold" => {
-            let reason = format!(
-                "{HOLD_REASON}{}",
-                body["handover"].as_str().unwrap_or_default()
-            );
-            call(handle, move |core, now| {
-                core.hold_for_handover(now, &conv, &reason)
-                    .map(|h| json!({ "hold": h }))
-                    .map_err(|e| e.to_string())
-            })
-        }
-        // Test only (journeys, review r9): hold the conversation's work with
-        // no handover, as a busy harness would; never released by the flag.
-        "test-hold" => call(handle, move |core, now| {
-            let scope = daimon_core::model::HoldScope::Conversation { id: conv };
-            core.place_hold(
-                now,
-                &scope,
-                "test".into(),
-                "held by the test".into(),
-                600_000,
-                false,
-            )
-            .map(|h| json!({ "hold": h }))
-            .map_err(|e| e.to_string())
-        }),
-        // R2: rest and the external writer's evidence.
-        "rest" => call(handle, move |core, _| {
-            let rest = core.rest(&conv).map_err(|e| e.to_string())?;
-            let writer = core.writer_yield(&conv).map_err(|e| e.to_string())?;
-            Ok(json!({ "rest": rest, "at_rest": rest.at_rest(), "writer": writer }))
-        }),
-        // R2: take the writer's evidence and end the worker (refused without
-        // evidence: the conversation stays).
-        "end-writer" => call(handle, move |core, now| {
-            core.end_writer(now, &conv)
-                .map_err(|e| e.to_string())
-                .and_then(|w| serde_json::to_value(w).map_err(|e| e.to_string()))
-        }),
-        // An aborted handover, on the engine that keeps the conversation:
-        // holds released, the writer reclaimed or the worker back.
-        "release" => call(handle, move |core, now| {
-            core.release_handover(now, &conv)
-                .map(|()| json!({ "released": true }))
-                .map_err(|e| e.to_string())
-        }),
-        // R2: the external writer yields for this handover (contract 1.3).
-        "yield-writer" => {
-            let handover = body["handover"].as_str().unwrap_or_default().to_string();
-            call(handle, move |core, now| {
-                core.yield_writer(now, &conv, &handover)
-                    .map(|()| json!({ "asked": true }))
-                    .map_err(|e| e.to_string())
-            })
-        }
-        "probe" => call(handle, move |core, now| {
-            core.probe(now, &conv)
-                .map(|()| json!({}))
-                .map_err(|e| e.to_string())
-        }),
-        "export" => call(handle, move |core, _| {
-            core.export_conversation(&conv)
-                .map_err(|e| e.to_string())
-                .and_then(|b| serde_json::to_value(b).map_err(|e| e.to_string()))
-        }),
-        "import" | "verify" => {
-            let bundle: Result<ConversationBundle, _> = serde_json::from_value(body.clone());
-            let Ok(bundle) = bundle else {
-                return bad("bad bundle");
-            };
-            let import = op == "import";
-            call(handle, move |core, now| {
-                if import {
-                    core.import_conversation(now, &bundle)
-                        .map(|h| json!({ "hold": h }))
-                        .map_err(|e| e.to_string())
-                } else {
-                    core.verify_conversation(&bundle)
-                        .map(|d| json!({ "clean": d.is_empty(), "discrepancies": d }))
-                        .map_err(|e| e.to_string())
-                }
-            })
-        }
-        _ => return bad("unknown handover step"),
-    };
-    match r {
-        Some(Ok(v)) => ok(&v),
-        Some(Err(e)) => bad(e),
-        None => bad("host gone"),
     }
 }
 
@@ -1033,7 +882,7 @@ mod tests {
             };
             emit_answers(&s.obs(), &flag);
             emit_answers(&s.obs(), &flag);
-            let Some(Ok(events)) = flag.with(|s| s.pending_events(Engine::Old)) else {
+            let Some(Ok(events)) = flag.with(|s| s.pending_events(Engine::Gateway)) else {
                 panic!("the ledger cannot be read");
             };
             assert_eq!(events.len(), usize::from(kind.is_some()), "{authored:?}");

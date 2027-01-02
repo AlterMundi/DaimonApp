@@ -192,7 +192,7 @@ K72 The owner's list reaches Claude, through the Agent SDK or not, as it reaches
     tools are approved and nothing else is.
 K73 The owner's servers go with the session to another seat of the pool, and
     the servers of neither seat start.
-K74 The owner's plugins reach Claude, a catalog of skills as the old engine's
+K74 The owner's plugins reach Claude, a catalog of skills as the Gateway's
     plugin, on every seat of the pool: their skills are there, no MCP server of
     theirs starts. A plugin with hooks, and a skill with a link that leads out, are
     left out with the reason. The plugins of the seats never load, with the
@@ -1072,7 +1072,7 @@ def k73b():
             assert w.wait('goal_synced', 5)
             texts(w.run('t3', 'Third'))
             ask = w.wait('continuation_request', 5)
-            p.old_engine_saw(target, int(time.time()) + 600)
+            p.seat_refused(target, int(time.time()) + 600)
             w.send({'op': 'continuation', 'request': ask['request'], 'decision': {'decision': 'continue', 'turn': 'tc'}})
             assert w.wait('outcome', 20, turn='tc')['result']['result'] == 'completed'
             assert p.pin(native) not in (origin, target), 'the continuation did not move'

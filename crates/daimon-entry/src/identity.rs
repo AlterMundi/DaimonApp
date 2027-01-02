@@ -23,7 +23,7 @@ use rustix::fs::OFlags;
 
 use crate::{Config, call};
 
-/// The old engine's limit (`src/identity_prompt.rs`).
+/// The Gateway's limit (`src/identity_prompt.rs`).
 const MAX_BYTES: u64 = 16 * 1024;
 /// The own text's limit, and what all that the entry gives may have together:
 /// the rest of `MAX_STANDING_BYTES` (the kit's `context`) is the body block,
@@ -153,7 +153,7 @@ impl Identity {
     }
 
     /// The identity to serve now. An error only where no revision was ever
-    /// valid, here or for the old engine.
+    /// valid, here or for the Gateway.
     pub fn read(&self) -> Result<String, String> {
         let (text, fault) = match owned_text(&self.file) {
             Ok(text) => {
@@ -369,7 +369,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_others_can_write_is_not_taken_and_the_old_engine_s_copy_serves() {
+    fn a_file_others_can_write_is_not_taken_and_the_gateway_s_copy_serves() {
         let d = dir("others");
         let file = d.0.join("identity.md");
         put(&file, b"I am Kit.");

@@ -54,13 +54,12 @@ jobs:
               files = ['Cargo.toml']
           else:
               files = subprocess.check_output(['git','diff','--name-only',base,os.environ['HEAD_SHA']], text=True).splitlines()
-          model_migration = {'scripts/model_migration.py', 'tests/model_migration_io.py', 'scripts/topic_harness_migration.py', 'tests/topic_harness_migration_io.py', 'scripts/integrator_claude_qualification.py', 'tests/integrator_claude_qualification_io.py', 'scripts/fleet_body_check.py', 'tests/fleet_body_check_io.py'}
           native_handoff = {'scripts/native_package_handoff.py', 'tests/native_package_handoff.py', 'tests/native_package_handoff_unit.py'}
           # Existing inert-model fixtures belong to the always-run dashboard validator/store gate.
           avatar_model_tests = {'tests/avatar_layer_model.mjs', 'tests/avatar_layer_model_browser.cjs'}
           # These owner-rendered prompt files are covered by the always-run web/voice gates.
           voice_templates = {'templates/public-live-voice-brief.txt', 'templates/public-live-native-voice-brief.txt'}
-          common = any(p in {'Cargo.toml','Cargo.lock','build.rs'} or not p.startswith(('src/','tests/','activity/','dashboard/','docs/','.github/','clients/android/','clients/ios/')) and p not in native_handoff and p not in model_migration and p not in voice_templates and p not in {'README.md','AGENTS.md','CONTRIBUTING.md','LICENSE','.gitignore','config.example.toml','scripts/bot_traffic.py','scripts/routing_eval.py','scripts/speech_render.py','scripts/speech_first.py','scripts/openai_speech.py','scripts/openai_live_speech.py','scripts/requirements-speech.lock','scripts/interaction_asr.py','scripts/turn_end.py','scripts/capture_turn.py','scripts/requirements-turn.lock','scripts/interaction_web_maintenance.py','scripts/interaction_access_probe.py','scripts/matrix_execution.py','scripts/matrix_operator.py','scripts/activity_indicator.py'} for p in files)
+          common = any(p in {'Cargo.toml','Cargo.lock','build.rs'} or not p.startswith(('src/','tests/','activity/','dashboard/','docs/','.github/','clients/android/','clients/ios/')) and p not in native_handoff and p not in voice_templates and p not in {'README.md','AGENTS.md','CONTRIBUTING.md','LICENSE','.gitignore','config.example.toml','scripts/bot_traffic.py','scripts/routing_eval.py','scripts/speech_render.py','scripts/speech_first.py','scripts/openai_speech.py','scripts/openai_live_speech.py','scripts/requirements-speech.lock','scripts/interaction_asr.py','scripts/turn_end.py','scripts/capture_turn.py','scripts/requirements-turn.lock','scripts/interaction_web_maintenance.py','scripts/interaction_access_probe.py','scripts/matrix_execution.py','scripts/matrix_operator.py','scripts/activity_indicator.py'} for p in files)
           def workflow_job(source, name):
               marker = '  ' + name + ':\n'
               if marker not in source:
@@ -75,10 +74,10 @@ jobs:
               return {name for name in re.findall(r'^  ([a-zA-Z0-9_-]+):\n', source.split('jobs:',1)[-1], re.M) if name == 'text' or name.startswith('text-')}
           text_ci_changed = header_changed or any(workflow_job(current,name) != workflow_job(previous,name) for name in text_jobs(current) | text_jobs(previous))
           # The catalog names cases of the text journeys: they run with it.
-          text = common or text_ci_changed or 'docs/ecosystem-capability-catalog.md' in files or any(p in {'scripts/matrix_execution.py','scripts/matrix_operator.py'} or p.startswith(('src/','crates/daimon-client/')) or p.startswith('tests/') and p not in native_handoff and p not in model_migration and p not in avatar_model_tests and not p.startswith(('tests/activity','tests/dashboard','tests/conversation_ui.js','tests/codex_conversation_ui.js','tests/session_workspace_browser.js','tests/side_rail_layout_browser.js','tests/session_workspace_ui.js','tests/session_workspace_stream_ui.js','tests/session_workspace_stream_browser.js','tests/session_workspace_scroll_browser.js','tests/topic_scroll_monotonic_browser.js','tests/conversation_header_ui.js','tests/live_speech_ui.js','tests/timing_ui.js','tests/markdown_ui.js','tests/companion_ui.js','tests/conversation_requests_ui.js','tests/microphone_ui.js','tests/voice_stream_ui.js','tests/visual_ui.js','tests/routing_graph_ui.js','tests/bot_traffic_io.py','tests/routing_eval.py','tests/speech_render.py','tests/speech_first_io.py','tests/openai_speech.py','tests/openai_live_speech.py','tests/local_command_speech.py','tests/interaction_asr.py','tests/turn_end.py','tests/capture_turn.py','tests/voice_mode_ui.js','tests/voice_session_ui.js','tests/native_conversation_ui.js','tests/presentation_io.py','tests/matrix_execution.py','tests/ci_matrix_host_scope.py','tests/fixtures/routing-eval-')) for p in files)
+          text = common or text_ci_changed or 'docs/ecosystem-capability-catalog.md' in files or any(p in {'scripts/matrix_execution.py','scripts/matrix_operator.py'} or p.startswith(('src/','crates/daimon-client/')) or p.startswith('tests/') and p not in native_handoff and p not in avatar_model_tests and not p.startswith(('tests/activity','tests/dashboard','tests/conversation_ui.js','tests/codex_conversation_ui.js','tests/session_workspace_browser.js','tests/side_rail_layout_browser.js','tests/session_workspace_ui.js','tests/session_workspace_stream_ui.js','tests/session_workspace_stream_browser.js','tests/session_workspace_scroll_browser.js','tests/topic_scroll_monotonic_browser.js','tests/conversation_header_ui.js','tests/live_speech_ui.js','tests/timing_ui.js','tests/markdown_ui.js','tests/companion_ui.js','tests/conversation_requests_ui.js','tests/microphone_ui.js','tests/voice_stream_ui.js','tests/visual_ui.js','tests/routing_graph_ui.js','tests/bot_traffic_io.py','tests/routing_eval.py','tests/speech_render.py','tests/speech_first_io.py','tests/openai_speech.py','tests/openai_live_speech.py','tests/local_command_speech.py','tests/interaction_asr.py','tests/turn_end.py','tests/capture_turn.py','tests/voice_mode_ui.js','tests/voice_session_ui.js','tests/native_conversation_ui.js','tests/presentation_io.py','tests/matrix_execution.py','tests/ci_matrix_host_scope.py','tests/fixtures/routing-eval-')) for p in files)
           def matrix_host_only(paths):
               owned = {'scripts/matrix_execution.py', 'scripts/matrix_operator.py',
-                       'tests/matrix_execution.py', 'tests/matrix_conversation_http_io.py'}
+                       'tests/matrix_execution.py', 'tests/matrix_publication_http_io.py'}
               return any(p in owned for p in paths) and all(
                   p in owned or p.startswith('docs/') or p in {'README.md', 'AGENTS.md'}
                   for p in paths)
@@ -97,7 +96,7 @@ jobs:
           # Only a draft asks: a whole run has the core always.
           core = common or header_changed or workflow_job(current,'core') != workflow_job(previous,'core') or any(p.startswith(('tests/core_','tests/adapter_conformance/','tests/native_fixtures/')) or p in workflow_job(current,'core') for p in files) or 'docs/ecosystem-capability-catalog.md' in files
           dependencies = bool({'Cargo.toml','Cargo.lock','rust-toolchain.toml'}.intersection(files))
-          activity = common or header_changed or workflow_job(current,'activity') != workflow_job(previous,'activity') or bool(model_migration.intersection(files)) or any(p.startswith(('activity/','tests/activity','scripts/activity_indicator.py')) for p in files)
+          activity = common or header_changed or workflow_job(current,'activity') != workflow_job(previous,'activity') or any(p.startswith(('activity/','tests/activity','scripts/activity_indicator.py')) for p in files)
           # The activity job carries journeys J8 and J13 (core-spec §2.1), so it
           # runs whenever the text journeys run (rule 6).
           activity = activity or text
@@ -127,9 +126,6 @@ jobs:
           path: .matrix-sdk
       - run: python -m pip install cryptography==50.0.0 jsonschema==4.26.0 wasmtime==45.0.0 idna==3.20
       - run: python -B tests/ci_matrix_host_scope.py
-      # The journeys' common continuity close fails on a missing conversation
-      # or a misplaced original (core-spec §2.1, M1 review).
-      - run: cd tests && python -B continuity_observation_test.py -v
       # Python operator boundaries do not depend on a Rust/audio build.
       - run: python -B tests/native_package_handoff_unit.py -v
       - run: python -B tests/matrix_execution.py -v
@@ -185,14 +181,12 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: AlterMundi/daimon-matrix
-          ref: ae2bd0b5c014dda5d4cf4ac63b730468e271a453
+          ref: dac3bca9098d82ea7d7e00d128552c515e3e49eb
           path: .matrix-sdk
       - run: python -m pip install -r dashboard/requirements.lock jsonschema==4.26.0 wasmtime==45.0.0
-      - name: Qualify ordinary and funded canonical Matrix return journeys
+      - name: Qualify the canonical Matrix publication journey
         run: |
-          python -B tests/matrix_conversation_http_io.py target/release/telecodex
-          python -B tests/matrix_conversation_http_io.py target/release/telecodex --funded
-          python -B tests/heartbeat_io.py target/release/telecodex --inbox
+          python -B tests/matrix_publication_http_io.py target/release/telecodex
         env:
           PYTHONPATH: .matrix-sdk/src:.matrix-sdk
   routing-evaluation:
@@ -211,7 +205,6 @@ jobs:
       - run: python3 -B scripts/model_registry_test.py -v
       - run: python3 -B tests/core_journeys/own_processes_test.py -v
       - run: python3 -B scripts/identity_audit_test.py -v
-      - run: python3 -B scripts/old_engine_close_test.py -v
       - run: python3 -B scripts/ci_battery_test.py -v
   speech-rendering:
     runs-on: ubuntu-latest
@@ -245,11 +238,6 @@ jobs:
         with:
           python-version: '3.11'
       - run: python3 -B tests/activity_io.py
-      - run: python3 -B tests/model_migration_io.py -v
-      - run: python3 -B tests/topic_harness_migration_io.py -v
-      - run: python3 -B tests/fleet_body_check_io.py -v
-      - run: python3 -B tests/integrator_claude_qualification_io.py -v
-      - run: python3 -B tests/daimon_boot_qualification_io.py -v
   # The text qualification is split into parallel jobs. text-build compiles
   # the release executable once; every journey job verifies and runs exactly
   # those bytes. Lint, Rust tests and the harness worker contracts do not need
@@ -308,21 +296,12 @@ jobs:
       - name: Qualify foreground harness worker contracts
         run: |
           node --test adapters/acp/*.test.mjs adapters/claude/*.test.mjs adapters/claude-contract/*.test.mjs adapters/muse/*.test.mjs
-          python3 -B adapters/antigravity/provider_gate_test.py
-          python3 -B adapters/claude/code-mode-worker-test.py
           python3 -B scripts/harness_identity_appendix.py static
           python3 -B adapters/claude/account-pool-test.py
-          python3 -B adapters/claude/account-switch-rehearsal-test.py
-          python3 -B adapters/claude/console-forwarder-test.py
-          python3 -B adapters/claude/human-waiting-test.py
-          python3 -B adapters/claude/goal-read-test.py
-          python3 -B adapters/claude/console-background-test.py
           python3 -B adapters/claude/pool-call-test.py
           python3 -B adapters/claude/seat-proxy-test.py
           python3 -B adapters/claude/seat-route-test.py
           python3 -B tests/session_brief_io.py
-          python3 -B adapters/claude/steer_intent_test.py
-          python3 -B tests/resident_worker_io.py
   text-build:
     needs: scope
     if: needs.scope.outputs.build == 'true'
@@ -384,126 +363,15 @@ jobs:
             ~/.cargo/git
             target
           key: ${{ steps.rust-cache.outputs.cache-primary-key }}
-  text-io-native-returns:
-    needs: [scope, text-build]
-    if: needs.scope.outputs.text == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    env:
-      # Journeys run up to four Gateways at once on a four-CPU runner. Every
-      # bounded boundary wait of tests/questions_io.py scales by this factor;
-      # a wait returns as soon as its condition holds, so this only lengthens
-      # a real failure.
-      TELECODEX_TEST_WAIT_SCALE: "6"
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - name: Fetch the qualified receiving executable
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
-        with:
-          name: telecodex-text-linux
-          path: target/release
-      # The artifact store drops the executable bit; check that these are the
-      # exact bytes text-build compiled from this commit before any journey.
-      - name: Verify the qualified receiving executable
-        run: |
-          chmod +x target/release/telecodex
-          (cd target/release && sha256sum --check --strict telecodex.sha256)
-          test "$(cat target/release/telecodex-source.txt)" = "$(git rev-parse HEAD)"
-      - name: Qualify isolated native returns and goal-control journeys
-        run: |
-          python3 - <<'PYTHON'
-          import concurrent.futures, subprocess, sys
-          # These existing cases own separate temporary stores/native peers and
-          # only read the built executable. Keep the established four-worker
-          # ceiling, every invocation/flag, all logs and every nonzero outcome.
-          cases = (('tests/workflow_native_returns_io.py', 'target/release/telecodex'), ('tests/routed_native_returns_io.py', 'target/release/telecodex'), ('tests/live_context_returns_io.py', 'target/release/telecodex'), ('tests/entry_projection_io.py', 'target/release/telecodex'), ('tests/goal_controls_io.py', 'target/release/telecodex'), ('tests/scoped_maintenance_io.py', 'target/release/telecodex'), ('tests/goal_activation_io.py', 'target/release/telecodex'), ('tests/goal_objective_repair_io.py', 'target/release/telecodex'), ('tests/goal_delegation_io.py', 'target/release/telecodex'), ('tests/goal_recovery_io.py', 'target/release/telecodex'), ('tests/goal_recovery_alerts.py',), ('tests/alert_loop_io.py', 'target/release/telecodex'), ('tests/goal_inspection_io.py', 'target/release/telecodex'), ('tests/live_tasks_io.py', 'target/release/telecodex'), ('tests/warm_controller_io.py', 'target/release/telecodex'), ('tests/heartbeat_io.py', 'target/release/telecodex'), ('tests/heartbeat_review_io.py', 'target/release/telecodex'), ('tests/claude_general_attention_io.py', 'target/release/telecodex'))
-          def qualify(argv):
-              result = subprocess.run([sys.executable, '-B', *argv], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-              return argv, result
-          failed = False
-          with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-              jobs = [pool.submit(qualify, argv) for argv in cases]
-              for job in concurrent.futures.as_completed(jobs):
-                  argv, result = job.result()
-                  print(f'{" ".join(argv)}: exit {result.returncode}', flush=True)
-                  print(result.stdout, end='', flush=True)
-                  failed |= result.returncode != 0
-          sys.exit(1 if failed else 0)
-          PYTHON
-  text-io-questions:
-    needs: [scope, text-build]
-    if: needs.scope.outputs.text == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    env:
-      # Journeys run up to four Gateways at once on a four-CPU runner. Every
-      # bounded boundary wait of tests/questions_io.py scales by this factor;
-      # a wait returns as soon as its condition holds, so this only lengthens
-      # a real failure.
-      TELECODEX_TEST_WAIT_SCALE: "6"
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - name: Fetch the qualified receiving executable
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
-        with:
-          name: telecodex-text-linux
-          path: target/release
-      # The artifact store drops the executable bit; check that these are the
-      # exact bytes text-build compiled from this commit before any journey.
-      - name: Verify the qualified receiving executable
-        run: |
-          chmod +x target/release/telecodex
-          (cd target/release && sha256sum --check --strict telecodex.sha256)
-          test "$(cat target/release/telecodex-source.txt)" = "$(git rev-parse HEAD)"
-      # Native-question HTTP journeys also decode voice.
-      - name: Select voice dependency cache
-        id: voice-image
-        run: echo "image=${ImageOS:-unknown}-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
-      - name: Restore voice dependency packages
-        id: voice-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: ~/.cache/telecodex-ffmpeg-apt
-          key: ${{ runner.os }}-${{ runner.arch }}-${{ steps.voice-image.outputs.image }}-ffmpeg-apt-v1
-      - name: Ensure voice decoding prerequisite
-        timeout-minutes: 5
-        run: timeout 270s bash scripts/ci_media_tools.sh "$HOME/.cache/telecodex-ffmpeg-apt"
-      - name: Save voice dependency packages
-        if: steps.voice-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        continue-on-error: true
-        with:
-          path: ~/.cache/telecodex-ffmpeg-apt
-          key: ${{ steps.voice-cache.outputs.cache-primary-key }}
-      - name: Qualify independent foreground ingress and native-question journeys
-        run: |
-          python3 - <<'PYTHON'
-          import concurrent.futures, subprocess, sys
-          def qualify(suite):
-              result = subprocess.run([sys.executable, '-B', 'tests/'+suite, 'target/release/telecodex'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-              return suite, result
-          failed = False
-          # Both suites own isolated temporary SQLite/native/HTTP fixtures and
-          # read the same immutable executable. Preserve every result and log.
-          with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-              jobs = [pool.submit(qualify, suite) for suite in ('ingress_io.py', 'questions_io.py')]
-              for job in concurrent.futures.as_completed(jobs):
-                  suite, result = job.result()
-                  print(f'{suite}: exit {result.returncode}', flush=True)
-                  print(result.stdout, end='', flush=True)
-                  failed |= result.returncode != 0
-          sys.exit(1 if failed else 0)
-          PYTHON
   text-io-conversation:
     needs: [scope, text-build]
     if: needs.scope.outputs.text == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 35
     env:
-      # Journeys run up to four Gateways at once on a four-CPU runner. Every
-      # bounded boundary wait of tests/questions_io.py scales by this factor;
-      # a wait returns as soon as its condition holds, so this only lengthens
-      # a real failure.
+      # Every bounded wait of tests/gateway_journey.py scales by this factor; a
+      # wait returns as soon as its condition holds, so this only lengthens a
+      # real failure.
       TELECODEX_TEST_WAIT_SCALE: "6"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -545,10 +413,6 @@ jobs:
           cache-dependency-path: dashboard/requirements.lock
       - run: python3 -m pip install -r dashboard/requirements.lock
       - run: python3 -m pip install cryptography==50.0.0 jsonschema==4.26.0 wasmtime==45.0.0 idna==3.20
-      - run: python3 -B tests/live_context_voice_io.py target/release/telecodex
-      - run: python3 -B tests/live_context_voice_io.py target/release/telecodex --public-context
-      - run: python3 -B tests/live_context_voice_io.py target/release/telecodex --public-window
-      - run: python3 -B tests/conversation_http_io.py target/release/telecodex
       - name: Check out the pinned Holodeck Gateway client
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -562,37 +426,25 @@ jobs:
           cargo build --locked -p daimon-client --example gateway_client_conformance
           cargo build --locked -p daimon-engine-flag
       - run: python3 -B tests/gateway_client_conformance_io.py target/release/telecodex --holodeck .holodeck --client target/debug/examples/gateway_client_conformance --flag target/debug/daimon-engine-flag
-      - run: python3 -B tests/codex_voice_collection_io.py target/release/telecodex
-      - run: python3 -B tests/conversation_requests_http_io.py target/release/telecodex
-      - run: python3 -B tests/conversation_tasks_http_io.py target/release/telecodex
-      - run: python3 -B tests/conversation_question_answer_http_io.py target/release/telecodex
-      - run: python3 -B tests/conversation_context_http_io.py target/release/telecodex
-      - run: python3 -B tests/conversation_live_response_http_io.py target/release/telecodex
       - run: python3 -B tests/conversation_files_media.py
-      - run: python3 -B tests/conversation_files_http_io.py target/release/telecodex
-      - run: python3 -B tests/conversation_visual_http_io.py target/release/telecodex
-      - run: python3 -B tests/conversation_direct_routing_http_io.py target/release/telecodex
-      - run: python3 -B tests/media_steer_io.py target/release/telecodex
-      - run: python3 -B tests/conversation_cold_entry_http_io.py target/release/telecodex
       - run: python3 -B tests/native_voice_first_entry_io.py target/release/telecodex
-      - run: python3 -B tests/session_workspace_http_io.py target/release/telecodex
       - run: python3 -B tests/integrator_stream_topic_io.py target/release/telecodex
-      - run: python3 -B tests/conversation_voice_http_io.py target/release/telecodex
-      - run: python3 -B tests/single_live_voice_http_io.py target/release/telecodex
-      - run: python3 -B tests/late_originals_io.py target/release/telecodex
-      - run: python3 -B tests/provider_quota_io.py target/release/telecodex
-      - name: Engine-dependent journeys with the engine flag set to the old engine (core M4 gate)
-        run: |
-          sed "s|@TELECODEX@|$PWD/target/release/telecodex|" scripts/engine_flag_old.sh > "$RUNNER_TEMP/flagged-telecodex"
-          chmod +x "$RUNNER_TEMP/flagged-telecodex"
-          for journey in stopping_io ingress_io original_delivery_io media_steer_io late_originals_io provider_quota_io routed_native_returns_io conversation_http_io session_workspace_http_io; do
-            python3 -B "tests/$journey.py" "$RUNNER_TEMP/flagged-telecodex"
-          done
-  # The journeys of the new core with the real old engine (M4 flips, the move
-  # of a conversation, the bridge, the M5 driver): they build the new crates and take about
-  # 16 minutes, which pushed text-io-conversation past its timeout; their own
-  # job, as the reverse door.
-  text-io-old-engine:
+      - run: python3 -B tests/tele_daimon_io.py target/release/telecodex
+      - run: python3 -B tests/reactions_io.py target/release/telecodex
+      - run: python3 -B tests/alert_loop_io.py target/release/telecodex
+      - run: python3 -B tests/goal_recovery_alerts.py
+      - run: python3 -B tests/artifact_access_http.py
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: AlterMundi/daimon-matrix
+          ref: dac3bca9098d82ea7d7e00d128552c515e3e49eb
+          path: .matrix-sdk
+      - run: python3 -B tests/matrix_publication_http_io.py target/release/telecodex
+        env:
+          PYTHONPATH: .matrix-sdk/src:.matrix-sdk
+  # The general's journeys with the real Gateway: they build the new crates,
+  # which would crowd text-io-conversation; their own job, as the reverse door.
+  text-io-general:
     needs: [scope, text-build]
     if: needs.scope.outputs.text == 'true'
     runs-on: ubuntu-latest
@@ -641,84 +493,25 @@ jobs:
           cache-dependency-path: dashboard/requirements.lock
       - run: python3 -m pip install -r dashboard/requirements.lock
       - run: python3 -m pip install cryptography==50.0.0 jsonschema==4.26.0 wasmtime==45.0.0 idna==3.20
-      - name: Flip of a real old-engine conversation to the new core (core M4 gate, R2)
-        run: |
-          cargo build --locked -p daimon-test-entry -p daimon-adapter-reference -p daimon-engine-flag -p daimon-continuity-bridge
-          set -o pipefail
-          python3 -B tests/core_journeys/j_flip_old.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag target/debug/daimon-continuity-bridge 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-old-engine.txt" j_flip_old
-      - name: A real old-engine conversation moves in place to the production entry (held start, crash mid-import, rollback before the flip)
-        run: |
-          cargo build --locked -p daimon-entry -p daimon-adapter-reference -p daimon-engine-flag
-          set -o pipefail
-          python3 -B tests/core_journeys/j_entry_handover.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-old-engine.txt" j_entry_handover
-      - name: The Integradora on the new core with the old Gateway as bridge (#1785)
+      - name: The Integradora on the new core with the Gateway (#1785)
         run: |
           cargo build --locked -p daimon-test-entry -p daimon-entry -p daimon-adapter-reference -p daimon-engine-flag
           # The journey takes telecodex from beside the entry: the qualified release executable.
           cp target/release/telecodex target/debug/telecodex
           set -o pipefail
-          python3 -B tests/core_journeys/j_integradora_bridge.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-old-engine.txt" j_integradora_bridge
+          python3 -B tests/core_journeys/j_integradora_bridge.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-general.txt" j_integradora_bridge
       - name: The tribe's mail and requests with the general on the new core
         run: |
           cargo build --locked -p daimon-adapter-codex
           set -o pipefail
-          python3 -B tests/core_journeys/j_matrix.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-old-engine.txt" j_matrix
-      - name: The drill of the shutdown of the old engine, and back
-        run: |
-          set -o pipefail
-          python3 -B tests/core_journeys/j_shutdown.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag target/debug/daimon-continuity-bridge --also-bridge 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-old-engine.txt" j_shutdown
+          python3 -B tests/core_journeys/j_matrix.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-general.txt" j_matrix
       - name: Keep the cases that passed, for the v1 acceptance check (#1638)
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
-          name: v1-ran-text-io-old-engine
-          path: ${{ runner.temp }}/v1-ran-text-io-old-engine.txt
+          name: v1-ran-text-io-general
+          path: ${{ runner.temp }}/v1-ran-text-io-general.txt
           if-no-files-found: error
-      - name: The move's closing act on a scratch store (#1883)
-        run: python3 -B scripts/test_continuity_close.py
-  # The topics that move by themselves (#1778): ten hosts with the real old
-  # engine, about ten minutes, which would crowd the job above.
-  text-io-topic-moves:
-    needs: [scope, text-build]
-    if: needs.scope.outputs.text == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    env:
-      TELECODEX_TEST_WAIT_SCALE: "6"
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      # Cargo's own install of the toolchain can meet a partial one and fail.
-      - name: Install the Rust toolchain
-        run: rustup toolchain install 1.95.0 --profile minimal --component clippy,rustfmt || { rustup toolchain uninstall 1.95.0; rustup toolchain install 1.95.0 --profile minimal --component clippy,rustfmt; }
-      - name: Fetch the qualified receiving executable
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
-        with:
-          name: telecodex-text-linux
-          path: target/release
-      - name: Verify the qualified receiving executable
-        run: |
-          chmod +x target/release/telecodex
-          (cd target/release && sha256sum --check --strict telecodex.sha256)
-          test "$(cat target/release/telecodex-source.txt)" = "$(git rev-parse HEAD)"
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
-        with:
-          python-version: '3.11'
-          cache: pip
-          cache-dependency-path: dashboard/requirements.lock
-      - run: python3 -m pip install -r dashboard/requirements.lock
-      - run: python3 -m pip install cryptography==50.0.0 jsonschema==4.26.0 wasmtime==45.0.0 idna==3.20
-      - name: A topic of the old engine moves by itself, at its next message (#1778)
-        run: |
-          command -v pstree >/dev/null || sudo apt-get install -y psmisc
-          cargo build --locked -p daimon-entry -p daimon-adapter-reference -p daimon-engine-flag
-          set -o pipefail
-          python3 -B tests/core_journeys/j_topic_moves.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-topic-moves.txt" j_topic_moves
-      - name: Keep the cases that passed, for the v1 acceptance check (#1638)
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
-        with:
-          name: v1-ran-text-io-topic-moves
-          path: ${{ runner.temp }}/v1-ran-text-io-topic-moves.txt
-          if-no-files-found: error
-  # The reverse door (#1728): four rigs of the real old engine and the
+  # The reverse door (#1728): four rigs of the real Gateway and the
   # production entry, about 25 minutes on its own; its own job so it does
   # not crowd the conversation journeys' timeout.
   text-io-reverse-door:
@@ -750,12 +543,11 @@ jobs:
           cache-dependency-path: dashboard/requirements.lock
       - run: python3 -m pip install -r dashboard/requirements.lock
       - run: python3 -m pip install cryptography==50.0.0 jsonschema==4.26.0 wasmtime==45.0.0 idna==3.20
-      - name: The reverse door, a moved topic asks other sessions through the old Gateway (#1728)
+      - name: The reverse door, a moved topic asks other sessions through the Gateway (#1728)
         run: |
           cargo build --locked -p daimon-entry -p daimon-adapter-reference -p daimon-engine-flag
           set -o pipefail
           python3 -B tests/core_journeys/j_reverse_door.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-reverse-door.txt" j_reverse_door
-          python3 -B tests/core_journeys/j_unattended_asks.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-reverse-door.txt" j_unattended_asks
           # The Heartbeat's lanes for the Integradora; this journey takes telecodex from beside the entry.
           cp target/release/telecodex target/debug/telecodex
           python3 -B tests/core_journeys/j_integradora_duties.py target/debug/daimon-entry target/debug/daimon-reference-adapter 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-reverse-door.txt" j_integradora_duties
@@ -765,10 +557,9 @@ jobs:
           name: v1-ran-text-io-reverse-door
           path: ${{ runner.temp }}/v1-ran-text-io-reverse-door.txt
           if-no-files-found: error
-  # The journeys of the production entry with the real old engine beside it
-  # (#Rewrite's entry, the app, topics that open by themselves, the harvest of
-  # a moved one): about 24 minutes, which pushed text-io-old-engine past its
-  # timeout; their own job, beside it.
+  # The journeys of the production entry with the real Gateway beside it
+  # (#Rewrite's entry, the app, topics that open by themselves): about 24
+  # minutes, which would crowd text-io-general; their own job, beside it.
   text-io-production-entry:
     needs: [scope, text-build]
     if: needs.scope.outputs.text == 'true'
@@ -823,7 +614,7 @@ jobs:
           cache-dependency-path: dashboard/requirements.lock
       - run: python3 -m pip install -r dashboard/requirements.lock
       - run: python3 -m pip install cryptography==50.0.0 jsonschema==4.26.0 wasmtime==45.0.0 idna==3.20
-      - name: The production entry of the new core with the real old engine (#Rewrite, requirement 3)
+      - name: The production entry of the new core with the real Gateway (#Rewrite, requirement 3)
         if: matrix.part == 'entry'
         run: |
           cargo build --locked -p daimon-entry -p daimon-adapter-reference -p daimon-engine-flag
@@ -879,341 +670,14 @@ jobs:
           python3 -B tests/core_journeys/j_app_topics.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-production-entry.txt" j_app_topics
           python3 -B tests/core_journeys/j_one_update.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-production-entry.txt" j_one_update
           python3 -B tests/core_routes/one_update.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-production-entry.txt" one_update
-      # The same commit of DMK as in core-routes (kit-1).
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        if: matrix.part == 'topics'
-        with:
-          repository: AlterMundi/daimon-memory-kit
-          ref: 8f1ae7c1c1d3db2c0adfa53bf65335d2510ba3dd
-          path: daimon-memory-kit
-      - name: A conversation that moved enters the harvest from its first day (#1828)
-        if: matrix.part == 'topics'
-        run: |
-          set -o pipefail
-          python3 -B tests/core_journeys/j_harvest_move.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag daimon-memory-kit 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-production-entry.txt" j_harvest_move
       - name: Keep the cases that passed, for the v1 acceptance check (#1638)
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
           name: v1-ran-text-io-production-entry-${{ matrix.part }}
           path: ${{ runner.temp }}/v1-ran-text-io-production-entry.txt
           if-no-files-found: error
-  text-io-matrix:
-    needs: [scope, text-build]
-    if: needs.scope.outputs.text == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    env:
-      # Journeys run up to four Gateways at once on a four-CPU runner. Every
-      # bounded boundary wait of tests/questions_io.py scales by this factor;
-      # a wait returns as soon as its condition holds, so this only lengthens
-      # a real failure.
-      TELECODEX_TEST_WAIT_SCALE: "6"
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - name: Fetch the qualified receiving executable
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
-        with:
-          name: telecodex-text-linux
-          path: target/release
-      # The artifact store drops the executable bit; check that these are the
-      # exact bytes text-build compiled from this commit before any journey.
-      - name: Verify the qualified receiving executable
-        run: |
-          chmod +x target/release/telecodex
-          (cd target/release && sha256sum --check --strict telecodex.sha256)
-          test "$(cat target/release/telecodex-source.txt)" = "$(git rev-parse HEAD)"
-      - name: Select voice dependency cache
-        id: voice-image
-        run: echo "image=${ImageOS:-unknown}-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
-      - name: Restore voice dependency packages
-        id: voice-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: ~/.cache/telecodex-ffmpeg-apt
-          key: ${{ runner.os }}-${{ runner.arch }}-${{ steps.voice-image.outputs.image }}-ffmpeg-apt-v1
-      - name: Ensure voice decoding prerequisite
-        timeout-minutes: 5
-        run: timeout 270s bash scripts/ci_media_tools.sh "$HOME/.cache/telecodex-ffmpeg-apt"
-      - name: Save voice dependency packages
-        if: steps.voice-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        continue-on-error: true
-        with:
-          path: ~/.cache/telecodex-ffmpeg-apt
-          key: ${{ steps.voice-cache.outputs.cache-primary-key }}
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
-        with:
-          python-version: '3.11'
-          cache: pip
-          cache-dependency-path: dashboard/requirements.lock
-      - run: python3 -m pip install -r dashboard/requirements.lock
-      - run: python3 -m pip install cryptography==50.0.0 jsonschema==4.26.0 wasmtime==45.0.0 idna==3.20
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          repository: AlterMundi/daimon-matrix
-          ref: dac3bca9098d82ea7d7e00d128552c515e3e49eb
-          path: .matrix-sdk
-      - run: python3 -B tests/matrix_publication_http_io.py target/release/telecodex
-        env:
-          PYTHONPATH: .matrix-sdk/src:.matrix-sdk
-      - run: python3 -B tests/matrix_conversation_http_io.py target/release/telecodex
-        env:
-          PYTHONPATH: .matrix-sdk/src:.matrix-sdk
-      - run: python3 -B tests/matrix_conversation_http_io.py target/release/telecodex --funded
-        env:
-          PYTHONPATH: .matrix-sdk/src:.matrix-sdk
-      - run: python3 -B tests/heartbeat_io.py target/release/telecodex --inbox
-        env:
-          PYTHONPATH: .matrix-sdk/src:.matrix-sdk
-      - run: python3 -B tests/heartbeat_io.py target/release/telecodex --mailbox
-        env:
-          PYTHONPATH: .matrix-sdk/src:.matrix-sdk
-      # A correction answered during a running Claude goal reaches its topic
-      # while the turn is still running, not at the end of the turn.
-      - name: Qualify a live Claude goal correction reply
-        run: python3 -B tests/foreground_signed_io.py claude "$PWD/target/release/telecodex" /bin/false
-        env:
-          PYTHONPATH: .matrix-sdk/src:.matrix-sdk
-          FOREGROUND_TEST_CLAUDE_LIVE_CORRECTION: '1'
-          FOREGROUND_TEST_TELEGRAM_TOPIC: '1'
-          CLAUDE_TEST_SDK_PATH: /nonexistent
-      - run: python3 -B tests/heartbeat_io.py target/release/telecodex --terminal-recovery
-      - name: Engine-dependent journeys with the engine flag set to the old engine (core M4 gate, §2.1)
-        run: |
-          sed "s|@TELECODEX@|$PWD/target/release/telecodex|" scripts/engine_flag_old.sh > "$RUNNER_TEMP/flagged-telecodex"
-          chmod +x "$RUNNER_TEMP/flagged-telecodex"
-          python3 -B tests/matrix_conversation_http_io.py "$RUNNER_TEMP/flagged-telecodex"
-          python3 -B tests/heartbeat_io.py "$RUNNER_TEMP/flagged-telecodex" --inbox
-          python3 -B tests/heartbeat_io.py "$RUNNER_TEMP/flagged-telecodex" --mailbox
-        env:
-          PYTHONPATH: .matrix-sdk/src:.matrix-sdk
-      - run: python3 -B tests/fixture_native_idle_io.py target/release/telecodex
-      - run: python3 -B tests/request_turn_lifetime_io.py target/release/telecodex
-      - run: python3 -B tests/worker_release_selection_io.py
-  text-io-artifacts:
-    needs: [scope, text-build]
-    if: needs.scope.outputs.text == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    env:
-      # Journeys run up to four Gateways at once on a four-CPU runner. Every
-      # bounded boundary wait of tests/questions_io.py scales by this factor;
-      # a wait returns as soon as its condition holds, so this only lengthens
-      # a real failure.
-      TELECODEX_TEST_WAIT_SCALE: "6"
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - name: Fetch the qualified receiving executable
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
-        with:
-          name: telecodex-text-linux
-          path: target/release
-      # The artifact store drops the executable bit; check that these are the
-      # exact bytes text-build compiled from this commit before any journey.
-      - name: Verify the qualified receiving executable
-        run: |
-          chmod +x target/release/telecodex
-          (cd target/release && sha256sum --check --strict telecodex.sha256)
-          test "$(cat target/release/telecodex-source.txt)" = "$(git rev-parse HEAD)"
-      - name: Select voice dependency cache
-        id: voice-image
-        run: echo "image=${ImageOS:-unknown}-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
-      - name: Restore voice dependency packages
-        id: voice-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: ~/.cache/telecodex-ffmpeg-apt
-          key: ${{ runner.os }}-${{ runner.arch }}-${{ steps.voice-image.outputs.image }}-ffmpeg-apt-v1
-      - name: Ensure voice decoding prerequisite
-        timeout-minutes: 5
-        run: timeout 270s bash scripts/ci_media_tools.sh "$HOME/.cache/telecodex-ffmpeg-apt"
-      - name: Save voice dependency packages
-        if: steps.voice-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        continue-on-error: true
-        with:
-          path: ~/.cache/telecodex-ffmpeg-apt
-          key: ${{ steps.voice-cache.outputs.cache-primary-key }}
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
-        with:
-          python-version: '3.11'
-          cache: pip
-          cache-dependency-path: dashboard/requirements.lock
-      - run: python3 -m pip install -r dashboard/requirements.lock
-      - run: python3 -m pip install cryptography==50.0.0 jsonschema==4.26.0 wasmtime==45.0.0 idna==3.20
-      - run: python3 -B tests/artifacts_io.py target/release/telecodex
-      - run: python3 -B tests/artifact_access_http.py
-      - run: python3 -B tests/artifact_return_io.py target/release/telecodex
-      - run: python3 -B tests/artifact_recovery_io.py target/release/telecodex
-      - run: python3 -B tests/artifact_projection_io.py target/release/telecodex
-      - run: python3 -B tests/topic_projection_io.py target/release/telecodex --external
-      - run: python3 -B tests/original_delivery_io.py target/release/telecodex
-      - run: python3 -B tests/workspace_settle_io.py target/release/telecodex
-      - run: python3 -B tests/topic_projection_io.py target/release/telecodex --migration
-      - name: Engine-dependent journeys with the engine flag set to the old engine (core M4 gate, §2.1)
-        run: |
-          sed "s|@TELECODEX@|$PWD/target/release/telecodex|" scripts/engine_flag_old.sh > "$RUNNER_TEMP/flagged-telecodex"
-          chmod +x "$RUNNER_TEMP/flagged-telecodex"
-          python3 -B tests/workspace_settle_io.py "$RUNNER_TEMP/flagged-telecodex"
-          python3 -B tests/topic_projection_io.py "$RUNNER_TEMP/flagged-telecodex" --migration
-      - run: python3 -B tests/artifact_projection_io.py target/release/telecodex --external
-  text-io-soak-lifecycle:
-    needs: [scope, text-build]
-    if: needs.scope.outputs.text == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 28
-    env:
-      # Journeys run up to four Gateways at once on a four-CPU runner. Every
-      # bounded boundary wait of tests/questions_io.py scales by this factor;
-      # a wait returns as soon as its condition holds, so this only lengthens
-      # a real failure.
-      TELECODEX_TEST_WAIT_SCALE: "6"
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - name: Fetch the qualified receiving executable
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
-        with:
-          name: telecodex-text-linux
-          path: target/release
-      # The artifact store drops the executable bit; check that these are the
-      # exact bytes text-build compiled from this commit before any journey.
-      - name: Verify the qualified receiving executable
-        run: |
-          chmod +x target/release/telecodex
-          (cd target/release && sha256sum --check --strict telecodex.sha256)
-          test "$(cat target/release/telecodex-source.txt)" = "$(git rev-parse HEAD)"
-      - name: Select voice dependency cache
-        id: voice-image
-        run: echo "image=${ImageOS:-unknown}-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
-      - name: Restore voice dependency packages
-        id: voice-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: ~/.cache/telecodex-ffmpeg-apt
-          key: ${{ runner.os }}-${{ runner.arch }}-${{ steps.voice-image.outputs.image }}-ffmpeg-apt-v1
-      - name: Ensure voice decoding prerequisite
-        timeout-minutes: 5
-        run: timeout 270s bash scripts/ci_media_tools.sh "$HOME/.cache/telecodex-ffmpeg-apt"
-      - name: Save voice dependency packages
-        if: steps.voice-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        continue-on-error: true
-        with:
-          path: ~/.cache/telecodex-ffmpeg-apt
-          key: ${{ steps.voice-cache.outputs.cache-primary-key }}
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
-        with:
-          python-version: '3.11'
-          cache: pip
-          cache-dependency-path: dashboard/requirements.lock
-      - run: python3 -m pip install -r dashboard/requirements.lock
-      - run: python3 -m pip install cryptography==50.0.0 jsonschema==4.26.0 wasmtime==45.0.0 idna==3.20
-      - name: Smoke the bounded parity soak, its faults and the deploy canary (isolated, fixtures only)
-        run: timeout 420s python3 -B scripts/parity_soak.py target/release/telecodex --smoke --strict --report parity-soak-smoke.json
-      - name: Run the deploy canary twice through a storeless Goose slot (isolated, fixtures only)
-        run: timeout 300s python3 -B scripts/parity_soak.py target/release/telecodex --smoke --strict --faults= --canary-slot goose --report parity-soak-goose-canary.json
-      # Core M4 (§2.1): J2, the soak, with the engine flag configured and
-      # naming the old engine (every conversation), faults included.
-      - name: J2 soak smoke with the engine flag set to the old engine
-        run: |
-          sed "s|@TELECODEX@|$PWD/target/release/telecodex|" scripts/engine_flag_old.sh > "$RUNNER_TEMP/flagged-telecodex"
-          chmod +x "$RUNNER_TEMP/flagged-telecodex"
-          timeout 420s python3 -B scripts/parity_soak.py "$RUNNER_TEMP/flagged-telecodex" --smoke --strict --report parity-soak-smoke-flagged.json
-      - name: Qualify independent lifecycle and presentation journeys
-        run: |
-          python3 - <<'PYTHON'
-          import concurrent.futures, subprocess, sys
-          def qualify(suite):
-              result = subprocess.run([sys.executable, '-B', 'tests/'+suite, 'target/release/telecodex'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-              return suite, result
-          failed = False
-          # Every suite owns its temporary native/HTTP peers, sockets and store.
-          # Keep all existing gates and logs; at most four synthetic fixture processes.
-          # Native/model work and physical devices are never shared by these suites.
-          # Start the longer native recovery suite with the first group.
-          suites = ('native_delivery_recovery_io.py', 'pending_io.py', 'stopping_io.py', 'attachment_io.py', 'voice_io.py', 'goals_io.py', 'icons_io.py', 'stickers_io.py', 'reactions_io.py', 'fork_io.py', 'tribu_io.py', 'tribu_interaction_io.py', 'topic_projection_io.py')
-          with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-              jobs = [pool.submit(qualify, suite) for suite in suites]
-              for job in concurrent.futures.as_completed(jobs):
-                  suite, result = job.result()
-                  print(f'{suite}: exit {result.returncode}', flush=True)
-                  print(result.stdout, end='', flush=True)
-                  failed |= result.returncode != 0
-          sys.exit(1 if failed else 0)
-          PYTHON
-  text-io-interaction:
-    needs: [scope, text-build]
-    if: needs.scope.outputs.text == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    env:
-      # Journeys run up to four Gateways at once on a four-CPU runner. Every
-      # bounded boundary wait of tests/questions_io.py scales by this factor;
-      # a wait returns as soon as its condition holds, so this only lengthens
-      # a real failure.
-      TELECODEX_TEST_WAIT_SCALE: "6"
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - name: Fetch the qualified receiving executable
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
-        with:
-          name: telecodex-text-linux
-          path: target/release
-      # The artifact store drops the executable bit; check that these are the
-      # exact bytes text-build compiled from this commit before any journey.
-      - name: Verify the qualified receiving executable
-        run: |
-          chmod +x target/release/telecodex
-          (cd target/release && sha256sum --check --strict telecodex.sha256)
-          test "$(cat target/release/telecodex-source.txt)" = "$(git rev-parse HEAD)"
-      - name: Select voice dependency cache
-        id: voice-image
-        run: echo "image=${ImageOS:-unknown}-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
-      - name: Restore voice dependency packages
-        id: voice-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: ~/.cache/telecodex-ffmpeg-apt
-          key: ${{ runner.os }}-${{ runner.arch }}-${{ steps.voice-image.outputs.image }}-ffmpeg-apt-v1
-      - name: Ensure voice decoding prerequisite
-        timeout-minutes: 5
-        run: timeout 270s bash scripts/ci_media_tools.sh "$HOME/.cache/telecodex-ffmpeg-apt"
-      - name: Save voice dependency packages
-        if: steps.voice-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        continue-on-error: true
-        with:
-          path: ~/.cache/telecodex-ffmpeg-apt
-          key: ${{ steps.voice-cache.outputs.cache-primary-key }}
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
-        with:
-          python-version: '3.11'
-          cache: pip
-          cache-dependency-path: dashboard/requirements.lock
-      - run: python3 -m pip install -r dashboard/requirements.lock
-      - run: python3 -m pip install cryptography==50.0.0 jsonschema==4.26.0 wasmtime==45.0.0 idna==3.20
-      - name: Qualify isolated interaction journeys
-        run: |
-          python3 - <<'PYTHON'
-          import concurrent.futures, subprocess, sys
-          def qualify(suite):
-              result = subprocess.run([sys.executable, '-B', 'tests/'+suite, 'target/release/telecodex'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-              return suite, result
-          failed = False
-          # Each suite owns its temporary database, native/HTTP peers and ports.
-          # Bound the existing isolated fixture concurrency at four; retain every
-          # case, log and nonzero exit result.
-          with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-              jobs = [pool.submit(qualify, suite) for suite in ('routing_io.py', 'observer_io.py', 'observer_tool_io.py', 'observer_interview_io.py', 'semantic_routing_io.py', 'creation_io.py', 'creation_recovery_io.py', 'attention_io.py', 'session_requests_io.py', 'workflow_io.py', 'presentation_control_io.py', 'conversation_input_control_io.py', 'conversation_routing_io.py', 'handoff_direct_work_io.py', 'consultation_directions_io.py', 'project_checkpoint_shadow_io.py', 'conversation_clarification_io.py')]
-              for job in concurrent.futures.as_completed(jobs):
-                  suite, result = job.result()
-                  print(f'{suite}: exit {result.returncode}', flush=True)
-                  print(result.stdout, end='', flush=True)
-                  failed |= result.returncode != 0
-          sys.exit(1 if failed else 0)
-          PYTHON
   text:
-    needs: [scope, text-check, text-workers, text-build, text-io-native-returns, text-io-questions, text-io-conversation, text-io-old-engine, text-io-topic-moves, text-io-reverse-door, text-io-production-entry, text-io-matrix, text-io-artifacts, text-io-soak-lifecycle, text-io-interaction]
+    needs: [scope, text-check, text-workers, text-build, text-io-conversation, text-io-general, text-io-reverse-door, text-io-production-entry]
     if: always() && needs.scope.outputs.battery != 'reused'
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -1268,9 +732,9 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-core-rust195-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}-
       - name: Formatting (§7.4)
-        run: cargo fmt -p daimon-core -p daimon-continuity-bridge -p daimon-engine-flag -p daimon-publication -p daimon-telegram-text -p daimon-stream -p daimon-reception -p daimon-client -p daimon-entry -p daimon-test-entry -p daimon-adapter-reference -p daimon-conformance -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-adapter-agy-sdk -p daimon-attention --check
+        run: cargo fmt -p daimon-core -p daimon-engine-flag -p daimon-publication -p daimon-telegram-text -p daimon-stream -p daimon-reception -p daimon-client -p daimon-entry -p daimon-test-entry -p daimon-adapter-reference -p daimon-conformance -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-adapter-agy-sdk -p daimon-attention --check
       - name: Lints, clippy pedantic (§7.4)
-        run: cargo clippy --locked -p daimon-core -p daimon-continuity-bridge -p daimon-engine-flag -p daimon-publication -p daimon-telegram-text -p daimon-stream -p daimon-reception -p daimon-client -p daimon-entry -p daimon-test-entry -p daimon-adapter-reference -p daimon-conformance -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-adapter-agy-sdk -p daimon-attention --all-targets -- -D warnings
+        run: cargo clippy --locked -p daimon-core -p daimon-engine-flag -p daimon-publication -p daimon-telegram-text -p daimon-stream -p daimon-reception -p daimon-client -p daimon-entry -p daimon-test-entry -p daimon-adapter-reference -p daimon-conformance -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-adapter-agy-sdk -p daimon-attention --all-targets -- -D warnings
       - name: Boundaries, harness names, unwrap, host specifics (§7.1-§7.3, §7.9)
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
@@ -1287,15 +751,13 @@ jobs:
           python3 -B scripts/v1_acceptance_test.py
           python3 -B scripts/topic_acceptance_test.py
           python3 -B scripts/topic/open_topic_test.py
-          python3 -B scripts/topic/move_topic_test.py
-          python3 -B scripts/topic/sweep_test.py
           python3 -B scripts/telegram_relay_test.py
           python3 -B scripts/topic/releases_test.py
           python3 -B scripts/topic/topic_unfinished_test.py
           python3 -B scripts/live_probes_test.py
           python3 -B scripts/core_handoff_seed_test.py
-      - name: Build the adapters, the test entry, the suite, the engine flag and the bridge
-        run: cargo build --locked -p daimon-adapter-reference -p daimon-entry -p daimon-test-entry -p daimon-conformance -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-adapter-agy-sdk -p daimon-engine-flag -p daimon-continuity-bridge -p daimon-stream -p daimon-reception
+      - name: Build the adapters, the test entry, the suite and the engine flag
+        run: cargo build --locked -p daimon-adapter-reference -p daimon-entry -p daimon-test-entry -p daimon-conformance -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-adapter-agy-sdk -p daimon-engine-flag -p daimon-stream -p daimon-reception
       - name: The one pass that gives the new engine the history of the old store, with the real programs
         run: |
           python3 -B scripts/topic/seed_being_index_test.py
@@ -1304,14 +766,10 @@ jobs:
         run: |
           set -o pipefail
           cargo test --locked -p daimon-core 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" cargo
-      - name: Engine flag, R2/R3 handover, property tests (M4)
+      - name: Engine flag, property tests (M4)
         run: |
           set -o pipefail
           cargo test --locked -p daimon-engine-flag 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" cargo
-      - name: Translation between the engines' bundles (M4)
-        run: |
-          set -o pipefail
-          cargo test --locked -p daimon-continuity-bridge 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" cargo
       - name: Conformance suite, reference adapter under every profile (A.4)
         run: |
           set -o pipefail
@@ -1420,26 +878,26 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-core-rust195-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}-${{ hashFiles('crates/**/*.rs', 'adapters/reference/**/*.rs', 'adapters/kit/**/*.rs', 'adapters/*-contract/**/*.rs', 'modules/**/*.rs', 'tests/adapter_conformance/**/*.rs') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-core-rust195-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}-
-      - name: Build the adapters, the test entry, the suite, the engine flag and the bridge
-        run: cargo build --locked -p daimon-adapter-reference -p daimon-entry -p daimon-test-entry -p daimon-conformance -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-adapter-agy-sdk -p daimon-engine-flag -p daimon-continuity-bridge
+      - name: Build the adapters, the test entry, the suite and the engine flag
+        run: cargo build --locked -p daimon-adapter-reference -p daimon-entry -p daimon-test-entry -p daimon-conformance -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-adapter-agy-sdk -p daimon-engine-flag
       - name: M3 journeys, J4 Claude and Codex both ways, J8-J15 per route (M3 gate)
         if: matrix.part == 'journeys-old'
         run: |
           set -o pipefail
           python3 -B tests/core_routes/journeys.py target/debug 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" journeys
-      - name: The same M3 journeys with the engine flag set to the new engine on every entry point (M4 gate; J6, J8-J15 per route)
+      - name: The same M3 journeys with the engine flag set to the new core on every entry point (M4 gate; J6, J8-J15 per route)
         if: matrix.part == 'journeys-new'
         env:
           CORE_JOURNEY_ENGINE: new
         run: |
           set -o pipefail
           python3 -B tests/core_routes/journeys.py target/debug 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" journeys
-      - name: Parity journeys J1-J7, J16 and the flip journeys through the test entry (M2, M3, M4 gates)
+      - name: Parity journeys J1-J7 and J16 through the test entry (M2, M3, M4 gates)
         if: matrix.part == 'parity-old'
         run: |
           set -o pipefail
           python3 -B tests/core_journeys/run_all.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" run_all
-      - name: The same parity journeys with the engine flag set to the new engine on every entry point (M4 gate)
+      - name: The same parity journeys with the engine flag set to the new core on every entry point (M4 gate)
         if: matrix.part == 'parity-new'
         env:
           CORE_JOURNEY_ENGINE: new
@@ -1498,7 +956,7 @@ jobs:
       - name: The end of a subagent's command goes to that subagent (#1951)
         if: matrix.part == 'stop-pool'
         run: python3 -B tests/core_routes/subagent_command.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter
-      - name: The Claude account pool, the old engine's own broker under both engines (#1628)
+      - name: The Claude account pool (#1628)
         if: matrix.part == 'stop-pool'
         run: |
           set -o pipefail
@@ -1621,7 +1079,7 @@ jobs:
   # The v1 acceptance list (#1638): every case it names passed in this run, as
   # the runners reported their cases (scripts/v1_ran.py), not as this file reads.
   v1-acceptance:
-    needs: [scope, core, core-routes, dashboard, text-io-old-engine, text-io-topic-moves, text-io-reverse-door, text-io-production-entry]
+    needs: [scope, core, core-routes, dashboard, text-io-general, text-io-reverse-door, text-io-production-entry]
     if: always() && !cancelled()
     runs-on: ubuntu-latest
     timeout-minutes: 5

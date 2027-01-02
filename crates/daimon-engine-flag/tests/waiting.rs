@@ -1,15 +1,13 @@
-//! What waits for the conversations of the new engine (#1778): the queue of
+//! What waits for the conversations of the core (#1778): the queue of
 //! whoever opens their entries. Counts and moments, never what was said.
 
-use daimon_engine_flag::{
-    ConversationKey, Engine, EntryPoint, FlagStore, IngressKind, Obligation, WriterEvidence,
-};
+use daimon_engine_flag::{ConversationKey, Engine, EntryPoint, FlagStore, IngressKind, Obligation};
 use serde_json::json;
 
 fn say(s: &mut FlagStore, key: &ConversationKey, dedup: &str, at: u64) {
     s.admit(
         key,
-        Engine::Old,
+        Engine::Gateway,
         EntryPoint::Telegram,
         IngressKind::Human,
         dedup,
@@ -22,31 +20,22 @@ fn say(s: &mut FlagStore, key: &ConversationKey, dedup: &str, at: u64) {
 #[test]
 fn only_what_waits_for_the_new_engine_is_counted_and_nothing_said_is_shown() {
     let mut s = FlagStore::memory().unwrap();
-    let [born, empty, old, moved] = [8, 9, 10, 11].map(|t| ConversationKey::topic(100, t));
+    let [born, empty, nobodys, other] = [8, 9, 10, 11].map(|t| ConversationKey::topic(100, t));
     s.assign(&born, Engine::New, 1).unwrap();
     s.register_conversation(&born, "Garden", 1).unwrap();
     s.assign(&empty, Engine::New, 1).unwrap();
-    let h = s.begin(&moved, Engine::New, 1, 60_000).unwrap();
-    s.at_rest(&h.id, 2).unwrap();
-    s.writer_yielded(&h.id, Some(WriterEvidence::NotDeclared), 2)
-        .unwrap();
-    s.exported(&h.id, "digest", 2).unwrap();
-    s.positioned(&h.id, 2).unwrap();
-    s.imported(&h.id, 2).unwrap();
-    s.verified(&h.id, true, 2).unwrap();
-    s.flip(&h.id, || 3).unwrap();
-    s.release(&h.id, 3).unwrap();
+    s.assign(&other, Engine::New, 1).unwrap();
     assert!(s.waiting().unwrap().is_empty());
 
-    say(&mut s, &old, "tg:1", 4); // served by the old engine: it waits for nobody
-    say(&mut s, &moved, "tg:2", 5);
+    say(&mut s, &nobodys, "tg:1", 4); // it waits for whoever opens it
+    say(&mut s, &other, "tg:2", 5);
     say(&mut s, &born, "tg:3", 7);
     let waiting = s.waiting().unwrap();
     let seen: Vec<_> = waiting
         .iter()
         .map(|w| (&w.conversation, w.born_here, w.items, w.since))
         .collect();
-    assert_eq!(seen, [(&moved, false, 1, 5), (&born, true, 1, 7)]);
+    assert_eq!(seen, [(&other, true, 1, 5), (&born, true, 1, 7)]);
     assert_eq!(waiting[1].name.as_deref(), Some("Garden"));
     assert!(!serde_json::to_string(&waiting).unwrap().contains("private"));
 
@@ -55,7 +44,7 @@ fn only_what_waits_for_the_new_engine_is_counted_and_nothing_said_is_shown() {
         s.ack(Engine::New, e.seq).unwrap();
     }
     assert_eq!(s.waiting().unwrap(), waiting[..1]);
-    assert_eq!(s.born_here().unwrap(), [(born, "Garden".to_string())]);
+    assert_eq!(s.owned_here().unwrap(), [(born, "Garden".to_string())]);
 }
 
 /// The switch is on with both halves, the running Gateway's and the opener's,
@@ -132,35 +121,26 @@ fn something_is_done_while_a_conversation_sleeps_and_nothing_comes_in_meanwhile(
     let other = rusqlite::Connection::open(&path).unwrap();
     other.busy_timeout(std::time::Duration::ZERO).unwrap();
     let writes = || other.execute_batch("BEGIN IMMEDIATE; ROLLBACK").is_ok();
-    let [
-        quiet,
-        said,
-        stopped,
-        taken,
-        moving,
-        asked,
-        asked_before,
-        taken_said,
-    ] = [7, 8, 9, 10, 11, 12, 13, 14].map(|t| ConversationKey::topic(100, t));
+    let [quiet, said, stopped, taken, asked, asked_before, taken_said] =
+        [7, 8, 9, 10, 12, 13, 14].map(|t| ConversationKey::topic(100, t));
     assert!(writes());
     assert_eq!(s.while_it_sleeps(&quiet, 100, writes).unwrap(), Some(false));
     assert!(writes(), "and after it they come in again");
 
-    s.old_engine_off(true).unwrap();
     let mut waits = |to: &ConversationKey, kind, dedup: &str, what| {
-        s.journal_for_owner(to, EntryPoint::Telegram, kind, dedup, &what, 1)
+        s.journal_for_owner(to, EntryPoint::Web, kind, dedup, &what, 1)
             .unwrap();
     };
     waits(
         &said,
         IngressKind::Human,
-        "tg:1",
+        "web:1",
         json!({"text": "hello", "author": 100}),
     );
     waits(
         &stopped,
         IngressKind::Control,
-        "tg:2",
+        "web:2",
         json!({"op": "stop", "author": 100}),
     );
     let held = s.held(100).unwrap();
@@ -178,7 +158,6 @@ fn something_is_done_while_a_conversation_sleeps_and_nothing_comes_in_meanwhile(
         )
         .unwrap();
     }
-    s.begin(&moving, Engine::New, 3, 60_000).unwrap();
     // One that was asked before its asker moved has no number: it opens nothing,
     // and is still waited for.
     let from = ConversationKey::topic(100, 1);
@@ -201,20 +180,11 @@ fn something_is_done_while_a_conversation_sleeps_and_nothing_comes_in_meanwhile(
     }
     let held = s.held(100).unwrap();
     assert!(!held.iter().any(|h| h.conversation == asked_before));
-    for one in [
-        &said,
-        &stopped,
-        &taken,
-        &taken_said,
-        &moving,
-        &asked,
-        &asked_before,
-    ] {
+    for one in [&said, &stopped, &taken, &taken_said, &asked, &asked_before] {
         let done = s.while_it_sleeps(one, 100, || panic!("{}", one.as_str()));
         assert!(done.unwrap().is_none());
     }
-    // What the new engine keeps and nothing waits for: the old one ends nothing
-    // of it any more.
+    // What the new core has and nothing waits for.
     for e in s.claim_conversation(Engine::New, &taken, 4, 10).unwrap() {
         s.ack(Engine::New, e.seq).unwrap();
     }
@@ -224,10 +194,8 @@ fn something_is_done_while_a_conversation_sleeps_and_nothing_comes_in_meanwhile(
             .unwrap()
             .is_none()
     );
-    // Once the engine that keeps it took and applied the Stop, it waits no more.
-    s.old_engine_off(false).unwrap();
-    for e in s.claim_conversation(Engine::Old, &stopped, 4, 10).unwrap() {
-        s.ack(Engine::Old, e.seq).unwrap();
-    }
+    // Once its person was told that nobody answers there, the Stop waits no more.
+    let of = s.untold(&stopped, 100).unwrap();
+    assert!(s.close_told(&stopped, 100, of[0].seq, "web", 5).unwrap());
     assert!(s.while_it_sleeps(&stopped, 100, || ()).unwrap().is_some());
 }

@@ -24,8 +24,8 @@ use crate::error::CoreError;
 use crate::events::EventKind;
 use crate::ids::{ConversationId, HoldId, Order, Timestamp, TurnId, made_as};
 use crate::model::{
-    AttemptState, Author, Conversation, InterruptReason, Original, PauseRecord, Phase, Turn,
-    TurnKind, TurnResult, TurnState,
+    AttemptState, Author, Conversation, InterruptReason, Original, PauseRecord, Phase,
+    SessionState, Turn, TurnKind, TurnResult, TurnState,
 };
 
 /// How much earlier than the order a clock may read, corrected as it runs.
@@ -362,6 +362,24 @@ impl Core {
             self.restart_worker(id);
         }
         again
+    }
+
+    fn restart_worker(&mut self, conversation: &ConversationId) {
+        let session = self
+            .state
+            .conversations
+            .get(conversation)
+            .and_then(|c| c.session.clone());
+        if let Some(sid) = session {
+            if let Some(s) = self.state.sessions.get(&sid).cloned() {
+                if s.state != SessionState::Archived && !self.links.contains_key(&sid) {
+                    self.effect(super::Effect::Start {
+                        session: sid,
+                        harness: s.harness,
+                    });
+                }
+            }
+        }
     }
 
     /// The pauses whose date came, also while nobody served.

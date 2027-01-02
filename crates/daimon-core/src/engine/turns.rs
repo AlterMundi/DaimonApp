@@ -67,9 +67,8 @@ impl Core {
         self.links.entry(session.clone()).or_default().unended = Some((process, self.listened));
     }
 
-    /// The end of a worker nobody was to be told of (it was ended for a
-    /// handover) is seen after all: the session has no worker any more. True
-    /// when one is wanted since ([`Core::release_handover`]), and the host then
+    /// The end of a worker nobody was to be told of is seen after all: the session has no worker any more. True
+    /// when one is wanted since, and the host then
     /// says so by [`Core::on_adapter_exit`].
     pub fn on_adapter_end_seen(&mut self, session: &SessionId, process: u32) -> bool {
         let ended = |l: &&super::Link| l.unended.is_some_and(|(p, _)| p == process);
@@ -307,12 +306,6 @@ impl Core {
                 if s.transcript.as_deref() != Some(path.as_str()) {
                     s.transcript = Some(path);
                     self.put_session(s);
-                }
-            }
-            AdapterEvent::WriterYielded { handover, evidence } => {
-                let now = self.now;
-                if let Some(link) = self.links.get_mut(sid) {
-                    link.writer_yield = Some((handover, evidence, now));
                 }
             }
             AdapterEvent::ExternalOriginal { id, label, text } => {
@@ -2012,10 +2005,6 @@ impl Core {
             .filter(
                 |o| matches!(o.phase, Phase::RetainedUnsent { retry_at, .. } if retry_at <= now),
             )
-            // A copy under a handover or dormant hold stays exactly as it
-            // was imported or exported (R2/R3 verify; nothing of a dormant
-            // copy changes before the flip). It is retried once activated.
-            .filter(|o| self.handover_holds(&o.conversation).is_empty())
             .map(|o| o.id.clone())
             .collect();
         for oid in due {

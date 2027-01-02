@@ -1,4 +1,4 @@
-//! The way back to the old Gateway (#1785): answers the new core owes on a
+//! The way back to the Gateway (#1785): answers the new core owes on a
 //! surface only the Gateway serves (DaimonApp, web and voice), and the state
 //! of journal items the Gateway handed over.
 //!
@@ -72,7 +72,7 @@ pub struct GatewayFile {
 }
 
 /// The directory where the files of Gateway deliveries are staged: beside
-/// the flag store both engines open, private to their user.
+/// the flag store the Gateway and the entry open, private to their user.
 pub fn gateway_files(store: &Path) -> PathBuf {
     let mut dir = store.as_os_str().to_owned();
     dir.push(".files");
@@ -779,7 +779,7 @@ mod tests {
         s.assign(&k, Engine::New, 1)?;
         let brought = json!({"files": [{"sha256": sent}]});
         let (door, kind) = (EntryPoint::Web, IngressKind::Human);
-        s.admit(&k, Engine::Old, door, kind, "web:1", &brought, 2)?;
+        s.admit(&k, Engine::Gateway, door, kind, "web:1", &brought, 2)?;
         stage_gateway_file(&store, b"again")?;
         s.bound_gateway_files(&store)?;
         assert!(!there(&old));
@@ -1094,7 +1094,7 @@ mod tests {
         assert_eq!(s.journal_applied(&k, "heartbeat:b-1")?, None);
         s.admit(
             &k,
-            Engine::Old,
+            Engine::Gateway,
             EntryPoint::Heartbeat,
             IngressKind::Return,
             "heartbeat:b-1",
@@ -1136,7 +1136,7 @@ mod tests {
         s.assign(&k, Engine::New, 1)?;
         let first = s.admit(
             &k,
-            Engine::Old,
+            Engine::Gateway,
             EntryPoint::Heartbeat,
             IngressKind::Return,
             "heartbeat:b-1:r",
@@ -1145,7 +1145,7 @@ mod tests {
         )?;
         let again = s.admit(
             &k,
-            Engine::Old,
+            Engine::Gateway,
             EntryPoint::Heartbeat,
             IngressKind::Return,
             "heartbeat:b-1:r",

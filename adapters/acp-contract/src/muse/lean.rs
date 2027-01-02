@@ -1,4 +1,4 @@
-//! Lean resume (`--option lean-resume-tokens=N`), as the old engine does it: a
+//! Lean resume (`--option lean-resume-tokens=N`), as the Gateway does it: a
 //! session whose last model step carried N tokens or more is left on disk as
 //! history, and the next turn opens a new one with a short account of the
 //! topic. The core keeps the id it knows; the adapter remembers the one in use.
@@ -20,7 +20,7 @@ const MAX_SEED: usize = 24 * 1024 - 64;
 const BLOCK_END: &str = "[end Gateway continuity block]";
 const MARKERS: [&str; 3] = ["[Gateway original ", "[Gateway continuity block", BLOCK_END];
 
-/// The owner's threshold, in the range the old engine takes.
+/// The owner's threshold, in the range the Gateway takes.
 pub(super) fn threshold(args: &Args) -> Result<Option<u64>, String> {
     let Some(value) = args.option("lean-resume-tokens") else {
         return Ok(None);

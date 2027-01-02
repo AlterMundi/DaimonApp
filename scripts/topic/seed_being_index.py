@@ -76,7 +76,7 @@ import tempfile
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import releases  # noqa: E402
-from move_topic import Memory  # noqa: E402
+from memory import Memory  # noqa: E402
 
 FILE = 'being-stream.sqlite3'
 TEXTS = 'history-as-text'  # beside the store

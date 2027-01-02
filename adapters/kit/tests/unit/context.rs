@@ -167,7 +167,7 @@ fn a_harness_says_its_version() {
     assert_eq!(version_of("v1.2"), None);
 }
 
-/// The old engine's rule: the exact version, else the newest older one, else
+/// The Gateway's rule: the exact version, else the newest older one, else
 /// the newest; a Codex appendix also belongs to its model.
 #[test]
 fn an_appendix_is_chosen_by_version_and_model() {
@@ -342,13 +342,13 @@ fn identity_first_puts_the_standing_text_before_the_appendix() {
     );
 }
 
-/// The old engine's lines, for every harness: the paired human the entry
+/// The Gateway's lines, for every harness: the paired human the entry
 /// authenticated (named only where the owner chose a name), what other
 /// authors are, the holds, a real `daimon_status` hint, skills where there
 /// are some, the Telegram style for all but Claude, and the project
 /// checkpoint after the block.
 #[test]
-fn the_old_engines_lines_are_in_the_block() {
+fn the_gateways_lines_are_in_the_block() {
     let plain = block(
         &base(None),
         &facts("codex", "app-server", "codex-cli 0.177.4", None),

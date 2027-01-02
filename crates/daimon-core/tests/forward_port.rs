@@ -1,6 +1,5 @@
-//! Old-engine changes forward-ported to the core after the rewrite began
-//! (docs/core-forward-port.md). Each test names the old-engine PR it
-//! carries.
+//! Changes of the Gateway's own turns carried to the core while both served
+//! (docs/core-forward-port.md). Each test names the PR it carries.
 
 mod common;
 
@@ -9,7 +8,7 @@ use daimon_core::Store;
 use daimon_core::ids::Timestamp;
 use daimon_core::model::{RefusalReason, TurnResult};
 
-/// Old engine #1549 (docs/core-forward-port.md): the wait before an original
+/// #1549 (docs/core-forward-port.md): the wait before an original
 /// refused before work is offered again doubles with each refusal of the same
 /// original, up to the configured maximum, and the retry is never abandoned.
 #[test]

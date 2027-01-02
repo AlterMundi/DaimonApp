@@ -5,7 +5,6 @@ mod common;
 
 use common::{Sim, c, caps, config, human};
 use daimon_core::contract::{AdapterEvent, Capabilities, ContinuationDecision, Request};
-use daimon_core::engine::ConversationBundle;
 use daimon_core::ids::{RequestId, SessionId, Timestamp};
 use daimon_core::model::StopRecord;
 use daimon_core::{CoreError, Store};
@@ -449,24 +448,34 @@ fn the_goal_of_a_stop_during_such_a_turn_is_resumed_once() {
     s.complete(&sid, &turn, "two");
 }
 
-/// The Stop that a conversation moved here with waits in its journal too. It
+/// A conversation that came here with this Stop, as its store has it.
+fn came_with(stop: &StopRecord) -> (tempfile::TempDir, Sim) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let mut s = Sim::with(config(), Store::open(&path).unwrap(), halts());
+    let sid = s.conversation("c1", "alpha");
+    s.boot(&sid);
+    let now = s.now;
+    drop(s);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let kept = db
+        .execute(
+            "UPDATE docs SET body = json_set(body, '$.stop', json(?1)) WHERE kind = 'conversation' AND id = 'c1'",
+            [serde_json::to_string(stop).unwrap()],
+        )
+        .unwrap();
+    assert_eq!(kept, 1);
+    drop(db);
+    (dir, Sim::reopen(&path, config(), halts(), now))
+}
+
+/// The Stop that a conversation came here with waits in its journal too. It
 /// is given while the worker that just started was not asked yet, and nobody
 /// is told anything of it; one given here is answered as ever.
 #[test]
-fn a_stop_that_it_moved_here_with_is_not_said_while_its_worker_starts() {
-    let (mut s, _) = idle(halts());
-    let t = s.t();
-    let ConversationBundle {
-        conversation,
-        mut docs,
-        ..
-    } = s.core.export_conversation(&c("c1")).unwrap();
-    docs.get_mut("conversation").unwrap().get_mut("c1").unwrap()["stop"] =
-        serde_json::to_value(StopRecord::settled(human(), t)).unwrap();
-    let mut s = Sim::with(config(), Store::memory().unwrap(), halts());
-    let bundle = ConversationBundle::new(conversation, docs);
-    s.core.import_conversation(t, &bundle).unwrap();
-    s.core.activate_conversation(t, &c("c1"), "test").unwrap();
+fn a_stop_that_it_came_here_with_is_not_said_while_its_worker_starts() {
+    let t = Timestamp(1_000);
+    let (_dir, mut s) = came_with(&StopRecord::settled(human(), t));
     s.advance(t.0);
     s.say_taken("c1", "before the Stop", Timestamp(t.0 - 1));
     let sid = s.core.observe().conversations[0].session.clone().unwrap();
@@ -487,26 +496,14 @@ fn a_stop_that_it_moved_here_with_is_not_said_while_its_worker_starts() {
     assert!(!s.core.stopped_with(&c("c1"), t));
 }
 
-/// One that whoever moved it left closed was stopped by nobody: its person
+/// One that was left closed when it came here was stopped by nobody: its person
 /// reads how it opens at what they write, once for all that waits, and nothing
 /// runs until they open it.
 #[test]
 fn a_conversation_kept_closed_says_how_it_opens() {
-    let (mut s, _) = idle(halts());
-    let t = s.t();
-    let ConversationBundle {
-        conversation,
-        mut docs,
-        ..
-    } = s.core.export_conversation(&c("c1")).unwrap();
-    let stop = StopRecord::keeps_closed("sweep", t);
-    docs.get_mut("conversation").unwrap().get_mut("c1").unwrap()["stop"] =
-        serde_json::to_value(stop).unwrap();
-    let mut s = Sim::with(config(), Store::memory().unwrap(), halts());
-    let bundle = ConversationBundle::new(conversation, docs);
-    s.core.import_conversation(t, &bundle).unwrap();
-    s.core.activate_conversation(t, &c("c1"), "test").unwrap();
-    s.advance(t.0); // this host's clock is past that one's
+    let t = Timestamp(1_000);
+    let (_dir, mut s) = came_with(&StopRecord::keeps_closed("sweep", t));
+    s.advance(t.0);
     let shut = |s: &Sim| {
         let all = s.obs().deliveries.into_iter();
         all.filter(|d| d.text.contains("kept closed")).count()

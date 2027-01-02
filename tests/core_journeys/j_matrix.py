@@ -3,18 +3,18 @@
 its host (inbox, distribution, signed sends), and the general, served by the
 production entry, reads and answers through the Gateway's controller.
 
-Fixture: the Integradora's rig (j_integradora_bridge.py: the old engine's
+Fixture: the Integradora's rig (j_integradora_bridge.py: the Gateway's
 build, its general given to the new core, daimon-entry with the reference
 adapter) with a stand-in for the Matrix body's host command
 (`matrix_transport`): a script over files, with two synthetic peers. What it
 signs with is not under test here; its answers have the shape of the real
-operator's (tests/heartbeat_io.py runs that one against the old engine).
+operator's (tests/matrix_execution.py runs that one).
 
 X1. a page of the inbox is kept before the cursor advances: a page the
     Gateway cannot keep is asked for again from the same place; each mail
     becomes one distribution job, taken once, and a restart reads only on.
 X2. the mail reaches the general as one batch of the new core, with no turn of
-    the old engine, and is a peer's words there, not the person's.
+    the Gateway, and is a peer's words there, not the person's.
 X8. what a peer wrote is in the paired human's stream, which the app reads,
     once and as the peer's, with its author and never as the person's: each
     mail by itself, not the batch nor its policy; and a Tribu request, with the
@@ -215,7 +215,7 @@ class Rig(bridge.Rig):
 
     def app(self, text, ok=True):
         """The person writes to that body in the app."""
-        binding = self.j.read('presentation', 'list', '0', '0')['result']['binding']
+        binding = self.j.control('presentation', 'list', '0', '0')['result']['binding']
         body = {'id': str(uuid.uuid4()), 'binding': binding, 'text': text, 'target': we_body.WORKER}
         p = subprocess.run([self.j.binary, '--control', str(self.j.config), 'input', 'submit', json.dumps(body)],
                            capture_output=True, text=True, timeout=30)
@@ -287,25 +287,24 @@ def inbox(x):
 
 def batch(x, first):
     j = x.j
-    paused = j.read('heartbeat', 'pause')['result']
+    paused = j.control('heartbeat', 'pause')['result']
     generation = str(paused['generation'])
     expiry = int((datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=10)).timestamp() * 1000)
-    j.read('heartbeat', 'configure-resources', generation, json.dumps({
+    j.control('heartbeat', 'configure-resources', generation, json.dumps({
         'contract_id': str(uuid.uuid4()), 'max_provider_attempts': 12, 'provider_attempts_per_execution': 3,
         'max_request_bytes': 1024 * 1024, 'execution_seconds': 60, 'expires_at_unix_ms': expiry}))
-    configured = j.read('heartbeat', 'configure-producer', generation, json.dumps({
+    configured = j.control('heartbeat', 'configure-producer', generation, json.dumps({
         'interval_seconds': 30, 'max_checks': 6, 'expires_at_unix_ms': expiry, 'matrix_replies': True, 'workflows': False,
         'session_progress': False, 'matrix_inbox': {'source': OWN, 'channel_id': 'tribe'}}))['result']
-    j.read('heartbeat', 'resume-lane', 'messaging', str(configured['lanes']['messaging']['generation']))
-    j.read('heartbeat', 'resume', generation)
+    j.control('heartbeat', 'resume-lane', 'messaging', str(configured['lanes']['messaging']['generation']))
+    j.control('heartbeat', 'resume', generation)
     wait('the general reads the mail', lambda: x.harness_read('Which rope do we use?'), 120)
     wait('and answers in its Topic', lambda: x.posts('The tribe wrote'), 60)
     originals = x.originals(lambda o: 'Which rope do we use?' in o.get('text', ''))
     # The name the core knows the words of others by: nobody's authority.
     assert [o['author'] for o in originals] == [{'kind': 'module', 'name': 'heartbeat messages'}], originals
     assert first in originals[0]['text'], originals[0]['text']
-    assert x.native_starts() == x.old_starts, 'a turn of the old engine'
-    report("X2 a peer's mail is one batch of the new core's general", originals=1, old_native_turns=0)
+    report("X2 a peer's mail is one batch of the new core's general", originals=1)
 
 
 def stream(x):
@@ -333,7 +332,7 @@ def one_of_each(x, *messages, card_only=()):
     that the Gateway presents, by that id."""
     ids = [m for *_, m in written(stream(x)) if m]
     assert sorted(ids) == sorted(messages), (ids, messages)
-    items = x.j.read('presentation', 'list', '0', '0', '0', '0', '0', '0')['result']['items']
+    items = x.j.control('presentation', 'list', '0', '0', '0', '0', '0', '0')['result']['items']
     items = [i for i in items if i['kind'] in ('matrix_inbox', 'matrix_result')]
     shown = {i['id'].split(':', 1)[1]: i for i in items}
     assert len(items) == len(shown) and set(shown) == {*messages, *card_only}, (items, messages)
@@ -424,7 +423,7 @@ def requested(x, *mail):
     assert back['phase'] == 'reply_received' and 'Twelve metres' in json.dumps(back), back
     wait('the general is given the answer', lambda: x.harness_read('Twelve metres'), 150)
     given = x.originals(lambda o: 'Twelve metres' in o.get('text', ''))
-    assert [o['author']['name'] for o in given] == ['heartbeat messages'] and x.native_starts() == x.old_starts, given
+    assert [o['author']['name'] for o in given] == ['heartbeat messages'], given
     # Its answer is a peer's in the app too, with nothing more said to the general.
     answered = str(uuid.uuid5(uuid.NAMESPACE_URL, 'Twelve metres'))
     row = ('Twelve metres', 'peer', ANA, answered)
@@ -449,7 +448,7 @@ def requested(x, *mail):
 
 def read_by_itself(x, request, *rows):
     """The limit of `orig-integrator-stream` (#1787)."""
-    x.j.read('heartbeat', 'pause')
+    x.j.control('heartbeat', 'pause')
     late = str(uuid.uuid5(uuid.NAMESPACE_URL, 'And a half'))
     x.put('returns.json', [{'n': 1, 'text': 'Twelve metres'}, {'n': 2, 'text': 'And a half'}])
     before = written(stream(x))
@@ -646,7 +645,7 @@ def another_body(x, t, grant):
     x.restart_gateway()
     refused = x.app('Which chart?', ok=False)
     assert 'nothing was sent' in refused and len(x.signed()) == before, refused
-    assert not asked('Which chart?') and x.native_starts() == x.old_starts
+    assert not asked('Which chart?')
     x.j.config.write_text(text)
     x.restart_gateway()
     report('X5 a body of the being that is a conversation of the new core answers signed, and unsigned says why',

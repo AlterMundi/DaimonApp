@@ -853,7 +853,6 @@ fn a_worker_that_fails_its_probe_does_not_hold_a_stop() {
                 identity: "b@e".into(),
             },
             quota: None,
-            writer_yielded: None,
         };
         s.event(&sid, AdapterEvent::Probed { result });
     };

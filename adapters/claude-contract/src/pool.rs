@@ -1,7 +1,7 @@
 //! The Claude account pool (#1628): which seat a session runs on.
 //!
-//! The pool belongs to the old engine and both engines use it at once, so
-//! this holds no rule of its own: `seat.py` asks the old engine's broker
+//! The pool belongs to the Gateway and the entry use it at once, so
+//! this holds no rule of its own: `seat.py` asks the Gateway's broker
 //! (docs/claude-credential-pool.md), on the same files and locks. The owner
 //! selects it with `--option account-pool=POOL_FILE` and
 //! `--option account-pool-broker=PATH/account-pool.py`.
@@ -226,7 +226,7 @@ impl Pool {
         }))
     }
 
-    /// A `rate_limit_event`: the seat's window, for both engines. True when
+    /// A `rate_limit_event`: the seat's window, for the Gateway and the entry. True when
     /// the seat is on paid use, which the pool must know at once.
     pub fn read(&mut self, info: &Value) -> bool {
         let now = std::time::SystemTime::now()

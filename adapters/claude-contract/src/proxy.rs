@@ -13,8 +13,7 @@
 //! nobody told.
 //!
 //! The proxy's breaker counts a turn as a person's only where the body told it
-//! so before, as the old engine does (`declare_turn_origin` in
-//! `adapters/claude/console-worker.py`). It takes one that nobody told of for
+//! so before. It takes one that nobody told of for
 //! an automatic one, so:
 //!
 //! - a person's message goes to Claude only once the proxy confirmed that it
@@ -46,7 +45,7 @@ const SOCKET: &str = "ANTHROPIC_UNIX_SOCKET";
 const URL: (&str, &str) = ("ANTHROPIC_BASE_URL", "http://localhost");
 const TOKEN: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 const SUBSCRIPTION: &str = "CLAUDE_CODE_SUBSCRIPTION_TYPE";
-/// What the old engine gives in place of a credential. It is none.
+/// What the Gateway gives in place of a credential. It is none.
 const PLACEHOLDER: &str = "seat-proxy-placeholder-not-a-credential";
 const SUBSCRIPTIONS: [&str; 4] = ["pro", "max", "team", "enterprise"];
 /// How long telling the proxy may take in all: connecting, writing and reading.
@@ -136,7 +135,7 @@ impl Proxy {
         }))
     }
 
-    /// Puts Claude on the proxy, with the four variables of the old engine and
+    /// Puts Claude on the proxy, with the four variables of the Gateway and
     /// no other way to pay.
     pub fn route(&self, args: &mut Args) {
         args.env

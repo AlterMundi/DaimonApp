@@ -290,14 +290,23 @@ fn a_timestamp_renders_as_rfc3339() {
 fn a_return_of_an_own_consultation_takes_a_person_steer() {
     use daimon_core::contract::{ControllerOp, ControllerReply};
     use daimon_core::ids::RequestId;
-    use daimon_core::model::{ConsultScope, Visibility};
+    use daimon_core::model::{ConsultScope, HoldScope, Visibility};
     let mut a = long_turns();
     let alpha = a.conversation("c1", "alpha");
     let _beta = a.conversation("c2", "alpha");
     let t = a.t();
     a.core.set_reachable(t, &c("c1"), vec![c("c2")]).unwrap();
     let t = a.t();
-    a.core.hold_for_handover(t, &c("c2"), "snapshot").unwrap();
+    a.core
+        .place_hold(
+            t,
+            &HoldScope::Conversation { id: c("c2") },
+            "test".into(),
+            "test".into(),
+            u64::MAX / 4,
+            false,
+        )
+        .unwrap();
     a.say("c1", "hello");
     let (turn, _) = a.start(&alpha);
     a.complete(&alpha, &turn, "hi");

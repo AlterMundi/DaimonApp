@@ -160,7 +160,7 @@ fn servers_of_its_own_are_found_where_muse_reads_them() {
 }
 
 #[test]
-fn the_threshold_has_the_range_of_the_old_engine() {
+fn the_threshold_has_the_range_of_the_gateway() {
     let of = |value: &str| {
         lean::threshold(&Args {
             options: vec![("lean-resume-tokens".into(), value.into())],

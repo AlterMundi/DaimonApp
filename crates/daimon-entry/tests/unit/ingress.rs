@@ -24,7 +24,7 @@ fn entry(entry: EntryPoint, kind: IngressKind, payload: Value) -> JournalEntry {
     }
 }
 
-/// An update as the old engine journals it: with `x_control` for a
+/// An update as the Gateway journals it: with `x_control` for a
 /// command, the way its `normalize_command` reads one.
 fn update(text: &str) -> Value {
     let mut u = raw_update(text);
@@ -36,7 +36,7 @@ fn update(text: &str) -> Value {
     u
 }
 
-/// An update journaled without the old engine's recognition.
+/// An update journaled without the Gateway's recognition.
 fn raw_update(text: &str) -> Value {
     json!({"update_id": 7, "message": {"message_id": 41, "chat": {"id": 100}, "message_thread_id": 8,
            "from": {"id": 100}, "text": text}})
@@ -201,7 +201,7 @@ fn recognized_update(text: &str, control: Value) -> Value {
 }
 
 #[test]
-fn the_old_engines_recognition_is_applied_as_it_is() {
+fn the_gateways_recognition_is_applied_as_it_is() {
     let c = config();
     let cases = [
         (
@@ -252,7 +252,7 @@ fn the_old_engines_recognition_is_applied_as_it_is() {
             None => assert!(matches!(&got, Item::Unavailable(_)), "{text}: {got:?}"),
         }
     }
-    // Without the old engine's recognition, a command-looking text or
+    // Without the Gateway's recognition, a command-looking text or
     // caption is an ordinary message: no state change.
     for text in ["/resume", "/stop", "/STOP", "/status"] {
         assert!(
@@ -273,7 +273,7 @@ fn the_old_engines_recognition_is_applied_as_it_is() {
         item(&c, &entry(EntryPoint::Telegram, IngressKind::Human, photo)),
         Item::Media(..)
     ));
-    // A control the old engine did not name changes nothing.
+    // A control the Gateway did not name changes nothing.
     assert!(matches!(
         item(
             &c,
@@ -696,8 +696,16 @@ fn reserved_items_come_before_fresh_ones() {
         let mut u = update(text);
         u["update_id"] = json!(n);
         let dedup = format!("tg:{n}");
-        s.admit(&key, Engine::Old, EntryPoint::Telegram, kind, &dedup, &u, 2)
-            .unwrap_or_else(|e| panic!("journaled: {e}"));
+        s.admit(
+            &key,
+            Engine::Gateway,
+            EntryPoint::Telegram,
+            kind,
+            &dedup,
+            &u,
+            2,
+        )
+        .unwrap_or_else(|e| panic!("journaled: {e}"));
     }
     let reserved = s.claim_conversation(Engine::New, &key, 3, 2);
     assert_eq!(reserved.map(|r| r.len()).ok(), Some(2));
@@ -715,8 +723,16 @@ fn reserved_items_come_before_fresh_ones() {
             IngressKind::Human
         };
         let dedup = format!("tg:{n}");
-        s.admit(&key, Engine::Old, EntryPoint::Telegram, kind, &dedup, &u, 2)
-            .unwrap_or_else(|e| panic!("journaled: {e}"));
+        s.admit(
+            &key,
+            Engine::Gateway,
+            EntryPoint::Telegram,
+            kind,
+            &dedup,
+            &u,
+            2,
+        )
+        .unwrap_or_else(|e| panic!("journaled: {e}"));
     }
     let (items, drained, rest) = gather(&mut s, &key).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!((items.len(), drained, rest.len()), (53, false, 7));
@@ -1116,10 +1132,10 @@ fn telegram_goal(args: &str, from: Option<i64>) -> Item {
     )
 }
 
-/// `/goal` reads its arguments as the old engine does: trimmed, keywords in
+/// `/goal` reads its arguments as the Gateway does: trimmed, keywords in
 /// any case, the old clear aliases, `edit OBJECTIVE`; `edit` alone is told.
 #[test]
-fn goal_arguments_are_read_as_the_old_engine_reads_them() {
+fn goal_arguments_are_read_as_the_gateway_reads_them() {
     let goal = |args: &str| match telegram_goal(args, Some(100)) {
         Item::Goal { op, author, .. } => {
             assert_eq!(author, Some(crate::human(&config())));
@@ -1846,7 +1862,7 @@ fn only_the_paired_human_changes_model_name_or_session() {
 }
 
 /// A button is the command it carries, from whoever pressed it, in this
-/// Topic alone; those of the old engine's list open the new one or say so.
+/// Topic alone; those of the Gateway's list open the new one or say so.
 #[test]
 fn a_button_is_its_command_from_whoever_pressed_it() {
     let c = config();
@@ -2023,7 +2039,7 @@ fn a_stop_names_who_gave_it_or_says_it_is_presumed() {
 }
 
 /// What a person forwards is quoted: it is told with who wrote it, with its
-/// file too, and commands nothing, whatever the old engine read in it.
+/// file too, and commands nothing, whatever the Gateway read in it.
 #[test]
 fn a_forward_keeps_who_wrote_it_and_commands_nothing() {
     let origin = json!({"type": "user", "date": 1_798_000_000,

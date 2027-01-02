@@ -18,11 +18,11 @@ import sys
 OLD = pathlib.Path(sys.argv.pop(5)).resolve()
 sys.path[1:1] = [str(pathlib.Path(__file__).resolve().parents[n]) + d for n, d in ((1, '/core_journeys'), (1, ''), (2, ''))]
 from dashboard.provider import control  # noqa: E402
-from j_topic_open import ask, gateway_alerts, host, person_opens, posts, report, sleeps, sql_read, wait  # noqa: E402
+from j_topic_open import ask, gateway_alerts, host, person_opens, posts, report, sql_read, sql_write, wait  # noqa: E402
 
-# What installed files have and a later release does not read: here, or in the
-# section that `gateway_alerts` writes.
-RETIRED = 'handoff_acknowledgement_topics = [7]\n'
+# What installed files have and a later release does not read: in its section,
+# or in the one that `gateway_alerts` writes.
+RETIRED = {'interaction': 'handoff_acknowledgement_topics = [7]\n', 'engine_flag': 'old_engine_off = true\n'}
 
 
 def g1():
@@ -39,11 +39,19 @@ def g1():
                 items += [(i['kind'], i['text']) for i in page['items'] if i['session_id'] == session and i['text']]
             return items, sql_read(store, f'SELECT id, status FROM turns WHERE session_id = {session} ORDER BY id')
         more, _, _ = gateway_alerts(x)
-        x.j.config.write_text(x.j.config.read_text().replace('[interaction]\n', f'[interaction]\n{RETIRED}'))
+        sql_write(store, "INSERT INTO turns(session_id, from_user_id, prompt, status, assistant_text, started_at, completed_at) SELECT id, 100, 'Hello', 'completed',"
+                  " 'Hello from before', '2026-11-01T00:00:00Z', '2026-11-01T00:00:05Z' FROM sessions WHERE thread_id = 7")
+        x.j.stop()
+        settings = x.j.config.read_text()
+        for section, line in RETIRED.items():
+            assert settings.count(f'[{section}]\n') == 1
+            settings = settings.replace(f'[{section}]\n', f'[{section}]\n{line}')
+        x.j.config.write_text(settings + more)
         x.j.binary = OLD
-        sleeps(x, more=more)
+        x.j.start()
+        x.j.wait_control_socket(x.j.socket)
         installed, had, lived = x.j.config.read_bytes(), tables(), text()
-        assert RETIRED.encode() in installed and lived[0], lived
+        assert all(line.encode() in installed for line in RETIRED.values()) and lived[0], lived
         person_opens(x, 60, 'Garden')
         ask(x, h, 60, 'the garden is open')
         seen = {}

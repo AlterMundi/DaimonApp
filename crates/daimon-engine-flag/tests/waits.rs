@@ -1,91 +1,17 @@
-//! A conversation that moves at its next message: who may, who takes the
-//! message, and that one move holds the others.
+//! What waits for a conversation that nobody serves: what its person said, what
+//! others commissioned, and what its person was told that nobody answers.
 
 use daimon_engine_flag::{
-    Admission, ConversationKey, Engine, EntryPoint, EventKind, FlagError, FlagStore, IngressKind,
-    OVER_MATRIX, Obligation, WithdrawalIntent, WriterEvidence,
+    Admission, ConversationKey, Engine, EntryPoint, EventKind, FlagStore, IngressKind,
+    JournalEntry, OVER_MATRIX, Obligation, Owner,
 };
 use serde_json::{Value, json};
 
-fn say(s: &mut FlagStore, key: &ConversationKey, dedup: &str, at: u64) -> Admission {
-    s.admit(
-        key,
-        Engine::Old,
-        EntryPoint::Telegram,
-        IngressKind::Human,
-        dedup,
-        &json!({"text": "private words"}),
-        at,
-    )
-    .unwrap()
-}
-
+/// Only what this person said and did not stop since.
 #[test]
-fn only_one_with_leave_and_at_rest_moves_and_one_move_holds_the_others() {
-    let mut s = FlagStore::memory().unwrap();
-    let [a, b, busy] = [7, 8, 9].map(|t| ConversationKey::topic(100, t));
-    assert!(s.begin_by_message(&a, 1, 100).unwrap().is_none());
-
-    let Admission::Direct { id, .. } = say(&mut s, &busy, "tg:1", 1) else {
-        panic!("the old engine takes it");
-    };
-    s.may_move(&[a.clone(), b.clone(), busy.clone()], 50)
-        .unwrap();
-    assert!(s.moves_now(&a, 49).unwrap() && !s.moves_now(&a, 50).unwrap());
-    assert!(s.begin_by_message(&a, 50, 100).unwrap().is_none(), "over");
-    assert!(
-        s.begin_by_message(&busy, 2, 100).unwrap().is_none(),
-        "not at rest"
-    );
-    s.release_direct(id).unwrap();
-
-    let h = s.begin_by_message(&a, 3, 100).unwrap().unwrap();
-    assert!(matches!(
-        say(&mut s, &a, "tg:2", 3),
-        Admission::Journaled { .. }
-    ));
-    assert!(!s.moves_now(&b, 3).unwrap());
-    assert!(
-        s.begin_by_message(&b, 4, 100).unwrap().is_none(),
-        "one at a time"
-    );
-    assert!(s.at_rest(&h.id, 4).is_ok());
-    assert_eq!(s.moves_by_message().unwrap()[0]["state"], "at_rest");
-
-    // Nobody goes on with it: the old engine takes the message, once.
-    assert!(s.claim(Engine::Old, 50, 10).unwrap().is_empty());
-    let taken = s.claim(Engine::Old, 200, 10).unwrap();
-    assert_eq!(
-        taken.iter().map(|e| e.dedup.as_str()).collect::<Vec<_>>(),
-        ["tg:2"]
-    );
-    s.ack(Engine::Old, taken[0].seq).unwrap();
-    assert!(s.claim(Engine::New, 201, 10).unwrap().is_empty());
-    let [m] = &s.moves_by_message().unwrap()[..] else {
-        panic!("one move");
-    };
-    assert_eq!(
-        (&m["state"], &m["reason"]),
-        (&json!("aborted"), &json!("lease expired"))
-    );
-    assert!(!m.to_string().contains("private"));
-
-    // One begun by hand is no move of a message; and leave is taken back whole.
-    s.may_move(std::slice::from_ref(&a), 900).unwrap();
-    s.may_move(&[], 900).unwrap();
-    assert!(!s.moves_now(&a, 300).unwrap());
-    s.begin(&a, Engine::New, 300, 10).unwrap();
-    assert!(s.moves_by_message().unwrap().is_empty());
-}
-
-/// With the old engine switched off its messages wait in the journal, and move
-/// their conversation from there: also after a move that failed, and only what
-/// this person said and did not stop since.
-#[test]
-fn what_a_person_said_to_one_that_sleeps_waits_and_moves_it() {
+fn what_a_person_said_to_one_that_nobody_serves_waits() {
     let mut s = FlagStore::memory().unwrap();
     let [a, b] = [7, 8].map(|t| ConversationKey::topic(100, t));
-    s.old_engine_off(true).unwrap();
     let mut at = 0;
     let mut put = |s: &mut FlagStore, key, entry, kind, payload: serde_json::Value| {
         at += 1;
@@ -170,20 +96,6 @@ fn what_a_person_said_to_one_that_sleeps_waits_and_moves_it() {
         (held.stopped, held.before, held.dedup.as_str()),
         (false, None, "i:11")
     );
-
-    // It waits however many moves fail, and each finds it.
-    s.may_move(std::slice::from_ref(&a), 900).unwrap();
-    let h = s.begin_by_message(&a, 20, 100).unwrap().unwrap();
-    s.abort(&h.id, "cut", 21).unwrap();
-    assert_eq!(s.held(1).unwrap()[0].seq, held.seq);
-    s.may_move(std::slice::from_ref(&a), 900).unwrap();
-    assert!(s.begin_by_message(&a, 22, 100).unwrap().is_some());
-
-    // Switched on again, what waits is the old engine's to take first.
-    s.expire(200).ok();
-    s.old_engine_off(false).unwrap();
-    s.may_move(std::slice::from_ref(&a), 900).unwrap();
-    assert!(s.begin_by_message(&a, 300, 100).unwrap().is_none());
 }
 
 /// A commission of a conversation that is on the new core opens one that
@@ -196,7 +108,6 @@ fn a_commission_of_the_new_core_opens_one_that_sleeps() {
     let [a, b, asker, stays] = [7, 8, 9, 10].map(|t| ConversationKey::topic(100, t));
     s.assign(&asker, Engine::New, 1).unwrap();
     s.register_conversation(&asker, "Integradora", 1).unwrap();
-    s.old_engine_off(true).unwrap();
     let ask =
         |s: &mut FlagStore, id: &str, from: &ConversationKey, to: &ConversationKey, author, at| {
             let o = Obligation {
@@ -211,7 +122,7 @@ fn a_commission_of_the_new_core_opens_one_that_sleeps() {
             s.register_obligation(&o, at).unwrap();
         };
     let numbered = |c: &str| json!({"kind": "session_request", "consultation": c});
-    // One that the old engine asked, before its asker moved: it has no number.
+    // One that the Gateway asked, before its asker moved: it has no number.
     let old = json!({"kind": "session_request"});
     ask(&mut s, "before", &asker, &a, old, 2);
     // One of a conversation that sleeps too, and one of another body or being.
@@ -275,7 +186,7 @@ fn a_commission_of_the_new_core_opens_one_that_sleeps() {
         "two:x",
         EventKind::FinalUnconfirmed,
         none,
-        Engine::Old,
+        Engine::Gateway,
         13,
     )
     .unwrap();
@@ -334,11 +245,9 @@ fn asleep(ids: &[&str]) -> (FlagStore, ConversationKey, ConversationKey) {
     let mut s = FlagStore::memory().unwrap();
     let [a, asker] = [7, 9].map(|t| ConversationKey::topic(100, t));
     s.assign(&asker, Engine::New, 1).unwrap();
-    s.old_engine_off(true).unwrap();
     for (n, id) in (2..).zip(ids) {
         commission(&mut s, id, n);
     }
-    s.may_move(std::slice::from_ref(&a), 900).unwrap();
     (s, a, asker)
 }
 
@@ -362,168 +271,19 @@ fn writes(s: &mut FlagStore, dedup: &str, at: u64) {
         .unwrap();
 }
 
-fn asked(cause: &Value) -> Vec<&str> {
-    let all = cause["asked"].as_array().unwrap().iter();
-    all.map(|a| a["id"].as_str().unwrap()).collect()
-}
-
-/// The steps of a move up to its flip.
-type Step = fn(&mut FlagStore, &str) -> Result<(), FlagError>;
-const STEPS: [Step; 9] = [
-    |s, id| s.renew(id, 20, 100).map(drop),
-    |s, id| s.at_rest(id, 20).map(drop),
-    |s, id| {
-        let evidence = Some(WriterEvidence::NotDeclared);
-        s.writer_yielded(id, evidence, 20).map(drop)
-    },
-    |s, id| s.exported(id, "sha256:x", 20).map(drop),
-    |s, id| s.positioned(id, 20).map(drop),
-    |s, id| s.imported(id, 20).map(drop),
-    |s, id| s.verified(id, true, 20).map(drop),
-    |s, id| s.flip(id, || 20).map(drop),
-    |s, id| s.release(id, 20).map(drop),
-];
-
-/// What began the move of one that sleeps is kept with it: what comes later is
-/// not what began it.
-#[test]
-fn a_move_keeps_what_began_it() {
-    let (mut s, a, _) = asleep(&["one", "two", "started"]);
-    let mut held = s.held(1).unwrap().pop().unwrap();
-    // Whoever begins it says which ones may.
-    held.asked.retain(|o| o.id != "started");
-    assert!(s.begin_by_held(&held, 1, 10, 100).unwrap().is_some());
-    commission(&mut s, "later", 11);
-    writes(&mut s, "w", 12);
-    let m = s.moves_by_message().unwrap().pop().unwrap();
-    let cause = &m["cause"];
-    assert_eq!(asked(cause), ["one", "two"]);
-    assert_eq!(
-        (&cause["person"], &cause["dedup"], &cause["seq"]),
-        (&json!(false), &json!("instruction:i-two"), &json!(3))
-    );
-    s.stop(&a, 13).unwrap();
-    let m = s.moves_by_message().unwrap().pop().unwrap();
-    assert_eq!((&m["reason"], &m["cause"]), (&json!("human stop"), cause));
-
-    // The person's words begin it as theirs, whatever else waits.
-    let (mut s, _, asker) = asleep(&["one"]);
-    writes(&mut s, "w", 9);
-    let held = s.held(1).unwrap().pop().unwrap();
-    let h = s.begin_by_held(&held, 1, 10, 100).unwrap().unwrap();
-    s.withdraw(&asker, None, 11).unwrap();
-    writes(&mut s, "w2", 12);
-    for step in STEPS {
-        step(&mut s, &h.id).unwrap();
-    }
-    let m = s.moves_by_message().unwrap().pop().unwrap();
-    let cause = &m["cause"];
-    assert_eq!(
-        (&cause["person"], &cause["dedup"]),
-        (&json!(true), &json!("w"))
-    );
-    assert!(!m.to_string().contains("private"));
-
-    // A message to an engine that serves is not in the journal yet.
-    let (mut s, a, _) = asleep(&[]);
-    s.old_engine_off(false).unwrap();
-    s.begin_by_message(&a, 10, 100).unwrap().unwrap();
-    assert!(s.moves_by_message().unwrap()[0]["cause"].is_null());
-}
-
-/// What was seen to wait and was taken back before the move begins, begins
-/// nothing: and the leave is there for what comes.
-#[test]
-fn what_is_withdrawn_before_the_move_begins_nothing() {
-    let (mut s, a, asker) = asleep(&["one", "two"]);
-    let held = s.held(1).unwrap().pop().unwrap();
-    s.withdraw(&asker, Some("two"), 5).unwrap();
-    let mut other = held.clone();
-    other.asked.retain(|o| o.id == "two");
-    assert!(s.begin_by_held(&other, 1, 10, 100).unwrap().is_none());
-    // The person stopped it since.
-    let order = json!({"message": {"from": {"id": 1}, "text": "/stop"}, "x_control": {"command": "/stop", "args": ""}});
-    let (door, kind) = (EntryPoint::Telegram, IngressKind::Control);
-    let (mut stopped, ..) = asleep(&["one"]);
-    stopped
-        .journal_for_owner(&a, door, kind, "stop", &order, 9)
-        .unwrap();
-    assert!(stopped.begin_by_held(&held, 1, 10, 100).unwrap().is_none());
-    // The one that is left does.
-    assert!(s.moves_now(&a, 10).unwrap());
-    assert!(s.begin_by_held(&held, 1, 10, 100).unwrap().is_some());
-    let m = s.moves_by_message().unwrap().pop().unwrap();
-    assert_eq!(asked(&m["cause"]), ["one"]);
-}
-
-/// Before the flip, the move ends with the last commission that began it,
-/// whatever came since; after it, the conversation has moved.
-#[test]
-fn a_move_ends_with_the_last_commission_that_began_it() {
-    for at in 0..STEPS.len() {
-        for stops in [false, true] {
-            let (mut s, a, asker) = asleep(&["one", "two"]);
-            let held = s.held(1).unwrap().pop().unwrap();
-            let h = s.begin_by_held(&held, 1, 10, 100).unwrap().unwrap();
-            s.withdraw(&asker, Some("one"), 11).unwrap();
-            for step in &STEPS[..at] {
-                step(&mut s, &h.id).unwrap();
-            }
-            commission(&mut s, "later", 12);
-            writes(&mut s, "w", 13);
-            if stops {
-                // The asker was stopped, which its own store does not have yet.
-                let w = WithdrawalIntent {
-                    id: "stop".into(),
-                    requester: asker,
-                    obligation: None,
-                    epoch: 14,
-                    handover: None,
-                };
-                s.intend_withdrawal(&w, 14).unwrap();
-            } else {
-                s.withdraw(&asker, Some("two"), 14).unwrap();
-            }
-            let went = STEPS[at](&mut s, &h.id);
-            let m = s.moves_by_message().unwrap().pop().unwrap();
-            assert_eq!(asked(&m["cause"]), ["one", "two"]);
-            if at == STEPS.len() - 1 {
-                went.unwrap();
-                assert_eq!(m["state"], "released");
-                assert_eq!(s.owner(&a).unwrap().engine, Some(Engine::New));
-                continue;
-            }
-            assert!(matches!(went, Err(FlagError::NoHandover(_))), "step {at}");
-            assert_eq!(
-                (&m["state"], &m["reason"]),
-                (&json!("aborted"), &json!("withdrawn")),
-                "step {at}"
-            );
-            assert_eq!(s.owner(&a).unwrap().engine, None); // it sleeps on
-            // What came since waits, and begins its own.
-            s.may_move(std::slice::from_ref(&a), 900).unwrap();
-            let held = s.held(1).unwrap().pop().unwrap();
-            assert!(held.person);
-            let next = s.begin_by_held(&held, 1, 30, 100).unwrap().unwrap();
-            assert_ne!(next.id, h.id);
-        }
-    }
-}
-
 /// What came between the look and the birth, and who owns the topic then.
-type Changed = (fn(&mut FlagStore), Option<Engine>);
+type Changed = fn(&mut FlagStore);
 
-/// A store where a topic waits with the old engine off, and the new one takes
+/// A store where a topic waits and nobody serves it, and the new core takes
 /// new ones.
 fn unopened() -> (tempfile::TempDir, FlagStore) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("flag.sqlite");
     let mut s = FlagStore::open(&path).unwrap();
-    s.old_engine_off(true).unwrap();
     s.opener_worked(1).unwrap();
     s.common_topic(Some("class:goal")).unwrap();
     let report = json!({"commit": daimon_engine_flag::acceptance::commit(), "report_sha256": "r",
-        "words": {}, "until": 900, "class": "class:goal"});
+        "until": 900, "class": "class:goal"});
     rusqlite::Connection::open(&path)
         .unwrap()
         .execute(
@@ -536,9 +296,9 @@ fn unopened() -> (tempfile::TempDir, FlagStore) {
     (dir, s)
 }
 
-/// One that the new engine could not take when its person opened it goes there
+/// One that the new core could not take when its person opened it goes there
 /// with all that waits, from the first, as if it was born there; and not once
-/// anybody had anything of it, a move of it began, the old engine is on or the
+/// anybody had anything of it, a move of it began, the Gateway is on or the
 /// new one takes none.
 #[test]
 fn what_waits_goes_whole_to_the_engine_that_takes_the_topic_late() {
@@ -564,43 +324,22 @@ fn what_waits_goes_whole_to_the_engine_that_takes_the_topic_late() {
     // Again is no second birth.
     assert!(!s.assign_held(&a, 1, "Garden", 7).unwrap());
 
-    let refused: [Changed; 5] = [
-        (|s| s.old_engine_off(false).unwrap(), Some(Engine::Old)),
-        (
-            |s| {
-                s.old_engine_off(false).unwrap();
-                assert_eq!(s.claim(Engine::Old, 4, 1).unwrap().len(), 1);
-                s.old_engine_off(true).unwrap();
-            },
-            None,
-        ),
-        (
-            |s| {
-                let a = ConversationKey::topic(100, 7);
-                s.may_move(std::slice::from_ref(&a), 900).unwrap();
-                let h = s.begin_by_message(&a, 4, 100).unwrap().unwrap();
-                s.abort(&h.id, "it failed", 5).unwrap();
-            },
-            None,
-        ),
-        // What the new engine takes changed since it was looked at.
-        (|s| s.common_topic(None).unwrap(), None),
-        (
-            |s| drop(s.class_stop("class:goal", Some("it failed"), 5).unwrap()),
-            None,
-        ),
+    let refused: [Changed; 2] = [
+        // What the new core takes changed since it was looked at.
+        |s| s.common_topic(None).unwrap(),
+        |s| drop(s.class_stop("class:goal", Some("it failed"), 5).unwrap()),
     ];
-    for (n, (before, owner)) in refused.into_iter().enumerate() {
+    for (n, before) in refused.into_iter().enumerate() {
         let (_dir, mut s) = unopened();
         before(&mut s);
         assert!(!s.assign_held(&a, 1, "Garden", 6).unwrap(), "{n}");
-        assert_eq!(s.owner(&a).unwrap().engine, owner, "{n}");
+        assert_eq!(s.owner(&a).unwrap().engine, None, "{n}");
         assert!(s.waiting().unwrap().is_empty(), "{n}");
     }
 }
 
 /// The person stops it after somebody saw that it waits and before it is given
-/// to the new engine: it is not, whatever they write, until their `/resume`.
+/// to the new core: it is not, whatever they write, until their `/resume`.
 #[test]
 fn a_stop_between_the_look_and_the_late_birth_holds_until_resume() {
     let a = ConversationKey::topic(100, 7);
@@ -611,8 +350,9 @@ fn a_stop_between_the_look_and_the_late_birth_holds_until_resume() {
     assert!(seen.person && !seen.stopped);
     let stop = json!({"x_control": {"command": "/stop", "args": ""},
         "message": {"from": {"id": 1}, "text": "/stop"}});
-    let (_, admission) = s
-        .stop_admit(&a, Engine::Old, EntryPoint::Telegram, "stop", &stop, 4)
+    let (telegram, control) = (EntryPoint::Telegram, IngressKind::Control);
+    let admission = s
+        .admit(&a, Engine::Gateway, telegram, control, "stop", &stop, 4)
         .unwrap();
     assert!(matches!(admission, Admission::Journaled { .. }));
     let refused = |s: &mut FlagStore, at| {
@@ -646,13 +386,12 @@ fn a_stop_between_the_look_and_the_late_birth_holds_until_resume() {
     assert_eq!(dedups, ["one", "two", "stop", "while stopped", "resume"]);
 }
 
-/// What a person wrote to a topic of the new engine waits for whoever opens its
+/// What a person wrote to a topic of the new core waits for whoever opens its
 /// entry, and no more once an entry takes it or while they stopped it.
 #[test]
 fn what_a_person_said_to_one_of_the_new_engine_with_no_entry_is_known() {
     let mut s = FlagStore::memory().unwrap();
     let [a, b, sleeps] = [7, 8, 9].map(|t| ConversationKey::topic(100, t));
-    s.old_engine_off(true).unwrap();
     for key in [&a, &b] {
         s.assign(key, Engine::New, 1).unwrap();
     }
@@ -698,4 +437,158 @@ fn what_a_person_said_to_one_of_the_new_engine_with_no_entry_is_known() {
         s.ack(Engine::New, one.seq).unwrap();
     }
     assert!(waits(&s).is_empty(), "an entry took them");
+}
+
+const OLD: u64 = 100;
+const TOLD: u64 = OLD + 50;
+const MONTH: u64 = 30 * 24 * 60 * 60 * 1_000;
+
+fn nobodys() -> (FlagStore, ConversationKey) {
+    (FlagStore::memory().unwrap(), ConversationKey::topic(100, 7))
+}
+
+#[test]
+fn what_a_person_was_told_nobody_answers_is_kept_and_no_engine_takes_it() {
+    let telegram = EntryPoint::Telegram;
+    let (human, control) = (IngressKind::Human, IngressKind::Control);
+    let said = |from: i64, text: &str| json!({"message": {"from": {"id": from}, "text": text}});
+    let stop = json!({"message": {"from": {"id": 1}, "text": "/stop"}, "x_control": {"command": "/stop", "args": ""}});
+    let beat = json!({"text": "beat"});
+    let write = |s: &mut FlagStore, key: &ConversationKey, id: &str, kind, payload: &Value| {
+        let Admission::Journaled { seq, .. } = s
+            .journal_for_owner(key, telegram, kind, id, payload, OLD)
+            .unwrap()
+        else {
+            panic!("{id} is not journaled");
+        };
+        seq
+    };
+    let ids = |all: Vec<JournalEntry>| all.into_iter().map(|e| e.dedup).collect::<Vec<_>>();
+
+    // How many of these it closes.
+    let close = |s: &mut FlagStore, key: &ConversationKey, seqs: &[u64], now| {
+        let closed = |seq: &&u64| s.close_told(key, 1, **seq, "telegram", now).unwrap();
+        seqs.iter().filter(closed).count()
+    };
+
+    // The ones that they were told of, and no other.
+    let (mut s, garden) = nobodys();
+    let one = write(&mut s, &garden, "one", human, &said(1, "hi"));
+    let order = write(&mut s, &garden, "stop", control, &stop);
+    write(&mut s, &garden, "later", human, &said(1, "and this"));
+    let both = [one, order];
+    assert_eq!(close(&mut s, &garden, &both, TOLD), 2);
+    assert_eq!(close(&mut s, &garden, &both, TOLD), 0);
+    assert_eq!(ids(s.untold(&garden, 1).unwrap()), ["later"]);
+    assert_eq!(ids(s.journal(&garden).unwrap()), ["later"]);
+
+    // Sent again it is the same one, and it runs nowhere.
+    let (gateway, hi) = (Engine::Gateway, said(1, "hi"));
+    let again = s
+        .admit(&garden, gateway, telegram, human, "one", &hi, 200)
+        .unwrap();
+    assert!(
+        matches!(again, Admission::Journaled { seq, duplicate: true, .. } if seq == one),
+        "{again:?}"
+    );
+    assert_eq!(s.admitted("one").unwrap().unwrap().seq, one);
+    assert_eq!(ids(s.written_to(&garden, 9).unwrap()), ["later", "one"]);
+    assert!(s.claim(Engine::New, 200, 9).unwrap().is_empty());
+
+    // It is forgotten a month after they were told, as what `compact` takes, and
+    // then the same one would come in as new.
+    let (mut s, garden) = nobodys();
+    let one = write(&mut s, &garden, "one", human, &said(1, "hi"));
+    assert_eq!(close(&mut s, &garden, &[one], TOLD), 1);
+    // Until then it is not one that was never used.
+    assert!(s.assign(&garden, Engine::New, 200).is_err());
+    for (now, kept) in [(TOLD + MONTH, true), (TOLD + MONTH + 1, false)] {
+        assert_eq!(close(&mut s, &garden, &[0], now), 0);
+        assert_eq!(s.admitted("one").unwrap().is_some(), kept, "{now}");
+    }
+    let one = write(&mut s, &garden, "one", human, &said(1, "hi"));
+    assert_eq!(close(&mut s, &garden, &[one], TOLD), 1);
+    assert_eq!(s.compact(TOLD + 11, 10).unwrap(), 1);
+    assert!(s.admitted("one").unwrap().is_none());
+
+    // Nothing of one that the new core has is closed.
+    let (mut s, garden) = nobodys();
+    s.assign(&garden, Engine::New, 1).unwrap();
+    let three = write(&mut s, &garden, "three", human, &said(1, "more"));
+    assert_eq!(close(&mut s, &garden, &[three], TOLD), 0);
+
+    // A command, a pressed button and a sticker are theirs too. Another's words,
+    // what the machine brings and the topic's name are not theirs to close, and
+    // wait where they were, also before it.
+    let (mut s, garden) = nobodys();
+    let from = json!({"id": 1});
+    let press = json!({"callback_query": {"from": from}, "message": null});
+    let sticker = json!({"message": {"from": from, "sticker": {"emoji": "x"}}});
+    let name = json!({"message": {"from": from, "forum_topic_edited": {"name": "Garden"}}});
+    let mut all = Vec::new();
+    for (id, kind, payload) in [
+        ("name", control, &name),
+        ("beat", IngressKind::Return, &beat),
+        ("other", human, &said(2, "me too")),
+        ("one", human, &said(1, "hi")),
+        ("resume", control, &said(1, "/resume")),
+        ("press", control, &press),
+        ("sticker", human, &sticker),
+    ] {
+        all.push(write(&mut s, &garden, id, kind, payload));
+    }
+    let theirs = ids(s.untold(&garden, 1).unwrap());
+    assert_eq!(theirs, ["one", "resume", "press", "sticker"]);
+    assert_eq!(close(&mut s, &garden, &all, TOLD), 4);
+    assert_eq!(ids(s.journal(&garden).unwrap()), ["name", "beat", "other"]);
+}
+
+#[test]
+fn one_without_a_record_is_nobodys_and_nobody_is_given_anything_of_it() {
+    let (mut s, key) = nobodys();
+    assert_eq!(s.owner(&key).unwrap(), Owner::NOBODY);
+    let owner = serde_json::to_value(s.owner(&key).unwrap()).unwrap();
+    assert_eq!(owner["engine"], json!(null));
+    let (telegram, human) = (EntryPoint::Telegram, IngressKind::Human);
+    for (n, engine) in (0..).zip([Engine::Gateway, Engine::New]) {
+        assert!(s.try_direct(&key, engine, 1).unwrap().is_none());
+        assert!(s.bridge_reserve(&key, engine, 0, 1).unwrap().is_none());
+        for (kind, dedup) in [(human, "said"), (IngressKind::Control, "stop")] {
+            let (dedup, what) = (format!("{dedup}:{n}"), json!({"text": "words"}));
+            let admission = s
+                .admit(&key, engine, telegram, kind, &dedup, &what, 1)
+                .unwrap();
+            assert!(matches!(
+                admission,
+                Admission::Journaled { owner: None, .. }
+            ));
+        }
+        assert!(s.claim(engine, 2, 10).unwrap().is_empty());
+        let of_it = s.claim_conversation(engine, &key, 2, 10).unwrap();
+        assert!(of_it.is_empty(), "{engine}");
+    }
+    assert_eq!(s.journal(&key).unwrap().len(), 4);
+}
+
+/// As the store of an earlier release has them.
+#[test]
+fn a_record_of_an_earlier_release_says_whose_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("flag.sqlite");
+    let s = FlagStore::open(&path).unwrap();
+    let [old, new] = [7, 8].map(|t| ConversationKey::topic(100, t));
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "INSERT INTO owners(conversation, engine, revision, position, changed_at)
+             VALUES(?1, 'old', 2, 0, 1), (?2, 'new', 1, 0, 1)",
+            [old.as_str(), new.as_str()],
+        )
+        .unwrap();
+    let said = [&old, &new].map(|k| s.owner(k).unwrap());
+    assert_eq!(
+        said.map(|o| (o.engine, o.revision)),
+        [(Some(Engine::Gateway), 2), (Some(Engine::New), 1)]
+    );
+    assert_eq!(s.owners().unwrap().len(), 2);
 }

@@ -201,7 +201,7 @@ impl Core {
 
     /// Whether a conversation may ask this: its own side for a project, one it
     /// reaches (whom a project's conversation reaches is its parent's to
-    /// say), or one of the other engine.
+    /// say), or one of the Gateway.
     pub(super) fn reaches(&self, conv: &Conversation, ask: &Ask) -> bool {
         if ask.to == conv.id {
             return ask.project.is_some();

@@ -734,28 +734,6 @@ fn late_text_waits_while_the_conversation_is_stopped() {
 }
 
 #[test]
-fn a_handover_does_not_let_a_stopped_late_text_out() {
-    let mut s = Sim::new();
-    let sid = s.conversation("c1", "alpha");
-    s.say("c1", "work");
-    let turn = s.serve(&sid, "started");
-    let t = s.t();
-    s.core.stop(t, &c("c1"), &human()).unwrap();
-    late(&mut s, &sid, "l1", Some(&turn), "the report");
-    let t = s.t();
-    s.core.hold_for_handover(t, &c("c1"), "out").unwrap();
-    assert!(!texts(&s).contains(&"the report".to_string()));
-    publish(&mut s);
-    // It would be lost on the other engine: the handover waits for it.
-    assert!(s.core.rest(&c("c1")).unwrap().delivering);
-    let t = s.t();
-    s.core.resume(t, &c("c1")).unwrap();
-    assert_eq!(texts(&s).last().unwrap(), "the report");
-    publish(&mut s);
-    assert!(!s.core.rest(&c("c1")).unwrap().delivering);
-}
-
-#[test]
 fn a_stop_holds_a_late_text_the_surface_already_read() {
     let mut s = Sim::new();
     let sid = s.conversation("c1", "alpha");

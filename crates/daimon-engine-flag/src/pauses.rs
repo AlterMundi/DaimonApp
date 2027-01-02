@@ -107,7 +107,7 @@ pub enum PauseState {
     Lifted,
 }
 
-/// What is known of one conversation of the new engine in a pause.
+/// What is known of one conversation of the core in a pause.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PauseAnswer {
     /// The conversation.
@@ -233,7 +233,7 @@ impl FlagStore {
         Ok(())
     }
 
-    /// Every conversation of the new engine, and what is known of it in this
+    /// Every conversation of the core, and what is known of it in this
     /// pause.
     pub fn pause_answers(&self, pause: &str) -> Result<Vec<PauseAnswer>, FlagError> {
         let mut said = self.conn.prepare(

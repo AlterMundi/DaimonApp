@@ -28,6 +28,7 @@
 //! | `wait_files=PATH\|PATH` | wait for all those files (`goal_wait`) |
 //! | `script=FILE` | the directives (and text) in FILE, read when the input comes |
 //! | `hand_over` | with `consult`: no question of its own, the message as it came |
+//! | `until=FILE` | answer once FILE exists |
 //! | `consulted_script=FILE` | the consulted side follows the script FILE |
 //! | `topic_goal=TO/CHANGE` / `topic_goal=TO/set:OBJECTIVE` | change another conversation's goal (`pause`, `resume`, `clear`), or read it (`show`); `N?CHANGE` only at revision N |
 //! | `acts` | steered into a running turn, the input's own directives call their tools in it (without it a steered input only joins the answer) |
@@ -96,6 +97,7 @@ struct Directives {
     reply: Option<String>,
     declare: Option<String>,
     slow_ms: Option<u64>,
+    until: Option<String>,
     hold: bool,
     parts: u32,
     private: Option<String>,
@@ -196,6 +198,7 @@ fn parse(text: &str) -> Directives {
                 "reply" => d.reply = Some(value),
                 "declare" => d.declare = Some(value),
                 "slow" => d.slow_ms = value.parse().ok(),
+                "until" => d.until = Some(value),
                 "hold" => d.hold = true,
                 "parts" => d.parts = value.parse().unwrap_or(1),
                 "private" => d.private = Some(value),
@@ -650,6 +653,10 @@ impl Fixture {
             self.timers = later;
             for (_, timer) in due {
                 match timer {
+                    Timer::Complete(turn) if self.awaits(&turn) => self.timers.push((
+                        Instant::now() + Duration::from_millis(100),
+                        Timer::Complete(turn),
+                    )),
                     Timer::Complete(turn) => self.complete(&turn),
                     Timer::Text(turn, number) => self.text(&turn, number),
                     Timer::Hook(revision) => self.hook(revision),
@@ -783,16 +790,7 @@ impl Fixture {
                     version: self.version.clone(),
                     identity: self.identity_check(),
                     quota: None,
-                    // Contract 1.3: a probe is read-only.
-                    writer_yielded: None,
                 },
-            }),
-            // The fixture's external writer is simulated by directives;
-            // between them it is detached.
-            Request::YieldWriter { handover } => Self::emit(&AdapterEvent::WriterYielded {
-                evidence: (handover.is_some() && self.profile.caps.external_writer)
-                    .then(|| "fixture: no external writer attached".to_string()),
-                handover,
             }),
             Request::Continuation {
                 request: _,
@@ -1301,6 +1299,14 @@ impl Fixture {
                 Timer::Complete(turn.clone()),
             ));
         }
+    }
+
+    /// Whether the turn still waits for its file (`until`).
+    fn awaits(&self, turn: &TurnId) -> bool {
+        self.current.as_ref().is_some_and(|c| {
+            let file = c.directives.until.as_ref();
+            &c.turn == turn && file.is_some_and(|f| !std::path::Path::new(f).exists())
+        })
     }
 
     /// Completes one of the messages of `texts`, and sets when the next one, or

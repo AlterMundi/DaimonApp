@@ -1,4 +1,4 @@
-//! Answers in DaimonApp, through the old Gateway (#1785).
+//! Answers in DaimonApp, through the Gateway (#1785).
 //!
 //! The Gateway is the app's backend: this entry cannot publish there. An
 //! original that came from the app (a web or voice submission, or the

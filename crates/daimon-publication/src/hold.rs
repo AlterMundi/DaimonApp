@@ -19,7 +19,7 @@
 //! nothing of the hold (`SabioAstra`'s review of #1862: 147b6866 committed a
 //! fresh part on a `closed` journal), is refused too and adds no row. The
 //! table and the trigger exist only in a standalone journal (a new-core
-//! entry's, [`crate::init_standalone`]); the old engine's store, whose
+//! entry's, [`crate::init_standalone`]); the Gateway's store, whose
 //! continuity exporter of earlier releases refuses an unknown table, never
 //! gets them.
 

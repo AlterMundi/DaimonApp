@@ -1,5 +1,5 @@
 //! Signed conversation publications to the tribe, from this conversation
-//! (#1829): what `[interaction.matrix_publication]` gives the old engine's
+//! (#1829): what `[interaction.matrix_publication]` gives the Gateway's
 //! integrating conversation, with the same code (`daimon-publication`).
 //!
 //! The Matrix body's native journal publishes an exchange by asking its
@@ -25,18 +25,15 @@
 //!   shared journal with a `sessions` row naming this conversation. Its
 //!   binding is the paired human, the conversation and its current core
 //!   session: a retained publication answers to the same session only, as
-//!   the old engine's answers to the same native binding.
+//!   the Gateway's answers to the same native binding.
 //! - **Paused admission, decided with the commit.** A new publication is
-//!   refused while the human's Stop holds the conversation or a handover
-//!   holds it, as the old engine refuses one while a Stop fences it or a
-//!   maintenance writer holds it. It is decided in the same step as the
+//!   refused while the human's Stop holds the conversation. It is decided in the same step as the
 //!   commit, never from an earlier read (review of #1853): the entry takes
 //!   the conversation's direct admission in the flag store first (refused
 //!   while an earlier item, such as a Stop admitted while the entry was
-//!   down, waits in its journal, or a handover is in progress; held, it
-//!   keeps a handover from reaching rest), and then reads the core's Stop,
-//!   holds and current session and commits on the host's own thread, where
-//!   no Stop, hold or renewal can come between. Before the ingress applied
+//!   down, waits in its journal), and then reads the core's Stop
+//!   and current session and commits on the host's own thread, where
+//!   no Stop or renewal can come between. Before the ingress applied
 //!   every Stop the journal held at start (the start gate), nothing new is
 //!   committed. A repeat of a committed one, a receipt, a confirmation and
 //!   the list are served throughout.
@@ -44,8 +41,7 @@
 //!   <config.json> status | acquire|drain|close|release CUTOVER_ID` places,
 //!   switches or lifts the journal's own attributed hold
 //!   (`daimon_publication::hold`) in `publications.sqlite`, with the entry
-//!   running or not. Unlike a handover's flag lease it survives expiry and
-//!   restarts and leaves the conversation where it is and its inputs
+//!   running or not. It survives restarts and leaves the conversation where it is and its inputs
 //!   flowing: `closed` refuses every new part, `drain` admits only a
 //!   completion of a pinned group's missing part, and repeats, receipts,
 //!   confirmations and the list are served throughout. Only the cutover id
@@ -65,7 +61,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use daimon_core::Core;
-use daimon_core::engine::{DORMANT_HOLD, HANDOVER_HOLD};
 use daimon_core::host::HostHandle;
 use daimon_core::ids::ConversationId;
 use daimon_publication::{Command, Owner, PublicationConfig};
@@ -387,12 +382,6 @@ fn state_of(core: &Core, id: &ConversationId) -> State {
         .and_then(|c| c.session.map(|s| s.0));
     let paused = if core.stopped(id) {
         Some("the human stopped it".to_string())
-    } else if core
-        .holds_of(id)
-        .iter()
-        .any(|h| h.owner == HANDOVER_HOLD || h.owner == DORMANT_HOLD)
-    {
-        Some("a handover holds it".to_string())
     } else {
         None
     };
@@ -429,7 +418,7 @@ impl Socket {
                 call(&self.handle, move |core, _| state_of(core, &state_id)).ok_or_else(gone)?;
             return p.answer(command, &now).map_err(|e| e.to_string());
         }
-        // Held through the commit: no handover reaches rest, and nothing the
+        // Held through the commit: nothing the
         // journal holds (a Stop admitted while the entry was down) is passed.
         let admission = if self.gate.is_open() {
             door::admission(&self.config, &self.flag)
@@ -443,7 +432,7 @@ impl Socket {
         #[cfg(test)]
         tests::between();
         let (p, selected) = (self.publisher.clone(), command.to_owned());
-        // The core's Stop, holds and session, and the commit, in one step on
+        // The core's Stop and session, and the commit, in one step on
         // the host's thread.
         let result = call(&self.handle, move |core, _| {
             let (session, paused) = state_of(core, &id);

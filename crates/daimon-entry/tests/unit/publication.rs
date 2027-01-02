@@ -79,7 +79,7 @@ fn a_part_is_committed_signed_repeated_confirmed_and_listed() {
 }
 
 #[test]
-fn a_stop_or_a_handover_pauses_new_publications_not_repeats() {
+fn a_stop_pauses_new_publications_not_repeats() {
     let dir = ok(tempfile::tempdir());
     let p = publisher(dir.path());
     let raw = request(0, "Before the Stop");
@@ -313,7 +313,7 @@ fn a_stop_pending_at_start_comes_first() {
     let admitted = s.flag.with(|f| {
         f.admit(
             &ConversationKey::new(KEY),
-            Engine::Old,
+            Engine::Gateway,
             EntryPoint::Telegram,
             IngressKind::Control,
             "tg:9",
@@ -335,39 +335,6 @@ fn a_stop_pending_at_start_comes_first() {
         before,
         "a repeat is served"
     );
-}
-
-/// A handover begun in the flag store before the core holds the
-/// conversation, and the core's handover hold placed between the read and
-/// the write: neither lets a fresh publication through.
-#[test]
-fn a_handover_between_the_read_and_the_write_is_never_passed() {
-    let dir = ok(tempfile::tempdir());
-    let s = socket(dir.path());
-    let handle = s.handle.clone();
-    meanwhile(move || {
-        let id = daimon_core::ids::ConversationId::new(KEY);
-        ok(ok(call(&handle, move |core, now| {
-            core.hold_for_handover(now, &id, "moving")
-        })
-        .ok_or("host")));
-    });
-    let e = paused(s.run(&format!("commit {}", request(0, "During the hold"))));
-    assert!(e.contains("handover"), "{e}");
-    let other = ok(tempfile::tempdir());
-    let s = socket(other.path());
-    let begun = s.flag.with(|f| {
-        f.begin(
-            &ConversationKey::new(KEY),
-            Engine::Old,
-            crate::now(),
-            60_000,
-        )
-    });
-    assert!(matches!(begun, Some(Ok(_))), "{begun:?}");
-    let e = paused(s.run(&format!("commit {}", request(0, "While it is begun"))));
-    assert!(e.contains("earlier items"), "{e}");
-    assert_eq!(listed(&s), 0);
 }
 
 /// A session renewal between the read and the write: the commit is bound
@@ -414,27 +381,16 @@ fn a_renewal_between_the_read_and_the_write_binds_the_new_session() {
 
 // ---- review of plan r3 (#1829 rollback): a durable publication hold -----
 
-/// `SabioAstra`'s reproduction, then the fix: a handover lease toward the
-/// old engine expires while the conversation stays on the new one, and the
-/// flag admission reopens by itself. With the durable publication hold in
-/// place, fresh admission stays closed through that expiry and a restart of
-/// the journal, while a repeat and a receipt are served; only the hold's own
-/// cutover id lifts it.
+/// With the durable publication hold in place, fresh admission stays closed
+/// through a restart of the journal, while a repeat and a receipt are
+/// served; only the hold's own cutover id lifts it.
 #[test]
-fn a_publication_hold_keeps_admission_closed_after_the_lease_expires() {
+fn a_publication_hold_keeps_admission_closed() {
     let dir = ok(tempfile::tempdir());
     let mut s = socket(dir.path());
-    let key = ConversationKey::new(KEY);
-    let expired_handover = |s: &Socket| {
-        let begun = s
-            .flag
-            .with(|f| f.begin(&key, Engine::Old, crate::now() - 1_000, 100));
-        assert!(matches!(begun, Some(Ok(_))), "{begun:?}");
-    };
     let before = ok(s.run(&format!("commit {}", request(0, "Before the rollback"))));
-    // Without a hold: the lease lapses and a fresh part commits.
-    expired_handover(&s);
-    ok(s.run(&format!("commit {}", request(0, "After the lease lapsed"))));
+    // Without a hold a fresh part commits.
+    ok(s.run(&format!("commit {}", request(0, "Without a hold"))));
     assert_eq!(listed(&s), 2);
     // The operator's command, as the CLI runs it, on the entry's journal.
     let mut config = entry_config(dir.path());
@@ -460,8 +416,7 @@ fn a_publication_hold_keeps_admission_closed_after_the_lease_expires() {
             .as_str()
             .is_some_and(|a| a.starts_with("operator:uid:"))
     );
-    expired_handover(&s);
-    let e = paused(s.run(&format!("commit {}", request(0, "Once it lapsed again"))));
+    let e = paused(s.run(&format!("commit {}", request(0, "Once it is held"))));
     assert!(e.contains("publication hold cutover-1829:rb"), "{e}");
     // A restart: the journal is reopened; the hold is still there.
     s.publisher = Arc::new(publisher(dir.path()));

@@ -1,6 +1,6 @@
 //! The shared publication on a bare journal (no engine): the Matrix
 //! verifier's fixture, commit before signature, repetition, conflicts, the
-//! admission fence, confirmation and bounded retirement. The old engine's
+//! admission fence, confirmation and bounded retirement. The Gateway's
 //! store tests (`src/store/matrix/publication.rs`) run the same code through
 //! its sessions; the entry's journey runs it through its owner socket.
 
@@ -510,7 +510,7 @@ fn a_writer_that_ignores_the_hold_cannot_insert_while_it_is_held() {
     assert_eq!(x.rows(), 3);
 }
 
-/// The old engine's store gets neither the hold table nor its guard: an
+/// The Gateway's store gets neither the hold table nor its guard: an
 /// earlier release's continuity exporter refuses a table it does not know
 /// (review of #1862). Only a standalone journal has them.
 #[test]

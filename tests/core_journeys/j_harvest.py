@@ -21,7 +21,6 @@ H4. the first sleep comes three days after the last word: the conversation is
 H5. the model answers with something that the memory has already, beside
     something new: the new one is written, and the other is held, named in the
     report of the next sleep, and never written a second time.
-A conversation that moved with its history is in j_harvest_move.py.
 
 usage: j_harvest.py <daimon-test-entry> <daimon-reference-adapter> <daimon-memory-kit checkout>
 (daimon-entry and daimon-engine-flag are taken from beside the first)
@@ -48,7 +47,7 @@ class Sleep(DmkSleep, Rig):
     def __enter__(self):
         super().__enter__()
         gateway = self.root / 'gateway.sqlite'
-        with sqlite3.connect(gateway) as db:  # the old engine's store: no message there
+        with sqlite3.connect(gateway) as db:  # the Gateway's store: no message there
             db.executescript('CREATE TABLE incoming_updates(update_id INTEGER, updated_at TEXT, status TEXT, payload_json TEXT);'
                              'CREATE TABLE original_ingress_order(channel TEXT, event_id TEXT, captured_at TEXT);'
                              'CREATE TABLE turns(status TEXT, from_user_id INTEGER);')

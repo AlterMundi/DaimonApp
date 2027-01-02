@@ -7,11 +7,9 @@ use daimon_attention::{Config, Offer};
 use daimon_core::host::HostHandle;
 
 /// Runs the module's tick until the host is gone. With an engine flag, a
-/// tick writes only to the conversations this engine holds a direct
-/// admission for (it owns them, no handover is in progress, nothing waits
-/// in the journal), released after the tick: a handover never reaches rest
-/// while a tick may still write, and a heartbeat is never written into a
-/// copy that was already exported.
+/// tick writes only to the conversations this core holds a direct
+/// admission for (it owns them, nothing waits in the journal), released after
+/// the tick.
 pub fn run(
     handle: &HostHandle,
     config: &Config,

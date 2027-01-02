@@ -17,7 +17,7 @@ path = "src/main.rs"
 [dependencies]
 # The documents of the client contract, without its HTTP client.
 daimon-client = { path = "../daimon-client", default-features = false }
-# All three are already in the lock file through the old engine and the core.
+# All three are already in the lock file through the Gateway and the core.
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"

@@ -1,29 +1,16 @@
 //! # daimon-engine-flag
 //!
-//! The engine flag of core-spec §5 M4: one record per conversation names the
-//! engine that owns it (the old engine or the new core) and its revision.
-//! Every entry point of either engine resolves the owner here. A conversation
-//! without a record belongs to the old engine at revision 0, so nothing
-//! changes until it is moved; where the old engine is switched off
-//! ([`FlagStore::old_engine_off`]) it belongs to nobody: it sleeps.
+//! What the Gateway and the entries of the conversations share (core-spec
+//! §5 M4): one record per conversation names who serves it, an entry of the
+//! new core or the Gateway. Every entry point resolves the owner here. A
+//! conversation without a record is nobody's: what comes for it waits.
 //!
-//! It also holds the two other pieces of R2/R3 (§5.1, review B1):
+//! Its journal takes every ingress item (a human original, a return, a
+//! control) that arrives where its conversation is not served: the entry that
+//! serves it *claims* it (its cursor moves in the same transaction) and accepts
+//! it idempotently under the dedup key [`JournalEntry::dedup_key`].
 //!
-//! - **One durable ingress journal.** While a conversation is handed over,
-//!   or while its owner is an engine that reads it from here, every ingress
-//!   item (a human original, a return, a control) is appended to the journal
-//!   instead of being given to an engine. An engine takes journal items only
-//!   when it owns the conversation and no handover is in progress, by
-//!   *claiming* them (its cursor moves in the same transaction), then accepts
-//!   them idempotently under the dedup key [`JournalEntry::dedup_key`].
-//! - **The handover.** Hold, rest, external-writer evidence, export, journal
-//!   position, import, verify, then owner and revision changed by **one
-//!   conditional write** that succeeds only if owner, revision and journal
-//!   position are still the expected ones. A human stop before that write
-//!   aborts the handover and leaves the conversation where it was; a crash at
-//!   any point leaves exactly one owner, the one the record names.
-//!
-//! The crate depends on neither engine: both depend on it.
+//! The crate depends on neither of them: both depend on it.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -35,7 +22,6 @@ mod bot;
 mod commands;
 mod gateway;
 mod given;
-mod handover;
 pub mod heard;
 mod holds;
 pub mod installed;
@@ -67,7 +53,6 @@ pub use gateway::{
     kept_files, let_go_gateway_file, read_gateway_file, read_kept_file, stage_gateway_file,
 };
 pub use given::{Gave, Given, Giving, Known, Way, identity};
-pub use handover::{Handover, Step, StopOutcome, WriterEvidence};
 pub use holds::{HoldRow, HoldSaid};
 pub use intent::WithdrawalIntent;
 pub use journal::{
@@ -75,12 +60,12 @@ pub use journal::{
 };
 pub use obligation::{
     Asked, EffectAdmission, OPENER, OVER_MATRIX, Obligation, ObligationEvent, OnHeard, Request,
-    SWEPT, TakenConsultation, request_content,
+    TakenConsultation, request_content,
 };
 pub use outbox::{OutItem, OutState};
 pub use pauses::{Pause, PauseAnswer, PauseAsk, PauseCame, PauseState, writer_lock};
 // The shared contract: `EventKind` is its `Disposition`, `declaration` its
-// reader, `disposition` its rule (the old engine computes the rule's four
+// reader, `disposition` its rule (the Gateway computes the rule's four
 // inputs from its records), `declared_disposition` the rule applied to a
 // declaration.
 pub use result::{
@@ -97,8 +82,9 @@ pub use typed::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Engine {
-    /// The current Gateway engine.
-    Old,
+    /// The Gateway, and its store: who takes what comes. In the stores it is `old`.
+    #[serde(rename = "old")]
+    Gateway,
     /// The new core (daimon-core).
     New,
 }
@@ -109,12 +95,12 @@ impl Engine {
         ["old", "new"][self as usize]
     }
 
-    /// The other engine.
+    /// The Gateway.
     #[must_use]
     pub fn other(self) -> Engine {
         match self {
-            Engine::Old => Engine::New,
-            Engine::New => Engine::Old,
+            Engine::Gateway => Engine::New,
+            Engine::New => Engine::Gateway,
         }
     }
 
@@ -136,7 +122,7 @@ impl fmt::Display for Engine {
     }
 }
 
-/// A conversation as both engines name it: the old engine's topic key
+/// A conversation as the Gateway and the entry name it: the Gateway's topic key
 /// (`CHAT:THREAD`) is the new core's conversation id after a move, so one
 /// key resolves on every entry point.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -149,7 +135,7 @@ impl ConversationKey {
         Self(value.into())
     }
 
-    /// The key of an old-engine topic.
+    /// The key of a topic of the Gateway.
     pub fn topic(chat: i64, thread: i64) -> Self {
         Self(format!("{chat}:{thread}"))
     }
@@ -166,13 +152,13 @@ impl fmt::Display for ConversationKey {
     }
 }
 
-/// What waits for a conversation of the new engine
+/// What waits for a conversation of the core
 /// ([`FlagStore::waiting`]): counts, never what it says.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Waiting {
     /// The conversation.
     pub conversation: ConversationKey,
-    /// The new engine owns it since it was created: it never moved.
+    /// The new core owns it since it was created: it never moved.
     pub born_here: bool,
     /// Journal items its entry has not applied.
     pub items: u64,
@@ -185,8 +171,7 @@ pub struct Waiting {
 /// Who owns a conversation now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Owner {
-    /// The owning engine. `None`: nobody's. It has no record and the old
-    /// engine is switched off here, so it sleeps until it is moved.
+    /// The owning engine. `None`: nobody's. It has no record.
     pub engine: Option<Engine>,
     /// Incremented by every committed flip.
     pub revision: u64,
@@ -196,25 +181,18 @@ pub struct Owner {
 }
 
 impl Owner {
-    /// The owner of a conversation that was never moved, where the old engine
-    /// runs.
-    pub const DEFAULT: Owner = Owner {
-        engine: Some(Engine::Old),
+    /// Nobody's: it has no record.
+    pub const NOBODY: Owner = Owner {
+        engine: None,
         revision: 0,
         position: 0,
     };
 
-    /// The same where the old engine is switched off: nobody.
-    pub const NOBODY: Owner = Owner {
-        engine: None,
-        ..Self::DEFAULT
-    };
-
-    /// The engine whose store holds the conversation: the old one's also while
-    /// it sleeps. Never who runs it: that is [`Owner::engine`].
+    /// Whose work in the ledger the conversation is: its entry's, or the
+    /// Gateway's for every other. Never who runs it: that is [`Owner::engine`].
     #[must_use]
     pub fn kept_by(&self) -> Engine {
-        self.engine.unwrap_or(Engine::Old)
+        self.engine.unwrap_or(Engine::Gateway)
     }
 }
 
@@ -233,38 +211,13 @@ pub enum FlagError {
     /// A stored value is not one this version writes.
     #[error("corrupt flag store: {0}")]
     Corrupt(String),
-    /// A handover is already in progress for the conversation.
-    #[error("conversation {0} already has a handover in progress")]
-    HandoverInProgress(ConversationKey),
-    /// The conversation is already owned by the requested engine.
-    #[error("conversation {0} is already owned by {1}")]
-    AlreadyOwned(ConversationKey, Engine),
-    /// No such handover (finished, aborted by a stop, or expired).
-    #[error("handover {0} is not in progress")]
-    NoHandover(String),
-    /// A handover step was taken out of order.
-    #[error("handover {id}: step {wanted:?} needs {needs:?}, but it is at {at:?}")]
-    OutOfOrder {
-        /// The handover.
-        id: String,
-        /// The step asked for.
-        wanted: Step,
-        /// The step it needs first.
-        needs: Step,
-        /// Where the handover is.
-        at: Step,
-    },
-    /// Its acceptance report does not speak for the conversation any more, or
-    /// a word of it served another move: the owner did not change.
-    #[error("{0} does not go to the new core: {1}")]
+    /// Its acceptance report does not speak for it: nothing was written.
+    #[error("{0} is not the new core's: {1}")]
     Unaccepted(String, String),
-    /// The conditional write found owner, revision or position changed.
-    #[error("conversation {0}: owner, revision or journal position changed; nothing was written")]
+    /// Something of the conversation is recorded already, or it is not the
+    /// asker's.
+    #[error("conversation {0}: it has another owner or a record; nothing was written")]
     Conflict(ConversationKey),
-    /// The external writer gave no evidence that it yielded: the
-    /// conversation stays on its engine.
-    #[error("conversation {0}: no evidence that the external writer yielded")]
-    WriterNotYielded(ConversationKey),
     /// An obligation or event id already names other content.
     #[error("obligation {0}: another content under the same id")]
     ObligationConflict(String),
@@ -275,23 +228,6 @@ pub enum FlagError {
     /// A file of a Gateway delivery could not be staged or read whole.
     #[error("gateway file: {0}")]
     File(String),
-    /// Verify was not clean: the conversation stays on its engine.
-    #[error("conversation {0}: verify was not clean")]
-    VerifyNotClean(ConversationKey),
-    /// A direct admission granted before the handover is not confirmed yet.
-    #[error("conversation {0}: a direct admission is not confirmed yet")]
-    AdmissionsPending(ConversationKey),
-    /// The outgoing engine reserved journal items it has not applied yet.
-    #[error("conversation {0}: journal items reserved but not applied")]
-    UnappliedJournal(ConversationKey),
-    /// A stop of the conversation is still settling (an open withdrawal
-    /// intent): its owner completes it first; retry the handover then.
-    #[error("conversation {0}: a stop is still settling; retry once it is resolved")]
-    StopSettling(ConversationKey),
-    /// The engine does not own the conversation, or a handover is in
-    /// progress: it may not take journal items.
-    #[error("{1} does not own conversation {0} now")]
-    NotOwner(ConversationKey, Engine),
     /// The entry that serves it is of a release that would take this as
     /// something else: nothing was written.
     #[error(

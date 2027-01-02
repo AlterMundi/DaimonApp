@@ -16,7 +16,7 @@
     "parts": [
       {"name": "routes", "where": "colab", "minutes": 180, "fallback": false, "run": "/usr/bin/python3 -B scripts/heavy_jobs.py ci core-routes/journeys-old core-routes/parity-old core-routes/parity-new core-routes/kit-1 core-routes/rollback"},
       {"name": "routes-new", "where": "colab", "minutes": 180, "fallback": false, "run": "/usr/bin/python3 -B scripts/heavy_jobs.py ci core-routes/journeys-new core-routes/kit-2 core-routes/soak core-routes/agent-sdk text-io-reverse-door"},
-      {"name": "entry", "where": "colab", "minutes": 180, "fallback": false, "run": "/usr/bin/python3 -B scripts/heavy_jobs.py ci text-io-production-entry/entry text-io-production-entry/topics text-io-topic-moves text-io-old-engine core-routes/stop-pool"}
+      {"name": "entry", "where": "colab", "minutes": 180, "fallback": false, "run": "/usr/bin/python3 -B scripts/heavy_jobs.py ci text-io-production-entry/entry text-io-production-entry/topics text-io-general core-routes/stop-pool"}
     ]
   },
   "script": {

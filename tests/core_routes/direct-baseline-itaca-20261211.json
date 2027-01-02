@@ -60,5 +60,5 @@
    "warm_samples": 39
   }
  },
- "gateway_warm_p95_source": "old engine, scripts/parity_soak.py target/release/telecodex --hours 0.25 on ITACA, 2026-12-11 11:29-11:44 (load average 1.6-2.4), binary sha256 258f00b7c1729b276abbf51d63c325babad48d6e09364396955a93b1f019ee14, same delivery regime: ingress_to_native_admission and native_terminal_to_complete_reply_visible, gateway, warm p95. The soak gates admission and the complete reply at these plus budget_ms."
+ "gateway_warm_p95_source": "Gateway, scripts/parity_soak.py target/release/telecodex --hours 0.25 on ITACA, 2026-12-11 11:29-11:44 (load average 1.6-2.4), binary sha256 258f00b7c1729b276abbf51d63c325babad48d6e09364396955a93b1f019ee14, same delivery regime: ingress_to_native_admission and native_terminal_to_complete_reply_visible, gateway, warm p95. The soak gates admission and the complete reply at these plus budget_ms."
 }

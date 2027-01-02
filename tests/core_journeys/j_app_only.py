@@ -36,12 +36,9 @@ A9. "/stop all" from the person's page pauses the general and the topic, which
     say so there; nothing they write is answered by a turn that goes on, and
     "/resume all" lets them go on. A device that is not the person's own session
     orders nothing.
-A10. a message to a topic that the engine before still serves begins its move, and
-    waits with it. That move does not end well: the engine before answers it,
-    once.
 A6. an entry whose configuration has both homes, or none, does not start and
     says why; the entry of an earlier release refuses the configuration.
-A14. daimon-deploy's own canary, with the engine before switched off: its target
+A14. daimon-deploy's own canary: its target
     is a conversation of the new core, served by this entry with the `canary`
     profile, that costs nothing. It proves the Gateway's door, the journal, the
     entry and the answer shown in the app, twice; with that entry gone it fails.
@@ -63,11 +60,12 @@ import urllib.request
 import uuid
 
 HERE = pathlib.Path(__file__).resolve().parent
-sys.path[:0] = [str(HERE.parent), str(HERE)]
+sys.path[:0] = [str(HERE.parent), str(HERE), str(HERE.parents[1] / 'deploy/daimon-deploy')]
 ENTRY, ADAPTER, OLD, FLAG = (str(pathlib.Path(p).resolve()) for p in sys.argv[1:5])
 
+import daimon_deploy  # noqa: E402
 from acceptance import gated  # noqa: E402
-from conversation_cold_entry_http_io import Browser, ColdEntry  # noqa: E402
+from gateway_journey import Browser, Gateway  # noqa: E402
 from j_stop_all import releases  # noqa: E402
 
 GENERAL, TOPIC = '100:1', '100:8'
@@ -154,21 +152,16 @@ class App:
         self.new, self.door = new, door
 
     def __enter__(self):
-        self.j = j = ColdEntry(OLD)
-        j.prepare()
-        j.stop()
+        self.j = j = Gateway(OLD)
         self.root, self.db, self.store = j.root, j.root / 'state.sqlite', j.root / 'flag.sqlite'
         config = re.sub(r'^bot_token_file=.*\n', '', j.config.read_text(), flags=re.M)
-        config = config.replace('[telegram]\n', '[telegram]\nenabled=false\n')
-        j.config.write_text(f'{config}\n[engine_flag]\nstore = "{self.store}"\ncross_engine = false\ntopics = ["*"]\n'
-                            f'new_topic_door = "{self.door or f"{j.root}/door-{{thread}}.sock"}"\n{releases(j.root)}')
+        j.config.write_text(config.replace('[telegram]\n', '[telegram]\nenabled=false\n'))
         (j.root / 'bot.token').unlink()
+        j.hears('Continue requirement17 in this selected work.')
+        j.flag(self.store, f'new_topic_door = "{self.door or f"{j.root}/door-{{thread}}.sock"}"\n{releases(j.root)}')
         for key in self.new:
             assert cli(self.store, 'assign', key, 'new')['engine'] == 'new'
-        j.telegram_methods.clear()
-        j.messages.clear()
-        j.start()
-        j.wait_control_socket(j.socket)
+        j.prepare()
         self.b, self.entries = Browser(j), []
         self.topics = {}
         self.listed()
@@ -178,6 +171,10 @@ class App:
         """The Topics that the page has, each by its key."""
         self.topics = {f'100:{row["thread_id"]}': self.b.provider.identity(row) for row in self.b.provider.bindings()}
         return self.topics
+
+    def chosen(self):
+        """The conversations that the person can choose in the page."""
+        return [row['audio_key'] for row in self.b.get('/api/gateway/v1/topics')['sessions'] if row['destination']]
 
     def __exit__(self, *_):
         for e in getattr(self, 'entries', []):
@@ -505,20 +502,6 @@ def all_paused(x, general, topic):
          'outcomes told': ['3 stopped']})  # the general, the topic and the one born in A5, that A11 wrote to
 
 
-def begins_a_move(x):
-    cli(x.store, 'may-move', 600, '100:7')
-    text = 'Go on with requirement12'
-    x.write('#Alpha ' + text)
-    begun = wait('its move begins', lambda: cli(x.store, 'handover', '100:7'))
-    time.sleep(1)
-    early = [m for m in x.j.packets if text in str(m)]
-    cli(x.store, 'abort', begun['id'], 'the journey ends it')
-    wait('the engine before has it', lambda: [i for i in x.j.instructions(7) if i[1] == 'accepted'])
-    report('A10 a message from the app begins a move', {
-        'before it ended': len(early), 'instructions': len(x.j.instructions(7)),
-        'owner': cli(x.store, 'owner', '100:7')['engine']}, {'before it ended': 0, 'instructions': 1, 'owner': 'old'})
-
-
 def refused(x, general):
     said = {}
     for name, change in {'both': {'telegram': 'http://127.0.0.1:1/bot'}, 'none': {'app_home': None}}.items():
@@ -533,32 +516,19 @@ def refused(x, general):
 
 
 def canary():
-    sys.path.insert(0, str(HERE.parents[1] / 'deploy' / 'daimon-deploy'))
-    import daimon_deploy
     with App() as x:
-        x.j.stop()
-        text = x.j.config.read_text()
-        x.j.config.write_text(text.replace('cross_engine = false\n', 'cross_engine = false\nold_engine_off = true\n'))
-        x.j.start()
-        x.j.wait_control_socket(x.j.socket)
         entry = x.entry(TOPIC, 'Beta', adapter={'program': ADAPTER, 'profile': 'canary', 'args': []})
-        natives = len(x.j.packets)
 
         def run(timeout):
             return daimon_deploy.canary(x.j.binary, str(x.j.config), {'target': 'Beta', 'timeout_seconds': timeout})
         try:
-            # This being began on the new core: its general has no thread, and the page shows its answers as notices.
-            served = [run(60)]
-            # One that moved keeps the thread it had, and its answers are in it.
-            with sqlite3.connect(x.db, timeout=5) as db:
-                db.execute("UPDATE sessions SET codex_thread_id='native-general', force_fresh_thread=0 WHERE thread_id=1")
-            served.append(run(60))
+            # This being began on the new core: the Gateway never ran anything of its general nor of this Topic.
+            wait('the Gateway knows the Topic', lambda: TOPIC in x.chosen(), 30)
+            served = run(60)
             entry.kill()
             gone = run(8)
             report('A14 the deploy canary goes through the production entry', {
-                'state': [r['state'] for r in served], 'served by': [r.get('served_by') for r in served],
-                'entry gone': gone['state'], 'turns of the engine before': len(x.j.packets) - natives},
-                {'state': ['verified'] * 2, 'served by': ['new_core'] * 2, 'entry gone': 'failed', 'turns of the engine before': 0})
+                'state': served['state'], 'entry gone': gone['state']}, {'state': 'verified', 'entry gone': 'failed'})
         except BaseException:
             print(entry.tail(), file=sys.stderr)
             raise
@@ -580,7 +550,6 @@ def main():
             on_its_own(x, general, topic)
             with_a_file(x, general)
             all_paused(x, general, topic)
-            begins_a_move(x)
             refused(x, general)
             report('Z the Bot API was asked nothing', {'asked': x.j.telegram_methods, 'sent': x.j.messages}, {'asked': [], 'sent': []})
         except BaseException:

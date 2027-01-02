@@ -94,7 +94,7 @@ fn past_cap(o: &Original) -> bool {
 impl Core {
     /// Something from outside arrived: a human, a module's event, a writer
     /// in the native session. The count starts again and a pause is lifted.
-    /// A message from another conversation, of either engine, is not outside
+    /// A message from another conversation, of the Gateway or an entry, is not outside
     /// evidence.
     pub(crate) fn outside_input(&mut self, conversation: &ConversationId, author: &Author) {
         if matches!(
@@ -354,15 +354,13 @@ impl Core {
     }
 
     /// The hold is over, however it ended, and what its trials left cut is
-    /// still owed: told as soon as there is where. A copy that does not serve
-    /// tells nothing, and where nobody wrote yet it is not looked for again
-    /// until a person does.
+    /// still owed: told as soon as there is where. Where nobody wrote yet it is
+    /// not looked for again until a person does.
     pub(crate) fn settle_cuts(&mut self, conversation: &ConversationId) {
         let owed = (self.state.conversations.get(conversation))
             .is_some_and(|c| !c.untold_cuts.is_empty() && c.automatic.failing.is_none());
         if owed
             && !self.nowhere.contains(conversation)
-            && self.handover_holds(conversation).is_empty()
             && !self.tell_cuts(
                 conversation,
                 "The conversation was held after failed turns, and goes on.",
@@ -545,7 +543,7 @@ impl Core {
     /// How many consultations led to one opened now (#1679): one more than
     /// led to the question the turn serves; as many as led to the one whose
     /// return it takes, which is the same step asked again. A request of
-    /// another engine's conversation is a step (#1694).
+    /// a conversation outside this core is a step (#1694).
     pub(crate) fn consult_depth(&self, live: Option<&Turn>) -> u32 {
         live.into_iter()
             .flat_map(|turn| &turn.originals)

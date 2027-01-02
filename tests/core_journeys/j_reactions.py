@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """What the person sees of their own message while the core works on it
 (#1776), through the production entry and its Telegram relay, with the
-reference adapter and a fake Bot API. The old engine's vocabulary: 👀
+reference adapter and a fake Bot API. The Gateway's vocabulary: 👀
 received, ✍ incorporated, 👌 answered, 😴 held, 😱 failed, none withdrawn.
 
 R1. a message shows received, then incorporated, then answered, in that

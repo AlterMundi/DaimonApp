@@ -330,7 +330,7 @@ pub(super) fn queue_command(app: &App, k: SessionKey, dedup: &str, item: &Value)
         Some(A::NotTaken) => anyhow::bail!(
             "{name} is not available from the app in this conversation yet: it was not opened yet, and what you write to it opens it, or the release that serves it does not take commands. Nothing was changed"
         ),
-        Some(A::OldEngine | A::Moving) | None => anyhow::bail!(
+        Some(A::OldEngine) | None => anyhow::bail!(
             "The conversation has just changed engine: {name} was not taken and nothing was changed. Send it again"
         ),
     }

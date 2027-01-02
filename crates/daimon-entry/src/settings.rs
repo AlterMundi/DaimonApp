@@ -93,7 +93,7 @@ pub(crate) struct Rename {
     /// The person was told how it went.
     #[serde(default)]
     pub told: bool,
-    /// The other entries of this engine know the conversation by its new
+    /// The other entries of the core know the conversation by its new
     /// name (#1778): tried again until they do, apart from the call.
     #[serde(default)]
     pub registered: bool,

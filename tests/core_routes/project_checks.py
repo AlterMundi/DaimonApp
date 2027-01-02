@@ -251,7 +251,7 @@ def unrelated():
 
 
 def request(node, text):
-    """A session request, as the old engine writes one before it hands it over."""
+    """A session request, as the Gateway writes one before it hands it over."""
     flag, asker = node.flag_path, f'{CHAT}:7'
     flag_cli(flag, 'assign', asker, 'new')
     body = {'text': text, 'parent': None, 'report_to_topic': False}

@@ -587,7 +587,7 @@ impl Sim {
         received.unwrap().original
     }
 
-    /// A session request of another engine's conversation `100:7`, as the
+    /// A session request of a conversation outside this core `100:7`, as the
     /// entries receive it: obligation `r1`, instruction `i1`.
     pub fn session_request(&mut self, conv: &str, text: &str) -> OriginalId {
         let name = "session_request r1 from 100:7".into();

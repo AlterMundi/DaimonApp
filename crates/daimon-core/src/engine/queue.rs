@@ -95,7 +95,7 @@ fn destination(o: &Original) -> (Surface, &str) {
     )
 }
 
-/// A request of another engine's conversation never shares a turn: its answer
+/// A request of a conversation outside this core never shares a turn: its answer
 /// returns to that conversation alone (#1694). One of this core's has that
 /// conversation's own audience, which already keeps it apart.
 fn alone(o: &Original) -> bool {
@@ -170,9 +170,9 @@ fn quoted(messages: &mut [(&Original, &str)]) -> Option<String> {
     (!said.is_empty()).then(|| said.join("\n\n"))
 }
 
-/// Admission order: the reception receipt, then the id. It travels with
-/// the original through a handover; the id alone does not order originals
-/// admitted under different id spaces (core-spec §5.1, M4).
+/// Admission order: the reception receipt, then the id. The id alone
+/// does not order originals that an earlier release brought from another id
+/// space (core-spec §5.1, M4).
 pub(crate) fn admission(o: &Original) -> (crate::ids::Timestamp, &OriginalId) {
     (o.receipts.reception, &o.id)
 }
@@ -658,7 +658,7 @@ impl Core {
         })
     }
 
-    /// A return, a request of another engine's conversation, or what was heard,
+    /// A return, a request of a conversation outside this core, or what was heard,
     /// kept in the queue by the loop brake (#1636, #1694, #2189).
     pub fn waits_for_input(&self, o: &Original) -> bool {
         matches!(self.gate(o), Gate::Waits | Gate::Over)
@@ -1485,12 +1485,8 @@ impl Core {
     /// Whether a session is one that a worker serves: a project's
     /// conversation with nothing to do has none.
     pub(crate) fn has_worker(&self, s: &Session) -> bool {
-        let held = Some(super::handover::HANDOVER_HOLD);
         let conv = self.state.conversations.get(&s.conversation);
-        s.state != SessionState::Archived
-            && !conv.is_some_and(|c| self.rests(c))
-            && !self.dormant(&s.conversation)
-            && self.holds_owned(&s.conversation, held).is_empty()
+        s.state != SessionState::Archived && !conv.is_some_and(|c| self.rests(c))
     }
 
     /// Starts every worker the stored sessions need (called at open).
@@ -1499,9 +1495,6 @@ impl Core {
             .state
             .sessions
             .values()
-            // A conversation under a handover hold had its worker ended for
-            // the handover (R2/R3 one writer): it comes back only when the
-            // handover is aborted (release_handover).
             .filter(|s| self.has_worker(s))
             .cloned()
             .collect();

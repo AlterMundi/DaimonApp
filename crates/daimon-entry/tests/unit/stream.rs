@@ -18,7 +18,7 @@ fn home(id: &str) -> Home {
 }
 
 /// The tables of the Gateway's store the writer reads and writes, as the
-/// old engine creates them (`src/store/integrator_stream.rs`); the paired
+/// Gateway creates them (`src/store/integrator_stream.rs`); the paired
 /// human 100 is allowed, 200 is not.
 fn store(dir: &Path, session: bool) -> PathBuf {
     let path = dir.join("telegram.sqlite3");
@@ -72,7 +72,7 @@ fn only_ids_this_core_made_are_its_own() {
     // A counter that a handover continued needs more than the ten digits.
     assert!(made_here("o-e10000000000", "e"));
     assert!(made_here("o-e978035931744", "e"));
-    // Translated by a handover from the old engine, or another space.
+    // Translated by a handover from the Gateway, or another space.
     for id in [
         "o-tg42",
         "d-pub7-0",

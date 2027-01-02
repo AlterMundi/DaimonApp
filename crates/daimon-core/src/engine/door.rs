@@ -291,7 +291,7 @@ impl Core {
     }
 
     /// Queues the core's own words to an address, about no turn.
-    /// `conversation`: the one it is about, so that a handover waits for it (it may cover no original).
+    /// `conversation`: the one it is about (it may cover no original).
     /// About given originals, it is for their audience (one per turn), so a
     /// private one stays private. An item between conversations has no human
     /// audience of its own. One longer than a message of its surface holds is

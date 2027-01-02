@@ -184,7 +184,7 @@ export function sdkOptions(o, { hooks, cwd, env, spawnClaude }) {
 }
 
 // A shell loop that waits holds the messages a person sends meanwhile until it
-// ends. As in the old engine's SDK turns (adapters/claude/wait-guard.mjs), such
+// ends. As in the Gateway's SDK turns (adapters/claude/wait-guard.mjs), such
 // a wait has at most this long, and one that was cut is refused if it is run
 // again in the same turn; in the background it is free.
 const WAIT_CAP_MS = 120_000;

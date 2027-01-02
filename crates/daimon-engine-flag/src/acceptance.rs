@@ -1,21 +1,14 @@
-//! The gate of a move to the new core: which capabilities of the catalog a
-//! conversation uses, and whether each is shown on the production entry or
-//! let go by a person's word.
+//! The gate of a topic that opens by itself: which capabilities of the catalog
+//! it uses, and whether each is shown on the production entry.
 //!
 //! The catalog this binary was built with is the only list; a report brings
 //! what cannot be known here: the use of the conversation, what its entry is
-//! configured with, the acceptance run of the commit and the person's words.
-//! `scripts/topic_acceptance.py` writes it; the decision is made here, by the
-//! command that moves. Going back and aborting never ask for a report.
+//! configured with and the acceptance run of the commit.
+//! `scripts/topic_acceptance.py` writes it; the decision is made here.
 //!
-//! A topic born on the new core moves nothing, so it cannot lose a row:
-//! [`born`] keeps every refusal but that of a row not shown, which is open at
-//! its birth ([`open_at_birth`]). It is no birth when the old engine has
-//! history of the conversation.
-//!
-//! Topics that use the same are one class ([`class`]), and one report of a
-//! class speaks for all of them. The class is computed here from the evidence
-//! of the topic's own report, never named by whoever moves it.
+//! [`born`] judges the topic itself: a row not shown is open at its birth
+//! ([`open_at_birth`]). [`class`] judges, with one report, every topic that uses
+//! the same; the class is computed here from the evidence of the report.
 
 use std::collections::BTreeMap;
 
@@ -108,27 +101,18 @@ struct Report {
     evidence: BTreeMap<String, u64>,
     /// Which entry settings are on.
     settings: BTreeMap<String, bool>,
-    /// Whether it is this conversation's own, not to be told by its class.
-    #[serde(default)]
-    own: bool,
-    /// The person's word per row, as a citation.
-    #[serde(default)]
-    words: BTreeMap<String, String>,
 }
 
-/// An accepted report, as the handover's record keeps it.
+/// An accepted report.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Accepted {
     /// The commit accepted, this binary's.
     pub commit: String,
     /// The report's digest.
     pub report_sha256: String,
-    /// The rows let go by a person's word, with its citation.
-    pub words: BTreeMap<String, String>,
-    /// Until when the report speaks for the conversation: the owner does not
-    /// change after it.
+    /// Until when the report speaks for it.
     pub until: u64,
-    /// The class whose report it was; none under a report of its own.
+    /// The class whose report it was; kept with it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub class: Option<String>,
     /// Under its class's report, the digest of the topic's own, where its uses
@@ -148,11 +132,6 @@ pub struct InClass {
     /// report's own judgement, which asks nothing that is only this topic's.
     pub judged: Result<Accepted, String>,
 }
-
-const HOW: &str = "Clear a row by a production scenario that shows it (its catalog row, then a new release), \
-by turning on the setting it names, or by the person's word for that row alone, in a message the catalog does not cite: \
-`scripts/topic_acceptance.py ... --word ROW=MESSAGE_ID`, or `ROW=QUESTION_ID/ANSWER_ID#N` for the item N of an answer. \
-Going back to the old engine and aborting need no report.";
 
 /// Whether a use was found. `a+b` is both; a use the report did not measure
 /// is an error, never "unused".
@@ -248,45 +227,6 @@ fn lacks(rows: &[Row], report: &Report) -> Result<Vec<Lack>, String> {
     Ok(out)
 }
 
-/// The person's message it cites, and which numbered answer of it:
-/// `telegram:MESSAGE`, or `telegram:QUESTION/ANSWER#N`, whose question is the
-/// message that named the row (`scripts/topic_acceptance.py` reads both). One
-/// way to write each: a leading zero would make two citations of one message.
-fn telegram(citation: &str) -> Option<(&str, Option<&str>)> {
-    let plain =
-        |n: &str| !n.starts_with('0') && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
-    let cited = citation.strip_prefix("telegram:")?;
-    let Some((question, answer)) = cited.split_once('/') else {
-        return plain(cited).then_some((cited, None));
-    };
-    let (answer, item) = answer.split_once('#')?;
-    (plain(question) && plain(answer) && plain(item)).then_some((answer, Some(item)))
-}
-
-/// Whether both cite the same word: one message, or one numbered answer. A
-/// whole message and an answer in it are never two words.
-pub(crate) fn same_word(a: &str, b: &str) -> bool {
-    match (telegram(a), telegram(b)) {
-        (Some((a, x)), Some((b, y))) => a == b && (x.is_none() || y.is_none() || x == y),
-        _ => a == b,
-    }
-}
-
-/// The messages the catalog's own decisions cite, with their row: each has
-/// decided already.
-fn decided(catalog: &str) -> Vec<(&str, &str)> {
-    catalog
-        .lines()
-        .filter_map(|line| {
-            let line = line.strip_prefix("| ")?.strip_suffix(" |")?;
-            let mut cells = line.split(" | ").map(str::trim);
-            let id = cells.next()?;
-            let citation = cells.last()?.split(' ').nth(1)?;
-            telegram(citation).map(|_| (citation, id))
-        })
-        .collect()
-}
-
 /// The report, when it is of `key`, of this release and of the last day.
 fn read(catalog: &str, built: &str, key: &str, text: &str, now: u64) -> Result<Report, String> {
     let again = "make it again with scripts/topic_acceptance.py";
@@ -324,67 +264,29 @@ fn read(catalog: &str, built: &str, key: &str, text: &str, now: u64) -> Result<R
 
 fn judged(catalog: &str, built: &str, key: &str, text: &str, now: u64) -> Result<Accepted, String> {
     let report = read(catalog, built, key, text, now)?;
-    let rows = rows(catalog);
-    let (decided, mut cited) = (decided(catalog), Vec::<&String>::new());
-    for (id, citation) in &report.words {
-        if !rows.iter().any(|r| r.id == *id) {
-            return Err(format!("the word for {id} names no row of the v1 list"));
-        }
-        if telegram(citation).is_none() {
-            return Err(format!(
-                "the word for {id} cites no message of the person ({citation})"
-            ));
-        }
-        if let Some((_, row)) = decided.iter().find(|(c, _)| same_word(c, citation)) {
-            return Err(format!(
-                "{citation}, given as the word for {id}, already decides {row} in the catalog, and nothing else: a move without a row takes a message of its own"
-            ));
-        }
-        if cited.iter().any(|c| same_word(c, citation)) {
-            return Err(format!(
-                "{citation} is given as the word for more than one row: one word lets go of one row"
-            ));
-        }
-        cited.push(citation);
-    }
-    let (mut missing, mut words) = (Vec::new(), BTreeMap::new());
-    for lack in lacks(&rows, &report)? {
-        if let Some(citation) = report.words.get(&lack.id) {
-            words.insert(lack.id, citation.clone());
-        } else {
-            missing.push(format!(
-                "- {} (used: {}): {}",
-                lack.id,
-                lack.uses.join(", "),
-                [lack.unshown, lack.unset].concat().join("; ")
-            ));
-        }
+    let mut missing = Vec::new();
+    for lack in lacks(&rows(catalog), &report)? {
+        missing.push(format!(
+            "- {} (used: {}): {}",
+            lack.id,
+            lack.uses.join(", "),
+            [lack.unshown, lack.unset].concat().join("; ")
+        ));
     }
     if missing.is_empty() {
         return Ok(Accepted {
             commit: built.to_string(),
             report_sha256: catalogue_sha256(text),
-            words,
             until: report.made_at.saturating_add(VALID_MS),
             class: None,
             topic_report_sha256: None,
         });
     }
     Err(format!(
-        "{key} would lose {} of the capabilities it uses:\n{}\n{HOW}",
+        "{key} would not have {} of the capabilities it uses:\n{}\nA production scenario that shows the row clears it (its catalog row, then a new release), or the setting that it names",
         missing.len(),
         missing.join("\n")
     ))
-}
-
-/// Judges a report for moving `key` to the new core with this binary.
-///
-/// # Errors
-///
-/// Why it does not move: the rows it would lose and how to clear them, or
-/// what is wrong with the report.
-pub fn accepted(key: &str, report: &str, now: u64) -> Result<Accepted, String> {
-    judged(CATALOG, commit(), key, report, now)
 }
 
 /// The acceptance of a topic at its birth on the new core.
@@ -400,9 +302,6 @@ pub struct Born {
 
 fn birth(catalog: &str, built: &str, key: &str, text: &str, now: u64) -> Result<Born, String> {
     let report = read(catalog, built, key, text, now)?;
-    if !report.words.is_empty() {
-        return Err("a topic at its birth loses nothing: no word lets go of a row".into());
-    }
     let (mut unset, mut open_at_birth) = (Vec::new(), BTreeMap::new());
     for lack in lacks(&rows(catalog), &report)? {
         if !lack.unset.is_empty() {
@@ -484,11 +383,6 @@ fn class_id(report: &Report) -> String {
 
 fn classed(catalog: &str, built: &str, key: &str, text: &str, now: u64) -> Result<InClass, String> {
     let report = read(catalog, built, key, text, now)?;
-    let own =
-        "outside its class: it needs a report of its own (scripts/topic_acceptance.py ... --own)";
-    if report.own || !report.words.is_empty() {
-        return Err("a report of its own does not speak for a class".into());
-    }
     // What its entry lacks is this topic's: a server that its session used,
     // say. No report of a class can speak for that.
     let unset: Vec<String> = lacks(&rows(catalog), &report)?
@@ -497,7 +391,7 @@ fn classed(catalog: &str, built: &str, key: &str, text: &str, now: u64) -> Resul
         .map(|lack| format!("- {}: {}", lack.id, lack.unset.join("; ")))
         .collect();
     if !unset.is_empty() {
-        return Err(format!("{key} is {own}:\n{}", unset.join("\n")));
+        return Err(format!("{key} is outside its class:\n{}", unset.join("\n")));
     }
     let id = class_id(&report);
     let judged = judged(catalog, built, key, text, now).map(|accepted| Accepted {
@@ -519,33 +413,6 @@ fn classed(catalog: &str, built: &str, key: &str, text: &str, now: u64) -> Resul
 /// What is wrong with the report, or what puts the topic outside any class.
 pub fn class(key: &str, report: &str, now: u64) -> Result<InClass, String> {
     classed(CATALOG, commit(), key, report, now)
-}
-
-/// Whether the report is the conversation's own ([`accepted`] judges it),
-/// not one for its class ([`class`]).
-#[must_use]
-pub fn own(report: &str) -> bool {
-    serde_json::from_str::<Report>(report).is_ok_and(|r| r.own || !r.words.is_empty())
-}
-
-/// The refusal of a move with no report: how to make one, and what is not
-/// shown today.
-#[must_use]
-pub fn without_report(key: &str) -> String {
-    let missing: Vec<String> = rows(CATALOG)
-        .into_iter()
-        .filter(|r| !r.open.is_empty() || r.surfaces.values().any(|shown| !shown))
-        .map(|r| r.id)
-        .collect();
-    format!(
-        "moving {key} to the new core needs its acceptance report as the last argument: \
-`scripts/topic_acceptance.py {key} --entry ENTRY_JSON --flag THIS_BINARY --store OLD_STORE --gateway GATEWAY_TOML --out REPORT --session TRANSCRIPT...`, \
-with every old session whose transcript has to be read (the report names the ones not given). \
-It keeps to the rows this conversation uses, among the {} not shown on the production entry of {}: {}. {HOW}",
-        missing.len(),
-        commit(),
-        missing.join(", ")
-    )
 }
 
 #[cfg(test)]

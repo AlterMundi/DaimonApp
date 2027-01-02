@@ -21,7 +21,7 @@ N7. nothing is written down once the person stopped: a clip that still comes
 N8. an item the journal cannot mark as done, and a restart while a clip is
     decoded, download and write down nothing twice; a receipt that cannot be
     read is told and nothing is asked.
-N9. the members of an album, which the old engine journals as controls, arrive
+N9. the members of an album, which the Gateway journals as controls, arrive
     each with its picture and caption.
 N10. the files anyone sends in this conversation are read (2026-12-19).
 N11. the relay gives only the file of a message of this conversation that waits.

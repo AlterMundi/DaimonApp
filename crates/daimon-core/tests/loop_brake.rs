@@ -90,17 +90,6 @@ fn consultable(s: &mut Sim) -> SessionId {
     beta
 }
 
-/// The transport publishes what is pending, notices or the rest.
-fn publish(s: &mut Sim, notices: bool) {
-    for d in s.core.pending_deliveries(Surface::Telegram) {
-        if (d.kind == DeliveryKind::Notice) == notices {
-            let t = s.t();
-            s.core.delivery_sending(t, &d.id).unwrap();
-            s.core.delivery_published(t, &d.id, None).unwrap();
-        }
-    }
-}
-
 /// The harness asks to continue the current goal; the turn, or the refusal.
 fn ask(s: &mut Sim, sid: &SessionId) -> Result<TurnId, ContinuationRefusal> {
     // A goal made eligible on an idle conversation went on in the core's
@@ -838,54 +827,6 @@ fn a_return_keeps_its_place_in_the_chain() {
     assert_eq!(depths, [0, 1, 1]);
 }
 
-/// The notice of a pause is the conversation's: a handover waits for it (as
-/// for a continuation's answer, which covers no original either), and an
-/// export takes it.
-#[test]
-fn a_handover_does_not_lose_the_notice() {
-    let spaced = |space: &str| CoreConfig {
-        id_space: space.into(),
-        ..limited()
-    };
-    let mut a = Sim::with(spaced("a"), Store::memory().unwrap(), caps());
-    let sid = with_goal(&mut a);
-    publish(&mut a, false);
-    continue_times(&mut a, &sid, LIMIT);
-    assert_eq!(ask(&mut a, &sid), Err(ContinuationRefusal::Braked));
-    let t = a.t();
-    a.core.hold_for_handover(t, &c("c1"), "test").unwrap();
-    publish(&mut a, true);
-    assert!(a.core.rest(&c("c1")).unwrap().delivering, "the answers");
-    publish(&mut a, false);
-    let t = a.t();
-    a.core.end_writer(t, &c("c1")).unwrap();
-    assert!(a.core.rest(&c("c1")).unwrap().at_rest());
-
-    // The same with the notice as the only thing pending.
-    let mut a = Sim::with(spaced("a"), Store::memory().unwrap(), caps());
-    let sid = with_goal(&mut a);
-    continue_times(&mut a, &sid, LIMIT);
-    assert_eq!(ask(&mut a, &sid), Err(ContinuationRefusal::Braked));
-    publish(&mut a, false);
-    let t = a.t();
-    a.core.hold_for_handover(t, &c("c1"), "test").unwrap();
-    let t = a.t();
-    assert!(a.core.end_writer(t, &c("c1")).is_err(), "still to be told");
-    publish(&mut a, true);
-    let t = a.t();
-    a.core.end_writer(t, &c("c1")).unwrap();
-    assert!(a.core.rest(&c("c1")).unwrap().at_rest());
-    let bundle = a.core.export_conversation(&c("c1")).unwrap();
-    let mut b = Sim::with(spaced("b"), Store::memory().unwrap(), caps());
-    let t = b.t();
-    b.core.import_conversation(t, &bundle).unwrap();
-    b.core.activate_conversation(t, &c("c1"), "test").unwrap();
-    b.drain();
-    assert!(paused(&b).is_some());
-    assert_eq!(notices(&b), 1, "it travels");
-    assert!(b.core.pending_deliveries(Surface::Telegram).is_empty());
-}
-
 /// A goal set before any human message has nowhere to tell its pause: the
 /// notice is kept, also across a restart, and told once at the first one.
 #[test]
@@ -1232,7 +1173,7 @@ fn session() -> Author {
     }
 }
 
-/// #1694: a request of another engine's conversation is nothing from
+/// #1694: a request of a conversation outside this core is nothing from
 /// outside. It lifts no pause and waits behind it; a human message lifts it,
 /// is served first, and the request follows in its own turn.
 #[test]

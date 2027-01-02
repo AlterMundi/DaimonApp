@@ -56,7 +56,7 @@ def wait(what, pred, timeout=20):
 
 class Rig:
     """The production entry behind the relay, with the flag store as its
-    ingress (the old engine's part is played by `say`)."""
+    ingress (the Gateway's part is played by `say`)."""
 
     def __init__(self, thread=THREAD, **config):
         self.config = config

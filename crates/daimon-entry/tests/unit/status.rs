@@ -48,7 +48,7 @@ fn the_status_says_what_runs_and_what_waits() {
     let reports = started(&c, "h");
     let told = text(&core, Timestamp(2_000), &c, &reports, &chosen);
     for line in [
-        "Status of Topic (new engine)",
+        "Status of Topic",
         "Harness: h",
         "Model: family:one",
         "Effort: medium",
@@ -160,7 +160,7 @@ fn the_status_says_what_runs_and_what_waits() {
     );
     let told = text(&core, Timestamp(2_000), &c, &reports, &chosen);
     for line in [
-        "Status of Plan B (new engine)",
+        "Status of Plan B",
         "Model: two (chosen; the last turn: one-2)",
         "Effort: high",
     ] {

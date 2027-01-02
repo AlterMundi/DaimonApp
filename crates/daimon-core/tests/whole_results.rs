@@ -1,5 +1,5 @@
 //! #1637: a result is retained and delivered whole. A consulted answer far
-//! over the old engine's 4,000-character page keeps every character in the
+//! over the Gateway's 4,000-character page keeps every character in the
 //! store, in the return, across a restart and a move to another core, and in
 //! the turn that reads it; a surface without a length limit gets the final
 //! answer in one piece. When the harness stopped the answer early, its reason
@@ -68,9 +68,6 @@ fn a_long_consulted_answer_is_whole_at_every_hop() {
         a.take_request(&alpha, |r| matches!(r, Request::Controller { .. }))
             .is_some()
     );
-    // Alpha is held before its return can start: it moves with the result.
-    let t = a.t();
-    a.core.hold_for_handover(t, &c("c1"), "out").unwrap();
     a.complete(&alpha, &turn, "consulting");
     let answer = long("END OF BETA");
     a.serve(&beta, &answer);
@@ -78,7 +75,7 @@ fn a_long_consulted_answer_is_whole_at_every_hop() {
     // Stored whole, also after a restart.
     let now = a.now + 10;
     drop(a);
-    let a = Sim::reopen(&path, spaced("a"), caps(), now);
+    let mut a = Sim::reopen(&path, spaced("a"), caps(), now);
     let kept = a.obs().consultations[0].clone();
     assert!(matches!(kept.state, ConsultationState::Returned { .. }));
     assert!(kept.result[0].text == answer, "the stored result was cut");
@@ -87,17 +84,9 @@ fn a_long_consulted_answer_is_whole_at_every_hop() {
         "the answer as authored was cut"
     );
 
-    // Exported, imported and read whole by the requester's next turn.
-    let bundle = a.core.export_conversation(&c("c1")).unwrap();
-    let mut b = Sim::with(spaced("b"), Store::memory().unwrap(), caps());
-    let t = b.t();
-    b.core.import_conversation(t, &bundle).unwrap();
-    assert!(b.core.verify_conversation(&bundle).unwrap().is_empty());
-    let t = b.t();
-    b.core.activate_conversation(t, &c("c1"), "test").unwrap();
-    b.drain();
-    b.boot(&alpha);
-    let (turn, inputs) = b.start(&alpha);
+    // Read whole by the requester's next turn.
+    a.boot(&alpha);
+    let (turn, inputs) = a.start(&alpha);
     assert!(
         inputs.iter().any(|i| i.text.contains(&answer)),
         "the return was cut"
@@ -105,8 +94,8 @@ fn a_long_consulted_answer_is_whole_at_every_hop() {
 
     // The final answer, on a surface without a length limit.
     let last = long("END OF ALPHA");
-    b.complete(&alpha, &turn, &last);
-    let delivered: Vec<String> = b
+    a.complete(&alpha, &turn, &last);
+    let delivered: Vec<String> = a
         .obs()
         .deliveries
         .into_iter()

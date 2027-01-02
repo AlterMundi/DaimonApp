@@ -1,7 +1,7 @@
 //! The body's base context: what every harness this entry starts is told
 //! after the standing identity, on open and on resume, whatever the task.
 //!
-//! The old engine gave its SDK sessions the being's embodiment orientation
+//! The Gateway gave its SDK sessions the being's embodiment orientation
 //! (`bodyGuidanceFile`), the engine and harness they ran on, where earlier
 //! sessions could be read and the owner's DMK writer (`sharedDmkWriter`).
 //! Here the entry gives the orientation, as text right after the standing

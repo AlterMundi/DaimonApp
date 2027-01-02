@@ -1063,7 +1063,7 @@ async fn the_gateway_duties_refuse_another_conversation_or_owner() {
     let owner = stopping::command(&app, 200, &call("100:7"), None).await;
     assert!(owner.is_err());
     // A general of the Gateway: its own controller serves it, not this one.
-    let (app, _db, _dir, _driver) = general_on(Engine::Old);
+    let (app, _db, _dir, _driver) = general_on(Engine::Gateway);
     let old = stopping::command(&app, 100, &call("100:7"), None).await;
     assert!(old.unwrap_err().to_string().contains("new core"));
 }
@@ -1227,7 +1227,7 @@ async fn a_web_stop_with_a_new_core_session_selected_is_that_sessions_stop() {
 /// original, in that order, so the message is not held behind the pause.
 #[tokio::test]
 async fn the_app_resumes_a_new_core_general_it_stopped() {
-    let (app, _db, _dir, driver) = general_with_bee(Engine::Old);
+    let (app, _db, _dir, driver) = general_with_bee(Engine::Gateway);
     for text in ["/stop", "/resume", "siguiente"] {
         let answer =
             conversation_inputs::command_input(&app, 100, &web_submit(&app, text, Value::Null))
@@ -1550,7 +1550,7 @@ impl FailedClip {
     async fn with(profile: Option<&str>, configured: &[&str]) -> Self {
         use sha2::Digest;
         use std::os::unix::fs::PermissionsExt;
-        let (mut app, db, dir, driver) = general_on(Engine::Old);
+        let (mut app, db, dir, driver) = general_on(Engine::Gateway);
         let at = |name: &str| dir.path().join(name).display().to_string();
         let words = r#"echo '{"text":"lo que dije","final":true}'"#;
         let file = format!(

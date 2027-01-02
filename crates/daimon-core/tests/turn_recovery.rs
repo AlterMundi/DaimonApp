@@ -865,7 +865,6 @@ fn probed(s: &mut Sim, sid: &SessionId, healthy: bool, version: &str) {
                     identity: "b@e".into(),
                 },
                 quota: None,
-                writer_yielded: None,
             },
         },
     );

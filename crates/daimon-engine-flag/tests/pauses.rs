@@ -100,7 +100,7 @@ fn an_entry_answers_for_its_own_and_one_that_is_gone_is_known_by_its_lock() {
     for key in [&one, &two] {
         s.assign(key, Engine::New, 1).unwrap();
     }
-    s.assign(&old, Engine::Old, 1).unwrap();
+    s.assign(&old, Engine::Gateway, 1).unwrap();
     s.register_conversation(&one, "Garden", 1).unwrap();
     order(&mut s, 1, 10, Some(100), 10);
     // One entry serves the first; nobody the second.

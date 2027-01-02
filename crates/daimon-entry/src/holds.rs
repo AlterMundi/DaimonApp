@@ -67,7 +67,7 @@ pub(crate) fn before_serving(core: &mut Core, flag: &Arc<Flag>) {
 
 /// What the conversation that has a request says of itself: whoever took it,
 /// by its key, or until somebody did the one of this name, which will. One that
-/// the store does not name is the old engine's, which says nothing.
+/// the store does not name is the Gateway's, which says nothing.
 fn seen(flag: &Flag, to: &ConversationId, sent: Option<&Consultation>) -> HoldingSeen {
     let Ok(taker) = sent.map_or(Ok(None), |c| ledger::taker(c, flag)) else {
         return HoldingSeen::NotKnown;

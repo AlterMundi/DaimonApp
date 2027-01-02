@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""Integradora on the new core, the old Gateway still its receiver (#1785).
+"""Integradora on the new core, the Gateway its receiver (#1785).
 
-Fixture: the release build of the old engine with its general conversation
+Fixture: the release build of the Gateway with its general conversation
 (topic 1, the Integradora) and a heartbeat over one owned report; the flag
 names the new core the owner of the general, served by daimon-entry with the
-reference adapter. The old engine stays the Telegram poller, the heartbeat
+reference adapter. The Gateway stays the Telegram poller, the heartbeat
 producer and the DaimonApp backend.
 
 H. heartbeat batch -> new conversation turn -> answer -> ack: the producer's
    non-empty batch is journaled once for the new core (self-contained: the
-   report's content inlined, no old-engine reader) and never opens a native
-   turn of the old engine; the new conversation answers it in its Telegram
-   topic (the echo); once the entry applied it, the old producer records it
+   report's content inlined) and never opens a native
+   turn of the Gateway; the new conversation answers it in its Telegram
+   topic (the echo); once the entry applied it, the producer records it
    reviewed (nothing pending, its source fenced in the cursor).
 W. DaimonApp submission -> answer delivered back: a web submission to the
    general is journaled with its return address; the new conversation's
@@ -31,14 +31,14 @@ S. a Stop cuts a batch at work: a slow heartbeat batch is running in the new
    report again; one that changed is offered, answered and reviewed.
 T. Tribu: the paired human's @ request admitted by the Tribu listener is
    journaled once (`tribu:SOURCE`), answered by the new conversation in its
-   topic, with no old-engine turn.
+   topic, with no turn of the Gateway.
 V. voice: a DaimonApp voice capture, transcribed by the Gateway, is journaled
    once (`web:ID`, voice), answered in the app through the Gateway, and not
    posted on Telegram.
 
 usage: j_integradora_bridge.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry, daimon-engine-flag and telecodex are taken from beside them)
-With CORE_OLD_ENGINE_OFF=1 the Gateway runs with the old engine switched off.
+
 """
 import datetime
 import copy
@@ -97,45 +97,23 @@ class Rig:
     own = {}  # settings of the entry, for a journey that adds some
 
     def __init__(self):
-        from session_requests_io import Sessions
+        from gateway_journey import Gateway
         self.tmp = tempfile.TemporaryDirectory(prefix='core-integradora-bridge-')
         self.root = pathlib.Path(self.tmp.name)
         self.store = self.root / 'flag.sqlite'
-        self.j = Sessions(OLD, control=True)
-        with open(self.j.config, 'a') as fh:
-            fh.write(f'\n[engine_flag]\nstore = "{self.store}"\n')
+        self.j = j = Gateway(OLD)
+        j.flag(self.store)
         self.proc = None
-        j = self.j
-        # As Telegram does, the fixture confirms an update only through the
-        # next poll's offset: the Gateway stopped below may drop a poll's
-        # answer it had not taken yet, and is then given the update again
-        # (#1845: the fixture's default handed `/status` once, and a stop that
-        # caught that answer in flight lost it from the old store).
+        # As Telegram does, the fixture confirms an update only through the next
+        # poll's offset.
         j.acknowledged_updates = True
-        j.prepare(seed_entry=True)
-        # Each update the fixture sent is the old engine's before it stops, so
-        # the final continuity check never depends on when that stop came.
-        j.wait(lambda: j.row('SELECT count(*) FROM incoming_updates WHERE update_id BETWEEN 1 AND ?',
-                             (j.sequence,))[0][0] == j.sequence, 30)
-        # Tribu and voice need the interaction profile prepare() wrote.
-        j.stop()
+        self.chat = 100
+        self.general = f'{self.chat}:1'
+        assert cli(self.store, 'assign', self.general, 'new')['engine'] == 'new'
         self.tribu_setup()
         self.voice_setup()
-        # The same journey with the old engine switched off (j_shutdown.py).
-        if os.environ.get('CORE_OLD_ENGINE_OFF') == '1':
-            text = j.config.read_text()
-            j.config.write_text(text.replace('[engine_flag]\n', '[engine_flag]\nold_engine_off = true\n'))
-        j.start()
-        j.wait_control_socket(j.socket)
+        j.prepare()
         j.wait_control_socket(self.tribu_socket)
-        self.chat = j.row('SELECT chat_id FROM sessions WHERE thread_id=1')[0][0]
-        self.general = f'{self.chat}:1'
-        assert j.row('SELECT codex_thread_id FROM sessions WHERE thread_id=1')[0][0], 'the general has a native session'
-        self.native = j.row('SELECT codex_thread_id FROM sessions WHERE thread_id=1')[0][0]
-        j.idle()
-        # Single writer: from here the new core owns the Integradora.
-        self.old_starts = self.native_starts()
-        assert cli(self.store, 'assign', self.general, 'new')['engine'] == 'new'
         self.bot = FakeBot()
         self.config = {
             'dir': str(self.root / 'entry'),
@@ -164,7 +142,7 @@ class Rig:
 
     def tribu_setup(self):
         """A synthetic Tribu authority (TLS) and the listener's configuration
-        (tests/tribu_interaction_io.py)."""
+        of its own."""
         private = self.root / 'tribu'
         private.mkdir(mode=0o700)
         cert, key = private / 'ca.pem', private / 'key.pem'
@@ -241,13 +219,6 @@ print(json.dumps({'text':json.loads((root/'transcripts.json').read_text())[diges
             client.sendall(json.dumps(request).encode() + b'\n')
             return json.loads(client.makefile('rb').readline())
 
-    def native_starts(self):
-        """Native turns the old engine opened on the general's thread."""
-        with self.j.lock:
-            return sum(1 for r in self.j.rpc if r.get('method') in ('turn/start', 'turn/startBoundedIfIdle', 'turn/steer')
-                       and (r['params'].get('threadId') == self.native
-                            or r['params'].get('turn', {}).get('threadId') == self.native))
-
     def tail(self):
         self.log.flush()
         return (self.root / 'entry.log').read_bytes()[-3000:].decode(errors='replace')
@@ -296,24 +267,24 @@ def heartbeat(x):
     path.write_text(json.dumps({'clock': 1, 'offers': [
         {'incident_id': 'i-1', 'producer_id': 'journey', 'processing_state': 'open', 'severity': 'high',
          'note': f'disk almost full [fixture:reply={answer}]'}]}))
-    paused = j.read('heartbeat', 'pause')['result']
+    paused = j.control('heartbeat', 'pause')['result']
     generation = str(paused['generation'])
     expiry = int((datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=10)).timestamp() * 1000)
-    j.read('heartbeat', 'configure-resources', generation, json.dumps({
+    j.control('heartbeat', 'configure-resources', generation, json.dumps({
         'contract_id': str(uuid.uuid4()), 'max_provider_attempts': 12, 'provider_attempts_per_execution': 3,
         'max_request_bytes': 1024 * 1024, 'execution_seconds': 60, 'expires_at_unix_ms': expiry}))
-    configured = j.read('heartbeat', 'configure-producer', generation, json.dumps({
+    configured = j.control('heartbeat', 'configure-producer', generation, json.dumps({
         'interval_seconds': 30, 'max_checks': 12, 'expires_at_unix_ms': expiry, 'matrix_replies': False,
         'workflows': False, 'session_progress': False,
         'reports': [{'id': 'incidents', 'path': str(path), 'pointers': ['/offers']}]}))['result']
-    j.read('heartbeat', 'resume-lane', 'reports', str(configured['lanes']['reports']['generation']))
-    j.read('heartbeat', 'resume', generation)
+    j.control('heartbeat', 'resume-lane', 'reports', str(configured['lanes']['reports']['generation']))
+    j.control('heartbeat', 'resume', generation)
 
     items = wait('the batch is journaled for the new core', lambda: x.journal('heartbeat'), 120)
     wait('the new conversation answered it in its topic', lambda: x.posts(answer), 60)
     status = wait('the old producer recorded it reviewed', lambda: (
         lambda s: s if s['producer']['pending'] is False and s['producer']['cursor_entries'] >= 1 else None)(
-        j.read('heartbeat', 'status')['result']), 60)
+        j.control('heartbeat', 'status')['result']), 60)
     time.sleep(2)
     items = x.journal('heartbeat')
     text = items[0]['payload']['text']
@@ -327,12 +298,11 @@ def heartbeat(x):
               'author': originals[0]['author'] if originals else None,
               'harness_read_batch': x.harness_read('[Heartbeat batch '),
               'topic_echoes': len(x.posts(answer)),
-              'old_native_turns': x.native_starts() - x.old_starts,
               'return_phases': sorted({p for (p,) in phases}),
               'pending': status['producer']['pending']}
     assert counts == {'journal_items': 1, 'inlined_report': True, 'old_reader_named': False, 'applied': 1,
                       'new_core_originals': 1, 'author': {'kind': 'module', 'name': 'heartbeat'},
-                      'harness_read_batch': 1, 'topic_echoes': 1, 'old_native_turns': 0,
+                      'harness_read_batch': 1, 'topic_echoes': 1,
                       'return_phases': ['accepted_terminal_reviewed'], 'pending': False}, counts
     report('H heartbeat batch journaled, answered in the topic, reviewed once', counts)
 
@@ -340,13 +310,13 @@ def heartbeat(x):
 def app_submission(x):
     j = x.j
     answer = f'APP-ANSWER-{time.time_ns()}'
-    binding = j.read('presentation', 'list', '0', '0')['result']['binding']
+    binding = j.control('presentation', 'list', '0', '0')['result']['binding']
     body = {'id': str(uuid.uuid4()), 'binding': binding, 'text': f'from the app [fixture:reply={answer}]'}
-    submitted = j.read('input', 'submit', json.dumps(body))['result']
+    submitted = j.control('input', 'submit', json.dumps(body))['result']
     assert submitted['phase'] == 'journaled', submitted
 
     def shown():
-        page = j.read('presentation', 'list', '0', '0')['result']
+        page = j.control('presentation', 'list', '0', '0')['result']
         return [i for i in page['items'] if i['kind'] == 'integrator_answer' and answer in i.get('preview', '')]
     wait('the answer is shown in the app', shown, 60)
     receipts = wait('the Gateway receipt', lambda: [r for r in x.flag_rows(
@@ -363,38 +333,35 @@ def app_submission(x):
               'receipt_native': receipts[0][3].startswith('native:'),
               'shown_in_app': len(shown()),
               'telegram_posts': len(x.posts(answer)),
-              'harness_read': x.harness_read('from the app'),
-              'old_native_turns': x.native_starts() - x.old_starts}
+              'harness_read': x.harness_read('from the app')}
     assert counts == {'journal_items': 1, 'new_core_originals': 1,
                       'surface': 'web', 'author': {'kind': 'human', 'id': '100'}, 'destination': [x.general, body['id']],
                       'gateway_deliveries': 1, 'receipt_native': True, 'shown_in_app': 1, 'telegram_posts': 2,  # what was asked and its answer: j_copies.py
-                      'harness_read': 1, 'old_native_turns': 0}, counts
+                      'harness_read': 1}, counts
     report('W DaimonApp submission answered in the app through the Gateway', counts)
 
 
 def app_command(x):
-    j, asked = x.j, 'Status of Integradora (new engine)'
-    binding = j.read('presentation', 'list', '0', '0')['result']['binding']
+    j, asked = x.j, 'Status of Integradora'
+    binding = j.control('presentation', 'list', '0', '0')['result']['binding']
     body = {'id': str(uuid.uuid4()), 'binding': binding, 'text': '/status'}
-    submitted = j.read('input', 'submit', json.dumps(body))['result']
+    submitted = j.control('input', 'submit', json.dumps(body))['result']
     assert submitted['phase'] == 'journaled', submitted
 
     def shown(asked=asked):
-        page = j.read('presentation', 'list', '0', '0')['result']
+        page = j.control('presentation', 'list', '0', '0')['result']
         return [i['preview'] for i in page['items'] if i['kind'] == 'integrator_answer' and asked in i.get('preview', '')]
     wait('the status is shown in the app', shown, 60)
     body = {**body, 'id': str(uuid.uuid4()), 'text': '/model'}
-    assert j.read('input', 'submit', json.dumps(body))['result']['phase'] == 'journaled'
+    assert j.control('input', 'submit', json.dumps(body))['result']['phase'] == 'journaled'
     wait('the model is told in the app', lambda: shown("The model is the harness's default."), 60)
     body = {**body, 'id': str(uuid.uuid4()), 'text': '/pending'}
-    assert j.read('input', 'submit', json.dumps(body))['result']['phase'] == 'journaled'
+    assert j.control('input', 'submit', json.dumps(body))['result']['phase'] == 'journaled'
     wait('what waits is told in the app', lambda: shown('Waiting for you in Integradora: '), 60)
     time.sleep(2)
     counts = {'shown_in_app': len(shown()), 'says_harness_and_state': 'Harness: reference' in shown()[0] and 'State: ' in shown()[0],
-              'telegram_posts': len(x.posts(asked)), 'harness_read': sum(x.harness_read(t) for t in ('/status', '/model', '/pending')),
-              'old_native_turns': x.native_starts() - x.old_starts}
-    assert counts == {'shown_in_app': 1, 'says_harness_and_state': True, 'telegram_posts': 0, 'harness_read': 0,
-                      'old_native_turns': 0}, (counts, shown())
+              'telegram_posts': len(x.posts(asked)), 'harness_read': sum(x.harness_read(t) for t in ('/status', '/model', '/pending'))}
+    assert counts == {'shown_in_app': 1, 'says_harness_and_state': True, 'telegram_posts': 0, 'harness_read': 0}, (counts, shown())
     report("C /status and /model typed in DaimonApp to the new core's general are answered there", counts)
 
 
@@ -434,12 +401,11 @@ def controller(x):
               'status_error': status['result']['isError'],
               'status_has_producer': 'producer' in status_body,
               'dispatch_refused': refused['result']['isError'] and 'consult' in refused['result']['content'][0]['text'],
-              'other_refused': other['result']['isError'] and 'general' in other['result']['content'][0]['text'],
-              'old_native_turns': x.native_starts() - x.old_starts}
+              'other_refused': other['result']['isError'] and 'general' in other['result']['content'][0]['text']}
     assert counts == {'server': 'gateway', 'tools': ['interaction_controller'], 'catalog_error': False,
                       'catalog_has': ['goal_inspect', 'heartbeat_control', 'matrix_response', 'workflow_advance'],
                       'status_error': False, 'status_has_producer': True, 'dispatch_refused': True,
-                      'other_refused': True, 'old_native_turns': 0}, counts
+                      'other_refused': True}, counts
     report('G the general reaches the Gateway duties through --new-core-mcp', counts)
 
 
@@ -465,7 +431,7 @@ def stopped_batch(x):
     j.admit('/resume', topic=1)
 
     def checks():
-        return j.read('heartbeat', 'status')['result']['producer']['checks']
+        return j.control('heartbeat', 'status')['result']['producer']['checks']
     seen = checks()
     wait('two more checks', lambda: checks() >= seen + 2, 150)
     same = len(x.journal('heartbeat')) - before
@@ -475,15 +441,14 @@ def stopped_batch(x):
     wait('what is new is offered', lambda: len(x.journal('heartbeat')) > before + 1, 150)
     wait('it is answered in the topic', lambda: x.posts(answer), 90)
     wait('then reviewed', lambda: return_phases(x).count('accepted_terminal_reviewed') >= 2
-         and j.read('heartbeat', 'status')['result']['producer']['pending'] is False, 60)
+         and j.control('heartbeat', 'status')['result']['producer']['pending'] is False, 60)
     items = x.journal('heartbeat')
     counts = {'cut_posted': len(x.posts(cut)), 'journal_items_unchanged': same, 'journal_items': len(items) - before,
               'new_offered': 'the network is down' in items[-1]['payload']['text'],
               'unreviewed': return_phases(x).count('accepted_terminal_unreviewed'),
-              'topic_echoes': len(x.posts(answer)),
-              'old_native_turns': x.native_starts() - x.old_starts}
+              'topic_echoes': len(x.posts(answer))}
     assert counts == {'cut_posted': 0, 'journal_items_unchanged': 1, 'journal_items': 2, 'new_offered': True,
-                      'unreviewed': 1, 'topic_echoes': 1, 'old_native_turns': 0}, counts
+                      'unreviewed': 1, 'topic_echoes': 1}, counts
     report('S a batch a Stop cut ends without a review and is not offered again until its report changes', counts)
 
 
@@ -508,10 +473,9 @@ def tribe(x):
               'new_core_originals': len(originals),
               'harness_read': x.harness_read('what is new'),
               'topic_echoes': len(x.posts(answer)),
-              'old_inputs': x.j.row("SELECT count(*) FROM conversation_inputs WHERE json_extract(doc,'$.tribu_source.record.id')=?", (ident,))[0][0],
-              'old_native_turns': x.native_starts() - x.old_starts}
+              'old_inputs': x.j.row("SELECT count(*) FROM conversation_inputs WHERE json_extract(doc,'$.tribu_source.record.id')=?", (ident,))[0][0]}
     assert counts == {'admitted': True, 'again_ok': True, 'journal_items': 1, 'new_core_originals': 1,
-                      'harness_read': 1, 'topic_echoes': 1, 'old_inputs': 0, 'old_native_turns': 0}, counts
+                      'harness_read': 1, 'topic_echoes': 1, 'old_inputs': 0}, counts
     report('T Tribu request journaled once and answered in the topic', counts)
 
 
@@ -538,11 +502,11 @@ def voice(x):
     capture = folder / ident
     with open(os.open(capture, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as fh:
         fh.write(data)
-    binding = j.read('input', 'voice', 'capabilities')['result']['binding']
-    j.read('input', 'voice', 'submit', json.dumps({'binding': binding, 'id': ident, 'audio_sha256': digest, 'mime': 'audio/wav'}))
+    binding = j.control('input', 'voice', 'capabilities')['result']['binding']
+    j.control('input', 'voice', 'submit', json.dumps({'binding': binding, 'id': ident, 'audio_sha256': digest, 'mime': 'audio/wav'}))
 
     def shown():
-        page = j.read('presentation', 'list', '0', '0')['result']
+        page = j.control('presentation', 'list', '0', '0')['result']
         return [i for i in page['items'] if i['kind'] == 'integrator_answer' and answer in i.get('preview', '')]
     wait('the voice answer is shown in the app', shown, 90)
     wait('both in Telegram', lambda: len(x.posts(answer)) >= 2, 90)  # a copy waits for room in the bot's budget
@@ -557,11 +521,9 @@ def voice(x):
               'author': originals[0]['author'] if originals else None,
               'old_phase': j.row('SELECT phase FROM conversation_inputs WHERE id=?', (ident,))[0][0],
               'shown_in_app': len(shown()),
-              'telegram_posts': len(x.posts(answer)),
-              'old_native_turns': x.native_starts() - x.old_starts}
+              'telegram_posts': len(x.posts(answer))}
     assert counts == {'journal_items': 1, 'voice': True, 'transcript_journaled': True, 'new_core_originals': 1,
-                      'surface': 'web', 'author': {'kind': 'human', 'id': '100'}, 'old_phase': 'journaled', 'shown_in_app': 1, 'telegram_posts': 2,
-                      'old_native_turns': 0}, counts
+                      'surface': 'web', 'author': {'kind': 'human', 'id': '100'}, 'old_phase': 'journaled', 'shown_in_app': 1, 'telegram_posts': 2}, counts
     report('V voice capture transcribed, journaled once and answered in the app', counts)
 
 

@@ -718,7 +718,7 @@ const COW: SessionKey = SessionKey {
 
 impl Staying {
     async fn new() -> Self {
-        let (app, db, dir, driver) = general_with_bee(Engine::Old);
+        let (app, db, dir, driver) = general_with_bee(Engine::Gateway);
         app.shared
             .store
             .ensure_session(COW, 100, &app.shared.session_defaults)
@@ -1210,7 +1210,7 @@ async fn a_message_from_the_app_for_the_general_has_its_files() {
 #[tokio::test]
 async fn words_like_an_order_keep_their_file_when_they_wait_in_the_journal() {
     for owned in [false, true] {
-        let engine = if owned { Engine::New } else { Engine::Old };
+        let engine = if owned { Engine::New } else { Engine::Gateway };
         let (mut app, _db, dir, driver) = general_on(engine);
         with_door(&mut app, &dir, true);
         let file = kept_file(&app, &dir);
@@ -1238,7 +1238,7 @@ async fn words_like_an_order_keep_their_file_when_they_wait_in_the_journal() {
 /// number of both.
 #[tokio::test]
 async fn the_gateway_and_the_core_count_the_topics_of_a_being_with_no_telegram_as_one() {
-    let (mut app, _db, dir, mut driver) = general_on(Engine::Old);
+    let (mut app, _db, dir, mut driver) = general_on(Engine::Gateway);
     with_door(&mut app, &dir, true);
     telegram_ingress::engine_flag_pass(&app).await;
     assert_eq!(driver.local_topic(100, "new/1", None).unwrap(), None);

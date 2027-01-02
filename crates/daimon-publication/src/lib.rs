@@ -1,11 +1,11 @@
 //! # daimon-publication
 //!
 //! Signed conversation publications to the tribe (#1829): one implementation
-//! of `dm.visibility.publication/v1` that both engines commit to.
+//! of `dm.visibility.publication/v1` that the Gateway and the entry commit to.
 //!
 //! The Matrix body's native journal asks its owner's App to publish an
 //! exchange to a configured surface and audience (`[interaction.
-//! matrix_publication]` in the old engine, `matrix_publication` in a new-core
+//! matrix_publication]` in the Gateway, `matrix_publication` in a new-core
 //! entry). The owner retains the exact immutable request in an
 //! audience-protected journal, commits a receipt body, and only then signs it
 //! with the owner's Ed25519 custody. A repeated request returns the same
@@ -17,7 +17,7 @@
 //! in daimon-matrix `docs/portable-human-visibility.md`.
 //!
 //! What differs between the engines is only how a conversation is named in
-//! its store (the old engine's `sessions.id` and native binding, the entry's
+//! its store (the Gateway's `sessions.id` and native binding, the entry's
 //! own conversation and core session) and what pauses admission (a Stop, a
 //! maintenance writer, a handover). Callers resolve those and pass them in;
 //! the tables, the checks, the signing and the retention are here.

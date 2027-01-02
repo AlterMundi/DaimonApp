@@ -1,5 +1,5 @@
 """DaimonMemoryKit's own sleep beside a production entry, for the journeys that
-harvest a conversation (j_harvest.py, j_harvest_move.py): its scripts are run
+harvest a conversation (j_harvest.py): its scripts are run
 as they are in a checkout of theirs, never copied. Simulated: the model's
 answer, the service manager that starts the sleep, and the hours of silence.
 

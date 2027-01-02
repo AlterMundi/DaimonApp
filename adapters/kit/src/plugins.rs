@@ -1,6 +1,6 @@
 //! The plugins the daimon's owner selected for Claude (`--plugin-dir`, #1630).
 //! A directory is a plugin, or a catalog of skills, which Claude gets as the
-//! plugin the old engine makes of it. Each is checked at each native start;
+//! plugin the Gateway makes of it. Each is checked at each native start;
 //! one that does not pass is left out, with its reason in `plugins.json` in
 //! the state directory, and the session runs without it.
 
@@ -15,7 +15,7 @@ use crate::driver::Kit;
 
 /// The report of the latest native start, in the state directory.
 pub const REPORT: &str = "plugins.json";
-/// The plugin made of a catalog, as the old engine names it: its skills are
+/// The plugin made of a catalog, as the Gateway names it: its skills are
 /// known as `compaii-shared:NAME`.
 const CATALOG: &str = "compaii-shared";
 /// What a plugin may hold beside Markdown and its license. Anything else could
@@ -77,7 +77,7 @@ fn held(root: &Path, path: &Path, seen: &mut HashSet<PathBuf>) -> Result<(), Str
     }
     let info = std::fs::metadata(&real).map_err(|e| format!("a file cannot be read: {e}"))?;
     let mode = info.permissions().mode();
-    // The old engine's rule: the user's own group is the user.
+    // The Gateway's rule: the user's own group is the user.
     let group = info.gid() == rustix::process::getgid().as_raw();
     if !own(&info) || mode & 0o002 != 0 || (mode & 0o020 != 0 && !group) {
         return Err("a file that another user owns or can write".into());
@@ -109,7 +109,7 @@ fn names(directory: &Path) -> Result<Vec<String>, String> {
     Ok(names)
 }
 
-/// Names the old engine takes for a skill.
+/// Names the Gateway takes for a skill.
 fn skill_name(name: &str) -> bool {
     name.len() <= 80
         && name.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())

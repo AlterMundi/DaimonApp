@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use crate::commands::admit_command_in;
-use crate::store::{FlagStore, i, journal_in, stop_first_in};
+use crate::store::{FlagStore, i, journal_in};
 use crate::{
     Admission, CommandAdmission, ConversationKey, EntryPoint, FlagError, IngressKind, installed,
 };
@@ -196,9 +196,6 @@ impl FlagStore {
                 CommandAdmission::NotTaken => Some(
                     "the release that serves that conversation does not take it. Nothing was changed",
                 ),
-                CommandAdmission::Moving => Some(
-                    "that conversation is changing engine now. Nothing was changed; send it again in a moment",
-                ),
                 CommandAdmission::OldEngine => {
                     Some("nobody that takes it serves that conversation. Nothing was changed")
                 }
@@ -211,9 +208,6 @@ impl FlagStore {
                 Way::Control => IngressKind::Control,
                 _ => IngressKind::Human,
             };
-            if it.item["op"] == "stop" {
-                stop_first_in(&tx, &key, now)?;
-            }
             let taken = journal_in(&tx, &key, EntryPoint::Web, kind, it.dedup, it.item, now)?;
             let Admission::Journaled { .. } = taken else {
                 return Ok(Given::Refused("nobody takes what is for it"));

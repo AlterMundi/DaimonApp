@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Conversations of the new core ask each other directly (#1778): two
-production entries sharing one engine flag store, with no old engine between
+production entries sharing one engine flag store, with the Gateway not between
 them, the reference adapter and a fake Bot API.
 
 D1. a goal turn in Alpha consults Beta by name; Beta answers; Alpha receives
@@ -13,8 +13,8 @@ D8. Alpha withdraws one request of several by itself, with no Stop: Beta,
     which runs it already, finishes it, and its answer is suppressed.
 D9. Alpha withdraws a request that waits behind Beta's turn: it never runs.
     A new request is answered after both.
-D4. a conversation the old engine owns is still asked through the old
-    engine: the request stays pending in the ledger for it.
+D4. a conversation that no entry has is asked through the
+    Gateway: the request stays pending in the ledger for it.
 D5. Alpha and Beta ask each other at the same time: each gets the other's
     answer, once.
 D6. a person orders A, then B, then C with one message: Alpha asks Beta and,
@@ -280,7 +280,7 @@ def withdraws_waiting():
         assert of(flag, cid) == ('withdrawn', 'withdrawn', []), of(flag, cid)
 
 
-def old_owner():
+def no_entry_has_it():
     with pair() as (alpha, beta, flag):
         with contextlib.closing(sqlite3.connect(flag, timeout=10)) as db, db:
             db.execute("INSERT INTO conversations(id, name, at) VALUES(?, 'Gamma', 0)", (f'{CHAT}:10',))
@@ -376,7 +376,7 @@ if __name__ == '__main__':
          ('D3 a Stop withdraws the request; the late answer is suppressed', stop_withdraws),
          ('D8 a conversation withdraws its running request by itself; the late answer is suppressed', withdraws_running),
          ('D9 a conversation withdraws its waiting request: it never runs', withdraws_waiting),
-         ('D4 a conversation of the old engine is still asked through it', old_owner),
+         ('D4 a conversation that no entry has is asked through the Gateway', no_entry_has_it),
          ('D5 two conversations ask each other at once, one return each', both_ways),
          ('D6 one order goes from Alpha to Beta to Gamma; a Stop ends it', chain),
          ('D7 an arbiter answers once and forwards nothing', arbiter),

@@ -1189,46 +1189,6 @@ fn a_reset_wait_resumes_when_due_after_routine_attention() {
     assert!(resumed(&mut s, &sid).is_some(), "resumed at the reset");
 }
 
-/// A provider's reset moves with the conversation to an engine that is
-/// already running (no recovery there): the hook is refused until the
-/// reset, and the retry is scheduled on the new engine, running at the
-/// reset with no restart and no hook (#1823 review).
-#[test]
-fn a_reset_wait_moves_to_a_running_engine_and_resumes_there_when_due() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("core.db");
-    let (mut a, sid) = waiting(&path, Wait::Reset);
-    routine_turn(&mut a, &sid);
-    let t = a.t();
-    a.core
-        .hold_for_handover(t, &daimon_core::ids::ConversationId::new("c1"), "test")
-        .unwrap();
-    let bundle = a.core.export_conversation(&c("c1")).unwrap();
-
-    let mut b = Sim::with(
-        CoreConfig {
-            id_space: "b".into(),
-            ..limited()
-        },
-        Store::memory().unwrap(),
-        caps(),
-    );
-    b.now = a.now;
-    let t = b.t();
-    b.core.import_conversation(t, &bundle).unwrap();
-    assert!(b.core.verify_conversation(&bundle).unwrap().is_empty());
-    let t = b.t();
-    b.core.activate_conversation(t, &c("c1"), "test").unwrap();
-    b.drain();
-    b.boot(&sid);
-    assert_eq!(ask(&mut b, &sid), Err(ContinuationRefusal::Waiting));
-    b.advance(60_000);
-    assert!(resumed(&mut b, &sid).is_none(), "not before the reset");
-    b.advance(3_600_000);
-    let (turn, _) = resumed(&mut b, &sid).expect("resumed on the new engine at the reset");
-    assert!(continuation(&b, &turn));
-}
-
 /// The rollback gate (#1823 review): a binary without the wake class stops
 /// at a routine turn and would resume these goals at once, so they are
 /// named until the wait no longer sits behind routine attention.
@@ -1379,11 +1339,19 @@ fn a_queued_routine_original_at_rest_is_named_for_a_rollback() {
         "empty queue"
     );
     let t = s.t();
-    s.core.hold_for_handover(t, &c("c1"), "test").unwrap();
+    s.core
+        .place_hold(
+            t,
+            &HoldScope::Conversation { id: c("c1") },
+            "test".into(),
+            "test".into(),
+            u64::MAX / 4,
+            false,
+        )
+        .unwrap();
     s.routine("c1", "an incident");
     s.drain();
-    let rest = s.core.rest(&c("c1")).unwrap();
-    assert!(!rest.running_turn && !rest.in_flight, "{rest:?}");
+    assert!(s.obs().turns.iter().all(|t| t.result.is_some()));
     assert!(
         s.obs()
             .originals

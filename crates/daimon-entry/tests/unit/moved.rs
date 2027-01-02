@@ -2,6 +2,8 @@ use daimon_core::Store;
 use daimon_core::model::{DeliveryState, Surface};
 use serde_json::json;
 
+use std::path::Path;
+
 use super::*;
 use crate::ledger::sim::{self, Sim};
 
@@ -18,20 +20,17 @@ fn config(dir: &Path) -> Config {
     .unwrap()
 }
 
-fn handover() -> Handover {
-    serde_json::from_value(json!({
-        "id": "h1", "conversation": TOPIC, "from": "old", "to": "new",
-        "expected_revision": 1, "step": "positioned", "lease_until": 9, "started_at": 1_000
-    }))
-    .unwrap()
-}
-
 /// As the import of a move leaves it.
 fn moved(dir: &Path, text: &str) -> (Config, Vec<TakenOff>) {
     let c = config(dir);
-    let bundle = dir.join("handover-h1.json.gz");
-    std::fs::write(dir.join("handover-h1.taken-off.txt"), text).unwrap();
-    keep(&c, &handover(), &bundle).unwrap();
+    // With the record of the move, which a release of before kept in it.
+    let kept_there = json!({"id": "h1", "since": 1_000, "text": text, "record": "/move.json"});
+    std::fs::create_dir(dir.join("handover")).unwrap();
+    std::fs::write(
+        dir.join("handover/h1.taken-off.json"),
+        kept_there.to_string(),
+    )
+    .unwrap();
     let all = kept(&c);
     (c, all)
 }
@@ -140,34 +139,9 @@ fn a_long_one_is_told_whole_and_a_turn_of_before_does_not_count() {
     assert_eq!(all.matches("every day ").count(), 900);
 }
 
-/// One tells it, by the write that ends the move: the core, or an opener of
-/// an earlier release that ended it. Half way it is nobody yet.
-#[test]
-fn the_record_of_the_move_says_who_tells_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_, all) = moved(dir.path(), GOAL);
-    let record = dir.path().join("move.json");
-    assert_eq!(teller(&all[0]), Teller::Core, "no record");
-    for (id, state, cleared, is) in [
-        ("h1", "moving", false, Teller::NotKnown),
-        ("h1", "moving", true, Teller::NotKnown),
-        ("h1", "moved", true, Teller::Opener),
-        ("h1", "moved", false, Teller::Core),
-        ("h2", "moving", true, Teller::Core),
-    ] {
-        let r = json!({"id": id, "state": state, "cleared": cleared});
-        std::fs::write(&record, r.to_string()).unwrap();
-        assert_eq!(teller(&all[0]), is, "{r}");
-    }
-    std::fs::write(&record, "{").unwrap();
-    assert_eq!(teller(&all[0]), Teller::NotKnown);
-}
-
-/// A move that took nothing off leaves nothing to tell.
+/// One that left nothing to tell has no file.
 #[test]
 fn with_nothing_taken_off_there_is_nothing_to_tell() {
     let dir = tempfile::tempdir().unwrap();
-    let c = config(dir.path());
-    keep(&c, &handover(), &dir.path().join("handover-h1.json.gz")).unwrap();
-    assert!(kept(&c).is_empty());
+    assert!(kept(&config(dir.path())).is_empty());
 }

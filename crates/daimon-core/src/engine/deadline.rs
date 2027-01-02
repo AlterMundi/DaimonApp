@@ -547,7 +547,7 @@ impl Core {
     }
 
     /// A late text waits while its conversation is stopped or paused by the
-    /// loop brake. A handover does not lift that: it waits for it too.
+    /// loop brake.
     pub(crate) fn late_text_waits(&self, d: &Delivery) -> bool {
         d.late.is_some()
             && d.conversation

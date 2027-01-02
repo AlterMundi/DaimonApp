@@ -162,7 +162,7 @@ pub fn tick(
 }
 
 /// As [`tick`], writing only to conversations `allowed` names (an entry
-/// with an engine flag: the conversations this engine may write now).
+/// with an engine flag: the conversations this core may write now).
 pub fn tick_where(
     core: &mut Core,
     now: Timestamp,

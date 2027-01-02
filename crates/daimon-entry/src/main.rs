@@ -2,9 +2,9 @@
 //!
 //! The production entry of the new core (docs/core-rewrite-entry.md). It
 //! serves exactly the conversations the engine flag names `new`, today one:
-//! #Rewrite. The old engine stays the only Telegram poller and the only
+//! #Rewrite. The Gateway stays the only Telegram poller and the only
 //! DaimonApp backend; because the flag's owner record names the new core
-//! from the conversation's creation, every entry point of the old engine
+//! from the conversation's creation, every entry point of the Gateway
 //! journals the conversation's ingress instead of serving it. This entry:
 //!
 //! - takes those items from the flag journal (claim, apply once, ack; after
@@ -13,22 +13,16 @@
 //!   relay that holds the token;
 //! - answers what came from DaimonApp (a web or voice submission, or the
 //!   human's message routed here from the app) in the app, by handing those
-//!   deliveries to the old Gateway through the flag store (#1785);
+//!   deliveries to the Gateway through the flag store (#1785);
 //! - takes the heartbeat batches and the paired human's Tribu requests that
 //!   the Gateway journals for it, and shows what it says about them in its
 //!   topic (#1785);
-//! - takes session requests from old-engine conversations at a local door
+//! - takes session requests from conversations of the Gateway at a local door
 //!   (or, with `cross_engine`, from the journal), executes them and returns
 //!   their results as ledger events; it asks no other conversation yet;
-//! - refuses to start unless the flag names it the owner, or a handover
-//!   moves the conversation here: one writer;
-//! - takes the new core's steps of a handover into it (handover.rs): a
-//!   conversation of the old engine with its history moves here in place
-//!   (R2, a *held* start: nothing is served until the flag names this core
-//!   the owner).
+//! - refuses to start unless the flag names it the owner: one writer.
 //!
-//! There is no way back and no direct ingress: moving a conversation back is
-//! not a path this entry offers (Nicolás, 2026-12-13).
+//! There is no direct ingress.
 //!
 //! `daimon-entry <config.json>`; see [`Config`]. When ready it writes
 //! `{"status": "127.0.0.1:PORT", "pid": N}` to `ready_file`.
@@ -54,7 +48,6 @@ mod deliveries;
 mod direction;
 mod door;
 mod gateway;
-mod handover;
 mod heard;
 mod holds;
 mod http;
@@ -126,7 +119,7 @@ pub(crate) struct Config {
     pub adapters: BTreeMap<String, AdapterFile>,
     /// The conversation this entry serves.
     pub conversation: Home,
-    /// The engine flag store shared with the old engine.
+    /// The engine flag store shared with the Gateway.
     pub flag_store: PathBuf,
     /// The loopback Bot API relay base (`http://127.0.0.1:PORT/bot`). None:
     /// this being has no Telegram, and [`Self::app_home`] says where it is.
@@ -241,23 +234,23 @@ pub(crate) struct Config {
     /// answered with that.
     #[serde(default)]
     pub voice: Option<media::Voice>,
-    /// Whether a session request that an old-engine conversation left in the
+    /// Whether a session request that a conversation of the Gateway left in the
     /// journal runs here. Off (the default): it is refused.
     #[serde(default)]
     pub cross_engine: bool,
-    /// The local door (#1694): the owner-only socket where the old engine
+    /// The local door (#1694): the owner-only socket where the Gateway
     /// hands over its conversations' requests, with `cross_engine` on or
     /// off. None: no door.
     #[serde(default)]
     pub door: Option<PathBuf>,
     /// A consultation of a conversation this core does not serve is asked
-    /// through the old Gateway, by its selector (#1728). Off by default:
+    /// through the Gateway, by its selector (#1728). Off by default:
     /// this conversation asks no other.
     #[serde(default)]
     pub ask_outside: bool,
     /// This conversation may change the goal of others without the person's
-    /// message behind each change, as every one of theirs could with the old
-    /// engine (their standing grant of `owned_sessions`). `false` takes it
+    /// message behind each change, as every one of theirs could with the
+    /// Gateway (their standing grant of `owned_sessions`). `false` takes it
     /// from this one: only the person's decision.
     #[serde(default)]
     pub coordinates: Option<bool>,
@@ -278,14 +271,13 @@ pub(crate) struct Config {
     /// gives it the general's duties (role.rs). None: a topic like any other.
     #[serde(default)]
     pub role: Option<role::Role>,
-    /// What a held start imports (R2 into this core, handover.rs): the old
-    /// engine's bundle for the handover in progress. Read only while a
-    /// handover moves the conversation here.
-    #[serde(default)]
-    pub handover: Option<handover::HandoverConfig>,
+    /// Of a conversation from before the core: what its move
+    /// read. Its file still says it, and nothing reads it.
+    #[serde(default, rename = "handover")]
+    _handover: serde::de::IgnoredAny,
     /// Signed conversation publications to the tribe (#1829,
     /// publication.rs): the resource, as `[interaction.matrix_publication]`
-    /// names it for the old engine (surface, audience, signing custody).
+    /// names it for the Gateway (surface, audience, signing custody).
     /// Set with `publication_socket`. None: no publication is served.
     #[serde(default)]
     pub matrix_publication: Option<daimon_publication::PublicationConfig>,
@@ -294,7 +286,7 @@ pub(crate) struct Config {
     #[serde(default)]
     pub publication_socket: Option<PathBuf>,
     /// The paired human's integrator stream in DaimonApp and the Mini App
-    /// (#1827, stream.rs): the old Gateway's store, where this conversation's
+    /// (#1827, stream.rs): the Gateway's store, where this conversation's
     /// originals, replies and statuses are recorded beside the other topics'.
     /// None: the app does not show this conversation's turns.
     #[serde(default)]
@@ -479,9 +471,9 @@ pub(crate) struct Arbiter {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Home {
-    /// `CHAT:THREAD`, the key the flag and the old engine use.
+    /// `CHAT:THREAD`, the key the flag and the Gateway use.
     pub id: String,
-    /// Its title: how the other conversations of this engine ask it by
+    /// Its title: how the other conversations of the core ask it by
     /// name (#1778).
     pub name: String,
     /// The harness name the adapter serves.
@@ -1029,9 +1021,6 @@ fn main() {
             std::process::exit(alerts::told_by_start(kind, &args[1..]));
         }
     }
-    if args.first().map(String::as_str) == Some("movable") {
-        std::process::exit(handover::movable(&args[1..]));
-    }
     if args.first().map(String::as_str) == Some("publication-hold") {
         std::process::exit(publication::hold_cli(&args[1..]));
     }
@@ -1043,7 +1032,7 @@ fn main() {
     }
     let path = args.first().cloned().unwrap_or_else(|| {
         eprintln!(
-            "usage: daimon-entry <config.json> | renew <config.json> --reason TEXT | switch-harness <config.json> --harness NAME --reason TEXT | goal-pause <config.json> --id ID ... | rollback-check <config.json> [--for N] | takes-over <config.json> | not-opened <config.json> WHY | keeps-ending <config.json> WHY | movable <bundle.json.gz> | publication-hold <config.json> ..."
+            "usage: daimon-entry <config.json> | renew <config.json> --reason TEXT | switch-harness <config.json> --harness NAME --reason TEXT | goal-pause <config.json> --id ID ... | rollback-check <config.json> [--for N] | takes-over <config.json> | not-opened <config.json> WHY | keeps-ending <config.json> WHY | publication-hold <config.json> ..."
         );
         std::process::exit(2);
     });
@@ -1105,7 +1094,7 @@ pub(crate) fn core_config(config: &Config) -> CoreConfig {
             base_context: Some(body::base_context(config)),
             ..AdapterConfig::default()
         },
-        // Ids never collide with the old engine's or a test entry's.
+        // Ids never collide with the Gateway's or a test entry's.
         id_space: "e".into(),
         // Its journal holds what the core has not seen yet (a voice being
         // written down, a Stop): a carried goal waits for it.
@@ -1324,40 +1313,27 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
     let mut store = FlagStore::open(&config.flag_store).map_err(|e| e.to_string())?;
     // One writer per conversation key, before anything is read or written
     // there: a second entry for the same key (whatever its directory) refuses
-    // to start. The lock lives beside the flag store both engines share and is
+    // to start. The lock lives beside the flag store the Gateway and the entry share and is
     // held for the life of this process (released by the kernel when it ends).
     let _writer = writer_lock(&config.flag_store, &key, Duration::ZERO)?;
-    // One writer: the flag must name this core the owner before it serves,
-    // or a handover must be moving the conversation here (a held start).
-    let owner = store.owner(&key).map_err(|e| e.to_string())?;
-    let moving = store.handover(&key).map_err(|e| e.to_string())?;
-    let held = match (&owner.engine, &moving) {
-        (Some(Engine::New), None) => false,
-        (Some(Engine::New), Some(_)) => return Err(format!("{key} has a handover in progress")),
-        (Some(Engine::Old) | None, Some(h)) if h.to == Engine::New => true,
-        (Some(engine), _) => {
-            return Err(format!(
-                "the engine flag names {engine} the owner of {key}; assign it to new, or move it here by R2 (runbook)"
-            ));
-        }
-        (None, _) => {
-            return Err(format!(
-                "the engine flag names nobody the owner of {key}: it sleeps, with the old engine switched off; move it here by R2 (runbook)"
-            ));
-        }
-    };
+    // One writer: the flag must name this core the owner before it serves.
+    if store.owner(&key).map_err(|e| e.to_string())?.engine != Some(Engine::New) {
+        return Err(format!(
+            "the engine flag does not name this core the owner of {key}"
+        ));
+    }
     if config.opened_by_itself && store.born(&key).map_err(|e| e.to_string())? {
         config.open_at_birth =
             daimon_engine_flag::acceptance::open_at_birth(&config.conversation.harness);
     }
     // No valid standing identity refuses the start. Not silent: holding the
-    // writer lock, and with the flag naming this engine the owner, its
+    // writer lock, and with the flag naming this core the owner, its
     // identity episode is opened first (#1848); a blocked duplicate never
     // gets here.
     let text = match role::compose(&config, standing.as_deref()) {
         Ok(text) => text,
         Err(e) => {
-            if let Some(a) = config.alerts.as_ref().filter(|_| !held) {
+            if let Some(a) = config.alerts.as_ref() {
                 let flag = Flag(Mutex::new(store));
                 alerts::startup_refused(&config, a, &flag, &e);
             }
@@ -1369,7 +1345,7 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
     config.of_projects = match project::Settings::beside(path) {
         Ok(of) => of,
         Err(e) => {
-            if let Some(a) = config.alerts.as_ref().filter(|_| !held) {
+            if let Some(a) = config.alerts.as_ref() {
                 alerts::opening_refused(&config, a, &Flag(Mutex::new(store)), &e);
             }
             return Err(e);
@@ -1399,41 +1375,7 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
     if let Some(c) = &crossing {
         c.waits_for_projects()?;
     }
-    if held {
-        let ended = handover::incoming(
-            &mut core,
-            &flag,
-            &key,
-            &mut |h| {
-                handover::translated(
-                    &config,
-                    h,
-                    &|| {
-                        flag.with(|s| s.stopped_asleep(&key))
-                            .ok_or("engine flag store poisoned")?
-                            .map(|stop| stop.map(|e| Timestamp(e.at)))
-                            .map_err(|e| e.to_string())
-                    },
-                    // With the old engine on, the ones that stay answer.
-                    &|| {
-                        flag.with(|s| if s.is_off()? { s.stays() } else { Ok(vec![]) })
-                            .ok_or("engine flag store poisoned")?
-                            .map_err(|e| e.to_string())
-                    },
-                )
-            },
-            &mut || std::thread::sleep(Duration::from_millis(250)),
-        )?;
-        if let handover::Held::Aborted(reason) = ended {
-            // The old engine keeps the conversation; nothing was served here.
-            eprintln!("daimon-entry: not serving {key}: {reason}");
-            return Ok(());
-        }
-    }
-    // A copy a handover imported runs here once the flag released it (also
-    // after a restart between the release and this point).
-    handover::activate(&mut core, &ConversationId::new(&config.conversation.id))?;
-    // The other entries of this engine find it by its name (#1778): the one
+    // The other entries of the core find it by its name (#1778): the one
     // a /rename gave it, else the configured one.
     let name = settings
         .get()
@@ -1747,6 +1689,8 @@ fn status(
             }
             // The person's last pause of everything on this host.
             h["pause"] = json!(flag.with(|s| s.pause()).and_then(Result::ok).flatten());
+            // What this binary was built from: `scripts/v1_acceptance.py` reads it in the file.
+            h["commit"] = json!(daimon_engine_flag::acceptance::commit());
             // Which release serves, and why not yet the one that is to.
             h["release"] = view.crossing.map_or_else(
                 || json!({ "error": "not started by start-topic: it follows no release" }),

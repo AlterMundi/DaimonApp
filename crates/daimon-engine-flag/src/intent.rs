@@ -1,4 +1,4 @@
-//! Withdrawal intents (review crosscheck item 6): a stop, or an R3 import,
+//! Withdrawal intents (review crosscheck item 6): a stop
 //! withdraws obligations in this store and changes a conversation's state
 //! in another store. The two commits cannot be one, so the intent is
 //! written here first, with its id and epoch; while it is open no event of
@@ -23,7 +23,7 @@ pub(crate) const INTENTS: &str =
 /// One intent to withdraw obligations of a requester.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WithdrawalIntent {
-    /// Its stable id (the stop's or the import's).
+    /// Its stable id (the stop's).
     pub id: String,
     /// The requester whose obligations it withdraws.
     pub requester: ConversationKey,
@@ -31,9 +31,6 @@ pub struct WithdrawalIntent {
     pub obligation: Option<String>,
     /// When it was decided (milliseconds).
     pub epoch: u64,
-    /// The handover it belongs to (an R3 import): it closes admission only
-    /// while that handover is in progress.
-    pub handover: Option<String>,
 }
 
 /// True when an open intent covers the obligation, whatever its state (a
@@ -43,7 +40,7 @@ pub(crate) fn closes(conn: &Connection, obligation: &str) -> Result<bool, FlagEr
         "SELECT EXISTS(SELECT 1 FROM obligations o JOIN withdrawal_intents w ON w.requester = o.requester
            WHERE o.id = ?1 AND w.resolved_at IS NULL
            AND (w.obligation IS NULL OR w.obligation = o.id)
-           AND (w.handover IS NULL OR EXISTS(SELECT 1 FROM handovers h WHERE h.id = w.handover)))",
+           AND w.handover IS NULL)",
         params![obligation],
         |r| r.get(0),
     )?)
@@ -79,9 +76,9 @@ impl FlagStore {
             Some(_) => {}
             None => {
                 tx.execute(
-                    "INSERT INTO withdrawal_intents(id, requester, obligation, epoch, handover, created_at)
-                     VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![w.id, w.requester.as_str(), w.obligation, i(w.epoch), w.handover, i(now)],
+                    "INSERT INTO withdrawal_intents(id, requester, obligation, epoch, created_at)
+                     VALUES(?1, ?2, ?3, ?4, ?5)",
+                    params![w.id, w.requester.as_str(), w.obligation, i(w.epoch), i(now)],
                 )?;
             }
         }
@@ -127,7 +124,7 @@ impl FlagStore {
         requester: Option<&ConversationKey>,
     ) -> Result<Vec<WithdrawalIntent>, FlagError> {
         let mut q = self.conn.prepare(
-            "SELECT id, requester, obligation, epoch, handover FROM withdrawal_intents
+            "SELECT id, requester, obligation, epoch FROM withdrawal_intents
              WHERE resolved_at IS NULL AND (?1 IS NULL OR requester = ?1) ORDER BY created_at, rowid",
         )?;
         let rows = q.query_map(params![requester.map(ConversationKey::as_str)], |r| {
@@ -136,7 +133,6 @@ impl FlagStore {
                 requester: ConversationKey::new(r.get::<_, String>(1)?),
                 obligation: r.get(2)?,
                 epoch: u64::try_from(r.get::<_, i64>(3)?).unwrap_or(0),
-                handover: r.get(4)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)

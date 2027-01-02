@@ -30,7 +30,7 @@ pub const GIVEN_AGAIN: &str = "\n[core: that was refused only because the turn t
 
 impl TopicGoalChange {
     /// The change in words: what a conversation that reads it as an ordinary
-    /// request (one of the old engine, or of an earlier release) is asked.
+    /// request (one of the Gateway, or of an earlier release) is asked.
     pub fn words(&self) -> String {
         let what = match self {
             Self::Set { objective } => {
@@ -512,7 +512,7 @@ impl Core {
             let request = match &o.author {
                 Author::Session { .. } => true,
                 Author::Conversation { .. } => consultation().is_some_and(|c| c.request == o.id),
-                // As the old engine's requests came.
+                // As the Gateway's requests came.
                 Author::Module { name } => name.starts_with("session_request "),
                 _ => false,
             };

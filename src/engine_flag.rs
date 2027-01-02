@@ -241,7 +241,7 @@ impl EngineFlag {
         // This process starts: the handlers of an earlier one are gone and
         // can no longer write, so their direct admissions stop holding rest.
         store
-            .release_engine_admissions(Engine::Old)
+            .release_engine_admissions(Engine::Gateway)
             .context("Could not release the earlier process's admissions")?;
         Ok(Self {
             store: Some(Mutex::new(store)),
@@ -529,7 +529,6 @@ impl EngineFlag {
             seq,
             owner,
             duplicate,
-            ..
         }) = admission
         {
             tracing::info!(conversation = %key(k), seq, owner = named(owner), duplicate, entry = entry.as_str(),
@@ -681,7 +680,7 @@ impl EngineFlag {
     pub(crate) fn reserve(&self, k: SessionKey) -> Result<Option<ConfirmGuard<'_>>> {
         let granted = self.with(|s| {
             let revision = s.owner(&key(k))?.revision;
-            s.bridge_reserve(&key(k), Engine::Old, revision, now())
+            s.bridge_reserve(&key(k), Engine::Gateway, revision, now())
         })?;
         Ok(granted.flatten().map(|id| ConfirmGuard {
             flag: self,
@@ -693,7 +692,7 @@ impl EngineFlag {
     /// conversation now (0 without a flag for it).
     pub(crate) fn admissions_held(&self, k: SessionKey) -> Result<u64> {
         Ok(self
-            .with(|s| s.admissions_of(&key(k), Engine::Old))?
+            .with(|s| s.admissions_of(&key(k), Engine::Gateway))?
             .unwrap_or(0))
     }
 
@@ -754,7 +753,7 @@ impl EngineFlag {
         kind: EventKind,
         body: &Value,
     ) -> Result<()> {
-        self.with(|s| s.emit_answer(obligation, event_id, kind, body, Engine::Old, now()))?;
+        self.with(|s| s.emit_answer(obligation, event_id, kind, body, Engine::Gateway, now()))?;
         Ok(())
     }
 
@@ -767,7 +766,7 @@ impl EngineFlag {
         kind: EventKind,
         text: &str,
     ) -> Result<()> {
-        self.with(|s| s.emit_notice(obligation, event_id, kind, text, Engine::Old, now()))?;
+        self.with(|s| s.emit_notice(obligation, event_id, kind, text, Engine::Gateway, now()))?;
         Ok(())
     }
 
@@ -843,7 +842,7 @@ impl EngineFlag {
     /// Events this Gateway must deliver to requesting conversations it owns.
     pub(crate) fn pending_events(&self) -> Result<Vec<ObligationEvent>> {
         Ok(self
-            .with(|s| s.pending_events(Engine::Old))?
+            .with(|s| s.pending_events(Engine::Gateway))?
             .unwrap_or_default())
     }
 
@@ -909,7 +908,7 @@ impl EngineFlag {
     /// The requester's receipt of an event (once; a second call returns the
     /// first receipt).
     pub(crate) fn deliver(&self, event_id: &str, receipt: &str) -> Result<()> {
-        self.with(|s| s.deliver(event_id, Engine::Old, receipt, now()))?;
+        self.with(|s| s.deliver(event_id, Engine::Gateway, receipt, now()))?;
         Ok(())
     }
 

@@ -20,7 +20,7 @@ fn asks_for_a_topic(core: &mut daimon_core::Core) {
 }
 
 /// A Topic that the conversation asks for has a number of this host, once the
-/// Gateway said which are taken, and its owner is the new engine. Telegram is
+/// Gateway said which are taken, and its owner is the new core. Telegram is
 /// asked nothing.
 #[test]
 fn a_topic_is_made_with_no_telegram() {
@@ -50,9 +50,9 @@ fn a_topic_is_made_with_no_telegram() {
     // Nobody opened entries yet: it is written down for whoever does, before
     // it is told as made, and it is found by its name.
     let born = vec![(ConversationKey::topic(100, 42), "Garden".to_string())];
-    assert_eq!(flag.born_here().unwrap(), born);
+    assert_eq!(flag.owned_here().unwrap(), born);
     flag.opener_worked(1).unwrap();
-    assert_eq!(flag.born_here().unwrap(), born);
+    assert_eq!(flag.owned_here().unwrap(), born);
     let named = flag.conversation_named("#garden").unwrap();
     assert_eq!(named, Some(born[0].clone()));
     assert!(w.posts.lock().unwrap().is_empty());

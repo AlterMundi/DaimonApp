@@ -1,30 +1,22 @@
-//! What a move took off a conversation, its goal, told to its person by this
-//! core: once, in its Topic, at the first turn that it has here, whoever opens
-//! that turn. The text is fixed and comes with the move
-//! (`handover-ID.taken-off.txt`, `scripts/topic/move_topic.py`). Nobody reads
-//! an answer to know whether it was said: it is a notice of the core like any
-//! other, and that it arrived is what its delivery says.
-//!
-//! One of the two tells it, and the record of the move (`move.json`) says
-//! which, in the write that ends it: with `cleared` the opener does, as those
-//! of an earlier release do when they end a move that this one began and left
-//! half way. Until it ended nobody knows, and this waits.
+//! What a move took off a conversation from before the core, its
+//! goal, told to its person by this core: once, in its Topic, at the first turn
+//! that it has here, whoever opens that turn. The text is fixed and came with
+//! the move (`handover/ID.taken-off.json`). Nobody reads an answer to know
+//! whether it was said: it is a notice of the core like any other, and that it
+//! arrived is what its delivery says.
 //!
 //! The file outlives the notice. Whether it is due is read again on every
 //! change, and that it was queued is kept by the commit that queues it: a cut
 //! on either side neither loses it nor tells it twice.
 
-use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use daimon_core::host::HostHandle;
-use daimon_core::ids::{ConversationId, Timestamp};
-use daimon_core::model::ReturnAddress;
+use daimon_core::ids::{ConversationId, DeliveryId, Timestamp};
+use daimon_core::model::{Audience, Delivery, DeliveryKind, DeliveryState, ReturnAddress};
 use daimon_core::{Core, CoreError};
-use daimon_engine_flag::Handover;
 use serde::{Deserialize, Serialize};
 
-use crate::handover::{files, notices, write_whole};
 use crate::{Config, call, ingress};
 
 /// How the copy of this core is named, after the id of the move.
@@ -38,61 +30,13 @@ struct TakenOff {
     since: Timestamp,
     /// What its person reads.
     text: String,
-    /// The record of the move, of its opener.
-    record: PathBuf,
-}
-
-/// Who tells it.
-#[derive(Debug, PartialEq, Eq)]
-enum Teller {
-    Core,
-    Opener,
-    /// The move is half way, or its record cannot be read now.
-    NotKnown,
-}
-
-fn teller(taken: &TakenOff) -> Teller {
-    let body = match std::fs::read(&taken.record) {
-        Ok(body) => body,
-        // Whoever moved it keeps none: it has nothing to tell it by.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Teller::Core,
-        Err(_) => return Teller::NotKnown,
-    };
-    let Ok(r) = serde_json::from_slice::<serde_json::Value>(&body) else {
-        return Teller::NotKnown;
-    };
-    if r["id"] != taken.id.as_str() {
-        return Teller::Core; // of a later move: this one ended, and was not of the opener
-    }
-    match (r["state"].as_str(), r["cleared"].as_bool()) {
-        (Some("moved"), Some(false)) => Teller::Core,
-        (Some("moved"), Some(true)) => Teller::Opener,
-        _ => Teller::NotKnown,
-    }
-}
-
-/// Keeps with this core what the move took off, if it took something. Before
-/// the import: a conversation is never here without it.
-pub(crate) fn keep(config: &Config, h: &Handover, bundle: &Path) -> Result<(), String> {
-    let beside = bundle.with_extension("").with_extension("taken-off.txt");
-    let text = match std::fs::read_to_string(&beside) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(format!("{}: {e}", beside.display())),
-    };
-    let kept = TakenOff {
-        id: h.id.clone(),
-        since: Timestamp(h.started_at),
-        text,
-        record: bundle.with_file_name("move.json"),
-    };
-    let body = serde_json::to_vec(&kept).map_err(|e| e.to_string())?;
-    write_whole(&files(config).join(format!("{}{KEPT}", h.id)), &body)
 }
 
 /// What this core has to tell, or told: which of both, its store says.
 fn kept(config: &Config) -> Vec<TakenOff> {
-    let there = std::fs::read_dir(files(config)).into_iter().flatten();
+    let there = std::fs::read_dir(config.dir.join("handover"))
+        .into_iter()
+        .flatten();
     let of_a_move = there.flatten().map(|f| f.path()).filter(|p| {
         let name = p.file_name().and_then(|n| n.to_str());
         name.is_some_and(|n| n.ends_with(KEPT))
@@ -103,6 +47,63 @@ fn kept(config: &Config) -> Vec<TakenOff> {
             body.and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
                 .inspect_err(|e| eprintln!("daimon-entry: {}: {e}", path.display()))
                 .ok()
+        })
+        .collect()
+}
+
+/// Room for a part's number ("12/34" and a blank line).
+const PART_LABEL: usize = 24;
+
+/// A text for the person at `home`, pending until this core publishes it,
+/// under an id of the move. One over the surface's limit is in ordered parts,
+/// as any answer is: the first under that id, the next ones under it with
+/// `-p000002`, `-p000003`... (a fixed width: parts are published in the order
+/// of their ids).
+fn notices(
+    conversation: &ConversationId,
+    home: &ReturnAddress,
+    first: &str,
+    text: &str,
+) -> Vec<Delivery> {
+    // Several parts carry their number: one sent again later can be placed.
+    let limit = home.surface.text_limit().unwrap_or(usize::MAX);
+    let mut texts = daimon_core::segment::segments(text, limit);
+    if texts.len() > 1 {
+        texts = daimon_core::segment::segments(text, limit - PART_LABEL);
+        let of = texts.len();
+        for (i, t) in texts.iter_mut().enumerate() {
+            *t = format!("{}/{of}\n\n{t}", i + 1);
+        }
+    }
+    let parts = u32::try_from(texts.len()).unwrap_or(u32::MAX);
+    let created_at = Timestamp::now();
+    (0u32..)
+        .zip(texts)
+        .map(|(part, text)| Delivery {
+            id: DeliveryId::new(if part == 0 {
+                first.to_owned()
+            } else {
+                format!("{first}-p{:06}", part + 1)
+            }),
+            conversation: Some(conversation.clone()),
+            turn: None,
+            covers: Vec::new(),
+            destination: home.clone(),
+            audience: Audience::Everyone,
+            part,
+            parts,
+            kind: DeliveryKind::Notice,
+            text,
+            file: None,
+            state: DeliveryState::Pending,
+            created_at,
+            late: None,
+            said: None,
+            progress: None,
+            quiet: false,
+            speaks_to: None,
+            cut: None,
+            aloud: None,
         })
         .collect()
 }
@@ -134,21 +135,6 @@ pub(crate) fn run(handle: &HostHandle, config: &Config) {
     while !left.is_empty() {
         let mut waits = Vec::new();
         for taken in left {
-            match teller(&taken) {
-                Teller::Core => {}
-                Teller::Opener => {
-                    // For good, whatever that record says of a later move.
-                    let of_this = files(config).join(format!("{}{KEPT}", taken.id));
-                    if let Err(e) = std::fs::remove_file(&of_this) {
-                        eprintln!("daimon-entry: {}: {e}", of_this.display());
-                    }
-                    continue;
-                }
-                Teller::NotKnown => {
-                    waits.push(taken);
-                    continue;
-                }
-            }
             let conv = ConversationId::new(&config.conversation.id);
             let (home, this) = (ingress::home(config, None), taken.clone());
             match call(handle, move |core, now| {

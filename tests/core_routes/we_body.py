@@ -1,5 +1,5 @@
 """A body of the being that is a conversation of the new core (`/we`), for j_matrix.py: the production entry on a real harness's adapter, with
-that body's grant, and what the old engine's configuration calls the body. Which harness it is matters to no scenario, so it is named only here."""
+that body's grant, and what the Gateway's configuration calls the body. Which harness it is matters to no scenario, so it is named only here."""
 import contextlib
 import pathlib
 

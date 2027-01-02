@@ -1,9 +1,9 @@
 """Takes a seat of the Claude account pool for one native session (#1628).
 
 The adapter runs this text as `python3 -B -c TEXT BROKER POOL` with one JSON
-request on standard input. BROKER is the old engine's own
+request on standard input. BROKER is the Gateway's own
 `adapters/claude/account-pool.py`: its rules, its pool file, its
-`rotation.sqlite3` and its one immediate transaction serve both engines. This
+`rotation.sqlite3` and its one immediate transaction serve the Gateway and the entry. This
 only puts its steps in order for a session of the new core. The answer names a
 slot, its directory and an opaque name of its account, never the account.
 """
@@ -29,7 +29,7 @@ def opaque(account):
 
 
 def exclude(broker, pool, *, account, until):
-    """Keeps both engines off an account until then. It is the broker's own
+    """Keeps the Gateway and the entry off an account until then. It is the broker's own
     limit, which each release of it reads; its functions take one only for a
     window of the plan or for the seat a session is pinned to now. False when
     the pool has no such account: nobody can run on it, and the adapter keeps
@@ -52,7 +52,7 @@ def tell(count):
 
 
 def unblock(broker, pool, native):
-    """The session has a seat: no move of it waits any more. The old engine
+    """The session has a seat: no move of it waits any more. The Gateway
     does this with the scope of a completed turn, which this one has not."""
     with broker.Transaction(pool) as db:
         broker.clear_move_block(db, native, "served", int(time.time()))
@@ -150,7 +150,7 @@ def main():
     broker = load(sys.argv[1])
     pool = broker.load_pool(sys.argv[2])
     request = json.load(sys.stdin)
-    # What the provider said of a seat counts for both engines, before any choice.
+    # What the provider said of a seat counts for the Gateway and the entry, before any choice.
     for reading in request["readings"]:
         broker.observe(pool, reading, directory=request["directory"])
     recorded = [out["account"] for out in request["out"] if exclude(broker, pool, **out)]

@@ -4,7 +4,7 @@
 //! a private directory where it is named by its SHA-256, and goes to the turn
 //! as an attachment of its message when the harness declares that it takes it
 //! and is given it as is. A voice message is written down by the command the
-//! old engine uses (`[voice]` of its configuration), after the same checks;
+//! Gateway uses (`[voice]` of its configuration), after the same checks;
 //! what it wrote is shown to the person. Any other file, and one the harness is
 //! not given as is (a sound a harness does not take, a file larger than it is
 //! given), is kept: a copy for this user only in the `incoming/` directory of
@@ -87,7 +87,7 @@ const CHANGED: &str = "what Telegram gives now is not the file that came before;
 const LOST: &str = "its copy in the workspace changed and its original is no longer here nor at Telegram; send it again";
 
 /// Who writes speech down: `transcription_command` and `timeout_seconds` of
-/// the old engine's `[voice]`. The command gets the file's path as its last
+/// the Gateway's `[voice]`. The command gets the file's path as its last
 /// argument and answers `{"text": "..."}`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1323,7 +1323,7 @@ impl Reader {
         self.config.attachments().join(hex)
     }
 
-    /// Speech as text, as the old engine takes it: the whole clip is decoded
+    /// Speech as text, as the Gateway takes it: the whole clip is decoded
     /// first and silence is not sent; the command runs once, and what it did
     /// not finish is not asked again.
     fn transcribe(&self, file: &Attachment, path: &Path) -> Result<String, String> {

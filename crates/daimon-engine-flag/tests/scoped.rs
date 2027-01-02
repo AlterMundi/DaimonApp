@@ -14,7 +14,7 @@ fn a_host_of_one_conversation_never_takes_another_conversations_items() {
     for (k, d) in [(&a, "tg:1"), (&b, "tg:2")] {
         s.admit(
             k,
-            Engine::Old,
+            Engine::Gateway,
             EntryPoint::Telegram,
             IngressKind::Human,
             d,
@@ -73,9 +73,9 @@ fn a_host_of_one_conversation_never_takes_another_conversations_items() {
 fn an_item_for_another_conversation_is_journaled_for_its_owner() {
     let mut s = FlagStore::memory().expect("store");
     let (old, new) = (ConversationKey::new("1:7"), ConversationKey::new("1:9"));
-    s.assign(&old, Engine::Old, 1).expect("assign old");
+    s.assign(&old, Engine::Gateway, 1).expect("assign old");
     s.assign(&new, Engine::New, 1).expect("assign new");
-    for (k, engine) in [(&old, Engine::Old), (&new, Engine::New)] {
+    for (k, engine) in [(&old, Engine::Gateway), (&new, Engine::New)] {
         for duplicate in [false, true] {
             let got = s
                 .journal_for_owner(

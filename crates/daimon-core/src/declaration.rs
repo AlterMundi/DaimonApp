@@ -1,7 +1,7 @@
 //! The `<daimon-result>` declaration a harness appends to an answer that
 //! addresses session-request instructions: which requests it answers, which
 //! instructions it covered, completed or deferred. It is evidence for the
-//! requesting side, never words for a person: the old engine strips it from
+//! requesting side, never words for a person: the Gateway strips it from
 //! every human-facing text and from history, and so does the core (M5
 //! finding 2).
 //!

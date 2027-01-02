@@ -795,7 +795,7 @@ const CHANGED: [&str; 3] = [
 /// Put in place of the harness until the turn's session is looked up.
 const ON_HARNESS: &str = "in this conversation";
 
-/// From when the record is. What came from the old engine may have no date.
+/// From when the record is. What came from the Gateway may have no date.
 #[derive(Default)]
 struct Began {
     first: Option<Timestamp>,

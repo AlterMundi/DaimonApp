@@ -202,7 +202,7 @@ fn an_answer_corrects_the_notice_that_there_was_none() {
             id,
             EventKind::FinalUnconfirmed,
             "None.",
-            Engine::Old,
+            Engine::Gateway,
             3,
         )
         .unwrap()
@@ -213,12 +213,12 @@ fn an_answer_corrects_the_notice_that_there_was_none() {
     assert!(s.unanswered().unwrap().is_empty());
     assert_eq!(ids(&s, false), [(vec!["n1".to_owned()], true)]);
     let emit = |s: &mut FlagStore, body: &serde_json::Value| {
-        s.emit_answer(&o, "a1", EventKind::Completed, body, Engine::Old, 4)
+        s.emit_answer(&o, "a1", EventKind::Completed, body, Engine::Gateway, 4)
     };
     // What comes before the answer does not present itself as the answer.
     let more = json!({"text": "Half done.", "parts": []});
     assert!(
-        s.emit_answer(&o, "p1", EventKind::Progress, &more, Engine::Old, 4)
+        s.emit_answer(&o, "p1", EventKind::Progress, &more, Engine::Gateway, 4)
             .unwrap()
     );
     assert_eq!(s.obligation_events(&alpha()).unwrap()[1].body, more);
@@ -238,7 +238,7 @@ fn an_answer_corrects_the_notice_that_there_was_none() {
     let mut s = FlagStore::memory().unwrap();
     let (_, o) = consulted(&mut s);
     assert!(
-        s.emit_answer(&o, "a1", EventKind::Completed, &answer, Engine::Old, 4)
+        s.emit_answer(&o, "a1", EventKind::Completed, &answer, Engine::Gateway, 4)
             .unwrap()
     );
     assert!(!notice(&mut s, "n1"));
@@ -268,11 +268,12 @@ fn compaction_keeps_a_claimed_item_until_its_engine_applied_it() {
     let k = alpha();
     let seq = {
         let mut s = FlagStore::open(&path).unwrap();
-        // The new engine receives it for a conversation the old one owns:
-        // journaled for the owner.
+        s.assign(&k, Engine::New, 1).unwrap();
+        // The Gateway receives it for a conversation of the new core:
+        // journaled for its entry.
         s.admit(
             &k,
-            Engine::New,
+            Engine::Gateway,
             EntryPoint::Telegram,
             IngressKind::Human,
             "u-1",
@@ -280,10 +281,10 @@ fn compaction_keeps_a_claimed_item_until_its_engine_applied_it() {
             10,
         )
         .unwrap();
-        let taken = s.claim(Engine::Old, 20, 10).unwrap();
+        let taken = s.claim(Engine::New, 20, 10).unwrap();
         assert_eq!(taken.len(), 1);
         assert_eq!(
-            s.cursor(&k, Engine::Old).unwrap(),
+            s.cursor(&k, Engine::New).unwrap(),
             taken[0].seq,
             "the cursor moved"
         );
@@ -298,19 +299,19 @@ fn compaction_keeps_a_claimed_item_until_its_engine_applied_it() {
     let mut s = FlagStore::open(&path).unwrap();
     // After the reopen (a crash before the effect) the engine applies it
     // again, once.
-    let again = s.unapplied(Engine::Old).unwrap();
+    let again = s.unapplied(Engine::New).unwrap();
     assert_eq!(again.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![seq]);
     assert!(
-        s.claim(Engine::Old, 30, 10).unwrap().is_empty(),
+        s.claim(Engine::New, 30, 10).unwrap().is_empty(),
         "never claimed twice"
     );
-    s.ack(Engine::Old, seq).unwrap();
-    assert!(s.unapplied(Engine::Old).unwrap().is_empty(), "applied once");
+    s.ack(Engine::New, seq).unwrap();
+    assert!(s.unapplied(Engine::New).unwrap().is_empty(), "applied once");
     // Applied and old enough: now it goes.
     assert_eq!(s.compact(1_000_000, 100).unwrap(), 1);
     assert!(s.journal(&k).unwrap().is_empty());
-    assert!(s.unapplied(Engine::Old).unwrap().is_empty());
-    assert!(s.claim(Engine::Old, 40, 10).unwrap().is_empty());
+    assert!(s.unapplied(Engine::New).unwrap().is_empty());
+    assert!(s.claim(Engine::New, 40, 10).unwrap().is_empty());
 }
 
 // ---- item 5 ----------------------------------------------------------------
@@ -327,16 +328,16 @@ fn a_withdrawal_before_the_first_admission_suppresses_the_effect() {
     );
     let ev = "req-1:completed:o-2";
     assert_eq!(
-        s.admit_effect(ev, Engine::Old, 6).unwrap(),
+        s.admit_effect(ev, Engine::Gateway, 6).unwrap(),
         EffectAdmission::Withdrawn
     );
     // The receiver holds no effect: it records the suppression.
     let r = s
-        .deliver(ev, Engine::Old, "suppressed:request withdrawn", 7)
+        .deliver(ev, Engine::Gateway, "suppressed:request withdrawn", 7)
         .unwrap();
     assert_eq!(r, "suppressed:request withdrawn");
     assert_eq!(
-        s.admit_effect(ev, Engine::Old, 8).unwrap(),
+        s.admit_effect(ev, Engine::Gateway, 8).unwrap(),
         EffectAdmission::Delivered(r.clone()),
         "settled once"
     );
@@ -364,22 +365,28 @@ fn a_delivery_before_the_withdrawal_keeps_its_first_receipt() {
     ledger(&mut s, &[("req-1:completed:o-2", EventKind::Completed)]);
     let ev = "req-1:completed:o-2";
     assert_eq!(
-        s.admit_effect(ev, Engine::Old, 5).unwrap(),
+        s.admit_effect(ev, Engine::Gateway, 5).unwrap(),
         EffectAdmission::Admitted
     );
-    assert_eq!(s.deliver(ev, Engine::Old, "instr-9", 6).unwrap(), "instr-9");
+    assert_eq!(
+        s.deliver(ev, Engine::Gateway, "instr-9", 6).unwrap(),
+        "instr-9"
+    );
     assert!(
         s.withdraw(&alpha(), None, 7).unwrap().is_empty(),
         "already returned"
     );
-    assert_eq!(s.deliver(ev, Engine::Old, "late", 8).unwrap(), "instr-9");
     assert_eq!(
-        s.deliver(ev, Engine::Old, "suppressed:request withdrawn", 9)
+        s.deliver(ev, Engine::Gateway, "late", 8).unwrap(),
+        "instr-9"
+    );
+    assert_eq!(
+        s.deliver(ev, Engine::Gateway, "suppressed:request withdrawn", 9)
             .unwrap(),
         "instr-9"
     );
     assert_eq!(
-        s.admit_effect(ev, Engine::Old, 10).unwrap(),
+        s.admit_effect(ev, Engine::Gateway, 10).unwrap(),
         EffectAdmission::Delivered("instr-9".into())
     );
     assert_eq!(s.obligation("req-1").unwrap().unwrap().state, "returned");
@@ -395,7 +402,7 @@ fn an_admission_before_the_withdrawal_is_not_suppressed_by_it() {
     ledger(&mut s, &[("req-1:progress:1", EventKind::Progress)]);
     let ev = "req-1:progress:1";
     assert_eq!(
-        s.admit_effect(ev, Engine::Old, 5).unwrap(),
+        s.admit_effect(ev, Engine::Gateway, 5).unwrap(),
         EffectAdmission::Admitted
     );
     assert_eq!(
@@ -403,12 +410,15 @@ fn an_admission_before_the_withdrawal_is_not_suppressed_by_it() {
         vec!["req-1".to_string()]
     );
     assert_eq!(
-        s.admit_effect(ev, Engine::Old, 7).unwrap(),
+        s.admit_effect(ev, Engine::Gateway, 7).unwrap(),
         EffectAdmission::Admitted
     );
-    assert_eq!(s.deliver(ev, Engine::Old, "instr-3", 8).unwrap(), "instr-3");
     assert_eq!(
-        s.deliver(ev, Engine::Old, "instr-4", 9).unwrap(),
+        s.deliver(ev, Engine::Gateway, "instr-3", 8).unwrap(),
+        "instr-3"
+    );
+    assert_eq!(
+        s.deliver(ev, Engine::Gateway, "instr-4", 9).unwrap(),
         "instr-3",
         "first receipt"
     );
@@ -424,7 +434,7 @@ fn only_the_requesters_owner_admits_an_effect() {
     let mut s = FlagStore::memory().unwrap();
     ledger(&mut s, &[("req-1:progress:1", EventKind::Progress)]);
     assert!(s.admit_effect("req-1:progress:1", Engine::New, 5).is_err());
-    assert!(s.admit_effect("no-such-event", Engine::Old, 5).is_err());
+    assert!(s.admit_effect("no-such-event", Engine::Gateway, 5).is_err());
     assert!(steps(&s).is_empty());
 }
 
@@ -445,7 +455,7 @@ fn the_order_of_admission_and_withdrawal_survives_a_reopen() {
             ],
         );
         assert_eq!(
-            s.admit_effect(first, Engine::Old, 5).unwrap(),
+            s.admit_effect(first, Engine::Gateway, 5).unwrap(),
             EffectAdmission::Admitted
         );
     }
@@ -458,15 +468,15 @@ fn the_order_of_admission_and_withdrawal_survives_a_reopen() {
     }
     let mut s = FlagStore::open(&path).unwrap();
     assert_eq!(
-        s.admit_effect(first, Engine::Old, 7).unwrap(),
+        s.admit_effect(first, Engine::Gateway, 7).unwrap(),
         EffectAdmission::Admitted
     );
     assert_eq!(
-        s.admit_effect(second, Engine::Old, 7).unwrap(),
+        s.admit_effect(second, Engine::Gateway, 7).unwrap(),
         EffectAdmission::Withdrawn
     );
-    s.deliver(first, Engine::Old, "instr-1", 8).unwrap();
-    s.deliver(second, Engine::Old, "suppressed:request withdrawn", 8)
+    s.deliver(first, Engine::Gateway, "instr-1", 8).unwrap();
+    s.deliver(second, Engine::Gateway, "suppressed:request withdrawn", 8)
         .unwrap();
     assert_eq!(
         steps(&s),
@@ -653,9 +663,10 @@ fn an_effect_waits_while_a_stop_of_its_requester_settles() {
             ("req-1:completed:o-2", EventKind::Completed),
         ],
     );
-    s.admit_effect("req-1:progress:1", Engine::Old, 3).unwrap();
+    s.admit_effect("req-1:progress:1", Engine::Gateway, 3)
+        .unwrap();
     assert_eq!(
-        s.deliver("req-1:progress:1", Engine::Old, "instr-1", 4)
+        s.deliver("req-1:progress:1", Engine::Gateway, "instr-1", 4)
             .unwrap(),
         "instr-1"
     );
@@ -664,11 +675,11 @@ fn an_effect_waits_while_a_stop_of_its_requester_settles() {
         requester: alpha(),
         obligation: None,
         epoch: 5,
-        handover: None,
     };
     s.intend_withdrawal(&stop, 5).unwrap();
     assert_eq!(
-        s.admit_effect("req-1:progress:1", Engine::Old, 6).unwrap(),
+        s.admit_effect("req-1:progress:1", Engine::Gateway, 6)
+            .unwrap(),
         EffectAdmission::Delivered("instr-1".into()),
         "an existing receipt first"
     );
@@ -678,7 +689,7 @@ fn an_effect_waits_while_a_stop_of_its_requester_settles() {
         "only the owner decides"
     );
     assert_eq!(
-        s.admit_effect(ev, Engine::Old, 6).unwrap(),
+        s.admit_effect(ev, Engine::Gateway, 6).unwrap(),
         EffectAdmission::Settling
     );
     assert_eq!(
@@ -690,7 +701,7 @@ fn an_effect_waits_while_a_stop_of_its_requester_settles() {
     s.withdraw_intended(&stop.id, 7).unwrap();
     s.resolve_withdrawal(&stop.id, 8).unwrap();
     assert_eq!(
-        s.admit_effect(ev, Engine::Old, 9).unwrap(),
+        s.admit_effect(ev, Engine::Gateway, 9).unwrap(),
         EffectAdmission::Withdrawn
     );
 }
@@ -705,7 +716,7 @@ fn an_admitted_event_waits_while_its_stop_settles_after_the_withdrawal() {
     ledger(&mut s, &[("req-1:progress:1", EventKind::Progress)]);
     let ev = "req-1:progress:1";
     assert_eq!(
-        s.admit_effect(ev, Engine::Old, 3).unwrap(),
+        s.admit_effect(ev, Engine::Gateway, 3).unwrap(),
         EffectAdmission::Admitted
     );
     let stop = daimon_engine_flag::WithdrawalIntent {
@@ -713,7 +724,6 @@ fn an_admitted_event_waits_while_its_stop_settles_after_the_withdrawal() {
         requester: alpha(),
         obligation: None,
         epoch: 4,
-        handover: None,
     };
     s.intend_withdrawal(&stop, 4).unwrap();
     assert_eq!(
@@ -721,17 +731,17 @@ fn an_admitted_event_waits_while_its_stop_settles_after_the_withdrawal() {
         vec!["req-1".to_string()]
     );
     assert!(
-        s.pending_events(Engine::Old).unwrap().is_empty(),
+        s.pending_events(Engine::Gateway).unwrap().is_empty(),
         "held back"
     );
     assert_eq!(
-        s.admit_effect(ev, Engine::Old, 6).unwrap(),
+        s.admit_effect(ev, Engine::Gateway, 6).unwrap(),
         EffectAdmission::Settling
     );
     s.resolve_withdrawal(&stop.id, 7).unwrap();
-    assert_eq!(s.pending_events(Engine::Old).unwrap().len(), 1);
+    assert_eq!(s.pending_events(Engine::Gateway).unwrap().len(), 1);
     assert_eq!(
-        s.admit_effect(ev, Engine::Old, 8).unwrap(),
+        s.admit_effect(ev, Engine::Gateway, 8).unwrap(),
         EffectAdmission::Admitted
     );
 }
@@ -789,15 +799,15 @@ fn only_admitted_events_are_the_requesters_to_read() {
         .unwrap();
     }
     assert!(read(&s, &alpha()).is_empty(), "undecided");
-    let admitted = s.admit_effect("before", Engine::Old, 4).unwrap();
+    let admitted = s.admit_effect("before", Engine::Gateway, 4).unwrap();
     assert_eq!(admitted, EffectAdmission::Admitted);
     s.withdraw(&alpha(), None, 5).unwrap();
     assert_eq!(read(&s, &alpha()), ["before"]);
-    let late = s.admit_effect("after", Engine::Old, 6).unwrap();
+    let late = s.admit_effect("after", Engine::Gateway, 6).unwrap();
     assert_eq!(late, EffectAdmission::Withdrawn);
-    s.deliver("after", Engine::Old, "suppressed:request withdrawn", 7)
+    s.deliver("after", Engine::Gateway, "suppressed:request withdrawn", 7)
         .unwrap();
-    s.deliver("before", Engine::Old, "instr-9", 8).unwrap();
+    s.deliver("before", Engine::Gateway, "instr-9", 8).unwrap();
     assert_eq!(read(&s, &alpha()), ["before"]);
     assert!(read(&s, &ConversationKey::topic(100, 8)).is_empty());
 }

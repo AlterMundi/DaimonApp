@@ -227,7 +227,7 @@ def main():
     p.add_argument('--pacing-ms', type=int, default=1000)
     p.add_argument('--drafts', choices=('on', 'off'), default='on')
     p.add_argument('--burst', type=int, default=1,
-                   help='Telegram writes per chat in one burst (1: the old engine\'s limit; 2: the reply reserve)')
+                   help='Telegram writes per chat in one burst (1: the Gateway\'s limit; 2: the reply reserve)')
     p.add_argument('--outbox-rows', type=int, default=100_000)
     p.add_argument('--warmup', type=int, default=2)
     p.add_argument('--report')

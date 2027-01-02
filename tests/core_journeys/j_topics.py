@@ -4,7 +4,7 @@ message behind it, through the production entry and its Telegram relay,
 with the reference adapter and a fake Bot API.
 
 T1. a turn creates a topic: createForumTopic once, in this chat; the flag
-    store names the new engine as the owner of CHAT:THREAD; the conversation
+    store names the new core as the owner of CHAT:THREAD; the conversation
     is told the thread.
 T2. the answer to a creation is lost and the entry restarts: it is not
     posted again; the conversation is told it is not known.
@@ -107,7 +107,7 @@ def rate_limited():
 def owner_conflict():
     with Rig() as x:
         key = f'{CHAT}:500'
-        # The next thread the bot gives is already the old engine's.
+        # The next thread the bot gives is already the Gateway's.
         x.flag('assign', key, 'old')
         x.say('Open a room [fixture:create_topic=Contested]')
         [made] = wait('the topic', lambda: topics(x))
@@ -202,7 +202,7 @@ def request_consults():
 
 
 if __name__ == '__main__':
-    run([('T1 a turn creates a topic owned by the new engine and is told its thread', create),
+    run([('T1 a turn creates a topic owned by the new core and is told its thread', create),
          ('T2 a lost answer is never posted again and is told', lost),
          ('T3 a rate limit holds the creation; the answer goes first', rate_limited),
          ('T4 the relay creates topics only in its chat, with a name', relay_filter),

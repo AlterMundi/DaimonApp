@@ -3,7 +3,7 @@
 production adapter's route at once through the test entry, with synthetic
 originals at a human pace, then the faults one at a time, each on a fresh
 topic of its route. Same invariants and the same latency measure as
-scripts/parity_soak.py on the old engine, observed engine-neutrally (fake
+scripts/parity_soak.py on the Gateway, observed engine-neutrally (fake
 Bot API, the fixture harnesses' native timelines, the core's view).
 
   python3 -B tests/core_routes/soak.py TARGET_DIR --minutes 15 --report soak.json
@@ -12,7 +12,7 @@ Bot API, the fixture harnesses' native timelines, the core's view).
 Latency: native first text (the fixture's own monotonic timestamp of the
 first text it emitted) -> first visible text (the fake Bot API receiving a
 draft or message carrying that original's key). The direct native baseline
-is taken as zero, which is conservative: the old soak measured it at
+is taken as zero, which is conservative: it was measured at
 0.1-0.5 ms p95.
 """
 import argparse
@@ -44,7 +44,7 @@ FAULTS = {
     'deploy_rollback': ('claude-sdk', 'any', 'real: SIGTERM with an active turn, a copy of the binary from another path, then back'),
     'lost_outcome': ('claude-sdk', 'any', 'simulated: the harness accepts, drafts, and never sends an outcome'),
 }
-BASELINE = pathlib.Path(__file__).resolve().parent / 'old-engine-baseline-itaca-20261211.json'
+BASELINE = pathlib.Path(__file__).resolve().parent / 'direct-baseline-itaca-20261211.json'
 ROUTES_PER_CHAT = 4  # as dense as the old soak's one chat with four routes
 
 
@@ -391,7 +391,7 @@ class Soak:
     # ---- report -------------------------------------------------------
     def per_chat_limit(self):
         """The test surface as referee (review of #1579): replies and drafts
-        written to one chat closer together than the pacing. The old engine
+        written to one chat closer together than the pacing. The Gateway
         writes at most once per pacing interval per chat."""
         pacing = self.args.pacing_ms or 0
         bot = getattr(getattr(self, 'entry', None), 'bot', None)
@@ -413,7 +413,7 @@ class Soak:
                 'closer_than_pacing': len(pairs), 'closer_pairs': pairs[:20]}
 
     def threshold(self, route, measure='first_text_ms'):
-        """The old engine's warm p95 on this route plus the budget: added
+        """The Gateway's warm p95 on this route plus the budget: added
         first text, admission (ingress to the harness) or the complete reply
         (native end to the complete reply visible). ACP routes without an
         old route use acp-qwen's."""
@@ -495,10 +495,10 @@ def main():
     p.add_argument('--smoke', action='store_true')
     p.add_argument('--report')
     p.add_argument('--pacing-ms', type=int, default=None,
-                   help='Telegram writes per chat at most this often (the old engine: 1000 ms in a private chat)')
+                   help='Telegram writes per chat at most this often (the Gateway: 1000 ms in a private chat)')
     p.add_argument('--min-samples', type=int, default=10)
     p.add_argument('--burst', type=int, default=1,
-                   help='Telegram writes per chat in one burst: 1 is the old engine\'s limit (the parity '
+                   help='Telegram writes per chat in one burst: 1 is the Gateway\'s limit (the parity '
                         'soak); 2 lets a reply use a write a draft never takes (a trial of that policy)')
     p.add_argument('--disarm', default='', help='faults whose injection is skipped (negative control)')
     p.add_argument('--negative-control', action='store_true',
@@ -509,7 +509,7 @@ def main():
     if args.negative_control:
         args.disarm = set(filter(None, args.faults.split(',')))
         args.minutes, args.smoke = 0.0, True
-    # The gate: every route's warm p95 within the old engine's baseline plus
+    # The gate: every route's warm p95 within the baseline plus
     # the budget, from enough samples. A smoke checks samples only.
     args.enforce_latency = not args.smoke
     if args.smoke:

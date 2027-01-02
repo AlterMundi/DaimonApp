@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """The core's Alerts client on the production entry (#1824), through
 daimon-entry and its relay, with the reference adapter, a fake Bot API and a
-fake Alerts command that speaks the old engine's contract (one
+fake Alerts command that speaks the Gateway's contract (one
 `daimon-alerts/v1` projection on stdin, the service's receipt on stdout).
 
 A1. three failed turns in a row open one incident (revision 1, phase
     topic_turns); a completed turn resolves it (revision 2, the same
-    provenance). The general (owned by the old engine) is given each stage
+    provenance). The general (owned by the Gateway) is given each stage
     once, attributed to the alerts module, never as human speech; nothing is
     sent to the human about it.
 A2. an Alerts command that refuses keeps the open: offered again with the
@@ -17,7 +17,7 @@ A3. a general owned by the new core gets the stage journaled for its entry
 A4. the loop brake's pause of a goal opens an incident; a person's message
     lifts it, its turn completes the goal, and the incident resolves.
 A5. (#1848) the receiving general on the new core consumes an alert (the
-    alerts module's payload, and an old engine's alert without a module)
+    alerts module's payload, and an alert of the Gateway without a module)
     while its goal is braked: each is retained once, across a restart, and
     the brake stays (routine attention, #1840).
 A6. (#1848) the entry dies right after the service accepted a projection,
@@ -238,7 +238,7 @@ def receiving_general():
                'dedup': 'alert:topic_failure_alert:core-loop_brake-x-1:open',
                'text': '[Core topic alert · core-loop_brake-x-1 · open] not human speech'}
         old = {'kind': 'topic_failure_alert', 'source': 'old-incident',
-               'text': '[Topic failure alert] from the old engine'}
+               'text': '[Topic failure alert] from the Gateway'}
         for dedup, payload in ((new['dedup'], new), ('alert:topic_failure_alert:old-incident', old)):
             x.flag('admit', KEY, 'old', 'alert', 'return', dedup, json.dumps(payload))
 

@@ -43,8 +43,8 @@
 //!   and names no turn: it answers nobody and completes nothing. Its words say
 //!   to whom it went.
 //! - **Only what this core made.** An original, turn or delivery a handover
-//!   translated from the old engine is already in the stream under the old
-//!   engine's sources; only ids of this core's own id space are written.
+//!   translated from the Gateway is already in the stream under the
+//!   Gateway's sources; only ids of this core's own id space are written.
 //! - **Not what the Gateway shows itself.** A DaimonApp original and the
 //!   answers on its `web` surface are recorded by the Gateway, which is
 //!   their backend (`gateway.rs`, #1785): neither is written here. The
@@ -96,7 +96,7 @@
 //!   before the switch is never written (`stream_point.rs`).
 //! - **In the order of the being too** (`order.rs`, #1787): each row goes also,
 //!   apart, to the one index that the being has of all its conversations.
-//! - **Never the old engine's sources.** Only the read model is written: no
+//! - **Never the Gateway's sources.** Only the read model is written: no
 //!   table the Gateway acts on (its Telegram outbox, its turns) is touched.
 //!
 //! Without `app_stream`, or while the old store has no session of the
@@ -127,7 +127,7 @@ use crate::publication::{Echo, Echoes};
 use crate::stream_point::{Point, Switch, Told};
 use crate::{Config, Home, call};
 
-/// What the stream keeps of a text, as the old engine's triggers do; the
+/// What the stream keeps of a text, as the Gateway's triggers do; the
 /// core keeps the whole text.
 pub(crate) const TEXT_BOUND: usize = 4000;
 
@@ -135,7 +135,7 @@ pub(crate) const TEXT_BOUND: usize = 4000;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AppStream {
-    /// The old Gateway's store, which the dashboard reads
+    /// The Gateway's store, which the dashboard reads
     /// (`telegram.sqlite3`). It is never created here.
     pub store: PathBuf,
 }
@@ -195,7 +195,7 @@ impl Row {
 }
 
 /// Whether an id was made by this core (`PREFIX-SPACE0000000000`), not
-/// translated from another engine by a handover. The number is padded to ten
+/// translated from outside this core by a handover. The number is padded to ten
 /// digits and longer once it needs more, as a counter that a handover
 /// continued does from its first id.
 pub(crate) fn made_here(id: &str, space: &str) -> bool {

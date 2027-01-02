@@ -367,9 +367,9 @@ fn keep(
         {
             return Err("there is no such conversation".into());
         }
-        match flag.with(|s| s.stays()) {
-            Some(Ok(stays)) if !stays.contains(&said.to) => {}
-            Some(Ok(_)) => return Err("that conversation is not opened".into()),
+        match flag.with(|s| s.left_behind(&key)) {
+            Some(Ok(false)) => {}
+            Some(Ok(true)) => return Err("that conversation is not opened".into()),
             _ => return Err("the journal cannot be read now".into()),
         }
     }

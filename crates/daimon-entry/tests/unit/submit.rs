@@ -69,6 +69,23 @@ impl Here {
         )
     }
 
+    /// The store of its Gateway, with nothing in it.
+    fn gateway(&self) -> rusqlite::Connection {
+        let path = self.dir.path().join("gateway.sqlite");
+        let its = rusqlite::Connection::open(&path).unwrap();
+        its.execute_batch(
+            "CREATE TABLE sessions(id INTEGER, chat_id INTEGER, thread_id INTEGER);
+             CREATE TABLE turns(session_id INTEGER);
+             CREATE TABLE incoming_updates(status TEXT, payload_json TEXT);",
+        )
+        .unwrap();
+        self.flag
+            .with(|s| s.name_old_store(&path))
+            .unwrap()
+            .unwrap();
+        its
+    }
+
     fn journal(&self) -> Vec<daimon_engine_flag::JournalEntry> {
         let key = ConversationKey::new("100:8");
         self.flag.with(|s| s.journal(&key)).unwrap().unwrap()
@@ -286,6 +303,7 @@ fn another_thing_under_the_same_identity_is_refused_wherever_it_goes() {
         (&text, &json!({"text": "Hello", "files": [one]})),
     ] {
         let here = here();
+        here.gateway();
         let done = Ok(json!({ "submitted": ID }));
         assert_eq!(here.takes(first, true), done, "{first}");
         assert_eq!(here.takes(first, true), done, "{first}");
@@ -297,6 +315,7 @@ fn another_thing_under_the_same_identity_is_refused_wherever_it_goes() {
     }
     // its words chose where it goes: said again it is the same, wherever that is now
     let here = here();
+    here.gateway();
     let typed = json!({"to": "100:9", "text": "hola", "typed": "#Ratios hola"});
     assert!(here.takes(&typed, true).is_ok());
     let moved = json!({"text": "#Ratios hola"});
@@ -355,10 +374,14 @@ fn the_general_one_writes_in_the_journal_of_one_that_sleeps_and_keeps_nothing() 
     for no in ["101:9", "100:x", "100"] {
         assert!(here.takes(&json!({ "to": no }), true).is_err(), "{no}");
     }
-    let stays = |keys: &[String]| here.flag.with(|s| s.say_stays(keys)).unwrap().unwrap();
-    stays(&["100:9".into()]);
-    assert!(here.takes(&more, true).is_err(), "it is not opened");
-    stays(&[]);
+    let unknown = "the journal cannot be read now";
+    assert_eq!(here.takes(&more, true), Err(unknown.into()));
+    let its = here.gateway();
+    its.execute_batch("INSERT INTO sessions VALUES(1, 100, 9); INSERT INTO turns VALUES(1);")
+        .unwrap();
+    let not_opened = "that conversation is not opened";
+    assert_eq!(here.takes(&more, true), Err(not_opened.into()));
+    its.execute("DELETE FROM turns", []).unwrap();
     assert_eq!(here.takes(&more, true), Ok(json!({ "submitted": ID })));
     assert_eq!(here.journal(), []);
     let its = here.flag.with(|s| s.journal(&other)).unwrap().unwrap();

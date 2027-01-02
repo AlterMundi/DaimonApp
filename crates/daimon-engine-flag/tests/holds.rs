@@ -94,9 +94,9 @@ fn what_another_entry_left_does_not_count_until_this_one_says_it() {
     assert_eq!(held(&s), is(false), "it is of a process that ended");
     s.say_hold(&key, Some(&said(1))).unwrap();
     assert_eq!(held(&s), is(true));
-    // One that the old engine has is none of these.
+    // One that the Gateway has is none of these.
     let old = ConversationKey::topic(100, 9);
-    s.assign(&old, Engine::Old, 1).unwrap();
+    s.assign(&old, Engine::Gateway, 1).unwrap();
     s.register_conversation(&old, "Old", 1).unwrap();
     s.say_hold(&old, Some(&said(2))).unwrap();
     assert_eq!(held(&s), is(true));

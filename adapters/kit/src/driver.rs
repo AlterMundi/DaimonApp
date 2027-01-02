@@ -2042,17 +2042,8 @@ impl<B: Backend> Driver<B> {
                         identity: self.identity.clone(),
                     },
                     quota: None,
-                    // Read-only: a health probe never changes who can write.
-                    writer_yielded: None,
                 },
             }),
-            Request::YieldWriter { handover } => {
-                // No harness of the kit has another writer to yield.
-                Kit::emit(&AdapterEvent::WriterYielded {
-                    handover,
-                    evidence: None,
-                });
-            }
             Request::Continuation { request, decision } => self.continuation(&request, decision),
             Request::Controller { call, reply } => {
                 if let ControllerReply::Ok { goal: Some(g), .. } = &reply {

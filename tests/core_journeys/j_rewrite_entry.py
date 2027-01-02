@@ -1,23 +1,15 @@
 #!/usr/bin/env python3
 """The production entry of the new core (docs/core-rewrite-entry.md), end to
-end with the real old engine (requirement 3 of SabioAstra's review before
+end with the real Gateway (requirement 3 of SabioAstra's review before
 #Rewrite is switched on).
 
-Fixture: the release build of the old engine with two topics of the paired
-human (tests/session_requests_io.py): Alpha (topic 7) plays the Integradora
-and stays on the old engine; Beta (topic 8) plays #Rewrite and is owned by
-the new core from the start (`daimon-engine-flag assign KEY new`), served by
-daimon-entry with the reference adapter. The old engine is the only Telegram
-poller (but for 3b, where TeleDaimon is); #Rewrite's replies go through a fake Bot API standing in for the
-loopback relay.
+Fixture: the release build of the Gateway with the general and two Topics of
+the paired human (tests/gateway_journey.py), all of the new core: #Rewrite is
+Beta (topic 8), served by daimon-entry with the reference adapter; Alpha
+(topic 7) has an entry of its own where a row needs it. The Gateway is the
+only Telegram poller (but for 3b, where TeleDaimon is); #Rewrite's replies go
+through a fake Bot API standing in for the loopback relay.
 
-Rows with cross-engine coordination off (the isolated start):
-I1-I2. the Integradora's session request to #Rewrite is refused by the old
-   engine before admission (the refusal is the tool's answer); a human route
-   into #Rewrite from another surface is cancelled before it is journaled.
-I3. #Rewrite's consultation of the Integradora is refused before it opens
-   (without `gateway` the entry asks no other conversation), with coordination off and on,
-   in a new store and in one an earlier entry let ask.
 2. /status on Telegram is answered in the Topic, as a reply to it, with the
    conversation's state; a command this entry does not offer (/fork, /stop
    with a subcommand) is answered as unavailable; none stops #Rewrite.
@@ -34,7 +26,7 @@ B. (review of #1922) A long goal: /status fits one Telegram message and says
    shows another entry generation changes nothing. The same command id sent
    again after the entry and the Gateway start again is applied and answered
    once. A command that waits when an earlier entry takes over, or when the
-   Topic goes back to the old engine, is answered in the app and never
+   entry of the Topic is taken off, is answered in the app and never
    applied; so is one its entry reserved behind an unread audio of a stopped
    Topic.
 D. /model, /effort (/think), /rename and /new in DaimonApp: the next turn runs
@@ -44,8 +36,6 @@ D. /model, /effort (/think), /rename and /new in DaimonApp: the next turn runs
    and keeps the choices. The same four typed in Telegram are answered there.
    A model the harness does not list is refused, and a check that takes long
    holds no Stop; what is chosen on a harness is not given to another.
-E. /status, /model, /effort (/think), /rename and /new in DaimonApp for a Topic
-   of the old engine: done as in Telegram, and answered in the app only, once.
 F. /pending in DaimonApp and in Telegram: the commission that waits for the
    person and what is not confirmed, answered where it was asked; in the app a
    message written in Telegram is named and not repeated; no model reads it.
@@ -62,7 +52,7 @@ P. "pará", "stop", "basta" and "frená", recognized by the Gateway, each
    interrupt the turn of #Rewrite and no other; words that are no order are a
    message.
 3. a second entry for the same key refuses to start; another topic owned by
-   the new engine keeps its items untaken.
+   the new core keeps its items untaken.
 4. a send whose answer is lost after Telegram took it: one message at the
    receiver, the delivery uncertain, never re-posted. The operator settles
    it as arrived: still one message, also after a restart. Another whose
@@ -86,52 +76,15 @@ P. "pará", "stop", "basta" and "frená", recognized by the Gateway, each
    time. One whose turn had begun before the entry went down ends as it did,
    and is not given again.
 
-Rows with coordination on:
-1. exchange: the Integradora asks #Rewrite (a session request of the old
-   engine) and gets one reply. Counted: what each harness received and what
-   reached each promised destination.
-2. lost receipt: the entry applies the answer to a request #Rewrite made
-   through the old engine before it moved, and ends before the ledger has its
-   receipt; the redelivery finds the same return (one return, read once).
 3. lost journal ack: a human message the entry applied is marked unapplied
    (the ack was lost) and the entry restarts: one original, answered once.
    The restart resumes the same native session; the seed was given once.
-3b. a message the old engine's store refuses: the poll cursor stays before it,
+3b. a message the Gateway's store refuses: the poll cursor stays before it,
    the poller asks again after a pause, and once the store takes it the
    message is answered once, with nothing started again (#1943). With the
    poller inside the Gateway, and in a rig of its own with TeleDaimon as a
    separate process, which also dies meanwhile and is started again as its
    unit does.
-2b. a later turn quotes such a request (SabioAstra's #1582 review, item
-   5): the Integradora's turn for it ends while its retained
-   row is held (a phase no selector reads); a human message to the
-   Integradora quoting `[obligation <id>]` runs and ends; once the row is
-   back, the answer #Rewrite reads is the
-   request's own turn (the one linked to it when it was recorded),
-   never the quoting turn's, and the ledger has one event for it.
-4. stop and resume with a return pending: #Rewrite asked the Integradora,
-   the human stops #Rewrite, the Integradora answers: the return is
-   suppressed (the ledger keeps it as evidence), never read, also after
-   /resume; #Rewrite serves the next message.
-
-Rows with a local door (#1694; coordination stays off):
-D1. the Integradora asks #Rewrite with its ordinary session_request: one
-   original, the session's own (never the human's), attributed for the model;
-   a retry and a copy sent straight to the door give the same one; the long
-   answer reaches the Integradora whole and once; both topics show the
-   request once; nothing went through the ingress journal.
-D2. what a caller claims changes nothing: a human author, another human's
-   original, a request the old engine never recorded are refused.
-D3. the entry is down: the request is kept, the sender is told, and it is
-   taken by itself once the entry is back. The old engine is down when the
-   answer is ready: it gets it once when it is back.
-D4. a stopped #Rewrite keeps the request; after /resume the human's message
-   is served first.
-D5. a request kept private (report_to_topic false) runs and returns, and no
-   topic shows it.
-D6. a Stop that waits in the journal goes before a request that comes while
-   the entry starts: nothing runs until /resume, then once.
-
 usage: j_rewrite_entry.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag>
 """
 import contextlib
@@ -146,6 +99,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 import uuid
 import zlib
 from urllib.parse import quote
@@ -154,6 +108,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 from acceptance import gated  # noqa: E402
+from gateway_journey import Gateway  # noqa: E402
 from harness import FakeBot  # noqa: E402
 
 ENTRY, ADAPTER, OLD, FLAG = (str(pathlib.Path(p).resolve()) for p in sys.argv[1:5])
@@ -176,68 +131,25 @@ def wait(what, pred, timeout=40):
     raise AssertionError(f'timed out waiting for {what}')
 
 
-def old_fixture():
-    """The old engine with Alpha and Beta, whose turns for a consultation from
-    the new core are recorded and answered by the test (not routed work)."""
-    from session_requests_io import Sessions
-
-    class Old(Sessions):
-        def __init__(self, binary):
-            self.consulted = []
-            super().__init__(binary, control=True)
-
-        def handle_extra_rpc(self, m, send):
-            if m.get('method') == 'turn/start':
-                text = '\n'.join(part.get('text', '') for part in m['params']['input'])
-                if '[obligation ' in text:
-                    thread = m['params']['threadId']
-                    turn = f'consulted-{len(self.consulted) + 1}'
-                    self.runs[thread] = turn
-                    self.consulted.append((thread, turn, text))
-                    send({'id': m['id'], 'result': {'turn': {'id': turn}}})
-                    self.broadcast(thread, 'turn/started', {'turn': {'id': turn, 'status': 'inProgress'}})
-                    return True
-                if self.routed and 'Transport provenance: ' not in text:  # written in its own topic, not routed to it
-                    thread = m['params']['threadId']
-                    turn = self.runs[thread] = f'direct-{len(self.rpc)}-{thread}'  # each process of it numbers its calls from one
-                    send({'id': m['id'], 'result': {'turn': {'id': turn}}})
-                    self.broadcast(thread, 'turn/started', {'turn': {'id': turn, 'status': 'inProgress'}})
-                    self.reply(thread, turn, 'Served by the old engine.')
-                    return True
-            return super().handle_extra_rpc(m, send)
-
-        def reply(self, thread, turn, text):
-            self.broadcast(thread, 'item/completed', {'turnId': turn, 'item': {
-                'id': f'a-{turn}', 'type': 'agentMessage', 'phase': 'final_answer', 'text': text}})
-            self.broadcast(thread, 'turn/completed', {'turn': {'id': turn, 'status': 'completed'}})
-
-    return Old(OLD)
-
-
 class Rig:
-    def __init__(self, cross_engine, door=False, app=False, flag=None, settings=None):
+    def __init__(self, door=False, app=False, flag=None, settings=None):
         self.tmp = tempfile.TemporaryDirectory(prefix='core-rewrite-entry-')
         self.root = pathlib.Path(self.tmp.name)
         self.store = self.root / 'flag.sqlite'
-        self.j = old_fixture()
-        with open(self.j.config, 'a') as fh:
-            fh.write(f'\n[engine_flag]\nstore = "{self.store}"\ncross_engine = {str(cross_engine).lower()}\n')
-            if door:
-                self.door = self.root / 'door' / 'door.sock'
-                self.door.parent.mkdir(mode=0o700)
-                fh.write(f'doors = {{ "100:8" = "{self.door}" }}\n')
-            if flag:  # more of [engine_flag], which names paths of this rig
-                fh.write(flag(self.root))
+        self.j = Gateway(OLD)
+        self.chat = 100
+        self.general, self.alpha, self.rewrite = (f'{self.chat}:{topic}' for topic in (1, 7, 8))
+        doors = ''
+        if door:
+            self.door = self.root / 'door' / 'door.sock'
+            self.door.parent.mkdir(mode=0o700)
+            doors = f'doors = {{ "{self.rewrite}" = "{self.door}" }}\n'
+        # `flag`: more of [engine_flag], which names paths of this rig.
+        self.j.flag(self.store, doors + (flag(self.root) if flag else ''))
+        for key in (self.rewrite, *([self.general] if app else [])):
+            assert cli(self.store, 'assign', key, 'new')['engine'] == 'new'
         self.proc = None
-        j = self.j
-        # The app's conversation has a native thread, as a served general has.
-        j.prepare(**({'seed_entry': True} if app else {}))
-        j.admit('/self#Alpha Work on the selected task and consult Beta if useful.', topic=1)
-        j.wait(lambda: j.instructions(7) and j.instructions(7)[0][1] == 'accepted')
-        self.chat = j.row('SELECT chat_id FROM sessions WHERE thread_id=7')[0][0]
-        self.alpha, self.rewrite = f'{self.chat}:7', f'{self.chat}:8'
-        # #Rewrite belongs to the new core from its creation.
-        assert cli(self.store, 'assign', self.rewrite, 'new')['engine'] == 'new'
+        self.j.prepare()
         self.bot = FakeBot()
         (self.root / 'seed.md').write_text(SEED)
         control = self.root / 'control.secret'
@@ -255,14 +167,13 @@ class Rig:
             'ready_file': str(self.root / 'ready.json'),
             'human': '100', 'being': 'test-being', 'embodiment': 'test-body',
             'core': {'turn_deadline_ms': 20000, 'interrupt_grace_ms': 500, 'retry_backoff_ms': 400},
-            'cross_engine': cross_engine,
             'control_secret': str(control),
             **(settings or {}),
         }
         if door:
             self.config['door'] = str(self.door)
         if app:
-            self.config['app_stream'] = {'store': str(j.root / 'state.sqlite')}
+            self.config['app_stream'] = {'store': str(self.j.root / 'state.sqlite')}
         (self.root / 'entry.json').write_text(json.dumps(self.config))
         self.log = open(self.root / 'entry.log', 'ab')
         self.start()
@@ -289,7 +200,6 @@ class Rig:
         return (self.root / 'entry.log').read_bytes()[-3000:].decode(errors='replace')
 
     def observe(self):
-        import urllib.request
         with urllib.request.urlopen(self.status + '/v1/observe', timeout=10) as r:
             return json.loads(r.read())
 
@@ -301,10 +211,11 @@ class Rig:
         with contextlib.closing(sqlite3.connect(self.root / 'entry' / 'core.sqlite', timeout=10)) as db:
             return [json.loads(body) for body, in db.execute("SELECT body FROM docs WHERE kind = 'original'")]
 
-    def harness_read(self, needle):
-        """How many inputs of the new core's harness carried the text."""
+    def harness_read(self, needle, entry='entry'):
+        """How many inputs of the harness of #Rewrite, or of another
+        conversation's `entry`, carried the text."""
         n = 0
-        for path in (self.root / 'entry' / 'adapter').glob('native-*.json'):
+        for path in (self.root / entry / 'adapter').glob('native-*.json'):
             rec = json.loads(path.read_text())
             n += sum(needle in (h.get('text') or '') for h in rec['history'])
         return n
@@ -317,36 +228,13 @@ class Rig:
         with self.bot.lock:
             return [m for m in self.bot.sent if needle in m.get('text', '') and m.get('message_thread_id') == 8]
 
-    def old_read(self, needle, thread=None):
-        thread = thread or self.j.fixture_native_thread_id(7)
-        with self.j.lock:
-            sent = [r['params'] for r in self.j.rpc if r.get('method') in ('turn/start', 'turn/steer')
-                    and r['params'].get('threadId') == thread]
-        return sum(needle in json.dumps(p) for p in sent)
-
     def events(self, key):
         return cli(self.store, 'obligations', key)
 
     def say(self, text):
-        """A human Telegram message in #Rewrite (the old engine polls; it
+        """A human Telegram message in #Rewrite (the Gateway polls; it
         journals it for the new core)."""
         self.j.admit(text, topic=8)
-
-    def asked_before(self, text):
-        """A request #Rewrite made to the Integradora through the old engine
-        before it moved: its obligation, and the item the old engine answers."""
-        request = f'before-{time.time_ns()}'
-        with sqlite3.connect(self.store) as db:
-            db.execute('INSERT INTO obligations(id, requester, executor, instruction, author, state, created_at)'
-                       " VALUES(?, ?, ?, ?, ?, 'open', ?)",
-                       (request, self.rewrite, self.alpha, f'i-{request}',
-                        json.dumps({'kind': 'session_request', 'from': self.rewrite}), time.time_ns() // 1_000_000))
-        cli(self.store, 'admit', self.alpha, 'new', 'session_request', 'return', f'obligation:{request}',
-            json.dumps({'text': text, 'obligation': request, 'from': self.rewrite, 'from_name': 'Rewrite'}))
-        return request
-
-    def consulted_turn(self, n):
-        return wait(f'the Integradora took consultation {n}', lambda: len(self.j.consulted) >= n and self.j.consulted[n - 1])
 
     def close(self):
         self.kill()
@@ -355,116 +243,34 @@ class Rig:
         self.tmp.cleanup()
 
 
+def another_entry(x, key, name, **extra):
+    """The entry of another conversation: its process and its observation."""
+    assert cli(x.store, 'assign', key, 'new')['engine'] == 'new'
+    low = name.lower()
+    config = dict(x.config, dir=str(x.root / f'{low}-entry'), ready_file=str(x.root / f'{low}-ready.json'),
+                  conversation={'id': key, 'name': name, 'harness': 'reference'})
+    config.pop('door', None)
+    config.update(extra)
+    (x.root / f'{low}.json').write_text(json.dumps(config))
+    ready = pathlib.Path(config['ready_file'])
+    ready.unlink(missing_ok=True)
+    proc = subprocess.Popen([ENTRY, str(x.root / f'{low}.json')], stdout=x.log, stderr=x.log)
+    wait(f'{name}\'s entry is ready', lambda: ready.exists() and ready.read_text().strip(), 20)
+    status = 'http://' + json.loads(ready.read_text())['status']
+
+    def observe():
+        with urllib.request.urlopen(status + '/v1/observe', timeout=10) as r:
+            return json.loads(r.read())
+    return proc, observe
+
+
+def down(proc):
+    proc.kill()
+    proc.wait(10)
+
+
 def report(name, counts):
     print(json.dumps({'row': name, **counts}))
-
-
-def exchange(x):
-    j = x.j
-    m1 = f'rewrite-answer-{time.time_ns()}'
-    parent = j.instructions(7)[0][0]
-    ok, result = j.tool(7, 'session_request', {'parent_instruction': parent, 'request_id': f'r{time.time_ns()}',
-                                               'selector': '/self#Beta',
-                                               'text': f'Integradora asks Rewrite for the state. [fixture:reply={m1},declare=complete]'})
-    assert ok, result
-    request = result['request']['id']
-    j.answer(7, 'Integradora waits for Rewrite.')
-    wait('#Rewrite answered the request', lambda: x.originals(lambda o: (o.get('dedup') or '').startswith('instruction:')
-                                                              and o['outcome'] == 'settled'))
-    asked = x.originals(lambda o: (o.get('dedup') or '').startswith('instruction:'))
-    author = {**asked[0]['author'], 'name': None}
-    assert len(asked) == 1 and author == {'kind': 'session', 'id': x.alpha, 'name': None, 'request': request, 'parent': None}, asked
-    wait('the reply reached the Integradora', lambda: x.old_read(m1) >= 1, 60)
-    events = [e for e in x.events(x.alpha) if e['obligation']['id'] == request]
-    wait('its receipt', lambda: all(e['receipt'] for e in [e for e in x.events(x.alpha) if e['obligation']['id'] == request]))
-    counts_a = {'rewrite_harness_read_request': x.harness_read('Integradora asks Rewrite for the state.'),
-                'events': len(events), 'event_kinds': [e['kind'] for e in events],
-                'integradora_harness_read_reply': x.old_read(m1),
-                'rewrite_telegram_posts_of_reply': len(x.posts(m1))}
-    assert counts_a['rewrite_harness_read_request'] == 1, counts_a
-    assert counts_a['events'] == 1 and counts_a['event_kinds'] == ['completed'], counts_a
-    assert counts_a['integradora_harness_read_reply'] == 1, counts_a
-    assert counts_a['rewrite_telegram_posts_of_reply'] == 0, counts_a   # internal: never on a human surface
-    j.answer(7, 'Integradora read the reply.')
-    report('1 Integradora asks #Rewrite', counts_a)
-
-
-def lost_receipt(x):
-    j = x.j
-    q = f'question-{time.time_ns()}'
-    m = f'integradora-late-{time.time_ns()}'
-    before = len(j.consulted)
-    x.asked_before(f'What do you know of {q}?')
-    thread, turn, _ = x.consulted_turn(before + 1)
-    j.reply(thread, turn, f'The Integradora answers {m}')
-    wait('the return was applied', lambda: x.harness_read(m), 60)
-    wait('its receipt', lambda: all(e['receipt'] for e in x.events(x.rewrite) if m in json.dumps(e['body'])))
-    applied = [e for e in x.events(x.rewrite) if m in json.dumps(e['body'])]
-    assert len(applied) == 1, applied
-    x.kill()
-    with sqlite3.connect(x.store) as db:   # it ended before the receipt was written
-        event = (applied[0]['event_id'],)
-        db.execute('UPDATE obligation_events SET receipt=NULL, delivered_by=NULL, delivered_at=NULL WHERE event_id=?', event)
-        db.execute('DELETE FROM obligation_log WHERE event_id=?', event)
-        db.execute("UPDATE obligations SET state='open' WHERE id=?", (applied[0]['obligation']['id'],))
-    x.start()
-    wait('the redelivery recorded the receipt', lambda: all(e['receipt'] for e in x.events(x.rewrite) if m in json.dumps(e['body'])))
-    time.sleep(2)
-    event = [e for e in x.events(x.rewrite) if m in json.dumps(e['body'])][0]
-    returns = x.originals(lambda o: m in o['text'])
-    counts = {'returns': len(returns), 'receipt_is_the_return': event['receipt'] == returns[0]['id'],
-              'rewrite_harness_read_return': x.harness_read(m)}
-    assert counts == {'returns': 1, 'receipt_is_the_return': True, 'rewrite_harness_read_return': 1}, counts
-    report('2 lost ledger receipt, redelivered', counts)
-
-
-def old_turns(x, sql, args=()):
-    with sqlite3.connect(x.j.root / 'state.sqlite', timeout=20) as db:
-        return db.execute(sql, args).fetchall()
-
-
-def quoted_obligation(x):
-    j = x.j
-    q = f'question-{time.time_ns()}'
-    own = f'integradora-own-{time.time_ns()}'
-    quoted = f'integradora-quoted-{time.time_ns()}'
-    before = len(j.consulted)
-    obligation = x.asked_before(f'What do you know of {q}?')
-    thread, turn, prompt = x.consulted_turn(before + 1)
-    assert f'[obligation {obligation}]' in prompt, prompt
-    dedup = f'obligation:{obligation}'
-    # The answer is not taken while the retained row is held (a phase no
-    # selector reads, and the worker's outcome does not move): the
-    # consultation's turn and a later quoting turn both end before it is
-    # released as `submitted`, the outcome of a completed turn.
-    assert old_turns(x, "UPDATE engine_flag_returns SET phase='held' WHERE dedup=? AND phase='submitting' RETURNING dedup",
-                     (dedup,)) == [(dedup,)]
-    try:
-        j.reply(thread, turn, f'The Integradora answers {own}')
-        wait('the consultation turn ended', lambda: old_turns(
-            x, "SELECT id FROM turns WHERE status='completed' AND assistant_text LIKE ?", (f'%{own}%',)))
-        j.admit(f'Earlier you got [obligation {obligation}]; what did it ask? {quoted}', topic=7)
-        qthread, qturn, qprompt = x.consulted_turn(before + 2)
-        assert quoted in qprompt and qthread == thread, qprompt
-        j.reply(qthread, qturn, f'The quoting turn answers {quoted}')
-        wait('the quoting turn ended', lambda: old_turns(
-            x, "SELECT id FROM turns WHERE status='completed' AND assistant_text LIKE ?", (f'%The quoting turn answers {quoted}%',)))
-    finally:
-        old_turns(x, "UPDATE engine_flag_returns SET phase='submitted' WHERE dedup=? AND phase='held'", (dedup,))
-    wait('#Rewrite read the return', lambda: x.harness_read(own) >= 1, 60)
-    wait('its receipt', lambda: all(e['receipt'] for e in x.events(x.rewrite) if e['obligation']['id'] == obligation))
-    time.sleep(2)
-    linked = old_turns(x, 'SELECT turn FROM engine_flag_return_turns WHERE dedup=?', (dedup,))
-    own_turn = old_turns(x, "SELECT id FROM turns WHERE assistant_text LIKE ?", (f'%{own}%',))
-    events = [e for e in x.events(x.rewrite) if e['obligation']['id'] == obligation]
-    counts = {'events': len(events),
-              'event_is_the_linked_turn': [e['body'].get('history') for e in events] == [f'old-turn:{own_turn[0][0]}'],
-              'linked_turn_is_the_consultation_turn': linked == own_turn,
-              'rewrite_harness_read_own': x.harness_read(own),
-              'rewrite_harness_read_quoted': x.harness_read(quoted)}
-    assert counts == {'events': 1, 'event_is_the_linked_turn': True, 'linked_turn_is_the_consultation_turn': True,
-                      'rewrite_harness_read_own': 1, 'rewrite_harness_read_quoted': 0}, counts
-    report('2b a later turn quoting the consultation is never its answer', counts)
 
 
 def lost_ack(x):
@@ -539,7 +345,7 @@ class TeleDaimon:
 
 
 def refused_poll(x, poller=None):
-    """While the old engine's store takes no update, the cursor stays before the
+    """While the Gateway's store takes no update, the cursor stays before the
     message, and whoever polls asks for it again, a pause after each refusal.
     Once the store takes it, the production entry answers it, once. Nothing is
     started again for it. The poller is the Gateway itself, or `poller`, a
@@ -550,7 +356,8 @@ def refused_poll(x, poller=None):
 
     def cursor():
         with sqlite3.connect(state) as db:
-            return int(db.execute("SELECT value FROM bot_state WHERE key='last_update_id'").fetchone()[0])
+            read = db.execute("SELECT value FROM bot_state WHERE key='last_update_id'").fetchone()
+            return int(read[0]) if read else None  # none was kept yet
 
     def asked_again(times):
         """Waits for that many more polls; the seconds they took."""
@@ -589,101 +396,13 @@ def refused_poll(x, poller=None):
            else '3 the poll cursor waits for the update to be kept', {**refused, **counts})
 
 
-def stop_with_return_pending(x):
-    j = x.j
-    q = f'question-{time.time_ns()}'
-    m = f'integradora-after-stop-{time.time_ns()}'
-    before = len(j.consulted)
-    request = x.asked_before(f'What do you know of {q}?')
-    thread, turn, _ = x.consulted_turn(before + 1)
-    obligation = [e for e in cli(x.store, 'obligations', x.rewrite)]  # events so far
-    x.say('/stop')
-    wait('#Rewrite stopped', lambda: any(c['stopped'] for c in x.observe()['conversations'] if c['id'] == x.rewrite))
-    with sqlite3.connect(x.store) as db:
-        states = db.execute('SELECT state FROM obligations WHERE id=?', (request,)).fetchall()
-    assert states == [('withdrawn',)], states
-    j.reply(thread, turn, f'The Integradora answers {m}')
-    wait('the answer is in the ledger and receipted as suppressed', lambda: [
-        e for e in x.events(x.rewrite) if m in json.dumps(e['body']) and (e['receipt'] or '').startswith('suppressed:')])
-    x.say('/resume')
-    wait('#Rewrite resumed', lambda: not any(c['stopped'] for c in x.observe()['conversations'] if c['id'] == x.rewrite))
-    nxt = f'served after resume {time.time_ns()}'
-    x.say(nxt)
-    wait('#Rewrite serves again', lambda: x.posts(nxt))
-    time.sleep(2)
-    event = [e for e in x.events(x.rewrite) if m in json.dumps(e['body'])]
-    counts = {'events': len(event), 'receipt': event[0]['receipt'], 'rewrite_harness_read_return': x.harness_read(m),
-              'telegram_posts_with_return': len(x.posts(m)), 'served_after_resume': len(x.posts(nxt)),
-              'events_before_stop': len(obligation)}
-    assert counts['events'] == 1 and counts['rewrite_harness_read_return'] == 0, counts
-    assert counts['telegram_posts_with_return'] == 0 and counts['served_after_resume'] == 1, counts
-    report('4 stop and resume with a return pending', counts)
-
-
-def consult_refused(x):
-    """I3. #Rewrite's consultation of the Integradora is refused by the core
-    before it opens, its answer says so and nothing is asked: in a new store,
-    and in one where an earlier entry saved that it could ask."""
-    def attempt():
-        def told():
-            return sum('refused' in m['text'].lower() for m in x.posts(''))
-        before = told()
-        x.say(f'consult attempt {time.time_ns()} [fixture:consult={x.alpha}]')
-        wait('#Rewrite answered the consultation attempt', lambda: told() > before, 30)
-        time.sleep(1)
-        with sqlite3.connect(x.store) as db:
-            asked = db.execute('SELECT count(*) FROM obligations WHERE requester=?', (x.rewrite,)).fetchone()[0]
-        return {'consultations': len(x.observe()['consultations']), 'obligations': asked,
-                'journal_items_for_integradora': len(cli(x.store, 'journal', x.alpha))}
-    counts = {'new_store': attempt()}
-    x.kill()
-    with sqlite3.connect(x.root / 'entry' / 'core.sqlite') as db:
-        [(kind, body)] = [(k, json.loads(b)) for k, b in db.execute('SELECT kind, body FROM docs WHERE id=?', (x.rewrite,))
-                          if 'reachable' in json.loads(b)]
-        assert body['reachable'] == [], body
-        db.execute('UPDATE docs SET body=? WHERE kind=? AND id=?', (json.dumps(dict(body, reachable=[x.alpha])), kind, x.rewrite))
-        copy = dict(body, id=x.alpha, owner='old-engine', harness=None, session=None, revision=0)
-        db.execute('INSERT INTO docs(kind, id, body) VALUES(?, ?, ?)', (kind, x.alpha, json.dumps(copy)))
-    x.start()
-    assert any(c['id'] == x.alpha for c in x.observe()['conversations']), 'no copy of the Integradora'
-    counts['upgraded_store'] = attempt()
-    nothing = {'consultations': 0, 'obligations': 0, 'journal_items_for_integradora': 0}
-    assert counts == {'new_store': nothing, 'upgraded_store': nothing}, counts
-    report('I3 #Rewrite consultation of the old side refused before it opens', dict(counts, cross_engine=x.config['cross_engine']))
-
-
 def isolated_start(x):
-    """Cross-engine coordination off (the isolated start): every request
-    across engines is refused before it is accepted, visibly; commands keep
-    their operation; one writer per key; no other topic's items consumed; a
-    lost send answer is never re-posted."""
+    """Commands keep their operation; one writer per key; no other topic's
+    items consumed; a lost send answer is never re-posted."""
     j = x.j
-    # I1. The Integradora's session request to #Rewrite is refused by the old
-    # engine before admission, and the refusal is the tool's answer.
-    parent = j.instructions(7)[0][0]
-    ok, result = j.tool(7, 'session_request', {'parent_instruction': parent, 'request_id': f'r{time.time_ns()}',
-                                               'selector': '/self#Beta', 'text': 'Integradora asks Rewrite. [fixture:reply=x]'})
-    assert ok and result['kind'] == 'session_request_rejected' and result['admitted'] is False, result
-    # I2. A human routes a message to #Rewrite from another surface: cancelled
-    # before it is journaled; nothing reaches the new core or Telegram.
-    routed = f'routed to rewrite {time.time_ns()}'
-    j.admit(f'/self#Beta {routed}', topic=1)
-    wait('the routed instruction is cancelled', lambda: any(r[1] == 'cancelled' and routed in r[2] for r in j.instructions(8)))
-    time.sleep(2)
-    journal = cli(x.store, 'journal', x.rewrite)
-    counts_i = {'request_rejected_before_admission': True,
-                'journal_items_from_requests': sum(e['entry'] == 'session_request' for e in journal),
-                'rewrite_originals_from_routes': len(x.originals(lambda o: (o.get('dedup') or '').startswith('instruction:'))),
-                'routed_instruction_phase': next(r[1] for r in j.instructions(8) if routed in r[2]),
-                'telegram_posts_of_routed': len(x.posts(routed))}
-    assert counts_i == {'request_rejected_before_admission': True, 'journal_items_from_requests': 0,
-                        'rewrite_originals_from_routes': 0, 'routed_instruction_phase': 'cancelled',
-                        'telegram_posts_of_routed': 0}, counts_i
-    report('I1-I2 requests and routes into #Rewrite refused before admission', counts_i)
-
     # 2. /status and other commands, including /stop with a subcommand and a
     # leading space, are answered as unavailable; never a stop. /STOP stops.
-    asked = 'Status of Rewrite (new engine)'
+    asked = 'Status of Rewrite'
     for n, command in enumerate(['/status', ' /status'], 1):
         x.say(command)
         wait(f'{command!r} is answered', lambda: len(x.posts(asked)) == n)
@@ -697,7 +416,7 @@ def isolated_start(x):
     x.say('/STOP')
     wait('/STOP stops', lambda: any(c['stopped'] for c in x.observe()['conversations'] if c['id'] == x.rewrite))
     # A photo captioned "/resume" is an ordinary message: only an operation
-    # the old engine recognized changes state (review r3). Its file is not read
+    # the Gateway recognized changes state (review r3). Its file is not read
     # while the conversation is stopped, so it waits for the Resume (#1554).
     captioned = j.admit(None, topic=8, message_fields={
         'caption': '/resume', 'photo': [{'file_id': 'p1', 'file_unique_id': 'u1', 'width': 1, 'height': 1}]})
@@ -739,7 +458,7 @@ def isolated_start(x):
         assert code != 0 and not (x.root / f'{name}-ready.json').exists(), (name, code)
     assert x.tail().count('one writer only') >= 3, x.tail()
     assert x.proc.poll() is None   # the first entry still serves
-    # 3b. Another topic owned by the new engine: its items are never taken
+    # 3b. Another topic owned by the new core: its items are never taken
     # by #Rewrite's entry.
     other = f'{x.chat}:9'
     cli(x.store, 'assign', other, 'new')
@@ -1014,189 +733,6 @@ def stop_behind_messages(x):
     report('7 a Stop behind messages that wait for the entry goes before them, and each is answered once after /resume', counts)
 
 
-def through_the_door(x):
-    """Requests through the local door (#1694), coordination off."""
-    import socket
-    j = x.j
-
-    def asked(needle):
-        return x.originals(lambda o: needle in o['text'])
-
-    def send(name, text, **more):
-        """The session_request of the turn that serves the latest human
-        message in Alpha."""
-        args = {'parent_instruction': j.instructions(7)[-1][0], 'request_id': name, 'selector': '/self#Beta', 'text': text, **more}
-        ok, result = j.tool(7, 'session_request', args)
-        assert ok and result['kind'] == 'local_session_request', result
-        return args, result
-
-    def human(text):
-        j.admit(f'/self#Alpha {text}', topic=1)
-        wait('Alpha serves the human', lambda: text in j.instructions(7)[-1][2] and j.instructions(7)[-1][1] == 'accepted')
-
-    def answer_human(text):
-        j.answer(7, text)
-        ended = j.runs['native-topic-7']
-        j.runs[f'ended {ended}'] = ended  # the fake harness numbers turns by this map's size
-
-    def door(request):
-        with socket.socket(socket.AF_UNIX) as s:
-            s.settimeout(15)
-            s.connect(str(x.door))
-            s.sendall(json.dumps(request).encode() + b'\n')
-            answer = b''
-            while chunk := s.recv(65536):
-                answer += chunk
-        return json.loads(answer)
-
-    def settled(needle):
-        wait('#Rewrite answered', lambda: [o for o in asked(needle) if o['outcome'] == 'settled'], 60)
-
-    def returned(request, marker):
-        """The Integradora read the answer, its event is receipted, and no
-        other copy comes."""
-        wait('the answer reached the Integradora', lambda: x.old_read(marker) >= 1, 60)
-        wait('its receipt', lambda: all(e['receipt'] for e in x.events(x.alpha) if e['obligation']['id'] == request))
-        time.sleep(2)
-        return {'events': sum(e['obligation']['id'] == request for e in x.events(x.alpha)), 'read': x.old_read(marker)}
-
-    def shown(thread, start, needle):
-        """Posts of either engine's bot in a topic that say who asks whom,
-        the request's text with them (a long one goes on in the next post)."""
-        def posts():
-            return ([m['text'] for m in list(x.bot.sent) if m.get('message_thread_id') == thread]
-                    + [m.get('text', '') for m, _ in list(j.messages) if m.get('message_thread_id') == thread])
-        wait(f'topic {thread} shows the request', lambda: any(needle in t for t in posts()))
-        return sum(t.startswith(start) for t in posts())
-
-    # D1. The exchange.
-    n = time.time_ns()
-    ask, end = f'door-ask-{n}', f'door-end-{n}'
-    args, first = send('door-1', f'{ask} ' + 'palabra ñandú ' * 700 + end)
-    request = first['request']['id']
-    taken = first['new_engine']['accepted_as']
-    ok, again = j.tool(7, 'session_request', args)
-    assert ok and not again['new_admission'] and again['request']['id'] == request, again
-    settled(ask)
-    [original] = asked(ask)
-    direct = {'instruction': first['instruction']['id'], 'text': args['text'], 'from': x.alpha, 'from_name': 'Alpha',
-              'obligation': request, 'to': x.rewrite, 'parent': original['author']['parent'],
-              'report_to_topic': True}
-    assert door(direct) == {'accepted': taken}
-    answer_human('Alpha waits for Rewrite.')
-    counts = {'one_original': [o['id'] for o in asked(ask)] == [taken],
-              'author': {k: original['author'][k] for k in ('kind', 'id', 'request', 'parent')},
-              'harness_read': x.harness_read(ask), 'answer': returned(request, end),
-              'shown_in_rewrite': shown(8, '← Request from #', ask), 'shown_in_alpha': shown(7, '→ Request to #', ask),
-              'journaled': sum(e['entry'] == 'session_request' for e in cli(x.store, 'journal', x.rewrite))}
-    assert counts == {'one_original': True, 'author': {
-        'kind': 'session', 'id': x.alpha, 'request': request,
-        'parent': {'instruction': args['parent_instruction'], 'human': '100', 'channel': 'telegram:123'}},
-        'harness_read': 1, 'answer': {'events': 1, 'read': 1},
-        'shown_in_rewrite': 1, 'shown_in_alpha': 1, 'journaled': 0}, counts
-    answer_human('Alpha read the answer.')
-    report('D1 a request through the door, its answer whole and once', counts)
-
-    # D2. Forgeries.
-    before = len(x.originals())
-    forged = {'another_text': {**direct, 'text': 'Something else.'},
-              'another_original': {**direct, 'parent': {**direct['parent'], 'instruction': 'invented'}},
-              'human_author': {**direct, 'author': {'kind': 'human', 'id': '100'}},
-              'another_human': {**direct, 'parent': {**direct['parent'], 'human': '101'}},
-              'no_parent': {**direct, 'parent': None},
-              'another_sender': {**direct, 'from': f'{x.chat}:9'},
-              'never_recorded': {**direct, 'obligation': 'invented', 'instruction': 'invented'}}
-    answers = {name: 'refused' in door(r) for name, r in forged.items()}
-    assert all(answers.values()) and len(x.originals()) == before, answers
-    assert x.door.stat().st_mode & 0o777 == 0o600
-    report('D2 forged requests refused', answers)
-
-    # D3. Each side down in turn.
-    n = time.time_ns()
-    late, answer = f'door-late-{n}', f'door-late-answer-{n}'
-    human(f'ask again {n}')
-    ok, whole = j.tool(7, 'session_receive', {'request_id': request})
-    assert ok and end in whole['canonical_result']['results'][0]['text'], whole
-    x.kill()
-    _, kept = send('door-2', f'{late} [fixture:reply={answer},slow=4000]')
-    request = kept['request']['id']
-    assert 'waiting' in kept['new_engine'], kept
-    answer_human('Alpha waits again.')
-    x.start()
-    wait('the door took the kept request', lambda: asked(late), 30)
-    j.stop()
-    settled(late)
-    wait('the answer waits in the ledger', lambda: [e for e in x.events(x.alpha) if e['obligation']['id'] == request])
-    assert x.old_read(answer) == 0
-    j.start()
-    counts = {'originals': len(asked(late)), 'harness_read': x.harness_read(late), 'answer': returned(request, answer)}
-    assert counts == {'originals': 1, 'harness_read': 1, 'answer': {'events': 1, 'read': 1}}, counts
-    answer_human('Alpha read the late answer.')
-    report('D3 each side down in turn', counts)
-
-    # D4. Stop holds it; the human's message goes first.
-    n = time.time_ns()
-    held, message, answer = f'door-held-{n}', f'door-human-{n}', f'door-held-answer-{n}'
-    human(f'ask while stopped {n}')
-    x.say('/stop')
-    wait('#Rewrite stopped', lambda: any(c['stopped'] for c in x.observe()['conversations'] if c['id'] == x.rewrite))
-    _, sent = send('door-3', f'{held} [fixture:reply={answer}]')
-    answer_human('Alpha waits for a stopped Rewrite.')
-    x.say(message)
-    wait('both wait', lambda: asked(held) and asked(message))
-    time.sleep(2)
-    assert x.harness_read(held) == x.harness_read(message) == 0
-    x.say('/resume')
-    settled(held)
-    history = [h.get('text') or '' for r in x.native_records() for h in r['history']]
-    order = [next(i for i, t in enumerate(history) if needle in t) for needle in (message, held)]
-    counts = {'human_first': order == sorted(order), 'answer': returned(sent['request']['id'], answer)}
-    assert counts == {'human_first': True, 'answer': {'events': 1, 'read': 1}}, counts
-    answer_human('Alpha read the held answer.')
-    report('D4 a stopped #Rewrite keeps it, the human first', counts)
-
-    # D5. Private: no topic shows it.
-    n = time.time_ns()
-    secret, answer = f'door-private-{n}', f'door-private-answer-{n}'
-    for needle in (late, held):
-        shown(7, '→ Request to #', needle)
-        shown(8, '← Request from #', needle)
-    human(f'ask quietly {n}')
-    _, sent = send('door-4', f'{secret} [fixture:reply={answer}]', report_to_topic=False)
-    settled(secret)
-    answer_human('Alpha waits quietly.')
-    counts = {'answer': returned(sent['request']['id'], answer)}
-    everywhere = [m['text'] for m in list(x.bot.sent)] + [m.get('text', '') for m, _ in list(j.messages)]
-    counts['posts'] = sum(secret in t for t in everywhere)
-    counts['shown_in_rewrite'] = sum(t.startswith('← Request from #') for t in everywhere)
-    counts['shown_in_alpha'] = sum(t.startswith('→ Request to #') for t in everywhere)
-    assert counts == {'answer': {'events': 1, 'read': 1}, 'posts': 0, 'shown_in_rewrite': 3, 'shown_in_alpha': 3}, counts
-    answer_human('Alpha read the private answer.')
-    report('D5 a private request is shown in no topic', counts)
-
-    # D6. The Stop in the journal goes first.
-    n = time.time_ns()
-    after, answer = f'door-after-stop-{n}', f'door-after-stop-answer-{n}'
-    human(f'ask behind a stop {n}')
-    x.kill()
-    def stops():
-        return sum(e['kind'] == 'control' for e in cli(x.store, 'journal', x.rewrite))
-    earlier = stops()
-    x.say('/stop')
-    wait('the Stop is in the journal', lambda: stops() > earlier)
-    _, sent = send('door-5', f'{after} [fixture:reply={answer}]')
-    answer_human('Alpha waits behind a Stop.')
-    x.start()
-    wait('the door took it', lambda: asked(after), 30)
-    time.sleep(3)
-    assert x.harness_read(after) == 0, 'ran under the Stop'
-    x.say('/resume')
-    settled(after)
-    counts = {'harness_read': x.harness_read(after), 'answer': returned(sent['request']['id'], answer)}
-    assert counts == {'harness_read': 1, 'answer': {'events': 1, 'read': 1}}, counts
-    report('D6 a Stop in the journal goes before the request', counts)
-
-
 class App:
     """DaimonApp for the paired human: the real dashboard over this Gateway,
     what the person sends and what each of its views then shows."""
@@ -1272,7 +808,7 @@ class App:
 
 def app_status(x):
     """A. /status in DaimonApp for a Topic of the new core."""
-    app, asked = App(x), 'Status of Rewrite (new engine)'
+    app, asked = App(x), 'Status of Rewrite'
     ways = [('selected', '/status', app.topic(x.rewrite)), ('named', '#Beta /status', None)]
     for n, (way, text, reply) in enumerate(ways, 1):
         assert app.send(text, reply)['phase'] == 'journaled', way
@@ -1405,7 +941,7 @@ def app_commands_hold(x):
     app.send(f'#Beta /goal {long}')
     wait('the goal is set', lambda: goal() and goal()['objective'] == long)
     x.say('/status')
-    status = wait('/status on Telegram', lambda: x.posts('Status of Rewrite (new engine)'))
+    status = wait('/status on Telegram', lambda: x.posts('Status of Rewrite'))
     before = len(x.posts(''))
     x.say('/goal')
     wait('/goal on Telegram', lambda: '🐆' * 3_997 in ''.join(m['text'] for m in x.posts('')[before:]))
@@ -1425,7 +961,7 @@ def app_commands_hold(x):
     reasons = [app.refused(t) for t in ('#Beta /goal clear', '#Beta /status', '#Nobody /status', '#Beta /stop')]
     time.sleep(2)
     counts = {'reasons_name_it': sum(r.startswith(('#Beta', '#Nobody')) for r in reasons), 'answers': len(told('Status of Rewrite')),
-              'goal_untouched': goal()['revision'] == revision, 'model_read': x.old_read('/status', 'entry-native') + x.harness_read('/status')}
+              'goal_untouched': goal()['revision'] == revision, 'model_read': x.harness_read('/status')}
     assert counts == {'reasons_name_it': 4, 'answers': 1, 'goal_untouched': True, 'model_read': 0}, (counts, reasons)
     report('B2 a command typed in the app goes to the name the Topic has now or nowhere', counts)
 
@@ -1502,7 +1038,7 @@ def app_commands_hold(x):
         journaled = db.execute("SELECT count(*) FROM journal WHERE conversation = ? AND applied = 0", (x.rewrite,)).fetchone()[0]
     wait('the person is told in the app', lambda: len(told('/goal was not applied')) == 2, 60)
     reason = app.refused('#Renamed /status')
-    # Back to this release, and later to the old engine with one waiting.
+    # Back to this release, and later to the Gateway with one waiting.
     x.start()
     time.sleep(2)
     kept = goal()['objective'] == 'B4 once'
@@ -1511,7 +1047,7 @@ def app_commands_hold(x):
     # As a released handover leaves it.
     with contextlib.closing(sqlite3.connect(x.store, timeout=20)) as db, db:
         db.execute("UPDATE owners SET engine = 'old', revision = revision + 1 WHERE conversation = ?", (x.rewrite,))
-    wait('and when it goes back to the old engine', lambda: len(told('/goal was not applied')) == 3, 60)
+    wait('and when its entry is taken off', lambda: len(told('/goal was not applied')) == 3, 60)
     time.sleep(2)
     counts = {'told': len(told('/goal was not applied')) - 1, 'goal_kept': kept, 'for_the_earlier_entry': journaled,
               'refused_meanwhile': 'not available' in reason, 'on_telegram': len(x.posts('was not applied')) + len(x.posts('control command'))}
@@ -1583,7 +1119,7 @@ def every_command_answers(x):
     for text, ident in sent:
         assert app.send(text, app.topic(x.rewrite), ident)['phase'] == 'journaled', text
     def shown():
-        return [t for t in app.answers() if t.startswith('#Seed')]
+        return [t for t in app.answers() if t.startswith('#Beta')]
     wait('all are shown in the app', lambda: len(shown()) >= len(sent), 120)
     time.sleep(3)
     for row in table:
@@ -1666,7 +1202,7 @@ def app_settings(x):
                 'forum_topic_edited': {'name': name, 'icon_custom_emoji_id': '1111'}}})
     wait('the app shows that name', lambda: names() == ['PlanU'], 60)
     # The icon is looked up as a projection: once the bot's writes of the last minute leave it room.
-    icon = lambda: 'Icon: 🚀' in told('/status', 'Status of PlanU (new engine)') or time.sleep(2)  # noqa: E731
+    icon = lambda: 'Icon: 🚀' in told('/status', 'Status of PlanU') or time.sleep(2)  # noqa: E731
     counts = {'app': names(), 'icon': wait('the icon was looked up', icon, 90), 'posts': len(x.bot.sent) - said,
               'read_by_the_model': x.harness_read('PlanU')}
     assert counts == {'app': ['PlanU'], 'icon': True, 'posts': 0, 'read_by_the_model': 0}, counts
@@ -1675,9 +1211,9 @@ def app_settings(x):
     # D5. The same question typed in the Topic itself.
     before = len(app.answers())
     x.say('/status')
-    status = wait('/status on Telegram', lambda: x.posts('Status of PlanU (new engine)'), 60)
+    status = wait('/status on Telegram', lambda: x.posts('Status of PlanU'), 60)
     time.sleep(2)
-    counts = {'posts': len(x.posts('Status of PlanU (new engine)')), 'icon': 'Icon: 🚀' in status[0]['text'],
+    counts = {'posts': len(x.posts('Status of PlanU')), 'icon': 'Icon: 🚀' in status[0]['text'],
               'answered_in_the_app': len(app.answers()) - before}
     assert counts == {'posts': 1, 'icon': True, 'answered_in_the_app': 0}, counts
     report('D5 /status typed in Telegram names the Topic as it is now', counts)
@@ -1809,10 +1345,9 @@ def pending_buttons(x, opened, state):
     wait('the daimon read it', lambda: x.harness_read('F bought at the fair'), 60)
     counts = {'waited_while_down': waited, 'done': state(seal), 'answered': state(book), 'turns_of_the_buttons': quiet,
               'done_once': len(x.posts(f'Taken off your list: {number(seal)}.')),
-              'read_with_what_it_answers': sum(f'Commission {book}, which waited for me in /pending' in o['kind'].get('quoted', '') for o in x.kept()),
-              'old_engine_read_it': x.old_read('F bought at the fair', 'native-topic-8')}
+              'read_with_what_it_answers': sum(f'Commission {book}, which waited for me in /pending' in o['kind'].get('quoted', '') for o in x.kept())}
     assert counts == {'waited_while_down': 'open', 'done': ('returned', 'done'), 'answered': ('returned', 'done'), 'turns_of_the_buttons': 0,
-                      'done_once': 1, 'read_with_what_it_answers': 1, 'old_engine_read_it': 0}, counts
+                      'done_once': 1, 'read_with_what_it_answers': 1}, counts
     report('F5 the buttons of /pending in Telegram: each press counts once, also while the entry is down', counts)
 
 
@@ -1914,45 +1449,22 @@ def app_choices(x):
     report('D6 a choice is for the harness it was made on', counts)
 
 
-def old_topic_commands(x):
-    """E. The commands of a Topic of the old engine selected in DaimonApp."""
-    app = App(x)
-
-    def session():
-        return x.j.row('SELECT model, reasoning_effort, session_title FROM sessions WHERE thread_id=7')[0]
-    typed = [('/model m-old', 'Model set to m-old.'), ('/think high', 'Reasoning effort set to high.'), ('/effort', 'Current reasoning effort: high'),
-             ('/status', 'm-old'), ('/rename Gamma', 'Name: Gamma'), ('/new', 'The next message will start a fresh session in this topic.')]
-    told = []
-    for text, answer in typed:
-        ident, topic = str(uuid.uuid4()), app.topic(x.alpha)
-        for _ in range(2):  # sent again under its id
-            got = app.send(text, topic, ident)
-            assert got['phase'] == 'journaled', (text, got)
-        told.append(wait(f'{text} is answered in the app', lambda: [t for t in app.answers() if answer in t], 60))
-    refused = app.refused('#Gamma /fork x')
-    page, app.binding = app.binding, 'f' * 64
-    stale = app.refused('#Gamma /model stale')
-    app.binding = page
-    time.sleep(2)
-    counts = {'answers_each': [len(t) for t in told], 'kept': session(), 'refused_is_told': refused.startswith('/fork is not available from the app'), 'stale': 'nothing was changed' in stale,
-              'posted_on_telegram': sum(x.j.has(answer, 7) for _, answer in typed),
-              'read_by_the_model': sum(x.old_read(text) for text, _ in typed)}
-    assert counts == {'answers_each': [1] * len(typed), 'kept': ('m-old', 'high', 'Gamma'), 'refused_is_told': True, 'stale': True,
-                      'posted_on_telegram': 0, 'read_by_the_model': 0}, (counts, told)
-    # /clear is /new with no name.
-    got = app.send('#Gamma /clear and start again')
-    assert got['phase'] == 'journaled', got
-    wait('/clear is answered in the app', lambda: len([t for t in app.answers() if typed[-1][1] in t]) == 2, 60)
-    assert session()[2] == 'Gamma', session()
-    report('E the commands of a Topic of the old engine are answered in the app', counts)
-
-
 def stop_phrases(x):
     """P. A stop order in words, as the Gateway recognizes it, interrupts the
-    turn of that topic alone: Alpha, on the old engine, goes on."""
-    j = x.j
-    thread = 'native-topic-7'
-    working = j.runs[thread]
+    turn of that topic alone: Alpha goes on."""
+    proc, alpha = another_entry(x, x.alpha, 'Alpha')
+    try:
+        stops_one(x, alpha)
+    finally:
+        down(proc)
+
+
+def stops_one(x, alpha):
+    x.j.admit('[fixture:slow=60000] the long work of Alpha', topic=7)
+
+    def alpha_works():
+        return [t['state'] for t in alpha()['turns']] == ['running']
+    wait('Alpha works', alpha_works)
 
     def stopped():
         return any(c['stopped'] for c in x.observe()['conversations'] if c['id'] == x.rewrite)
@@ -1971,12 +1483,9 @@ def stop_phrases(x):
         wait('it is resumed', lambda: not stopped())
     x.say('no hace falta frenar nada, seguí')
     wait('words that are no order are a message', lambda: x.harness_read('no hace falta frenar nada'))
-    with j.lock:
-        cut = [r['params'] for r in j.rpc if r.get('method') == 'turn/interrupt']
-    counts = {'phrases': len(phrases), 'interrupted': results().count('interrupted'), 'cut_in_the_old_engine': len(cut),
-              'alpha_still_works': j.runs.get(thread) == working, 'stopped_at_the_end': stopped()}
-    assert counts == {'phrases': 4, 'interrupted': 4, 'cut_in_the_old_engine': 0, 'alpha_still_works': True,
-                      'stopped_at_the_end': False}, counts
+    counts = {'phrases': len(phrases), 'interrupted': results().count('interrupted'),
+              'alpha_still_works': alpha_works(), 'stopped_at_the_end': stopped()}
+    assert counts == {'phrases': 4, 'interrupted': 4, 'alpha_still_works': True, 'stopped_at_the_end': False}, counts
     report('P a stop order in words interrupts only the turn of its topic', counts)
 
 
@@ -2049,10 +1558,10 @@ def app_files(x):
     counts = {'pictures_in_order': len(visual), 'files': 1, 'given_to_the_topic': len(x.originals(lambda o: 'Look at these' in o['text'])),
               'answers_in_the_app': len(app.conversation('I looked at them')), 'telegram_posts': len(x.posts('I looked at them')),
               # the message, whose text has these words here, and its answer
-              'read_by_the_general': x.old_read('Look at these', 'native-topic-1'),
+              'given_to_the_general': sum('Look at these' in json.dumps(e) for e in cli(x.store, 'journal', x.general)),
               'from_a_stranger': len(x.originals(lambda o: 'stranger' in o['text']))}
     assert counts == {'pictures_in_order': 8, 'files': 1, 'given_to_the_topic': 1, 'answers_in_the_app': 1, 'telegram_posts': 2,
-                      'read_by_the_general': 0, 'from_a_stranger': 0}, counts
+                      'given_to_the_general': 0, 'from_a_stranger': 0}, counts
     # Both events of the message name the file, and it is read by them.
     with sqlite3.connect(x.j.root / 'state.sqlite', timeout=20) as db:
         events = db.execute("SELECT seq,source,doc FROM integrator_stream WHERE kind='original' AND text LIKE 'Look at these%' "
@@ -2120,7 +1629,7 @@ def app_files(x):
     counts = {'refused_in_the_app': 2, 'given_to_the_topic': len(x.originals(lambda o: 'Without two' in o['text'])),
               'answers_in_the_app': len(app.conversation('I miss two'))}
     assert counts == {'refused_in_the_app': 2, 'given_to_the_topic': 1, 'answers_in_the_app': 1}, counts
-    upload()  # the old engine's own export, at the end, wants every file
+    upload()  # the Gateway's own export, at the end, wants every file
     report('W a file the Gateway lost is told to the person, or named in the message', counts)
 
 
@@ -2161,22 +1670,14 @@ def every_client(x):
 
 def main():
     if len(sys.argv) > 5:  # one part alone
-        x = Rig(cross_engine=False, app=True)
+        x = Rig(app=True)
         try:
             globals()[sys.argv[5]](x)
         finally:
             print(x.tail())
             x.close()
         return
-    x = Rig(cross_engine=False, door=True)
-    try:
-        through_the_door(x)
-    except BaseException:
-        print(x.tail())
-        raise
-    finally:
-        x.close()
-    x = Rig(cross_engine=False, app=True)
+    x = Rig(app=True)
     try:
         app_status(x)
     except BaseException:
@@ -2184,7 +1685,7 @@ def main():
         raise
     finally:
         x.close()
-    x = Rig(cross_engine=False, app=True)
+    x = Rig(app=True)
     try:
         app_commands_hold(x)
     except BaseException:
@@ -2192,7 +1693,7 @@ def main():
         raise
     finally:
         x.close()
-    x = Rig(cross_engine=False, app=True)
+    x = Rig(app=True)
     try:
         every_command_answers(x)
     except BaseException:
@@ -2200,12 +1701,11 @@ def main():
         raise
     finally:
         x.close()
-    x = Rig(cross_engine=False, app=True)
+    x = Rig(app=True)
     try:
         every_client(x)
         app_settings(x)
         app_choices(x)
-        old_topic_commands(x)
         app_files(x)
         # Not before the rows below: the chat's writes of a minute are bounded.
         stop_phrases(x)
@@ -2214,7 +1714,7 @@ def main():
         raise
     finally:
         x.close()
-    x = Rig(cross_engine=False, app=True)
+    x = Rig(app=True)
     try:
         app_pending(x)
         # Here, as isolated_start's rows need the chat's writes of a minute.
@@ -2225,7 +1725,7 @@ def main():
         raise
     finally:
         x.close()
-    x = Rig(cross_engine=False)
+    x = Rig()
     try:
         stop_behind_messages(x)
     except BaseException:
@@ -2233,33 +1733,24 @@ def main():
         raise
     finally:
         x.close()
-    x = Rig(cross_engine=False)
+    x = Rig()
     try:
-        consult_refused(x)
         isolated_start(x)
     except BaseException:
         print(x.tail())
         raise
     finally:
         x.close()
-    # Coordination on (requirement 3).
-    x = Rig(cross_engine=True)
+    x = Rig()
     try:
-        consult_refused(x)
-        exchange(x)
-        lost_receipt(x)
-        quoted_obligation(x)
         lost_ack(x)
         refused_poll(x)
-        stop_with_return_pending(x)
-        owners = cli(x.store, 'owners')
-        assert [k for k, _ in owners] == [x.rewrite], owners
     except BaseException:
         print(x.tail())
         raise
     finally:
         x.close()
-    x, poller = Rig(cross_engine=True), None
+    x, poller = Rig(), None
     try:
         poller = TeleDaimon(x.j)
         refused_poll(x, poller)

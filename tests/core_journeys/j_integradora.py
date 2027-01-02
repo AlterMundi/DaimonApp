@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The daimon's general conversation coordinates the others from the new core:
 production entries on one engine flag store, the reference adapter and a fake
-Bot API. The first node serves with the general's role; no old engine runs.
+Bot API. The first node serves with the general's role; no Gateway runs.
 
 R. the person's message goes on to the topic that owns the work, word for
    word: shown there, on their authority, and its answer comes back to them.
@@ -375,7 +375,8 @@ def the_persons_pause():
         wait('stopped', lambda: [beta.observe()['conversations'][0][k] for k in ('stopped', 'stop_state')] == [True, 'stopped'], 30)
         before = goal(beta)
         alpha.say(f'And now let Beta go on {resume}')
-        assert 'a person stopped that conversation' in back(alpha, 20)
+        text = back(alpha, 20)
+        assert 'a person stopped that conversation' in text, text
         wait('the topic is told of the last one', lambda: len(shown(beta, 'resumed the goal')) == 5, 90)
         time.sleep(2)
         assert goal(beta) == before and len(shown(beta, 'resumed the goal')) == 5, goal(beta)

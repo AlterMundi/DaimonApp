@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Checks of the Claude account pool in the new core's adapter (#1628, step
-2), on both stream-JSON profiles. The pool is the old engine's own broker
+2), on both stream-JSON profiles. The pool is the Gateway's own broker
 (adapters/claude/account-pool.py) over a pool file, a state directory and
 seats made here; Claude is the native fixture. No account, no network.
 
@@ -10,6 +10,7 @@ provider of its own tests (adapters/claude/seat-proxy-test.py).
 
 usage: pool_checks.py TARGET_DIR [claude-agent-sdk|claude-sdk]...
 """
+import concurrent.futures
 import contextlib
 import functools
 import hashlib
@@ -114,21 +115,22 @@ class Pool:
         tmp.replace(path)
         return resets
 
-    def old_engine(self, operation, request=None):
-        """The old engine's worker asks its broker."""
-        r = subprocess.run([sys.executable, '-B', BROKER, operation, str(self.file)], input=json.dumps(request or {}),
-                           capture_output=True, text=True, check=True)
-        return json.loads(r.stdout) if r.stdout.strip() else None
+    def told(self, slot, **observation):
+        """The pool is told of this seat's five hours from outside the adapter."""
+        pooler().record_usage(pooler().load_pool(str(self.file)), None, [{'window': 'five_hour', **observation}],
+                              directory=str(self.seat(slot)))
 
     def used(self, slot, utilization):
-        """The provider told one engine how much of the seat's five hours is used."""
-        self.old_engine('observe', {'configurationDirectory': str(self.seat(slot)), 'observations': [
-            {'window': 'five_hour', 'status': 'allowed', 'utilization': utilization,
-             'resetsAt': int(time.time()) + 3600}]})
+        """How much of the seat's five hours is used."""
+        self.told(slot, status='allowed', utilization=utilization, resetsAt=int(time.time()) + 3600)
 
-    def old_engine_saw(self, slot, resets):
-        self.old_engine('observe', {'configurationDirectory': str(self.seat(slot)), 'observations': [
-            {'window': 'five_hour', 'status': 'rejected', 'resetsAt': resets}]})
+    def seat_refused(self, slot, resets):
+        self.told(slot, status='rejected', resetsAt=resets)
+
+    def chosen(self, native):
+        """The seat that the pool gives another session now."""
+        return pooler().select_account(pooler().load_pool(str(self.file)), home=str(self.root), workspace=str(self.root),
+                                       native=native, resumed=False, original=None)['slot']
 
     def rows(self, query, *args):
         db = sqlite3.connect(self.root / 'pool' / 'state' / 'rotation.sqlite3', timeout=10)
@@ -154,6 +156,15 @@ class Pool:
                 pass
             w.close()
         shutil.rmtree(self.root, ignore_errors=True)
+
+
+@functools.cache
+def pooler():
+    """The pool's own module."""
+    spec = importlib.util.spec_from_file_location('account_pool', BROKER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 @functools.cache
@@ -308,7 +319,7 @@ def times(w, text):
 
 def moves(p):
     """A turn refused before any work runs once on another seat, in the same
-    session with its history and its picture (#1554). Both engines read where it went and why."""
+    session with its history and its picture (#1554). The journal says where it went and why."""
     picture = hashlib.sha256(b'a picture').hexdigest()
     (p.root / picture).write_bytes(b'a picture')
     w = p.worker(options=[*p.options(), f'attachments={p.root}'])
@@ -341,8 +352,8 @@ def moves(p):
     said = p.prompts(target, native)
     assert any('First' in s for s in said), f'the history did not move: {said}'
     assert len([s for s in p.prompts(origin, native) if 'Second' in s]) == 1, 'the refused seat was given it again'
-    transfer, = p.old_engine('transfers', {'native': native})
-    assert (transfer['origin'], transfer['target'], transfer['step']) == (origin, target, 'committed'), transfer
+    transfer, = p.rows('SELECT origin, target, step FROM transfers WHERE native = ?', native)
+    assert transfer == (origin, target, 'committed'), transfer
     assert p.rows('SELECT resets FROM limits WHERE email=?', p.email(origin)) == [(resets,)]
     # Nothing of the accounts reaches the core.
     assert '@private.example' not in json.dumps(w.seen), w.seen
@@ -541,7 +552,7 @@ def never_given(p):
     speaks of no refusal."""
     w, _, _, go = asked_to_continue(p)
     for s in ('s1', 's2', 's3'):
-        p.old_engine_saw(s, int(time.time()) + 600)
+        p.seat_refused(s, int(time.time()) + 600)
     result = go()
     assert (result['result'], result.get('reason')) == ('refused_before_work', 'quota'), result
     assert not times(w, 'Write the report'), w.history()
@@ -634,8 +645,7 @@ def stays(p):
     native = w.opened()
     texts(w.run('t1', 'First'))
     seat = p.pin(native)
-    p.old_engine('observe', {'configurationDirectory': str(p.seat(seat)), 'observations': [
-        {'window': 'five_hour', 'status': 'allowed_warning', 'utilization': 0.97, 'resetsAt': int(time.time()) + 600}]})
+    p.told(seat, status='allowed_warning', utilization=0.97, resetsAt=int(time.time()) + 600)
     texts(w.run('t2', 'Second'))
     w.close()
     w = p.worker(native=native)
@@ -669,7 +679,7 @@ def opens_without_a_seat(p):
     """A worker that starts while no seat is free serves once one is."""
     resets = int(time.time()) + 10
     for s in ('s1', 's2', 's3'):
-        p.old_engine_saw(s, resets)
+        p.seat_refused(s, resets)
     w = p.worker()
     w.opened()
     assert w.run('t1', 'First') == {'result': 'refused_before_work', 'reason': 'quota', 'reset': resets * 1000}
@@ -678,20 +688,18 @@ def opens_without_a_seat(p):
     assert times(w, 'First') == 1
 
 
-def told_by_the_old_engine(p):
-    """The old engine saw this seat run out: the next turn starts on another
+def told_by_the_gateway(p):
+    """Somebody else saw this seat run out: the next turn starts on another
     one and is not refused first."""
     w = p.worker()
     native = w.opened()
     texts(w.run('t1', 'First'))
     origin = p.pin(native)
-    p.old_engine_saw(origin, p.limit(origin, 600))
+    p.seat_refused(origin, p.limit(origin, 600))
     texts(w.run('t2', 'Second'))
     assert p.pin(native) != origin and times(w, 'Second') == 1, w.history()
-    # And the other way: a session of the old engine keeps off that seat.
-    other = '22222222-2222-4222-8222-222222222222'
-    chosen = p.old_engine('select', {'home': str(p.root), 'workspace': str(p.root), 'native': other, 'resumed': False, 'original': None})
-    assert chosen['slot'] != origin, chosen
+    # And the other way: another session keeps off that seat.
+    assert p.chosen('22222222-2222-4222-8222-222222222222') != origin
 
 
 def from_before(p):
@@ -766,7 +774,7 @@ def out_with_work(p):
     texts(w.run('t1', 'Start it [fixture:background=9000,task_type=local_agent]'))
     origin = p.pin(native)
     pid = int((w.state / 'claude.pid').read_text())
-    p.old_engine_saw(origin, p.limit(origin, 600))
+    p.seat_refused(origin, p.limit(origin, 600))
     return w, native, origin, pid
 
 
@@ -828,7 +836,7 @@ def finished_work_is_not_cut(p):
     assert ['work (local_agent)', 'work (local_bash)'] in lists(), lists()
     origin = p.pin(native)
     pid = int((w.state / 'claude.pid').read_text())
-    p.old_engine_saw(origin, p.limit(origin, 600))
+    p.seat_refused(origin, p.limit(origin, 600))
     texts(w.run('t2', 'Second'))
     assert p.pin(native) != origin and not runs(pid)
     note, = noted(w)
@@ -851,7 +859,7 @@ def completed_while_the_broker_is_asked(p, also_long, anon=False):
     origin = p.pin(native)
     marker = p.seat(origin) / 'notified'
     pid = int((w.state / 'claude.pid').read_text())
-    p.old_engine_saw(origin, p.limit(origin, 600))
+    p.seat_refused(origin, p.limit(origin, 600))
     with p.held() as asked:
         w.send(*turn('t2', 'Second'))
         asked()
@@ -892,14 +900,14 @@ def task_id_used_again(p):
     first = p.pin(native)
     for s in ('s1', 's2', 's3'):
         (p.seat(s) / 'busy-notice').write_text('0')
-    p.old_engine_saw(first, p.limit(first, 600))
+    p.seat_refused(first, p.limit(first, 600))
     texts(w.run('t2', 'Second', 30))
     second = p.pin(native)
     assert second != first and list(w.state.glob('seat-cut-*.json'))
     (p.seat(second) / 'busy-notice').write_text('0')
     texts(w.run('t3', f'Third [fixture:{long_}]', 30))
     assert p.pin(native) == second and list(w.state.glob('seat-cut-*.json'))
-    p.old_engine_saw(second, p.limit(second, 600))
+    p.seat_refused(second, p.limit(second, 600))
     texts(w.run('t4', 'Fourth', 30))
     assert p.pin(native) not in (first, second)
     note = noted(w)[-1]
@@ -1035,7 +1043,7 @@ def own_turn_cut(p):
     texts(w.run('t1', 'Start it [fixture:background=300,wake_slow=3000]'))
     origin = p.pin(native)
     time.sleep(1)
-    p.old_engine_saw(origin, p.limit(origin, 600))
+    p.seat_refused(origin, p.limit(origin, 600))
     texts(w.run('t2', 'Second'))
     assert p.pin(native) != origin
     note, = noted(w)
@@ -1050,7 +1058,7 @@ def nowhere_to_move(p):
     texts(w.run('t1', 'Start it [fixture:background=8000]'))
     resets = {s: int(time.time()) + 600 + n for n, s in enumerate(('s1', 's2', 's3'))}
     for s, at in resets.items():
-        p.old_engine_saw(s, at)
+        p.seat_refused(s, at)
     result = w.run('t2', 'Second')
     assert result == {'result': 'refused_before_work', 'reason': 'quota', 'reset': min(resets.values()) * 1000}, result
     assert not p.rows('SELECT 1 FROM move_blocks') and not noted(w)
@@ -1256,21 +1264,16 @@ def pool_gone(p):
     texts(w.run('t2', 'First'))
 
 
-def both_engines(p):
-    """Eight sessions of the old engine and one of the new core take their seats
-    at the same time, from the same records."""
-    asks = [subprocess.Popen([sys.executable, '-B', BROKER, 'select', str(p.file)], stdin=subprocess.PIPE,
-                             stdout=subprocess.PIPE, text=True) for _ in range(8)]
-    for n, a in enumerate(asks):
-        a.stdin.write(json.dumps({'home': str(p.root), 'workspace': str(p.root), 'resumed': False, 'original': None,
-                                  'native': f'33333333-3333-4333-8333-33333333333{n}'}))
-        a.stdin.close()
-    w = p.worker()
-    native = w.opened()
-    texts(w.run('t1', 'First', 60))
-    slots = [json.loads(a.stdout.read())['slot'] for a in asks]
-    assert all(a.wait(30) == 0 for a in asks)
-    everyone = [*slots, p.pin(native)]
+def at_once(p):
+    """Eight sessions and the one of a worker take their seats at the same
+    time, from the same records."""
+    natives = [f'33333333-3333-4333-8333-33333333333{n}' for n in range(8)]
+    with concurrent.futures.ThreadPoolExecutor(len(natives)) as others:
+        asked = [others.submit(p.chosen, native) for native in natives]
+        w = p.worker()
+        native = w.opened()
+        texts(w.run('t1', 'First', 60))
+        everyone = [*(a.result(60) for a in asked), p.pin(native)]
     assert p.rows('SELECT COUNT(*) FROM pins') == [(9,)]
     # One round robin: nine sessions on three equal seats.
     assert sorted(map(everyone.count, ('s1', 's2', 's3'))) == [3, 3, 3], everyone
@@ -1294,7 +1297,7 @@ def unnamed_window(p):
 
 def paid_use(p):
     """A seat that goes on past its plan's quota would be charged by use: for
-    both engines it is out."""
+    every session it is out."""
     w = p.worker()
     native = w.opened()
     texts(w.run('t1', 'First'))
@@ -1308,8 +1311,8 @@ def paid_use(p):
 
 def paid_use_of_its_own(p):
     """The provider may name no plan window, only the paid use itself: then
-    nobody knows when the plan's quota returns, and the seat is out for both
-    engines until every window of the plan has passed."""
+    nobody knows when the plan's quota returns, and the seat is out
+    until every window of the plan has passed."""
     w = p.worker()
     native = w.opened()
     texts(w.run('t1', 'First'))
@@ -1322,8 +1325,7 @@ def paid_use_of_its_own(p):
     assert until_ - time.time() > 6.9 * 86400, until_
     other = '22222222-2222-4222-8222-222222222222'
     for _ in range(3):  # a round of the seats
-        chosen = p.old_engine('select', {'home': str(p.root), 'workspace': str(p.root), 'native': other, 'resumed': False, 'original': None})
-        assert chosen['slot'] != origin, chosen
+        assert p.chosen(other) != origin
         other = other[:-1] + str(int(other[-1]) + 1)
 
 
@@ -1506,10 +1508,10 @@ def asked_to_continue(p, **seat):
 
 
 def goal_on_a_seat_that_is_out(p):
-    """The old engine saw the seat run out while the core decided: the
+    """Somebody else saw the seat run out while the core decided: the
     continuation never reaches it, and runs on another one."""
     w, native, origin, go = asked_to_continue(p)
-    p.old_engine_saw(origin, int(time.time()) + 600)
+    p.seat_refused(origin, int(time.time()) + 600)
     result = go()
     assert result['result'] == 'completed', result
     assert p.pin(native) != origin, f'it went on on {origin}'
@@ -1611,7 +1613,7 @@ def goal_brought(where, change, p):
     ask = next(e for e in w.seen if e.get('event') == 'continuation_request')
     before = (w.state / 'claude.pid').read_text()
     if where == 'moved':
-        p.old_engine_saw(origin, int(time.time()) + 600)
+        p.seat_refused(origin, int(time.time()) + 600)
     else:
         (p.root / 'fail').touch()  # the first lookup, before the wait
     for s in ({'s1', 's2', 's3'} - {origin} if where == 'moved' else {origin} if where == 'same' else ()):
@@ -1723,7 +1725,7 @@ UNSENT = {'result': 'refused_before_work', 'reason': 'unavailable', 'reset': Non
 
 
 def through_the_proxy(p):
-    """Claude is given the four variables of the old engine and no other way to
+    """Claude is given the four variables of a proxied body and no other way to
     pay, and the provider a seat's token. The breaker counts a person's turn as
     theirs and none of the others."""
     w = p.worker(env=['ANTHROPIC_API_KEY=k', 'ANTHROPIC_AUTH_TOKEN=k', 'CLAUDE_CODE_USE_BEDROCK=1', 'LANG=C.UTF-8'])
@@ -1732,8 +1734,8 @@ def through_the_proxy(p):
     env = json.loads((w.state / 'claude-env.json').read_text())
     pays = {k: v for k, v in env.items() if k.startswith('ANTHROPIC_') or k in (
         'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_SUBSCRIPTION_TYPE', 'CLAUDE_CODE_USE_BEDROCK')}
-    old = far().console.seat_proxy_environment({'seatProxy': {'socket': str(p.sock), 'subscriptionType': 'team'}})
-    assert pays == old and env['LANG'] == 'C.UTF-8', pays
+    assert pays == {'ANTHROPIC_UNIX_SOCKET': str(p.sock), 'ANTHROPIC_BASE_URL': 'http://localhost',
+                    'CLAUDE_CODE_OAUTH_TOKEN': 'seat-proxy-placeholder-not-a-credential', 'CLAUDE_CODE_SUBSCRIPTION_TYPE': 'team'} and env['LANG'] == 'C.UTF-8', pays
     assert {s['auth'] for s in far().Provider.seen} <= {f'Bearer token-{s}' for s in ('s1', 's2', 's3')}, far().Provider.seen
     human_at, turns = p.counted()
     assert human_at and turns == 0 and p.origin(last(w)) == 'human', (human_at, turns)
@@ -1752,8 +1754,7 @@ def through_the_proxy(p):
 
 
 def joined(p):
-    """A message that joins a turn counts as that turn does, whoever wrote it:
-    what the old engine does (`human_turn` in console-worker.py)."""
+    """A message that joins a turn counts as that turn does, whoever wrote it."""
     w = p.worker()
     w.opened()
     for tid, (prepare, commit), origin in (('t1', automatic('t1', 'Alone [fixture:slow=1500]'), 'automatic'),
@@ -1980,7 +1981,7 @@ CHECKS = [
     ('a session keeps its seat, also across a restart', stays),
     ('no seat left: the earliest reset, then it runs', nowhere),
     ('a session opens while no seat is free', opens_without_a_seat),
-    ('a limit the old engine saw counts here, and back', told_by_the_old_engine),
+    ('a limit that another session saw counts here, and back', told_by_the_gateway),
     ('a session from before the pool keeps its seat', from_before),
     ('no other way to pay reaches Claude', no_other_payment),
     ('a goal goes on on another seat', goal_moves),
@@ -2030,7 +2031,7 @@ CHECKS = [
       for where in ('lookup', 'same', 'moved') for change in ('paused', 'replaced', 'interrupt')],
     ('a Claude that cannot be registered gets no input', unregistered),
     ('without the pool there is no seat', pool_gone),
-    ('both engines share one round robin', both_engines),
+    ('sessions that start at once share one round robin', at_once),
     ('the person hears once and the message waits', through_the_core),
     ('through the seat proxy: a seat pays, and only a person\'s turn counts as theirs', through_the_proxy),
     ('through the seat proxy: a message that joins a turn counts as that turn', joined),

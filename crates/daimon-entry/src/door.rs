@@ -1,14 +1,14 @@
-//! The local door (#1694): an owner-only Unix socket where the old engine
+//! The local door (#1694): an owner-only Unix socket where the Gateway
 //! hands this conversation a request of one of its own conversations.
 //!
 //! One JSON line in, one out. What comes in has no author field: it is always
 //! a session's. The door takes it only from this user, and only when the
-//! shared obligation ledger, where the old engine wrote the request before it
+//! shared obligation ledger, where the Gateway wrote the request before it
 //! came here, has the same request for this conversation, with the same
-//! content (text, human original, visibility). The human original is the old
-//! engine's to verify; here it must name the paired human. A request waits
-//! while earlier journal items (a Stop) or a handover are pending. The answer
-//! goes back as a ledger event (ledger.rs), kept until the old engine
+//! content (text, human original, visibility). The human original is the
+//! Gateway's to verify; here it must name the paired human. A request waits
+//! while earlier journal items (a Stop) are pending. The answer
+//! goes back as a ledger event (ledger.rs), kept until the Gateway
 //! acknowledges it.
 //!
 //! It is also the entry's bell: `{"rings": CHAT:THREAD}` says that something
@@ -33,15 +33,15 @@ use serde_json::{Value, json};
 
 use crate::{Config, Flag, call, heard, ingress, notice, now, submit};
 
-/// A request's text is at most 16,000 bytes in the old engine.
+/// A request's text is at most 16,000 bytes in the Gateway.
 const REQUEST_LIMIT: u64 = 256 * 1024;
 
-/// A session request, as the old engine hands it over (here or, with
+/// A session request, as the Gateway hands it over (here or, with
 /// cross-engine coordination on, in the ingress journal).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SessionRequest {
-    /// The old engine's instruction: the identity every retry repeats.
+    /// The Gateway's instruction: the identity every retry repeats.
     pub instruction: String,
     /// The instruction's key in the journal.
     #[serde(default, rename = "dedup")]
@@ -57,11 +57,11 @@ pub(crate) struct SessionRequest {
     /// The conversation it is for (the door's requests name it).
     #[serde(default)]
     pub to: Option<String>,
-    /// The human original it stands on, from the old engine's record.
+    /// The human original it stands on, from the Gateway's record.
     #[serde(default)]
     pub parent: Option<HumanParent>,
     /// Whether the topics show it. The door's requests say; one from the
-    /// journal was shown, or not, by the old engine.
+    /// journal was shown, or not, by the Gateway.
     #[serde(default, rename = "report_to_topic")]
     pub visible: bool,
     /// The sender's consultation chain (#1783 review): never what a caller
@@ -155,7 +155,7 @@ impl Drop for Admission<'_> {
 
 /// The fence of everything that enters this conversation beside its journal
 /// (as `ledger::deliver`): refused while an earlier item waits there or the
-/// conversation is being moved. The old engine sends the request again.
+/// conversation is being moved. The Gateway sends the request again.
 pub(crate) fn admission<'a>(config: &Config, flag: &'a Flag) -> Result<Admission<'a>, String> {
     let key = ConversationKey::new(&config.conversation.id);
     match flag.with(|s| s.try_direct(&key, Engine::New, now())) {
@@ -247,7 +247,7 @@ enum Beside {
     Submit(Box<submit::Submission>),
 }
 
-/// The old engine asks, before it pays for something this conversation would
+/// The Gateway asks, before it pays for something this conversation would
 /// receive, whether work is taken now. Nothing is admitted or recorded.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -277,7 +277,7 @@ fn takes_work(
 }
 
 /// Takes a request the ledger holds for this conversation, from the door or
-/// straight from the store (a conversation of this engine asking directly):
+/// straight from the store (a conversation of the core asking directly):
 /// the same checks and the same reception either way.
 pub(crate) fn take(
     handle: &HostHandle,
@@ -301,14 +301,14 @@ pub(crate) fn take(
         })
         .and_then(Result::ok)
         .ok_or("the ledger cannot be read now")?;
-    // A conversation of a new engine asks through the old one (#1728): its
-    // consultation is in the record the old engine wrote. What it had asked
+    // A conversation of the core asks through the old one (#1728): its
+    // consultation is in the record the Gateway wrote. What it had asked
     // before it moved has none, and is taken too: its asker waits for it.
     let Some(o) = recorded else {
-        return Err("the old engine recorded no such request".into());
+        return Err("the Gateway recorded no such request".into());
     };
     if owner == Some(Engine::New) && !before && !o.author["consultation"].is_string() {
-        return Err("the old engine recorded no such request".into());
+        return Err("the Gateway recorded no such request".into());
     }
     if o.instruction != request.instruction
         || o.requester.as_str() != request.from
@@ -320,13 +320,13 @@ pub(crate) fn take(
                 request.visible,
             ))
     {
-        return Err("the old engine's record of this request is another one".into());
+        return Err("the Gateway's record of this request is another one".into());
     }
     match o.state.as_str() {
         "withdrawn" => Err("the sender withdrew this request".into()),
         _ if settling => Err("a stop of the sender is settling".into()),
-        // Asked directly by a conversation of this engine (#1783 review):
-        // no old engine applied `on_behalf` to the requester, so it is
+        // Asked directly by a conversation of the core (#1783 review):
+        // no Gateway applied `on_behalf` to the requester, so it is
         // applied here, before the target executes: an earlier item of the
         // requester's journal (its Stop) goes first.
         _ if o.author["direct"] == true && !behalf => {
@@ -345,7 +345,7 @@ pub(crate) fn take(
 
 /// The request with the sender's chain its ledger record carries (#1783
 /// review): how many consultations led to it and whether it is an
-/// arbiter's. None recorded (the old engine's own): a first hop.
+/// arbiter's. None recorded (the Gateway's own): a first hop.
 fn chained(request: &SessionRequest, author: &Value) -> SessionRequest {
     SessionRequest {
         depth: author["depth"]
@@ -525,7 +525,7 @@ mod tests {
         }
     }
 
-    /// What the old engine writes in the ledger before it sends a request.
+    /// What the Gateway writes in the ledger before it sends a request.
     fn record(dir: &Dir, r: &Value) {
         let id = r["obligation"].as_str().unwrap_or_default();
         dir.ledger(|s| {
@@ -626,7 +626,7 @@ mod tests {
         forged(&|r| r["parent"] = Value::Null);
         forged(&|r| r["parent"]["human"] = json!("101"));
         forged(&|r| r["parent"]["instruction"] = json!(""));
-        // The old engine's own record says who asks, and for whom.
+        // The Gateway's own record says who asks, and for whom.
         forged(&|r| r["from"] = json!("100:9"));
         forged(&|r| r["from"] = json!("100:8"));
         forged(&|r| r["to"] = json!("100:9"));
@@ -691,7 +691,7 @@ mod tests {
     }
 
     /// No human original is needed behind a request (2026-12-19): one the
-    /// old engine recorded without a parent is received.
+    /// Gateway recorded without a parent is received.
     #[test]
     fn a_request_without_a_human_original_is_received() {
         let dir = Dir::new("orphan");
@@ -718,10 +718,9 @@ mod tests {
         entry.end();
     }
 
-    /// A Stop that waits in the journal, claimed or not, goes first, and so
-    /// does a handover; the fence leaves nothing behind.
+    /// A Stop that waits in the journal, claimed or not, goes first.
     #[test]
-    fn a_request_never_passes_an_earlier_stop_or_a_handover() {
+    fn a_request_never_passes_an_earlier_stop() {
         use daimon_engine_flag::{EntryPoint, IngressKind};
         let dir = Dir::new("fence");
         record(&dir, &request("r1"));
@@ -736,7 +735,7 @@ mod tests {
             let (web, stop) = (EntryPoint::Web, IngressKind::Control);
             s.admit(
                 &home,
-                Engine::Old,
+                Engine::Gateway,
                 web,
                 stop,
                 "stop",
@@ -748,19 +747,12 @@ mod tests {
         let taken = dir.ledger(|s| s.claim_conversation(Engine::New, &home, 3, 50));
         refused("the Stop is claimed, not applied");
         dir.ledger(|s| s.ack(Engine::New, taken[0].seq));
-        let lease = now() + 60_000;
-        let move_ = dir.ledger(|s| s.begin(&home, Engine::Old, now(), lease));
-        refused("the conversation is being moved");
-        dir.ledger(|s| s.abort(&move_.id, "test", now()));
         assert!(entry.ask(&request("r1"))["accepted"].is_string());
-        // No admission is left: a handover reaches rest.
-        let move_ = dir.ledger(|s| s.begin(&home, Engine::Old, now(), lease));
-        dir.ledger(|s| s.at_rest(&move_.id, now()));
         entry.end();
     }
 
-    /// Whether work is taken is the core's to say: its own Stop, what waits in
-    /// the journal and a handover say no, and the question leaves nothing.
+    /// Whether work is taken is the core's to say: its own Stop and what waits
+    /// in the journal say no, and the question leaves nothing.
     #[test]
     fn a_stopped_conversation_says_that_it_takes_no_work() {
         use daimon_engine_flag::{EntryPoint, IngressKind};
@@ -787,7 +779,7 @@ mod tests {
         assert_eq!(takes(), json!({"takes_work": true}));
         let (web, stop) = (EntryPoint::Web, IngressKind::Control);
         let op = json!({"op": "stop"});
-        dir.ledger(|s| s.admit(&home, Engine::Old, web, stop, "stop", &op, 2));
+        dir.ledger(|s| s.admit(&home, Engine::Gateway, web, stop, "stop", &op, 2));
         assert_eq!(
             takes(),
             json!({"takes_work": false}),
@@ -796,9 +788,6 @@ mod tests {
         let waiting = dir.ledger(|s| s.claim_conversation(Engine::New, &home, 3, 50));
         dir.ledger(|s| s.ack(Engine::New, waiting[0].seq));
         assert_eq!(takes(), json!({"takes_work": true}));
-        let move_ = dir.ledger(|s| s.begin(&home, Engine::Old, now(), now() + 60_000));
-        assert_eq!(takes(), json!({"takes_work": false}), "it is being moved");
-        dir.ledger(|s| s.at_rest(&move_.id, now()));
         assert!(entry.observe().originals.is_empty());
         entry.end();
     }
@@ -813,7 +802,6 @@ mod tests {
             requester: ConversationKey::new("100:7"),
             obligation: None,
             epoch: 2,
-            handover: None,
         };
         dir.ledger(|s| s.intend_withdrawal(&stop, 2));
         assert!(entry.ask(&request("r1"))["refused"].is_string());
@@ -822,9 +810,9 @@ mod tests {
         entry.end();
     }
 
-    /// #1783 review: a request one conversation of this engine asked
+    /// #1783 review: a request one conversation of the core asked
     /// directly waits while a Stop of its requester waits in the
-    /// requester's journal, as the old engine's `on_behalf` makes it wait:
+    /// requester's journal, as the Gateway's `on_behalf` makes it wait:
     /// the target never executes ahead of the requester's Stop.
     #[test]
     fn a_direct_request_waits_behind_a_stop_in_its_requesters_journal() {
@@ -852,7 +840,7 @@ mod tests {
         dir.ledger(|s| {
             s.admit(
                 &from,
-                Engine::Old,
+                Engine::Gateway,
                 EntryPoint::Web,
                 IngressKind::Control,
                 "stop",

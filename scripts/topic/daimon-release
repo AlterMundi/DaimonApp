@@ -5,7 +5,7 @@
                               `current` itself while its configuration names a release is first made to name that one: started again
                               before its crossing, it runs what it ran. While the person has everything paused, a Topic does not cross to a
                               release that would go on: it does when that ends, and this says until when. It says too which sleeping Topics of the
-                              old engine REL would not open and the one before would, and for which row of the catalog
+                              Gateway REL would not open and the one before would, and for which row of the catalog
 daimon-release status [--json]  each Topic: the release it runs, and why it is not the one of `current`: what it waits for, that it did not open, or that it is down.
                               Below, how many are in each of those, and how many files of theirs still name a release
 daimon-release close-projects TOPIC REASON  closes what is open for projects, or on something heard, in one Topic, for what does not end or cannot be waited for, and starts it on the release
@@ -117,7 +117,7 @@ def reads_pause():
 
 
 def no_longer_move(before, release):
-    """What `use` tells of the Topics of the old engine that wait there for their next message: by the last report the opener made of each, the ones
+    """What `use` tells of the Topics of the Gateway that wait there for their next message: by the last report the opener made of each, the ones
     that could move with `before` and cannot with this release, by catalog row. It holds nothing: a row may close with reason."""
     wanted = {}
     for name in (before, release):

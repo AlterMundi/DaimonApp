@@ -258,8 +258,7 @@ impl Core {
             let sid = core.open_session(conv, harness, seed, None);
             // What the previous harness refused before work (its quota, its
             // load) waits for that harness's reset no more: it is offered to
-            // the new session now, in order (no handover hold is in place:
-            // `check_switch`).
+            // the new session now, in order.
             core.offer_retained(conversation, |_| true);
             for id in &send_again {
                 core.force_phase(id, Phase::Queued);
@@ -332,8 +331,7 @@ impl Core {
     /// is not wholly at rest (a turn live, a stop settling, a worker told
     /// to end and not seen to, a turn a lost worker left, an exposure no
     /// worker answered for, a check out, background work the harness
-    /// reported) and while a handover holds it (its copy is frozen:
-    /// nothing it holds moves). An active goal is carried across.
+    /// reported). An active goal is carried across.
     pub fn check_renew(
         &self,
         conversation: &ConversationId,
@@ -352,7 +350,7 @@ impl Core {
     }
 
     /// What every session change needs, a renewal and a switch alike: a
-    /// bound conversation wholly at rest that no handover holds. The
+    /// bound conversation wholly at rest. The
     /// previous session when it may change. `verb`: what was not done.
     pub(super) fn check_change(
         &self,
@@ -362,11 +360,6 @@ impl Core {
         let (Some(from), Some(previous)) = (conv.harness.clone(), conv.session.clone()) else {
             return Err(CoreError::NoHarness(conv.id.clone()));
         };
-        if !self.handover_holds(&conv.id).is_empty() {
-            return Err(CoreError::Rejected(format!(
-                "a handover holds the conversation (its copy is frozen): nothing was {verb}"
-            )));
-        }
         self.at_rest(conv)?;
         if self.may_run(&conv.id) {
             return Err(CoreError::Rejected(format!(
@@ -467,8 +460,7 @@ impl Core {
     }
 
     /// Offers now, in order, what was refused before work for such a reason
-    /// and waits for its time (no handover hold is in place: every session
-    /// change checks that).
+    /// and waits for its time.
     pub(super) fn offer_retained(
         &mut self,
         conversation: &ConversationId,
@@ -1036,7 +1028,7 @@ impl Core {
 
     /// The human interrupts the turn that was running when they asked
     /// (`asked_at`), so that what they say next is answered next: that turn
-    /// alone, as the old engine interrupts only the run selected at ingress
+    /// alone, as the Gateway interrupts only the run selected at ingress
     /// (`SabioAstra` r6 #1797-2). Nothing is stopped or paused, no Resume is
     /// needed or consumed, and a Stop of the conversation, earlier or later,
     /// stays as it is. A turn that started after `asked_at` is not the one
@@ -1884,8 +1876,8 @@ impl Core {
     /// The goal's wait, from the stored turns, newest first (#1823, design
     /// §10.1). A turn that carried only routine attention is looked
     /// through, as a withdrawn one is: the wait before it, and its retry
-    /// deadline, survive it (and its settlement, a restart, a renewal or a
-    /// handover, since turns and originals are stored). Any other turn that
+    /// deadline, survive it (and its settlement, a restart or a renewal,
+    /// since turns and originals are stored). Any other turn that
     /// is not a continuation (a human's message, evidence) ends the wait.
     pub(crate) fn history_wait(&self, conversation: &ConversationId) -> HistoryWait {
         self.wait_scan(conversation, true)
@@ -2812,7 +2804,7 @@ impl Core {
             answered_for: None,
             on_heard: self.heard_before(&conv.id, live),
         };
-        // Outside this core (#1728) the request is the other engine's to keep.
+        // Outside this core (#1728) the request is the Gateway's to keep.
         if self.state.conversations.contains_key(&c.to) {
             self.queue_request(&c);
         }

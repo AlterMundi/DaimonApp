@@ -3,7 +3,7 @@
 
 The journeys run against the new core through the test entry
 (crates/daimon-test-entry) with the reference adapter's fixture backend. They
-use the same kinds of fake surfaces as the old engine's journeys: a fake
+use the same kinds of fake surfaces as the Gateway's journeys: a fake
 Telegram Bot API, the web client and a fake Matrix host. They assert outcomes
 only, through engine-neutral observations:
 
@@ -73,7 +73,7 @@ class Releases:
 UPLOADS = ('sendPhoto', 'sendVideo', 'sendAudio', 'sendDocument')
 WAIT_SCALE = float(os.environ.get('CORE_JOURNEY_WAIT_SCALE', '1'))
 # M4: run the journeys with every entry point resolving the owner from the
-# engine flag, set to this engine for every conversation ('' = no flag).
+# engine flag, set to this core for every conversation ('' = no flag).
 ENGINE = os.environ.get('CORE_JOURNEY_ENGINE', '')
 TOKEN = 'TEST'
 
@@ -650,31 +650,6 @@ class Entry:
             print('kept', self.root)
         else:
             shutil.rmtree(self.root, ignore_errors=True)
-
-
-def quiesce_new_engine(e, conv, handover, timeout=15):
-    """R2 on the core that gives it away: wait until the conversation is quiet under the
-    handover hold, ask the external writer to yield for this handover (it
-    stays yielded until the handover ends), end the worker, and wait until it
-    is at rest with no writer left. Returns the evidence for the flag, or
-    'none' (then the conversation stays on its engine)."""
-    def rest():
-        return e.request('GET', f'/v1/handover/rest/{conv}')
-
-    def quiet(r):
-        x = r.get('rest') or {}
-        return x.get('held') and not x.get('running_turn') and not x.get('in_flight') and not x.get('delivering')
-
-    e.wait('quiet under the hold', lambda _: quiet(rest()), timeout)
-    e.request('POST', '/v1/handover/yield-writer', {'conversation': conv, 'handover': handover})
-    deadline = time.time() + 3 * WAIT_SCALE
-    while rest()['writer'] is None and time.time() < deadline:
-        time.sleep(0.05)
-    ended = e.request('POST', '/v1/handover/end-writer', {'conversation': conv})
-    if 'writer' not in ended:
-        return 'none'
-    e.wait('at rest with no writer left', lambda _: rest()['at_rest'], timeout)
-    return 'not-declared' if ended['writer'] == 'not_declared' else ended['evidence']
 
 
 def summary(obs):

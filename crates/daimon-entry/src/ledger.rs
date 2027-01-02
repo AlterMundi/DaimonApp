@@ -1,24 +1,24 @@
 //! Requests across engines, through the obligation ledger of the flag store
 //! (ADR 0008, review r8).
 //!
-//! - **Executor.** A session request of an old-engine conversation arrives
+//! - **Executor.** A session request of a conversation of the Gateway arrives
 //!   as an original attributed to it (ingress.rs). Each logical answer the
 //!   harness gives it (all its parts) is one event under a stable id, with
-//!   the disposition of the rule both engines share; the old engine
+//!   the disposition of the rule the Gateway and the entry share; the Gateway
 //!   delivers it to the requester.
 //! - **Requester.** The answer to a request this conversation made through
-//!   the old engine arrives as an event and is received here once; a
+//!   the Gateway arrives as an event and is received here once; a
 //!   redelivery finds the same return. A stop withdraws the requests first:
 //!   a later answer is suppressed. With `ask_outside` set, a committed
 //!   consultation of a conversation this core does not serve is published
-//!   as a request in the ledger, which the old Gateway takes through its own
+//!   as a request in the ledger, which the Gateway takes through its own
 //!   `session_request` (#1728; docs/core-rewrite-entry.md, "Requests across
 //!   engines").
-//! - **Direct (#1778).** When the asked conversation is one of this engine
-//!   (the store names it and the new engine owns it), the asking entry
+//! - **Direct (#1778).** When the asked conversation is one of this core
+//!   (the store names it and the new core owns it), the asking entry
 //!   writes the request, its obligation and its content itself, and the
 //!   asked entry takes it from the store with the door's checks
-//!   (`door::take`). No old engine is between them; answers come back as
+//!   (`door::take`). No Gateway is between them; answers come back as
 //!   the same ledger events.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -334,8 +334,8 @@ fn asked_as(key: &str) -> (&str, u32) {
         .unwrap_or((key, 0))
 }
 
-/// The reminder a consultation of the old engine may get, if any: which one,
-/// and the check date it belongs to. The old engine checks nothing, so its
+/// The reminder a consultation of the Gateway may get, if any: which one,
+/// and the check date it belongs to. The Gateway checks nothing, so its
 /// conversation is asked once more, for a date that found the last question
 /// answered ([`answered`]). A date that came while that answer was awaited is
 /// spent: the answer asks nothing by itself. At the limit nobody is asked,
@@ -351,7 +351,7 @@ fn reminder(c: &Consultation, limit: u32) -> Option<(u32, Timestamp)> {
     Some((m.checks, due))
 }
 
-/// The old engine's word that a request, or its answer, still waits there: no
+/// The Gateway's word that a request, or its answer, still waits there: no
 /// answer, and nothing to ask again for.
 fn waits(e: &ObligationEvent) -> bool {
     e.kind == EventKind::Progress && e.body["notice"] == true
@@ -487,9 +487,9 @@ fn taken() -> &'static Mutex<HashMap<String, Option<String>>> {
     TAKEN.get_or_init(Mutex::default)
 }
 
-/// Executor (#1778): the open requests other conversations of this engine
-/// asked this one directly, taken from the store as the door takes the old
-/// engine's (`door::take`: the same checks, ordering and reception). While its
+/// Executor (#1778): the open requests other conversations of the core
+/// asked this one directly, taken from the store as the door takes the
+/// Gateway's (`door::take`: the same checks, ordering and reception). While its
 /// release is only tried here, one about a project stays in the store: the
 /// release before it, which may go on, would not see it once it is in a
 /// project's conversation, and takes it itself.
@@ -583,10 +583,10 @@ fn request_as(c: &Consultation, n: u32, core: &Core) -> Request {
 
 /// The selector a consultation's request carries. An explicit key keeps its
 /// meaning on every route (#1783 review): one of the requester's own chat
-/// is written as the old engine's stable topic id (`tTHREAD`), which it
+/// is written as the Gateway's stable topic id (`tTHREAD`), which it
 /// resolves only as that topic, never as a title that reads like the key.
 /// A key of another chat is written in its canonical form
-/// ([`daimon_engine_flag::canonical_key`]); the old engine is never asked
+/// ([`daimon_engine_flag::canonical_key`]); the Gateway is never asked
 /// with it (see [`unresolvable`]).
 fn selector_of(c: &Consultation) -> String {
     match daimon_engine_flag::explicit_key(c.to.as_str()) {
@@ -601,21 +601,21 @@ fn home_chat(c: &Consultation) -> Option<i64> {
     daimon_engine_flag::explicit_key(c.from.as_str()).map(|(chat, _)| chat)
 }
 
-/// Why the old engine cannot be asked with this consultation's selector:
+/// Why the Gateway cannot be asked with this consultation's selector:
 /// an explicit key of another chat, which it can only read as a title.
 fn unresolvable(c: &Consultation) -> Option<String> {
     let (chat, thread) = daimon_engine_flag::explicit_key(c.to.as_str())?;
     (home_chat(c) != Some(chat)).then(|| {
         format!(
             "Not asked: {chat}:{thread} names a conversation of another chat that is not one of \
-             this engine's, and the old engine cannot resolve it as that key."
+             this core's, and the Gateway cannot resolve it as that key."
         )
     })
 }
 
 /// The conversation that took a question of `from`, as a selector no title can
 /// take: the one its obligation names. `None` while nobody took it, or when
-/// the old engine cannot be asked for it by its key.
+/// the Gateway cannot be asked for it by its key.
 fn executor_of(c: &Consultation, flag: &Flag) -> Result<Option<String>, ()> {
     let key = taker(c, flag)?.and_then(|k| daimon_engine_flag::explicit_key(k.as_str()));
     Ok(key
@@ -656,8 +656,8 @@ fn ours(held: &Request, core: &Core) -> bool {
 
 /// Requester (#1728): each committed consultation of `home` for a
 /// conversation this core does not serve, and not revoked by a Stop, is a
-/// request in the ledger: for the old Gateway, or taken directly by the
-/// asked entry when it is a conversation of this engine (#1778). Published on the core's thread
+/// request in the ledger: for the Gateway, or taken directly by the
+/// asked entry when it is a conversation of the core (#1778). Published on the core's thread
 /// after the commit and only under a direct admission, so behind any item of
 /// the journal not applied yet (a Stop whose commit failed, also after a
 /// restart). A key the ledger holds for another request refuses it. False
@@ -672,9 +672,9 @@ fn publish(core: &mut Core, now: Timestamp, view: &Observation, home: &str, flag
         let request = request_of(c, core);
         // A consultation the ledger already holds keeps the route it was
         // admitted on (#1783 review, round 4): a request taken with an open
-        // obligation, or pending for the old engine, decides it until it
-        // resolves. The catalog is not read again for it, so a handover of
-        // the target that began since never turns an admitted consultation
+        // obligation, or pending for the Gateway, decides it until it
+        // resolves. The catalog is not read again for it, so a change
+        // of its target since never turns an admitted consultation
         // into one not asked.
         let key = (&request.requester, request.consultation.as_str());
         match flag.with(|s| s.requests(None, Some(key))) {
@@ -688,8 +688,8 @@ fn publish(core: &mut Core, now: Timestamp, view: &Observation, home: &str, flag
                 continue;
             }
         }
-        // A conversation of this engine is asked directly (#1778); any other
-        // through the old engine, which resolves the selector.
+        // A conversation of the core is asked directly (#1778); any other
+        // through the Gateway, which resolves the selector.
         // A catalog that cannot be read now is not an absence (#1783
         // review): nothing is written for it this pass.
         let Some(Ok(named)) = flag.with(|s| s.conversation_named(c.to.as_str())) else {
@@ -784,9 +784,9 @@ fn handed_before(
     Ok(None)
 }
 
-/// Asks the old engine once more for a consultation its conversation answered
+/// Asks the Gateway once more for a consultation its conversation answered
 /// without closing it, for the check date that came ([`reminder`]). A
-/// conversation of this engine checks what it serves by itself.
+/// conversation of the core checks what it serves by itself.
 fn remind(core: &Core, c: &Consultation, view: &Observation, flag: &Flag) -> bool {
     let Some((n, date)) = reminder(c, core.config().commission_checks) else {
         return true;
@@ -1115,7 +1115,7 @@ fn for_another(view: &Observation, turn: &str) -> bool {
 
 /// An event's body, which says whose words it comes of when they are not the
 /// paired person's: whoever asked takes it as no ground of theirs. An earlier
-/// entry, or the old engine, does not read it.
+/// entry, or the Gateway, does not read it.
 fn words_of(mut body: Value, another: bool) -> Value {
     if another {
         body["words"] = json!(WordsOf::Another);
@@ -1350,7 +1350,7 @@ fn receive_event(
         .or(foreign.then_some("another request"))
         .or(gone.then_some("request withdrawn"));
     let mut text = e.body["text"].as_str().unwrap_or_default().to_string();
-    // The one meaning of what its executor said, in either engine's words.
+    // The one meaning of what its executor said, in whoever's words.
     let state = said(e);
     let cid = e.obligation.author["consultation"]
         .as_str()
@@ -1397,7 +1397,7 @@ fn project_of(core: &Core, cid: &ConsultationId) -> Option<ProjectMark> {
 }
 
 /// What an event says of its commission: its report, else the disposition of
-/// the rule both engines share.
+/// the rule the Gateway and the entry share.
 fn said(e: &ObligationEvent) -> CommissionState {
     serde_json::from_value::<ReportState>(e.body["report"]["state"].clone()).map_or(
         match e.kind {
@@ -1477,7 +1477,7 @@ mod tests {
     }
 
     fn events(flag: &Flag) -> Vec<ObligationEvent> {
-        let Some(Ok(events)) = flag.with(|s| s.pending_events(Engine::Old)) else {
+        let Some(Ok(events)) = flag.with(|s| s.pending_events(Engine::Gateway)) else {
             panic!("the ledger cannot be read");
         };
         events
@@ -2061,7 +2061,7 @@ mod tests {
             let flag = Flag(std::sync::Mutex::new(store));
             emit_answers(&s.obs(), &flag);
             emit_answers(&s.obs(), &flag);
-            let Some(Ok(events)) = flag.with(|s| s.pending_events(Engine::Old)) else {
+            let Some(Ok(events)) = flag.with(|s| s.pending_events(Engine::Gateway)) else {
                 panic!("the ledger cannot be read");
             };
             assert_eq!(events.len(), usize::from(kind.is_some()), "{authored:?}");
@@ -2141,7 +2141,7 @@ mod tests {
             },
             kind,
             body: json!({"text": text}),
-            emitted_by: Engine::Old,
+            emitted_by: Engine::Gateway,
             receipt: None,
             delivered_by: None,
         }
@@ -2171,7 +2171,7 @@ mod tests {
         }
     }
 
-    /// The old engine resolved the question and gave it to a conversation.
+    /// The Gateway resolved the question and gave it to a conversation.
     fn taken_by(flag: &Flag, cid: &ConsultationId, executor: &str) {
         taken_as(flag, cid.as_str(), "o1", executor);
     }
@@ -2194,25 +2194,32 @@ mod tests {
     /// The ledger keeps the event of an obligation, and its receipt.
     fn recorded(flag: &Flag, obligation: &str, e: &ObligationEvent, receipt: &str) {
         let done = flag.with(|s| {
-            s.emit(obligation, &e.event_id, e.kind, &e.body, Engine::Old, now())?;
+            s.emit(
+                obligation,
+                &e.event_id,
+                e.kind,
+                &e.body,
+                Engine::Gateway,
+                now(),
+            )?;
             s.deliver(&e.event_id, Engine::New, receipt, now())
         });
         assert!(done.is_some_and(|r| r.is_ok()), "{e:?}");
     }
 
-    fn pending_for_the_old_engine(flag: &Flag) -> Vec<Request> {
+    fn pending_for_the_gateway(flag: &Flag) -> Vec<Request> {
         flag.with(|s| s.requests(Some("pending"), None))
             .and_then(Result::ok)
             .unwrap_or_default()
     }
 
-    /// #1783 review, round 2: topic 7 «Beta» is the old engine's and topic
-    /// 9 is titled "100:7". The key `100:7` reaches the old engine as its
+    /// #1783 review, round 2: topic 7 «Beta» is the Gateway's and topic
+    /// 9 is titled "100:7". The key `100:7` reaches the Gateway as its
     /// stable topic id `t7`, which it resolves only as topic 7 (never as
     /// the title of topic 9); a key of another chat, which it could only
     /// read as a title, is refused and told, never asked.
     #[test]
-    fn an_explicit_key_keeps_its_meaning_on_the_old_engines_route() {
+    fn an_explicit_key_keeps_its_meaning_on_the_gateways_route() {
         let memory = || daimon_core::Store::memory().unwrap_or_else(|e| panic!("{e}"));
         let ledger = flag();
         ledger.with(|s| {
@@ -2223,7 +2230,7 @@ mod tests {
         let (mut s, cid) = asking_to(memory(), "100:7");
         let (t, view) = (s.t(), s.obs());
         assert!(publish(&mut s.core, t, &view, "100:8", &ledger));
-        let requests = pending_for_the_old_engine(&ledger);
+        let requests = pending_for_the_gateway(&ledger);
         let [r] = &requests[..] else {
             panic!("not one request: {requests:?}");
         };
@@ -2231,7 +2238,7 @@ mod tests {
         assert_eq!(
             r.body["selector"].as_str(),
             Some("t7"),
-            "the key reached the old engine as text it reads as a title"
+            "the key reached the Gateway as text it reads as a title"
         );
         assert!(ours(r, &s.core), "the published request is not recognized");
 
@@ -2242,7 +2249,7 @@ mod tests {
         let (t, view) = (s.t(), s.obs());
         assert!(publish(&mut s.core, t, &view, "100:8", &other));
         s.drain();
-        assert_eq!(pending_for_the_old_engine(&other), Vec::new());
+        assert_eq!(pending_for_the_gateway(&other), Vec::new());
         assert!(matches!(
             s.obs().consultations[0].state,
             ConsultationState::Returned { .. }
@@ -2256,61 +2263,10 @@ mod tests {
         );
     }
 
-    /// #1783 review, round 4: 100:8 consults -200:7, a conversation of the
-    /// new engine; the ledger holds the request taken with its open
-    /// obligation. A handover of -200:7 begins, and another publish pass
-    /// runs: the admitted consultation keeps its route (it stays open, its
-    /// obligation open, and it is never told it was not asked).
-    #[test]
-    fn an_admitted_consultation_keeps_its_route_through_a_handover() {
-        let memory = daimon_core::Store::memory().unwrap_or_else(|e| panic!("{e}"));
-        let ledger = flag();
-        let target = ConversationKey::new("-200:7");
-        ledger.with(|s| {
-            s.assign(&ConversationKey::new("100:8"), Engine::New, 1)?;
-            s.register_conversation(&target, "Gamma", 2)?;
-            s.assign(&target, Engine::New, 3)
-        });
-        let (mut s, cid) = asking_to(memory, "-200:7");
-        let (t, view) = (s.t(), s.obs());
-        assert!(publish(&mut s.core, t, &view, "100:8", &ledger));
-        let open = |ledger: &Flag| {
-            ledger
-                .with(|s| s.obligations_in("open"))
-                .and_then(Result::ok)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|o| o.executor)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            open(&ledger),
-            std::slice::from_ref(&target),
-            "not admitted directly"
-        );
-        let begun = ledger.with(|s| s.begin(&target, Engine::Old, 4, 60_000));
-        assert!(matches!(begun, Some(Ok(_))), "no handover: {begun:?}");
-        s.drain();
-        let (t, view) = (s.t(), s.obs());
-        assert!(publish(&mut s.core, t, &view, "100:8", &ledger));
-        s.drain();
-        assert_eq!(open(&ledger), [target], "the obligation did not stay open");
-        let obs = s.obs();
-        let c = obs.consultations.iter().find(|c| c.id == cid);
-        assert!(
-            c.is_some_and(|c| c.state == ConsultationState::Open),
-            "the admitted consultation was closed: {c:?}"
-        );
-        assert!(
-            !obs.originals.iter().any(|o| o.text.contains("Not asked")),
-            "an admitted consultation was told it was not asked"
-        );
-    }
-
-    /// #1783 review, round 4: 100:7 is a conversation of the new engine and
+    /// #1783 review, round 4: 100:7 is a conversation of the core and
     /// 100:8 consults it as `100:007`. The key is canonicalized once, so the
-    /// consultation is asked directly of 100:7, not handed to the old
-    /// engine as `t7`.
+    /// consultation is asked directly of 100:7, not handed to the
+    /// Gateway as `t7`.
     #[test]
     fn an_equivalent_numeric_key_is_asked_directly() {
         let memory = daimon_core::Store::memory().unwrap_or_else(|e| panic!("{e}"));
@@ -2325,9 +2281,9 @@ mod tests {
         let (t, view) = (s.t(), s.obs());
         assert!(publish(&mut s.core, t, &view, "100:8", &ledger));
         assert_eq!(
-            pending_for_the_old_engine(&ledger),
+            pending_for_the_gateway(&ledger),
             Vec::new(),
-            "handed to the old engine"
+            "handed to the Gateway"
         );
         let open = ledger
             .with(|s| s.obligations_in("open"))
@@ -2342,7 +2298,7 @@ mod tests {
 
     /// #1783 review, round 2: the catalog cannot be read for a moment while
     /// the ledger can be written. Nothing is written for the consultation
-    /// then (it is not handed to the old engine as if the target were
+    /// then (it is not handed to the Gateway as if the target were
     /// absent); once the catalog reads again it goes directly to the new
     /// engine's conversation.
     #[test]
@@ -2377,7 +2333,7 @@ mod tests {
         rename("conversations_away", "conversations");
         let (t, view) = (s.t(), s.obs());
         assert!(publish(&mut s.core, t, &view, "100:8", &ledger));
-        assert_eq!(pending_for_the_old_engine(&ledger), Vec::new());
+        assert_eq!(pending_for_the_gateway(&ledger), Vec::new());
         let taken = ledger
             .with(|s| s.requests(Some("taken"), None))
             .and_then(Result::ok)
@@ -2492,7 +2448,7 @@ mod tests {
     }
 
     /// The report of a turn travels with its answer, as one event of a kind
-    /// both engines know; the answers of an earlier release have none.
+    /// the Gateway and the entry know; the answers of an earlier release have none.
     #[test]
     fn a_report_travels_with_its_answer() {
         use daimon_core::contract::{AdapterEvent, ControllerOp};
@@ -2588,12 +2544,12 @@ mod tests {
         assert_eq!(got, [one("later"), one("yes")]);
     }
 
-    /// An executor of the old engine, which keeps no commissions: its answer
+    /// An executor of the Gateway, which keeps no commissions: its answer
     /// without a declaration leaves the consultation open, the check date asks
     /// it once more under a key of its own, and its completed answer closes
     /// the one consultation. Closing it withdraws what nobody took.
     #[test]
-    fn an_old_engine_executor_is_asked_again_at_the_check_date() {
+    fn an_executor_of_the_gateway_is_asked_again_at_the_check_date() {
         let ledger = flag();
         ledger.with(|s| s.assign(&ConversationKey::new("100:8"), Engine::New, 1));
         let memory = daimon_core::Store::memory().unwrap_or_else(|e| panic!("{e}"));
@@ -2603,7 +2559,7 @@ mod tests {
             assert!(publish(&mut s.core, t, &view, "100:8", &ledger));
             assert!(close_asked(&s.core, "100:8", &ledger));
             s.drain();
-            let pending = pending_for_the_old_engine(&ledger);
+            let pending = pending_for_the_gateway(&ledger);
             pending
                 .into_iter()
                 .map(|r| r.consultation)
@@ -2645,7 +2601,7 @@ mod tests {
         let again = format!("{cid}~1");
         assert_eq!(pass(&mut s), std::slice::from_ref(&again));
         assert_eq!(pass(&mut s).len(), 1, "once for each check");
-        let asked = pending_for_the_old_engine(&ledger).remove(0);
+        let asked = pending_for_the_gateway(&ledger).remove(0);
         assert_eq!(asked.body["selector"], "t9", "whoever took the question");
         let r = take(&mut s, &again, 2, EventKind::Completed, "All pass.");
         assert!(!r.starts_with("suppressed"), "{r}");
@@ -2658,7 +2614,7 @@ mod tests {
         );
     }
 
-    /// One question to the old engine, the events it gives, each with whether it
+    /// One question to the Gateway, the events it gives, each with whether it
     /// is a notice of the Gateway, and `checks` check dates: the reminders sent.
     fn reminded(events: &[(EventKind, &str, bool)], checks: u32) -> (Vec<String>, Consultation) {
         let ledger = flag();
@@ -2684,13 +2640,13 @@ mod tests {
             s.advance((sim::config().consultation_deadline_ms << n) + 20);
             pass(&mut s);
         }
-        let sent = pending_for_the_old_engine(&ledger);
+        let sent = pending_for_the_gateway(&ledger);
         let sent = sent.into_iter().map(|r| r.consultation);
         let sent = sent.filter_map(|k| Some(k.split_once('~')?.1.to_string()));
         (sent.collect(), s.obs().consultations.remove(0))
     }
 
-    /// The old Gateway says that it still holds the request, or an answer it
+    /// The Gateway says that it still holds the request, or an answer it
     /// could not hand over: that is no answer, alone or after one, and nothing
     /// is asked again. The asker reads it, and the commission stands as it did.
     #[test]
@@ -2718,14 +2674,14 @@ mod tests {
         }
     }
 
-    /// What happens to a commission of the old engine.
+    /// What happens to a commission of the Gateway.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Op {
         /// Its check date comes (a day passes, once it has none).
         Due,
         /// The last question asked is answered, without closing it.
         Answer,
-        /// The old Gateway says that the last question still waits there.
+        /// The Gateway says that the last question still waits there.
         Notice,
         /// Its executor says that it is blocked.
         Blocked,
@@ -2761,7 +2717,7 @@ mod tests {
             let (t, view) = (s.t(), s.obs());
             assert!(publish(&mut s.core, t, &view, "100:8", &ledger));
             s.drain();
-            for r in pending_for_the_old_engine(&ledger) {
+            for r in pending_for_the_gateway(&ledger) {
                 let n = asked_as(&r.consultation).1;
                 taken_as(&ledger, &r.consultation, &format!("o{n}"), "100:9");
             }
@@ -2915,7 +2871,7 @@ mod tests {
             s.advance(sim::config().consultation_deadline_ms + 20);
             let (t, view) = (s.t(), s.obs());
             assert!(publish(&mut s.core, t, &view, "100:8", &ledger));
-            let asked = pending_for_the_old_engine(&ledger);
+            let asked = pending_for_the_gateway(&ledger);
             assert!(asked.iter().all(|r| r.consultation == cid.0), "{asked:?}");
         }
     }
@@ -2943,7 +2899,7 @@ mod tests {
         }
         let c = s.obs().consultations.remove(0);
         assert_eq!(c.stand(), CommissionState::Declined);
-        let held = pending_for_the_old_engine(&ledger);
+        let held = pending_for_the_gateway(&ledger);
         assert_eq!(held.len(), 1, "still asked");
         assert_eq!(held[0].body, other.body);
     }

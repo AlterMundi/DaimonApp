@@ -6,8 +6,8 @@
 //!
 //! The same loop creates the topics this conversation asked for (#1778),
 //! after every reply owed: `createForumTopic` in this chat, then the new
-//! topic recorded as the new engine's in the flag store before the
-//! conversation hears of it, so the old engine never serves it. A creation
+//! topic recorded as the new core's in the flag store before the
+//! conversation hears of it, so the Gateway never serves it. A creation
 //! is marked before it is posted; one posted without an answer is never
 //! posted again. One Telegram confirmed keeps its thread even if recording
 //! its owner fails: only that record is retried.
@@ -33,7 +33,7 @@
 //! next texts begin a new message, silent too.
 //!
 //! Every text goes as Telegram's HTML, rendered from the markdown the core
-//! keeps with the old engine's own renderer (`daimon_telegram_text`), at the
+//! keeps with the Gateway's own renderer (`daimon_telegram_text`), at the
 //! moment it is sent ([`Format`]). A format Telegram refuses proves that
 //! nothing was published: the same text is owed again, and goes as it is.
 //!
@@ -79,11 +79,11 @@ const PROJECTION_WAIT: Duration = Duration::from_secs(5);
 const EDIT_AGAIN: Duration = Duration::from_secs(30);
 /// The largest picture Telegram takes as a photo; a larger one is a document.
 const MAX_PHOTO: u64 = 10_000_000;
-/// Telegram shows "typing" for five seconds; the old engine renews it every
+/// Telegram shows "typing" for five seconds; the Gateway renews it every
 /// four.
 const TYPING_EVERY: Duration = Duration::from_secs(4);
 
-/// The reaction for a stage: the old engine's vocabulary
+/// The reaction for a stage: the Gateway's vocabulary
 /// (`src/app/acceptance_reactions.rs`). `None` takes the reaction away.
 fn emoji(stage: ReceiptStage) -> Option<&'static str> {
     match stage {
@@ -378,7 +378,7 @@ pub(crate) enum Known {
     TopicFailed(TopicCreationId, String),
     /// Perhaps created: never posted again.
     TopicUnacknowledged(TopicCreationId),
-    /// Its owner is recorded as the new engine.
+    /// Its owner is recorded as the new core.
     TopicCreated(TopicCreationId, String),
     /// Its owner could not be recorded, and why.
     TopicAssignFailed(TopicCreationId, String),
@@ -1342,7 +1342,7 @@ pub(crate) fn settle_rename(
 ) -> bool {
     let renamed = r.outcome == Some(Outcome::Renamed);
     if renamed && !r.registered {
-        // The other entries of this engine ask it by its new name (#1778):
+        // The other entries of the core ask it by its new name (#1778):
         // the one it has now, which the person may have changed since.
         let name = settings.get().name.unwrap_or_else(|| r.name.clone());
         match flag
@@ -1555,7 +1555,7 @@ fn tell_renamed(handle: &HostHandle, r: &Rename, text: String) -> bool {
     matches!(told, Some(Ok(())))
 }
 
-/// Records a created topic as the new engine's before anyone hears of it.
+/// Records a created topic as the new core's before anyone hears of it.
 /// A failure keeps it created and is retried on a later pass; a repeated
 /// failure for the same reason is not recorded again. False when what it
 /// learned is held, not recorded yet.
@@ -1597,7 +1597,7 @@ pub(crate) fn assign_owner(
             reports.hold(Known::TopicCreated(t.id.clone(), thread.clone()));
             return record(handle, reports).unwrap_or(false);
         }
-        Some(Err(e)) => format!("{e}; the old engine may serve it meanwhile"),
+        Some(Err(e)) => format!("{e}; the Gateway may serve it meanwhile"),
         None => "the flag store could not be read".to_string(),
     };
     if assign_error.as_ref() == Some(&error) {

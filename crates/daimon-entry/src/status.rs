@@ -52,7 +52,7 @@ pub(crate) fn text(
         .unwrap_or(&config.conversation.harness);
     let mut lines = vec![
         format!(
-            "{BEGINS}{} (new engine)",
+            "{BEGINS}{}",
             chosen.name.as_deref().unwrap_or(&config.conversation.name)
         ),
         String::new(),

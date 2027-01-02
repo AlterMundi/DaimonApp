@@ -11,7 +11,7 @@ C.  Alpha asks Beta (new core): "not yet, tests running". The commission stays
     open across a restart of Beta, and the verdict arrives with no second
     question.
 C2. Beta answers without a report and forgets: the check date wakes it.
-D.  the same with a topic of the old engine, which knows no commissions.
+D.  the same with a topic of the Gateway, which knows no commissions.
 S.  a Stop holds: a reminder to Beta and the end of Alpha's worker come while
     each is stopped, and open a turn only once it is resumed.
 N.  a worker that never ends, and an executor that never reports: a bounded
@@ -145,7 +145,7 @@ def journey_c2():
 
 
 def old_answers(flag, key, obligation, kind, text):
-    """The old engine takes a pending request and its topic answers it."""
+    """The Gateway takes a pending request and its topic answers it."""
     with contextlib.closing(sqlite3.connect(flag, timeout=10)) as db, db:
         [(requester,)] = db.execute('SELECT requester FROM requests WHERE consultation = ?', (key,))
         db.execute('INSERT INTO obligations(id, requester, executor, instruction, author, state, created_at) '
@@ -286,7 +286,7 @@ if __name__ == '__main__':
     run([('B two workers end at different times, across a restart', journey_b),
          ('C the verdict arrives with no second question', journey_c),
          ('C2 the check date wakes an executor that forgot', journey_c2),
-         ('D a topic of the old engine is asked again at the check date', journey_d),
+         ('D a topic of the Gateway is asked again at the check date', journey_d),
          ('S neither a reminder nor a worker opens a turn under a Stop', under_a_stop),
          ('N what never ends is blocked, shown and closed by its owner', never),
          ('H whoever asks one that is held is told so, until a person lifts it', held)])

@@ -33,7 +33,7 @@ pub enum Born<'a> {
         /// What came with it: the project's mark, and what was said of it.
         said: Option<(&'a ProjectMark, &'a str)>,
     },
-    /// It comes along from another engine, told when it was first given.
+    /// It comes along from outside this core, told when it was first given.
     Carried {
         /// What it was given with, if anything.
         mark: Option<&'a ProjectMark>,
@@ -228,7 +228,7 @@ impl Told {
         if short == work.trim() {
             return self.text.clone();
         }
-        // What it came along with from another engine is in its text, which
+        // What it came along with from outside this core is in its text, which
         // was cut.
         match &self.project {
             Some(p) if says.is_empty() => format!(
@@ -260,7 +260,7 @@ impl Told {
 mod tests {
     use super::*;
 
-    /// What came along from another engine has its warning in its text: a cut
+    /// What came along from outside this core has its warning in its text: a cut
     /// of the work keeps it whole, before the work.
     #[test]
     fn what_came_along_keeps_its_warning_when_it_is_cut() {

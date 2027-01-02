@@ -22,7 +22,7 @@
 use std::collections::BTreeSet;
 
 use super::Incoming;
-use super::handover::ReturnKey;
+use super::returned::ReturnKey;
 use super::wait::{Conditions, LONGEST, Waiter, every};
 use super::{Core, turns::CORRECTIONS};
 use crate::contract::{ControllerRefusal, ControllerReply, TaskEnded, WaitCondition};
@@ -142,12 +142,11 @@ impl Core {
     // ---- the clock ------------------------------------------------------
 
     /// Whether something may be done for a commission of this conversation:
-    /// it is served here, not stopped, and not a copy under a handover.
+    /// it is served here and not stopped.
     pub(crate) fn commission_runs(&self, conversation: &ConversationId) -> bool {
         self.state.conversations.contains_key(conversation)
             && !self.stopped(conversation)
             && !self.paused(conversation)
-            && self.handover_holds(conversation).is_empty()
     }
 
     /// When a commission is checked next, after so many checks: each time
@@ -245,7 +244,7 @@ impl Core {
             return self.remind(&request, &id, &m);
         }
         // Neither is one answered from outside this core: its own entry reminds
-        // it, or the ledger pass asks the old engine once more.
+        // it, or the ledger pass asks the Gateway once more.
         if c.wait().is_none() && c.last_return().is_some() {
             return self.commission_moved(&c.from, &id, state);
         }
@@ -282,7 +281,7 @@ impl Core {
             }
             return self.close(c, last);
         }
-        // Outside this core (#1728) the other engine still holds the
+        // Outside this core (#1728) the Gateway still holds the
         // request: a later answer comes as a session result, unless a Stop
         // withdrew it.
         let text = if self.state.conversations.contains_key(&c.to) {

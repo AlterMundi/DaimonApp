@@ -4,14 +4,14 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
-description = "Signed conversation publications to the tribe (dm.visibility.publication/v1): the owner's signing custody, the exact request and completion checks, and the retained, signed and bounded journal both engines commit them to (#1829)"
+description = "Signed conversation publications to the tribe (dm.visibility.publication/v1): the owner's signing custody, the exact request and completion checks, and the retained, signed and bounded journal the Gateway and the entry commit them to (#1829)"
 publish = false
 
 [lints]
 workspace = true
 
 [dependencies]
-# All already in the lock file through the old engine.
+# All already in the lock file through the Gateway.
 anyhow = "1.0.98"
 base64 = "0.22.1"
 ring = "0.17.14"

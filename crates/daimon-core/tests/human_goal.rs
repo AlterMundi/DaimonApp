@@ -283,7 +283,7 @@ fn the_answers_say_what_happened() {
     let r = op(&mut s, HumanGoal::Set("write".into()));
     assert_eq!(r.change, GoalChange::Set);
     assert_eq!(r.goal.as_ref().unwrap().updated_by, human());
-    // A goal set by its human starts, as the old engine's /goal did (after
+    // A goal set by its human starts, as the Gateway's /goal did (after
     // the grace the stop hook of the turn just served has to ask).
     s.advance(5_000);
     let (turn, inputs) = s.start(&sid);

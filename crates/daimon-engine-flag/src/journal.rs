@@ -217,8 +217,7 @@ pub fn explicit_selector(text: &str) -> Option<(&str, &str)> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "admission")]
 pub enum Admission {
-    /// The receiving engine owns the conversation, no handover is in
-    /// progress and nothing is waiting in the journal: it accepts the item
+    /// The receiving engine owns the conversation and nothing is waiting in the journal: it accepts the item
     /// now, as it always did.
     Direct {
         /// The engine (always the receiving one).
@@ -227,8 +226,7 @@ pub enum Admission {
         /// its handler is done ([`crate::FlagStore::release_direct`]).
         id: u64,
     },
-    /// The item is in the journal. The owner takes it from there; during a
-    /// handover nobody does until the conditional write names the owner.
+    /// The item is in the journal. The owner takes it from there.
     Journaled {
         /// Its position.
         seq: u64,
@@ -236,7 +234,5 @@ pub enum Admission {
         duplicate: bool,
         /// The owner at the time of the admission ([`crate::Owner::engine`]).
         owner: Option<Engine>,
-        /// A handover was in progress.
-        handover: bool,
     },
 }

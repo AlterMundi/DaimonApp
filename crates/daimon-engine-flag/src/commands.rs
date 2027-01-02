@@ -1,4 +1,4 @@
-//! Commands a person gives in the app for a conversation of the new engine
+//! Commands a person gives in the app for a conversation of the core
 //! (`/status` with a Topic selected), beside the journal and never in it.
 //!
 //! An entry of an earlier release reads the journal: it would answer a
@@ -24,7 +24,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::Value;
 
 use crate::journal::JournalEntry;
-use crate::store::{ENTRY_COLUMNS, FlagStore, entries, expire_in, handover_of, i, owner_in, u};
+use crate::store::{ENTRY_COLUMNS, FlagStore, entries, i, owner_in, u};
 use crate::{ConversationKey, Engine, FlagError};
 
 pub(crate) const COMMANDS: &str = "CREATE TABLE IF NOT EXISTS commands(seq INTEGER PRIMARY KEY,
@@ -59,9 +59,7 @@ pub enum CommandAdmission {
     /// Nothing was queued: the entry that serves the conversation did not
     /// say it takes commands.
     NotTaken,
-    /// Nothing was queued: the conversation is moving between engines.
-    Moving,
-    /// Nothing was queued: the old engine has the conversation.
+    /// Nothing was queued: the conversation is not the new core's.
     OldEngine,
 }
 
@@ -80,7 +78,7 @@ pub struct ClosedCommand {
 const SAME_OWNER: &str = "commands.revision = COALESCE((SELECT revision FROM owners o
     WHERE o.conversation = commands.conversation), 0)";
 
-/// Commands of the conversation waiting for the new engine (`taken`: those
+/// Commands of the conversation waiting for the new core (`taken`: those
 /// its entry took and did not confirm).
 pub(crate) fn waiting_in(
     conn: &Connection,
@@ -203,7 +201,7 @@ impl FlagStore {
         Ok(())
     }
 
-    /// A command of the app for a conversation of the new engine: queued for
+    /// A command of the app for a conversation of the core: queued for
     /// its entry when it takes commands, once per `dedup`. Otherwise nothing
     /// is recorded and the caller answers it where it was given.
     pub fn admit_command(
@@ -246,7 +244,6 @@ impl FlagStore {
     /// [`FlagStore::command_answered`].
     pub fn closed_commands(&mut self, now: u64) -> Result<Vec<ClosedCommand>, FlagError> {
         let tx = self.tx()?;
-        expire_in(&tx, now)?;
         close_in(
             &tx,
             &format!("COALESCE(started, at) < ?1 OR NOT {TAKES} OR NOT ({SAME_OWNER})"),
@@ -347,7 +344,6 @@ pub(crate) fn admit_command_in(
     payload: &Value,
     now: u64,
 ) -> Result<CommandAdmission, FlagError> {
-    expire_in(tx, now)?;
     let known: Option<i64> = tx
         .query_row(
             "SELECT seq FROM commands WHERE conversation = ?1 AND dedup = ?2",
@@ -357,8 +353,6 @@ pub(crate) fn admit_command_in(
         .optional()?;
     Ok(if let Some(seq) = known {
         CommandAdmission::Queued { seq: u(seq) }
-    } else if handover_of(tx, key)?.is_some() {
-        CommandAdmission::Moving
     } else if owner_in(tx, key)?.engine != Some(Engine::New) {
         CommandAdmission::OldEngine
     } else if !takes_in(tx, key)? {

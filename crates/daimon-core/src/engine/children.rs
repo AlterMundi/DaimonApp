@@ -8,7 +8,7 @@
 //! name.
 //!
 //! What binds the parent binds its projects' conversations with it: a Stop, a
-//! hold, a handover, the loop brake's count and the number of turns at once.
+//! hold, the loop brake's count and the number of turns at once.
 //! They read its Stop, its workspace and whether it is an arbiter from it.
 //! Their work is never done by the parent: where they cannot serve, it waits.
 
@@ -431,10 +431,7 @@ impl Core {
     /// Changes the session of a conversation that is to ([`Self::changes`]),
     /// at rest and with its worker seen to end. True: it is still to end.
     pub(crate) fn change_first(&mut self, conv: &Conversation) -> bool {
-        if !self.changes(conv)
-            || self.may_run(&conv.id)
-            || !self.handover_holds(&conv.id).is_empty()
-        {
+        if !self.changes(conv) || self.may_run(&conv.id) {
             return false;
         }
         if let Some(sid) = &conv.session
@@ -537,7 +534,6 @@ impl Core {
             && (!self.must_rest(&conv.id) || self.may_run(&conv.id))
             && !self.links.contains_key(&session.id)
             && !self.rests(conv)
-            && self.handover_holds(&conv.id).is_empty()
         {
             self.start_worker(&session.id);
         }

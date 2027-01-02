@@ -63,11 +63,11 @@ struct Config {
     #[serde(default)]
     adapters: BTreeMap<String, AdapterConfigFile>,
     /// Telegram writes (replies and drafts) per chat at most once per this
-    /// many milliseconds. Omitted: 1000, the old engine's limit in a
+    /// many milliseconds. Omitted: 1000, the Gateway's limit in a
     /// private chat (parity); 0, only the surface budget, must be set.
     #[serde(default = "parity_pacing")]
     telegram_pacing_ms: u64,
-    /// Writes per chat in one burst (1, the old engine's limit, or 2: a
+    /// Writes per chat in one burst (1, the Gateway's limit, or 2: a
     /// draft never takes a final reply's write). See `ChatPace`.
     #[serde(default = "one")]
     telegram_burst: u32,
@@ -594,10 +594,6 @@ fn web(
                 Err(e) => bad(e),
             }
         }
-        ("POST", ["v1", "handover", op]) => flag::handover(handle, op, &body),
-        ("GET", ["v1", "handover", op, conv]) => {
-            flag::handover(handle, op, &json!({ "conversation": conv }))
-        }
         ("GET", ["v1", "conversations", id, "messages"]) => {
             let mut list: Vec<WebMessage> = history
                 .lock()
@@ -706,7 +702,7 @@ fn web(
                 return bad("bad offer");
             };
             // An attention producer's return goes through the engine flag
-            // like any return: journaled for the owner during a handover.
+            // like any return: journaled when it is not served here.
             let conv = o.conversation.clone();
             // The module's own identity of the item: kind and producer key
             // (an alert and a mailbox item may share a producer key).
@@ -728,15 +724,16 @@ fn web(
         ("POST", ["v1", "controller"]) => {
             let conv = ConversationId::new(body["conversation"].as_str().unwrap_or_default());
             // A controller call is answered now and cannot wait in the
-            // journal: it runs only under a direct admission (this engine
-            // owns the conversation, no handover is in progress).
+            // journal: it runs only under a direct admission (this core
+            // owns the conversation).
             let admission = flag.map(|f| f.try_direct(conv.as_str()));
             match &admission {
                 None | Some(flag::Admit::Here(_)) => {}
                 Some(flag::Admit::Journaled) => {
                     return (
                         409,
-                        json!({ "error": "the conversation is owned by the other engine or moving" }).to_string(),
+                        json!({ "error": "the conversation is owned by the Gateway or moving" })
+                            .to_string(),
                     );
                 }
                 Some(flag::Admit::Failed(e)) => return (503, json!({ "error": e }).to_string()),
@@ -762,7 +759,7 @@ fn web(
 
 /// The original a web client's message makes.
 fn web_incoming(id: &str, body: &Value) -> Incoming {
-    // The old engine journals its request under "submit" with the canonical
+    // The Gateway journals its request under "submit" with the canonical
     // fields beside it; either form gives the same original.
     let submit: Value = body["submit"]
         .as_str()
@@ -1181,7 +1178,7 @@ pub(crate) fn telegram_item_applied(
 /// separate queues under one per-chat allowance, a bucket of `burst`
 /// writes refilled at one per `pacing_ms`. A reply needs one write; a
 /// draft needs a full bucket (and spends one). With `burst` 1 (the
-/// default) that is the old engine's limit, one write per chat per
+/// default) that is the Gateway's limit, one write per chat per
 /// `pacing_ms`, with replies before drafts in each pass; with 2, a draft
 /// never takes the last write a final reply could use, at the price of a
 /// burst of two writes. A 429 stops every writer of the account (the shared

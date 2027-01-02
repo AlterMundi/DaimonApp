@@ -85,7 +85,7 @@ impl FlagStore {
         Ok(())
     }
 
-    /// What was said of each conversation of the new engine that is held.
+    /// What was said of each conversation of the core that is held.
     pub fn holds(&self) -> Result<Vec<HoldRow>, FlagError> {
         let mut rows = self.conn.prepare(
             "SELECT h.conversation, c.name, h.kind, h.since, h.lifts, h.person, h.waiting, h.pid, h.started
