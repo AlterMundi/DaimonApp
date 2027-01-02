@@ -42,6 +42,13 @@ Restart=on-failure
 RestartSec=2
 '''
 ENTRY = releases.entry
+
+
+def runs_as(program):
+    """A process of this copy of a shell, until it is killed. Not one of `sleep`: where one program is many, as in uutils, a copy by another name ends at once."""
+    return subprocess.Popen(['x', '-c', 'read -r _'], executable=str(program), stdin=subprocess.PIPE)
+
+
 FLAG = '''#!/usr/bin/env python3
 import json, pathlib, sys
 me = {me!r}
@@ -730,9 +737,9 @@ class Answers(unittest.TestCase):
         unit.write_text(f'ExecStart={old}/bin/daimon-engine-flag\n')
         self.assertRegex(self.retire('core-old'), 'still needed: .*a.service. Nothing changed')
         unit.write_text(f'ExecStart={self.root}/core-older/bin/daimon-engine-flag\n')
-        shutil.copy2('/bin/sleep', old / 'bin/daimon-entry')
-        # By its own name: where one program does as many, as uutils, the name says which.
-        with subprocess.Popen(['sleep', '60'], executable=str(old / 'bin/daimon-entry')) as runs:
+        shutil.copy2('/bin/sh', old / 'bin/daimon-entry')
+        with runs_as(old / 'bin/daimon-entry') as runs:
+            self.assertIsNone(runs.poll())
             self.assertRegex(self.retire('core-old'), f'still needed: process {runs.pid}. Nothing changed')
             # One that starts just then: it is put back.
             last = {'core-old': ['t60']}
@@ -872,12 +879,12 @@ class Answers(unittest.TestCase):
 
     def test_a_process_that_cannot_be_looked_at_holds_only_where_it_may_be_of_a_release(self):
         releases.keep(self.at, {'opened': 'core-new', 'ran': 'core-new'})
-        shutil.copy2('/bin/sleep', self.root / 'core-old/bin/daimon-entry')
-        other, readlink = shutil.copy2('/bin/sleep', self.root / 'another'), os.readlink
+        shutil.copy2('/bin/sh', self.root / 'core-old/bin/daimon-entry')
+        other, readlink = shutil.copy2('/bin/sh', self.root / 'another'), os.readlink
         for program, how, holds in ((self.root / 'core-old/bin/daimon-entry', PermissionError, True), (other, PermissionError, False), (other, FileNotFoundError, False),
                                     (other, OSError, True)):
             # Called by another name, as by a link: what it runs says only its program.
-            with self.subTest(program=program, how=how), subprocess.Popen(['sleep', '60'], executable=str(program)) as runs:
+            with self.subTest(program=program, how=how), runs_as(program) as runs:
                 def cannot(path, *more, runs=runs, how=how, **named):
                     if str(path).startswith(f'/proc/{runs.pid}/'):
                         raise how(5, 'no')
