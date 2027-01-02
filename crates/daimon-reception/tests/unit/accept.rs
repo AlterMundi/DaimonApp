@@ -435,8 +435,8 @@ fn of_two_that_wait_none_is_chosen() {
     assert_eq!(no, Err(Not::Asked));
 }
 
-/// Who let it in is who ended it: one that was cut before it did leaves nothing,
-/// and its person who accepts it then is its person.
+/// Who let it in is who ended it: one that was cut before it did leaves nothing, the
+/// app is told no and asks again, and its person who accepts it then is its person.
 #[test]
 fn who_did_not_end_it_did_not_do_it() {
     let home = Kept::of("https://h.example");
@@ -450,6 +450,9 @@ fn who_did_not_end_it_did_not_do_it() {
     assert!(matches!(cut, Err(Not::Now(_))), "{cut:?}");
     may(0o700);
     let name = sha256("a");
+    assert!(home.asks.all(&home.grants, 100).unwrap().is_empty());
+    assert_eq!(home.claim("a").unwrap(), "refused");
+    home.ask("a", "A phone");
     (home.asks.decide(&home.grants, 100, &name, true)).unwrap();
     let all = home.grants.list(100).unwrap();
     assert_eq!((all.len(), &all[0]["approved"]), (1, &Value::Null));
@@ -466,21 +469,21 @@ fn who_did_not_end_it_did_not_do_it() {
 }
 
 /// Taken back before the app learned that it was in: it is out, and nobody is
-/// asked about it again. Also where the one that let it in ended before it wrote
-/// that it was decided, and where the dashboard took it back.
+/// asked about it again. Also where the dashboard let it in, and where who took it back
+/// is the dashboard or an earlier release, which do not know that it asked.
 #[test]
 fn one_that_is_taken_back_does_not_wait_again() {
-    for (by_the_web, cut) in [(false, false), (false, true), (true, false)] {
+    for (by_another, let_in_by_it) in [(false, false), (false, true), (true, false)] {
         let home = Kept::of("https://h.example");
         let code = home.ask("a", "A phone");
         let name = sha256("a");
         let asked = home.dir.path().join(format!("asks/{name}.json"));
         let before = std::fs::read(&asked).unwrap();
         assert!(matches!(home.approve(None), Chosen::Accepted(_)));
-        if cut {
+        if let_in_by_it {
             std::fs::write(&asked, before).unwrap();
         }
-        if by_the_web {
+        if by_another {
             home.grants.remove(100, &name).unwrap();
         } else {
             home.asks.remove(&home.grants, 100, &name).unwrap();

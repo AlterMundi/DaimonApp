@@ -51,7 +51,7 @@ pub use sounds::Sounds;
 use stands::{Stands, stands};
 pub use tail::{Kept, Missed, Tail};
 pub use topics::{Row, Topics, list};
-pub use voice::{Reads, Voice};
+pub use voice::{Reads, Voices};
 
 /// The identity of the documents of the stream.
 const STREAM: &str = "daimon.gateway-stream/v1";
@@ -96,6 +96,19 @@ pub struct Config {
     /// Where the recordings are kept for some time. Without it, none is.
     #[serde(default)]
     pub sounds: Option<Sounds>,
+}
+
+impl Config {
+    /// What is said in that file, and of the voices beside it.
+    pub fn read(path: &std::path::Path) -> Result<Self, String> {
+        let wrong = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+        let text = std::fs::read_to_string(path).map_err(|e| wrong(&e))?;
+        let mut config: Self = serde_json::from_str(&text).map_err(|e| wrong(&e))?;
+        if let Some(reads) = &mut config.reads {
+            reads.beside(path)?;
+        }
+        Ok(config)
+    }
 }
 
 /// The devices that have access now, and by where each one goes: `door`, or still

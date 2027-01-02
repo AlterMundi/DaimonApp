@@ -6,7 +6,7 @@ use rusqlite::Connection;
 
 use super::*;
 use crate::permits::tests::{ACTS, ALL, authority, says, takes as needs};
-use crate::voice::{Reads, Voice as Made};
+use crate::voice::{Reads, Voices};
 
 const SECRET: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
@@ -634,15 +634,14 @@ async fn an_app_of_today_hears_what_was_said_to_its_person() {
              '{{\"audio_path\":\"%s\",\"audio_sha256\":\"%s\",\"provider\":\"own\",\"next_offset\":4}}' \"$3\" $d",
             dir.display()
         );
-        let voices = ["local", "openai"].map(|v| (v.to_owned(), Made::Made(dir.join(v))));
+        let voices = ["local", "openai"].map(|v| (v.to_owned(), dir.join(v)));
         std::fs::write(dir.join("openai"), "sound").unwrap();
         let reads = Reads {
             command: sh(&script),
             voices: voices.into_iter().collect(),
             voice: "local".into(),
-            route: None,
-            sample: "Hello".into(),
             timeout_seconds: 20,
+            more: Voices::default(),
         };
         Some(reads)
     })
@@ -708,17 +707,21 @@ async fn the_person_chooses_the_voice_and_it_reads_from_then_on() {
                 &["cedar", "coral"]
             };
             let voices = all.iter().map(|v| {
-                let (made, label) = (dir.join(v), format!("The {v}"));
+                let made = dir.join(v);
                 std::fs::write(&made, v).unwrap();
-                ((*v).to_owned(), Made::Called { made, label })
+                ((*v).to_owned(), made)
             });
+            let labels = all.iter().map(|v| ((*v).to_owned(), format!("The {v}")));
             Some(Reads {
                 command: sh(&script),
                 voices: voices.collect(),
                 voice: "cedar".into(),
-                route: None,
-                sample: "Así sueno".into(),
                 timeout_seconds: 20,
+                more: Voices {
+                    route: None,
+                    sample: Some("Así sueno".into()),
+                    labels: labels.collect(),
+                },
             })
         });
         config.state = Some(dir.path().join("state"));
@@ -788,6 +791,13 @@ async fn the_person_chooses_the_voice_and_it_reads_from_then_on() {
             (&said["voice"], &said["chosen"]["by"]),
             (&"coral".into(), &"A phone".into())
         );
+        // where their choice cannot be read, no other one reads by itself
+        let kept = served.dir.path().join("state/voice.json");
+        std::fs::write(&kept, "not it").unwrap();
+        let no = client.listen(1, "¿Qué tal?", 0, None).await;
+        assert!(matches!(no, Err(Error::Unavailable(_))), "{no:?}");
+        let asked = client.listen(1, "¿Qué tal?", 0, Some("cedar")).await;
+        assert_eq!(asked.unwrap().audio, b"cedar");
     }
 }
 
@@ -1077,11 +1087,10 @@ async fn each_path_does_what_the_person_may_now_and_no_more() {
              '{\"audio_path\":\"%s\",\"audio_sha256\":\"%s\",\"provider\":\"own\",\"next_offset\":null}' \"$3\" $d";
         Some(Reads {
             command: sh(script),
-            voices: [("local".to_owned(), Made::Made(dir.join("local")))].into(),
+            voices: [("local".to_owned(), dir.join("local"))].into(),
             voice: "local".into(),
-            route: None,
-            sample: "Hello".into(),
             timeout_seconds: 20,
+            more: Voices::default(),
         })
     });
     index.knows(&general()).unwrap();
@@ -1213,11 +1222,10 @@ async fn what_is_read_aloud_is_not_handed_over_once_it_may_not_be() {
         );
         Some(Reads {
             command: sh(&script),
-            voices: [("local".to_owned(), Made::Made(dir.join("local")))].into(),
+            voices: [("local".to_owned(), dir.join("local"))].into(),
             voice: "local".into(),
-            route: None,
-            sample: "Hello".into(),
             timeout_seconds: 60,
+            more: Voices::default(),
         })
     })
     .await;
@@ -1310,11 +1318,10 @@ async fn a_door_that_ends_ends_what_it_took() {
         );
         Some(Reads {
             command: sh(&script),
-            voices: [("local".to_owned(), Made::Made(dir.join("local")))].into(),
+            voices: [("local".to_owned(), dir.join("local"))].into(),
             voice: "local".into(),
-            route: None,
-            sample: "Hello".into(),
             timeout_seconds: 60,
+            more: Voices::default(),
         })
     })
     .await;
