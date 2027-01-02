@@ -49,6 +49,26 @@ pub fn text(content: &Value) -> String {
     }
 }
 
+/// What the API puts where a note stands for work it did not finish.
+const CUT_NOTE: &str = "This part of the response was interrupted before it finished.";
+
+/// What the model wrote between its tool calls. Since Opus 5.5 and Fable 5 the
+/// API returns it as a `thinking` block with text and no longer as `text`
+/// (`thinking.display: "updates"`, which Claude Code asks for by itself); the
+/// reasoning comes in blocks of the same type, always empty. It is so only
+/// while nobody asks for summaries of the reasoning, which no argument of ours
+/// does (`no_argument_shows_the_reasoning`).
+pub fn note(content: &Value) -> String {
+    let blocks = content.as_array().map_or(&[][..], Vec::as_slice);
+    let notes: Vec<_> = blocks
+        .iter()
+        .filter(|b| b["type"] == "thinking")
+        .filter_map(|b| b["thinking"].as_str().map(str::trim))
+        .filter(|t| !t.is_empty() && *t != CUT_NOTE)
+        .collect();
+    notes.join("\n\n")
+}
+
 /// The ids of a message's tool calls (`tool_use`, `id`) or of the calls its
 /// results answer (`tool_result`, `tool_use_id`).
 pub fn tools(content: &Value, kind: &str, id: &str) -> Vec<String> {
