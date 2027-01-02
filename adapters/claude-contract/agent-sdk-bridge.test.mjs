@@ -33,6 +33,7 @@ test('a new session in standard mode, with the identity appended', () => {
   assert.equal(o.resume, undefined);
   assert.equal(o.pathToClaudeCodeExecutable, '/bin/claude');
   assert.deepEqual(o.systemPrompt, { type: 'preset', preset: 'claude_code', snapshot: false, append: 'I am Rewrite' });
+  assert.ok(!('agents' in o));
   assert.deepEqual(o.tools, { type: 'preset', preset: 'claude_code' });
   assert.deepEqual(Object.keys(o.mcpServers), ['daimon']);
   assert.equal(o.strictMcpConfig, true);
@@ -58,6 +59,16 @@ test('identity first: the whole system prompt as text, on a new and a resumed se
   for (const session of [['--session-id', 's-1'], ['--resume', 's-1']]) {
     const o = sdkOptions(parse([...base, ...session, '--system-prompt', first]), ctx);
     assert.deepEqual(o.systemPrompt, { type: 'custom', prompt: first, snapshot: false });
+    // Every helper is the same being, with the tools of its kind.
+    assert.deepEqual(Object.keys(o.agents), ['general-purpose', 'claude', 'Explore', 'Plan', 'web-fetch', 'statusline-setup']);
+    for (const helper of Object.values(o.agents)) {
+      assert.ok(helper.prompt.startsWith(`${first}\n\n# This task`));
+      assert.ok(helper.description);
+      assert.ok(!('model' in helper) && !('says' in helper));
+    }
+    for (const all of ['general-purpose', 'claude']) assert.ok(!('tools' in o.agents[all]) && !('disallowedTools' in o.agents[all]));
+    for (const reads of ['Explore', 'Plan']) assert.ok(['Edit', 'Write', 'Agent'].every((t) => o.agents[reads].disallowedTools.includes(t)));
+    assert.deepEqual(o.agents['web-fetch'].tools, ['WebFetch']);
     assert.deepEqual(o.tools, { type: 'preset', preset: 'claude_code' });
   }
 });

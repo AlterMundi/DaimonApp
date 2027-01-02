@@ -850,6 +850,13 @@ async fn who_waits_is_told_in_the_app_that_nobody_opens_the_topic() {
         )
         .unwrap();
     let long_ago = tokio::time::Instant::now().checked_sub(std::time::Duration::from_secs(91));
+    // It did not wait long yet: nobody is told, whatever time nobody looks.
+    unopened::run(&app, 100, None, &mut long_ago.clone())
+        .await
+        .unwrap();
+    assert!(shown(&app).is_empty());
+    conn.execute("UPDATE journal SET at = at - 91000", [])
+        .unwrap();
     for _ in 0..2 {
         unopened::run(&app, 100, None, &mut long_ago.clone())
             .await

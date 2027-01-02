@@ -21,6 +21,27 @@
             "null"
           ]
         },
+        "own_text": {
+          "description": "Where the being's own text is in `standing_identity`, its first byte\nand the one after its last (1.34). An adapter whose harness gives its\nsessions that same text by itself leaves it out of what it adds.",
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            }
+          ],
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "placeholders": {
           "description": "Placeholders the adapter's helper processes need (for example a seat\nproxy placeholder).",
           "items": {
@@ -1053,6 +1074,17 @@
           },
           "description": "The embodiment label of each harness's body (daimon-matrix\n`embodiment-labels.md`), by the harness's name: `<being>.<harness>@<host>`,\nderived by the entry from the owner's labels registry through the\nbeing of the body's DMK binding, its `body_ref` host and the harness.\nThe adapter tells the one of the harness it runs, so the label follows\na harness switch, and only once it accepted that same DMK binding\n(being and body) for the session; a harness without one, or whose\nbinding the adapter refuses, has none. Presentation and authorship,\nnever identity or authority.",
           "type": "object"
+        },
+        "voice": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SpokenVoice"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The voice that reads the daimon aloud to its person, where the door of\ntheir apps wrote it down. Absent: it is not known, and nothing is said."
         }
       },
       "required": [
@@ -3294,6 +3326,34 @@
       "required": [
         "tokens",
         "seconds"
+      ],
+      "type": "object"
+    },
+    "SpokenVoice": {
+      "additionalProperties": false,
+      "description": "The voice that reads a daimon aloud, and who chose it.",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "When it was chosen, or first seen where who set it is not known."
+        },
+        "by": {
+          "description": "The device with which the person chose it. Absent: who set it is not\nknown.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "called": {
+          "description": "How a person calls it. Absent: it is none of those they can choose.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "at"
       ],
       "type": "object"
     },

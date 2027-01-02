@@ -68,7 +68,8 @@ impl Being {
             item: &item,
             refused: None,
         };
-        self.journal.give(it, 1).unwrap();
+        let releases = crate::releases::installed(self.dir.path(), &[("core-b", true)]);
+        self.journal.give(it, &releases, 1).unwrap();
     }
 
     /// As the Gateway writes it.
@@ -88,7 +89,7 @@ impl Being {
     }
 
     fn asks(&self, id: &str) -> Result<Stands, Refusal> {
-        let mut cores = Cores::of(&self.config.person);
+        let mut cores = Cores::of(&self.config.person, None);
         let journal = self.dir.path().join("flag.sqlite");
         let id = OriginalId(id.into());
         stands(&self.config, &journal, &self.all, &mut cores, &id)
@@ -258,7 +259,8 @@ fn an_order_that_a_door_gave_is_here_after_it_was_applied() {
             item: &item,
             refused: None,
         };
-        being.journal.give(it, 1).unwrap();
+        let releases = crate::releases::installed(being.dir.path(), &[("core-b", true)]);
+        being.journal.give(it, &releases, 1).unwrap();
     };
     gives("100", 1);
     gives("200", 2);
@@ -281,4 +283,29 @@ fn an_order_that_a_door_gave_is_here_after_it_was_applied() {
     );
     let other = format!("{}2", &ID[..35]);
     assert_eq!(being.asks(&other), Ok(Stands::Foreign));
+}
+
+/// What they said aloud is known once its conversation has it, and what they wrote beside
+/// it is none of it.
+#[test]
+fn what_was_said_is_apart_from_what_was_written() {
+    let mut being = Being::new();
+    let words = |being: &Being| match being.asks(ID) {
+        Ok(Stands::Here(here)) => here.words().map(str::to_owned),
+        other => panic!("{other:?}"),
+    };
+    being.gives("1:8", "100");
+    assert_eq!(words(&being), None, "it is not known yet");
+    let both = words::with_said("Look at this", "It hums");
+    for (kind, text, says) in [
+        ("voice_transcript", "It hums", "It hums"),
+        ("voice_transcript", both.as_str(), "It hums"),
+        ("file", "Look at this", ""),
+        ("text", both.as_str(), ""),
+    ] {
+        let mut it = original("100", "queued", &json!([]));
+        (it["kind"], it["text"]) = (json!({"kind": kind}), json!(text));
+        being.keeps(0, "original", &it);
+        assert_eq!(words(&being).as_deref(), Some(says), "{kind} {text}");
+    }
 }

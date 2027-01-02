@@ -197,7 +197,7 @@ fn a_switch_waits_for_a_slow_end_and_the_old_worker_is_not_restarted() {
             HarnessName::new("beta"),
             operator(),
             "alpha's quota is exhausted".into(),
-            None,
+            daimon_core::model::Handoff::default(),
             Vec::new(),
         )
         .unwrap();
@@ -274,7 +274,7 @@ fn the_host_switches_only_once_the_previous_worker_is_seen_to_end() {
         HarnessName::new("beta"),
         operator(),
         "alpha's quota is exhausted".into(),
-        None,
+        daimon_core::model::Handoff::default(),
         vec![unknown.clone()],
     );
     assert!(
@@ -298,7 +298,7 @@ fn the_host_switches_only_once_the_previous_worker_is_seen_to_end() {
             HarnessName::new("beta"),
             operator(),
             "alpha's quota is exhausted".into(),
-            None,
+            daimon_core::model::Handoff::default(),
             vec![unknown.clone()],
         )
         .unwrap();

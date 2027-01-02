@@ -279,7 +279,7 @@ no other setting: an `integrator_answer` carrying the nonce verifies the way
 through the Gateway's door, the flag journal, the entry and back to the app,
 and the receipt says `served_by: new_core`. That answer is shown in the app
 only, so `require_publication` fails such a target.
-`tests/core_journeys/j_shutdown.py` (row C) runs this tool against it.
+`tests/core_journeys/j_app_only.py` (row A14) runs this tool against it.
 
 Without `[gateway.canary]` every receipt says `not_configured`. That is never
 counted as a pass: the deploy goes on with the watch alone and records

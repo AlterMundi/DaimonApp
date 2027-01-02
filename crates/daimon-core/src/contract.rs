@@ -29,7 +29,7 @@ pub struct ContractVersion {
 /// The contract version this core implements.
 pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 1,
-    minor: 33,
+    minor: 34,
 };
 
 impl ContractVersion {
@@ -206,6 +206,11 @@ pub struct AdapterConfig {
     /// this text. Absent: the name is all there is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub standing_identity: Option<String>,
+    /// Where the being's own text is in `standing_identity`, its first byte
+    /// and the one after its last (1.34). An adapter whose harness gives its
+    /// sessions that same text by itself leaves it out of what it adds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_text: Option<(usize, usize)>,
     /// What the entry knows of the body the session serves, for the base
     /// context the adapter gives the harness after the standing identity.
     /// Absent: the adapter gives the standing identity alone, as before.
@@ -250,6 +255,25 @@ pub struct BaseContext {
     /// never identity or authority.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub labels: std::collections::BTreeMap<String, BodyLabel>,
+    /// The voice that reads the daimon aloud to its person, where the door of
+    /// their apps wrote it down. Absent: it is not known, and nothing is said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<SpokenVoice>,
+}
+
+/// The voice that reads a daimon aloud, and who chose it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SpokenVoice {
+    /// How a person calls it. Absent: it is none of those they can choose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub called: Option<String>,
+    /// The device with which the person chose it. Absent: who set it is not
+    /// known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    /// When it was chosen, or first seen where who set it is not known.
+    pub at: Timestamp,
 }
 
 /// A body's embodiment label and the DMK binding it was derived from.

@@ -14,8 +14,8 @@ use crate::ids::{AttemptId, ConversationId, Order, OriginalId, SessionId, Timest
 use crate::model::{
     Attachment, Attempt, AttemptState, AttemptVia, Audience, Author, BindingState, Delivery,
     Evidence, EvidenceKind, FenceReason, InputKind, InterruptCause, Obligation, ObligationState,
-    Original, Phase, ProjectMark, Receipts, ReturnAddress, Session, SessionState, Shown, Surface,
-    SurfaceEnvelope, Turn, TurnClock, TurnKind, TurnResult, TurnState, WakeClass,
+    Original, Phase, Producer, ProjectMark, Receipts, ReturnAddress, Session, SessionState, Shown,
+    Surface, SurfaceEnvelope, Turn, TurnClock, TurnKind, TurnResult, TurnState, WakeClass,
 };
 
 /// An original as a transport hands it to the core.
@@ -54,6 +54,11 @@ impl Incoming {
     pub(crate) fn admitted(&self) -> Result<(), CoreError> {
         self.surface.admitted()?;
         self.return_address.surface.admitted()
+    }
+
+    /// Who gives it ([`Producer`]).
+    pub(crate) fn producer(&self) -> Producer {
+        Producer::of(&self.author, self.envelope.as_ref())
     }
 }
 
@@ -225,7 +230,8 @@ impl Core {
         let key = incoming.dedup.as_ref()?;
         let at = self.family(&incoming.conversation);
         at.into_iter()
-            .find_map(|c| self.state.dedup.get(&(c, key.clone())).cloned())
+            .find_map(|c| self.state.dedup.get(&(c, incoming.producer(), key.clone())))
+            .cloned()
     }
 
     pub(crate) fn receive_inner(&mut self, incoming: Incoming) -> Result<Received, CoreError> {
@@ -620,8 +626,10 @@ impl Core {
         for turn in stopping {
             self.send(&session.id, Request::Interrupt { turn });
         }
+        let voice = self.voice_at_open();
         if let Some(link) = self.links.get_mut(&session.id) {
             link.open_sent = true;
+            link.voice = voice;
         }
         true
     }
@@ -939,7 +947,7 @@ impl Core {
             last.text.push_str(&note);
         }
         if let Some(first) = inputs.first_mut()
-            && let Some(note) = self.aloud_note(conv, &turn_id, None)
+            && let Some(note) = self.heard_note(sid, conv, &turn_id, None)
         {
             first.text = format!("{note}\n\n{}", first.text);
         }
@@ -1132,7 +1140,7 @@ impl Core {
             if let Some(note) = self.given_before(&o, sid, &[]) {
                 input.text.push_str(&note);
             }
-            if let Some(note) = self.aloud_note(conv, &turn.id, Some(&aid)) {
+            if let Some(note) = self.heard_note(sid, conv, &turn.id, Some(&aid)) {
                 input.text = format!("{note}\n\n{}", input.text);
             }
             o.attempts.push(aid);

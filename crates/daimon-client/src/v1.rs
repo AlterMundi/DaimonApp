@@ -8,6 +8,15 @@ use serde_json::{Map, Value};
 
 /// The identity of the API in its own answers.
 pub const API: &str = "daimon.gateway-client/v1";
+/// What this client understands of it. It goes up with a change that a client of
+/// before would not understand, or would take for something else.
+pub const UNDERSTANDS: u32 = 1;
+/// The header where each request says it: a program that serves it may refuse an
+/// older one.
+pub const UNDERSTANDS_HEADER: &str = "x-client-understands";
+/// The code of the 409 that answers a receipt of an original that the home does not
+/// know of. No other answer says that one did not arrive.
+pub const NOT_KNOWN: &str = "original_not_known";
 /// The most events one page of the stream has.
 pub const STREAM_PAGE: usize = 256;
 /// The most instructions one read of `stream.events` may name.
@@ -64,6 +73,14 @@ pub mod operation {
     pub const VOICE_SUBMIT: &str = "voice.submit";
     /// Reads a part of an answer aloud.
     pub const SPEECH_READ: &str = "speech.read";
+    /// The voices that can read, and which one does.
+    pub const VOICE_LIST: &str = "voice.list";
+    /// A short sound of one of them.
+    pub const VOICE_SAMPLE: &str = "voice.sample";
+    /// The person chooses which one reads from now on.
+    pub const VOICE_CHOOSE: &str = "voice.choose";
+    /// Says what is so now, for a few seconds ([`crate::live`]).
+    pub const LIVE_WRITE: &str = "live.write";
     /// What the conversations ask of the person.
     pub const REQUEST_LIST: &str = "request.list";
     /// One of them, whole.
@@ -132,7 +149,7 @@ pub struct Descriptor {
         operation::TOPIC_HISTORY, operation::TOPIC_EVENTS, operation::ORIGINAL_LIST,
         operation::ORIGINAL_SUBMIT, operation::ORIGINAL_RECEIPT, operation::ORIGINAL_TRACE,
         operation::ORIGINAL_UPDATES, operation::STREAM_EVENTS, operation::EVENT_TEXT,
-        operation::FILE_READ, operation::TOPIC_LIST, operation::TOPIC_ARCHIVE, operation::TOPIC_COMMANDS, operation::CHANGES, operation::FILE_UPLOAD, operation::VOICE_SUBMIT, operation::SPEECH_READ, operation::REQUEST_LIST, operation::REQUEST_READ, operation::REQUEST_RECEIPT, operation::REQUEST_DECIDE, operation::ALERT_LIST]}))]
+        operation::FILE_READ, operation::TOPIC_LIST, operation::TOPIC_ARCHIVE, operation::TOPIC_COMMANDS, operation::CHANGES, operation::FILE_UPLOAD, operation::VOICE_SUBMIT, operation::SPEECH_READ, operation::VOICE_LIST, operation::VOICE_SAMPLE, operation::VOICE_CHOOSE, operation::LIVE_WRITE, operation::REQUEST_LIST, operation::REQUEST_READ, operation::REQUEST_RECEIPT, operation::REQUEST_DECIDE, operation::ALERT_LIST]}))]
     pub operations: BTreeMap<String, Operation>,
     /// The routes of a topic's own being, which no client credential reaches.
     pub home_publisher: HomePublisher,
@@ -421,6 +438,31 @@ pub struct StreamPage {
     pub topic: Option<Topic>,
 }
 
+/// The voices that can read what the daimon says, and which one does.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "voices", deny_unknown_fields)]
+pub struct Voices {
+    /// The version of this document.
+    #[schemars(extend("const" = "daimon.gateway-voices/v1"))]
+    pub schema: String,
+    /// All that there are.
+    pub voices: Vec<Voice>,
+    /// The name of the one that reads, on each device of the person.
+    pub voice: String,
+    /// When the person chose it, in seconds since 1970; null when it is the one that the home came with.
+    pub chosen_at: Option<i64>,
+}
+
+/// One of them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "voice", deny_unknown_fields)]
+pub struct Voice {
+    /// Which one it is. It is chosen by it.
+    pub name: String,
+    /// How a person calls it.
+    pub label: String,
+}
+
 /// What is wrong now that concerns the person, in plain words.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[schemars(rename = "alerts", deny_unknown_fields)]
@@ -537,6 +579,12 @@ pub struct OriginalFile {
     pub mime: String,
     /// Its bytes: at most 20 MiB, and 40 MiB all those of an original.
     pub size: u64,
+    /// Whether it is a recording of what the person said for this message: it is written
+    /// down beside their words. Of one file at most. `daimon-reception` takes it; one
+    /// that does not know it gives the sound as a file. Not for `dashboard`, which takes
+    /// no field that it does not know.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spoken: bool,
 }
 
 /// What is said of a recording that is an original.

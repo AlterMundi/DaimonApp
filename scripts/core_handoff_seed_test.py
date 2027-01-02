@@ -164,6 +164,55 @@ class Tests(unittest.TestCase):
             core_native_transcript.export(str(self.x.source), str(link))
         self.assertEqual(target.read_text(), 'kept')
 
+    def test_a_stretch_not_carried_on_is_nowhere_in_the_seed(self):
+        out = self.x.root / 'seed.md'
+        args = [str(self.x.entry), '--to', 'beta', '--reason', 'asked', '--operator', 'op',
+                '--leave-out', '1-2,1796500000000-', '--out', str(out)]
+        core_handoff_seed.main(args)
+        text = out.read_text()
+        self.assertIn('Old words', text)
+        self.assertIn('is not carried on, because your person asked so:', text)
+        for gone in ('Second paragraph, verbatim', 'Start it', 'Review it', 'notes.md'):
+            self.assertNotIn(gone, text)
+        core_handoff_seed.main([*args[:2], 'alpha', *args[3:]])
+        self.assertIn('goes on in a new native session', out.read_text())
+        # What the conversation left out before stays so, without being said again.
+        again = [*args[:7], *args[9:]]
+        db = sqlite3.connect(self.x.root / 'core' / 'core.sqlite')
+        conv = {'id': HOME, 'harness': 'alpha', 'session': f'{HOME}~1'}
+
+        def kept(*stretches):
+            conv['left_out'] = [{'from': a, 'to': b} for a, b in stretches]
+            db.execute("UPDATE docs SET body = ? WHERE kind = 'conversation'", (json.dumps(conv),))
+            db.commit()
+        kept((1_796_500_000_000, 1_797_500_000_000))
+        os.utime(self.x.seed, (1_796_400_000, 1_796_400_000))
+        core_handoff_seed.main(again)
+        for gone in ('Second paragraph, verbatim', 'Start it', 'Review it'):
+            self.assertNotIn(gone, out.read_text())
+        self.assertNotIn('full transcript', out.read_text())
+        # The first seed may quote it where it was written since.
+        self.assertIn('You are the conversation', out.read_text())
+        os.utime(self.x.seed, (1_796_600_000, 1_796_600_000))
+        core_handoff_seed.main(again)
+        self.assertNotIn('You are the conversation', out.read_text())
+        # An answer inside it is told apart from none.
+        kept((1_796_999_999_000, 1_796_999_999_999), (1_797_000_000_001, 1_797_000_000_002))
+        db.execute("UPDATE docs SET body = json_set(body, '$.created_at', 1797000000001) WHERE id = 'd-e0000000003'")
+        db.commit()
+        core_handoff_seed.main(again)
+        self.assertIn('Start it', out.read_text())
+        self.assertIn('what was said is of a stretch', out.read_text())
+        self.assertNotIn('Second paragraph, verbatim', out.read_text())
+        with self.assertRaises(SystemExit):
+            core_handoff_seed.main([*again, '--native-transcript', str(self.x.source)])
+        for wrong in ('5-2', '-5', '5', f'1-{2 ** 50}', f'{2 ** 50}-', 'a-b'):
+            with self.assertRaises(SystemExit):
+                core_handoff_seed.main([*again, f'--leave-out={wrong}'])
+        # A transcript has all of it.
+        with self.assertRaises(SystemExit):
+            core_handoff_seed.main([*args, '--native-transcript', str(self.x.source)])
+
     def test_seed_names_the_records_and_changes_nothing(self):
         store = self.x.root / 'core' / 'core.sqlite'
         before = store.read_bytes()

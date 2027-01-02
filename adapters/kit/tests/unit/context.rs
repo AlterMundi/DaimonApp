@@ -143,6 +143,16 @@ fn the_block_is_only_what_is_known() {
     assert!(!block.contains("DMK wrapper"));
     assert!(block.contains("- Conversation: 160773344:492442."));
     assert!(block.contains("DMK for durable memory"));
+    assert!(!block.contains("read aloud to your person"));
+    // The voice that reads it, where the door wrote it down.
+    b.voice = Some(daimon_core::contract::SpokenVoice {
+        called: Some("Coral".into()),
+        by: Some("The tablet".into()),
+        at: daimon_core::ids::Timestamp(1_798_850_400_000),
+    });
+    let block = super::block(&b, &facts("codex", "app-server", "1.0.0", None));
+    let line = "is \"Coral\", chosen by your person with \"The tablet\" on 2027-01-02 ";
+    assert!(block.contains(line), "{block}");
     // A fact cannot run long or break the block's lines.
     let mut long = base(Some("/x"));
     long.conversation_name = Some(format!("A\nname {}", "é".repeat(400)));
@@ -181,8 +191,12 @@ fn an_appendix_is_chosen_by_version_and_model() {
         Ok(("claude-code-2.1.331", false))
     );
     assert_eq!(
+        name(choose("claude", "2.1.354 (Claude Code)", Some("opus"))),
+        Ok(("claude-code-2.1.354", true))
+    );
+    assert_eq!(
         name(choose("claude", "2.0.1", None)),
-        Ok(("claude-code-2.1.331", false))
+        Ok(("claude-code-2.1.354", false))
     );
     let astra = Some("gpt-6.3-astra");
     assert_eq!(
@@ -191,9 +205,17 @@ fn an_appendix_is_chosen_by_version_and_model() {
     );
     assert_eq!(
         name(choose("codex", "codex-cli 0.180.0", astra)),
+        Ok(("codex-0.177.4-gpt-6.3-astra", true))
+    );
+    assert_eq!(
+        name(choose("codex", "codex-cli 0.181.0", astra)),
         Ok(("codex-0.177.4-gpt-6.3-astra", false))
     );
     let sol = Some("gpt-6.2-sol");
+    assert_eq!(
+        name(choose("codex", "codex-cli 0.180.0", sol)),
+        Ok(("codex-0.177.4-gpt-6.2-sol", true))
+    );
     assert_eq!(
         name(choose("codex", "codex-cli 0.170.0", sol)),
         Ok(("codex-0.167.0-gpt-6.2-sol", false))
@@ -221,6 +243,21 @@ fn an_appendix_is_chosen_by_version_and_model() {
     // Every appendix is the reviewed text, without the harness's role framing.
     for a in APPENDICES {
         assert!(!a.text.trim().is_empty(), "{}", a.name);
+        // And its source says each version that it serves as its own.
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../{}/identity-first/{}.source.json",
+            a.harness, a.name
+        ));
+        let source: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(source).unwrap()).unwrap();
+        let [x, y, z] = a.version;
+        let version = serde_json::json!(format!("{x}.{y}.{z}"));
+        let same = source["same_in"].as_array();
+        assert!(
+            source["version"] == version || same.is_some_and(|s| s.contains(&version)),
+            "{}: {version}",
+            a.name
+        );
         assert!(
             !a.text.contains("You are Codex") && !a.text.contains("You are Claude Code"),
             "{}",
@@ -272,6 +309,10 @@ fn a_placement_is_recorded_only_with_its_answer() {
         daimon_core::files::digest(first.as_bytes())
     );
     assert_eq!(lines[1]["session"], "t1");
+    // The latest is a report of its own, which the entry shows.
+    let latest = std::fs::read(dir.path().join(PLACED)).unwrap();
+    let latest: serde_json::Value = serde_json::from_slice(&latest).unwrap();
+    assert_eq!(latest, lines[1]);
     // Off: the append placement, with why.
     let off = placement(
         &args(&[("identity-first", "off")]),

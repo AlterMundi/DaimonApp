@@ -71,10 +71,7 @@ fn the_base_context_is_configured_per_entry() {
     let plain = config(&json!({}));
     check(&plain).unwrap();
     assert_eq!(base_context(&plain).dmk_writer, None);
-    assert_eq!(
-        oriented(&plain, Some("I am Kit.".into())).as_deref(),
-        Some("I am Kit.")
-    );
+    assert!(others(&plain).is_empty());
     assert!(serde_json::from_value::<Config>(json!({"body_orientaton": "/x"})).is_err());
 }
 
@@ -89,17 +86,21 @@ fn the_orientation_follows_the_standing_identity() {
         "# Orientation\n\nOne being, several bodies.\n",
         0o600,
     );
+    let file = d.0.join("identity.md");
+    put(&file, "I am Kit.\n", 0o600);
     let c = config(&json!({"body_orientation": orientation, "role": {"name": "general"}}));
-    let text = crate::role::compose(&c, Some("I am Kit.\n".into())).unwrap();
+    let identity = crate::identity::Identity::new(&file, &d.0);
+    let text = crate::role::compose(&c, Some(&identity)).unwrap();
+    let text = text.unwrap().text;
     assert!(
         text.starts_with("I am Kit.\n\n# Orientation\n\nOne being, several bodies."),
         "{text}"
     );
     let duties = text.find("interaction_controller").unwrap();
     assert!(text.find("several bodies").unwrap() < duties);
-    // Without the identity (not valid now), nothing of what follows it.
+    // Without the identity, nothing of what follows it.
     let alone = config(&json!({"body_orientation": d.0.join("EMBODIMENT.md")}));
-    assert_eq!(oriented(&alone, None), None);
+    assert_eq!(crate::role::compose(&alone, None), Ok(None));
 }
 
 /// An orientation or a doctrine never stands in for the standing identity:
@@ -121,12 +122,12 @@ fn an_orientation_without_identity_never_stands_in_for_it() {
         let err = check(&c).unwrap_err();
         assert!(err.contains("without a standing identity"), "{err}");
         // Open and resume take the same composition.
-        assert_eq!(crate::role::compose(&c, None), None);
+        assert_eq!(crate::role::compose(&c, None), Ok(None));
     }
     // The legacy configuration without any of them stays as it was.
     let legacy = config(&json!({"standing_identity": null}));
     check(&legacy).unwrap();
-    assert_eq!(crate::role::compose(&legacy, None), None);
+    assert_eq!(crate::role::compose(&legacy, None), Ok(None));
 }
 
 /// A start with an orientation or a writer that is not valid is refused; one
@@ -153,10 +154,7 @@ fn an_invalid_orientation_or_writer_refuses_the_start() {
     put(&orientation, "Kept orientation.", 0o600);
     check(&open).unwrap();
     put(&orientation, "", 0o600);
-    assert_eq!(
-        oriented(&open, Some("I am Kit.".into())).as_deref(),
-        Some("I am Kit.\n\nKept orientation.")
-    );
+    assert_eq!(others(&open).join("\n\n"), "Kept orientation.");
 }
 
 /// The doctrine follows the orientation, by the same rules; the paired human
@@ -170,12 +168,9 @@ fn the_doctrine_and_the_paired_human_are_configured_per_entry() {
     put(&doctrine, "Doctrine.", 0o600);
     let c = config(&json!({"body_orientation": orientation, "doctrine": doctrine}));
     check(&c).unwrap();
-    assert_eq!(
-        oriented(&c, Some("I am Kit.".into())).as_deref(),
-        Some("I am Kit.\n\nOrientation.\n\nDoctrine.")
-    );
+    assert_eq!(others(&c).join("\n\n"), "Orientation.\n\nDoctrine.");
     let alone = config(&json!({"doctrine": doctrine}));
-    assert_eq!(oriented(&alone, None), None);
+    assert_eq!(crate::role::compose(&alone, None), Ok(None));
     let missing = config(&json!({"doctrine": d.0.join("none.md")}));
     assert!(check(&missing).unwrap_err().contains("doctrine"));
 
@@ -193,6 +188,19 @@ fn the_doctrine_and_the_paired_human_are_configured_per_entry() {
     let named = config(&json!({"display_name": "CompAII · body@host"}));
     let base = base_context(&named);
     assert_eq!(base.display_name.as_deref(), Some("CompAII · body@host"));
+}
+
+/// A being whose own text was configured as its doctrine and is now beside its
+/// identity has it once.
+#[test]
+fn the_own_text_that_is_also_the_doctrine_is_given_once() {
+    let d = dir("once");
+    let doctrine = d.0.join("DOCTRINE.md");
+    put(&doctrine, "Doctrine.", 0o600);
+    let c = config(&json!({"standing_identity": d.0.join("identity.md"), "doctrine": doctrine}));
+    assert_eq!(others(&c), ["Doctrine."]);
+    std::os::unix::fs::symlink(&doctrine, d.0.join("OWN-TEXT.md")).unwrap();
+    assert!(others(&c).is_empty());
 }
 
 /// Who the paired human is comes from the owner's file: one person, with

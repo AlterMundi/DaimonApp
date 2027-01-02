@@ -28,6 +28,7 @@ fn store(dir: &Path, session: bool) -> PathBuf {
          INSERT INTO users VALUES(100,1),(200,0),(300,1);
          CREATE TABLE sessions(id INTEGER PRIMARY KEY, chat_id INTEGER NOT NULL, thread_id INTEGER, codex_thread_id TEXT,
             creator_user_id INTEGER, session_title TEXT);
+         CREATE TABLE bot_state(key TEXT PRIMARY KEY, value TEXT NOT NULL);
          CREATE TABLE integrator_stream(
             seq INTEGER PRIMARY KEY AUTOINCREMENT,
             human_id INTEGER NOT NULL,
@@ -361,6 +362,70 @@ fn the_order_of_the_being_follows_the_table() {
     let mut w = writer().followed(&home("-1001:8"), "/c/core.sqlite".into(), STATUS);
     ok(w.write(&[mail]));
     assert_eq!(in_order(&path).len(), 5);
+}
+
+/// What the index calls the conversation 8, which has this title and was given
+/// this one by the person, if its entry says this of its door.
+fn called(title: Option<&str>, given: Option<&str>, door: Option<&str>) -> String {
+    let dir = ok(tempfile::tempdir());
+    let path = store(dir.path(), true);
+    let conn = ok(Connection::open(&path));
+    ok(conn.execute("UPDATE sessions SET session_title=?1 WHERE id=5", [title]));
+    if let Some(given) = given {
+        let sql = "INSERT INTO bot_state VALUES('session_title_owner:-1001:8',?1)";
+        ok(conn.execute(sql, [given]));
+    }
+    if let Some(door) = door {
+        ok(std::fs::write(dir.path().join("reception.json"), door));
+    }
+    // what the being is called changes, and the key of its body and memory does not
+    let config: crate::Config = ok(serde_json::from_value(json!({
+        "dir": dir.path(), "app_stream": {"store": path},
+        "adapter": {"program": "a", "profile": "p"},
+        "conversation": {"id": "-1001:8", "name": "L", "harness": "h"},
+        "flag_store": "/f", "telegram": "http://127.0.0.1:1/bot", "status": STATUS,
+        "ready_file": "/r", "human": "100", "being": "C-137", "embodiment": "e"
+    })));
+    let core = dir.path().join("core.sqlite");
+    let _w = ok(crate::app_writer(&config)).followed(&config.conversation, core, STATUS);
+    let index = path.with_file_name(daimon_stream::FILE);
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let all = daimon_stream::Reader::open(&index, "100").and_then(|r| r.conversations());
+        if let Ok([one]) = all.as_deref() {
+            return one.name.clone();
+        }
+        assert!(std::time::Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+const GENERAL: Option<&str> = Some(r#"{"unit": "door.service", "general": true}"#);
+
+#[test]
+fn the_general_one_without_a_name_has_the_one_of_the_being() {
+    assert_eq!(called(None, None, GENERAL), "L");
+    assert_eq!(called(Some(""), None, GENERAL), "L");
+}
+
+#[test]
+fn a_title_taken_from_what_was_said_is_no_name_of_the_general_one() {
+    assert_eq!(called(Some("Hola, me ayudas con…"), None, GENERAL), "L");
+}
+
+#[test]
+fn a_name_that_the_person_gave_is_the_one() {
+    let name = Some("Integradora");
+    assert_eq!(called(name, name, GENERAL), "Integradora");
+}
+
+#[test]
+fn another_conversation_is_called_as_it_was() {
+    let other = Some(r#"{"unit": "door.service"}"#);
+    for door in [None, other] {
+        assert_eq!(called(Some("Hola…"), None, door), "Hola…");
+        assert_eq!(called(None, None, door), "L");
+    }
 }
 
 /// A conversation has in the order only its own rows, and all of them, also
@@ -1567,7 +1632,8 @@ fn an_echo_is_shown_only_by_its_own_words() {
 /// from before it had a name is the same.
 #[test]
 fn a_peer_that_the_owner_named_is_called_so() {
-    let names = std::collections::BTreeMap::from([("dm:being:v1:B".into(), "eko".into())]);
+    // As the being itself writes it, in small letters too.
+    let names = std::collections::BTreeMap::from([("dm:being:v1:B".into(), "eKo".into())]);
     let of = |author: &str| {
         let mail = words::mail("m1", &json!({"being_ref": author}), &json!("Hi"));
         peer(&ok(mail.ok_or("none")), 3, "h")
@@ -1575,12 +1641,12 @@ fn a_peer_that_the_owner_named_is_called_so() {
     let mut rows = [of("dm:being:v1:B"), of("dm:being:v1:C")];
     let before = rows[0].clone();
     name_peers(&mut rows, &names);
-    assert_eq!(rows[0].doc["name"], "Eko");
+    assert_eq!(rows[0].doc["name"], "eKo");
     assert_eq!(rows[1].doc.get("name"), None);
     let mut answers = [rows[0].clone()];
     answers[0].doc = json!({"asked_by": {"kind": "being", "author": "dm:being:v1:B"}});
     name_peers(&mut answers, &names);
-    assert_eq!(answers[0].doc["asked_by"]["name"], "Eko");
+    assert_eq!(answers[0].doc["asked_by"]["name"], "eKo");
     assert!(said(&before.doc.to_string(), &rows[0].doc));
     assert!(said(&rows[0].doc.to_string(), &before.doc));
 }

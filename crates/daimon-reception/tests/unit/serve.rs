@@ -1,12 +1,12 @@
 use std::os::unix::fs::PermissionsExt as _;
 
-use daimon_client::{Client, Device as Held};
+use daimon_client::{Client, Device as Held, Press};
 use daimon_stream::{FILE, Index, Line};
 use rusqlite::Connection;
 
 use super::*;
 use crate::permits::tests::{ACTS, ALL, authority, says, takes as needs};
-use crate::voice::Reads;
+use crate::voice::{Reads, Voice as Made};
 
 const SECRET: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
@@ -193,6 +193,7 @@ async fn raw(at: &str, path: &str, says: &[(&str, &str)], body: Option<&[u8]>) -
     for (name, value) in [
         ("authorization", who.as_str()),
         ("x-dashboard-csrf", SECRET),
+        (UNDERSTANDS_HEADER, "1"),
     ]
     .iter()
     .chain(says)
@@ -256,6 +257,56 @@ async fn an_app_of_today_reads_it_and_one_that_was_taken_back_does_not() {
     );
 }
 
+/// An app that stays in a phone as it was published, once the door needs a newer one.
+#[tokio::test]
+async fn an_app_older_than_what_the_door_serves_is_told_no_before_anything_is_done() {
+    let (_dir, _index, config) = one(&[1], true, |_| None);
+    let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = format!("http://{}", listen.local_addr().unwrap());
+    let (app, follows, _) = app_for(config, daimon_client::v1::UNDERSTANDS + 1).unwrap();
+    let serves = tokio::spawn(async move { axum::serve(listen, app).await });
+    let held = json!({"origin": "https://h.example", "prefix": "", "expires": 0,
+        "authorization": format!("Companion {SECRET}"), "csrf": SECRET});
+    let client = Client::at(&at, serde_json::from_value(held).unwrap()).unwrap();
+    assert!(!client.is_served().await.unwrap());
+    assert!(matches!(
+        client.stream_after(0).await,
+        Err(daimon_client::Error::Refused(_))
+    ));
+    // The client as it is: what it wrote did not leave, and it may go by the web.
+    let id = "00000000-0000-4000-8000-000000000001";
+    let one = json!({"binding": "b".repeat(64), "id": id, "text": "hello"});
+    let sent = client
+        .submit(&serde_json::from_value(one).unwrap(), Press::new())
+        .await;
+    assert!(
+        matches!(sent, Err(daimon_client::Error::AttemptRefused(_))),
+        "{sent:?}"
+    );
+    // Where stands what it gave here before is still said.
+    let path = format!("/originals/{id}");
+    assert_ne!(raw(&at, &path, &[], None).await.0, 426);
+    assert_eq!(raw(&at, "/originals", &[], None).await.0, 426);
+    serves.abort();
+    follows.abort();
+}
+
+#[tokio::test]
+async fn an_app_that_does_not_say_what_it_understands_is_not_served() {
+    let served = Served::new(&[1]).await;
+    assert!(served.client().is_served().await.unwrap());
+    for (says, code) in [("1", 200), ("2", 200), ("0", 426), ("", 426), ("new", 426)] {
+        let http = reqwest::Client::new();
+        let mut ask = http
+            .get(format!("{}/api/gateway/v1", served.at))
+            .header("authorization", format!("Companion {SECRET}"));
+        if !says.is_empty() {
+            ask = ask.header(UNDERSTANDS_HEADER, says);
+        }
+        assert_eq!(ask.send().await.unwrap().status().as_u16(), code, "{says}");
+    }
+}
+
 #[tokio::test]
 async fn nobody_without_one_credential_is_answered() {
     let served = Served::new(&[1]).await;
@@ -293,7 +344,7 @@ async fn nobody_without_one_credential_is_answered() {
             use std::io::{Read as _, Write as _};
             let mut to = std::net::TcpStream::connect(at).unwrap();
             let ask = format!(
-                "GET /api/gateway/v1{path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{says}\r\n"
+                "GET /api/gateway/v1{path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{UNDERSTANDS_HEADER}: 1\r\n{says}\r\n"
             );
             to.write_all(ask.as_bytes()).unwrap();
             let mut got = String::new();
@@ -380,8 +431,8 @@ async fn a_door_that_cannot_read_opens_it_again() {
 /// As an app of today does it: what it reads first, the file, the message.
 #[tokio::test]
 async fn an_app_of_today_writes_and_is_told_what_came_of_it() {
+    use daimon_client::Error;
     use daimon_client::v1::{OriginalFile, OriginalId, OriginalSubmitted};
-    use daimon_client::{Error, Press};
     use std::io::{BufRead as _, Write as _};
     let id = "0190aaaa-0000-4000-8000-000000000001";
     let mut served = Served::that(&[1], true).await;
@@ -411,6 +462,7 @@ async fn an_app_of_today_writes_and_is_told_what_came_of_it() {
         name: "a b.txt".into(),
         mime: "text/plain".into(),
         size: 3,
+        spoken: false,
     };
     client.upload(&file, bytes).await.unwrap();
     let binding = client.originals().await.unwrap().binding;
@@ -446,7 +498,10 @@ async fn an_app_of_today_writes_and_is_told_what_came_of_it() {
     entry.join().unwrap();
     // it does not know whether it arrived, and asks
     let named = OriginalId(id.into());
-    assert!(client.receipt(&named).await.is_err());
+    assert!(matches!(
+        client.receipt(&named).await,
+        Err(daimon_client::Error::NotKnown(_))
+    ));
     let item = json!({"text": "Hola", "author": "100"});
     let it = daimon_engine_flag::Giving {
         dedup: &daimon_engine_flag::identity(id),
@@ -463,8 +518,9 @@ async fn an_app_of_today_writes_and_is_told_what_came_of_it() {
         item: &item,
         refused: None,
     };
+    let releases = crate::releases::installed(served.dir.path(), &[("core-b", true)]);
     daimon_engine_flag::FlagStore::open(&served.dir.path().join("flag.sqlite"))
-        .and_then(|mut s| s.give(it, 1))
+        .and_then(|mut s| s.give(it, &releases, 1))
         .unwrap();
     let receipt = client.receipt(&named).await.unwrap();
     assert_eq!(
@@ -557,6 +613,7 @@ async fn a_door_that_only_reads_takes_nothing() {
         name: "a".into(),
         mime: "text/plain".into(),
         size: 0,
+        spoken: false,
     };
     assert!(client.upload(&file, Vec::new()).await.is_err());
 }
@@ -577,12 +634,14 @@ async fn an_app_of_today_hears_what_was_said_to_its_person() {
              '{{\"audio_path\":\"%s\",\"audio_sha256\":\"%s\",\"provider\":\"own\",\"next_offset\":4}}' \"$3\" $d",
             dir.display()
         );
-        let voices = ["local", "openai"].map(|v| (v.to_owned(), dir.join(v)));
+        let voices = ["local", "openai"].map(|v| (v.to_owned(), Made::Made(dir.join(v))));
         std::fs::write(dir.join("openai"), "sound").unwrap();
         let reads = Reads {
             command: sh(&script),
             voices: voices.into_iter().collect(),
             voice: "local".into(),
+            route: None,
+            sample: "Hello".into(),
             timeout_seconds: 20,
         };
         Some(reads)
@@ -625,6 +684,113 @@ async fn an_app_of_today_hears_what_was_said_to_its_person() {
     }
 }
 
+/// The person hears them, chooses one, and it reads from then on, also after the
+/// door began again. Where there is one alone, nothing is offered.
+#[tokio::test]
+async fn the_person_chooses_the_voice_and_it_reads_from_then_on() {
+    use daimon_client::Error;
+    let offers = [
+        operation::VOICE_LIST,
+        operation::VOICE_SAMPLE,
+        operation::VOICE_CHOOSE,
+    ];
+    for alone in [false, true] {
+        let (dir, mut index, mut config) = one(&[], false, |dir| {
+            // it says with what voice it read what
+            let script = format!(
+                "cat > {0}/asked; d=$(sha256sum \"$3\" | cut -c1-64) && printf \
+                 '{{\"audio_path\":\"%s\",\"audio_sha256\":\"%s\",\"provider\":\"own\",\"next_offset\":null}}' \"$3\" $d",
+                dir.display()
+            );
+            let all = if alone {
+                &["cedar"][..]
+            } else {
+                &["cedar", "coral"]
+            };
+            let voices = all.iter().map(|v| {
+                let (made, label) = (dir.join(v), format!("The {v}"));
+                std::fs::write(&made, v).unwrap();
+                ((*v).to_owned(), Made::Called { made, label })
+            });
+            Some(Reads {
+                command: sh(&script),
+                voices: voices.collect(),
+                voice: "cedar".into(),
+                route: None,
+                sample: "Así sueno".into(),
+                timeout_seconds: 20,
+            })
+        });
+        config.state = Some(dir.path().join("state"));
+        std::fs::create_dir(dir.path().join("state")).unwrap();
+        index.knows(&general()).unwrap();
+        let begins = || async {
+            let (app, follows, _) = app(config.clone()).unwrap();
+            let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let at = format!("http://{}", listen.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listen, app).await });
+            (at, follows)
+        };
+        let (at, follows) = begins().await;
+        let mut served = Served {
+            dir,
+            index,
+            at,
+            follows,
+        };
+        served.says(1, "answer", "¿Qué tal?");
+        let client = served.client();
+        let about = client.descriptor().await.unwrap();
+        for offer in offers {
+            assert_eq!(about.operations.contains_key(offer), !alone, "{offer}");
+        }
+        if alone {
+            continue;
+        }
+        let all = client.voices().await.unwrap();
+        assert_eq!((all.voice.as_str(), all.chosen_at), ("cedar", None));
+        let names: Vec<_> = (all
+            .voices
+            .iter()
+            .map(|v| (v.name.as_str(), v.label.as_str())))
+        .collect();
+        assert_eq!(names, [("cedar", "The cedar"), ("coral", "The coral")]);
+        // to hear one chooses nothing
+        assert_eq!(client.voice_sample("coral").await.unwrap(), b"coral");
+        let asked = std::fs::read(served.dir.path().join("asked")).unwrap();
+        let asked: Value = serde_json::from_slice(&asked).unwrap();
+        assert_eq!(
+            asked,
+            json!({"scope": "voice:sample", "text": "Así sueno", "offset": 0})
+        );
+        let heard = client.listen(1, "¿Qué tal?", 0, None).await.unwrap();
+        assert_eq!(heard.audio, b"cedar");
+        let now = client.choose_voice("coral").await.unwrap();
+        assert!(now.voice == "coral" && now.chosen_at.is_some(), "{now:?}");
+        for no in [
+            client.choose_voice("gone").await.err(),
+            client.voice_sample("gone").await.err(),
+        ] {
+            assert!(
+                matches!(no, Some(Error::Refused(_) | Error::AttemptRefused(_))),
+                "{no:?}"
+            );
+        }
+        // it is of the home: the door that begins again has it
+        let (at, _) = begins().await;
+        served.at = at;
+        let client = served.client();
+        assert_eq!(client.voices().await.unwrap(), now);
+        let heard = client.listen(1, "¿Qué tal?", 0, None).await.unwrap();
+        assert_eq!(heard.audio, b"coral");
+        let said = crate::voice(&config).unwrap();
+        assert_eq!(
+            (&said["voice"], &said["chosen"]["by"]),
+            (&"coral".into(), &"A phone".into())
+        );
+    }
+}
+
 /// What an entry is given once, and what it answers.
 fn takes(listen: &std::os::unix::net::UnixListener, answer: &Value) -> Value {
     use std::io::{BufRead as _, Write as _};
@@ -641,8 +807,8 @@ const SOUND: &[u8] = b"RIFF and what follows";
 /// writes it down. Said again, it is asked there, which has one of each.
 #[tokio::test]
 async fn an_app_of_today_speaks_and_its_recording_is_the_original() {
+    use daimon_client::Error;
     use daimon_client::v1::{OriginalSubmitted, VoiceOriginal};
-    use daimon_client::{Error, Press};
     let id = "0190aaaa-0000-4000-8000-000000000002";
     let mut served = Served::that(&[1], true).await;
     let listen = served.entry();
@@ -857,6 +1023,26 @@ fn paths(binding: &str, chosen: &Value) -> Vec<(Act, &'static str, String, Optio
             Some(json!({"says": {"x-file-reference": file.to_string().replace('"', "%22")}})),
         ),
         (Act::Listen, "/speech", "/speech".into(), Some(aloud)),
+        (Act::See, "/speech/voices", "/speech/voices".into(), None),
+        (
+            Act::Listen,
+            "/speech/voices/sample",
+            "/speech/voices/sample".into(),
+            Some(json!({"voice": "local"})),
+        ),
+        (
+            Act::Listen,
+            "/speech/voice",
+            "/speech/voice".into(),
+            Some(json!({"voice": "local"})),
+        ),
+        (
+            Act::Write,
+            "/live",
+            "/live".into(),
+            Some(json!({"id": id(7), "boot": "b", "revision": 1,
+                "state": {"kind": "dictating", "opened_ago_ms": 5}})),
+        ),
         (Act::SeeAlerts, "/alerts", "/alerts".into(), None),
         (Act::See, "/changes", "/changes".into(), None),
     ]
@@ -891,8 +1077,10 @@ async fn each_path_does_what_the_person_may_now_and_no_more() {
              '{\"audio_path\":\"%s\",\"audio_sha256\":\"%s\",\"provider\":\"own\",\"next_offset\":null}' \"$3\" $d";
         Some(Reads {
             command: sh(script),
-            voices: [("local".to_owned(), dir.join("local"))].into(),
+            voices: [("local".to_owned(), Made::Made(dir.join("local")))].into(),
             voice: "local".into(),
+            route: None,
+            sample: "Hello".into(),
             timeout_seconds: 20,
         })
     });
@@ -970,7 +1158,8 @@ async fn each_path_does_what_the_person_may_now_and_no_more() {
                 assert!(!kept.exists(), "{act:?} {path} left something");
                 assert!(taken.lock().unwrap().is_empty(), "{act:?} {path}");
             }
-            if matches!(act, Act::Write | Act::WriteTo) {
+            // what is so now is given to no conversation
+            if matches!(act, Act::Write | Act::WriteTo) && path != "/live" {
                 assert_eq!(
                     taken.lock().unwrap().len(),
                     usize::from(may),
@@ -1024,8 +1213,10 @@ async fn what_is_read_aloud_is_not_handed_over_once_it_may_not_be() {
         );
         Some(Reads {
             command: sh(&script),
-            voices: [("local".to_owned(), dir.join("local"))].into(),
+            voices: [("local".to_owned(), Made::Made(dir.join("local")))].into(),
             voice: "local".into(),
+            route: None,
+            sample: "Hello".into(),
             timeout_seconds: 60,
         })
     })
@@ -1119,8 +1310,10 @@ async fn a_door_that_ends_ends_what_it_took() {
         );
         Some(Reads {
             command: sh(&script),
-            voices: [("local".to_owned(), dir.join("local"))].into(),
+            voices: [("local".to_owned(), Made::Made(dir.join("local")))].into(),
             voice: "local".into(),
+            route: None,
+            sample: "Hello".into(),
             timeout_seconds: 60,
         })
     })

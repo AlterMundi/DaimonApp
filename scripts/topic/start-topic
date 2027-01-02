@@ -4,8 +4,8 @@ start-topic N relay ARGS...  what daimon-N-relay.service runs: becomes its Teleg
 
 The first time a Topic gets another release, that one says whether it reads the Topic as it is, core/ is copied, and its relay is started before
 it. A release has opened once its entry answers and its session stays open for some seconds (the entry writes that down). One that did not in three
-tries, or that does not read the Topic, is left: the last one that opened goes on, if the last one that ran left nothing that it cannot take; the
-entry that serves gives the one alert. It is not tried again until `current` is set again (daimon-release use). The way back by `use` is asked the same: whoever ran last wrote the store, opened or not.
+tries, or that does not read the Topic, is left: the last one that opened goes on, if it is installed, the last one that ran left nothing that it cannot
+take, and it would not lose what a microphone heard (releases.py, `gone`); the entry that serves gives the one alert. It is not tried again until `current` is set again (daimon-release use). The way back by `use` is asked the same: whoever ran last wrote the store, opened or not.
 A Topic with no release that opened there has nobody to go back to: whoever opens it (deploy-topic.sh --open) waits for that, and stops it if not.
 
 An answer is yes, no or not known (releases.py, `Silent`), and only a no leaves a release. With nobody who can take the Topic (`Nobody`), or where that
@@ -85,7 +85,7 @@ def refuse(at, kept, now, why):
         raise Nobody(f'{why}. No other opened here')
     if before == now[0]:
         raise Nobody(why)  # it is the one that was asked
-    if kept['ran'] != before and (blocked := releases.takes(before, at, kept['ran'], tmp=at)[0]):
+    if blocked := releases.gone(before, at) if kept['ran'] == before else releases.takes(before, at, kept['ran'], tmp=at)[0]:
         raise Nobody(f'{blocked}. And {now[0]}: {why}')  # first what is repaired: whoever reads it may get it cut
     kept.pop('trying', None)
     kept.update(refused={'release': now[0], 'since': now[1], 'why': why}, ran=before)
@@ -99,7 +99,7 @@ def choose(at, now):
     that did: it wrote the store last."""
     kept = releases.record(at)
     # `stopped` is of a launcher from before, which left the Topic so for good: it is asked as any other. And one where none opened has nobody to go on.
-    if releases.names(kept.get('refused'), now) and kept.get('opened') and not kept['refused'].get('stopped'):
+    if releases.names(kept.get('refused'), now) and kept.get('opened') and not kept['refused'].get('stopped') and not releases.gone(kept['opened'], at):
         return kept['opened']
     kept.pop('refused', None)
     opened, ran = kept.get('opened'), kept.setdefault('ran', kept.get('opened'))

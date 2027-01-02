@@ -39,7 +39,7 @@ from harness import WAIT_SCALE, FakeBot, binaries, child, run
 
 TEST_ENTRY, ADAPTER = binaries()
 BIN = pathlib.Path(TEST_ENTRY).resolve().parent
-RELAY = pathlib.Path(__file__).resolve().parents[2] / 'scripts' / 'm5' / 'telegram_relay.py'
+RELAY = pathlib.Path(__file__).resolve().parents[2] / 'scripts' / 'telegram_relay.py'
 CHAT, THREAD = -1001, 8
 KEY = f'{CHAT}:{THREAD}'
 

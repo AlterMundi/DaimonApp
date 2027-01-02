@@ -36,6 +36,11 @@ const SCHEMA_VERSION: &str = "3";
 /// longer than its longest one.
 const OPENER_MS: u64 = 60 * 60 * 1_000;
 
+/// How long it may take to look again before whoever waits is told
+/// ([`FlagStore::opener_missed`]): one opening, whose start alone may take 20
+/// minutes, and its report.
+const MISSED_MS: u64 = 30 * 60 * 1_000;
+
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS owners(conversation TEXT PRIMARY KEY, engine TEXT NOT NULL,
         revision INTEGER NOT NULL, position INTEGER NOT NULL, changed_at INTEGER NOT NULL);
      CREATE TABLE IF NOT EXISTS journal(seq INTEGER PRIMARY KEY AUTOINCREMENT, conversation TEXT NOT NULL,
@@ -281,6 +286,10 @@ fn identity_in(conn: &Connection) -> Result<Option<String>, FlagError> {
 
 /// [`FlagStore::opener_works`], also within a write.
 fn opener_works_in(conn: &Connection, now: u64) -> Result<bool, FlagError> {
+    Ok(opener_worked_in(conn)?.is_some_and(|at| now < at.saturating_add(OPENER_MS)))
+}
+
+fn opener_worked_in(conn: &Connection) -> Result<Option<u64>, FlagError> {
     let at: Option<String> = conn
         .query_row(
             "SELECT value FROM meta WHERE key = 'opener_worked_at'",
@@ -288,9 +297,7 @@ fn opener_works_in(conn: &Connection, now: u64) -> Result<bool, FlagError> {
             |r| r.get(0),
         )
         .optional()?;
-    Ok(at
-        .and_then(|at| at.parse::<u64>().ok())
-        .is_some_and(|at| now < at.saturating_add(OPENER_MS)))
+    Ok(at.and_then(|at| at.parse().ok()))
 }
 
 /// [`FlagStore::common_topic_accepted`], also within a write.
@@ -463,18 +470,30 @@ impl Held {
     }
 }
 
-/// [`FlagStore::held`], also within a write.
-fn held_in(conn: &Connection, human: i64) -> Result<Vec<Held>, FlagError> {
+/// What the person wrote that waits in each conversation that `engine` has:
+/// by conversation, and those that they stopped and did not resume since.
+#[allow(clippy::type_complexity)]
+fn written_in(
+    conn: &Connection,
+    human: i64,
+    engine: Engine,
+) -> Result<
+    (
+        std::collections::BTreeMap<String, Held>,
+        std::collections::BTreeSet<String>,
+    ),
+    FlagError,
+> {
     let waiting = entries(
             conn,
             &format!(
                 "SELECT {ENTRY_COLUMNS} FROM journal j
-                 WHERE COALESCE((SELECT engine FROM owners o WHERE o.conversation = j.conversation), 'old') = 'old'
+                 WHERE COALESCE((SELECT engine FROM owners o WHERE o.conversation = j.conversation), 'old') = ?1
                    AND j.applied = 0
-                   AND j.seq > COALESCE((SELECT position FROM cursors c WHERE c.conversation = j.conversation AND c.engine = 'old'), 0)
+                   AND j.seq > COALESCE((SELECT position FROM cursors c WHERE c.conversation = j.conversation AND c.engine = ?1), 0)
                  ORDER BY j.seq"
             ),
-            &[],
+            &[&engine.as_str()],
         )?;
     let mut out: std::collections::BTreeMap<String, Held> = std::collections::BTreeMap::new();
     let mut stopped = std::collections::BTreeSet::new();
@@ -504,6 +523,12 @@ fn held_in(conn: &Connection, human: i64) -> Result<Vec<Held>, FlagError> {
             out.insert(held.conversation.as_str().to_owned(), held);
         }
     }
+    Ok((out, stopped))
+}
+
+/// [`FlagStore::held`], also within a write.
+fn held_in(conn: &Connection, human: i64) -> Result<Vec<Held>, FlagError> {
+    let (mut out, stopped) = written_in(conn, human, Engine::Old)?;
     let mut asked = std::collections::BTreeMap::<_, Vec<_>>::new();
     for one in asked_in(conn, None)? {
         if owner_in(conn, &one.executor)?.kept_by() == Engine::Old {
@@ -1061,6 +1086,13 @@ impl FlagStore {
         opener_works_in(&self.conn, now)
     }
 
+    /// Since when whoever opens those entries is missed: it did not begin to
+    /// look for as long as the longest look takes. 0: it never worked here.
+    pub fn opener_missed(&self, now: u64) -> Result<Option<u64>, FlagError> {
+        let since = opener_worked_in(&self.conn)?.map_or(0, |at| at.saturating_add(MISSED_MS));
+        Ok((now >= since).then_some(since))
+    }
+
     /// What the old engine runs with, its `new_topic_door`: it says so as it
     /// starts, and only when that changed.
     pub fn new_topic_door(&self, on: bool) -> Result<(), FlagError> {
@@ -1326,18 +1358,14 @@ impl FlagStore {
             .collect()
     }
 
-    /// The conversations of the new engine with journal items not applied, or set
-    /// aside while an earlier release served them, which this one puts back.
+    /// The conversations of the new engine with journal items not applied.
     /// Only counts, the moment of the oldest and whether the conversation was
     /// born there (never moved): what each says stays in the store.
     pub fn waiting(&self) -> Result<Vec<Waiting>, FlagError> {
         let mut stmt = self.conn.prepare(
             "SELECT o.conversation, o.revision, COUNT(*), MIN(j.at),
                     (SELECT name FROM conversations c WHERE c.id = o.conversation)
-             FROM owners o JOIN (SELECT conversation, at FROM journal WHERE applied = 0
-                UNION ALL SELECT conversation, at FROM journal_aside a WHERE applied = 0 AND NOT EXISTS(
-                    SELECT 1 FROM journal k WHERE k.conversation = a.conversation AND k.dedup = a.dedup)
-             ) j ON j.conversation = o.conversation
+             FROM owners o JOIN journal j ON j.conversation = o.conversation AND j.applied = 0
              WHERE o.engine = 'new' GROUP BY o.conversation ORDER BY 4",
         )?;
         let rows = stmt
@@ -1784,10 +1812,19 @@ fn admit_in(
 ) -> Result<Admission, FlagError> {
     let owner = owner_in(tx, key)?;
     let handover = handover_of(tx, key)?.is_some();
+    // What was heard and what another gave are two things, also under one id.
+    let (heard, row) = (crate::heard::given(entry, payload), crate::heard::ROW);
+    let (id, same) = match heard {
+        Some(id) => (
+            id,
+            format!("json_extract(payload, '$.dedup') = ?2 AND {row}"),
+        ),
+        None => (dedup, format!("dedup = ?2 AND NOT {row}")),
+    };
     let existing: Option<(i64, Option<String>, bool)> = tx
         .query_row(
-            "SELECT seq, taken_by, applied FROM journal WHERE conversation = ?1 AND dedup = ?2",
-            params![key.as_str(), dedup],
+            &format!("SELECT seq, taken_by, applied FROM journal WHERE conversation = ?1 AND {same} ORDER BY seq LIMIT 1"),
+            params![key.as_str(), id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)),
         )
         .optional()?;
@@ -1828,7 +1865,7 @@ fn admit_in(
             |r| r.get(0),
         )
         .optional()?;
-    if let Some(seq) = told {
+    if let Some(seq) = told.filter(|_| heard.is_none()) {
         return Ok(Admission::Journaled {
             seq: u(seq),
             duplicate: true,
@@ -1850,6 +1887,14 @@ fn admit_in(
             id: admission,
         });
     }
+    let label;
+    let dedup = if heard.is_some() {
+        label = crate::heard::label(tx, key)?;
+        &label
+    } else {
+        crate::heard::cede(tx, key, dedup)?;
+        dedup
+    };
     tx.execute(
             "INSERT INTO journal(conversation, entry, kind, dedup, payload, at) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
             params![key.as_str(), entry.as_str(), kind.as_str(), dedup, payload.to_string(), i(now)],
@@ -2080,12 +2125,11 @@ impl FlagStore {
     }
 
     /// What came under an identity, in whatever conversation:
-    /// what waits or was applied, what waits for a later release, the commands, and
-    /// what its person was told that nobody takes. Each one that there is, the first first.
+    /// what waits or was applied, the commands, and what its person was told that nobody takes. Each one that there is, the first first.
     pub fn with_identity(&self, dedup: &str) -> Result<Vec<JournalEntry>, FlagError> {
         let of = |table: &str| format!("SELECT {ENTRY_COLUMNS} FROM {table} WHERE dedup = ?1");
         let mut all = Vec::new();
-        for table in ["journal", "journal_aside", "told", "commands"] {
+        for table in ["journal", "told", "commands"] {
             all.extend(entries(&self.conn, &of(table), &[&dedup])?);
         }
         all.sort_by_key(|e| e.seq);
@@ -2240,6 +2284,18 @@ impl FlagStore {
     /// result, or what another being asks, which are no commissions of theirs.
     pub fn held(&self, human: i64) -> Result<Vec<Held>, FlagError> {
         held_in(&self.conn, human)
+    }
+
+    /// What this person wrote to conversations of the new engine and no entry
+    /// took, the oldest first. An entry that runs takes what comes at once:
+    /// these have none, and wait for whoever opens them.
+    pub fn unopened(&self, human: i64) -> Result<Vec<Held>, FlagError> {
+        let mut out: Vec<_> = written_in(&self.conn, human, Engine::New)?
+            .0
+            .into_values()
+            .collect();
+        out.sort_by_key(|held| held.since);
+        Ok(out)
     }
 
     /// Does `work` if nothing waits for the conversation, and says `None` if

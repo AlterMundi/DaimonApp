@@ -10,8 +10,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, to_bytes};
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -24,17 +25,18 @@ use tokio_stream::wrappers::ReceiverStream;
 use crate::accept::{self, Asks, Who};
 use crate::give::{self, Not};
 use crate::grants::sha256;
+use crate::live::{self, Lives, Source};
 use crate::seen::Seen;
 use crate::stands::Stands;
-use crate::voice::Sound;
+use crate::voice::{Chosen, Sound};
 use crate::works::{Work, Works};
 use crate::{
-    Act, Answer, Ask, Authority, Config, Device, Door, Grants, Kept, Missed, Refusal, Tail, Topics,
-    Unknown,
+    Act, Answer, Ask, Authority, Config, Device, Door, Grants, Kept, Missed, Reads, Refusal, Tail,
+    Topics, Unknown,
 };
 use daimon_client::v1::{
     API, Archived, Binding, Instructions, Journaled, OriginalId, OriginalJournaled, OriginalPage,
-    OriginalSubmit, Reference, StreamPage, operation,
+    OriginalSubmit, Reference, StreamPage, UNDERSTANDS_HEADER, Voice, Voices, operation,
 };
 use daimon_engine_flag::{ConversationKey, FlagStore};
 
@@ -63,6 +65,8 @@ struct Shared {
     reading: Semaphore,
     asks: Asks,
     works: Works,
+    /// What is so now.
+    lives: Lives,
 }
 
 type Serves = Arc<Shared>;
@@ -131,6 +135,14 @@ async fn succeeded() {
 
 /// What answers, and who looks for news for as long as it does.
 pub(crate) fn app(config: Config) -> Result<(Router, tokio::task::JoinHandle<()>, Works), String> {
+    app_for(config, SERVES)
+}
+
+/// The same, for the apps that understand this much or more.
+fn app_for(
+    config: Config,
+    serves: u32,
+) -> Result<(Router, tokio::task::JoinHandle<()>, Works), String> {
     let person = (config.person.parse())
         .map_err(|_| format!("the person {} is not a number", config.person))?;
     let grants = config.devices.clone().ok_or("the devices are not said")?;
@@ -147,8 +159,20 @@ pub(crate) fn app(config: Config) -> Result<(Router, tokio::task::JoinHandle<()>
     let (tell, told) = watch::channel(tail.told());
     let (count, missed) = watch::channel(tail.counted());
     let follows = tokio::spawn(follow(config.clone(), (kept, tail), tell, count));
+    if let Some(reads) = &config.reads {
+        // one that cannot be read now is said to who asks for it
+        let _ = reads.noticed(config.state.as_deref(), crate::grants::now());
+    }
     let works = Works::default();
     let seen = config.state.as_deref().map(Seen::new);
+    let asks = Asks::new(config.state.as_deref());
+    let lives = Lives::new();
+    if let Some(folder) = &config.state
+        && let Err(e) = lives.serve(folder)
+    {
+        // without it the house hears as it always did
+        eprintln!("daimon-reception: no module can read what is so now: {e}");
+    }
     let shared = Arc::new(Shared {
         config,
         person,
@@ -159,11 +183,11 @@ pub(crate) fn app(config: Config) -> Result<(Router, tokio::task::JoinHandle<()>
         told,
         missed,
         reading: Semaphore::new(READS),
-        asks: Asks::default(),
+        asks,
         works: works.clone(),
+        lives,
     });
     let app = Router::new()
-        .route("/v1/health", get(health))
         .route("/api/gateway/v1", get(descriptor))
         .route("/api/gateway/v1/stream", get(events))
         .route("/api/gateway/v1/stream/{seq}/text", get(text))
@@ -172,14 +196,42 @@ pub(crate) fn app(config: Config) -> Result<(Router, tokio::task::JoinHandle<()>
         .route("/api/gateway/v1/topics/{topic}/archive", post(archives))
         .route("/api/gateway/v1/changes", get(changes))
         .route("/api/gateway/v1/originals", get(originals).post(submit))
-        .route("/api/gateway/v1/originals/{original}", get(receipt))
         .route("/api/gateway/v1/files", post(upload))
         .route("/api/gateway/v1/voice", post(recording))
         .route("/api/gateway/v1/speech", post(speech))
+        .route("/api/gateway/v1/speech/voices", get(voices))
+        .route("/api/gateway/v1/speech/voices/sample", post(voice_sample))
+        .route("/api/gateway/v1/speech/voice", post(voice_choose))
+        .route("/api/gateway/v1/live", post(live))
         .route("/api/gateway/v1/alerts", get(alerts))
+        .route_layer(middleware::from_fn(move |asks: Request, next: Next| {
+            let enough = understands(asks.headers()).is_some_and(|it| it >= serves);
+            async move {
+                if enough {
+                    next.run(asks).await
+                } else {
+                    No::Older.into_response()
+                }
+            }
+        }))
+        // An older one still knows where stands what it gave here: it goes back to
+        // the web only with nothing in doubt.
+        .route("/api/gateway/v1/originals/{original}", get(receipt))
+        .route("/v1/health", get(health))
         .merge(pages())
         .with_state(shared);
     Ok((app, follows, works))
+}
+
+/// The apps that this door serves: those that understand this much of the contract
+/// or more (`v1::UNDERSTANDS`). It goes up in the same change that an older app
+/// would not understand. One that was published stays for ever in some phone: it is
+/// told no before anything is done, and goes on by the web.
+const SERVES: u32 = 1;
+
+/// What the app says that it understands. None: it says nothing, or nothing known.
+fn understands(headers: &HeaderMap) -> Option<u32> {
+    headers.get(UNDERSTANDS_HEADER)?.to_str().ok()?.parse().ok()
 }
 
 /// How it goes, for who takes care of it: no word of anybody.
@@ -264,6 +316,8 @@ enum No {
     Told(StatusCode, &'static str),
     /// What the person wrote was not given, and why.
     Given(String),
+    /// This door does not serve an app that understands so little. Nothing was done.
+    Older,
 }
 
 impl IntoResponse for No {
@@ -275,6 +329,12 @@ impl IntoResponse for No {
                 let all = json!({"detail": detail, "code": "not_submitted", "reason": why,
                     "submission_attempted": false});
                 (StatusCode::CONFLICT, Json(all)).into_response()
+            }
+            Self::Older => {
+                let why = "This door serves newer apps";
+                let all = json!({"detail": why, "code": "not_submitted", "reason": why,
+                    "submission_attempted": false});
+                (StatusCode::UPGRADE_REQUIRED, Json(all)).into_response()
             }
         }
     }
@@ -420,6 +480,25 @@ fn operations(config: &Config, authority: &Authority) -> BTreeMap<&'static str, 
     let alerts =
         (config.alerts.iter()).map(|_| (operation::ALERT_LIST, "GET", "/api/gateway/v1/alerts"));
     let voice = voice.into_iter().filter(|(does, ..)| *does);
+    // with only one there is nothing to choose
+    let many = (config.reads.as_ref()).filter(|r| r.voices.len() > 1 && config.state.is_some());
+    let chooses = [
+        (
+            operation::VOICE_LIST,
+            "GET",
+            "/api/gateway/v1/speech/voices",
+        ),
+        (
+            operation::VOICE_SAMPLE,
+            "POST",
+            "/api/gateway/v1/speech/voices/sample",
+        ),
+        (
+            operation::VOICE_CHOOSE,
+            "POST",
+            "/api/gateway/v1/speech/voice",
+        ),
+    ];
     let writes = [
         (operation::ORIGINAL_LIST, "GET", "/api/gateway/v1/originals"),
         (
@@ -433,6 +512,7 @@ fn operations(config: &Config, authority: &Authority) -> BTreeMap<&'static str, 
             "/api/gateway/v1/originals/{original}",
         ),
         (operation::FILE_UPLOAD, "POST", "/api/gateway/v1/files"),
+        (operation::LIVE_WRITE, "POST", "/api/gateway/v1/live"),
         (
             operation::TOPIC_ARCHIVE,
             "POST",
@@ -452,6 +532,7 @@ fn operations(config: &Config, authority: &Authority) -> BTreeMap<&'static str, 
     let read = read.map(|(name, path)| (name, "GET", path)).into_iter();
     read.chain(writes.into_iter().filter(|_| gives))
         .chain(alerts)
+        .chain(chooses.into_iter().filter(|_| many.is_some()))
         .chain(voice.map(|(_, name, path)| (name, "POST", path)))
         .filter(|(name, ..)| authority.may(Act::of(name)))
         .map(|(name, method, path)| (name, json!({"method": method, "path": path})))
@@ -705,6 +786,12 @@ async fn given(
             give::hold(&store, &of.audio)?;
         }
         give::give(&message)?;
+        let recorded = match (recorded, &config.sounds) {
+            (None, Some(_)) => {
+                give::said_beside(&store, &said).map(|(mime, audio)| Recorded { mime, audio })
+            }
+            (recorded, _) => recorded,
+        };
         // It is there already: the app is not told that it is not for this.
         if let (Some(sounds), Some(of)) = (&config.sounds, recorded) {
             let source = json!({"id": said.id, "conversation": message.to()});
@@ -838,20 +925,15 @@ async fn speech(State(of): State<Serves>, headers: HeaderMap, body: Body) -> Res
         "Selected result changed or is unavailable; refresh the conversation",
     );
     allowed(&of, &headers, Act::Listen).await?;
-    let config = of.config.clone();
-    let reads = config.reads.ok_or(No::Told(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "Speech output is not configured",
-    ))?;
+    let reads = reader(&of)?;
     let body = to_bytes(body, 16 * 1024).await.map_err(|_| CHANGED)?;
     let asked: Aloud = serde_json::from_slice(&body).map_err(|_| CHANGED)?;
     let seq = asked.source.strip_prefix("stream:");
     let seq: i64 = seq.and_then(|s| s.parse().ok()).ok_or(CHANGED)?;
-    let voice = reads.named(asked.speech_provider.as_deref());
-    let voice = voice.ok_or(No::Told(
-        StatusCode::CONFLICT,
-        "This voice is not available here",
-    ))?;
+    // one that cannot be read now does not leave them without a voice
+    let chosen = chosen(&of).await.unwrap_or_default();
+    let voice = reads.named(asked.speech_provider.as_deref(), chosen.as_ref());
+    let voice = voice.ok_or(NO_VOICE)?;
     let text = read(&of, &headers, Act::Listen, move |door| {
         Ok(match door.aloud(seq) {
             Err(Refusal::Unavailable(why)) => return Err(Refusal::Unavailable(why)),
@@ -863,22 +945,7 @@ async fn speech(State(of): State<Serves>, headers: HeaderMap, body: Body) -> Res
     if usize::try_from(asked.offset).map_or(true, |from| from >= text.chars().count()) {
         return Err(CHANGED);
     }
-    // It is made to its end also if the app goes away: it is asked for again
-    // when they come back, and who is at it now is not stopped halfway.
-    let (its, name, turns, who) = (reads.clone(), voice.to_owned(), of.clone(), headers.clone());
-    let sound = tokio::spawn(async move {
-        let turn = turns.reading.acquire().await;
-        // It waited for its turn: one that may not be heard any more costs nothing.
-        allowed(&turns, &who, Act::Listen).await?;
-        // One that did not begin is not begun by who ends.
-        let (Ok(_turn), Some(_work)) = (turn, turns.works.begin()) else {
-            return Ok(Err("the door ends".into()));
-        };
-        Ok::<_, No>(its.read(&name, &asked.source, &text, asked.offset).await)
-    });
-    let sound = sound.await.map_err(|_| LOST)??;
-    // The sound goes only to who can still ask for it.
-    allowed(&of, &headers, Act::Listen).await?;
+    let sound = makes(&of, &headers, voice, (asked.source, text, asked.offset)).await?;
     Ok(match sound {
         Ok(sound) => sounds(sound),
         Err(why) => {
@@ -895,6 +962,186 @@ async fn speech(State(of): State<Serves>, headers: HeaderMap, body: Body) -> Res
             (StatusCode::SERVICE_UNAVAILABLE, private(Json(all))).into_response()
         }
     })
+}
+
+const NO_VOICE: No = No::Told(StatusCode::CONFLICT, "This voice is not available here");
+
+/// Who reads here.
+fn reader(of: &Serves) -> Result<&Reads, No> {
+    (of.config.reads.as_ref()).ok_or(No::Told(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Speech output is not configured",
+    ))
+}
+
+/// A part of a text, read: what it is of, all of it, and from where.
+async fn makes(
+    of: &Serves,
+    headers: &HeaderMap,
+    voice: &str,
+    (what, text, offset): (String, String, u64),
+) -> Result<Result<Sound, String>, No> {
+    // It is made to its end also if the app goes away: it is asked for again
+    // when they come back, and who is at it now is not stopped halfway.
+    let (its, name) = (reader(of)?.clone(), voice.to_owned());
+    let (turns, who) = (of.clone(), headers.clone());
+    let sound = tokio::spawn(async move {
+        let turn = turns.reading.acquire().await;
+        // It waited for its turn: one that may not be heard any more costs nothing.
+        allowed(&turns, &who, Act::Listen).await?;
+        // One that did not begin is not begun by who ends.
+        let (Ok(_turn), Some(_work)) = (turn, turns.works.begin()) else {
+            return Ok(Err("the door ends".into()));
+        };
+        Ok::<_, No>(its.read(&name, &what, &text, offset).await)
+    });
+    let sound = sound.await.map_err(|_| LOST)??;
+    // The sound goes only to who can still ask for it.
+    allowed(of, headers, Act::Listen).await?;
+    Ok(sound)
+}
+
+/// How long the words of a recording are waited for, and how often they are looked for. It is
+/// less than what the end of one lasts ([`daimon_client::live::ENDED_MS`]): who waits is
+/// told that there are none.
+const WORDS: (Duration, Duration) = (Duration::from_secs(55), Duration::from_secs(1));
+
+/// An app says what is so now.
+async fn live(State(of): State<Serves>, headers: HeaderMap, body: Body) -> Result<Response, No> {
+    const WRONG: No = No::Told(StatusCode::BAD_REQUEST, "This cannot be said");
+    let device = allowed(&of, &headers, Act::Write).await?;
+    let body = to_bytes(body, 4096).await.map_err(|_| WRONG)?;
+    let what: daimon_client::live::Write = serde_json::from_slice(&body).map_err(|_| WRONG)?;
+    let (id, boot) = (what.id.clone(), what.boot.clone());
+    // not the name of its grant, which is only of this door
+    let source = sha256(&device.id)[..16].to_owned();
+    let who = Source {
+        id: &source,
+        device: &device.kind,
+    };
+    let went = of
+        .lives
+        .say(who, what, live::now())
+        .map_err(|no| match no {
+            live::Not::Wrong => WRONG,
+            live::Not::Old => No::Told(StatusCode::CONFLICT, "Something newer was said"),
+            live::Not::Much => No::Told(StatusCode::TOO_MANY_REQUESTS, "It is said too often"),
+        })?;
+    if let Some(original) = went {
+        tokio::spawn(words_of(of, (source, id, boot), original));
+    }
+    Ok(private(Json(json!({ "ok": true }))))
+}
+
+/// Looks for the words of a recording that an app gave, until they are written down or it is
+/// known that they are not.
+async fn words_of(of: Serves, (source, id, boot): (String, String, String), original: OriginalId) {
+    let began = Instant::now();
+    while began.elapsed() < WORDS.0 {
+        tokio::time::sleep(WORDS.1).await;
+        let (its, original) = (of.clone(), original.clone());
+        let words = tokio::task::spawn_blocking(move || {
+            let store = its.config.files.clone()?;
+            let mut door = Door::open(&its.config).ok()?;
+            match door.stands(&its.config, &store, &original).ok()? {
+                Stands::Here(here) => here.words().map(str::to_owned),
+                _ => None,
+            }
+        });
+        if let Ok(Some(words)) = words.await {
+            return of.lives.has_words(&source, &id, &boot, words, live::now());
+        }
+    }
+    let none = String::new();
+    of.lives.has_words(&source, &id, &boot, none, live::now());
+}
+
+/// The voice that the person chose, if they did.
+async fn chosen(of: &Serves) -> Result<Option<Chosen>, No> {
+    let (reads, state) = (reader(of)?.clone(), of.config.state.clone());
+    let kept = tokio::task::spawn_blocking(move || {
+        let now = crate::grants::now();
+        reads.noticed(state.as_deref(), now)
+    });
+    let kept = kept.await;
+    Ok(kept.map_err(|_| LOST)??)
+}
+
+/// The voices that there are, and which one reads.
+async fn voices(State(of): State<Serves>, headers: HeaderMap) -> Result<Response, No> {
+    allowed(&of, &headers, Act::See).await?;
+    told_voices(&of, chosen(&of).await?.as_ref())
+}
+
+fn told_voices(of: &Serves, chosen: Option<&Chosen>) -> Result<Response, No> {
+    let reads = reader(of)?;
+    let voice = reads.reads(chosen);
+    let all = reads.all().map(|(name, label)| Voice {
+        name: name.to_owned(),
+        label: label.to_owned(),
+    });
+    Ok(private(Json(Voices {
+        schema: "daimon.gateway-voices/v1".into(),
+        voices: all.collect(),
+        voice: voice.to_owned(),
+        chosen_at: (chosen.filter(|c| c.voice == voice && c.by_them())).map(|c| c.at),
+    })))
+}
+
+/// One of the voices, by its name.
+#[derive(Deserialize)]
+struct ByName {
+    voice: String,
+}
+
+async fn which(of: &Serves, body: Body) -> Result<String, No> {
+    let body = to_bytes(body, 1024).await.map_err(|_| NO_VOICE)?;
+    let ByName { voice } = serde_json::from_slice(&body).map_err(|_| NO_VOICE)?;
+    (reader(of)?.named(Some(&voice), None).map(str::to_owned)).ok_or(NO_VOICE)
+}
+
+/// How one sounds. Who reads keeps what it did, by how the voice is made and what
+/// it says: it is made once, and again only when one of these changes.
+async fn voice_sample(
+    State(of): State<Serves>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Response, No> {
+    allowed(&of, &headers, Act::Listen).await?;
+    let voice = which(&of, body).await?;
+    let text = reader(&of)?.sample.clone();
+    let sound = makes(&of, &headers, &voice, ("voice:sample".into(), text, 0)).await?;
+    sound.map(sounds).map_err(|why| {
+        eprintln!(
+            "daimon-reception: {voice} has no sample: {}",
+            why.escape_debug()
+        );
+        No::Told(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "This voice cannot be heard now",
+        )
+    })
+}
+
+/// The person chooses which one reads, on each device that they have.
+async fn voice_choose(
+    State(of): State<Serves>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Response, No> {
+    let device = allowed(&of, &headers, Act::Listen).await?;
+    let voice = which(&of, body).await?;
+    let state = of.config.state.clone().ok_or(NO_VOICE)?;
+    let _work = work(&of)?;
+    let one = Chosen {
+        voice,
+        by: device.label,
+        at: crate::grants::now(),
+    };
+    let reads = reader(&of)?.clone();
+    let kept = tokio::task::spawn_blocking(move || one.keep(&reads, &state).map(|()| one)).await;
+    let one = kept.map_err(|_| LOST)??;
+    told_voices(&of, Some(&one))
 }
 
 fn sounds(sound: Sound) -> Response {
@@ -931,7 +1178,7 @@ async fn receipt(
         Ok(match stands {
             Stands::Here(here) => Ok(here.receipt(&config, id)),
             Stands::Foreign => Err("original_foreign"),
-            Stands::NotKnown => Err("original_not_known"),
+            Stands::NotKnown => Err(daimon_client::v1::NOT_KNOWN),
         })
     });
     Ok(match stands.await? {
@@ -1192,7 +1439,8 @@ async fn waiting(
     Path(name): Path<String>,
 ) -> Result<Response, No> {
     person(&of, &headers).await?;
-    Ok(private(Json(of.asks.waiting(&name)?)))
+    let said = kept(&of, move |of| of.asks.waiting(&of.grants, of.person, &name));
+    Ok(private(Json(said.await?)))
 }
 
 #[derive(Deserialize)]
@@ -1224,7 +1472,7 @@ async fn removes(
     if !accept::is_name(&name) {
         return Err(accept::Not::Nobody("No such device").into());
     }
-    kept(&of, move |of| Ok(of.grants.remove(of.person, &name)?)).await?;
+    kept(&of, move |of| of.asks.remove(&of.grants, of.person, &name)).await?;
     Ok(private(Json(json!({}))))
 }
 

@@ -47,6 +47,8 @@ pub(crate) struct Place {
     pub thread: Option<i64>,
     /// Its title, where the store has none.
     pub name: String,
+    /// The folder of its entry, where it says whether it is the general one.
+    pub dir: PathBuf,
     /// Where its entry says how it is.
     pub status: String,
 }
@@ -253,9 +255,24 @@ impl Follower {
         if let Some((session, native, title)) = found {
             it.topic = Some(topic(session, of.chat, of.thread, native.as_deref()));
             it.session = Some(session);
-            it.name = title.filter(|t| !t.is_empty()).unwrap_or(it.name);
+            // The general one is where the person talks to the being: what its entry
+            // is called is the name of the being, and a title that was taken from
+            // what was said first is not.
+            if !crate::submit::is_general(&of.dir) || self.named(table)? {
+                it.name = title.filter(|t| !t.is_empty()).unwrap_or(it.name);
+            }
         }
         Ok(it)
+    }
+
+    /// Whether the person gave this conversation its name. Only the store of the
+    /// Gateway says it, and it is read only here.
+    fn named(&self, table: &Connection) -> rusqlite::Result<bool> {
+        let of = &self.place;
+        let sql = "SELECT EXISTS(SELECT 1 FROM bot_state b JOIN sessions s
+                   ON b.key='session_title_owner:'||s.chat_id||':'||s.thread_id
+                   WHERE s.chat_id=?1 AND s.thread_id IS ?2 AND s.session_title<>'')";
+        (table.prepare_cached(sql)?).query_row(params![of.chat, of.thread], |r| r.get(0))
     }
 
     fn page(&self, table: &Connection) -> rusqlite::Result<(Vec<Line>, Read, bool)> {

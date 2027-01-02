@@ -43,9 +43,10 @@ fn the_item_of_the_journal_is_said_and_begins_no_turn() {
     let mut store = FlagStore::memory().unwrap();
     let key = ConversationKey::new(TOPIC);
     store.assign(&key, Engine::New, 1).unwrap();
-    store.put_back(&key, crate::rollback::STATE).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let releases = crate::releases::installed(dir.path(), &[("core-b", true)]);
     store
-        .journal_notice(&key, "disk", "The disk is full", 2)
+        .journal_notice(&key, "disk", "The disk is full", &releases, 2)
         .unwrap();
     let all = store.claim_conversation(Engine::New, &key, 3, 9).unwrap();
     let Item::Notice { dedup, text } = ingress::item(&config(), &all[0]) else {

@@ -19,10 +19,8 @@
 //! was told: it tells it when it comes back.
 //!
 //! An earlier release does not know what this is, and would begin a turn with it.
-//! One that is written while such a release serves, or waits when one is opened,
-//! is kept where that one does not look ([`crate::aside`]). It is written all the
-//! same: who wrote it may take it back, and if nobody does, the next entry that
-//! knows it tells it.
+//! So none is written while one that may come to have it does not
+//! ([`crate::installed`]), and who would write it tells it in another way.
 
 use std::path::Path;
 
@@ -31,7 +29,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::store::{FlagStore, i, journal_in};
-use crate::{ConversationKey, EntryPoint, FlagError, IngressKind, aside, heard};
+use crate::{ConversationKey, EntryPoint, FlagError, IngressKind, heard, installed};
 
 /// What the item says that it is.
 pub const KIND: &str = "notice";
@@ -60,12 +58,14 @@ impl FlagStore {
     /// Writes one, once for its DEDUP. Where it stands then.
     ///
     /// # Errors
-    /// It says nothing or too much, another one has its DEDUP, or the store.
+    /// It says nothing or too much, another one has its DEDUP, a release that may
+    /// come to have it does not know what it is ([`FlagError::NotYet`]), or the store.
     pub fn journal_notice(
         &mut self,
         key: &ConversationKey,
         dedup: &str,
         text: &str,
+        releases: &Path,
         now: u64,
     ) -> Result<Stands, String> {
         if dedup.trim().is_empty() || text.trim().is_empty() || text.chars().count() > TEXT {
@@ -75,14 +75,17 @@ impl FlagStore {
         }
         let said = json!({"module": "alerts", "kind": KIND, "dedup": dedup, "text": text});
         let wrong = |e: FlagError| e.to_string();
+        // Until this is written no other release comes to serve. Of one that is
+        // there already it is not asked.
+        let _held = match there(&self.conn, key, dedup).map_err(wrong)? {
+            (_, Some(_)) => None,
+            _ => Some(installed::all_know(&installed::NOTICE, self, releases).map_err(wrong)?),
+        };
         let tx = self.tx().map_err(wrong)?;
         let (by, kind) = (EntryPoint::Alert, IngressKind::Return);
         let mut is = there(&tx, key, dedup).map_err(wrong)?;
         if is.1.is_none() {
             journal_in(&tx, key, by, kind, dedup, &said, now).map_err(wrong)?;
-            if !aside::knows(&tx, key, KIND).map_err(wrong)? {
-                aside::apart(&tx, key, dedup).map_err(wrong)?;
-            }
             is = there(&tx, key, dedup).map_err(wrong)?;
         }
         let (stands, there) = is;
@@ -112,15 +115,15 @@ impl FlagStore {
         let tx = self.tx()?;
         let (mut stands, _) = there(&tx, key, dedup)?;
         if stands == Stands::Written {
-            // It is in one of them.
-            for table in ["journal", "journal_aside"] {
-                let those = format!("FROM {table} WHERE conversation = ?1 AND dedup = ?2");
-                tx.execute(
-                    &format!("INSERT INTO told SELECT seq, conversation, entry, kind, dedup, payload, at, ?3, ?4 {those}"),
-                    params![key.as_str(), dedup, WITHDRAWN, i(now)],
-                )?;
-                tx.execute(&format!("DELETE {those}"), params![key.as_str(), dedup])?;
-            }
+            tx.execute(
+                "INSERT INTO told SELECT seq, conversation, entry, kind, dedup, payload, at, ?3, ?4
+                 FROM journal WHERE conversation = ?1 AND dedup = ?2",
+                params![key.as_str(), dedup, WITHDRAWN, i(now)],
+            )?;
+            tx.execute(
+                "DELETE FROM journal WHERE conversation = ?1 AND dedup = ?2",
+                params![key.as_str(), dedup],
+            )?;
             stands = Stands::Withdrawn;
         }
         tx.commit()?;
@@ -136,8 +139,6 @@ fn there(
     dedup: &str,
 ) -> Result<(Stands, Option<Value>), FlagError> {
     let sql = "SELECT payload, CASE WHEN taken_by IS NULL THEN 0 ELSE 1 END FROM journal
-          WHERE conversation = ?1 AND dedup = ?2
-        UNION ALL SELECT payload, CASE WHEN taken_by IS NULL THEN 0 ELSE 1 END FROM journal_aside
           WHERE conversation = ?1 AND dedup = ?2
         UNION ALL SELECT payload, 2 FROM told WHERE conversation = ?1 AND dedup = ?2";
     let found = conn.query_row(sql, params![key.as_str(), dedup], |r| {

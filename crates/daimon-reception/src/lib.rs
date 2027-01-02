@@ -13,8 +13,10 @@
 
 mod accept;
 mod cores;
+mod files;
 mod give;
 mod grants;
+mod live;
 mod permits;
 mod program;
 mod seen;
@@ -39,15 +41,17 @@ use daimon_stream::{Conversation, Line, Page, Reader};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-pub use accept::Accepts;
+pub use accept::{Accepts, Operator};
+use accept::{Asks, Chosen};
 use cores::{Cores, Lacks};
+pub use files::{Files, files};
 pub use grants::{Device, Grants, Unknown};
 pub use permits::{Act, Authority, Gives, Permits};
 pub use sounds::Sounds;
 use stands::{Stands, stands};
 pub use tail::{Kept, Missed, Tail};
 pub use topics::{Row, Topics, list};
-pub use voice::Reads;
+pub use voice::{Reads, Voice};
 
 /// The identity of the documents of the stream.
 const STREAM: &str = "daimon.gateway-stream/v1";
@@ -98,11 +102,50 @@ pub struct Config {
 /// The devices that have access now, and by where each one goes: `door`, or still
 /// the `web`. With their names and no credential.
 pub fn devices(config: &Config) -> Result<Vec<serde_json::Value>, String> {
+    let (person, grants, state) = kept(config)?;
+    seen::devices(grants, person, state).map_err(|e| format!("{e:?}"))
+}
+
+/// The voice that reads aloud here, and who chose it and when, if somebody did.
+pub fn voice(config: &Config) -> Result<serde_json::Value, String> {
+    let reads = config.reads.as_ref().ok_or("nobody reads aloud here")?;
+    let chosen = (reads.chosen(config.state.as_deref())).map_err(|e| format!("{e:?}"))?;
+    let now = reads.reads(chosen.as_ref());
+    let chosen = (chosen.as_ref()).filter(|c| c.voice == now && c.by_them());
+    Ok(serde_json::json!({"voice": now, "chosen": chosen}))
+}
+
+/// The apps that wait to be a device of the person: the code that each one shows,
+/// what it says that it is, and when it asked.
+pub fn asks(config: &Config) -> Result<Vec<serde_json::Value>, String> {
+    let (person, grants, state) = kept(config)?;
+    (Asks::new(Some(state)).all(grants, person)).map_err(|e| format!("{e:?}"))
+}
+
+/// Accepts one of them for the person, in the name of the operator: the one with
+/// this code, or the only one. What it says is `accepted` with which one it was,
+/// `choose` with those that wait, or `nobody`.
+pub fn approve(
+    config: &Config,
+    code: Option<&str>,
+    by: &Operator<'_>,
+) -> Result<serde_json::Value, String> {
+    let (person, grants, state) = kept(config)?;
+    let done = Asks::new(Some(state)).approve(grants, person, code, by);
+    Ok(match done.map_err(|e| format!("{e:?}"))? {
+        Chosen::Accepted(one) => serde_json::json!({"state": "accepted", "device": one}),
+        Chosen::Choose(all) => serde_json::json!({"state": "choose", "waiting": all}),
+        Chosen::Nobody => serde_json::json!({"state": "nobody"}),
+    })
+}
+
+/// Whose devices they are, where they are kept, and the folder of the door.
+fn kept(config: &Config) -> Result<(i64, &grants::Grants, &std::path::Path), String> {
     let person = (config.person.parse())
         .map_err(|_| format!("the person {} is not a number", config.person))?;
     let grants = config.devices.as_ref().ok_or("the devices are not said")?;
     let state = config.state.as_ref().ok_or("its own folder is not said")?;
-    seen::devices(grants, person, state).map_err(|e| format!("{e:?}"))
+    Ok((person, grants, state))
 }
 
 /// What an app asks.
@@ -269,16 +312,14 @@ impl Door {
 
     /// Opens the index. What it points to is opened when it is asked for.
     pub fn open(config: &Config) -> Result<Self, Refusal> {
-        let mut door = Self::at(&config.index, &config.person)?;
-        door.store.clone_from(&config.files);
-        Ok(door)
+        Self::at(&config.index, &config.person, config.files.clone())
     }
 
-    fn at(index: &Path, person: &str) -> Result<Self, Refusal> {
+    fn at(index: &Path, person: &str, store: Option<PathBuf>) -> Result<Self, Refusal> {
         Ok(Self {
             index: Reader::open(index, person)?,
-            cores: Cores::of(person),
-            store: None,
+            cores: Cores::of(person, store.clone()),
+            store,
         })
     }
 
@@ -372,6 +413,13 @@ impl Door {
         let doc = serde_json::from_str::<Option<Map<String, Value>>>(&row.links);
         let mut doc = doc.ok().flatten();
         if let Some(doc) = &mut doc {
+            if row.kind == "original"
+                && doc.get("role").is_some_and(|role| role == "human")
+                && let Some(another) = self.another(row, known)?
+            {
+                doc.insert("role".into(), "peer".into());
+                doc.insert("author".into(), another.into());
+            }
             // How its text is cut is of the row that it was made from.
             doc.remove("cut");
             doc.remove("chars");
@@ -397,6 +445,18 @@ impl Door {
             text,
             doc,
         })
+    }
+
+    /// Who wrote a row that says that the person did, if its document says another.
+    /// One with no words has no document, and is as it was written.
+    fn another(&mut self, row: &Line, known: &Known) -> Result<Option<String>, Refusal> {
+        let Some(at) = &row.words else {
+            return Ok(None);
+        };
+        match known.get(&at.core) {
+            Some(of) => Ok(self.cores.another(of, at)?),
+            None => Ok(Some("author unknown".into())),
+        }
     }
 
     /// The words of a row; none where it has none.
@@ -472,6 +532,10 @@ fn standing(named: &[String]) -> Result<StreamInstructions, Refusal> {
         instructions: Instructions::default(),
     })
 }
+
+#[cfg(test)]
+#[path = "../../daimon-engine-flag/tests/releases/mod.rs"]
+mod releases;
 
 #[cfg(test)]
 #[path = "../tests/unit/door.rs"]

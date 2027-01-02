@@ -28,10 +28,12 @@ use daimon_core::contract::BaseContext;
 use crate::Args;
 
 /// Every standing text an adapter is given is at most this long: the owner's
-/// identity, the orientation, the doctrine and a role's duties (16 KiB each,
-/// the entry's limit), the project checkpoint (8 KiB), the body block and the
-/// rules (8 KiB for both).
-pub const MAX_STANDING_BYTES: usize = 80 * 1024;
+/// identity, the being's own text, the orientation, the doctrine and a role's
+/// duties (the entry keeps the own text within 96 KiB with the others), the
+/// project checkpoint (8 KiB), the body block and the rules (8 KiB for both).
+/// With a harness's appendix it stays under the 128 KiB Linux takes in one
+/// argument.
+pub const MAX_STANDING_BYTES: usize = 112 * 1024;
 
 /// The longest any one fact of the body block may be.
 const MAX_FACT: usize = 512;
@@ -257,6 +259,12 @@ pub fn block(base: &BaseContext, facts: &Facts<'_>) -> String {
             fact(label)
         ));
     }
+    if let Some(voice) = &base.voice {
+        lines.push(format!(
+            "- The voice in which your answers are read aloud to your person is {}.",
+            voice.told()
+        ));
+    }
     lines.push(format!("- Engine: {}.", fact(&base.engine)));
     let harness = if facts.harness == facts.profile {
         fact(facts.harness)
@@ -392,6 +400,8 @@ fn keep_label(
 pub struct Composer {
     /// The identity, orientation, doctrine and duties, before the block.
     pub identity: String,
+    /// Where the being's own text is in it, as the entry says.
+    pub own: Option<(usize, usize)>,
     /// The owner's base context, its labels as the entry gave them.
     pub base: Option<BaseContext>,
     /// The harness's name.
@@ -615,6 +625,7 @@ macro_rules! appendix {
 /// `scripts/harness_identity_appendix.py`).
 pub const APPENDICES: &[Appendix] = &[
     appendix!("claude", "claude-code-2.1.331", [2, 1, 331], None),
+    appendix!("claude", "claude-code-2.1.354", [2, 1, 354], None),
     appendix!(
         "codex",
         "codex-0.167.0-gpt-6.1-sol",
@@ -637,6 +648,20 @@ pub const APPENDICES: &[Appendix] = &[
         "codex",
         "codex-0.177.4-gpt-6.3-astra",
         [0, 177, 4],
+        Some("gpt-6.3-astra")
+    ),
+    // 0.180.0 has the same base prompts as 0.177.4, byte for byte (`same_in`
+    // of their sources), so the same files are its own.
+    appendix!(
+        "codex",
+        "codex-0.177.4-gpt-6.2-sol",
+        [0, 180, 0],
+        Some("gpt-6.2-sol")
+    ),
+    appendix!(
+        "codex",
+        "codex-0.177.4-gpt-6.3-astra",
+        [0, 180, 0],
         Some("gpt-6.3-astra")
     ),
 ];
@@ -780,6 +805,9 @@ pub struct Receipt<'a> {
     pub outcome: Result<(), String>,
 }
 
+/// The latest receipt, for the entry to show (`/status`, `/v1/health`).
+pub(crate) const PLACED: &str = "identity-placement.json";
+
 /// The longest the receipts grow before the older ones are kept aside once.
 const RECEIPTS_MAX: u64 = 1024 * 1024;
 
@@ -821,6 +849,7 @@ pub fn receipt(args: &Args, r: &Receipt<'_>) {
     if args.state_dir.as_os_str().is_empty() {
         return;
     }
+    crate::servers::write_report(args, PLACED, &line);
     let path = args.state_dir.join("identity-placement.jsonl");
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > RECEIPTS_MAX) {
         let _ = std::fs::rename(&path, args.state_dir.join("identity-placement.jsonl.1"));
@@ -882,6 +911,15 @@ impl crate::driver::Kit {
     #[must_use]
     pub fn standing_for(&mut self, offer: &crate::servers::Offer) -> Option<String> {
         self.composer.as_mut().map(|c| c.standing(offer))
+    }
+
+    /// The being's own text as the standing text has it, and where: the
+    /// section the entry names, never one that is looked for.
+    #[must_use]
+    pub fn own_text(&self) -> Option<(&str, std::ops::Range<usize>)> {
+        let c = self.composer.as_ref()?;
+        let (from, to) = c.own?;
+        Some((c.identity.trim_end().get(from..to)?, from..to))
     }
 
     /// The base context as the harness's latest start serves it: the label

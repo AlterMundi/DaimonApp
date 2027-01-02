@@ -205,7 +205,8 @@ import sys
 import threading
 import time
 
-from j_topic_open import COMMIT, REPO, cli, host, host_entry, posts, report, run_cases, validate, wait
+from j_topic_open import (COMMIT, REPO, again, cli, commissions, events_of, gateway, gateway_alerts, host, host_entry, notice, obligation, posts, ran, report, run_cases,
+                          sleeps, sql_read, sql_write, stands, told, turns, untaken, validate, wait)
 
 OLD = str(pathlib.Path(sys.argv[3]).resolve())
 OLD_SAYS = 'Served by the old engine.'
@@ -455,11 +456,6 @@ def v4():
                   'why': listed[f'{x.chat}:61'], 'why_general': 'moves.allow' in listed[f'{x.chat}:1'], 'answers': old(x, 60)}
         assert counts == {'stays': True, 'general': True, 'other': [], 'busy': [], 'owner': 'old', 'told': [], 'why': 'it is in moves.stay', 'why_general': True, 'answers': counts['answers']} and counts['answers'] <= 4, counts
         report('V4 at rest only, never an excluded one, and a Stop ends the move', counts)
-
-
-def sql_read(path, text):
-    with contextlib.closing(sqlite3.connect(path, timeout=10)) as db:
-        return db.execute(text).fetchall()
 
 
 def sql(x, text, *args):
@@ -849,39 +845,6 @@ def v14():
         report('V14 none moves while a voice is written down, and the Stop of the app ends a move', counts)
 
 
-def sleeps(x, off=True, more=''):
-    """The old engine is switched off: its Topics sleep. Or on again."""
-    lines = ['cross_engine = true\n', 'cross_engine = true\nold_engine_off = true\n']
-    x.j.stop()
-    text = x.j.config.read_text()
-    assert text.count(lines[not off]) == 1
-    x.j.config.write_text(text.replace(*lines[::1 if off else -1]) + more)
-    x.j.start()
-    x.j.wait_control_socket(x.j.socket)
-    with x.j.lock:
-        return len(x.j.rpc)
-
-
-def turns(x, since):
-    """The turns that the old engine started since."""
-    with x.j.lock:
-        return sum(r.get('method') in ('turn/start', 'turn/startBoundedIfIdle', 'turn/steer', 'review/start') for r in x.j.rpc[since:])
-
-
-def gateway(x, thread, words):
-    """What the old engine's Gateway said there."""
-    return [m['text'] for m, _ in list(x.j.messages) if m.get('message_thread_id') == thread and words in m.get('text', '')]
-
-
-def sql_write(path, text):
-    with contextlib.closing(sqlite3.connect(path, timeout=20)) as db, db:
-        return db.execute(text).rowcount
-
-
-def untaken(x, thread):
-    return [d for d, in sql_read(x.store, f"SELECT dedup FROM journal WHERE conversation='{x.chat}:{thread}' AND taken_by IS NULL")]
-
-
 def v15():
     with moving() as (x, h):
         topic(x, 60, 'Garden')
@@ -1040,25 +1003,6 @@ def v20():
                   'not_opened': [len(posts(x, t, 'I could not open')) for t in (60, 61, 62)], 'classes': [c.get('class') for c in cli(x.store, 'classes') if c.get('stopped')], 'old_turns': turns(x, since)}
         assert counts == {'order': [60, 61, 62], 'working': ['runs', []], 'told': [0, 1, 1], 'not_opened': [0, 0, 0], 'classes': [], 'old_turns': 0}, counts
         report('V20 with the old engine off, the next one opens while the last one works or waits for its quota, and is told that others go first', counts)
-
-
-def gateway_alerts(x):
-    """The Gateway's own alerts, as its service takes them: (its configuration, those of Topics that do not open, the file)."""
-    took, adapter = x.root / 'gateway-alerts.jsonl', x.root / 'gateway_alerts.py'
-    # The service's own check of what it is given: one that it refuses, retained before, does not hold the ones behind it.
-    adapter.write_text(f'import json, sys\nsys.path.append({str(REPO)!r})\nfrom alerts.contract import validate\np = json.loads(sys.stdin.read())\n'
-                       'try:\n    validate(p, "IncidentInput")\nexcept Exception:\n    open(sys.argv[1] + ".refused", "a").write(p["incident_id"] + "\\n")\n    sys.exit(1)\n'
-                       'open(sys.argv[1], "a").write(json.dumps(p) + "\\n")\n'
-                       'print(json.dumps({"schema": "daimon-alerts/v1", **{k: p[k] for k in ("producer_id", "incident_id", "revision")}, "accepted_at": 1, "idempotent": False}))\n')
-
-    def alerts():
-        out = [json.loads(line) for line in took.read_text().splitlines()] if took.exists() else []
-        for value in out:
-            validate(value, 'IncidentInput')
-        return [(v['revision'], v['processing_state']) for v in out if v['phase'] == 'topics_not_opened']
-    more = (f'\n[goal_recovery]\ninterval_seconds = 5\n[goal_recovery.alerts]\ncommand = {json.dumps([sys.executable, "-I", str(adapter), str(took)])}\n'
-            'human_id = 100\nproducer_id = "gateway-journey"\nreceiving_scope = "fictional-human"\nresource_ref = "fictional-topics"\n')
-    return more, alerts, took
 
 
 def v21():
@@ -1301,10 +1245,6 @@ def woken(x):
     return [json.loads(p) for p, in sql_read(x.store, "SELECT payload FROM journal WHERE dedup LIKE 'alert:topic_opening:%'")]
 
 
-def notice(h, thread, needle='what you had asked of yourself'):
-    return [t for t, in sql_read(h.state / f'daimon-t{thread}/core/core.sqlite', "SELECT json_extract(body, '$.text') FROM docs WHERE kind = 'original'") if needle in t]
-
-
 def v27():
     with moving() as (x, h):
         topic(x, 60, 'Garden')
@@ -1429,51 +1369,6 @@ def v30():
         counts = {**before, 'answers': len(posts(x, 60, 'the word is tamarind'))}
         assert counts == {'says': True, 'moves': False, 'move': None, 'said': [], 'answers': 1}, counts
         report('V30 a Topic whose door the Gateway would look for elsewhere does not move, and says which', counts)
-
-
-def commissions(x, h, *asked):
-    """#Rewrite commissions something to each (its name, the word of the commission), one after the other: what its core calls each one."""
-    does, out = h.home / 'does', []
-    for to, word in asked:
-        (h.home / f'does-{word}').write_text(f'[fixture:reply=the {word} is done,declare=complete]')
-        wait('#Rewrite is at rest', lambda: not any(t['state'] in ('preparing', 'running', 'recovering') for t in x.observe()['turns']), 60)
-        # In a file that goes once it is read: a result comes back with what the person wrote since, and that would commission again.
-        once = h.home / f'asks-{word}'
-        once.write_text(f'[fixture:consult={to},consulted_script={does}-{word}]')
-        x.say(f'See to the {word} [fixture:script={once}]')
-        try:
-            out.append(wait('it is commissioned', lambda: [c['id'] for c in x.observe()['consultations'] if f'See to the {word}' in c['question']], 60)[0])
-        except AssertionError:
-            print([i['text'][-600:] for r in x.native_records() for i in r['history'][-3:]], posts(x, 8)[-3:], file=sys.stderr)
-            raise
-        once.unlink()
-    wait('the Gateway has them', lambda: all(obligation(x, c) for c in out), 60)
-    return out
-
-
-def obligation(x, commission):
-    return sql_read(x.store, f"SELECT id, state FROM obligations WHERE json_extract(author, '$.consultation') = '{commission}'")
-
-
-def events_of(x, commission):
-    """All that was told of it, as it came: [(event, body)]."""
-    [(id, _)] = obligation(x, commission)
-    return [(e, json.loads(b)) for e, b in sql_read(x.store, f"SELECT event_id, body FROM obligation_events WHERE obligation = '{id}' ORDER BY emitted_at")]
-
-
-def told(x, commission):
-    """What whoever opens the Topics told of it: [(blocked, text)]."""
-    return [(b.get('report') == {'state': 'blocked'}, b['text']) for e, b in events_of(x, commission) if ':opener:' in e]
-
-
-def stands(x, commission):
-    """Its state; a commission that nobody reported on yet has none written, and is asked."""
-    return next((c.get('commission') or {'state': 'asked'})['state'] for c in x.observe()['consultations'] if c['id'] == commission)
-
-
-def ran(h, thread, word):
-    """How many times the Topic had it."""
-    return len(notice(h, thread, f'See to the {word}'))
 
 
 OPENED = 'This Topic was asleep; a commission of #Rewrite opened it.'
@@ -1923,12 +1818,6 @@ def opens(x, thread, name, text):
     """A person opens a Topic and writes in it."""
     x.j.admit(None, topic=thread, message_fields={'forum_topic_created': {'name': name, 'icon_color': 7322096}})
     x.j.admit(text, topic=thread)
-
-
-def again(x):
-    x.j.stop()
-    x.j.start()
-    x.j.wait_control_socket(x.j.socket)
 
 
 def v44():

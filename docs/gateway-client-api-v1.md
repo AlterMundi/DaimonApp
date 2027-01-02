@@ -59,6 +59,10 @@ takes effect at once.
 | `file.upload` | `POST /api/gateway/v1/files` | one file that an original will name (`/api/interaction/files`) |
 | `voice.submit` | `POST /api/gateway/v1/voice` | a recording as an original, with the voice service in use (`/api/interaction/voice/...`) |
 | `speech.read` | `POST /api/gateway/v1/speech` | a part of an answer read aloud (`/api/interaction/audio`) |
+| `voice.list` | `GET /api/gateway/v1/speech/voices` | the voices that can read, and which one does, only in `daimon-reception` |
+| `voice.sample` | `POST /api/gateway/v1/speech/voices/sample` | how one sounds: `{"voice": name}`, only there |
+| `live.write` | `POST /api/gateway/v1/live` | what is so now, for some seconds: that the microphone of the app is open (`crates/daimon-client/src/live.rs`), only there |
+| `voice.choose` | `POST /api/gateway/v1/speech/voice` | the person chooses which one reads from then on, on each of their devices: `{"voice": name}`, only there |
 | `request.list`, `request.read`, `request.receipt` | `GET /api/gateway/v1/requests[/{request}[/receipt]]` | what conversations ask of the person (`/api/interaction/requests`) |
 | `request.decide` | `POST /api/gateway/v1/requests/{request}` | their decision |
 | `alert.list` | `GET /api/gateway/v1/alerts?language=TAG` | what is wrong now that [concerns the person](#what-is-wrong) |
@@ -78,6 +82,12 @@ With `daimon-reception` the recording itself is the original. It is answered as 
 conversation has it in its journal, in the order in which it came, and that conversation
 writes it down as it does a voice message of Telegram: what comes later waits for it. If it
 cannot be written down the conversation gets the recording as a file, and the app shows that.
+A recording that goes with words or other files is one of the `files` of `original.submit`,
+with `"spoken": true`: it is one message, what was written first and then what was said, after
+a line that says that it is a transcript, and the other files. If it cannot be written down
+it is a file as the others, and the person is told. A door or a conversation of an earlier
+release does not look at that field and gives the sound as a file; `dashboard` refuses a
+field that it does not know, so an app does not send it there.
 With `sounds` (`folder`, `days`, `most` bytes) in its configuration the recording is
 then kept for that time, for who wants to choose one later: see
 `crates/daimon-reception/src/sounds.rs`.
@@ -410,6 +420,19 @@ readers are not switched yet.
   status, since nothing waits for it there). `doc.message_id` is the id under
   which the presentation has the same message (`matrix-inbox:MESSAGE` or
   `matrix:MESSAGE`): a client that reads both shows it once.
+  The door of the apps (`daimon-reception`) gives role `human` only where the
+  document of the row is of the paired person: where it is of another, or there
+  is none, the role is `peer` and `author` says whose it is or `author unknown`.
+  What was brought of before, once, from the old Gateway has `recorded`, always, whatever its
+  `kind`: it says that the event is of that record, and nobody is said to have written it. Its
+  `role` is always `peer` and its `author` always `author unknown`, and `recorded` has what the
+  old record said, as data and never as the author: `{"role": "human" | "peer" | "authored",
+  "name": "..."}`, each only where the record had it, so `{}` where it said nothing (no `reply` and no
+  `status` of it says anything). `authored` is what came from a session or a part of the Gateway.
+  The `kind` and the links beside it are those that it had. A client that does not know the field shows an
+  author that is not known; one that does can say "by the earlier record: the person", and never
+  shows such a `reply` as the daimon's by its `kind` alone. An event without `recorded` is as an entry
+  wrote it.
   Who wrote over Matrix has `name` too, when the owner's labels registry names
   that being.
   What a microphone heard that calls the daimon is an `original` of
@@ -577,7 +600,7 @@ topic it goes to), and what was said by voice also in the status that brings its
 words, so that a client that shows them where they came opens the file there; one from before this release does not. The bytes are kept beside the store of the engine flag for 30 days
 and up to 5 GB for each host, the oldest going first, never one that a delivery
 still owes nor one staged in the last hour (the 5 GB are what each hourly sweep
-goes back to, not a ceiling at every moment); a file over 50 MB is only named. 410 says that they are not kept, and
+goes back to, not a ceiling at every moment), and one that a row of the being's index names for as long as that row; a file over 50 MB is only named. 410 says that they are not kept, and
 503 to ask again: the event still has the name and the size. An event that an
 earlier release wrote has no `files`. `event.text` says 410 of one that has only
 its start. `by_hand` (`settled`, `dismissed`) in a status says that a person

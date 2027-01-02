@@ -147,6 +147,17 @@ def adapter(o, harness, model, root, port):
                 '--version-arg', BRIDGE, '--version-arg', '--version', '--version-arg', '--claude-executable',
                 '--version-arg', o.claude, '--option', f'agent-sdk={o.agent_sdk}', '--option', f'claude={o.claude}',
                 '--option', f'model={model}']
+    elif harness == 'antigravity':
+        # An account of nobody: what the bridge sends with it goes to the stand-in.
+        token = home / '.gemini' / 'antigravity-cli' / 'antigravity-oauth-token'
+        token.parent.mkdir(parents=True)
+        token.touch(0o600)
+        token.write_text(json.dumps({'token': {'access_token': 'none', 'expiry': '2099-01-01T00:00:00Z'}}))
+        program, up = str(pathlib.Path(o.target).resolve() / 'daimon-agy-sdk-adapter'), f'http://127.0.0.1:{port}'
+        args = ['daimon-agy-sdk-adapter', '--profile', 'sdk', '--native', program, '--native-arg', '--relay',
+                '--native-arg', o.localharness, '--version-arg', '--relay-version', '--version-arg', o.localharness,
+                '--option', f'upstream={up}', '--option', f'token-url={up}', '--option', 'user-agent=stand-in',
+                '--option', f'model={model}', '--option', 'subagents=on']
     else:
         env['CODEX_HOME'] = home
         between = root / 'between.py'
@@ -157,7 +168,8 @@ def adapter(o, harness, model, root, port):
             '[features]\nmulti_agent = true\n')
         args = ['daimon-codex-adapter', '--profile', 'app-server', '--native', sys.executable,
                 '--native-arg', str(between), '--native-arg', 'app-server',
-                '--version-arg', str(between), '--version-arg', '--version']
+                '--version-arg', str(between), '--version-arg', '--version',
+                *(['--option', f'model={model}'] if model else [])]
     for name, value in env.items():
         args += ['--env', f'{name}={value}']
     return str(pathlib.Path(o.target).resolve() / args[0]), args[1:]

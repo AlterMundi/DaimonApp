@@ -367,8 +367,6 @@ class Host:
             theirs = [like.entry['conversation']['id'].split(':')[1], *(like.entry[k].split(':')[-1].split('/')[0] if like.entry.get(k) else relay for k in ('telegram', 'status'))]
             mine = [thread, relay, status]
             app = releases.in_app(like.entry)
-            # `adapters`, the other harnesses that a model may be switched to, each have a list of servers of their own, which is not installed
-            # here: with one that is not there the entry does not start.
             entry = {k: v for k, v in like.entry.items() if k not in ('handover', 'adapters', 'app_home', *self.conf['drop'])}
             if handover:
                 entry['handover'] = handover
@@ -377,16 +375,30 @@ class Host:
             servers = like.entry['adapter'].get('mcp_servers')
             if servers:
                 entry['adapter'] = {**entry['adapter'], 'mcp_servers': str(like.at / 'mcp-servers.json')}  # whatever its name was
+            # The other harnesses that it may be switched to, each with its own list of servers: an entry does not start with one that is not there.
+            lists, others = {}, {}
+            for harness, other in ({} if 'adapters' in self.conf['drop'] else like.entry.get('adapters') or {}).items():
+                if theirs_of := other.get('mcp_servers'):
+                    if not pathlib.Path(theirs_of).is_file():
+                        self.notes.append(f'{title} cannot be switched to {harness}: the list of servers of the model {model} for it is not there')
+                        continue
+                    f = f'mcp-servers.{harness}.json'
+                    lists[f] = theirs_of
+                    other = {**other, 'mcp_servers': str(like.at / f)}
+                others[harness] = other
+            if others:
+                entry['adapters'] = others
             entry['conversation'] = {'id': key, 'name': title, 'harness': like.entry['conversation']['harness']}
             source = {'entry.json': json.dumps(entry, indent=2, ensure_ascii=False) + '\n',
                       'mcp-servers.json': pathlib.Path(servers).read_text() if servers else '{"mcpServers": {}}\n',
+                      **{f: pathlib.Path(v).read_text() for f, v in lists.items()},
                       files[-1]: (UNITS / f'daimon-{model}.service').read_text(), **({files[2]: like.relay} if like.relay else {})}
             # What the model has beside its own files, a login for example, is one for all: it is not made for each Topic.
             own = [like.entry.get(k) for k in ('dir', 'door', 'publication_socket', 'ready_file', 'relay_secret', 'control_secret')] + [like.entry['conversation'].get('seed_file'), servers]
-            own = {pathlib.Path(v).relative_to(like.at).parts[0] for v in own if v and pathlib.Path(v).is_relative_to(like.at)} | {'mcp-servers.json'}
+            own = {pathlib.Path(v).relative_to(like.at).parts[0] for v in (*own, *lists.values()) if v and pathlib.Path(v).is_relative_to(like.at)} | {'mcp-servers.json', *lists}
             text = {}
             for f, t in source.items():
-                shared = [v for v in set(re.findall(re.escape(str(like.at)) + r'/[^\s"\\,]+', t)) if f in files[:2]
+                shared = [v for v in set(re.findall(re.escape(str(like.at)) + r'/[^\s"\\,]+', t)) if f in (*files[:2], *lists)
                           and pathlib.Path(v).relative_to(like.at).parts[0] not in own and pathlib.Path(v).exists()]
                 for i, v in enumerate(shared := sorted(shared, key=len, reverse=True)):
                     t = t.replace(v, f'\0{i}\0')
@@ -503,8 +515,7 @@ class Host:
                 said['end'] = 'refused' if said['posts'] >= POSTS else None
             said['next'] = 0 if said['end'] else int(time.time() + wait)
         if said['end'] == 'gone':
-            record['state'] = 'gone'
-            record['alert'] = ended(record['alert'], 'The Topic does not exist any more.')
+            self.gone(at, record)
         else:
             code, how, action = ALARMS[cause]
             told = {'said': 'the person was told in the app' if app else 'the person was told in the Topic',
@@ -514,14 +525,8 @@ class Host:
             record['alert'] = raised(self.entry.get('alerts'), record['alert'], f'topic-not-open-{at.name.removeprefix("daimon-t")}', code,
                                      f'The new Topic {at.name.removeprefix("daimon-")} {how.format(**(why or {}))}. What came to it is kept, and {told}.',
                                      action, 'topic_opening')
-            # Whoever commissioned something to one that slept, and has no word of it yet, is told as the person is.
-            if record.get('moved') and cause != 'full' and record.get('asked_told') != (once := f'{cause}:{record["since"]}'):
-                try:
-                    self.flagged('tell-asked', record['conversation'], once, 'blocked', move_topic.ASKED[0].format(
-                        name=record['name'], how='moved to the new engine and does not answer there', why=how.format(**(why or {})), next=move_topic.ASKED[1]))
-                    record['asked_told'] = once
-                except Broken as e:
-                    self.troubles.append(f'who asked something of {at.name} could not be told: {e}'[:300])
+            if cause != 'full':  # what a bound holds opens by itself
+                self.tell_asked(at, record, f'{cause}:{record["since"]}', f'cannot do it now: it {how.format(**(why or {}))}. {move_topic.ASKED[1]}')
             # A Topic that moved has no way back: whoever repairs is woken, a list is not enough.
             woke = f'{at.name}:{record["since"]}:{cause}'
             if record.get('moved') and cause != 'full' and record.get('woke') != woke:
@@ -529,6 +534,24 @@ class Host:
                 if moves.conf and self.wake(woke, moves.wakes(moves.last(record['conversation']), f'It {how}: {record["why"]}. That the message is kept: {told}.')):
                     record['woke'] = woke
         self.sends(at, record)
+
+    def tell_asked(self, at, record, once, text):
+        """Whoever commissioned something to it, and has no word of it yet, reads that it is blocked and why: once for each `once` and commission, also of
+        what came after its person was told. What is withdrawn is not told. It holds neither its person's sentence nor the alert."""
+        try:
+            [[last]] = self.read(self.flag[1], "SELECT max(rowid) FROM obligations WHERE executor = ? AND state = 'open'", record['conversation'])
+            if last and record.get('asked_told') != (mark := f'{once}:{last}'):
+                self.flagged('tell-asked', record['conversation'], once, 'blocked', f'[Gateway] #{record["name"]} {text}')
+                record['asked_told'] = mark
+                self.keep(at, record)
+        except (Broken, sqlite3.Error) as e:
+            self.troubles.append(f'who asked something of {at.name} could not be told: {e}'[:300])
+
+    def gone(self, at, record):
+        """Its Topic is not there any more: nobody is told in it, and whoever asked it something is."""
+        record['state'] = 'gone'
+        record['alert'] = ended(record['alert'], 'The Topic does not exist any more.')
+        self.tell_asked(at, record, 'gone', 'cannot do it: its Topic does not exist any more. Withdraw it, or ask somebody else.')
 
     def wake(self, dedup, text, to=None):
         """A turn of whoever repairs (moves.repairs), once for each `dedup`. Whether it was given: it is tried again on the next tick."""
@@ -594,7 +617,7 @@ class Host:
             else:
                 return False  # set up by hand: it is whoever set it up's, also when it is down
             if record['state'] == 'gone':
-                record['alert'] = ended(record['alert'], 'The Topic does not exist any more.')
+                self.gone(at, record)
                 self.sends(at, record)
                 return False
             # One that no release could take is asked again by its own start (start-topic), with its relay or without it.
@@ -631,8 +654,12 @@ class Host:
                 record['alert'] = ended(record['alert'], 'The new Topic has its entry, and its harness took what came to it.')
                 self.sends(at, record)
             return False
-        if (releases.record(at).get('silent') or {}).get('told') in (True, 'unknown', 'queued'):
-            return False  # start-topic said why it does not, and has its alert
+        silent = releases.record(at).get('silent') or {}
+        if silent.get('told') in (True, 'unknown', 'queued'):  # start-topic said why it does not, and has its alert; to whoever asked it says nothing
+            why = 'no release can take it as it is' if silent.get('no') else 'it is not known whether its release can take it'
+            # Under the name of one that does not answer: it may have been told as that before.
+            self.tell_asked(at, record, f'stuck:{record["since"]}', f'cannot do it now: it does not start, as {why}. {move_topic.ASKED[1]}')
+            return False
         if not record['seen']:
             record['seen'] = int(time.time())
             self.keep(at, record)

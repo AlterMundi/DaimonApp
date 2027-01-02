@@ -5,11 +5,12 @@ use daimon_engine_flag::{Engine, FlagStore, IngressKind, Typed};
 
 use super::*;
 use crate::ingress::{self, Item};
+use crate::media::Got;
 
 const ID: &str = "3b1f0c2e-0000-4000-8000-000000000001";
 
 struct Here {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     config: Config,
     flag: Flag,
 }
@@ -27,13 +28,9 @@ fn here() -> Here {
     let mut store = FlagStore::open(&config.flag_store).unwrap();
     let key = ConversationKey::new("100:8");
     store.assign(&key, Engine::New, 1).unwrap();
-    // as the entry that serves each one says when it starts
-    for id in ["100:8", "100:9"] {
-        let key = ConversationKey::new(id);
-        store.put_back(&key, crate::rollback::STATE).unwrap();
-    }
+    crate::releases::installed(dir.path(), &[("core-b", true)]);
     Here {
-        _dir: dir,
+        dir,
         config,
         flag: Flag(Mutex::new(store)),
     }
@@ -62,13 +59,39 @@ impl Here {
 
     fn takes(&self, more: &Value, general: bool) -> Result<Value, String> {
         let door = json!({"unit": "door.service"});
-        keep(&self.config, &self.flag, &said(more), general, &door)
+        let releases = self.dir.path().join("releases");
+        keep(
+            &self.config,
+            &self.flag,
+            &said(more),
+            general,
+            &door,
+            &releases,
+        )
     }
 
     fn journal(&self) -> Vec<daimon_engine_flag::JournalEntry> {
         let key = ConversationKey::new("100:8");
         self.flag.with(|s| s.journal(&key)).unwrap().unwrap()
     }
+}
+
+/// While a conversation may go back to a release that does not know it, nothing is
+/// taken, and the person is told which one it is.
+#[test]
+fn nothing_is_taken_while_an_earlier_release_may_have_it() {
+    let here = here();
+    crate::releases::installed(here.dir.path(), &[("core-a", false)]);
+    for more in [json!({}), json!({"text": "/stop"})] {
+        let no = here.gives(&more).unwrap_err();
+        assert!(
+            no.contains("core-a") && no.contains("nothing was written"),
+            "{no}"
+        );
+    }
+    assert!(here.journal().is_empty());
+    std::fs::remove_dir_all(here.dir.path().join("releases/core-a")).unwrap();
+    assert_eq!(here.gives(&json!({})), Ok(json!({ "submitted": ID })));
 }
 
 #[test]
@@ -343,4 +366,106 @@ fn the_general_one_writes_in_the_journal_of_one_that_sleeps_and_keeps_nothing() 
     assert_eq!(its.len(), 1);
     assert_eq!(its[0].payload[DOOR]["received_by"], "100:8");
     assert_eq!(its[0].payload["return"]["conversation"], "app");
+}
+
+/// What they said beside what they wrote, and a file: one message with all of it, and each
+/// thing as what it is.
+#[test]
+fn a_recording_with_words_and_files_is_one_message() {
+    let here = here();
+    let keeps = |bytes: &[u8]| {
+        daimon_engine_flag::stage_gateway_file(&here.config.flag_store, bytes).unwrap()
+    };
+    let (sound, picture) = (keeps(b"sound"), keeps(b"picture"));
+    let files = json!([
+        {"name": "voice", "media_type": "audio/wav", "sha256": sound},
+        {"name": "a.png", "media_type": "image/png", "sha256": picture, "point": {"x": 1, "y": 2, "width": 3, "height": 4}},
+    ]);
+    let client = json!({"surface": "daimonapp", "device": "phone", "spoken": sound});
+    let both = json!({"text": "Look at this", "files": files, "client": client});
+    assert!(here.gives(&both).is_ok());
+    // said again by an app that does not mark it, it is the same
+    assert!(
+        here.gives(&json!({"text": "Look at this", "files": files}))
+            .is_ok()
+    );
+    let [one] = here.journal().try_into().unwrap();
+    let p = &one.payload;
+    // as an earlier release reads it: a message with two files, and no voice
+    assert_eq!(
+        (&p["voice"], &p["recording"]),
+        (&json!(false), &json!(false))
+    );
+    assert_eq!(p["files"], files);
+
+    let read = |got: Got| {
+        let Item::Media(message, brought) = ingress::item(&here.config, &one) else {
+            panic!("{p}")
+        };
+        assert!(
+            message.attachments.is_empty(),
+            "nothing is read at each look"
+        );
+        let (message, told) = ingress::finished(&here.config, p, *message, &brought, got);
+        let message = message.unwrap();
+        let names: Vec<_> = message.attachments.iter().map(|f| f.name.clone()).collect();
+        (message, names, told.unwrap_or_default())
+    };
+    let (it, names, told) = read(Got::Speech("It hums".into(), None));
+    assert_eq!(it.kind, InputKind::VoiceTranscript);
+    let marks = it.envelope.as_ref().unwrap().marked.unwrap();
+    assert!(it.text[..marks].contains("marked a point on a.png"));
+    assert_eq!(
+        it.text[marks..],
+        *"Look at this\n\nTranscripción automática · Automatic voice transcript:\nIt hums"
+    );
+    assert_eq!((names, told), (vec!["a.png".to_owned()], String::new()));
+
+    // not written down: nothing of it is lost, and the person is told
+    let file = daimon_core::model::Attachment {
+        name: "voice".into(),
+        media_type: "audio/wav".into(),
+        bytes: 5,
+        digest: daimon_core::files::digest(b"sound"),
+        kept_at: Some("/w/incoming/voice.wav".into()),
+    };
+    let why = "this entry has nobody to write it down".to_owned();
+    let kept = Got::Kept {
+        file: file.clone(),
+        said: None,
+        why: why.clone(),
+    };
+    for (got, as_sound) in [
+        (kept, true),
+        (Got::File(file), true),
+        (Got::Nothing(why), false),
+    ] {
+        let (it, mut names, told) = read(got);
+        names.sort();
+        assert_eq!(names, ["a.png", "voice"]);
+        assert!(it.text.contains("Look at this"), "{}", it.text);
+        assert_ne!(it.kind, InputKind::VoiceTranscript);
+        assert!(
+            told.contains("No se pudo transcribir la grabación"),
+            "{told}"
+        );
+        assert_eq!(told.contains("como audio"), as_sound, "{told}");
+    }
+}
+
+/// Only the door says that a file is a recording of this message, and of a sound.
+#[test]
+fn a_file_that_is_not_the_recording_stays_a_file() {
+    let here = here();
+    let sha = daimon_engine_flag::stage_gateway_file(&here.config.flag_store, b"x").unwrap();
+    for (media_type, spoken) in [("audio/wav", "f".repeat(64)), ("text/plain", sha.clone())] {
+        let file = json!({"name": "x", "media_type": media_type, "sha256": sha});
+        let p = json!({"client_id": ID, "author": 100, "text": "", "files": [file],
+            "door": {"channel": "app"}, "client": {"surface": "daimonapp", "spoken": spoken}});
+        let it = ingress::web(&here.config, &p);
+        assert!(
+            matches!(&it, Item::Original(i) if i.attachments.len() == 1),
+            "{it:?}"
+        );
+    }
 }

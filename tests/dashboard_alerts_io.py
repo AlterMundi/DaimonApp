@@ -869,18 +869,32 @@ print(json.dumps(dict(state=one['state'] if one else 'none')))
         self.assertEqual([row[0] for row in self.asked('notice')], ['100:7', '100:8'])
         self.assertEqual(receiver.snapshot()['deliveries_held'], 1)
 
+    def installed(self, knows):
+        """The one release of the home, and whether it says that it knows what a notice is."""
+        entry = self.root / 'releases/one/bin/daimon-entry'
+        entry.parent.mkdir(parents=True, exist_ok=True)
+        entry.write_text(f'#!/bin/sh\necho \'{json.dumps({"notice": knows})}\'\n')
+        entry.chmod(0o700)
+
     @unittest.skipUnless(os.environ.get('ENGINE_FLAG'), 'needs the program of the flag store')
     def test_with_the_real_flag_store(self):
         receiver = self.core()
         flag = Path(os.environ['ENGINE_FLAG']).resolve()
         ask = lambda *args: json.loads(subprocess.run([flag, self.store, *args], capture_output=True, text=True, check=True).stdout)  # noqa: E731
-        with patch.object(sender, 'FLAG', flag):
+        with patch.object(sender, 'FLAG', flag), patch.dict(os.environ, DAIMON_CORE_RELEASES=str(self.root / 'releases')):
             # None is made by who tells.
             self.store.unlink()
             receiver.tick()
             self.assertEqual((self.store.exists(), receiver.snapshot()['deliveries_held']), (False, 1))
             ask('owners')
+            # While a release is installed that would begin a turn with it, it is not given: it waits, and nothing of it is lost.
+            self.installed(knows=False)
             receiver.tick()
+            [row] = self.given(receiver)
+            self.assertEqual((ask('notice-state', '100:7', row['dedup'])['state'], receiver.sender.held), ('none', {row['delivery_id']}))
+            self.installed(knows=True)
+            receiver.settle()
+            self.assertEqual(receiver.sender.held, set())
             [row] = self.given(receiver)
             stands = lambda name, *of: ask(*of, 'notice-state', '100:7', name)['state']  # noqa: E731
             self.assertEqual((row['store'], stands(row['dedup'])), (ask('identity'), 'written'))

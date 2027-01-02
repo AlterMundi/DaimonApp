@@ -141,7 +141,7 @@ impl Core {
     }
 
     /// Whether what carried a receipt proved not to be read, or nobody knows.
-    fn never_read(&self, (turn, attempt): &(TurnId, Option<AttemptId>)) -> bool {
+    pub(super) fn never_read(&self, (turn, attempt): &(TurnId, Option<AttemptId>)) -> bool {
         let over = !(self.state.turns.get(turn)).is_some_and(Turn::is_live);
         let joined = attempt.as_ref().and_then(|a| self.state.attempts.get(a));
         self.told_nothing(turn)

@@ -463,7 +463,12 @@ pub(super) async fn portable_runtime(
     let Some((index, bytes, profile)) = read else {
         return runtime;
     };
-    if engine != ForegroundEngine::Claude || profile["subscriptionEmail"].as_str().is_none() {
+    // With the old engine off no worker of it is started to ask: what the new
+    // core serves, that core says.
+    if engine != ForegroundEngine::Claude
+        || profile["subscriptionEmail"].as_str().is_none()
+        || shared.engine_flag.old_engine_off()
+    {
         return runtime;
     }
     let observed = observe_claude(shared, command, index, fingerprint(command, &bytes)).await;
@@ -533,16 +538,23 @@ pub(super) async fn conversation_commands(
     let selected = store.interaction_profile(config)?;
     let engine = selected.portable_route(key).map(|(engine, _)| engine);
     let mut available = vec![json!({"name":"commands","description":"Show this topic’s commands"})];
+    // No worker of this engine is started to ask its names where it serves
+    // nothing: the new core takes `/goal` in each conversation it has.
+    let off = app.shared.engine_flag.old_engine_off();
     let native = match engine {
+        Some(ForegroundEngine::Claude) if off => Some(vec![]),
         Some(ForegroundEngine::Claude) => observe_claude_commands(&selected).await,
         _ => None,
     };
-    if reply.is_some_and(|reply| !reply.source.contains('/'))
-        && native
+    let goal = if off {
+        super::new_core::owned_by_new(app, key)
+    } else {
+        native
             .as_ref()
             .is_some_and(|names| names.iter().any(|name| name == "goal"))
-    {
-        available.push(json!({"name":"goal","description":"Read or set the current Claude goal"}));
+    };
+    if reply.is_some_and(|reply| !reply.source.contains('/')) && goal {
+        available.push(json!({"name":"goal","description":"Read or set its goal"}));
     }
     let after = store.conversation_request_binding(human, entry)?;
     let key_now = store.conversation_command_topic(human, entry, reply)?;

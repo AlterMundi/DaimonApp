@@ -30,16 +30,22 @@
 //!   in the journal of the other, which is what wakes it, and keeps nothing of
 //!   it here. The door tries the conversation's own entry first; the id keeps it
 //!   one if it woke meanwhile.
+//! - **None while an earlier release may have it.** One from before this does not
+//!   know what a door gives, and would give it a second time: while one is installed,
+//!   or serves, or it is not known, nothing is taken, and it is said which
+//!   (`daimon_engine_flag::installed`).
 //! - **Which door, in a file of its own** ([`Given`]), beside the configuration:
 //!   an earlier release reads that one and refuses what it does not know.
 
 use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::time::Duration;
 
 use daimon_core::model::{ReturnAddress, Surface};
 use daimon_engine_flag::{
-    ConversationKey, Gave, Given as Came, Giving, Is, Way, canonical_key, identity, of_all,
+    ConversationKey, FlagError, Gave, Given as Came, Giving, Is, Way, canonical_key, identity,
+    installed, of_all,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -78,13 +84,18 @@ struct Given {
 }
 
 impl Given {
-    fn of(config: &Config) -> Result<Self, String> {
-        let said = std::fs::read_to_string(config.dir.join(GIVEN)).map_err(|e| match e.kind() {
+    fn of(dir: &Path) -> Result<Self, String> {
+        let said = std::fs::read_to_string(dir.join(GIVEN)).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => "this conversation has no door for apps".to_owned(),
             _ => format!("{GIVEN}: {e}"),
         })?;
         serde_json::from_str(&said).map_err(|e| format!("{GIVEN}: {e}"))
     }
+}
+
+/// Whether the conversation of the entry of this folder is the general one.
+pub(crate) fn is_general(dir: &Path) -> bool {
+    Given::of(dir).is_ok_and(|given| given.general)
 }
 
 /// What the door gives.
@@ -317,9 +328,16 @@ pub(crate) fn take(
     said: &Submission,
     who: &Peer,
 ) -> Result<Value, String> {
-    let given = Given::of(config)?;
+    let given = Given::of(&config.dir)?;
     let door = who.is_main_of(&given.unit)?;
-    keep(config, flag, said, given.general, &door)
+    keep(
+        config,
+        flag,
+        said,
+        given.general,
+        &door,
+        &installed::folder()?,
+    )
 }
 
 fn keep(
@@ -328,6 +346,7 @@ fn keep(
     said: &Submission,
     general: bool,
     door: &Value,
+    releases: &Path,
 ) -> Result<Value, String> {
     said.check(config)?;
     let here = config.conversation.id.as_str();
@@ -361,11 +380,12 @@ fn keep(
         item: &item,
         refused: said.late(),
     };
-    match flag.with(|s| s.give(giving, now())) {
+    match flag.with(|s| s.give(giving, releases, now())) {
         Some(Ok(Came::Taken | Came::Again)) => Ok(json!({ "submitted": said.id })),
         Some(Ok(Came::Other)) => Err("another one has this identity".into()),
         Some(Ok(Came::Refused(why))) => Err(why.into()),
         None => Err("the journal cannot be written now".into()),
+        Some(Err(e @ FlagError::NotYet(..))) => Err(e.to_string()),
         // It may be there: the door does not say that it was not given.
         Some(Err(e)) => {
             eprintln!("submit: {e}");

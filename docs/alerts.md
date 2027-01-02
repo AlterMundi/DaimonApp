@@ -104,6 +104,11 @@ says is another thing, and the only one that it says:
 - The sending itself is `scripts/topic/bot_message.py`, the one piece of this host for a
   message by the bot without an entry.
 
+**While a release is installed that does not know what a notice is**, or one serves a conversation of
+the home, the store takes none: it would begin a turn with it. Those notices wait as with an entry that
+is down (`deliveries_held`), and the bot says that they do. So every release from before the 29th is
+retired (`daimon-release retire`) before this is turned on.
+
 Of each notice:
 
 - **Its words are of the moment in which it is offered.** The store is asked first where it is. Only where

@@ -34,6 +34,8 @@ pub trait Successor: Send + Sync + std::fmt::Debug {
     /// projects: one from before them does not. `None`: not known yet. Asked
     /// only where there are some, and answered at once.
     fn serves_projects(&self) -> Option<bool>;
+    /// The same, whether it knows what a microphone heard (#2189).
+    fn knows_heard(&self) -> Option<bool>;
 }
 
 /// Whether the session of a conversation serves here, for a release that is

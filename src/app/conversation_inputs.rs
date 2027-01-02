@@ -2643,7 +2643,7 @@ pub(super) async fn taken_back(app: &App, human: i64, id: &str) -> Option<Result
             if now.phase != "retained_unsent" {
                 return Ok(());
             }
-            let text = if super::silence::spanish(&app.shared) {
+            let text = if super::support::spanish(&app.shared) {
                 "No hice lo que me pediste en este mensaje: llegó mientras la conversación cambiaba de motor y después no pudo entrar. Está guardado. Decímelo de nuevo."
             } else {
                 "I did not do what this message asks: it came while the conversation was changing engines, and could not go in afterwards. It is kept. Tell me again."

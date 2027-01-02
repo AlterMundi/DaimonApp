@@ -49,6 +49,26 @@ def child(args, **kwargs):
     return subprocess.Popen(args, preexec_fn=lambda: LIBC.prctl(1, signal.SIGKILL), **kwargs)  # PR_SET_PDEATHSIG
 
 
+class Releases:
+    """The releases that are installed: a folder with the `bin` of each. What is started from here on looks at this one (DAIMON_CORE_RELEASES), as what
+    hears does, which takes nothing while one of them would lose where it was heard."""
+
+    def __init__(self, **bins):
+        self.tmp = tempfile.TemporaryDirectory(prefix='core-releases-')  # gone with this object
+        self.at = pathlib.Path(self.tmp.name)
+        for name, at in bins.items():
+            self.install(name, at)
+        os.environ['DAIMON_CORE_RELEASES'] = str(self.at)
+
+    def install(self, name, bins):
+        (self.at / name).mkdir()
+        (self.at / name / 'bin').symlink_to(pathlib.Path(bins).resolve())
+
+    def retire(self, name):
+        (self.at / name / 'bin').unlink()
+        (self.at / name).rmdir()
+
+
 # The methods that carry a file.
 UPLOADS = ('sendPhoto', 'sendVideo', 'sendAudio', 'sendDocument')
 WAIT_SCALE = float(os.environ.get('CORE_JOURNEY_WAIT_SCALE', '1'))

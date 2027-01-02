@@ -2,13 +2,13 @@
 //! only the entry's user can read (`control_secret`), never a human's
 //! command, for the body's operator acting on the conversation it serves.
 //!
-//! - `POST /v1/renew` `{reason, session?}` with
+//! - `POST /v1/renew` `{reason, session?, leave_out?}` with
 //!   `Authorization: Bearer <secret>`: renews the conversation's native
 //!   session on the same harness ([`daimon_core::Core::renew_session`]) when
 //!   it is at rest, seeded with the core's continuity seed. `session`: the
 //!   session the operator saw (`/v1/observe`); another one now is refused,
 //!   so a request sent again renews once.
-//! - `POST /v1/renew-file` `{reason, seed_file, session?}`: the same with a
+//! - `POST /v1/renew-file` `{reason, seed_file, session?, leave_out?}`: the same with a
 //!   given seed, of any size up to [`MAX_SEED_FILE`] bytes, read by the
 //!   entry from `seed_file`: an absolute path to a regular file of the
 //!   entry's user, owner-only (no group or other permission bits), not a
@@ -16,11 +16,16 @@
 //!   request body. A path of its own, so an entry from before it answers 404
 //!   and renews nothing (review r8 of #1838: an older entry ignored the
 //!   field and renewed from its default seed).
+//!   `leave_out`, in both: stretches of the conversation that are not
+//!   carried on, because its person asked so ([`stretches`]). The record
+//!   given back after a compaction and the `history` tool leave them out,
+//!   and nothing is deleted. The seed is whoever renews' to write without
+//!   them.
 //!   Both refuse, before anything changes, a body that is not an object, a
 //!   field they do not know (`seed` included), or a field that is not a
 //!   string.
 //! - `daimon-entry renew <config.json> --reason TEXT [--seed-file PATH]
-//!   [--session ID]`: the same request to the running entry, found by its
+//!   [--session ID] [--leave-out FROM-TO,FROM-]`: the same request to the running entry, found by its
 //!   `ready_file`; with `--seed-file`, always to `/v1/renew-file` (the file
 //!   checked as the entry checks it first), and an entry that does not offer
 //!   it is reported, never asked another way.
@@ -32,8 +37,8 @@ use std::time::Duration;
 
 use daimon_core::CoreError;
 use daimon_core::host::{Host, HostHandle};
-use daimon_core::ids::{ConversationId, SessionId};
-use daimon_core::model::Author;
+use daimon_core::ids::{ConversationId, SessionId, Timestamp};
+use daimon_core::model::{Author, Handoff, LeftOut};
 use rustix::fs::OFlags;
 use serde_json::{Value, json};
 
@@ -149,10 +154,14 @@ pub(crate) fn serve(
         None if file => return Some(answer(400, "a file-backed renewal names its seed_file")),
         None => None,
     };
+    let left = match stretches(fields.leave_out.as_deref()) {
+        Ok(left) => left,
+        Err(e) => return Some(answer(400, &e)),
+    };
     let expected = fields.session.map(SessionId::new);
     let conv = ConversationId::new(conversation);
-    let got =
-        handle.call(move |host: &mut Host| renew(host, &conv, reason, seed, expected.as_ref()));
+    let got = handle
+        .call(move |host: &mut Host| renew(host, &conv, reason, seed, expected.as_ref(), left));
     Some(match got {
         Some(Ok(renewed)) => (200, renewed.to_string()),
         Some(Err(e)) => answer(status_of(&e), &e.to_string()),
@@ -166,6 +175,30 @@ struct Fields {
     reason: Option<String>,
     seed_file: Option<String>,
     session: Option<String>,
+    leave_out: Option<String>,
+}
+
+/// The stretches of a `leave_out`: `FROM-TO`, or `FROM-` until now, in
+/// milliseconds since 1970, comma-separated.
+pub(crate) fn stretches(said: Option<&str>) -> Result<Vec<LeftOut>, String> {
+    let now = Timestamp::now();
+    let one = |s: &str| {
+        let (from, to) = s.trim().split_once('-')?;
+        let to = if to.is_empty() {
+            now
+        } else {
+            Timestamp(to.parse().ok()?)
+        };
+        let from = Timestamp(from.parse().ok()?);
+        (from <= to && to <= now).then_some(LeftOut { from, to })
+    };
+    let said = said.iter().flat_map(|s| s.split(','));
+    said.map(|s| {
+        one(s).ok_or_else(|| {
+            format!("leave_out {s:?} is not FROM-TO, or FROM-, in the past and in milliseconds since 1970")
+        })
+    })
+    .collect()
 }
 
 /// The request's fields, checked before anything changes: an object, only
@@ -183,6 +216,7 @@ fn request_fields(body: &[u8], file: bool) -> Result<Fields, String> {
         match (key.as_str(), file) {
             ("reason", _) => out.reason = Some(text),
             ("session", _) => out.session = Some(text),
+            ("leave_out", _) => out.leave_out = Some(text),
             ("seed", _) => {
                 return Err(format!(
                     "a seed is not sent in the request: it goes as an owner-only seed_file to {RENEW_FILE}"
@@ -207,6 +241,7 @@ fn renew(
     reason: String,
     seed: Option<String>,
     expected: Option<&SessionId>,
+    leave_out: Vec<LeftOut>,
 ) -> Result<Value, CoreError> {
     let current = host
         .core
@@ -223,7 +258,11 @@ fn renew(
             current.map_or_else(|| "none".into(), |s| s.0)
         )));
     }
-    let session = host.renew_session(conv, operator(), reason, seed)?;
+    let handoff = Handoff {
+        seed,
+        left_out: leave_out,
+    };
+    let session = host.renew_session(conv, operator(), reason, handoff)?;
     Ok(json!({ "previous": current, "session": session }))
 }
 
@@ -240,7 +279,7 @@ pub(crate) fn answer(status: u16, error: &str) -> (u16, String) {
 }
 
 /// `daimon-entry renew <config.json> --reason TEXT [--seed-file PATH]
-/// [--session ID]`: asks the running entry; the exit code says how it went
+/// [--session ID] [--leave-out FROM-TO,FROM-]`: asks the running entry; the exit code says how it went
 /// (0 renewed, 1 refused or failed, 2 a bad invocation).
 pub(crate) fn cli(args: &[String]) -> i32 {
     match cli_inner(args) {
@@ -261,7 +300,7 @@ fn request(args: &[String]) -> Result<(&String, &'static str, Value), (i32, Stri
     let usage = || {
         (
             2,
-            "usage: daimon-entry renew <config.json> --reason TEXT [--seed-file PATH] [--session ID]"
+            "usage: daimon-entry renew <config.json> --reason TEXT [--seed-file PATH] [--session ID] [--leave-out FROM-TO,FROM-]"
                 .to_string(),
         )
     };
@@ -274,6 +313,7 @@ fn request(args: &[String]) -> Result<(&String, &'static str, Value), (i32, Stri
         match flag.as_str() {
             "--reason" => body["reason"] = json!(value),
             "--session" => body["session"] = json!(value),
+            "--leave-out" => body["leave_out"] = json!(value),
             "--seed-file" => seed_path = Some(value.clone()),
             _ => return Err(usage()),
         }
@@ -510,7 +550,16 @@ mod tests {
             v.extend(a.iter().map(|s| (*s).to_string()));
             v
         };
-        let first = ["--reason", "refused thread", "--session", "100:8~1"];
+        let ahead = ["--reason", "r", "--leave-out", "1-99999999999999"];
+        assert_eq!(cli_inner(&args(&ahead)).unwrap_err().0, 1);
+        let first = [
+            "--reason",
+            "refused thread",
+            "--session",
+            "100:8~1",
+            "--leave-out",
+            "1-2,3-",
+        ];
         let out = cli_inner(&args(&first)).unwrap_or_else(|e| panic!("{e:?}"));
         let out: Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(out, json!({ "previous": "100:8~1", "session": "100:8~2" }));

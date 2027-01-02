@@ -751,7 +751,7 @@ lifts a pause of these two, so the goal goes on with no human. It leaves the
 backstops as they are. Codex is not woken by such work and says nothing: there
 the pause stays, with its notice; so it does where a woken session writes no text. The rest are backstops:
 `human_goal_limit` (500) continuations of a goal a human set, who leaves it
-working on purpose, and `automatic_limit` (50) continuations of goals the
+working on purpose, and `automatic_limit` (200) continuations of goals the
 session set itself, or rounds of consultations. `automatic_limits` gives
 another value by harness, and a conversation has that of the harness it is on;
 an entry computes them from the account (core-rewrite-entry.md). Who lifts a
@@ -1023,7 +1023,8 @@ in `prepare`, `continue`, `restore` and the requests, `project_given`, the
 `project` call and an `open_failed` that says the session is `gone`; 1.31 who
 still has a session, in `open_failed`; 1.32 an input's `surface` may be the word
 of a client that the core does not name (lowercase letters, digits and hyphens,
-at most 32; #1787); 1.33 `compacting`. 1.18 to 1.20 are of no release.
+at most 32; #1787); 1.33 `compacting`; 1.34 where the being's own text is in the
+standing identity (`own_text`). 1.18 to 1.20 are of no release.
 
 ### Long requests of other conversations by reference (#1802)
 
@@ -1268,7 +1269,9 @@ its harness's subagents, what it asks and what it registers are of that one.
   dispatches nothing, and `Core::serves_again` takes them away.
   The same for what a microphone heard (#2189): `Core::set_heard_aside` takes
   what waits out of what an earlier release reads, with the origin of the rest,
-  and `Core::serves_again` puts it back; one that a turn has refuses it.
+  and `Core::serves_again` puts it back; one that a turn has refuses it, and so does an open request
+  made on that, by a conversation here or to it (`Core::heard_open`), which holds
+  the crossing to such a release (`Successor::knows_heard`).
   `Core::close_projects` closes, by a person's order
   and with no harness, all that was begun, something heard among it, with its reason to whoever asked.
 

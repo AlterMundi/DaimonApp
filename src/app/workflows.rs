@@ -159,7 +159,7 @@ pub(super) async fn tool(
             args.offset,
         );
     }
-    super::observer::tool_owner(&app.shared, key, human, &request.native_session)?;
+    super::support::tool_owner(&app.shared, key, human, &request.native_session)?;
     match operation {
         "alerts_repair" => {
             super::private_projection::tool(

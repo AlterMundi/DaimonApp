@@ -634,3 +634,57 @@ fn a_stop_between_the_look_and_the_late_birth_holds_until_resume() {
     let dedups: Vec<_> = taken.iter().map(|e| e.dedup.as_str()).collect();
     assert_eq!(dedups, ["one", "two", "stop", "while stopped", "resume"]);
 }
+
+/// What a person wrote to a topic of the new engine waits for whoever opens its
+/// entry, and no more once an entry takes it or while they stopped it.
+#[test]
+fn what_a_person_said_to_one_of_the_new_engine_with_no_entry_is_known() {
+    let mut s = FlagStore::memory().unwrap();
+    let [a, b, sleeps] = [7, 8, 9].map(|t| ConversationKey::topic(100, t));
+    s.old_engine_off(true).unwrap();
+    for key in [&a, &b] {
+        s.assign(key, Engine::New, 1).unwrap();
+    }
+    let words = |text: &str| json!({"message": {"from": {"id": 1}, "text": text}});
+    let command = |text: &str| json!({"message": {"from": {"id": 1}, "text": text}, "x_control": {"command": text, "args": ""}});
+    let (telegram, human, control) = (
+        EntryPoint::Telegram,
+        IngressKind::Human,
+        IngressKind::Control,
+    );
+    let mut put = |key, kind, dedup: &str, payload: &Value, at| {
+        s.journal_for_owner(key, telegram, kind, dedup, payload, at)
+            .unwrap();
+    };
+    put(&a, human, "tg:1", &words("one"), 2);
+    put(&b, human, "tg:2", &words("two"), 3);
+    put(&b, control, "tg:3", &command("/stop"), 4);
+    put(&b, human, "tg:4", &words("three"), 5);
+    put(&sleeps, human, "tg:5", &words("four"), 6);
+    s.journal_for_owner(
+        &b,
+        EntryPoint::Heartbeat,
+        IngressKind::Return,
+        "beat",
+        &json!({"text": "beat"}),
+        7,
+    )
+    .unwrap();
+    let waits = |s: &FlagStore| {
+        let all = s.unopened(1).unwrap().into_iter();
+        all.map(|h| (h.conversation.as_str().to_owned(), h.items, h.stopped))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        waits(&s),
+        [
+            (a.as_str().to_owned(), 1, false),
+            (b.as_str().to_owned(), 1, true)
+        ]
+    );
+    let taken = s.claim(Engine::New, 8, 10).unwrap();
+    for one in taken {
+        s.ack(Engine::New, one.seq).unwrap();
+    }
+    assert!(waits(&s).is_empty(), "an entry took them");
+}

@@ -75,18 +75,8 @@ pub(crate) enum Handed {
 /// Hands one delivery that is `sending` (or left so by a crash) to the
 /// Gateway: its file's bytes first, then the delivery, then its publication.
 fn hand(handle: &HostHandle, config: &Config, flag: &Flag, d: &Delivery) -> Handed {
-    if crate::submit::asked_here(&d.destination) {
-        return Handed::Published("app-stream".into());
-    }
-    let home = config.conversation.id.clone();
-    let said = d.clone();
-    let Some(whose) = call(handle, move |core, _| {
-        // Only what a turn says can be of somebody else.
-        (said.turn.is_some()).then(|| crate::stream::asked_by(&core.observe(), &home, &said))
-    }) else {
-        return Handed::Transient;
-    };
-    let given = handed(config, d, whose.flatten());
+    // Also where the app reads it by its row: the core lets go of the bytes once
+    // the delivery is settled.
     if let Some(file) = &d.file {
         let digest = file.digest.clone();
         let bytes = match call(handle, move |core, _| core.file(&digest)) {
@@ -100,7 +90,7 @@ fn hand(handle: &HostHandle, config: &Config, flag: &Flag, d: &Delivery) -> Hand
             }
         };
         match daimon_engine_flag::stage_gateway_file(&config.flag_store, &bytes) {
-            Ok(sha) if given.file.as_ref().is_some_and(|f| f.sha256 == sha) => {}
+            Ok(sha) if file.digest.trim_start_matches("sha256:") == sha => {}
             other => {
                 eprintln!(
                     "daimon-entry: the file of delivery {} not staged: {other:?}",
@@ -110,6 +100,18 @@ fn hand(handle: &HostHandle, config: &Config, flag: &Flag, d: &Delivery) -> Hand
             }
         }
     }
+    if crate::submit::asked_here(&d.destination) {
+        return Handed::Published("app-stream".into());
+    }
+    let home = config.conversation.id.clone();
+    let said = d.clone();
+    let Some(whose) = call(handle, move |core, _| {
+        // Only what a turn says can be of somebody else.
+        (said.turn.is_some()).then(|| crate::stream::asked_by(&core.observe(), &home, &said))
+    }) else {
+        return Handed::Transient;
+    };
+    let given = handed(config, d, whose.flatten());
     let receipt = match flag.with(|s| s.hand_to_gateway(&given, now())) {
         Some(Ok(receipt)) => receipt,
         Some(Err(FlagError::DeliveryConflict(..))) => {

@@ -28,6 +28,8 @@ import time
 
 RUN_DIR_ENV = 'DAIMON_TEST_RUN_DIR'
 PR_SET_CHILD_SUBREAPER = 36
+# A path that a message shows has no `_`: two of them are italics there, and the text that a check waits for is another.
+tempfile._RandomNameSequence.characters = 'abcdefghijklmnopqrstuvwxyz0123456789'
 
 
 def _stat(pid):

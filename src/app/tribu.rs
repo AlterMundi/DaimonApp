@@ -361,6 +361,11 @@ pub(super) async fn settle(shared: &AppShared, id: &str, interrupt: bool) -> Res
             return Ok(());
         }
     }
+    if shared.engine_flag.old_engine_off() {
+        // No turn of this engine runs, so none can be asked or interrupted.
+        // What a lost one left uncertain stays so, and is told by /tribu status.
+        return Ok(());
+    }
     let Some(thread) = item["native_thread"].as_str() else {
         return Ok(());
     };

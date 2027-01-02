@@ -5,17 +5,19 @@
 //! does not read, with what it would lose of the rest ([`Core::set_heard_aside`]);
 //! and it is put back before this release serves again ([`Core::serves_again`]).
 //! Nothing of it is dropped, answered nor told meanwhile. One that a turn has
-//! is not set aside: its turn ends here first, or a person closes it
-//! ([`Core::close_projects`]).
+//! is not set aside, nor is a request that another conversation made on
+//! something heard, begun or not: they end here first, which holds the crossing
+//! ([`Core::crossing_waits`]), or a person closes them ([`Core::close_projects`]).
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::Core;
+use super::commission::{for_person, rests};
+use super::{Core, back::Way};
 use crate::error::CoreError;
 use crate::ids::{ConsultationId, ConversationId, DeliveryId, OriginalId, Timestamp};
-use crate::model::{Aloud, Heard, Original, Phase};
+use crate::model::{Aloud, ConsultationState, Heard, Original, Phase};
 
 /// The document's kind, and the id of the only one.
 pub(super) const KIND: &str = "heard_aside";
@@ -91,15 +93,78 @@ impl Core {
         self.state.heard_aside.is_none() && self.heard_here() != HeardAside::default()
     }
 
-    /// What was heard and a turn has now, by its conversation.
+    /// What was heard and a turn has now, and what was asked here on something
+    /// heard and has not ended, by its conversation.
     #[must_use]
     pub fn heard_begun(&self) -> Vec<(ConversationId, OriginalId)> {
         let begun = |o: &&Original| {
             o.heard().is_some() && matches!(o.phase, Phase::Submitting | Phase::Accepted)
+                || o.asked_on().is_some() && !rests(o)
         };
         let all = self.state.originals.values().filter(begun);
         all.map(|o| (o.conversation.clone(), o.id.clone()))
             .collect()
+    }
+
+    /// Whether the release that is wanted knows what was heard.
+    fn heard_way(&self) -> Way {
+        let next = self.config.successor.as_ref().filter(|_| self.wanted());
+        match next.map(|s| s.knows_heard()) {
+            None | Some(Some(true)) => Way::On,
+            Some(None) => Way::Unknown,
+            Some(Some(false)) => Way::Back,
+        }
+    }
+
+    /// What of it holds the crossing, in words.
+    pub(super) fn heard_waits(&self) -> Option<String> {
+        let (_, open) = self.heard_open().into_iter().next()?;
+        let why = match self.heard_way() {
+            Way::On => return None,
+            Way::Unknown => {
+                "whether the other release knows that is not known yet, and is asked again"
+            }
+            Way::Back => "the other release is from before that, and would lose it",
+        };
+        Some(format!("{open} is open ({why})"))
+    }
+
+    /// Whether that ends with no turn that runs now ([`Core::projects_stay`]).
+    pub(super) fn heard_stays(&self) -> bool {
+        let open = self.heard_open();
+        open.iter().any(|(id, _)| !self.may_run(id)) && !matches!(self.heard_way(), Way::On)
+    }
+
+    /// What a conversation here asked of another one on something heard, and is
+    /// open: also one that the ledger does not have yet. A wait, and what is asked
+    /// of the person, go to no other release.
+    pub(super) fn asked_on_heard(&self) -> Vec<(ConversationId, ConsultationId)> {
+        let all = self.state.consultations.values();
+        all.filter(|c| c.on_heard.is_some() && c.state == ConsultationState::Open)
+            .filter(|c| c.wait().is_none() && !for_person(c))
+            .map(|c| (c.from.clone(), c.id.clone()))
+            .collect()
+    }
+
+    /// All of it that an earlier release would lose the origin of, by its
+    /// conversation, in words: it ends here first.
+    #[must_use]
+    pub fn heard_open(&self) -> Vec<(ConversationId, String)> {
+        let begun = self.heard_begun().into_iter();
+        let begun = begun.map(|(of, id)| {
+            (
+                of,
+                format!("{id}, which a microphone heard or was asked on it,"),
+            )
+        });
+        let asked = self.asked_on_heard().into_iter();
+        let asked = asked.map(|(of, id)| {
+            (
+                of,
+                format!("request {id}, made on what a microphone heard,"),
+            )
+        });
+        begun.chain(asked).collect()
     }
 
     /// Sets aside what was heard, for whoever opens an earlier release with
@@ -107,12 +172,11 @@ impl Core {
     /// back, nothing is dispatched here.
     ///
     /// # Errors
-    /// A turn has something heard, or the store's.
+    /// Something of it is open ([`Core::heard_open`]), or the store's.
     pub fn set_heard_aside(&mut self, now: Timestamp) -> Result<(), CoreError> {
         self.run(now, |core| {
-            if let Some((_, id)) = core.heard_begun().first() {
-                let why = format!("{id}, which a microphone heard, is under way");
-                return Err(CoreError::Rejected(why));
+            if let Some((_, open)) = core.heard_open().first() {
+                return Err(CoreError::Rejected(format!("{open} is open")));
             }
             if !core.owes_heard_aside() {
                 return Ok(());
@@ -122,8 +186,7 @@ impl Core {
                 core.dirty.insert(("original", o.id.0.clone()));
                 core.state.idx.original(o, false);
                 core.state.originals.remove(&o.id);
-                if let Some(key) = &o.dedup {
-                    let key = (o.conversation.clone(), key.clone());
+                if let Some(key) = o.key() {
                     core.state.dedup.remove(&key);
                 }
             }
@@ -158,6 +221,8 @@ impl Core {
             (envelope.heard, envelope.on_heard) = (of.heard, of.on_heard);
             self.store_original(o);
         }
+        // Who gave each is known again, also of two that had the same id.
+        self.state.index_keys();
         for (id, heard) in aside.asked_on {
             if let Some(mut c) = self.state.consultations.get(&id).cloned() {
                 c.on_heard = Some(heard);

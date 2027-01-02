@@ -5,8 +5,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use daimon_core::files::digest_of;
-use daimon_core::model::{Attachment, Audience, Delivery, Original, Turn};
-use daimon_engine_flag::identity;
+use daimon_core::history::PAST;
+use daimon_core::model::{
+    Attachment, Audience, Author, AuthorEvidence, Delivery, Original, Surface, TRIBE_MEMBER, Turn,
+};
+use daimon_engine_flag::{identity, read_kept_file};
 use daimon_stream::{Conversation, Words, words};
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, params};
 use serde::de::DeserializeOwned;
@@ -34,14 +37,17 @@ impl From<rusqlite::Error> for Lacks {
 #[derive(Debug)]
 pub struct Cores {
     person: String,
+    /// The store of the entries: the files that a message names are kept beside it.
+    files: Option<PathBuf>,
     open: HashMap<PathBuf, Connection>,
 }
 
 impl Cores {
     /// Those of the being of `person`.
-    pub fn of(person: &str) -> Self {
+    pub fn of(person: &str, files: Option<PathBuf>) -> Self {
         Self {
             person: person.to_owned(),
+            files,
             open: HashMap::new(),
         }
     }
@@ -54,6 +60,32 @@ impl Cores {
         } else {
             self.said(of, &at.id)
         }
+    }
+
+    /// How an app calls who wrote it, if it was not its person. By the document, and
+    /// not by what the row says: a row says `human` of whoever wrote in a group.
+    /// One that is not there is of nobody known.
+    pub fn another(&mut self, of: &Conversation, at: &Words) -> Result<Option<String>, Lacks> {
+        let original: Original = match self.document(&of.store, "original", &at.id) {
+            Err(Lacks::Gone) => return Ok(Some("author unknown".into())),
+            found => found?,
+        };
+        let nobody_told =
+            original.envelope.as_ref().and_then(|e| e.author) == Some(AuthorEvidence::Presumed);
+        Ok(match original.effective_author() {
+            Author::Human { id } if id.0 == TRIBE_MEMBER || original.surface == Surface::Matrix => {
+                Some(TRIBE_MEMBER.into())
+            }
+            Author::Human { .. } if nobody_told => Some("author unknown".into()),
+            Author::Human { id } if id.0 == self.person => None,
+            Author::Human { .. } => Some("another person".into()),
+            Author::Module { name } | Author::ExternalWriter { label: name } => Some(name),
+            Author::Conversation { .. } => Some("another conversation".into()),
+            Author::Session { name, .. } => {
+                Some(name.unwrap_or_else(|| "another conversation".into()))
+            }
+            Author::Core => Some("the core".into()),
+        })
     }
 
     /// What was said, whole. The old Gateway sent a long one in parts, with one
@@ -99,9 +131,15 @@ impl Cores {
         if let Some(body) = body {
             return Ok(body);
         }
-        // One that the harness opens by itself is beside, by its path.
-        let path = kept.ok_or(Lacks::Gone)?;
-        whole(Path::new(&path), &digest)
+        // One that the harness opens by itself is beside, by its path. A core lets go
+        // of the others once they are given: they are where the entries keep them.
+        let beside = kept.map(|path| whole(Path::new(&path), &digest));
+        let here = |store: &PathBuf| read_kept_file(store, sha256, MAX_FILE).ok();
+        match (beside, self.files.as_ref().and_then(here)) {
+            (Some(Ok(body)), _) | (_, Some(body)) => Ok(body),
+            (Some(Err(why)), None) => Err(why),
+            (None, None) => Err(Lacks::Gone),
+        }
     }
 
     /// What was said, if it was to this person: that a row points to it gives no
@@ -116,7 +154,8 @@ impl Cores {
     }
 
     /// A document. What an earlier release wrote of a project's conversation
-    /// stands over what this one keeps apart (`daimon_core::engine`).
+    /// stands over what this one keeps apart (`daimon_core::engine`), and both
+    /// over what the old Gateway had (`daimon_core::history::PAST`).
     fn document<T: DeserializeOwned>(
         &mut self,
         store: &Path,
@@ -126,9 +165,13 @@ impl Cores {
         let conn = self.store(store)?;
         let body: Option<String> = conn
             .prepare_cached(
-                "SELECT body FROM docs WHERE kind IN (?1,?2) AND id=?3 ORDER BY kind=?1 DESC LIMIT 1",
+                "SELECT body FROM docs WHERE kind IN (?1,?2,?3) AND id=?4
+                 ORDER BY kind=?1 DESC, kind=?2 DESC LIMIT 1",
             )?
-            .query_row(params![kind, format!("project_{kind}"), id], |r| r.get(0))
+            .query_row(
+                params![kind, format!("project_{kind}"), format!("{PAST}{kind}"), id],
+                |r| r.get(0),
+            )
             .optional()?;
         let body = body.ok_or(Lacks::Gone)?;
         serde_json::from_str(&body).map_err(|e| Lacks::Now(format!("{kind} {id}: {e}")))

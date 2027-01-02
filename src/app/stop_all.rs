@@ -53,7 +53,7 @@ pub(super) fn ordered_in_app(shared: &AppShared) -> bool {
 
 /// What a being with Telegram says to one: where to send it.
 pub(super) fn in_app_text(shared: &AppShared) -> &'static str {
-    if silence::spanish(shared) {
+    if support::spanish(shared) {
         "Para parar todo, o seguir, mandá /stop all o /resume all por Telegram: desde acá no puedo comprobar que sos vos. No cambié nada."
     } else {
         "To stop everything, or go on, send /stop all or /resume all in Telegram: from here I cannot tell that it is you. Nothing was changed."
@@ -335,7 +335,7 @@ fn settled(app: &App, sent: &Sent, human: i64, asked: Option<Asked>) -> String {
 }
 
 fn say(shared: &AppShared, spanish: &str, english: &str) -> String {
-    let text = if silence::spanish(shared) {
+    let text = if support::spanish(shared) {
         spanish
     } else {
         english
@@ -644,7 +644,7 @@ fn told(shared: &AppShared, all: &[PauseAnswer], late: bool) -> String {
 
 fn told_with(shared: &AppShared, all: &[PauseAnswer], silent: &Silent) -> String {
     use PauseState as S;
-    let spanish = silence::spanish(shared);
+    let spanish = support::spanish(shared);
     let state = |a: &PauseAnswer| a.said.as_ref().map(|(s, _)| *s);
     // What an entry that is gone said is not known to hold.
     let on = |s: S| all.iter().filter(move |a| a.served && state(a) == Some(s));

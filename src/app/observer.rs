@@ -725,28 +725,6 @@ fn inventory_page(
         "paging":"When next_cursor is not null, call inventory again with cursor set to it for the remaining candidates."}))
 }
 
-pub(super) fn tool_owner(
-    shared: &AppShared,
-    key: SessionKey,
-    human: i64,
-    native: &str,
-) -> Result<()> {
-    let cfg = routing::profile(shared)?;
-    if cfg.entry() != key || cfg.human_id != human {
-        bail!("Tool is outside the integrating conversation");
-    }
-    if native.is_empty() && shared.engine_flag.foreign(key)? {
-        // The new core serves it and it never had a session of this engine.
-        anyhow::ensure!(
-            shared.store.general_identity(key, human)?.is_empty(),
-            "Selected session owner or native binding changed"
-        );
-        return Ok(());
-    }
-    shared.store.validate_owned_binding(key, human, native)?;
-    Ok(())
-}
-
 pub(super) fn tool_owner_for_turn(
     shared: &AppShared,
     key: SessionKey,

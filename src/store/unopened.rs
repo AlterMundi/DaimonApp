@@ -21,8 +21,8 @@ impl Store {
     }
 
     /// `since`: nobody looks since then (in ms), and something waits; one
-    /// incident is open at a time. `None`: somebody looks again, this engine
-    /// serves again, or nothing waits any more.
+    /// incident is open at a time. `None`: somebody looks again, or nothing
+    /// waits any more.
     pub(crate) fn unopened_observe(
         &self,
         since: Option<u64>,
@@ -45,7 +45,7 @@ impl Store {
                 "summary": if open {
                     "The old engine is switched off and nothing opens its Topics on the new core: what was written or commissioned there waits."
                 } else {
-                    "The Topics that wait are looked at again, none waits any more, or the old engine serves again."
+                    "The Topics that wait are looked at again, or none waits any more."
                 },
                 "action": if open {
                     "Look at the timer of scripts/topic/open_topic.py, at `moves` in its configuration, and at its `check`: whether new Topics are accepted. It is kept, and is taken when it works again."

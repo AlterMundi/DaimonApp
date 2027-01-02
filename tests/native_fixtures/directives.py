@@ -195,9 +195,10 @@ def strip(text):
     return re.sub(r'\[fixture:[^\]]*\]', '', text).strip()
 
 
-def first_work(native, d, text, say, start, finish, asked=None):
+def first_work(native, d, text, say, start, finish, asked=None, note=None):
     """A model that works (#1687). `work_first=speak` says what it will do
-    and then calls its tool; `parallel` calls two tools at once without a
+    and then calls its tool, and `note` says it as Claude's notes between tool
+    calls come; `parallel` calls two tools at once without a
     word, and `obey` one: both speak once they are asked to; `mute` never
     does. `start(tools, step)` calls tools in one model message and returns
     those that run; `finish(tool)` is after their work, `tool_ms` later.
@@ -207,6 +208,8 @@ def first_work(native, d, text, say, start, finish, asked=None):
         return
     time.sleep(float(d.get('work_after') or 0) / 1000.0)
     name = strip(text).split('\n\n')[-1].split(': ', 1)[-1][:40]
+    if mode == 'note':
+        mode, say = 'speak', note or say
     both, refusals = mode == 'parallel', 0
     for step in range(1 if mode == 'speak' else 5):
         told = mode in ('obey', 'parallel', 'mute') and (refusals or (asked and asked()))

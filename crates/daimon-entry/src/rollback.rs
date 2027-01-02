@@ -73,17 +73,13 @@ const NEW_SETTINGS: [&str; 14] = [
 ///    such a configuration depends on the order of its settings;
 /// 6. what a microphone heard (#2189): it would take what waits as any module's
 ///    message, past its limit, and lose where it was heard. What waits is set
-///    aside ([`leave`]); what a turn has is a blocker;
-/// 7. what a module tells the person (`notice`, #1787): it would begin a turn with
-///    one that waits in the journal. And what the person wrote by a door of their
-///    apps (#2197): it would give again one that was given and not confirmed, under
-///    another name. Both are set aside too, and block nothing; the second is told
-///    ([`kept`]).
+///    aside ([`leave`]); what a turn has is a blocker, and so is any open
+///    request made on that, anywhere on this host.
 ///
 /// The first release that writes a message or a delivery of a client that the
 /// core does not name (`Surface::Client`, #1787) takes the next number: one from
 /// before that surface does not open a record that has it.
-pub(crate) const STATE: u32 = daimon_engine_flag::READS_NOTICE;
+pub(crate) const STATE: u32 = HEARD;
 /// The first number whose release reads the pause.
 pub(crate) const PAUSES: u32 = 2;
 /// The first number whose release serves the conversations kept for projects.
@@ -94,7 +90,7 @@ const MEMORIES: u32 = 4;
 /// `scripts/topic/releases.py` has it too.
 pub(crate) const APP_HOME: u32 = 5;
 /// The first number whose release knows what a microphone heard.
-const HEARD: u32 = daimon_engine_flag::READS_HEARD;
+pub(crate) const HEARD: u32 = daimon_engine_flag::READS_HEARD;
 /// How the blocker of a pause begins.
 const PAUSED: &str = "everything is paused until ";
 /// Ends every other blocker that is over by itself: with one, the entry that
@@ -122,14 +118,11 @@ pub(crate) fn cli(args: &[String]) -> i32 {
         return 0;
     }
     let path = Path::new(path);
-    // The rest of what is told besides is of the store and the alerts: a release that
+    // What is told besides is of the store and the alerts: a release that
     // serves projects is asked of the memory alone, which needs neither.
-    let told = || {
-        let mut told = Vec::from_iter(kept(path, reads)?);
-        if reads < PROJECTS {
-            told.extend(notes(path)?);
-        }
-        Ok::<_, String>(told)
+    let told = || match reads {
+        PROJECTS.. => Ok(Vec::new()),
+        _ => notes(path),
     };
     let found = check(path, reads, only_looks).and_then(|f| Ok((f, told()?)));
     match found {
@@ -166,9 +159,13 @@ pub(crate) fn takes_over_cli(args: &[String]) -> i32 {
 }
 
 /// What `takes-over` says. Only with `incompatible` is it a no. Without it the
-/// release could not look (`scripts/topic/releases.py`).
+/// release could not look (`scripts/topic/releases.py`). `heard` is that it
+/// keeps where something was heard, also when a conversation goes back from it
+/// (#2189); `door` and `notice`, that it knows what the person writes in their app
+/// and what a module tells them (#1787): each is taken only where every release
+/// says so.
 fn answer(read: &Result<(), Unfit>) -> Value {
-    let mut said = json!({ "ok": read.is_ok(), "state": STATE, "error": null });
+    let mut said = json!({ "ok": read.is_ok(), "state": STATE, "heard": true, "door": true, "notice": true, "error": null });
     if let Err(unfit) = read {
         said["error"] = json!(unfit.why());
         said["incompatible"] = json!(matches!(unfit, Unfit::Proved(_)));
@@ -350,23 +347,6 @@ fn configuration(path: &Path) -> Result<(Value, Config), String> {
     Ok((raw, Config::read(path)?))
 }
 
-/// What the person wrote in their app and no release that says `reads` of itself
-/// answers: it waits in this conversation for one that does.
-fn kept(path: &Path, reads: u32) -> Result<Option<String>, String> {
-    let (_, config) = configuration(path)?;
-    if !there(&config.flag_store)? {
-        return Ok(None);
-    }
-    let key = ConversationKey::new(&config.conversation.id);
-    let flag = FlagStore::read_only(&config.flag_store).map_err(|e| e.to_string())?;
-    let n = flag.for_later(&key, reads).map_err(|e| e.to_string())?;
-    Ok((n > 0).then(|| {
-        format!(
-            "{n} of what the person wrote in the app is kept, and not given to that release: the next one that says {STATE} or more takes it, once"
-        )
-    }))
-}
-
 /// What does not block, and is to be known: the alerts still owed that an
 /// entry from before `alerts-later.json` does not deliver, and a goal that
 /// one from before the rule of a cut step leaves waiting.
@@ -423,18 +403,22 @@ pub(crate) fn check(path: &Path, reads: u32, only_looks: bool) -> Result<Found, 
     if reads < MEMORIES {
         blockers.extend(converted_bindings(&config)?);
     }
-    let mut owes = (false, false);
-    if reads < HEARD {
-        let mut view = core_view(&config, &[])?;
-        owes = (reads < PROJECTS && view.owes_earlier, view.owes_heard);
-        blockers.extend(std::mem::take(&mut view.heard_begun).iter().map(|id| {
+    let mut view = core_view(&config, &[])?;
+    let before = reads < HEARD;
+    let owes = (
+        reads < PROJECTS && view.owes_earlier,
+        before && view.owes_heard,
+    );
+    if before {
+        blockers.extend(std::mem::take(&mut view.heard_open).iter().map(|open| {
             format!(
-                "{id}, which a microphone heard, is under way, and an earlier entry would lose where it was heard; {GOES_BACK_BY_ITSELF}, or a person closes it (`daimon-release close-projects`)"
+                "{open} is under way, and an earlier entry would lose where it was heard; {GOES_BACK_BY_ITSELF}, or a person closes it (`daimon-release close-projects`)"
             )
         }));
-        if reads < PROJECTS {
-            blockers.extend(projects(view));
-        }
+        blockers.extend(asked_on_heard(&config, reads)?);
+    }
+    if reads < PROJECTS {
+        blockers.extend(projects(view));
     }
     if reads == 0 {
         blockers.extend(before_the_first(path)?);
@@ -446,9 +430,29 @@ pub(crate) fn check(path: &Path, reads: u32, only_looks: bool) -> Result<Found, 
     Ok(Found { blockers, until })
 }
 
+/// The requests made on what a microphone heard that are open, of any
+/// conversation of this host: who has one may ask this one, and it may have come
+/// to this one with no entry to take it. In words.
+fn asked_on_heard(config: &Config, reads: u32) -> Result<Vec<String>, String> {
+    if !there(&config.flag_store)? {
+        return Ok(Vec::new());
+    }
+    let open = snapshot(&config.flag_store, JOURNAL, false, |copy| {
+        let flag = FlagStore::open(copy).map_err(|e| e.to_string())?;
+        flag.on_heard(reads).map_err(|e| e.to_string())
+    })?;
+    let said = open.iter().map(|o| {
+        format!(
+            "{o} is open, and an earlier entry would lose where it was heard; {GOES_BACK_BY_ITSELF}, or a person closes it (`daimon-release close-projects` in the Topic of {})",
+            o.requester
+        )
+    });
+    Ok(said.collect())
+}
+
 /// Leaves for an earlier entry, of a release that says `reads` of itself, what it
 /// needs of the requests of projects, and sets aside what was heard, in the core
-/// and in the journal, with what a module tells there: each only where there is some. From here on no producer
+/// and in the journal: each only where there is some. From here on no producer
 /// gives this conversation what that entry does not know.
 fn leave(config: &Config, reads: u32, (projects, heard): (bool, bool)) -> Result<(), String> {
     let key = ConversationKey::new(&config.conversation.id);
@@ -985,8 +989,8 @@ struct CoreView {
     owes_earlier: bool,
     /// What was heard is to be set aside for it.
     owes_heard: bool,
-    /// What was heard and a turn has.
-    heard_begun: Vec<String>,
+    /// What was heard and a turn has, and what is open of what was asked on it.
+    heard_open: Vec<String>,
     /// Whoever asked them has what they answered.
     told: bool,
 }
@@ -1076,8 +1080,8 @@ fn core_view(config: &Config, keys: &[String]) -> Result<CoreView, Unfit> {
                 .collect(),
             owes_earlier: core.owes_earlier(),
             owes_heard: core.owes_heard_aside(),
-            heard_begun: (core.heard_begun().into_iter())
-                .map(|(_, id)| id.0)
+            heard_open: (core.heard_open().into_iter())
+                .map(|(_, open)| open)
                 .collect(),
             told: told(config, &core)?,
         })

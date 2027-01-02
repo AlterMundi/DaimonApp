@@ -1,5 +1,6 @@
 //! Who serves the person reads the index here, and never writes it.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
 
@@ -140,6 +141,15 @@ impl Reader {
         let after = i64::try_from(after).unwrap_or(i64::MAX);
         let mut news = self.conn.prepare_cached(sql)?;
         Ok(news.query_row(params![shown, after], |r| r.get(0))?)
+    }
+
+    /// The digests of the files that rows name.
+    pub fn files(&self) -> Result<BTreeSet<String>, Error> {
+        let sql = "SELECT DISTINCT f.value->>'$.sha256' FROM stream,json_each(links,'$.files') f
+                   WHERE f.value->>'$.sha256' IS NOT NULL";
+        let mut all = self.conn.prepare(sql)?;
+        let all = all.query_map([], |r| r.get(0))?;
+        Ok(all.collect::<Result<_, _>>()?)
     }
 
     /// What is known of each conversation. Empty where nobody said it yet.

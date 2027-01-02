@@ -377,10 +377,7 @@ fn name_peers(rows: &mut [Row], names: &std::collections::BTreeMap<String, Strin
             continue;
         };
         if let Some(name) = doc["author"].as_str().and_then(|a| names.get(a)) {
-            // The registry has only small letters.
-            let mut rest = name.chars();
-            let first = rest.next().into_iter().flat_map(char::to_uppercase);
-            doc["name"] = first.chain(rest).collect::<String>().into();
+            doc["name"] = name.as_str().into();
         }
     }
 }
@@ -1019,13 +1016,14 @@ impl Writer {
 
     /// The order of the being follows from now on what the table has of this
     /// conversation, apart. `core`: the store with its words; `status`: where
-    /// this entry says how it is.
+    /// this entry says how it is. The folder of the entry is the one of `core`.
     pub(crate) fn followed(mut self, home: &Home, core: PathBuf, status: &str) -> Self {
         self.order = Some(Order::follow(Place {
             store: self.path.clone(),
             human: self.human.to_string(),
             scope: self.scope.clone(),
             home: home.id.clone(),
+            dir: core.parent().unwrap_or(Path::new("")).to_owned(),
             core,
             chat: self.chat,
             thread: self.thread,
@@ -1365,27 +1363,38 @@ fn said(was: &str, now: &Value) -> bool {
     })
 }
 
-/// Keeps for the app a copy of the bytes of a file, beside the flag store, for
-/// as long as the bound lets it. What is too large is only named.
+/// Keeps for the app a copy of the bytes of a file, beside the flag store: for 30
+/// days, or for as long as a row that names it ([`stage_files`]). What is too large is only named.
 pub(crate) fn stage(flag_store: &Path, name: &str, bytes: &[u8]) {
     if let Err(e) = daimon_engine_flag::stage_gateway_file(flag_store, bytes) {
         eprintln!("daimon-entry: app_stream: {name} is not kept for the app: {e}");
     }
 }
 
-/// The files of the messages about to be written: this entry has them until a
-/// day after their message is settled.
+/// The files of the rows about to be written, which are kept from now on for as
+/// long as these are. Those of a message this entry has only until a day after it
+/// is settled; those of a delivery were staged before they were sent.
 fn stage_files(config: &Config, rows: &[&Row]) {
-    let originals = rows.iter().filter(|r| r.kind == "original");
-    for f in originals.flat_map(|r| r.doc["files"].as_array().into_iter().flatten()) {
-        let Some(sha) = f["sha256"].as_str() else {
-            continue;
-        };
-        if f["bytes"].as_u64().is_none_or(|n| n > MAX_FILE_BYTES) {
-            continue;
-        }
-        if let Ok(bytes) = std::fs::read(config.attachments().join(sha)) {
-            stage(&config.flag_store, sha, &bytes);
+    for row in rows {
+        for f in row.doc["files"].as_array().into_iter().flatten() {
+            let Some(sha) = f["sha256"].as_str() else {
+                continue;
+            };
+            if f["bytes"].as_u64().is_none_or(|n| n > MAX_FILE_BYTES) {
+                continue;
+            }
+            // Also one that is kept already: who serves the web reads only what is
+            // staged, and this message is of now.
+            if row.kind == "original"
+                && let Ok(bytes) = std::fs::read(config.attachments().join(sha))
+            {
+                stage(&config.flag_store, sha, &bytes);
+            }
+            match daimon_engine_flag::keep_gateway_file(&config.flag_store, sha) {
+                Ok(true) => {}
+                Ok(false) => eprintln!("daimon-entry: app_stream: {sha}: nobody staged it"),
+                Err(e) => eprintln!("daimon-entry: app_stream: {sha}: {e}"),
+            }
         }
     }
 }

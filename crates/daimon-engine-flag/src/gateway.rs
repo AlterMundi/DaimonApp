@@ -12,8 +12,11 @@
 //! again (its projection is keyed by it too) and receipts never change once
 //! written.
 
+use std::collections::BTreeSet;
 use std::io::{ErrorKind, Read as _, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::{
+    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
@@ -125,6 +128,16 @@ pub fn stage_gateway_file(store: &Path, bytes: &[u8]) -> Result<String, FlagErro
             Err(FlagError::File("a staged file changed".into()))
         };
     }
+    // One that a row names is there under another name: this is one more of it, and
+    // no copy. Who serves the web reads only this folder.
+    let linked = || {
+        let _held = hold(&dir, FlockOperation::LockExclusive)?;
+        std::fs::hard_link(kept_files(store).join(&sha), &path)?;
+        std::fs::File::open(&path)?.set_modified(SystemTime::now())
+    };
+    if read_in(&kept_files(store), &sha, bytes.len() as u64).is_ok() && linked().is_ok() {
+        return Ok(sha);
+    }
     // Of this call alone: the same bytes may come twice at once, also to one
     // process, and each of the two is kept whole under the one name.
     let call = CALLS.fetch_add(1, Ordering::Relaxed);
@@ -154,6 +167,83 @@ pub fn stage_gateway_file(store: &Path, bytes: &[u8]) -> Result<String, FlagErro
     Ok(sha)
 }
 
+/// Where the files are that a row of the being's index names: for as long as
+/// the row is there. Each is a second name of the staged file, never a copy, in a
+/// folder that no sweep of any release looks at: what becomes of the staged name
+/// (another message brings the same bytes, or its 30 days are over) is nothing to
+/// this one.
+pub fn kept_files(store: &Path) -> PathBuf {
+    let mut dir = store.as_os_str().to_owned();
+    dir.push(".kept");
+    PathBuf::from(dir)
+}
+
+/// A row names this file: it is kept for as long as the row is. Whether it is:
+/// not one that nobody staged. One that cannot have another name here (another
+/// file system), or whose bytes are not whole, is an error.
+pub fn keep_gateway_file(store: &Path, sha256: &str) -> Result<bool, FlagError> {
+    let failed = |e| file_error("the file is not kept", e);
+    let dir = kept_files(store);
+    private_dir(&dir)?;
+    let held = hold(&dir, FlockOperation::LockExclusive).map_err(failed)?;
+    let here = dir.join(sha256);
+    if read_in(&dir, sha256, u64::MAX).is_ok() {
+        // Since now again ([`all_kept`]): the row that names it may be still to come.
+        let same = std::fs::Permissions::from_mode(0o600);
+        std::fs::set_permissions(&here, same).map_err(failed)?;
+        return Ok(true);
+    }
+    match std::fs::hard_link(gateway_files(store).join(sha256), &here) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        done => done.map_err(failed)?,
+    }
+    if let Err(why) = read_in(&dir, sha256, u64::MAX) {
+        std::fs::remove_file(&here).map_err(failed)?;
+        return Err(why);
+    }
+    held.sync_all().map_err(failed)?; // Before the row that names it.
+    Ok(true)
+}
+
+/// Each file that is kept: its digest, how many bytes it has, and since when it
+/// is here at least.
+pub fn all_kept(store: &Path) -> Result<Vec<(String, u64, SystemTime)>, FlagError> {
+    let failed = |e| file_error("the files that are kept", e);
+    let all = match std::fs::read_dir(kept_files(store)) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        all => all.map_err(failed)?,
+    };
+    all.map(|one| {
+        let one = one?;
+        let about = one.metadata()?;
+        // To give a file another name changes this time, and nobody can set it.
+        let since = Duration::from_secs(u64::try_from(about.ctime()).unwrap_or(0));
+        let name = one.file_name().to_string_lossy().into_owned();
+        Ok((name, about.len(), SystemTime::UNIX_EPOCH + since))
+    })
+    .collect::<std::io::Result<_>>()
+    .map_err(failed)
+}
+
+/// No row names it any more: it goes, unless it is here for less than an hour,
+/// when its row may be still to come. Whether it went.
+pub fn let_go_gateway_file(store: &Path, sha256: &str) -> Result<bool, FlagError> {
+    let_go_after(store, sha256, FRESH)
+}
+
+fn let_go_after(store: &Path, sha256: &str, fresh: Duration) -> Result<bool, FlagError> {
+    let failed = |e| file_error("the file is not let go of", e);
+    let dir = kept_files(store);
+    let _held = hold(&dir, FlockOperation::LockExclusive).map_err(failed)?;
+    let there = all_kept(store)?.into_iter().find(|(sha, ..)| sha == sha256);
+    let old = |since: SystemTime| since.elapsed().unwrap_or_default() >= fresh;
+    if !there.is_some_and(|(.., since)| old(since)) {
+        return Ok(false);
+    }
+    std::fs::remove_file(dir.join(sha256)).map_err(failed)?;
+    Ok(true)
+}
+
 /// The staging directory, held for as long as what it gives is kept.
 fn hold(dir: &Path, how: FlockOperation) -> std::io::Result<std::fs::File> {
     let held = std::fs::File::open(dir)?;
@@ -170,6 +260,15 @@ const FRESH: Duration = Duration::from_secs(3600);
 /// Reads a staged file whole and checks its digest: a regular private file
 /// of at most `limit` bytes, reached by no link.
 pub fn read_gateway_file(store: &Path, sha256: &str, limit: u64) -> Result<Vec<u8>, FlagError> {
+    read_in(&gateway_files(store), sha256, limit)
+}
+
+/// The same, of one that a row names, or that is staged yet.
+pub fn read_kept_file(store: &Path, sha256: &str, limit: u64) -> Result<Vec<u8>, FlagError> {
+    read_in(&kept_files(store), sha256, limit).or_else(|_| read_gateway_file(store, sha256, limit))
+}
+
+fn read_in(dir: &Path, sha256: &str, limit: u64) -> Result<Vec<u8>, FlagError> {
     if sha256.len() != 64
         || !sha256
             .bytes()
@@ -177,7 +276,7 @@ pub fn read_gateway_file(store: &Path, sha256: &str, limit: u64) -> Result<Vec<u
     {
         return Err(FlagError::File("not a digest".into()));
     }
-    let path = gateway_files(store).join(sha256);
+    let path = dir.join(sha256);
     let meta = std::fs::symlink_metadata(&path).map_err(|e| file_error("the staged file", e))?;
     if !meta.is_file() || meta.mode() & 0o077 != 0 || meta.len() > limit {
         return Err(FlagError::File(
@@ -186,7 +285,7 @@ pub fn read_gateway_file(store: &Path, sha256: &str, limit: u64) -> Result<Vec<u
     }
     let mut bytes = Vec::new();
     std::fs::File::open(&path)
-        .and_then(|f| f.take(limit + 1).read_to_end(&mut bytes))
+        .and_then(|f| f.take(limit.saturating_add(1)).read_to_end(&mut bytes))
         .map_err(|e| file_error("the staged file cannot be read", e))?;
     if bytes.len() as u64 > limit || hex(&bytes) != sha256 {
         return Err(FlagError::File(
@@ -369,8 +468,11 @@ impl FlagStore {
 
     /// Bounds the files staged beside `store`: those older than 30 days go,
     /// and past 5 GB the oldest, never one that a delivery not shown yet or a
-    /// message not taken yet still needs, nor one staged in the last hour: the
-    /// 5 GB are what a sweep goes back to, not a ceiling at every moment. One
+    /// message not taken yet still needs, nor one staged in the last hour. The 5 GB
+    /// are what a sweep goes back to, not a ceiling at every moment. One that a row
+    /// names ([`keep_gateway_file`]) takes nothing here: to remove this name of it
+    /// would free no byte. Those are counted apart, before anything else, and where
+    /// they are more than 5 GB it says so: none of them is ever removed here. One
     /// sweep at a time: another one meanwhile does nothing.
     pub fn bound_gateway_files(&self, store: &Path) -> Result<(), FlagError> {
         self.bound_files(store, MOST_BYTES)
@@ -379,11 +481,20 @@ impl FlagStore {
     fn bound_files(&self, store: &Path, most: u64) -> Result<(), FlagError> {
         let failed = |e| file_error("the staging directory", e);
         let dir = gateway_files(store);
+        let all = all_kept(store)?;
+        let named: u64 = all.iter().map(|(_, bytes, _)| bytes).sum();
+        let told = if named > most {
+            Err(FlagError::File(format!(
+                "the files that rows name are {named} bytes, more than {most}: none of them was removed"
+            )))
+        } else {
+            Ok(())
+        };
         let _held = match hold(&dir, FlockOperation::NonBlockingLockExclusive) {
             Ok(held) => held,
             // Nothing was staged yet, or another sweep has it.
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::WouldBlock) => {
-                return Ok(());
+                return told;
             }
             Err(e) => return Err(failed(e)),
         };
@@ -391,13 +502,15 @@ impl FlagStore {
             let at = m.modified().unwrap_or(SystemTime::now());
             at.elapsed().unwrap_or_default()
         };
+        let kept: BTreeSet<_> = all.into_iter().map(|(sha, ..)| sha).collect();
         let mut files = Vec::new();
         for entry in std::fs::read_dir(dir).map_err(failed)? {
             let entry = entry.map_err(failed)?;
             if let Ok(m) = entry.metadata()
                 && m.is_file()
             {
-                files.push((age(&m), m.len(), entry.path()));
+                let named = kept.contains(&*entry.file_name().to_string_lossy());
+                files.push((age(&m), if named { 0 } else { m.len() }, entry.path()));
             }
         }
         files.sort_by_key(|f| std::cmp::Reverse(f.0));
@@ -411,6 +524,9 @@ impl FlagStore {
             if old < FRESH || (old < KEPT && total <= most) {
                 break;
             }
+            if old < KEPT && bytes == 0 {
+                continue;
+            }
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             if !name.starts_with('.') && owed.query_row([&name], |r| r.get(0))? {
                 continue;
@@ -418,7 +534,7 @@ impl FlagStore {
             std::fs::remove_file(&path).map_err(failed)?;
             total -= bytes;
         }
-        Ok(())
+        told
     }
 
     /// Deliveries the Gateway has not shown yet, oldest first.
@@ -524,7 +640,10 @@ impl FlagStore {
         Ok(self
             .conn
             .query_row(
-                "SELECT applied FROM journal WHERE conversation = ?1 AND dedup = ?2",
+                &format!(
+                    "SELECT applied FROM journal WHERE conversation = ?1 AND dedup = ?2 AND NOT {}",
+                    crate::heard::ROW
+                ),
                 params![key.as_str(), dedup],
                 |r| r.get::<_, i64>(0),
             )
@@ -678,6 +797,156 @@ mod tests {
         assert!(!there(&shown) && there(&sent));
         std::fs::remove_dir_all(&dir).map_err(|e| file_error("test", e))?;
         Ok(())
+    }
+
+    /// How a release of before sweeps and stages (`915841633` and `312101510`): by
+    /// the age of a name in the one folder, which each message that brings the
+    /// same bytes sets again.
+    fn as_before(store: &Path) -> std::io::Result<()> {
+        for one in std::fs::read_dir(gateway_files(store))? {
+            let one = one?;
+            let at = one.metadata()?.modified()?;
+            if one.metadata()?.is_file() && at.elapsed().unwrap_or_default() >= KEPT {
+                std::fs::remove_file(one.path())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn test_store(name: &str) -> Result<(PathBuf, PathBuf), FlagError> {
+        let dir = std::env::temp_dir().join(format!("flag-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(|e| file_error("test", e))?;
+        let store = dir.join("flag.sqlite");
+        Ok((dir, store))
+    }
+
+    fn aged(store: &Path, sha: &str, by: Duration) -> Result<(), FlagError> {
+        std::fs::File::open(gateway_files(store).join(sha))
+            .and_then(|f| f.set_modified(SystemTime::now() - by))
+            .map_err(|e| file_error("test", e))
+    }
+
+    /// A file that a row names stays, whoever stages it again and sweeps, and
+    /// however old the staged one is; it is one file and not two.
+    #[test]
+    fn what_a_row_names_is_kept_whatever_becomes_of_the_staged_name() -> Result<(), FlagError> {
+        let (dir, store) = test_store("named")?;
+        let s = FlagStore::open(&store)?;
+        assert!(
+            !keep_gateway_file(&store, &"0".repeat(64))?,
+            "nobody has it"
+        );
+        let named = stage_gateway_file(&store, b"named")?;
+        let other = stage_gateway_file(&store, b"other")?;
+        assert!(keep_gateway_file(&store, &named)? && keep_gateway_file(&store, &named)?);
+        let inode = |dir: PathBuf| std::fs::metadata(dir.join(&named)).map(|m| m.ino());
+        assert_eq!(
+            inode(gateway_files(&store)).ok(),
+            inode(kept_files(&store)).ok()
+        );
+        // Another message brings the same bytes, to this release or to one of before.
+        for _ in 0..2 {
+            assert_eq!(stage_gateway_file(&store, b"named")?, named);
+            aged(&store, &named, KEPT * 2)?;
+            as_before(&store).map_err(|e| file_error("test", e))?;
+            assert!(read_gateway_file(&store, &named, 9).is_err(), "swept");
+            assert_eq!(read_kept_file(&store, &named, 9)?, b"named");
+            // And once more: who serves the web reads only what is staged.
+            assert_eq!(stage_gateway_file(&store, b"named")?, named);
+            s.bound_gateway_files(&store)?;
+            assert_eq!(read_gateway_file(&store, &named, 9)?, b"named");
+            assert_eq!(
+                inode(gateway_files(&store)).ok(),
+                inode(kept_files(&store)).ok(),
+                "no copy"
+            );
+        }
+        aged(&store, &other, KEPT * 2).ok();
+        s.bound_gateway_files(&store)?;
+        assert!(
+            read_kept_file(&store, &other, 9).is_err(),
+            "no row names it"
+        );
+        assert_eq!(read_kept_file(&store, &named, 9)?, b"named");
+        let all = all_kept(&store)?;
+        assert_eq!((all.len(), &all[0].0, all[0].1), (1, &named, 5));
+        assert!(
+            !let_go_gateway_file(&store, &named)?,
+            "its row may be to come"
+        );
+        assert!(let_go_after(&store, &named, Duration::ZERO)?);
+        assert!(all_kept(&store)?.is_empty(), "only the staged name is left");
+        std::fs::remove_dir_all(&dir).map_err(|e| file_error("test", e))
+    }
+
+    /// Who stages a file writes it beside and renames it later: it may take the
+    /// place of the staged one that a row named meanwhile.
+    #[test]
+    fn a_late_rename_takes_nothing_from_what_a_row_names() -> Result<(), FlagError> {
+        let (dir, store) = test_store("late")?;
+        let named = stage_gateway_file(&store, b"named")?;
+        let late = gateway_files(&store).join(".late");
+        std::fs::write(&late, b"named").map_err(|e| file_error("test", e))?;
+        assert!(keep_gateway_file(&store, &named)?);
+        std::fs::rename(&late, gateway_files(&store).join(&named))
+            .map_err(|e| file_error("test", e))?;
+        aged(&store, &named, KEPT * 2)?;
+        as_before(&store).map_err(|e| file_error("test", e))?;
+        assert_eq!(read_kept_file(&store, &named, 9)?, b"named");
+        std::fs::remove_dir_all(&dir).map_err(|e| file_error("test", e))
+    }
+
+    /// One that cannot be kept is never said to be.
+    #[test]
+    fn what_cannot_be_kept_is_told() -> Result<(), FlagError> {
+        let (dir, store) = test_store("cannot")?;
+        let sha = stage_gateway_file(&store, b"named")?;
+        std::fs::write(gateway_files(&store).join(&sha), b"other")
+            .map_err(|e| file_error("test", e))?;
+        assert!(keep_gateway_file(&store, &sha).is_err(), "not its bytes");
+        assert!(all_kept(&store)?.is_empty());
+        // Another file system, where the host of the test has one.
+        let other = Path::new("/dev/shm");
+        let here = std::fs::metadata(&dir).map_err(|e| file_error("test", e))?;
+        if std::fs::metadata(other).is_ok_and(|m| m.dev() != here.dev()) {
+            let there = other.join(format!("flag-cannot-{}", std::process::id()));
+            private_dir(&there)?;
+            let sha = stage_gateway_file(&store, b"far")?;
+            std::fs::remove_dir(kept_files(&store)).map_err(|e| file_error("test", e))?;
+            std::os::unix::fs::symlink(&there, kept_files(&store))
+                .map_err(|e| file_error("test", e))?;
+            assert!(keep_gateway_file(&store, &sha).is_err());
+            std::fs::remove_dir_all(&there).map_err(|e| file_error("test", e))?;
+        }
+        std::fs::remove_dir_all(&dir).map_err(|e| file_error("test", e))
+    }
+
+    /// Those that rows name are counted whatever else is there, and take the
+    /// place of no other.
+    #[test]
+    fn more_than_the_bound_of_what_rows_name_is_told() -> Result<(), FlagError> {
+        let (dir, store) = test_store("more")?;
+        let s = FlagStore::open(&store)?;
+        let named = stage_gateway_file(&store, b"named")?;
+        assert!(keep_gateway_file(&store, &named)?);
+        let fresh = stage_gateway_file(&store, b"ten")?;
+        aged(&store, &fresh, Duration::from_secs(600))?;
+        let day = stage_gateway_file(&store, b"day")?;
+        aged(&store, &day, Duration::from_secs(24 * 3600))?;
+        s.bound_files(&store, 6)?;
+        assert!(
+            read_gateway_file(&store, &day, 9).is_ok(),
+            "6 that nobody names"
+        );
+        let told = s.bound_files(&store, 4).map_err(|e| e.to_string());
+        assert!(told.is_err_and(|e| e.contains("5 bytes, more than 4")));
+        assert!(
+            read_gateway_file(&store, &day, 9).is_err(),
+            "the oldest that may go"
+        );
+        assert!(read_gateway_file(&store, &fresh, 9).is_ok());
+        assert_eq!(read_kept_file(&store, &named, 9)?, b"named");
+        std::fs::remove_dir_all(&dir).map_err(|e| file_error("test", e))
     }
 
     /// Every entry of the host sweeps: together they remove what one would.

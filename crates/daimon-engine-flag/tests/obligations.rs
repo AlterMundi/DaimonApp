@@ -551,6 +551,62 @@ fn a_direct_request_is_taken_by_its_obligation_at_once() {
     );
 }
 
+/// #2189: a request made on something heard is not written where an entry that
+/// does not know that served the asked one last, and while it is open no
+/// conversation is given to one. A request of any other kind holds nothing.
+#[test]
+fn a_request_made_on_something_heard_keeps_to_releases_that_know_it() {
+    let number = daimon_engine_flag::READS_HEARD;
+    let mut s = FlagStore::memory().unwrap();
+    let on = |c: &str, heard: serde_json::Value| {
+        let asked = Request {
+            requester: alpha(),
+            consultation: c.into(),
+            body: json!({"selector": "Beta", "text": "?"}),
+            reason: None,
+        };
+        let o = Obligation {
+            id: format!("direct:{c}"),
+            instruction: format!("direct-{c}"),
+            author: json!({"kind": "session_request", "consultation": c, "on_heard": heard}),
+            epoch: String::new(),
+            ..obligation()
+        };
+        (asked, o)
+    };
+    let ask = |s: &mut FlagStore, (asked, o): (Request, Obligation)| {
+        s.request_direct(&asked, &o, &json!({"text": "?"}), 1)
+    };
+    let kitchen = || json!({"place": "kitchen", "microphone": "table", "at": 1});
+    let beta = obligation().executor;
+    s.assign(&beta, Engine::New, 1).unwrap();
+    // No entry served it yet: what opens it is of now.
+    ask(&mut s, on("c1", kitchen())).unwrap();
+    assert_eq!(s.on_heard(number - 1).unwrap()[0].id, "direct:c1");
+    assert!(s.on_heard(number).unwrap().is_empty());
+    let elsewhere = ConversationKey::topic(100, 77);
+    for key in [&beta, &elsewhere] {
+        let no = s.set_aside(key, number - 1).unwrap_err().to_string();
+        assert!(no.contains("direct:c1") && no.contains("open"), "{no}");
+    }
+    s.withdraw(&alpha(), None, 2).unwrap();
+    ask(&mut s, on("c2", json!(null))).unwrap();
+    s.register_entry(&beta, "Beta", 3).unwrap();
+    s.set_aside(&beta, number - 1).unwrap();
+    let no = ask(&mut s, on("c3", kitchen())).unwrap_err();
+    assert!(matches!(no, FlagError::NotRead(..)), "{no}");
+    assert!(s.obligation("direct:c3").unwrap().is_none());
+    assert!(
+        s.requests(Some("taken"), None)
+            .unwrap()
+            .iter()
+            .all(|r| r.consultation != "c3")
+    );
+    ask(&mut s, on("c4", json!(null))).unwrap();
+    s.put_back(&beta, number).unwrap();
+    ask(&mut s, on("c3", kitchen())).unwrap();
+}
+
 /// #1783 review: an explicit `CHAT:THREAD` key resolves only as a key,
 /// never to another conversation whose title is that key.
 #[test]

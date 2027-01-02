@@ -725,6 +725,17 @@ fn publish(core: &mut Core, now: Timestamp, view: &Observation, home: &str, flag
         };
         all &= match held {
             Some(Ok(held)) => admitted(core, now, home, c, &held),
+            // It was heard before the asked one went back (#2189): whoever
+            // asked is told, and it is not kept for later.
+            Some(Err(e @ FlagError::NotRead(..))) => {
+                let text = format!("Not asked: {e}.");
+                let told = internal(home, "session_request", text, format!("gone_back:{}", c.id));
+                let of = Some((&c.id, CommissionState::Declined));
+                let by = Provenance::of(Born::Word {
+                    about: c.project.as_ref(),
+                });
+                receive(core, now, (&by, told), of, None, None).is_ok()
+            }
             _ => false,
         };
     }
@@ -1397,8 +1408,7 @@ fn receive(
         incoming.conversation = c.from.clone();
     }
     // By key, never through the whole history: this runs for each event.
-    let key = incoming.dedup.as_deref();
-    if let Some(id) = key.and_then(|k| core.original_under(&incoming.conversation, k)) {
+    if let Some(id) = core.received_before(&incoming) {
         return Ok(id.0.clone());
     }
     if let Some(why) = suppressed {
@@ -1654,12 +1664,11 @@ mod tests {
         }
     }
 
-    /// Review of #1924: the first blocked return of another entry is cut
-    /// where a person reads it; what is said of its guide is whole there,
-    /// once and before what was cut, whatever project was asked about, and
-    /// the asker has it all.
+    /// Review of #1924: what is said of its guide goes once and whole with a
+    /// blocked return of another entry, whatever project was asked about,
+    /// where the asker reads it and where the person does.
     #[test]
-    fn a_blocked_return_of_another_entry_is_cut_and_its_warning_is_not() {
+    fn a_blocked_return_of_another_entry_has_its_warning_once() {
         let config = || daimon_core::CoreConfig {
             projects: Some(Arc::new(Alpha(std::sync::Mutex::new((0, false))))),
             ..sim::config()
@@ -1689,15 +1698,11 @@ mod tests {
             assert_eq!(back.map(|o| &o.text), Some(&format!("{work}\n\n{whole}")));
             let of = back.and_then(|o| o.project.clone()).map(|p| p.id);
             assert_eq!(of.as_deref(), asked.or(Some("alpha")));
-            let shown: Vec<_> = view
-                .deliveries
-                .iter()
-                .filter(|d| d.text.starts_with("Blocked: "))
-                .collect();
-            assert_eq!(shown.len(), 1);
-            let text = &shown[0].text;
-            assert!(!text.contains(&work) && text.contains("www…"), "{text}");
-            assert!(text.find(&whole) < text.find("www"), "{asked:?}: {text}");
+            // It waits for nothing of the person: it is in their list, whole.
+            assert!(!view.deliveries.iter().any(|d| d.text.contains("Blocked")));
+            let waits = one.core.blocked_commissions(&view.conversations[0].id);
+            assert_eq!(waits.len(), 1, "{waits:?}");
+            let text = &waits[0].why;
             assert!(text.contains(&whole), "{asked:?}: {text}");
             assert_eq!(text.matches(says).count(), 1, "{text}");
         }
@@ -3337,6 +3342,15 @@ mod tests {
                 view.originals.iter().filter(|o| o.text == told).count(),
             )
         };
+        // An alert may have any id, also the one that the refusal gets.
+        let alert = |s: &mut sim::Sim| {
+            let (id, t) = (format!("refused:{cid}"), s.t());
+            let alert = internal("100:8", "alerts", "the disk is full".into(), id);
+            let given = s.core.receive(t, alert).map(|r| r.duplicate);
+            s.drain();
+            given.unwrap_or_else(|e| panic!("{e}"))
+        };
+        assert!(!alert(&mut s));
         let (state, n) = refused(&mut s, &ledger);
         assert!(
             matches!(state, ConsultationState::Returned { .. }) && n == 1,
@@ -3351,6 +3365,7 @@ mod tests {
             matches!(state, ConsultationState::Returned { .. }) && n == 1,
             "{state:?} {n}"
         );
+        assert!(alert(&mut s) && !alert(&mut late) && alert(&mut late));
         // Delivered again (its closing was lost): the same receipt.
         let again = internal(
             "100:8",
@@ -3359,11 +3374,10 @@ mod tests {
             format!("refused:{cid}"),
         );
         let t = late.t();
-        let first = late
-            .obs()
-            .originals
-            .into_iter()
-            .find(|o| o.dedup == again.dedup);
+        let first = late.obs().originals.into_iter().find(|o| {
+            o.dedup == again.dedup
+                && !matches!(&o.author, Author::Module { name } if name == "alerts")
+        });
         let receipt = receive(
             &mut late.core,
             t,

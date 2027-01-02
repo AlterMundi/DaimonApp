@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use serde::Deserialize;
 
 use crate::Config;
+use crate::identity::{Identity, Standing};
 
 /// The packaged duties of the general role.
 pub(crate) const GENERAL: &str = include_str!("../../../adapters/roles/general.md");
@@ -71,8 +72,10 @@ impl Role {
 /// what a topic born here lacks, then the role's duties. None when there is no identity and no role: the
 /// common text never stands in for an identity. A duties file that turned invalid after the start is replaced by the
 /// packaged duties of its role, and said.
-pub(crate) fn compose(config: &Config, identity: Option<String>) -> Option<String> {
-    let identity = crate::body::oriented(config, identity);
+pub(crate) fn compose(
+    config: &Config,
+    identity: Option<&Identity>,
+) -> Result<Option<Standing>, String> {
     let duties = config.role.as_ref().map(|role| {
         role.duties().unwrap_or_else(|e| {
             eprintln!("daimon-entry: {e}; the packaged duties are served");
@@ -81,7 +84,13 @@ pub(crate) fn compose(config: &Config, identity: Option<String>) -> Option<Strin
             }
         })
     });
-    join(identity, lacks(&config.open_at_birth), duties)
+    let lacks = lacks(&config.open_at_birth);
+    let Some(identity) = identity else {
+        let text = duties.map(|duties| rest(lacks, Some(duties)));
+        return Ok(text.map(|text| Standing { text, own: None }));
+    };
+    let others = crate::body::others(config);
+    identity.compose(&others, &rest(lacks, duties)).map(Some)
 }
 
 /// What a topic born on the new core does not have yet, so that it promises
@@ -104,12 +113,11 @@ fn lacks(open: &BTreeMap<String, String>) -> Option<String> {
     ))
 }
 
-fn join(identity: Option<String>, lacks: Option<String>, duties: Option<String>) -> Option<String> {
-    if identity.is_none() && duties.is_none() {
-        return None;
-    }
-    let all = [identity, Some(COMMON.trim_end().to_owned()), lacks, duties];
-    Some(all.into_iter().flatten().collect::<Vec<_>>().join("\n\n"))
+/// What follows the being's own texts: what every conversation does, what this
+/// one lacks, and its duties.
+fn rest(lacks: Option<String>, duties: Option<String>) -> String {
+    let all = [Some(COMMON.trim_end().to_owned()), lacks, duties];
+    all.into_iter().flatten().collect::<Vec<_>>().join("\n\n")
 }
 
 #[cfg(test)]

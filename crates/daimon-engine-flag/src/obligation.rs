@@ -71,6 +71,52 @@ pub struct Request {
     pub reason: Option<String>,
 }
 
+/// An open request that a conversation made on what a microphone heard
+/// ([`FlagStore::on_heard`]). Never what it says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnHeard {
+    /// Its obligation.
+    pub id: String,
+    /// The conversation that asked.
+    pub requester: ConversationKey,
+    /// The one that was asked.
+    pub executor: ConversationKey,
+}
+
+impl std::fmt::Display for OnHeard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (id, from, to) = (&self.id, &self.requester, &self.executor);
+        write!(
+            f,
+            "request {id}, which {from} made of {to} on what a microphone heard,"
+        )
+    }
+}
+
+/// Those that a release which says `number` of itself would take as any other,
+/// of the whole host: who has one may ask whoever goes back.
+pub(crate) fn on_heard_in(
+    conn: &rusqlite::Connection,
+    number: u32,
+) -> Result<Vec<OnHeard>, FlagError> {
+    if number >= crate::READS_HEARD {
+        return Ok(Vec::new());
+    }
+    let mut open = conn.prepare(
+        "SELECT id, requester, executor FROM obligations
+         WHERE state = 'open' AND json_extract(author, '$.on_heard') IS NOT NULL
+         ORDER BY created_at, id",
+    )?;
+    let open = open.query_map([], |r| {
+        Ok(OnHeard {
+            id: r.get(0)?,
+            requester: ConversationKey::new(r.get::<_, String>(1)?),
+            executor: ConversationKey::new(r.get::<_, String>(2)?),
+        })
+    })?;
+    Ok(open.collect::<Result<_, _>>()?)
+}
+
 /// A commission that waits for its executor's first word
 /// ([`FlagStore::asked`]). Never what it says.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -894,6 +940,12 @@ impl FlagStore {
         Ok(changed)
     }
 
+    /// The open requests made on what a microphone heard, of every conversation,
+    /// for a release that says `number` of itself.
+    pub fn on_heard(&self, number: u32) -> Result<Vec<OnHeard>, FlagError> {
+        on_heard_in(&self.conn, number)
+    }
+
     /// Obligations in one state (`open`, `returned`, `withdrawn`).
     pub fn obligations_in(&self, state: &str) -> Result<Vec<Obligation>, FlagError> {
         self.obligations_where(OF_STATE, state)
@@ -992,7 +1044,9 @@ impl FlagStore {
     /// [`FlagStore::bind_request`]), all in one transaction: all of it or
     /// nothing. Idempotent. Returns the request its key
     /// holds, as [`FlagStore::request`] does: another one there is the
-    /// requester's to see, and nothing else is written then.
+    /// requester's to see, and nothing else is written then. One made on what a
+    /// microphone heard is not written where an entry that does not know that
+    /// served the asked one last ([`FlagError::NotRead`]).
     pub fn request_direct(
         &mut self,
         r: &Request,
@@ -1002,6 +1056,10 @@ impl FlagStore {
     ) -> Result<Vec<Request>, FlagError> {
         let (who, body) = (r.requester.as_str(), r.body.to_string());
         let tx = self.tx()?;
+        // Whoever asks may have heard it before whoever is asked went back.
+        if !o.author["on_heard"].is_null() && crate::commands::served(&tx, &o.executor)? {
+            crate::aside::reads(&tx, &o.executor, crate::heard::MODULE)?;
+        }
         tx.execute(
             "INSERT INTO requests(requester, consultation, body, state, obligation, at)
              VALUES(?1, ?2, ?3, 'taken', ?4, ?5) ON CONFLICT DO NOTHING",

@@ -177,7 +177,7 @@ pub enum Native {
     /// A complete message of the answer.
     Part(String),
     /// A complete message the harness keeps out of its answer (Codex's
-    /// commentary).
+    /// commentary, Claude's notes between tool calls).
     Aside(String),
     /// A complete message in a turn that is not proven to be its answer: it
     /// goes to the turn that started this tool, and is kept without one.
@@ -2186,6 +2186,7 @@ impl<B: Backend> Driver<B> {
                 .standing_identity
                 .clone()
                 .unwrap_or_else(|| self.identity.clone()),
+            own: self.config.own_text,
             base: self.config.base_context.clone(),
             harness: self.kit.listed_as.into(),
             profile: self.kit.args.profile.clone(),

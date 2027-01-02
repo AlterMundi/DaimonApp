@@ -16,8 +16,9 @@
 //!
 //! A check is a date on the record, read by the core's one clock. Checks are
 //! spaced ever wider and counted over the whole life of the commission; at
-//! the limit it is `blocked` and shown to the human, and is not checked
-//! again. None of it resets the loop brake.
+//! the limit it is `blocked`, its owner is told, and it is not checked
+//! again. The person is shown only what was opened for them: what waits for
+//! another conversation or for a machine is in `/pending`, apart. None of it resets the loop brake.
 
 use std::collections::BTreeSet;
 
@@ -33,9 +34,9 @@ use crate::ids::{ConsultationId, ConversationId, OriginalId, Timestamp, TurnId};
 use crate::model::{
     Attachment, AttemptState, AttemptVia, Audience, Author, Commission, CommissionState,
     ConsultScope, Consultation, ConsultationState, Conversation, InputKind, Obligation,
-    ObligationState, Original, Phase, ProjectMark, Receipts, Report, ReportState, ResultPart,
-    ReturnAddress, Surface, SurfaceEnvelope, TakenOff, TaskEnd, Turn, TurnKind, TurnResult,
-    TurnState, Visibility, Wait, WaitBy, WakeClass, WakeOn, short_time,
+    ObligationState, Original, Phase, Producer, ProjectMark, Receipts, Report, ReportState,
+    ResultPart, ReturnAddress, Surface, SurfaceEnvelope, TakenOff, TaskEnd, Turn, TurnKind,
+    TurnResult, TurnState, Visibility, Wait, WaitBy, WakeClass, WakeOn, short_time,
 };
 use crate::provenance::{Born, Provenance, Told};
 
@@ -86,7 +87,7 @@ pub(super) fn outside_request(o: &Original) -> Option<&str> {
 }
 
 /// Whether nothing works on it, nor will by itself.
-fn rests(o: &Original) -> bool {
+pub(super) fn rests(o: &Original) -> bool {
     o.phase.is_terminal() || matches!(o.phase, Phase::Unanswered { .. })
 }
 
@@ -388,8 +389,7 @@ impl Core {
         }
     }
 
-    /// The checks ran out: `blocked`, told to its owner and shown to the
-    /// human once. Nothing more is checked; whatever still comes reopens it.
+    /// The checks ran out: `blocked`, and its owner is told. Nothing more is checked; whatever still comes reopens it.
     fn checks_ran_out(&mut self, c: &Consultation) {
         let (id, checks) = (&c.id, c.commission.as_ref().map_or(0, |m| m.checks));
         let named = self.named(c);
@@ -413,26 +413,12 @@ impl Core {
             WakeClass::Routine,
             Some(format!("check:{id}:{checks}")),
         );
-        self.show(c, &format!("checked {checks} times and not finished"));
     }
 
-    /// Shows a blocked commission to the human, at its owner's home.
-    /// What two conversations agreed to keep between them is not repeated.
+    /// Shows the person what was opened for them, at its owner's home.
     fn show(&mut self, c: &Consultation, why: &str) {
-        let text = self.blocked_text(c, why);
+        let text = format!("Blocked: commission {}, {}: {why}", c.id, self.named(c));
         self.notice_home(&c.from, c.original.iter().cloned().collect(), text);
-    }
-
-    fn blocked_text(&self, c: &Consultation, why: &str) -> String {
-        if c.visibility == Visibility::Private {
-            format!(
-                "Blocked: commission {}, asked to {}. What was said is private between the two conversations; this one was told why.",
-                c.id,
-                self.asked_as(c)
-            )
-        } else {
-            format!("Blocked: commission {}, {}: {}", c.id, self.named(c), why)
-        }
     }
 
     /// The commissions of a conversation that are blocked now, oldest first:
@@ -777,16 +763,16 @@ impl Core {
         let Some(m) = &c.commission else {
             return String::new();
         };
-        let reported = m.reports.last();
-        if let Some(r) = reported.filter(|r| r.state == ReportState::Blocked) {
-            return r.text.clone();
-        }
         let given = m.returns.last().and_then(|r| self.state.originals.get(r));
+        let reported = m.reports.last().filter(|r| r.state == ReportState::Blocked);
         match given {
-            Some(answer) if m.checks < self.config.commission_checks => {
-                let authored = answer.text.split(CORRECTIONS).next();
-                authored.unwrap_or_default().to_string()
+            // What a turn reported came back with what is said of its guide.
+            Some(answer) if reported.is_some_and(|r| r.turn.is_some()) => authored(answer),
+            _ if reported.is_some() => {
+                let text = reported.map_or("", |r| r.text.as_str());
+                reported_apart(c).tells(text).text().to_string()
             }
+            Some(answer) if m.checks < self.config.commission_checks => authored(answer),
             _ => format!("checked {} times and not finished", m.checks),
         }
     }
@@ -795,7 +781,7 @@ impl Core {
     fn unread_check(&self, conversation: &ConversationId, key: &str) -> bool {
         self.state
             .dedup
-            .get(&(conversation.clone(), key.to_string()))
+            .get(&(conversation.clone(), Producer::Own, key.to_string()))
             .and_then(|o| self.state.originals.get(o))
             .is_some_and(|o| !rests(o))
     }
@@ -949,8 +935,6 @@ impl Core {
         let rid = self.queue_return(&c, told, key);
         let mut c = self.state.consultations.get(cid).cloned()?;
         let mut m = c.commission.take().unwrap_or_default();
-        // Shown once: both sides' checks may run out.
-        let shown = m.state == CommissionState::Blocked;
         m.state = state;
         m.returns.push(rid.clone());
         if state.closes() {
@@ -967,8 +951,6 @@ impl Core {
             self.emit(EventKind::ConsultationClosed {
                 consultation: cid.clone(),
             });
-        } else if state == CommissionState::Blocked && !shown {
-            self.show(&c, &told.shortened(|t| clip(t, SHOWN)));
         }
         Some(rid)
     }
@@ -2090,19 +2072,18 @@ impl Core {
             }
             ReportState::Blocked => {
                 self.put_consultation(c.clone());
-                if !shown {
-                    let by = Provenance::of(Born::Apart {
-                        project: c.project.as_ref().map(|p| p.id.as_str()),
-                        why: REPORTED_APART,
-                    });
-                    self.show(&c, &by.tells(text).shortened(|t| clip(t, SHOWN)));
+                if for_person(&c) && !shown {
+                    self.show(
+                        &c,
+                        &reported_apart(&c).tells(text).shortened(|t| clip(t, SHOWN)),
+                    );
                 }
                 format!(
-                    "Commission {cid} is blocked and was shown to the human. An answer or the end of the work reopens it; report closes it.{}",
+                    "Commission {cid} is blocked{}",
                     if for_person(&c) {
-                        ""
+                        " and was shown to the human. Report closes it."
                     } else {
-                        " /pending lists it apart from what waits for the human: if it needs them, open that for them too (report with what, and no commission)."
+                        ". An answer or the end of the work reopens it; report closes it. The human was not told, and /pending lists it apart from what waits for them: if it needs them, open that for them too (report with what, and no commission)."
                     }
                 )
             }
@@ -2299,9 +2280,23 @@ fn number(id: &ConsultationId) -> &str {
     id.0[digits..].trim_start_matches('0')
 }
 
+/// What is said of words that no turn answers for.
+fn reported_apart(c: &Consultation) -> Provenance {
+    Provenance::of(Born::Apart {
+        project: c.project.as_ref().map(|p| p.id.as_str()),
+        why: REPORTED_APART,
+    })
+}
+
+/// A return without the corrections that the person gave meanwhile.
+fn authored(answer: &Original) -> String {
+    let text = answer.text.split(CORRECTIONS).next();
+    text.unwrap_or_default().to_string()
+}
+
 /// Whether the conversation opened it for the person: asked of nobody else,
 /// with no external work or wait behind it.
-fn for_person(c: &Consultation) -> bool {
+pub(super) fn for_person(c: &Consultation) -> bool {
     c.from == c.to && c.wait().is_none() && c.commission.is_some()
 }
 
