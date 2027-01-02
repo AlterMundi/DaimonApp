@@ -47,8 +47,6 @@ pub(crate) struct Place {
     pub thread: Option<i64>,
     /// Its title, where the store has none.
     pub name: String,
-    /// What the being is called.
-    pub being: String,
     /// The folder of its entry, where it says whether it is the general one.
     pub dir: PathBuf,
     /// Where its entry says how it is.
@@ -257,11 +255,11 @@ impl Follower {
         if let Some((session, native, title)) = found {
             it.topic = Some(topic(session, of.chat, of.thread, native.as_deref()));
             it.session = Some(session);
-            it.name = title.filter(|t| !t.is_empty()).unwrap_or(it.name);
-            // The general one is where the person talks to the being: it has its
-            // name, and not one that was taken from what was said first.
-            if crate::submit::is_general(&of.dir) && !self.named(table)? {
-                it.name.clone_from(&of.being);
+            // The general one is where the person talks to the being: what its entry
+            // is called is the name of the being, and a title that was taken from
+            // what was said first is not.
+            if !crate::submit::is_general(&of.dir) || self.named(table)? {
+                it.name = title.filter(|t| !t.is_empty()).unwrap_or(it.name);
             }
         }
         Ok(it)

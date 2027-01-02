@@ -117,10 +117,11 @@ on its way or in doubt. Only the app knows what it has in doubt, so it is the ap
 
 ## What the general conversation is called
 
-The one whose `reception.json` says `"general": true` is called as the being (`being` in
-`entry.json`), unless the person gave it a name with `/rename`: that one stays. A title that was
+The one whose `reception.json` says `"general": true` is called as the being, which is
+`conversation.name` in its `entry.json`, unless the person gave it a name with `/rename`: that one stays. A title that was
 taken from what was said first is no name. Its entry writes it in the index, and the door shows
-what is there.
+what is there. `being` in the same file is not a name: it is the key of the body and of the
+memory, and stays when a being is called in another way.
 
 ## Letting an app in by name
 
