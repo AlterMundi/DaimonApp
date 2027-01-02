@@ -400,20 +400,26 @@ impl Index {
     /// What is there under the key of a row.
     fn there(conn: &Connection, l: &Line) -> Result<Option<There>, Error> {
         let mut one = conn.prepare_cached(
-            "SELECT seq,at,shown,links,core,doc,id,part FROM stream
+            "SELECT seq,at,shown,links,core,doc,id,part,moved FROM stream
              WHERE source=?1 AND key=?2 AND kind=?3",
         )?;
         let found = one.query_row(params![l.source, l.key, l.kind], |r| {
             let place: (i64, String, Option<String>) = (r.get(0)?, r.get(1)?, r.get(2)?);
             let links: String = r.get(3)?;
             let words: [Option<String>; 4] = [r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?];
-            Ok((place, links, words))
+            Ok((place, links, words, r.get::<_, bool>(8)?))
         });
-        let Some(((seq, at, shown), links, [core, doc, id, part])) = found.optional()? else {
+        let Some(((seq, at, shown), links, [core, doc, id, part], moved)) = found.optional()?
+        else {
             return Ok(None);
         };
         if seq != l.seq || at != l.at || shown != l.shown {
             return Ok(Some(There::Other));
+        }
+        // What was brought of before has words of its own, and says who wrote them by
+        // all that is known of it: both stay.
+        if moved && core.is_some() {
+            return Ok(Some(There::Same));
         }
         let wordless = match (&l.words, core) {
             (None, _) => false,

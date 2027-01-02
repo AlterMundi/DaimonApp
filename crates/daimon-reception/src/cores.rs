@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use daimon_core::files::digest_of;
 use daimon_core::history::PAST;
-use daimon_core::model::{Attachment, Audience, Delivery, Original, Turn};
+use daimon_core::model::{
+    Attachment, Audience, Author, AuthorEvidence, Delivery, Original, Surface, TRIBE_MEMBER, Turn,
+};
 use daimon_engine_flag::{identity, read_kept_file};
 use daimon_stream::{Conversation, Words, words};
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, params};
@@ -58,6 +60,32 @@ impl Cores {
         } else {
             self.said(of, &at.id)
         }
+    }
+
+    /// How an app calls who wrote it, if it was not its person. By the document, and
+    /// not by what the row says: a row says `human` of whoever wrote in a group.
+    /// One that is not there is of nobody known.
+    pub fn another(&mut self, of: &Conversation, at: &Words) -> Result<Option<String>, Lacks> {
+        let original: Original = match self.document(&of.store, "original", &at.id) {
+            Err(Lacks::Gone) => return Ok(Some("author unknown".into())),
+            found => found?,
+        };
+        let nobody_told =
+            original.envelope.as_ref().and_then(|e| e.author) == Some(AuthorEvidence::Presumed);
+        Ok(match original.effective_author() {
+            Author::Human { id } if id.0 == TRIBE_MEMBER || original.surface == Surface::Matrix => {
+                Some(TRIBE_MEMBER.into())
+            }
+            Author::Human { .. } if nobody_told => Some("author unknown".into()),
+            Author::Human { id } if id.0 == self.person => None,
+            Author::Human { .. } => Some("another person".into()),
+            Author::Module { name } | Author::ExternalWriter { label: name } => Some(name),
+            Author::Conversation { .. } => Some("another conversation".into()),
+            Author::Session { name, .. } => {
+                Some(name.unwrap_or_else(|| "another conversation".into()))
+            }
+            Author::Core => Some("the core".into()),
+        })
     }
 
     /// What was said, whole. The old Gateway sent a long one in parts, with one

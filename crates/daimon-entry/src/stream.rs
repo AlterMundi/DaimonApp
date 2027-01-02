@@ -1385,17 +1385,14 @@ fn stage_files(config: &Config, rows: &[&Row]) {
             if f["bytes"].as_u64().is_none_or(|n| n > MAX_FILE_BYTES) {
                 continue;
             }
-            let keep = || daimon_engine_flag::keep_gateway_file(&config.flag_store, sha);
-            let kept = match keep() {
-                Ok(false) if row.kind == "original" => {
-                    if let Ok(bytes) = std::fs::read(config.attachments().join(sha)) {
-                        stage(&config.flag_store, sha, &bytes);
-                    }
-                    keep()
-                }
-                kept => kept,
-            };
-            match kept {
+            // Also one that is kept already: who serves the web reads only what is
+            // staged, and this message is of now.
+            if row.kind == "original"
+                && let Ok(bytes) = std::fs::read(config.attachments().join(sha))
+            {
+                stage(&config.flag_store, sha, &bytes);
+            }
+            match daimon_engine_flag::keep_gateway_file(&config.flag_store, sha) {
                 Ok(true) => {}
                 Ok(false) => eprintln!("daimon-entry: app_stream: {sha}: nobody staged it"),
                 Err(e) => eprintln!("daimon-entry: app_stream: {sha}: {e}"),

@@ -371,6 +371,13 @@ impl Door {
         let doc = serde_json::from_str::<Option<Map<String, Value>>>(&row.links);
         let mut doc = doc.ok().flatten();
         if let Some(doc) = &mut doc {
+            if row.kind == "original"
+                && doc.get("role").is_some_and(|role| role == "human")
+                && let Some(another) = self.another(row, known)?
+            {
+                doc.insert("role".into(), "peer".into());
+                doc.insert("author".into(), another.into());
+            }
             // How its text is cut is of the row that it was made from.
             doc.remove("cut");
             doc.remove("chars");
@@ -396,6 +403,18 @@ impl Door {
             text,
             doc,
         })
+    }
+
+    /// Who wrote a row that says that the person did, if its document says another.
+    /// One with no words has no document, and is as it was written.
+    fn another(&mut self, row: &Line, known: &Known) -> Result<Option<String>, Refusal> {
+        let Some(at) = &row.words else {
+            return Ok(None);
+        };
+        match known.get(&at.core) {
+            Some(of) => Ok(self.cores.another(of, at)?),
+            None => Ok(Some("author unknown".into())),
+        }
     }
 
     /// The words of a row; none where it has none.

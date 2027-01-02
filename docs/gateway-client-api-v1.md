@@ -410,6 +410,9 @@ readers are not switched yet.
   status, since nothing waits for it there). `doc.message_id` is the id under
   which the presentation has the same message (`matrix-inbox:MESSAGE` or
   `matrix:MESSAGE`): a client that reads both shows it once.
+  The door of the apps (`daimon-reception`) gives role `human` only where the
+  document of the row is of the paired person: where it is of another, or there
+  is none, the role is `peer` and `author` says whose it is or `author unknown`.
   Who wrote over Matrix has `name` too, when the owner's labels registry names
   that being.
   What a microphone heard that calls the daimon is an `original` of

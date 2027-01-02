@@ -128,6 +128,16 @@ pub fn stage_gateway_file(store: &Path, bytes: &[u8]) -> Result<String, FlagErro
             Err(FlagError::File("a staged file changed".into()))
         };
     }
+    // One that a row names is there under another name: this is one more of it, and
+    // no copy. Who serves the web reads only this folder.
+    let linked = || {
+        let _held = hold(&dir, FlockOperation::LockExclusive)?;
+        std::fs::hard_link(kept_files(store).join(&sha), &path)?;
+        std::fs::File::open(&path)?.set_modified(SystemTime::now())
+    };
+    if read_in(&kept_files(store), &sha, bytes.len() as u64).is_ok() && linked().is_ok() {
+        return Ok(sha);
+    }
     // Of this call alone: the same bytes may come twice at once, also to one
     // process, and each of the two is kept whole under the one name.
     let call = CALLS.fetch_add(1, Ordering::Relaxed);
@@ -838,6 +848,15 @@ mod tests {
             as_before(&store).map_err(|e| file_error("test", e))?;
             assert!(read_gateway_file(&store, &named, 9).is_err(), "swept");
             assert_eq!(read_kept_file(&store, &named, 9)?, b"named");
+            // And once more: who serves the web reads only what is staged.
+            assert_eq!(stage_gateway_file(&store, b"named")?, named);
+            s.bound_gateway_files(&store)?;
+            assert_eq!(read_gateway_file(&store, &named, 9)?, b"named");
+            assert_eq!(
+                inode(gateway_files(&store)).ok(),
+                inode(kept_files(&store)).ok(),
+                "no copy"
+            );
         }
         aged(&store, &other, KEPT * 2).ok();
         s.bound_gateway_files(&store)?;
@@ -853,7 +872,7 @@ mod tests {
             "its row may be to come"
         );
         assert!(let_go_after(&store, &named, Duration::ZERO)?);
-        assert!(read_kept_file(&store, &named, 9).is_err());
+        assert!(all_kept(&store)?.is_empty(), "only the staged name is left");
         std::fs::remove_dir_all(&dir).map_err(|e| file_error("test", e))
     }
 

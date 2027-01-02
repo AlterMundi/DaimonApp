@@ -75,6 +75,34 @@ fn a_row_that_is_not_as_it_was_is_told() {
     assert_eq!(has, ["a", "2027-01-01T00:00:00.000Z", "1:2", &*told.links]);
 }
 
+/// The entry of its conversation reads its own rows as it starts: one that was
+/// brought of before has other words, and says of whom they are. One that was
+/// brought with nothing to read gets what its entry says.
+#[test]
+fn what_was_brought_of_before_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut index = Index::open(&dir.path().join(FILE), "100").unwrap();
+    let (mut brought, mut bare) = (line(1, "a"), line(2, "b"));
+    brought.words.as_mut().unwrap().id = "o-moved-a".into();
+    brought.links = r#"{"role":"peer"}"#.into();
+    bare.words = None;
+    index.put(&[brought, bare]).unwrap();
+    let conn = &index.conn;
+    conn.execute("UPDATE stream SET moved=1", []).unwrap();
+    assert!(index.put(&[line(1, "a"), line(2, "b")]).unwrap().is_empty());
+    let has = |seq: i64| -> (String, String) {
+        (index.conn)
+            .query_row("SELECT id,links FROM stream WHERE seq=?1", [seq], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap()
+    };
+    assert_eq!(has(1), ("o-moved-a".into(), r#"{"role":"peer"}"#.into()));
+    assert_eq!(has(2), ("b".into(), "{}".into()));
+    let other = line(3, "a");
+    assert_eq!(index.put(std::slice::from_ref(&other)).unwrap(), [other]);
+}
+
 /// What there is to see of a database, without changing it.
 fn seen(path: &std::path::Path) -> (Vec<u8>, String, i64, u32) {
     use std::os::unix::fs::PermissionsExt as _;

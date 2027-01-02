@@ -210,6 +210,70 @@ fn what_is_not_kept_is_said_and_what_cannot_be_read_is_an_error() {
     assert!(matches!(door.answer(&events), Err(Refusal::Unavailable(_))));
 }
 
+/// Its entry writes `human` of whoever wrote in a group, and a document may not be
+/// there any more. What is not of the person never comes as theirs.
+#[test]
+fn a_row_is_of_the_person_only_where_its_document_is() {
+    let mut being = Being::new();
+    let wrote = |id: &str, author: Value| wrote(id, &author, "Hola", &json!([]));
+    let mut mention = wrote("o-5", human());
+    mention["surface"] = "matrix".into();
+    mention["dedup"] = "tribu:1".into();
+    let mut presumed = wrote("o-6", human());
+    presumed["envelope"] = json!({"chat_type": null, "raw": null, "author": "presumed"});
+    for (seq, doc) in [
+        (1, wrote("o-1", human())),
+        (2, wrote("o-2", json!({"kind": "human", "id": "999"}))),
+        (3, wrote("o-3", json!({"kind": "module", "name": "goal"}))),
+        (5, mention),
+        (6, presumed),
+    ] {
+        being.keeps("original", &doc);
+        let words = Some(("original", doc["id"].as_str().unwrap()));
+        being.linked(
+            seq,
+            "original",
+            "1:8",
+            words,
+            None,
+            &json!({"role": "human"}),
+        );
+    }
+    let gone = Some(("original", "o-none"));
+    being.linked(4, "original", "1:8", gone, None, &json!({"role": "human"}));
+    let authored = json!({"role": "authored"});
+    being.linked(
+        7,
+        "original",
+        "1:8",
+        Some(("original", "o-3")),
+        None,
+        &authored,
+    );
+    let all = page(
+        &mut being.door(),
+        &json!({"operation": "stream.events", "before": 0}),
+    );
+    let who = |doc: &Map<String, Value>| {
+        let of = |name| Some(doc.get(name)?.as_str()?.to_owned());
+        (of("role").unwrap(), of("author"))
+    };
+    let all: Vec<_> = (all.items.iter())
+        .map(|i| who(i.doc.as_ref().unwrap()))
+        .collect();
+    let peer = |name: &str| ("peer".to_owned(), Some(name.to_owned()));
+    let expected = [
+        ("human".to_owned(), None),
+        peer("another person"),
+        peer("goal"),
+        peer("author unknown"),
+        peer("tribe-member"),
+        peer("author unknown"),
+        ("authored".to_owned(), None),
+    ];
+    assert_eq!(all, expected);
+}
+
 /// That a row points to it is no permission.
 #[test]
 fn nothing_said_to_another_is_given() {
