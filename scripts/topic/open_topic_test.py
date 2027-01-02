@@ -268,20 +268,36 @@ class Case(unittest.TestCase):
         self.assertTrue(said[0]['summary'].endswith('the harness is another') and 'could not do' not in said[0]['summary'])
         self.assertLess(said[1]['summary'].index('t61: its directory is broken'), said[1]['summary'].index('the harness is another'))
 
-    def test_what_the_model_has_beside_its_own_files_is_one_for_all_and_another_harness_of_it_is_left_out(self):
+    def test_what_the_model_has_beside_its_own_files_is_one_for_all(self):
         (self.model / 'login/home').mkdir(parents=True)
         (self.model / 'client.json').write_text('{}')
         (self.model / 'core').mkdir()
         args = ['--state-dir', f'{self.model}/core/adapter', '--option', f'client={self.model}/client.json', '--env', f'HOME={self.model}/login/home', '--env', f'GONE={self.model}/gone']
         self.entry['adapter']['args'] = args
-        self.entry['adapters'] = {'codex': {'program': 'x', 'mcp_servers': f'{self.model}/mcp-servers.other.json'}}
         at = self.at()
         self.host().stage('t60', at, NEW('100:60', 'Garden'))
         entry = json.loads((at / 'entry.json.next').read_text())
-        self.assertNotIn('adapters', entry)
         self.assertEqual(entry['adapter']['args'], ['--state-dir', f'{at}/core/adapter', '--option', f'client={self.model}/client.json',
                                                     '--env', f'HOME={self.model}/login/home', '--env', f'GONE={at}/gone'])
         self.assertEqual((entry['dir'], entry['conversation']['id']), (f'{at}/core', '100:60'))
+
+    def test_it_can_be_switched_to_each_harness_of_the_model_with_a_list_of_servers_of_its_own(self):
+        listed = self.model / 'mcp-servers.other.json'
+        listed.write_text(json.dumps({'servers': [{'name': 'dmk', 'args': [f'{self.model}/dmk.json', f'{self.model}/core/x']}]}))
+        (self.model / 'dmk.json').write_text('{}')
+        args = ['--state-dir', f'{self.model}/core/adapter']
+        self.entry['adapters'] = {'antigravity': {'program': 'y', 'args': args, 'mcp_servers': str(listed)}, 'muse': {'program': 'z', 'args': args},
+                                  'codex': {'program': 'x', 'mcp_servers': f'{self.model}/gone.json'}}
+        at, host = self.at(), self.host()
+        host.stage('t60', at, NEW('100:60', 'Garden'))
+        mine = ['--state-dir', f'{at}/core/adapter']
+        self.assertEqual(json.loads((at / 'entry.json.next').read_text())['adapters'],
+                         {'antigravity': {'program': 'y', 'args': mine, 'mcp_servers': f'{at}/mcp-servers.antigravity.json'}, 'muse': {'program': 'z', 'args': mine}})
+        staged = at / 'mcp-servers.antigravity.json.next'
+        self.assertEqual(json.loads(staged.read_text())['servers'][0]['args'][:2], [f'{self.model}/dmk.json', f'{at}/core/x'])
+        self.assertEqual(staged.stat().st_mode & 0o777, 0o600)
+        # An entry does not start with a list that is not there: it cannot be switched to that one, and it is said.
+        self.assertIn('cannot be switched to codex', host.notes[-1])
 
     def test_the_settings_of_projects_go_in_their_own_file_as_the_model_has_them(self):
         theirs, at = self.model / 'projects.json', self.at()

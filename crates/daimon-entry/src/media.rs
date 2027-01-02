@@ -23,7 +23,7 @@ use std::io::{ErrorKind, Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -35,13 +35,16 @@ use daimon_core::host::HostHandle;
 use daimon_core::ids::ConversationId;
 use daimon_core::model::{Attachment, InputKind};
 use daimon_engine_flag::JournalEntry;
-use daimon_stream::words::{KEPT_FOR_IT, KEPT_OF_APP, NOT_GIVEN, OPEN_IT, kept_as};
+use daimon_engine_flag::transcriber::Failed;
+use daimon_stream::words::{
+    KEPT_FOR_IT, KEPT_OF_APP, NOT_GIVEN, OPEN_IT, SAID, kept_as, with_said,
+};
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::http::{self, Saved};
-use crate::{Config, call};
+use crate::{Config, Flag, call, now};
 
 /// The largest picture that goes in a prompt.
 const MAX_PICTURE: u64 = 4 * 1024 * 1024;
@@ -60,6 +63,9 @@ const SWEEP: Duration = Duration::from_secs(3600);
 /// day after the last waiting message that carried it.
 const KEPT: Duration = Duration::from_secs(25 * 3600);
 const STOPPED: &str = "the person stopped";
+const NOT_WRITTEN: &str = "it could not be written down; send it again or write it";
+/// What it needs is missing on this host, so it began nothing (#2199).
+const CANNOT_BEGIN: &str = "the command that writes voice down cannot begin on this host: a module, a program or its binding is missing there; write it, or send it again once that is repaired";
 const NOT_TWICE: &str = "this entry stopped while it was written down, which is not asked twice";
 /// Runs a command, and ends its whole group when the standard input closes:
 /// this entry holds the other end, so no command outlives it, however it ends.
@@ -69,6 +75,9 @@ command=$!
 { read -r _ <&3; kill -9 0; } >/dev/null &
 exec 3<&- >/dev/null
 wait $command"#;
+/// Where the door says which file of a message is a recording, in what it says of
+/// the client.
+const SPOKEN: &str = "spoken";
 /// How much of a transcript the person is shown.
 const SHOWN: usize = 1_800;
 /// How long a download may be silent: a local Bot API answers `getFile`
@@ -125,6 +134,8 @@ pub(crate) struct Brought {
     /// The digest under which the door of the apps left it beside the journal.
     /// None: it is at Telegram.
     left: Option<String>,
+    /// It came with what they wrote, or with files: those go in its message too.
+    beside: bool,
 }
 
 /// What the person said in an app: the recording that its item names.
@@ -139,6 +150,23 @@ pub(crate) fn recorded(file: &Value) -> Option<Brought> {
         bytes: 0,
         seconds: 0,
         left: Some(of("sha256")?),
+        beside: false,
+    })
+}
+
+/// The same, where it is one of the files of a message: the client says which one
+/// its microphone made. An earlier release does not look at it, and gives it as a file.
+pub(crate) fn recorded_beside(p: &Value) -> Option<Brought> {
+    let its = p["client"][SPOKEN].as_str()?;
+    let sound = |f: &&Value| {
+        f["media_type"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("audio/"))
+    };
+    let file = (p["files"].as_array()?.iter()).find(|f| f["sha256"] == its && sound(f))?;
+    Some(Brought {
+        beside: true,
+        ..recorded(file)?
     })
 }
 
@@ -193,10 +221,26 @@ pub(crate) fn brought(m: &Value) -> Option<Brought> {
         bytes: size(file),
         seconds: file["duration"].as_u64().unwrap_or(0),
         left: None,
+        beside: false,
     })
 }
 
 impl Brought {
+    /// The digest of a recording that came with more, which is read apart.
+    pub(crate) fn beside(&self) -> Option<&str> {
+        self.left.as_deref().filter(|_| self.beside)
+    }
+
+    /// What the person is told of one that has no words, and why.
+    fn unsaid(why: &str, after: [&str; 2]) -> String {
+        format!(
+            "[No se pudo transcribir la grabación: {}.{}]\n[The recording was not written down: {why}.{}]",
+            spanish(why),
+            after[0],
+            after[1],
+        )
+    }
+
     /// The name of its copy in `incoming/`: the beginning of its digest, so
     /// that the same file has the same name after any restart and two files
     /// never one, and its own name with only plain characters, and an ending
@@ -346,8 +390,12 @@ fn spanish(why: &str) -> String {
         ),
         ("nothing is heard in it", "no se oye nada"),
         (
-            "it could not be written down; send it again or write it",
+            NOT_WRITTEN,
             "no se pudo transcribir; envialo de nuevo o escribilo",
+        ),
+        (
+            CANNOT_BEGIN,
+            "el comando que transcribe no puede arrancar en esta máquina: le falta un módulo, un programa o su configuración; escribilo, o envialo de nuevo cuando se arregle",
         ),
         (
             CHANGED,
@@ -407,11 +455,17 @@ fn transcript(said: &str) -> String {
     if told.len() < said.len() {
         told.push_str(" [...]");
     }
-    format!("Transcripción automática · Automatic voice transcript:\n{told}")
+    format!("{SAID}{told}")
 }
 
+/// What is said after it where the conversation has the sound.
+const AS_SOUND: [&str; 2] = [
+    " Se la pasé a la conversación como audio.",
+    " The conversation has it as a sound.",
+];
+
 /// The message as the conversation gets it, when anything is left of it, and
-/// what the person is told.
+/// what the person is told. What it has already stays with it.
 pub(crate) fn finish(
     mut message: Incoming,
     brought: &Brought,
@@ -422,18 +476,21 @@ pub(crate) fn finish(
     match got {
         Got::File(file) => {
             message.kind = InputKind::File;
-            message.attachments = vec![file];
-            (Some(message), None)
+            message.attachments.push(file);
+            let told = (brought.beside).then(|| Brought::unsaid(NOT_TWICE, AS_SOUND));
+            (Some(message), told)
         }
         Got::Speech(said, file) => {
             let told = transcript(&said);
             message.kind = InputKind::VoiceTranscript;
-            message.text = if caption {
+            message.text = if brought.beside {
+                with_said(&message.text, &said)
+            } else if caption {
                 format!("{}\n{said}", message.text)
             } else {
                 said
             };
-            message.attachments = file.into_iter().collect();
+            message.attachments.extend(file);
             // The app shows the words where the person said them.
             (Some(message), brought.left.is_none().then_some(told))
         }
@@ -476,13 +533,9 @@ pub(crate) fn finish(
             let _ = write!(told, "📎 {} · {} → {shown}", file.name, size(file.bytes));
             if brought.left.is_some() {
                 // They saw no words of it: why, and that it is not lost.
-                told = format!(
-                    "[No se pudo transcribir la grabación: {}. Se la pasé a la conversación como audio.]\n\
-                     [The recording was not written down: {why}. The conversation has it as a sound.]",
-                    spanish(&why)
-                );
+                told = Brought::unsaid(&why, AS_SOUND);
             }
-            message.attachments = vec![file];
+            message.attachments.push(file);
             (Some(message), Some(told))
         }
         Got::Unkept { said, why } => {
@@ -501,6 +554,10 @@ pub(crate) fn finish(
             message.text = text.join("\n");
             message.kind = InputKind::VoiceTranscript;
             (Some(message), Some(told))
+        }
+        // It is among the files of its message, as any other.
+        Got::Nothing(why) if brought.beside => {
+            (Some(message), Some(Brought::unsaid(&why, ["", ""])))
         }
         Got::Nothing(why) if caption => {
             message.text = format!(
@@ -551,6 +608,7 @@ impl Stopped {
 pub(crate) struct Media {
     handle: HostHandle,
     config: Config,
+    flag: Arc<Flag>,
     jobs: BTreeMap<u64, (JoinHandle<Got>, Stopped)>,
     swept: Option<Instant>,
     /// The receipts of an entry before this one were looked at.
@@ -560,10 +618,11 @@ pub(crate) struct Media {
 }
 
 impl Media {
-    pub fn new(handle: &HostHandle, config: &Config) -> Self {
+    pub fn new(handle: &HostHandle, config: &Config, flag: &Arc<Flag>) -> Self {
         Self {
             handle: handle.clone(),
             config: config.clone(),
+            flag: flag.clone(),
             jobs: BTreeMap::new(),
             swept: None,
             looked: false,
@@ -590,6 +649,7 @@ impl Media {
             let reader = Reader {
                 handle: self.handle.clone(),
                 config: self.config.clone(),
+                flag: self.flag.clone(),
                 receipt: self.receipt(seq),
                 stopped: Stopped::default(),
             };
@@ -926,6 +986,7 @@ type NotGiven = (Option<String>, String);
 struct Reader {
     handle: HostHandle,
     config: Config,
+    flag: Arc<Flag>,
     receipt: PathBuf,
     stopped: Stopped,
 }
@@ -1325,7 +1386,8 @@ impl Reader {
 
     /// Speech as text, as the old engine takes it: the whole clip is decoded
     /// first and silence is not sent; the command runs once, and what it did
-    /// not finish is not asked again.
+    /// not finish is not asked again. Only one that could not begin, and called
+    /// no provider for sure, is tried again a few times.
     fn transcribe(&self, file: &Attachment, path: &Path) -> Result<String, String> {
         let voice = self.config.voice.as_ref();
         let voice = voice.ok_or("this entry has nobody to write it down")?;
@@ -1347,12 +1409,71 @@ impl Reader {
             return Err("nothing is heard in it".into());
         }
         self.reached(&Step::AskedWith(file.clone()))?;
-        let mut command = tied(program);
-        command.args(args).arg(path);
         let wait = Duration::from_secs(voice.timeout_seconds);
-        run(command, 64 * 1024, wait, &self.stopped)
-            .and_then(|out| said(&out))
-            .ok_or_else(|| "it could not be written down; send it again or write it".into())
+        for tries in 1.. {
+            // Asked before, and then it is not run: that it is missing after it
+            // ran does not say that it called nobody.
+            let failed = if there(program) {
+                let mut command = tied(program);
+                command.args(args).arg(path);
+                let Some((out, status)) = ran(command, 64 * 1024, wait, &self.stopped) else {
+                    break;
+                };
+                if status.success() {
+                    let said = said(&out).ok_or(NOT_WRITTEN)?;
+                    self.transcriber_works(true);
+                    return Ok(said);
+                }
+                Failed::of(&out, status.code())
+            } else {
+                Failed::NO_PROGRAM
+            };
+            let again = failed.again_after(tries);
+            eprintln!(
+                "daimon-entry: a voice message was not written down: {}, a provider called: {}, try {tries}, {}",
+                if failed.not_started {
+                    "the command could not begin"
+                } else {
+                    "the command failed"
+                },
+                failed
+                    .provider_called
+                    .map_or("not known", |called| if called { "maybe" } else { "no" }),
+                again.map_or("not tried again".into(), |wait| format!(
+                    "again in {} s",
+                    wait.as_secs()
+                )),
+            );
+            if !failed.not_started {
+                break;
+            }
+            self.transcriber_works(false);
+            let until = Instant::now() + again.ok_or(CANNOT_BEGIN)?;
+            while Instant::now() < until {
+                if self.stopped.is() {
+                    return Err(STOPPED.into());
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        Err(NOT_WRITTEN.into())
+    }
+
+    /// Said where the Gateway reads it, which raises one alert for this host.
+    fn transcriber_works(&self, works: bool) {
+        if let Some(Err(e)) = self.flag.with(|s| s.transcriber_works(works, now())) {
+            eprintln!("daimon-entry: whether voice can be written down is not noted: {e}");
+        }
+    }
+}
+
+/// Whether a program is there to be started, by its path or its name.
+fn there(program: &str) -> bool {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    if program.contains('/') {
+        Path::new(program).exists()
+    } else {
+        std::env::split_paths(&path).any(|dir| dir.join(program).exists())
     }
 }
 
@@ -1489,19 +1610,19 @@ pub(crate) fn tied(program: &str) -> Command {
 
 /// What a command writes, when it ends well: see [`ran`].
 fn run(command: Command, most: u64, wait: Duration, stopped: &Stopped) -> Option<Vec<u8>> {
-    let (out, well) = ran(command, most, wait, stopped)?;
-    well.then_some(out)
+    let (out, status) = ran(command, most, wait, stopped)?;
+    status.success().then_some(out)
 }
 
 /// What a command writes, when it ends in time with no more than `most`
-/// bytes, and the person does not stop; and whether it ended well. Nothing it
+/// bytes, and the person does not stop; and how it ended. Nothing it
 /// started outlives it.
 pub(crate) fn ran(
     mut command: Command,
     most: u64,
     wait: Duration,
     stopped: &Stopped,
-) -> Option<(Vec<u8>, bool)> {
+) -> Option<(Vec<u8>, ExitStatus)> {
     let end = Instant::now() + wait;
     command.process_group(0);
     command.stdin(Stdio::piped()).stderr(Stdio::null());
@@ -1524,17 +1645,17 @@ pub(crate) fn ran(
         }
     };
     let out = out.filter(|o| o.len() as u64 <= most);
-    let mut well = None;
+    let mut ended = None;
     while out.is_some() && goes_on() {
         if let Ok(Some(status)) = child.try_wait() {
-            well = Some(status.success());
+            ended = Some(status);
             break;
         }
         std::thread::sleep(tick);
     }
     let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
     let _ = child.wait();
-    out.zip(well)
+    out.zip(ended)
 }
 
 #[cfg(test)]
@@ -1654,7 +1775,8 @@ mod tests {
             "this entry has nobody to write it down",
             "it cannot be decoded, or is longer than two minutes",
             "nothing is heard in it",
-            "it could not be written down; send it again or write it",
+            NOT_WRITTEN,
+            CANNOT_BEGIN,
             LOST,
             CHANGED,
         ] {

@@ -137,6 +137,33 @@ fn the_status_says_what_runs_and_what_waits() {
     let told = text(&core, Timestamp(2_000), &c, &reports, &chosen);
     let line = "Harness version: 3, not the qualified one (2)";
     assert!(has(&told, line), "{told}");
+    let place = |more: serde_json::Value| {
+        let mut r = json!({"harness": "h", "version": "h 3", "appendix": "h-2", "exact": true,
+                           "why": null, "outcome": "accepted"});
+        for (k, v) in more.as_object().into_iter().flatten() {
+            r[k] = v.clone();
+        }
+        write("identity-placement.json", r);
+        text(&core, Timestamp(2_000), &c, &reports, &chosen)
+    };
+    assert!(!place(json!({})).contains("Identity:"));
+    for (more, line) in [
+        (
+            json!({"exact": false}),
+            "Identity: first, with the operating text h-2: there is none reviewed for h 3",
+        ),
+        (
+            json!({"appendix": null, "exact": null, "why": "no h appendix"}),
+            "Identity: after the harness's own text, not before it. Reason: no h appendix",
+        ),
+        (
+            json!({"outcome": "failed"}),
+            "Identity: the harness did not take the start that carried it",
+        ),
+    ] {
+        let told = place(more);
+        assert!(has(&told, line), "{line}\n{told}");
+    }
     write(
         "mcp-servers.json",
         json!({"harness": "h", "body": {"state": "unverified", "reason": "no socket"},

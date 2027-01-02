@@ -11,6 +11,7 @@
 #[cfg(feature = "http")]
 mod client;
 pub mod delivery;
+pub mod live;
 #[cfg(feature = "http")]
 mod pair;
 #[cfg(feature = "http")]

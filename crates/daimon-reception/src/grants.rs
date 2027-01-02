@@ -43,6 +43,8 @@ pub struct Device {
     pub id: String,
     /// The person, as an app tells one from another.
     pub person: String,
+    /// What it is called, as the person accepted it.
+    pub(crate) label: String,
     /// What it is (`phone`), as the person accepted it.
     pub kind: String,
     /// What its person may do now, and so it.
@@ -86,6 +88,7 @@ impl Grants {
         let text = |name: &str| grant.get(name).and_then(Value::as_str);
         Ok(Device {
             id,
+            label: text("label").unwrap_or_default().to_owned(),
             kind: text("device").unwrap_or_default().to_owned(),
             token: text("csrf").unwrap_or_default().to_owned(),
             person: sha256(format!("daimonapp-person:{}", authority.digest())),
@@ -111,31 +114,12 @@ impl Grants {
         }
         let mut grant = alive(authority, path)?;
         grant.insert("expires".into(), (now() + LIFE).into());
-        self.write(path, grant)
-    }
-
-    fn write(&self, path: &Path, grant: Map<String, Value>) -> Result<(), Unknown> {
-        let beside = self.folder.join(format!(".write-{}", std::process::id()));
-        let _ = std::fs::remove_file(&beside);
-        let mut file = (OpenOptions::new().write(true).create_new(true))
-            .mode(0o600)
-            .open(&beside)?;
-        file.write_all(Value::from(grant).to_string().as_bytes())?;
-        file.sync_all()?;
-        std::fs::rename(&beside, path)?;
-        File::open(&self.folder)?.sync_all()?;
-        Ok(())
+        write(path, &grant)
     }
 
     /// Who changes the grants, one at a time, here and in the dashboard.
     fn lock(&self) -> std::io::Result<File> {
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(self.folder.join("owner-mutation.lock"))
+        lock(&self.folder.join("owner-mutation.lock"))
     }
 
     fn of(&self, name: &str) -> PathBuf {
@@ -147,14 +131,15 @@ impl Grants {
         std::fs::symlink_metadata(self.of(name)).is_ok()
     }
 
-    /// The person accepts a device. It keeps no permission: whose it is, and
-    /// for which Home.
+    /// The person accepts a device. It keeps no permission: whose it is, for which
+    /// Home, and who let it in for them if it was not themselves.
     pub(crate) fn accept(
         &self,
         authority: &Authority,
         name: &str,
         label: &str,
         device: &str,
+        approved: Option<&Value>,
     ) -> Result<(), Unknown> {
         let lock = self.lock()?;
         lock.lock()?;
@@ -163,8 +148,11 @@ impl Grants {
             "label": label, "device": device, "human": authority.person, "authority": authority.digest(),
             "made": now(), "expires": now() + LIFE, "csrf": token(name),
         });
-        let grant = grant.as_object().cloned().unwrap_or_default();
-        self.write(&self.of(name), grant)
+        let mut grant = grant.as_object().cloned().unwrap_or_default();
+        if let Some(approved) = approved {
+            grant.insert("approved".into(), approved.clone());
+        }
+        write(&self.of(name), &grant)
     }
 
     /// What an app is told of its access.
@@ -172,7 +160,8 @@ impl Grants {
         Ok(expires(&read(&self.of(name))?))
     }
 
-    /// The devices that have access now, the last used first.
+    /// The devices that have access now, the last used first, and how each one that
+    /// its person did not accept came in.
     pub(crate) fn list(&self, human: i64) -> Result<Vec<Value>, Unknown> {
         let (authority, mut all) = (self.now(human)?, Vec::new());
         for one in std::fs::read_dir(&self.folder)? {
@@ -190,7 +179,8 @@ impl Grants {
             all.push((
                 last,
                 json!({"id": name, "label": grant["label"], "device": grant["device"],
-                    "made": grant["made"], "used": last - LIFE, "expires": last}),
+                    "made": grant["made"], "used": last - LIFE, "expires": last,
+                    "approved": grant.get("approved")}),
             ));
         }
         all.sort_by_key(|(last, _)| -last);
@@ -234,8 +224,34 @@ fn token(name: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(format!("daimonapp-csrf:{name}")))
 }
 
-/// A grant: a file of this user that nobody else reads.
-fn read(path: &Path) -> Result<Map<String, Value>, Unknown> {
+/// What one holds while it changes what is beside it.
+pub(crate) fn lock(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)
+}
+
+/// Writes one whole or not at all. Who writes has the lock of its folder.
+pub(crate) fn write(path: &Path, what: &Map<String, Value>) -> Result<(), Unknown> {
+    let folder = path.parent().unwrap_or(Path::new("."));
+    let beside = folder.join(format!(".write-{}", std::process::id()));
+    let _ = std::fs::remove_file(&beside);
+    let mut file = (OpenOptions::new().write(true).create_new(true))
+        .mode(0o600)
+        .open(&beside)?;
+    file.write_all(Value::from(what.clone()).to_string().as_bytes())?;
+    file.sync_all()?;
+    std::fs::rename(&beside, path)?;
+    File::open(folder)?.sync_all()?;
+    Ok(())
+}
+
+/// A grant, or one that asks for it: a file of this user that nobody else reads.
+pub(crate) fn read(path: &Path) -> Result<Map<String, Value>, Unknown> {
     let about = match std::fs::symlink_metadata(path) {
         Ok(about) => about,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Unknown::Nobody),

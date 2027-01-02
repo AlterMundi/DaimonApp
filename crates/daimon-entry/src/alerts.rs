@@ -33,6 +33,9 @@
 //! - `opening_refused`: the settings of projects or the store refuse the
 //!   start, until one serves; apart from `entry_ends`, which its starts bring
 //!   and which would hide the reason;
+//! - `voice_transcription`: the command that writes voice down cannot begin on
+//!   this host, by any entry or the Gateway, until a clip is written down. Only
+//!   the general's entry tells it, where the Gateway does not (#2199);
 //! - `loop_brake`: the loop brake paused the conversation or its goal;
 //! - `harness_version`: the harness runs a version other than the one its
 //!   adapter was qualified with, by the adapter's own report. The turns run;
@@ -165,6 +168,7 @@ pub(crate) enum Kind {
     RelayDown,
     EntryEnds,
     OpeningRefused,
+    VoiceTranscription,
 }
 
 impl Kind {
@@ -183,6 +187,7 @@ impl Kind {
             Kind::RelayDown => "relay_down",
             Kind::EntryEnds => "entry_ends",
             Kind::OpeningRefused => "opening_refused",
+            Kind::VoiceTranscription => "voice_transcription",
         }
     }
 }
@@ -609,7 +614,7 @@ fn problem_code(kind: Kind, reason: &str) -> &'static str {
     match kind {
         // Neither needs an act of the person: `authentication_failed` would
         // promise them a card for it (`dashboard/alert_lexicon.json`).
-        Kind::MatrixBody => "service_unavailable",
+        Kind::MatrixBody | Kind::VoiceTranscription => "service_unavailable",
         _ if reason.contains("quota") => "quota_exhausted",
         Kind::GoalRecovery => "provider_error",
         _ => "dispatch_unresolved",
@@ -661,6 +666,10 @@ fn summary(kind: Kind, reason: &str, name: &str) -> (String, String) {
         Kind::OpeningRefused => (
             format!("The new-core topic {name} does not open: {reason}"),
             "Put right what the reason names; the log of its unit, daimon-NAME, has it whole. It is started again each time and opens by itself then.".into(),
+        ),
+        Kind::VoiceTranscription => (
+            "The command that writes voice messages down cannot begin on this host: a module, a program or its binding is missing. Every voice message fails the same way until it is repaired.".into(),
+            "Run the Gateway's scripts/voice_check.py with the installed configuration and repair what it names. The sound of the messages is kept.".into(),
         ),
         Kind::LoopBrake => (
             format!("The loop brake paused the new-core topic {name} or its goal: {}.", reason.lines().next().unwrap_or_default()),
@@ -1197,6 +1206,8 @@ pub(crate) fn run(
         found.extend(relay.silent().map(|why| (Kind::RelayDown, why)));
         let ends = crossing.and_then(|c| c.keeps_ending(at));
         found.extend(ends.map(|why| (Kind::EntryEnds, why)));
+        let open = next.active.contains_key(&Kind::VoiceTranscription);
+        found.extend(transcriber(a, &id, flag, open).map(|why| (Kind::VoiceTranscription, why)));
         decide(a, &topic, &mut next, &found, newest, at);
         if let (Some(open), Some(report)) = (next.active.get_mut(&Kind::HarnessVersion), harness) {
             open.harness = report["harness"].as_str().map(str::to_string);
@@ -1231,6 +1242,24 @@ pub(crate) fn run(
         dirty |= unwritten;
         std::thread::sleep(EVERY);
     }
+}
+
+/// Why voice is not written down here, where it is this entry that tells it:
+/// the general's, which is always there to say that it ended. What cannot be read
+/// leaves it as it is (`open`).
+fn transcriber(a: &AlertsConfig, id: &str, flag: &Flag, open: bool) -> Option<String> {
+    if a.general.as_deref().is_some_and(|general| general != id) {
+        return None;
+    }
+    // By its own name: with no general named, each entry may be the one.
+    let broken = match flag.with(|s| s.transcriber_told_by(id))? {
+        Ok(since) => since.is_some(),
+        Err(e) => {
+            eprintln!("daimon-entry: whether voice can be written down is not read: {e}");
+            open
+        }
+    };
+    broken.then(|| "cannot_begin".into())
 }
 
 /// The relay of this entry, where it is one of this host.

@@ -38,6 +38,10 @@
       "key": "identity"
     },
     {
+      "match": "(?:^| )(?:voice_transcription)(?: |$)",
+      "key": "voice"
+    },
+    {
       "match": "(?:^| )(?:relay_down)(?: |$)",
       "key": "telegram"
     },
@@ -75,6 +79,7 @@
         "work": "work I was doing by myself",
         "version": "the version of one of my programs",
         "identity": "the text that says who I am",
+        "voice": "how I write down your voice messages",
         "default": "one of my services"
       },
       "open": "⚠️ Something is wrong with {subject}.",
@@ -118,6 +123,7 @@
         "work": "un trabajo que hacía por mi cuenta",
         "version": "la versión de uno de mis programas",
         "identity": "el texto que dice quién soy",
+        "voice": "cómo transcribo tus mensajes de voz",
         "default": "uno de mis servicios"
       },
       "open": "⚠️ Hay un problema con {subject}.",

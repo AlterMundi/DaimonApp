@@ -1226,7 +1226,7 @@ window.Conversation = (() => {
     // Why a recording has no words, and why it cannot be transcribed again now.
     function voiceAgainText(again) {
       const failed={timeout:"The transcription took too long.",network:"The transcription service could not be reached.",quota:"The transcription service reached its usage limit.",
-        refusal:"The transcription service refused it.",silence:"No words were heard in it."}[again.failure?.class]||"It could not be transcribed.";
+        refusal:"The transcription service refused it.",not_started:"The program that transcribes cannot run on the server right now.",silence:"No words were heard in it."}[again.failure?.class]||"It could not be transcribed.";
       const refused=again.offered===true?"":{preparing:" It is being transcribed.",silence:" It has no sound, so there is nothing to transcribe.",
         conversation_changed:" It belongs to an earlier conversation, so it cannot be transcribed again here.",
         held:" Transcribing is on hold for now. It will be possible again by itself.",moving:" This conversation is being moved. It will be possible again by itself.",

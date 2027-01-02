@@ -2567,7 +2567,7 @@ impl FailedClip {
         // The reader of a live session's receipt: none, or one that is wrong.
         let live = format!(
             r#"[ -e '{}' ] && {{ {words}; exit; }}
-[ -e '{}' ] && exit 1
+[ -e '{}' ] && {{ echo '{{"cause":"other"}}'; exit 1; }}
 echo '{{"cause":"no_receipt"}}'; exit 1"#,
             at("receipt"),
             at("wrong")
@@ -2863,6 +2863,207 @@ async fn the_daimon_is_told_once_of_a_clip_that_could_not_be_written_down() {
     f.again(1).await.unwrap();
     assert_eq!(f.settled().await["phase"], "journaled");
     assert_eq!(f.told(), told);
+}
+
+/// What the command under test does of each clip: the real adapter under an
+/// interpreter without the modules, until `repaired` is there, or for so many
+/// tries.
+#[cfg(unix)]
+impl FailedClip {
+    fn cannot_begin(&mut self, tries: usize) {
+        use std::os::unix::fs::PermissionsExt;
+        let at = |name: &str| self.dir.path().join(name).display().to_string();
+        let binding = json!({"schema": "telecodex.interaction-asr/v1", "provider": "openai",
+            "model": "gpt-transcribe", "key_file": at("key"), "cache_root": at("cache"),
+            "languages": ["es"]});
+        std::fs::write(at("binding"), binding.to_string()).unwrap();
+        let private = std::fs::Permissions::from_mode(0o600);
+        std::fs::set_permissions(at("binding"), private).unwrap();
+        std::fs::remove_file(at("calls")).unwrap();
+        let script = format!(
+            r#"echo call >> '{calls}'
+[ -e '{repaired}' ] || [ "$(wc -l < '{calls}')" -gt {tries} ] && {{ echo '{{"text":"lo que dije"}}'; exit; }}
+exec python3 -B -S '{root}/scripts/interaction_asr.py' --binding '{binding}' "$1""#,
+            calls = at("calls"),
+            repaired = at("repaired"),
+            root = env!("CARGO_MANIFEST_DIR"),
+            binding = at("binding"),
+        );
+        let config = &mut Arc::get_mut(&mut self.app.shared).unwrap().config;
+        config.voice = Some(
+            serde_json::from_value(json!({"transcriber_label": "file",
+                "transcription_command": ["/bin/sh", "-c", script, "voice"]}))
+            .unwrap(),
+        );
+        // The service of the alerts keeps what it takes.
+        let takes = r#"import json, sys
+p = json.load(sys.stdin)
+open(sys.argv[1], "a").write(json.dumps(p) + "\n")
+print(json.dumps({k: p[k] for k in ("schema", "producer_id", "incident_id", "revision")}))"#;
+        config.alerts = serde_json::from_value(json!({"interval_seconds": 5, "service": {
+            "command": ["python3", "-c", takes, at("alerts")], "human_id": 100, "producer_id": "gateway",
+            "receiving_scope": "scope", "resource_ref": "gateway"}}))
+        .unwrap();
+    }
+
+    /// The alerts the service took, when there are so many.
+    async fn alerts(&self, many: usize) -> Vec<Value> {
+        for _ in 0..200 {
+            let took = std::fs::read_to_string(self.dir.path().join("alerts")).unwrap_or_default();
+            let took: Vec<Value> = took
+                .lines()
+                .map_while(|line| serde_json::from_str(line).ok())
+                .collect();
+            if took.len() >= many {
+                return took;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("not {many} alerts");
+    }
+}
+
+/// #2199: the real command under an interpreter without the modules. The log,
+/// the stored cause and the daimon are told that it could not begin; it is tried
+/// four times in all, and then stays; two clips are one alert, which ends when
+/// one is written down.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_clip_whose_command_cannot_begin_says_so_everywhere_and_is_one_alert() {
+    let mut f = FailedClip::new(None).await;
+    f.move_to_new_core(Arc::new(StdMutex::new(Some(true))));
+    f.cannot_begin(usize::MAX >> 1);
+    let log = f.dir.path().join("log");
+    let file = Arc::new(std::fs::File::create(&log).unwrap());
+    let writes = tracing_subscriber::fmt().with_writer(file).with_ansi(false);
+    // With one alone, a test beside this one could turn these lines off for all.
+    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+    let _logged = tracing::subscriber::set_default(writes.finish());
+    let calls = |f: &FailedClip| {
+        std::fs::read_to_string(f.dir.path().join("calls"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+
+    let sent = f.send(Value::Null).await;
+    assert_eq!(sent["phase"], "preparing", "{sent}");
+    let failed = f.settled().await;
+    assert_eq!(
+        failed["voice_again"],
+        json!({"offered": true, "why_not": null, "asked": 0, "failure": {"class": "not_started",
+            "exit_status": 1, "provider_called": false, "tries": 4}})
+    );
+    assert_eq!(calls(&f), 4, "the last one is told, and it stops");
+    let told = f.told();
+    let text = told[0]["text"].as_str().unwrap();
+    for said in [
+        "could not begin on this host",
+        "No provider was called; it was tried 4 times.",
+        "Its sound is kept.",
+    ] {
+        assert!(text.contains(said), "{said}: {text}");
+    }
+    let logged = std::fs::read_to_string(&log).unwrap();
+    let tried = logged.matches("it is tried again").count();
+    assert_eq!(tried, 3, "{logged}");
+    let waits = [1, 2, 3].map(|n| {
+        let line = logged
+            .lines()
+            .find(|line| line.contains(&format!("tries={n} wait_seconds=")));
+        let wait = line.unwrap().split("wait_seconds=").nth(1).unwrap();
+        wait.split_whitespace()
+            .next()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+    });
+    assert!(waits.is_sorted_by(|a, b| a < b), "{waits:?}");
+    let last = logged.lines().find(|line| line.contains("stage="));
+    let last = last.unwrap_or_else(|| panic!("{logged}"));
+    for said in [
+        "class=Some(NotStarted)",
+        "exit_status=Some(1)",
+        "provider_called=Some(false)",
+        "tries=Some(4)",
+    ] {
+        assert!(last.contains(said), "{said}: {last}");
+    }
+    for kept in [&logged, text, &failed.to_string()] {
+        assert!(
+            !kept.contains("interaction_asr") && !kept.contains("httpx"),
+            "{kept}"
+        );
+    }
+
+    let second = f.send(Value::Null).await;
+    assert_eq!(second["phase"], "preparing");
+    assert_eq!(
+        f.settled().await["voice_again"]["failure"]["class"],
+        "not_started"
+    );
+    let running = tokio::spawn(alert_loop::run(f.app.clone()));
+    let open = f.alerts(1).await;
+    assert_eq!(open[0]["phase"], "voice_transcription");
+    assert_eq!(open[0]["processing_state"], "open");
+    std::fs::write(f.dir.path().join("repaired"), "").unwrap();
+    f.again(0).await.unwrap();
+    assert_eq!(f.settled().await["text"], "lo que dije");
+    f.app.shared.alerts_wakeup.notify_one();
+    let all = f.alerts(2).await;
+    assert_eq!(all.len(), 2, "one for the host, and its end: {all:?}");
+    assert_eq!(all[1]["processing_state"], "resolved");
+    assert_eq!(all[1]["incident_id"], all[0]["incident_id"]);
+    f.app.shared.shutdown.cancel();
+    running.await.unwrap();
+}
+
+/// #2199: what could not begin is written down by itself once it can. A failure
+/// that may have reached a provider waits for the person, as before.
+#[cfg(unix)]
+#[tokio::test]
+async fn only_a_clip_that_reached_no_provider_is_tried_again_by_itself() {
+    let mut f = FailedClip::new(None).await;
+    f.move_to_new_core(Arc::new(StdMutex::new(Some(true))));
+    f.cannot_begin(2);
+    f.send(Value::Null).await;
+    assert_eq!(f.settled().await["text"], "lo que dije");
+    let calls = || {
+        std::fs::read_to_string(f.dir.path().join("calls"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    assert_eq!(calls(), 3);
+    assert!(
+        f.notices(A).is_empty(),
+        "the daimon has the words, and no notice"
+    );
+
+    for (answer, class) in [
+        // It ended without a word: nobody knows how far it came.
+        ("", "not_started"),
+        (r#"{"cause":"network","provider_called":true}"#, "network"),
+        (r#"{"cause":"other","provider_called":false}"#, "other"),
+    ] {
+        let mut f = FailedClip::new(None).await;
+        f.move_to_new_core(Arc::new(StdMutex::new(Some(true))));
+        f.cannot_begin(0);
+        let calls = f.dir.path().join("calls").display().to_string();
+        let script = format!("echo call >> '{calls}'; printf '%s' '{answer}'; exit 1");
+        let config = &mut Arc::get_mut(&mut f.app.shared).unwrap().config;
+        config.voice.as_mut().unwrap().transcription_command =
+            ["/bin/sh", "-c", &script, "voice"].map(String::from).into();
+        f.send(Value::Null).await;
+        let failed = f.settled().await;
+        assert_eq!(failed["voice_again"]["failure"]["class"], class, "{failed}");
+        assert!(failed["voice_again"]["failure"].get("tries").is_none());
+        assert_eq!(
+            std::fs::read_to_string(&calls).unwrap().lines().count(),
+            1,
+            "{class}"
+        );
+    }
 }
 
 /// #2187: with no selection, or one that is only context, it is for the

@@ -132,6 +132,12 @@ async fn publish_alerts(
             Utc::now().timestamp_millis(),
         )?;
     }
+    // Voice messages cannot be written down on this host: one incident, whoever
+    // saw it, this Gateway or an entry of the core; and where the entry of the
+    // general told it already, it is not told here.
+    if let Some(since) = app.shared.engine_flag.transcriber_broken()? {
+        (app.shared.store).transcriber_alert(since, settings, Utc::now().timestamp())?;
+    }
     // One projection the service refuses does not hold the ones behind it.
     let until = tokio::time::Instant::now() + Duration::from_secs(32);
     let mut accepted = 0;

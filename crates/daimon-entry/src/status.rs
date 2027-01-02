@@ -33,6 +33,8 @@ const HARNESS: &str = "harness.json";
 pub(crate) const BEGINS: &str = "Status of ";
 /// How much of its context the session uses.
 const CONTEXT: &str = "context.json";
+/// Where the harness's latest start put the being's identity.
+const PLACED: &str = "identity-placement.json";
 /// A reading older than this, in seconds, is shown with its age.
 const FRESH: u64 = 300;
 
@@ -74,6 +76,7 @@ pub(crate) fn text(
     lines.extend(usage(reports.of(harness, USAGE).as_ref(), now));
     lines.push(context(reports.of(harness, CONTEXT).as_ref()));
     lines.extend(offered(reports.of(harness, HARNESS).as_ref()));
+    lines.extend(placed(reports.of(harness, PLACED).as_ref()));
     lines.extend(matrix_body(reports));
 
     lines.extend(servers_missing(reports));
@@ -255,6 +258,29 @@ pub(crate) fn other_version(reported: &Value) -> Option<(&str, &str)> {
     let said = |key: &str| reported[key].as_str();
     let (version, qualified) = (said("version")?, said("qualified")?);
     (version != qualified).then_some((version, qualified))
+}
+
+/// Where the identity went, when that is not before the operating text reviewed
+/// for the version that runs.
+fn placed(reported: Option<&Value>) -> Option<String> {
+    let r = reported?;
+    let said = |key: &str| r[key].as_str().unwrap_or("unknown");
+    if r["outcome"] == "failed" {
+        return Some("Identity: the harness did not take the start that carried it".into());
+    }
+    if let Some(why) = r["why"].as_str() {
+        return Some(format!(
+            "Identity: after the harness's own text, not before it. Reason: {}",
+            shortened(why, SHOWN / 2, "… [cut]")
+        ));
+    }
+    (r["exact"] == false).then(|| {
+        format!(
+            "Identity: first, with the operating text {}: there is none reviewed for {}",
+            said("appendix"),
+            said("version")
+        )
+    })
 }
 
 /// How much of its context the session used at the end of its last turn.

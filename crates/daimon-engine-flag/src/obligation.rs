@@ -227,6 +227,7 @@ const UNDELIVERED: &str = "SELECT e.obligation, e.receipt, e.kind, o.requester, 
         EXISTS(SELECT 1 FROM obligation_log l WHERE l.event_id = e.event_id AND l.step = 'admitted')
      FROM obligation_events e JOIN obligations o ON o.id = e.obligation WHERE e.event_id = ?1";
 const OF_STATE: &str = "state = ?1";
+const OPEN_OF: &str = "state = 'open' AND executor = ?1";
 const UNANSWERED: &str = "state = ?1 AND NOT EXISTS(SELECT 1 FROM obligation_events e
                 WHERE e.obligation = obligations.id AND e.kind != 'progress')";
 const NOT_RECEIVED: &str = "e.receipt IS NULL";
@@ -949,6 +950,12 @@ impl FlagStore {
     /// Obligations in one state (`open`, `returned`, `withdrawn`).
     pub fn obligations_in(&self, state: &str) -> Result<Vec<Obligation>, FlagError> {
         self.obligations_where(OF_STATE, state)
+    }
+
+    /// The open ones that one conversation executes: each entry asks this at
+    /// every pass, and what the others have open costs it nothing.
+    pub fn open_of(&self, executor: &str) -> Result<Vec<Obligation>, FlagError> {
+        self.obligations_where(OPEN_OF, executor)
     }
 
     /// The open obligations with no answer yet: what a requester still waits

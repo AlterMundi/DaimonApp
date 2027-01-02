@@ -15,7 +15,7 @@ D.  the same with a topic of the old engine, which knows no commissions.
 S.  a Stop holds: a reminder to Beta and the end of Alpha's worker come while
     each is stopped, and open a turn only once it is resumed.
 N.  a worker that never ends, and an executor that never reports: a bounded
-    number of checks, then blocked and shown to the human; the owner closes
+    number of checks, then blocked, with no notice to the human; the owner closes
     both by itself.
 
 usage: j_commissions.py <daimon-test-entry> <daimon-reference-adapter>
@@ -217,7 +217,7 @@ def never():
         alpha.say(f'And ask [fixture:consult=Beta,consulted_script={does}]')
         wait('both blocked', lambda: len(commissions(alpha)) == 2 and all(
             stands(c) == ('blocked', True) for c in commissions(alpha).values()), 90)
-        wait('both shown to the human', lambda: len(answered(alpha, 'Blocked: commission')) == 2)
+        assert not answered(alpha, 'Blocked: '), 'the person is told of what needs nothing of them'
         reminders = len(told(beta, '[core] Reminder'))
         checks = len([o for o in alpha.observe()['originals'] if stuck in o['text'] and o['author']['kind'] == 'core'])
         assert (reminders, checks) == (3, 4), (reminders, checks)

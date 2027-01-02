@@ -43,6 +43,9 @@ N15, N18 (round 3): a media item the journal holds with no receipt yet blocks
 N15 (round 4): the check reads each store in one transaction, never created:
     a checkpoint while it reads hides nothing; an empty or unrelated store is
     an error.
+N19. a voice command whose program is missing called nobody: it is tried again
+    by itself and the words arrive. One that ends before it answers may have
+    called: it is told as one that cannot begin, and runs once (#2199).
 What is downloaded and not given as is goes to the session by its path in N3,
 N5 and N13 (#1844).
 What a harness that takes pictures only gets, and one that opens files by their
@@ -827,6 +830,34 @@ def kept_then_changed():
         assert x.bot.downloads == ['k1', 'k2'], x.bot.downloads
 
 
+def cannot_begin():
+    def broken():
+        return x.journal("SELECT value FROM meta WHERE key = 'transcriber_broken'")
+    with In() as x:
+        program, aside = x.root / 'asr', x.root / 'aside'
+        program.rename(aside)
+        x.send('v1', b'said while it was broken')
+        wait('the first try', broken)
+        aside.rename(program)
+        wait('the transcript', lambda: x.texts('said while it was broken'))
+        assert x.asked() == ['said while it was broken'] and not broken(), (x.asked(), broken())
+        program.write_text(f'#!/bin/sh\necho run >>"{x.root}/runs"\nexit 1\n')
+        x.send('v2', b'nobody knows')
+        why = 'cannot begin on this host'
+        [o] = wait(why, lambda: [o for o in x.originals() if why in o['text']])
+        assert kept_bytes(o) == b'nobody knows' and broken(), (o, broken())
+        x.say('and a text after it')
+        wait('the answer', lambda: x.texts('and a text after it'))
+        assert (x.root / 'runs').read_text() == 'run\n'
+        # One that ran and is gone afterwards may have called too.
+        program.write_text(f'#!/bin/sh\necho gone >>"{x.root}/runs"\nmv "$0" "{aside}"\nexit 1\n')
+        x.send('v3', b'it ran and is gone')
+        wait('the second is told', lambda: [o for o in x.originals() if why in o['text'] and kept_bytes(o) == b'it ran and is gone'])
+        aside.rename(program)
+        time.sleep(4)  # the first new try would come 3 s later
+        assert (x.root / 'runs').read_text() == 'run\ngone\n'
+
+
 if __name__ == '__main__':
     run([('N1 a picture is downloaded once and goes with its message', picture),
          ('N2 a voice message is written down once, in its place', voice),
@@ -846,4 +877,5 @@ if __name__ == '__main__':
          ('N15 a downgrade is checked at rest: no kept or undecided file may wait', rollback_check),
          ('N16 a copy changed in the workspace is never replaced nor given as the file', workspace_edits),
          ('N17 a Stop does not wait for the copies in incoming/ to be read', stop_while_bounding),
-         ('N18 a file downloaded before is only ever those bytes', kept_then_changed)])
+         ('N18 a file downloaded before is only ever those bytes', kept_then_changed),
+         ('N19 a voice command that cannot begin is tried again only when nobody was called', cannot_begin)])

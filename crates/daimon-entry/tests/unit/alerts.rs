@@ -1168,6 +1168,51 @@ fn a_refused_opening_says_why_though_the_entry_is_known_to_keep_ending() {
     assert!(texts[1].contains("projects.json: it cannot be read"));
 }
 
+/// #2199: whoever saw that voice cannot be written down on this host, the
+/// general's entry tells it, once, and no other; nor does it where the Gateway
+/// does.
+#[test]
+fn a_voice_command_that_cannot_begin_is_one_incident_of_the_host() {
+    let store = daimon_engine_flag::FlagStore::memory().unwrap_or_else(|e| panic!("{e}"));
+    let flag = Flag(std::sync::Mutex::new(store));
+    let works = |works, at| flag.with(|s| s.transcriber_works(works, at));
+    let a = alerts();
+    let general = Topic {
+        key: "100:7",
+        name: "General",
+        general: None,
+    };
+    let mut state = State::default();
+    let mut look = |at| {
+        assert_eq!(transcriber(&a, KEY, &flag, false), None);
+        let open = state.active.contains_key(&Kind::VoiceTranscription);
+        let why = transcriber(&a, "100:7", &flag, open);
+        let found = why.map(|why| (Kind::VoiceTranscription, why));
+        decide(
+            &a,
+            &general,
+            &mut state,
+            &found.into_iter().collect(),
+            None,
+            at,
+        );
+        let owed = state.outbox.iter().map(|p| (p.kind.clone(), p.stage));
+        owed.collect::<Vec<_>>()
+    };
+    let of = |stage| ("voice_transcription".to_string(), stage);
+    assert_eq!(look(1_000), []);
+    for at in 2..4 {
+        works(false, at);
+        assert_eq!(look(at * 1_000), [of(Stage::Open)]);
+    }
+    works(true, 5);
+    assert_eq!(look(5_000), [of(Stage::Open), of(Stage::Resolved)]);
+    works(false, 6);
+    let gateway = flag.with(|s| s.transcriber_told_by("gateway"));
+    assert!(matches!(gateway, Some(Ok(Some(6)))));
+    assert_eq!(look(7_000).len(), 2);
+}
+
 /// #1989 review: the core holds a conversation after three failures however
 /// slowly they came; the incident follows the hold, not the hour.
 #[test]

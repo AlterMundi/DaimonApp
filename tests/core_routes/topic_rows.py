@@ -1158,6 +1158,10 @@ def another_version():
         assert '9.9.9' in opened['summary'] and qualified in opened['summary'] and 'claude_tasks_real.py' in opened['action'], opened
         assert x.health()['harness']['version'] == '9.9.9', x.health()['harness']
         assert f'Harness version: 9.9.9, not the qualified one ({qualified})' in status(x), status(x)
+        # No operating text is reviewed for this fixture's own version: said where the operator looks.
+        place = x.health()['identity_placement']
+        assert place['placement'] == 'append' and place['why'], place
+        assert f"Identity: after the harness's own text, not before it. Reason: {place['why']}" in status(x), status(x)
         x.restart()
         x.say('Work three')
         wait('the answer', lambda: settled(x, 'Work three'))
@@ -1240,7 +1244,7 @@ def codex_gives_it():
                 [native] = [json.loads(p.read_text()) for p in (x.root / 'entry' / 'adapter').glob('native-*.json')]
                 assert x.health()['own_text_bytes'] == len(OWN)
                 return native['identity']
-    for put, times in ((lambda f: f.write_text(OWN + '\n'), 0), (lambda f: f.write_text('Another. ' + OWN), 1),
+    for put, times in ((lambda f: f.write_text(OWN + '\n'), 0), (lambda f: f.write_text(f'{STANDING}\n\n{OWN}\n'), 0), (lambda f: f.write_text('Another. ' + OWN), 1),
                        (lambda f: None, 1), (os.mkfifo, 1)):
         text = given(put)
         assert text.startswith(f'{STANDING}\n\n' + OWN * times) and text.count(OWN) == times, text[:300]

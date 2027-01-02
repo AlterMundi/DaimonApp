@@ -355,7 +355,7 @@ class Harness:
                     ran.append(tool_id)
             return ran
         first_work(self.native, d, text, lambda t: self.answer_part(t, last=False), start,
-                   lambda tool: self.tool(tool, False))
+                   lambda tool: self.tool(tool, False), note=self.note)
 
     def filtered(self, d):
         """Only the stream-JSON face tells it."""
@@ -670,6 +670,15 @@ class Sdk(Harness):
             self.consumed.append(ident)
             self.emit({'type': 'user', 'isReplay': True, 'uuid': ident, 'session_id': self.session, 'parent_tool_use_id': None,
                        'message': {'role': 'user', 'content': [{'type': 'text', 'text': text}]}})
+
+    def note(self, text):
+        """The reasoning comes empty, and what is said between tool calls in a
+        block of the same type with text (`thinking.display: "updates"`). With
+        another display that text is a summary of the reasoning."""
+        for shown, said in (('updates', ''), ('summarized', 'The reasoning, in short.'), ('updates', f'{text}\n\n')):
+            self.emit({'type': 'assistant', 'parent_tool_use_id': None, 'session_id': self.session, 'thinking_display': shown,
+                       'message': {'model': 'fixture', 'content': [{'type': 'thinking', 'thinking': said, 'signature': 'fixture'}],
+                                   'usage': {'input_tokens': 10, 'output_tokens': 5}}})
 
     def draft(self, text):
         self.emit({'type': 'stream_event', 'event': {'type': 'message_start'}})

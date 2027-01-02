@@ -218,6 +218,38 @@ pub struct AdapterConfig {
     pub base_context: Option<BaseContext>,
 }
 
+/// A being's own text without the copy of its standing identity that its file
+/// may begin with, for a harness that reads that file by itself. Only a whole
+/// copy at its start, with a blank line after it, is one.
+#[must_use]
+pub fn after_identity<'a>(own: &'a str, identity: &str) -> &'a str {
+    let identity = identity.trim();
+    let rest = own.trim_start().strip_prefix(identity);
+    match rest.filter(|_| !identity.is_empty()) {
+        Some(rest) if rest.trim().is_empty() => "",
+        Some(rest) => match rest
+            .trim_start_matches(['\r', ' ', '\t'])
+            .strip_prefix('\n')
+        {
+            Some(after) if blank_line(after).is_some() => {
+                let mut after = after;
+                while let Some(next) = blank_line(after) {
+                    after = next;
+                }
+                after
+            }
+            _ => own,
+        },
+        None => own,
+    }
+}
+
+/// What follows the first line, if that line is blank.
+fn blank_line(text: &str) -> Option<&str> {
+    let (line, rest) = text.split_once('\n')?;
+    line.trim().is_empty().then_some(rest)
+}
+
 /// What the entry tells the adapter of the body a session serves, beside
 /// what the adapter knows itself (its harness, model and workspace and the
 /// conversation it opens). The adapter composes from it a short block after
@@ -255,6 +287,25 @@ pub struct BaseContext {
     /// never identity or authority.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub labels: std::collections::BTreeMap<String, BodyLabel>,
+    /// The voice that reads the daimon aloud to its person, where the door of
+    /// their apps wrote it down. Absent: it is not known, and nothing is said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<SpokenVoice>,
+}
+
+/// The voice that reads a daimon aloud, and who chose it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SpokenVoice {
+    /// How a person calls it. Absent: it is none of those they can choose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub called: Option<String>,
+    /// The device with which the person chose it. Absent: who set it is not
+    /// known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    /// When it was chosen, or first seen where who set it is not known.
+    pub at: Timestamp,
 }
 
 /// A body's embodiment label and the DMK binding it was derived from.

@@ -475,11 +475,11 @@ fn taken() -> &'static Mutex<HashMap<String, Option<String>>> {
 /// project's conversation, and takes it itself.
 fn take_direct(handle: &HostHandle, config: &Config, flag: &Flag, tried: &dyn Fn() -> bool) {
     let home = config.conversation.id.as_str();
-    let Some(Ok(open)) = flag.with(|s| s.obligations_in("open")) else {
+    let Some(Ok(open)) = flag.with(|s| s.open_of(home)) else {
         return;
     };
     for o in open {
-        if o.executor.as_str() != home || o.author["direct"] != true {
+        if o.author["direct"] != true {
             continue;
         }
         let done = taken()
@@ -1664,12 +1664,11 @@ mod tests {
         }
     }
 
-    /// Review of #1924: the first blocked return of another entry is cut
-    /// where a person reads it; what is said of its guide is whole there,
-    /// once and before what was cut, whatever project was asked about, and
-    /// the asker has it all.
+    /// Review of #1924: what is said of its guide goes once and whole with a
+    /// blocked return of another entry, whatever project was asked about,
+    /// where the asker reads it and where the person does.
     #[test]
-    fn a_blocked_return_of_another_entry_is_cut_and_its_warning_is_not() {
+    fn a_blocked_return_of_another_entry_has_its_warning_once() {
         let config = || daimon_core::CoreConfig {
             projects: Some(Arc::new(Alpha(std::sync::Mutex::new((0, false))))),
             ..sim::config()
@@ -1699,15 +1698,11 @@ mod tests {
             assert_eq!(back.map(|o| &o.text), Some(&format!("{work}\n\n{whole}")));
             let of = back.and_then(|o| o.project.clone()).map(|p| p.id);
             assert_eq!(of.as_deref(), asked.or(Some("alpha")));
-            let shown: Vec<_> = view
-                .deliveries
-                .iter()
-                .filter(|d| d.text.starts_with("Blocked: "))
-                .collect();
-            assert_eq!(shown.len(), 1);
-            let text = &shown[0].text;
-            assert!(!text.contains(&work) && text.contains("www…"), "{text}");
-            assert!(text.find(&whole) < text.find("www"), "{asked:?}: {text}");
+            // It waits for nothing of the person: it is in their list, whole.
+            assert!(!view.deliveries.iter().any(|d| d.text.contains("Blocked")));
+            let waits = one.core.blocked_commissions(&view.conversations[0].id);
+            assert_eq!(waits.len(), 1, "{waits:?}");
+            let text = &waits[0].why;
             assert!(text.contains(&whole), "{asked:?}: {text}");
             assert_eq!(text.matches(says).count(), 1, "{text}");
         }

@@ -1296,6 +1296,16 @@ def j18(route):
         assert did and words[0]['t'] + clock < did[0]['t'], f'the words came after the work: {words} {did}'
         assert did[0]['refusals'] == 0 and not told, (did, told)
 
+        # Claude's notes between tool calls come as `thinking` blocks with text:
+        # they are words as well, and nothing is refused or told for them. A
+        # summary of the reasoning, which comes the same way, reaches nobody.
+        if route.startswith('claude'):
+            m, did, words, told = ask('Note it', 'note')
+            assert not seen('The reasoning, in short'), seen('The reasoning, in short')
+            assert len(words) == 1 and words[0]['reply_parameters']['message_id'] == m, words
+            assert did and words[0]['t'] + clock < did[0]['t'], (words, did)
+            assert did[0]['refusals'] == 0 and not told, (did, told)
+
         # One that goes straight to its tools speaks first once it is refused
         # (two tools at once are one refusal), or once it is steered.
         for name, mode, tools in (('Build it', 'obey', 1), ('Test it', 'parallel', 2)):

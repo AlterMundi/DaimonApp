@@ -870,3 +870,64 @@ fn what_was_announced_goes_with_its_text() {
     sdk.withhold();
     assert_eq!(sdk.route, None);
 }
+
+/// What the model writes between its tool calls comes as a `thinking` block
+/// with text, and its reasoning as one without (Opus 5.5 on): the first is
+/// words to the person, beside the answer, and the second is never told.
+#[test]
+fn a_note_between_tool_calls_is_words_and_the_reasoning_is_not() {
+    let shown = |display: Option<&str>, content: serde_json::Value| -> Vec<String> {
+        let mut sdk = Sdk::default();
+        let v = json!({ "type": "assistant", "parent_tool_use_id": null, "thinking_display": display,
+            "message": { "id": "m1", "model": "fixture", "content": content } });
+        (sdk.frame(&v, None).into_iter())
+            .filter_map(|n| match n {
+                Native::Aside(t) => Some(format!("aside: {t}")),
+                Native::Part(t) => Some(format!("part: {t}")),
+                _ => None,
+            })
+            .collect()
+    };
+    let said = |content| shown(Some("updates"), content);
+    let block = |t: &str| json!({ "type": "thinking", "thinking": t, "signature": "s" });
+    // What may be a summary of the reasoning is not told, nor what nobody says.
+    for display in [
+        None,
+        Some("summarized"),
+        Some("omitted"),
+        Some("highlights"),
+    ] {
+        let both = json!([block("I look."), { "type": "text", "text": "Done." }]);
+        assert_eq!(shown(display, both), ["part: Done."], "{display:?}");
+    }
+    assert_eq!(said(json!([block("")])), Vec::<String>::new());
+    assert_eq!(
+        said(json!([block("Not yet: it comes next.\n\n")])),
+        ["aside: Not yet: it comes next."]
+    );
+    let cut = "This part of the response was interrupted before it finished.";
+    assert_eq!(said(json!([block(cut)])), Vec::<String>::new());
+    assert_eq!(
+        said(json!([block("I look."), { "type": "text", "text": "Done." }])),
+        ["aside: I look.", "part: Done."]
+    );
+}
+
+/// Only while nobody asks for summaries of the reasoning is a `thinking` block
+/// with text something said: no source of ours may ask for them.
+#[test]
+fn no_argument_shows_the_reasoning() {
+    for source in [
+        include_str!("../../src/main.rs"),
+        include_str!("../../src/sdk.rs"),
+        include_str!("../../agent-sdk-bridge.mjs"),
+    ] {
+        for asks in [
+            "--thinking-display",
+            "showThinkingSummaries",
+            "thinkingDisplay",
+        ] {
+            assert!(!source.contains(asks), "{asks}");
+        }
+    }
+}

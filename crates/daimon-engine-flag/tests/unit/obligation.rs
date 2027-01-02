@@ -1,6 +1,6 @@
 use super::{
-    EVENTS_OF, IN_STATE, NOT_RECEIVED, OF_STATE, ONE_REQUEST, REQUESTS, REVOKED, UNANSWERED,
-    UNDELIVERED, events_sql, obligations_sql,
+    EVENTS_OF, IN_STATE, NOT_RECEIVED, OF_STATE, ONE_REQUEST, OPEN_OF, REQUESTS, REVOKED,
+    UNANSWERED, UNDELIVERED, events_sql, obligations_sql,
 };
 use crate::store::unapplied_sql;
 use crate::{FlagError, FlagStore};
@@ -37,6 +37,7 @@ fn what_waits_is_read_by_its_index() -> Result<(), FlagError> {
     for (sql, args, index) in [
         (EVENTS_OF.into(), 1, "obligation_events_by_obligation"),
         (obligations_sql(OF_STATE), 1, "obligations_by_state"),
+        (obligations_sql(OPEN_OF), 1, "obligations_open_of"),
         (obligations_sql(UNANSWERED), 1, "obligations_by_state"),
         (
             obligations_sql(UNANSWERED),

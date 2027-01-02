@@ -299,7 +299,9 @@ the profile it selects there by default):
 over two minutes are not sent. The command gets the file's path last and answers
 `{"text": ...}`. Both commands end with the entry, however it ends, with all they
 started in their process group. It runs once: a failure, an entry that stopped meanwhile, or a
-receipt (`DIR/media`) that cannot be read, is told and not asked again. The person sees "Automatic voice transcript", the
+receipt (`DIR/media`) that cannot be read, is told and not asked again. Only a command that
+could not begin, and called no provider for sure, is
+[tried again by itself](interaction-voice.md#a-command-that-cannot-begin). The person sees "Automatic voice transcript", the
 conversation gets the words (`voice_transcript`), and the sound itself too only
 where the harness declares it, which is Claude. A clip over two minutes goes to
 Claude as a file (#1538); elsewhere it is told as not read. Without `voice` every
@@ -576,7 +578,8 @@ Every harness gets one standing text, composed in the kit
    folder: what it writes of itself, up to 80 KiB, and 96 KiB with all that the entry gives, as it is served, usually
    a link to the file it keeps; no setting names it, and one that is not valid
    is an `identity` incident, the being reads so in its context, and no turn is held;
-   `/v1/health` says `own_text_bytes`; the same file as `doctrine` is given once, and
+   `/v1/health` says `own_text_bytes`, what is given of it; a copy of the standing
+   identity in that file is not given again; the same file as `doctrine` is given once, and
    the Codex adapter leaves that section out where the `AGENTS.md` of the home it starts
    Codex with is the same text, which Codex gives by itself), then (only with one: a `body_orientation` or
    `doctrine` without `standing_identity` refuses the start, and never stands in
@@ -741,7 +744,10 @@ whether it is exact, `base_sha256` of the base text the request actually sent,
 `standing_sha256`, why where it was not placed first, and the outcome:
 `accepted` (the harness acknowledged the request that carried that text;
 `placement: identity-first`) or `failed` with the error (`identity-first not
-placed`). Choosing a placement records nothing.
+placed`). Choosing a placement records nothing. The latest receipt is also the
+`identity_placement` of `GET /v1/health`, and `/status` has a line `Identity:` when the
+start was not taken, when the text was not placed first, or when the appendix is not
+of the version that runs.
 `--option identity-first=off` is the rollback. Antigravity takes it at its system-prompt rank (agy-sdk replaces
 "You are Antigravity"; ACP appends). Check the appendices against an installed
 harness with `scripts/harness_identity_appendix.py` (copy it with
@@ -923,6 +929,10 @@ command goes on (`tests/core_routes/project_crossing.py`, with each release's ow
 The real harnesses' own subagents, one that a
 subagent starts in the background among them, are checked by hand with a
 stand-in model and no account (`tests/core_routes/project_subagents_real.py`).
+The same run shows that each of them, the session and the session resumed begin
+with the being's identity and have its own text whole, for Claude, Codex and the
+Antigravity SDK. A Codex thread resumed after those texts changed still begins
+with the earlier ones: Codex adds the new ones, whole, after its history.
 Codex by default lets no subagent start another: its adapter sets
 `agents.max_depth` to 2, or to what the body's own configuration says if that is
 more.
@@ -3003,7 +3013,7 @@ somebody closes it.
 | `asked` | no answer yet | the answer; at the check date the owner is told; the owner's `report` closes it |
 | `answered` | answered without a report | the executor's `report` (it is reminded at the check date) or `<daimon-result>`; the owner's `report` |
 | `progress` | something still runs | the same; a worker registered for it wakes the executor at its end, and puts the check off meanwhile |
-| `blocked` | needs somebody, or its checks ran out; shown to the human | any later answer, report or end of the work reopens it; the owner's `report` closes it |
+| `blocked` | needs somebody, or its checks ran out; its owner is told, and `/pending` lists it apart. Only what was opened for the person is shown to them | any later answer, report or end of the work reopens it; the owner's `report` closes it |
 | `done`, `declined` | closed | a new consultation that names it (a `follow` that reopens the same one is a later change); the owner's `report` with `declined`, while its executor is not done |
 
 A request served here is reminded only while nothing works on it: while it waits

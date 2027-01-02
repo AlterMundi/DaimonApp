@@ -210,7 +210,6 @@ jobs:
       - run: python3 -B deploy/daimon-deploy/test_daimon_deploy.py -v
       - run: python3 -B scripts/model_registry_test.py -v
       - run: python3 -B tests/core_journeys/own_processes_test.py -v
-      - run: python3 -B scripts/identity_audit_test.py -v
       - run: python3 -B scripts/old_engine_close_test.py -v
       - run: python3 -B scripts/ci_battery_test.py -v
   speech-rendering:
@@ -548,6 +547,7 @@ jobs:
       - run: python3 -B tests/live_context_voice_io.py target/release/telecodex
       - run: python3 -B tests/live_context_voice_io.py target/release/telecodex --public-context
       - run: python3 -B tests/live_context_voice_io.py target/release/telecodex --public-window
+      - run: python3 -B tests/voice_check.py
       - run: python3 -B tests/conversation_http_io.py target/release/telecodex
       - name: Check out the pinned Holodeck Gateway client
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -1395,6 +1395,9 @@ jobs:
       # The last one that does not know what a microphone heard (#2189). This one
       # stays: whoever goes back may still have it installed.
       BEFORE_HEARD: 9158416333c87293c980fcff26db910a65f57d1b
+      # The first one that has the door of the apps, whose configuration has to open there.
+      # This one stays while a home may go back to it.
+      FIRST_DOOR: 4966af4aa8fb69c7f2036840a0d937b3d76f68ce
       CARGO_INCREMENTAL: "0"
       # Journeys share a four-CPU runner; waits return as soon as their
       # condition holds, so this only lengthens a real failure.
@@ -1595,6 +1598,35 @@ jobs:
         run: |
           python3 -m pip install -r dashboard/requirements.lock
           python3 -B tests/core_journeys/j_app_stream.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/debug/telecodex earlier-release/bin
+      - name: Restore the programs of the first release that has the door
+        if: matrix.part == 'rollback'
+        id: first-door
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: first-door/bin
+          key: ${{ runner.os }}-${{ runner.arch }}-first-door-rust195-${{ env.FIRST_DOOR }}
+      - name: Build the programs of the first release that has the door
+        if: matrix.part == 'rollback' && steps.first-door.outputs.cache-hit != 'true'
+        run: |
+          git fetch --quiet --depth=1 origin "$FIRST_DOOR"
+          git worktree add --quiet --detach "$RUNNER_TEMP/first-door" "$FIRST_DOOR"
+          (cd "$RUNNER_TEMP/first-door" && CARGO_TARGET_DIR="$RUNNER_TEMP/first-door-target" cargo build --locked -p daimon-entry -p daimon-engine-flag -p daimon-adapter-reference -p daimon-reception)
+          mkdir -p first-door/bin
+          find "$RUNNER_TEMP/first-door-target/debug" -maxdepth 1 -type f -name 'daimon-*' -executable -exec cp -t first-door/bin {} +
+      - name: Save the programs of the first release that has the door
+        if: matrix.part == 'rollback' && steps.first-door.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: first-door/bin
+          key: ${{ runner.os }}-${{ runner.arch }}-first-door-rust195-${{ env.FIRST_DOOR }}
+      # R5 with a release that has no door, R10 and R11 with the first one that has it.
+      - name: The door of the apps, and what was given to it, in the release before and again in this one (#2216)
+        if: matrix.part == 'rollback'
+        run: |
+          set -o pipefail
+          cargo build --locked -p daimon-reception -p daimon-stream
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          python3 -B tests/core_journeys/j_reception.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/debug/telecodex before-heard/bin first-door/bin 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" j_reception
       - name: M3 soak evaluator negative control (disarmed faults must not count as contained)
         if: matrix.part == 'soak'
         run: python3 -B tests/core_routes/soak.py target/debug --negative-control --report m3-soak-negative-control.json

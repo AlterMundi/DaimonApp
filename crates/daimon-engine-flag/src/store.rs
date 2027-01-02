@@ -62,6 +62,7 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS owners(conversation TEXT PRIMAR
         instruction TEXT NOT NULL, author TEXT NOT NULL, state TEXT NOT NULL, created_at INTEGER NOT NULL,
         epoch TEXT NOT NULL DEFAULT '', withdrawn_at INTEGER, content TEXT);
      CREATE INDEX IF NOT EXISTS obligations_by_state ON obligations(state, created_at, id, requester);
+     CREATE INDEX IF NOT EXISTS obligations_open_of ON obligations(executor, created_at) WHERE state = 'open';
      CREATE TABLE IF NOT EXISTS obligation_events(event_id TEXT PRIMARY KEY, obligation TEXT NOT NULL REFERENCES obligations(id),
         kind TEXT NOT NULL, body TEXT NOT NULL, emitted_by TEXT NOT NULL, emitted_at INTEGER NOT NULL,
         receipt TEXT, delivered_by TEXT, delivered_at INTEGER);
