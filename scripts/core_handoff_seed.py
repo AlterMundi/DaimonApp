@@ -162,11 +162,14 @@ def build(args):
         copy.parent.rmdir()
 
     now = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
+    named = args.native_transcript or args.transcript_export
+    native = f", the native transcript of harness {conv.get('harness')}" if named else ''
+    reader = 'the transcript' if named else 'the `history` tool'
     out = []
     w = out.append
     w(f'# {name}: handoff to {args.to}\n')
     w(f'> **Attribution.** Assembled by {args.operator} at {now}, read-only, from the records of this')
-    w(f'> conversation (the core store, the native transcript of harness {conv.get("harness")} and the')
+    w(f'> conversation (the core store{native} and the')
     w('> workspace), because the conversation itself could not write its handoff. It is attributed')
     w('> context, not a message from the human. Quotes of the human are marked as such. Records are')
     w('> copied as they stood at that time: check them live before you act on them.\n')
@@ -192,7 +195,7 @@ def build(args):
         w(f'session, with the same workspace, MCP servers and standing identity. Reason: {args.reason}')
     w(f'The previous native session ({session.get("native_session") or "unknown"}, core session')
     w(f'{conv.get("session")}) is archived read-only'
-      + ('.\n' if args.leave_out else ': its full transcript is named under Pointers.\n'))
+      + ('.\n' if not named else ': its full transcript is named under Pointers.\n'))
     if args.leave_out:
         w('Some of what was said here is not carried on, because your person asked so:')
         for a, b in args.leave_out:
@@ -256,7 +259,7 @@ def build(args):
 
     w('## The last turns, verbatim (from the core store)\n')
     w('Word for word, oldest first: what each turn was given and what this conversation said. Only')
-    w('the newest turns that fit are here' + ('.\n' if args.leave_out else
+    w('the newest turns that fit are here' + ('.\n' if not named else
       '; the transcript named under Pointers has every one.\n'))
     by_id = {o['id']: o for o in originals}
     blocks = []
@@ -308,8 +311,8 @@ def build(args):
     if unknown:
         w('## Of unknown outcome on the previous harness (not sent again)\n')
         w('The previous harness was given these and no outcome was recorded: it may have acted on them.')
-        w('They are not given to you again. If one matters now, read it (and what followed) in the')
-        w('transcript before you act, and never repeat something with effects without checking.\n')
+        w('They are not given to you again. If one matters now, read it (and what followed) in')
+        w(f'{reader} before you act, and never repeat something with effects without checking.\n')
         for o in unknown[-args.recent * 3:]:
             first = (o.get('text') or '').strip().splitlines()[:1]
             w(f"- {o['id']} ({o['phase'].get('phase')}), {author(o['author'])}: {clip(first[0] if first else '', 300)}")

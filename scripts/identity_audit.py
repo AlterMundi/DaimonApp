@@ -11,7 +11,9 @@ prints counts, with a digest of each different text, and never the text itself:
 
 FOLDER is a Claude configuration directory or its `projects`, or Codex's
 `sessions`. `first`: the identity whole before anything else, then the own text
-whole, each once. In Codex the own text may come by its `AGENTS.md` instead.
+whole, each once, line by line: the same words inside the identity are no other
+copy. In Codex the own text may come by its `AGENTS.md` instead: what Codex marks
+as that, never what somebody wrote.
 `another revision`: they begin and end as these, in order, and are not these
 whole: an earlier one, or one that was cut. `NOT KNOWN`: the harness recorded
 no such text there. What Claude Code puts before any prompt and lets nobody
@@ -24,96 +26,134 @@ import collections
 import hashlib
 import json
 import pathlib
+import re
 import sys
 import time
 
 FIXED = ('x-anthropic-billing-header:', "You are a Claude agent, built on Anthropic's Claude Agent SDK.")
 
 
+UNSEEN = 'first, and what the harness added is NOT KNOWN'
 KINDS = [f'{harness} {who}' for harness in ('claude', 'codex') for who in ('session', 'helper')]
 
 
 def lines_of(text):
     """Its lines without the blanks around them, so that how the parts were put
     together changes nothing."""
-    return '\n'.join(line.strip() for line in text.splitlines() if line.strip())
+    return [line.strip() for line in text.splitlines() if line.strip()]
 
 
 def begun(file):
     """(who, version, blocks, added) of each different start that `file`
-    records: `added` is what the harness gives of its own file."""
-    seen, version, thread = set(), None, None
+    records: `added` is what the harness gives of its own file, or None when
+    the record does not say."""
+    seen = set()
     with open(file, encoding='utf-8', errors='replace') as lines:
         for line in lines:
-            if thread:
-                # What it answers first ends what a thread begins with. One that
-                # goes on from another has it in that one's compaction.
-                if '"compacted"' in line[:400]:
-                    thread[3] = None
-                    break
-                if '"assistant"' in line[:400]:
-                    break
-                if '# AGENTS.md instructions' in line[:4000] and '"user"' in line[:400]:
-                    thread[3].append(line)
-                continue
             if '"api-request-shape"' not in line[:4000] and '"session_meta"' not in line[:400]:
                 continue
-            try:
-                d = json.loads(line)
-            except ValueError:
-                continue
+            d = record(line)
             if d.get('type') == 'session_meta':
                 of = d.get('payload') or {}
                 helper = isinstance(of.get('source'), dict) and 'subagent' in of['source']
                 text = (of.get('base_instructions') or {}).get('text') or ''
-                thread = ['codex helper' if helper else 'codex session', of.get('cli_version'), [text], []]
-                continue
+                yield 'codex helper' if helper else 'codex session', of.get('cli_version'), [text], added(lines)
+                return
             if d.get('type') != 'api-request-shape' or d.get('shapeHash') in seen:
                 continue
             seen.add(d.get('shapeHash'))
-            version = d.get('version')
             blocks = [b.get('text') or '' for b in (d.get('shape') or {}).get('system') or [] if isinstance(b, dict)]
-            yield 'claude helper' if d.get('agentId') else 'claude session', version, blocks, ''
-    if thread:
-        yield *thread[:3], None if thread[3] is None else '\n'.join(added(line) for line in thread[3])
+            yield 'claude helper' if d.get('agentId') else 'claude session', d.get('version'), blocks, []
 
 
-def added(line):
-    """The texts of a message of a Codex thread."""
+def record(line):
     try:
-        content = (json.loads(line).get('payload') or {}).get('content') or []
+        d = json.loads(line)
     except ValueError:
-        return ''
-    return '\n'.join(c.get('text') or '' for c in content if isinstance(c, dict))
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def added(lines):
+    """What Codex gave of its `AGENTS.md` before a thread answered anything: the
+    parts of a message that Codex itself marks as that, in their envelope. What
+    a person writes has another mark, whatever it says. None when it is not
+    known: a thread that goes on from another has it in that one's compaction,
+    and an older Codex marks nothing."""
+    given = []
+    for line in lines:
+        d = record(line)
+        of = d.get('payload') or {}
+        if d.get('type') == 'compacted':
+            return None
+        if d.get('type') != 'response_item':
+            continue
+        if of.get('type') != 'message' or of.get('role') not in ('user', 'developer'):
+            break
+        kinds = (of.get('internal_chat_message_metadata_passthrough') or {}).get('content_item_kinds')
+        content = of.get('content') or []
+        if of['role'] == 'user' and (not isinstance(kinds, list) or len(kinds) != len(content)):
+            return None
+        for kind, part in zip(kinds or [], content):
+            if kind == 'agents_md.instructions':
+                whole = ENVELOPE.fullmatch((part.get('text') or '').strip())
+                if not whole:
+                    return None
+                given.append(whole[1])
+    return given
+
+
+ENVELOPE = re.compile(r'# AGENTS\.md instructions[^\n]*\n\s*<INSTRUCTIONS>\n(.*)\n\s*</INSTRUCTIONS>', re.DOTALL)
+
+
+def sections(lines, texts):
+    """Where each of `texts` is in `lines`, whole and line by line, as (place,
+    which): what one of them says is no other section. And the lines left."""
+    found, left, at = [], [], 0
+    while at < len(lines):
+        here = [t for t in texts if t and lines[at:at + len(t)] == t]
+        if here:
+            longest = max(here, key=len)
+            found.append((at, texts.index(longest)))
+            at += len(longest)
+        else:
+            left.append(lines[at])
+            at += 1
+    return found, left
+
+
+def edges(lines, text):
+    """Whether `lines` have the first line of `text` and, after it, its last."""
+    return text[0] in lines and text[-1] in lines[lines.index(text[0]) + (len(text) > 1):]
 
 
 def judged(blocks, more, identity, own):
-    text, unseen = lines_of('\n'.join(b for b in blocks if not b.startswith(FIXED))), more is None
-    more = lines_of(more or '')
+    text = lines_of('\n'.join(b for b in blocks if not b.startswith(FIXED)))
     if not text:
         return 'NOT KNOWN'
-    began, ends = identity.split('\n')[0], [t.split('\n')[i] for t in (identity, own) if t for i in (0, -1)]
-    if not text.startswith(began):
-        return 'NOT FIRST' if began in text else 'NO IDENTITY'
-    whole = (text + '\n').startswith(identity + '\n')
-    if not own:
-        if whole:
-            return 'first' if text.count(identity) == 1 else 'TWICE'
-    elif text.count(own) + more.count(own) > 1 or text.count(identity) > 1:
+    if text[0] != identity[0]:
+        return 'NOT FIRST' if identity[0] in text else 'NO IDENTITY'
+    given = [text, *(lines_of(m) for m in more or [])]
+    found = [(which, source, at) for source, lines in enumerate(given)
+             for at, which in sections(lines, (identity, own))[0]]
+    left = [line for lines in given for line in sections(lines, (identity, own))[1]]
+    ids, owns = ([f for f in found if f[0] == which] for which in (0, 1))
+    if len(ids) > 1 or len(owns) > 1:
         return 'TWICE'
-    elif whole and (own in more or (text + '\n').startswith(f'{identity}\n{own}\n')):
-        return 'first'
-    elif whole and own in text:
+    if not ids or (own and not owns):
+        rest = text if not ids else left
+        if ids and more is None:
+            return UNSEEN
+        if edges(rest, identity if not ids else own):
+            return 'another revision, or cut'
+        if ids and not {own[0], own[-1]} & set(rest):
+            return 'first, WITHOUT ITS OWN TEXT'
+        return 'NOT WHOLE, or not in order'
+    if ids[0][1:] != (0, 0) or (own and owns[0][1:] != (0, len(identity)) and not (owns[0][1] and not owns[0][2])):
         return 'NOT IN ORDER'
-    at, given = 0, f'{text}\n{more}'
-    for edge in ends:
-        at = given.find(edge, at)
-        if at < 0:
-            missing = own and edge in ends[2:] and not any(e in given for e in ends[2:])
-            if missing and unseen:
-                return 'first, its own text NOT KNOWN'
-            return 'first, WITHOUT ITS OWN TEXT' if missing else 'NOT WHOLE, or not in order'
-    return 'another revision, or cut'
+    if any(t and edges(left, t) for t in (identity, own)):
+        return 'AND ANOTHER REVISION OF IT'
+    return UNSEEN if more is None else 'first'
 
 
 def main(argv):
@@ -123,13 +163,16 @@ def main(argv):
     a.add_argument('--days', type=float, default=2)
     a.add_argument('folders', nargs='+')
     o = a.parse_args(argv)
-    identity, own = (lines_of(pathlib.Path(p).read_text()) if p else '' for p in (o.identity, o.own))
+    identity, own = (lines_of(pathlib.Path(p).read_text()) if p else [] for p in (o.identity, o.own))
+    if not identity or (o.own and not own):
+        a.error('a file with nothing in it proves nothing')
+    own = [] if own == identity else own
     since, counts = time.time() - o.days * 86400, collections.Counter()
     for folder in o.folders:
         for file in pathlib.Path(folder).rglob('*.jsonl'):
             if file.is_file() and file.stat().st_mtime >= since:
                 for who, version, blocks, more in begun(file):
-                    digest = hashlib.sha256('\n'.join([*blocks, more or '']).encode()).hexdigest()[:12]
+                    digest = hashlib.sha256('\n'.join([*blocks, *(more or [])]).encode()).hexdigest()[:12]
                     after = ', after the fixed line' if any(b.startswith(FIXED[1]) for b in blocks) else ''
                     counts[judged(blocks, more, identity, own), who, version or '?', digest, after] += 1
     for (verdict, who, version, digest, after), n in sorted(counts.items()):
