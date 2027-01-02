@@ -1130,10 +1130,15 @@ def stopped_by_quota():
         assert 'stopped at that boundary: c1cut4, a1cut2. Resume' in prompt, prompt
 
 
+# An entry writes to Telegram a number of times a minute and no more
+# (telegram.rs): a row that says much in little time waits for the next one.
+A_MINUTE = 90
+
+
 def status(x):
     before = len(x.texts('Status of'))
     x.say('/status', control={'command': '/status', 'args': ''})
-    return wait('its status', lambda: x.texts('Status of')[before:])[0].splitlines()
+    return wait('its status', lambda: x.texts('Status of')[before:], A_MINUTE)[0].splitlines()
 
 
 def another_version():
@@ -1440,7 +1445,7 @@ def what_pays(route):
         assert set(says(NOTHING, code='529 Overloaded')[told:]) == {'automatic'}, 'that was no turn by itself'
         assert paying(x) == ('unknown', 'unknown'), paying(x)
         x.say('/goal clear', control={'command': '/goal', 'args': 'clear'})
-        wait('the goal is cleared', lambda: x.texts('Goal cleared'))
+        wait('the goal is cleared', lambda: x.texts('Goal cleared'), A_MINUTE)
         wait('at rest', lambda: all(t['result'] for t in x.observe()['turns']))
         # Another Claude starts knowing nothing of this.
         x.restart()
