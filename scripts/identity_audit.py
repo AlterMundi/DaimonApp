@@ -15,10 +15,10 @@ whole, each once, line by line: the same words inside the identity are no other
 copy. In Codex the own text may come by its `AGENTS.md` instead: what Codex marks
 as that, never what somebody wrote.
 `another revision`: they begin and end as these, in order, and are not these
-whole: an earlier one, or one that was cut. `NOT KNOWN`: the harness recorded
-no such text there. What Claude Code puts before any prompt and lets nobody
-take away is named apart. It ends with 1 unless everything seen is `first`, and
-says of what nothing was seen. The sessions that have their own purpose (the
+whole: an earlier one, or one that was cut. `NOT KNOWN`, and why:
+the record does not say; it is no failure of the being, and never `first`. What Claude Code puts before any prompt and lets nobody
+take away is named apart. It ends with 0 when everything seen is `first`, with
+1 when something is not, with 2 when something is not known, and says of what nothing was seen. The sessions that have their own purpose (the
 titles, a web reader) are named with the rest: whoever reads decides.
 """
 import argparse
@@ -33,7 +33,7 @@ import time
 FIXED = ('x-anthropic-billing-header:', "You are a Claude agent, built on Anthropic's Claude Agent SDK.")
 
 
-UNSEEN = 'first, and what the harness added is NOT KNOWN'
+UNKNOWN = 'NOT KNOWN: '
 KINDS = [f'{harness} {who}' for harness in ('claude', 'codex') for who in ('session', 'helper')]
 
 
@@ -45,8 +45,8 @@ def lines_of(text):
 
 def begun(file):
     """(who, version, blocks, added) of each different start that `file`
-    records: `added` is what the harness gives of its own file, or None when
-    the record does not say."""
+    records: `added` is what the harness gives of its own file, or why it is not
+    known."""
     seen = set()
     with open(file, encoding='utf-8', errors='replace') as lines:
         for line in lines:
@@ -77,15 +77,14 @@ def record(line):
 def added(lines):
     """What Codex gave of its `AGENTS.md` before a thread answered anything: the
     parts of a message that Codex itself marks as that, in their envelope. What
-    a person writes has another mark, whatever it says. None when it is not
-    known: a thread that goes on from another has it in that one's compaction,
-    and an older Codex marks nothing."""
+    a person writes has another mark, whatever it says. A text in place of the
+    list says why it is not known."""
     given = []
     for line in lines:
         d = record(line)
         of = d.get('payload') or {}
         if d.get('type') == 'compacted':
-            return None
+            return 'the thread goes on from another, which has what was added'
         if d.get('type') != 'response_item':
             continue
         if of.get('type') != 'message' or of.get('role') not in ('user', 'developer'):
@@ -93,12 +92,12 @@ def added(lines):
         kinds = (of.get('internal_chat_message_metadata_passthrough') or {}).get('content_item_kinds')
         content = of.get('content') or []
         if of['role'] == 'user' and (not isinstance(kinds, list) or len(kinds) != len(content)):
-            return None
+            return 'this Codex does not mark what it adds'
         for kind, part in zip(kinds or [], content):
             if kind == 'agents_md.instructions':
                 whole = ENVELOPE.fullmatch((part.get('text') or '').strip())
                 if not whole:
-                    return None
+                    return 'what Codex marks as its file is in no envelope that this knows'
                 given.append(whole[1])
     return given
 
@@ -130,10 +129,11 @@ def edges(lines, text):
 def judged(blocks, more, identity, own):
     text = lines_of('\n'.join(b for b in blocks if not b.startswith(FIXED)))
     if not text:
-        return 'NOT KNOWN'
+        return UNKNOWN + 'the harness recorded no text here'
+    unseen, more = (more, []) if isinstance(more, str) else ('', more)
     if text[0] != identity[0]:
         return 'NOT FIRST' if identity[0] in text else 'NO IDENTITY'
-    given = [text, *(lines_of(m) for m in more or [])]
+    given = [text, *(lines_of(m) for m in more)]
     found = [(which, source, at) for source, lines in enumerate(given)
              for at, which in sections(lines, (identity, own))[0]]
     left = [line for lines in given for line in sections(lines, (identity, own))[1]]
@@ -142,8 +142,8 @@ def judged(blocks, more, identity, own):
         return 'TWICE'
     if not ids or (own and not owns):
         rest = text if not ids else left
-        if ids and more is None:
-            return UNSEEN
+        if ids and unseen:
+            return UNKNOWN + unseen
         if edges(rest, identity if not ids else own):
             return 'another revision, or cut'
         if ids and not {own[0], own[-1]} & set(rest):
@@ -153,7 +153,7 @@ def judged(blocks, more, identity, own):
         return 'NOT IN ORDER'
     if any(t and edges(left, t) for t in (identity, own)):
         return 'AND ANOTHER REVISION OF IT'
-    return UNSEEN if more is None else 'first'
+    return UNKNOWN + unseen if unseen else 'first'
 
 
 def main(argv):
@@ -172,7 +172,7 @@ def main(argv):
         for file in pathlib.Path(folder).rglob('*.jsonl'):
             if file.is_file() and file.stat().st_mtime >= since:
                 for who, version, blocks, more in begun(file):
-                    digest = hashlib.sha256('\n'.join([*blocks, *(more or [])]).encode()).hexdigest()[:12]
+                    digest = hashlib.sha256('\n'.join([*blocks, *([more] if isinstance(more, str) else more)]).encode()).hexdigest()[:12]
                     after = ', after the fixed line' if any(b.startswith(FIXED[1]) for b in blocks) else ''
                     counts[judged(blocks, more, identity, own), who, version or '?', digest, after] += 1
     for (verdict, who, version, digest, after), n in sorted(counts.items()):
@@ -180,7 +180,8 @@ def main(argv):
     for who in KINDS:
         if not any(k[1] == who for k in counts):
             print(f'    - {who:15} none seen')
-    return any(k[0] != 'first' for k in counts) or not counts
+    seen = {k[0] for k in counts}
+    return 0 if seen == {'first'} else 1 if any(v != 'first' and not v.startswith(UNKNOWN) for v in seen) else 2
 
 
 if __name__ == '__main__':

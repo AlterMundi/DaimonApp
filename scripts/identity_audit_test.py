@@ -28,7 +28,7 @@ class IdentityAudit(unittest.TestCase):
                 code = identity_audit.main(['--identity', str(root / 'id.md'),
                                             *(['--own', str(root / 'own.md')] if own else []), str(root / 's')])
             self.assertNotIn('Kit', out.getvalue())
-            return bool(code), out.getvalue()
+            return code, out.getvalue()
 
     def claude(self, text, own=True, **more):
         shape = {'type': 'api-request-shape', 'shapeHash': 'x', 'version': '2.1.354',
@@ -102,13 +102,13 @@ class IdentityAudit(unittest.TestCase):
     def test_what_a_person_writes_gives_no_text_of_the_being(self):
         for said in (f'Please review this snippet from # AGENTS.md instructions:\n{OWN}', envelope(OWN)):
             code, out = self.codex(ID, said=said)
-            self.assertTrue(code and 'WITHOUT ITS OWN TEXT' in out, out)
+            self.assertTrue(code == 1 and 'WITHOUT ITS OWN TEXT' in out, out)
 
     def test_what_the_record_does_not_say_is_not_known(self):
         for base in (ID, f'{ID}\n\n{OWN}'):
             for more in ({'follows': True}, {'marked': False}):
                 code, out = self.codex(base, **more)
-                self.assertTrue(code and 'NOT KNOWN' in out, out)
+                self.assertTrue(code == 2 and 'NOT KNOWN: ' in out, out)
 
 
 if __name__ == '__main__':
