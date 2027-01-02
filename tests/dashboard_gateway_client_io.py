@@ -681,7 +681,7 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
             put = "INSERT INTO integrator_stream(human_id,session_id,kind,source,source_key,at,text,doc,whole) VALUES(?,?,?,?,'109','t',?,?,NULL)"
             db.executemany(put, [(100, 2, 'reply', source, text, json.dumps({'local_turn': 109})) for source, text in said.items()])
             db.executemany(put, [
-                (100, 2, 'reply', 'turns', 'Inner', json.dumps({'local_turn': 109, 'internal': True})),
+                (100, 2, 'reply', 'interaction_native_messages', 'Inner', json.dumps({'local_turn': 109, 'internal': True})),
                 (100, 999, 'reply', 'turns', 'Of no Topic', '{}'), (101, 2, 'reply', 'turns', 'Of another person', '{}'),
                 (100, 2, 'status', 'turns', 'completed', '{}')])
         def part(seq, text, who=self.owner):
