@@ -30,7 +30,7 @@ def process(source,binding):
     job.mkdir(mode=0o700,parents=True,exist_ok=True)
     calls=Path(__file__).with_suffix('.calls')
     calls.write_text((calls.read_text() if calls.exists() else '')+'call\\n')
-    if source.read_bytes()==b'failed operation':raise RuntimeError('simulated uncertain provider')
+    if source.read_bytes()==b'failed operation' or Path(__file__).with_suffix('.lost').exists():raise RuntimeError('simulated uncertain provider')
     media=job/'source.media';media.write_bytes(source.read_bytes())
     chunks=job/'chunks';chunks.mkdir(mode=0o700,exist_ok=True)
     chunk=chunks/'00000.wav';chunk.write_bytes(b'prepared pcm')
@@ -204,9 +204,10 @@ class Retention(unittest.TestCase):
     def test_a_new_attempt_keeps_the_evidence_of_the_unknown_one(self):
         record, value, state, original = self.late_receipt_fixture();record.unlink()
         before=json.loads(state.read_text())
-        broken=patch.object(asr.importlib.util,'module_from_spec',side_effect=OSError('Lost'))
-        with broken,self.assertRaisesRegex(asr.RenderError,'asr-unconfirmed'):
+        lost=self.helper.with_suffix('.lost');lost.touch()
+        with self.assertRaisesRegex(asr.RenderError,'asr-unconfirmed'):
             asr.process(self.source,self.binding,new_attempt=True)
+        lost.unlink()
         after=json.loads(state.read_text())
         self.assertEqual((after['phase'],after['earlier_attempts']),('unconfirmed',[before]))
         moved=state.parent/asr.EARLIER/original.name
@@ -618,7 +619,54 @@ class OpenAIOriginal(unittest.TestCase):
                  patch.dict(os.environ,{asr.NEW_ATTEMPT:'1'}),patch('sys.stdout',output):
                 self.assertEqual(asr.main(),1)
             self.assertEqual(json.loads(output.getvalue()),{'ok':False,'error':'interaction-asr-unavailable',
-                'cause':cause,'automatic_retry':False})
+                'cause':cause,'provider_called':True,'automatic_retry':False})
+
+    def answer(self,*python,path=None):
+        # The real command, in an interpreter and an environment of its own.
+        environment={k:v for k,v in os.environ.items() if k!='PYTHONPATH'}
+        if path is not None:environment['PATH']=path
+        done=subprocess.run([sys.executable,'-B',*python,str(ROOT/'scripts/interaction_asr.py'),'--binding',str(self.binding),
+            str(self.source)],capture_output=True,text=True,env=environment,timeout=60)
+        return done.returncode,json.loads(done.stdout)
+
+    def test_a_command_that_cannot_begin_says_so_and_that_nobody_was_called(self):
+        (self.root/'key').write_text('sk-'+'synthetic'*3)
+        cannot=(1,{'ok':False,'error':'interaction-asr-unavailable','cause':'not_started',
+            'provider_called':False,'automatic_retry':False})
+        self.assertEqual(self.answer('-S'),cannot,'an interpreter without the modules')
+        self.assertFalse(list((self.root/'cache').glob('*/state.json')),'nothing is left that would hold the next try')
+        written=self.binding.read_text();self.binding.write_text('{')
+        self.assertEqual(self.answer(),cannot,'a binding that cannot be read')
+        self.binding.write_text(written)
+        from unittest.mock import Mock
+        for error in (FileNotFoundError('ffprobe'),PermissionError('ffprobe')):
+            with patch.object(asr,'openai_recognizer',return_value=Mock()),patch.object(asr,'gemini_recognizer',return_value=Mock()), \
+                 patch.object(asr.subprocess,'check_output',side_effect=error):
+                self.probe.stop()
+                try:
+                    with self.assertRaises(asr.CannotBegin):self.run_asr()
+                finally:self.probe.start()
+            self.assertFalse(asr.provider_called,'a program that is not there')
+
+    def test_an_earlier_unknown_call_or_one_that_runs_is_never_told_as_no_call(self):
+        from unittest.mock import Mock
+        recognizer=Mock();recognizer.transcribe.side_effect=OSError('Lost response')
+        with patch.object(asr,'openai_recognizer',return_value=recognizer),patch.object(asr,'gemini_recognizer',return_value=recognizer), \
+             patch.object(asr,'probe_duration',return_value=(1,b'\1\0'*16000)):
+            for _ in range(2):
+                with self.assertRaises(asr.RenderError):self.run_asr()
+                self.assertTrue(asr.provider_called)
+            with asr.lock(next((self.root/'cache').glob('*/state.json')).parent/'.lock'):
+                with self.assertRaisesRegex(asr.RenderError,'render-in-progress'):self.run_asr()
+            self.assertTrue(asr.provider_called)
+            # Its outcome cannot even be written: still a call.
+            write=asr.atomic
+            def full(path,data):
+                if json.loads(data).get('phase')=='unconfirmed':raise OSError('full')
+                write(path,data)
+            self.source.write_bytes(b'another original')
+            with patch.object(asr,'atomic',side_effect=full),self.assertRaises(OSError):self.run_asr()
+            self.assertTrue(asr.provider_called)
 
     def test_uncertain_openai_calls_do_not_exhaust_the_cache_for_later_originals(self):
         # An unknown OpenAI outcome stays retained and never replayed, but it
