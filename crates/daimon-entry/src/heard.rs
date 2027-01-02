@@ -19,7 +19,7 @@ use daimon_core::Core;
 use daimon_core::host::HostHandle;
 use daimon_core::ids::{ConversationId, Timestamp};
 use daimon_core::model::{AloudOutcome, Delivery, DeliveryKind, Original, Phase, ProgressText};
-use daimon_engine_flag::heard::{LONGEST_WAIT_MS, given_as};
+use daimon_engine_flag::heard::LONGEST_WAIT_MS;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -65,7 +65,7 @@ fn record(
 ) -> Result<Value, String> {
     let o = given(core, home, &said.dedup).ok_or("nothing was heard here under that DEDUP")?;
     if let Some(first) = core.answered_with(o) {
-        let first = given_as(first.dedup.as_deref().unwrap_or_default());
+        let first = first.dedup.as_deref().unwrap_or_default();
         return Err(format!("its answer is the one of {first}"));
     }
     let pieces = pieces(core, o);
@@ -94,9 +94,9 @@ pub(crate) fn answer(handle: &HostHandle, home: &str, asked: &Asked) -> Result<V
 
 /// What was heard in the conversation under this id.
 fn given<'a>(core: &'a Core, home: &ConversationId, dedup: &str) -> Option<&'a Original> {
-    let key = daimon_engine_flag::heard::key(dedup);
-    core.originals()
-        .find(|o| o.heard().is_some() && o.dedup.as_ref() == Some(&key) && o.conversation == *home)
+    core.originals().find(|o| {
+        o.heard().is_some() && o.dedup.as_deref() == Some(dedup) && o.conversation == *home
+    })
 }
 
 /// The pieces of its answer, in order.
@@ -125,7 +125,7 @@ fn next(core: &Core, home: &ConversationId, dedup: &str, after: usize) -> Value 
     };
     // One turn has one answer, and it is read aloud once.
     if let Some(first) = core.answered_with(o) {
-        return json!({"state": "joined", "with": first.dedup.as_deref().map(given_as)});
+        return json!({"state": "joined", "with": first.dedup});
     }
     let pieces = pieces(core, o);
     if let Some(d) = pieces.get(after) {

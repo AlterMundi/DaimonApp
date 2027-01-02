@@ -288,11 +288,6 @@ pub enum FlagError {
         "what a microphone heard is not taken yet, and nothing was written: {0}. Give it again once that is over"
     )]
     NotYet(String),
-    /// An id of what a microphone heard, given by another.
-    #[error(
-        "nothing was written under {0}: an id that begins so is of what a microphone heard, so give it another one"
-    )]
-    Reserved(String),
     /// Who holds a lock could not be read: it is not that nobody does.
     #[error("whether a conversation is served now is not known: {0}")]
     Locks(std::io::Error),

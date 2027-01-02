@@ -285,6 +285,40 @@ pub struct SurfaceEnvelope {
     pub marked: Option<usize>,
 }
 
+/// Who gave something, by what the original itself says and never by its key:
+/// each chooses the keys of its own, and the same text in two of them is two
+/// things. It is not stored, so an earlier release reads what it always did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Producer {
+    /// A microphone.
+    Heard,
+    /// A module that brings something from outside: an alert, a mailbox, the
+    /// heartbeat.
+    Module,
+    /// The core and its ledger, a person, another conversation.
+    Own,
+}
+
+/// What an original is found by: its conversation, who gave it and the key that
+/// it had there.
+pub(crate) type Key = (ConversationId, Producer, String);
+
+/// How the names begin that the core and its ledger sign with, as a module: what
+/// became of a request, and its late result.
+const OWN: [&str; 3] = ["session_request", "session_result from ", "held request"];
+
+impl Producer {
+    pub(crate) fn of(author: &Author, envelope: Option<&SurfaceEnvelope>) -> Self {
+        if envelope.is_some_and(|e| e.heard.is_some()) {
+            return Self::Heard;
+        }
+        match author {
+            Author::Module { name } if !OWN.iter().any(|own| name.starts_with(own)) => Self::Module,
+            _ => Self::Own,
+        }
+    }
+}
+
 /// Where something said aloud was heard, as the module that listens says it.
 /// Who it seems to be is an inference: it is nobody's identifier and lends
 /// nobody's authority.
@@ -858,6 +892,20 @@ impl Original {
     /// Who wrote it and when, where its author only forwarded it.
     pub fn forwarded(&self) -> Option<&str> {
         self.envelope.as_ref()?.forwarded.as_deref()
+    }
+
+    /// Who gave it ([`Producer`]). One that is given again by the core is its own.
+    pub(crate) fn producer(&self) -> Producer {
+        if self.again.is_some() {
+            return Producer::Own;
+        }
+        Producer::of(&self.author, self.envelope.as_ref())
+    }
+
+    /// What it is found by, when it is given again.
+    pub(crate) fn key(&self) -> Option<Key> {
+        let dedup = self.dedup.clone()?;
+        Some((self.conversation.clone(), self.producer(), dedup))
     }
 
     /// Where it was heard, if a microphone did. Nobody wrote it: its author is

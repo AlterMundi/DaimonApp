@@ -24,13 +24,13 @@ import concurrent.futures
 import contextlib
 import datetime
 import fcntl
+import filecmp
 import json
 import os
 import pathlib
 import re
 import shutil
 import signal
-import stat
 import subprocess
 import sys
 import tempfile
@@ -45,25 +45,17 @@ NOT_TOLD = 3  # of `daimon-entry close-projects`: it is closed, and not all of w
 READS_PAUSE = 2  # PAUSES of crates/daimon-entry/src/rollback.rs: the first number whose release does
 
 
-def there(path):
-    """Whether this file is there. That it cannot be looked at is an error, and not that it is missing."""
-    try:
-        return stat.S_ISREG(path.stat().st_mode)
-    except (FileNotFoundError, NotADirectoryError):
-        return False
-
-
 def lacks(release):
     """What this package does not have, without which none serves, or None."""
     at = releases.RELEASES / release
-    if not re.fullmatch(r'[\w.-]+', release) or at.is_symlink() or not there(at / 'bin/daimon-entry'):
+    if not re.fullmatch(r'[\w.-]+', release) or at.is_symlink() or not releases.there(at / 'bin/daimon-entry'):
         return f'{release} is no release in {releases.RELEASES}'
-    if not there(at / 'release.sha256') or 'bin/daimon-entry' not in (at / 'release.sha256').read_text():
+    if not releases.there(at / 'release.sha256') or 'bin/daimon-entry' not in (at / 'release.sha256').read_text():
         return f'{release} is not whole: release.sha256 does not list its programs'
     for name in (RECORD, 'bin/daimon-engine-flag'):
-        if not there(at / name):
+        if not releases.there(at / name):
             return f'{release} is not accepted: it has no {name}'
-    if not there(at / 'scripts/topic/start-topic'):
+    if not releases.there(at / 'scripts/topic/start-topic'):
         return f'{release} is from before Topics followed `current`: it cannot serve them'
     return None
 
@@ -80,7 +72,7 @@ def whole(release):
         if done.returncode:
             said = (done.stdout + done.stderr).strip()[:500]
             differ = [line for line in done.stdout.splitlines() if line.endswith(': FAILED')]
-            gone = [name for name in re.findall(r'(?m)^(.*): FAILED open or read$', done.stdout) if not there(at / name)]
+            gone = [name for name in re.findall(r'(?m)^(.*): FAILED open or read$', done.stdout) if not releases.there(at / name)]
             if done.returncode == 1 and (differ or gone):
                 return f'{release} is not whole: {said}'
             raise releases.Silent(f'whether {release} is whole is not known: {said or f"sha256sum ended with {done.returncode}"}')
@@ -232,60 +224,70 @@ def use(release):
               f'these stay where they are and then cross by themselves: {", ".join(held)}')
 
 
-def held(release):
-    """What needs this release where it is: the processes that run from it, and the files that name it."""
-    where = tuple(f'{at}/{release}/' for at in {releases.RELEASES, releases.RELEASES.resolve()})
-    found = []
-    for process in pathlib.Path('/proc').glob('[0-9]*'):
-        said = ''
-        for what in ('exe', 'cwd'):
-            with contextlib.suppress(OSError):  # it ended, or is of somebody else
-                said += f'{os.readlink(process / what)}/\n'
-        with contextlib.suppress(OSError):
-            said += (process / 'cmdline').read_text(errors='replace')
-        if int(process.name) != os.getpid() and any(w in said for w in where):
-            found.append(f'process {process.name}')
-    files = {p for at in releases.STATE.glob('daimon-*/entry.json') for p in releases.files(at.parent.name.removeprefix('daimon-'), at.parent)}
-    files.update(p for what in ('*.service', '*.timer', '*.d/*.conf') for p in releases.UNITS.glob(what) if p.exists())
-    return found + [str(p) for p in sorted(files) if any(w in p.read_text(errors='replace') for w in where)]
-
-
 def retire(release):
+    at, program, away = (releases.RELEASES / release / p for p in ('', 'bin/daimon-entry', 'daimon-entry.retired'))
+    kept = releases.RETIRED / release
+    reader = kept / 'bin/daimon-entry'
+    unknown = (OSError, ValueError, KeyError, AttributeError, TypeError, shutil.Error)
     with open(releases.RELEASES / 'use.lock', 'a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        at, program = releases.RELEASES / release, releases.RELEASES / release / 'bin/daimon-entry'
-        if not re.fullmatch(r'\w[\w.-]*', release) or at.is_symlink() or not at.is_dir():
-            sys.exit(f'{release} is no release in {releases.RELEASES}. Nothing changed')
-        if releases.current()[0] == release:
-            sys.exit(f'{release} is the one of `current`. Nothing changed')
+        made = moved = False
         try:
-            left, last = held(release), releases.last_in()
-        except (OSError, ValueError, KeyError, AttributeError) as e:
-            sys.exit(f'whether {release} is still needed is not known: {type(e).__name__}: {e}. Nothing changed')
-        if left:
-            sys.exit(f'{release} is still needed: {", ".join(left)}. Nothing changed')
-        if release in last and program.exists():
-            kept, new = releases.RETIRED / release, releases.RETIRED / f'.{release}'
-            shutil.rmtree(new, ignore_errors=True)  # one that was cut
-            (new / 'bin').mkdir(parents=True)
-            shutil.copy2(program, new / 'bin')
-            shutil.rmtree(kept, ignore_errors=True)
-            new.rename(kept)
-        # Without it nobody starts it. Whoever did until now is seen, and it is put back.
-        away = at / 'daimon-entry.retired'
-        if program.exists():
-            program.rename(away)
-        if left := held(release):
-            away.rename(program)
-            sys.exit(f'{release} was started meanwhile: {", ".join(left)}. Nothing changed')
-        shutil.rmtree(at)
+            if not re.fullmatch(r'\w[\w.-]*', release) or at.is_symlink() or not at.is_dir():
+                sys.exit(f'{release} is no release in {releases.RELEASES}. Nothing changed')
+            if releases.current()[0] == release:
+                sys.exit(f'{release} is the one of `current`. Nothing changed')
+            uses, last = releases.inventory()
+            if release in uses:
+                sys.exit(f'{release} is still needed: {", ".join(uses[release])}. Nothing changed')
+            has = next((p for p in (program, away) if releases.there(p)), None)  # the other, where one was cut
+            if release in last and has:
+                made = not releases.there(reader)
+                keep_reader(has, kept)
+            # Without it nobody starts it. Whoever did until now is seen, and it is put back.
+            if has == program:
+                moved = True
+                program.rename(away)
+            # What is deleted from here on is by this one, of both.
+            uses, last = releases.inventory()
+            if release in uses:
+                sys.exit(f'{release} was started meanwhile: {", ".join(uses[release])}. Nothing changed')
+            if release in last and not (releases.there(reader) and os.access(reader, os.X_OK)):
+                sys.exit(f'{release} was the last one of {", ".join(last[release])}, and its daimon-entry, which says what it left there, is neither in '
+                         f'{program.parent} nor in {reader.parent}. Put it back first. Nothing changed')
+            gone = [name for name in releases.listed(releases.RETIRED) if name not in last]
+        except BaseException as e:  # noqa: BLE001 - whatever it was, it is as it was
+            if moved and releases.there(away):
+                away.rename(program)
+            if made:
+                shutil.rmtree(kept, ignore_errors=True)
+            if isinstance(e, unknown):
+                sys.exit(f'whether {release} is still needed is not known: {type(e).__name__}: {e}. Nothing changed')
+            raise
+        try:
+            shutil.rmtree(at)
+            for old in gone:
+                shutil.rmtree(releases.RETIRED / old)
+        except OSError as e:
+            sys.exit(f'{release} is retired, and not all of what nobody needs could be deleted: {e}')
         said = f'{release} is retired'
         if release in last:
             said += ', and its daimon-entry is kept to say what it left, until no Topic has it as its last one'
-        gone = [p for p in releases.RETIRED.glob('*') if p.name not in last]
-        for old in gone:
-            shutil.rmtree(old)
-        print(said + (f'. Deleted, as nobody needs them any more: {", ".join(sorted(p.name for p in gone))}' if gone else ''))
+        print(said + (f'. Deleted, as nobody needs them any more: {", ".join(gone)}' if gone else ''))
+
+
+def keep_reader(program, kept):
+    """A copy of this `daimon-entry` alone, whole or not at all."""
+    new = kept.with_name(f'.{kept.name}')
+    if new.exists():  # one that was cut
+        shutil.rmtree(new)
+    (new / 'bin').mkdir(parents=True)
+    shutil.copy2(program, new / 'bin/daimon-entry')
+    if not filecmp.cmp(program, new / 'bin/daimon-entry', shallow=False):
+        raise OSError(f'the copy of {program} is not the same')
+    if kept.exists():
+        shutil.rmtree(kept)
+    new.rename(kept)
 
 
 def named(link):

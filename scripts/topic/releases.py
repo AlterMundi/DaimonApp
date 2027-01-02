@@ -11,6 +11,7 @@ import re
 import shutil
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -165,10 +166,18 @@ def names(what, now):
     return bool(what) and (what['release'], what['since']) == now
 
 
+def there(path):
+    """Whether this file is there. That it cannot be looked at is an error, and not that it is missing."""
+    try:
+        return stat.S_ISREG(path.stat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
 def program(release):
     """Its `daimon-entry`, to ask it something: of one that is retired, the one that is kept."""
     here = RELEASES / release / 'bin/daimon-entry'
-    return here if here.exists() else RETIRED / release / 'bin/daimon-entry'
+    return here if there(here) else RETIRED / release / 'bin/daimon-entry'
 
 
 def entry(release, *args, tmp=None, seconds=300):
@@ -184,10 +193,68 @@ APP_HOME = 5  # APP_HOME of crates/daimon-entry/src/rollback.rs: the first numbe
 IN_APP = 'this being has no Telegram, and {} cannot serve a being without it'
 
 
-def last_in():
-    """The releases that the record of some Topic names, as the one that ran there last or that opened there. An error where one cannot be read."""
-    kept = [record(path.parent) for path in STATE.glob('daimon-*/release.json')]
-    return {k[what] for k in kept for what in ('ran', 'opened') if k.get(what)}
+def read(path):
+    """What a file says, or None where there is none. An error where that could not be looked at."""
+    try:
+        return path.read_text(errors='replace')
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def listed(folder):
+    """The names in a folder, none where there is none. An error where it could not be looked at, which `glob` calls an empty one."""
+    try:
+        return sorted(os.listdir(folder))
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+
+
+def processes():
+    """(name, what it says of where it runs from) of every process but this one. What ended meanwhile is none. Where the program of one cannot be read,
+    its command line says it: that of another person, or of something that is not called as a program of a release. Of one that is, it is an error."""
+    programs = {name[:15] for release in listed(RELEASES) for name in listed(RELEASES / release / 'bin')}
+    for number in os.listdir('/proc'):
+        if not number.isdigit() or int(number) == os.getpid():
+            continue
+        at = pathlib.Path('/proc') / number
+        with contextlib.suppress(FileNotFoundError, ProcessLookupError):  # it ended, or is a zombie, which runs nothing
+            said, hidden = (at / 'cmdline').read_text(errors='replace'), None
+            for what in ('exe', 'cwd'):
+                try:
+                    said += f'\n{os.readlink(at / what)}/'
+                except PermissionError as e:
+                    hidden = e
+            if hidden:
+                whose = int(re.search(r'(?m)^Uid:\s+(\d+)', (at / 'status').read_text(errors='replace'))[1])
+                if whose == os.getuid() and (at / 'comm').read_text(errors='replace').strip() in programs:
+                    raise hidden
+            yield f'process {number}', said
+
+
+def inventory():
+    """({release: what needs it where it is}, {release: the Topics whose record names it as the one that ran there last or that opened there}): the one
+    place that says which releases are needed, for whoever deletes something of one. The first are the processes that run from it and the files, of the
+    Topics and of the units, that name it. It is whole or an error: where something could not be looked at nobody knows what is not needed."""
+    uses, last, texts = {}, {}, list(processes())
+    for folder in os.listdir(STATE):
+        at = STATE / folder
+        if not folder.startswith('daimon-'):
+            continue
+        if (config := read(at / 'entry.json')) is not None:
+            texts += [(str(p), read(p) or '') for p in (at / 'entry.json', *lists(json.loads(config)))]
+        kept = json.loads(read(at / 'release.json') or '{}')
+        for release in {kept[what] for what in ('ran', 'opened') if kept.get(what)}:
+            last.setdefault(release, []).append(folder.removeprefix('daimon-'))
+    for name in listed(UNITS):
+        if name.endswith(('.service', '.timer')):
+            texts.append((str(UNITS / name), read(UNITS / name) or ''))
+        elif name.endswith('.d'):
+            texts += [(str(p), read(p) or '') for p in (UNITS / name / conf for conf in listed(UNITS / name) if conf.endswith('.conf'))]
+    named = re.compile('(?:' + '|'.join(re.escape(str(at)) for at in {RELEASES, RELEASES.resolve()}) + r')/([^/\s"\0]+)/')
+    for what, text in texts:
+        for release in set(named.findall(text)):
+            uses.setdefault(release, []).append(what)
+    return {release: sorted(what) for release, what in uses.items()}, last
 
 
 def says(release, what, at, *args, tmp=None):
@@ -221,7 +288,7 @@ def gone(release, at, wrote=None):
     say that it keeps where a microphone heard something (`heard` of its `takes-over`) while a request made on that is open on this host, which may reach
     any Topic. `Silent` where that is not known."""
     try:
-        if not (RELEASES / release / 'bin/daimon-entry').exists():
+        if not there(RELEASES / release / 'bin/daimon-entry'):
             return f'{release} is not installed'
         store = pathlib.Path(json.loads((at / 'entry.json').read_text()).get('flag_store') or at / 'none')
         if not store.exists():

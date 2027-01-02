@@ -374,7 +374,7 @@ fn what_was_heard_is_journaled_once_and_within_bounds() {
     );
     assert_eq!(
         journal[0].payload,
-        json!({"module": "heard", "kind": "heard", "dedup": "heard:mic:1", "text": "Are you there?",
+        json!({"module": "heard", "kind": "heard", "dedup": "mic:1", "text": "Are you there?",
             "heard": {"place": "kitchen", "microphone": "table", "at": 1_767_225_600_000_u64,
                 "seems": "Ana", "sure": 0.82}})
     );
@@ -592,7 +592,8 @@ fn installed(at: &std::path::Path, all: &[(&str, bool)]) -> std::path::PathBuf {
 /// taken, and nowhere else.
 fn hears(s: &mut FlagStore, releases: &std::path::Path, id: &str) -> Result<(), String> {
     let said = s.journal_heard(Some(key()), heard(id), releases, 1);
-    let there = s.journal(&key()).unwrap().iter().any(|e| e.dedup == id);
+    let journal = s.journal(&key()).unwrap();
+    let there = journal.iter().any(|e| e.payload["dedup"] == id);
     assert_eq!(there, said.is_ok(), "{id}: {said:?}");
     said.map(drop).map_err(|e| e.to_string())
 }
@@ -700,78 +701,126 @@ fn what_is_heard_is_not_taken_while_another_program_serves() {
     assert!(no.contains("is served now is not known"), "{no}");
 }
 
-/// An id of what was heard is of nothing else, whoever comes first: another that
-/// gives one is told so, and the same thing given again is one.
-#[test]
-fn what_begins_with_heard_is_only_of_what_was_heard() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("flag.sqlite");
-    installed(dir.path(), &[("core-c", true)]);
-    knows_heard(&mut FlagStore::open(&path).unwrap(), &key());
-    let run = |args: &[&str]| {
-        let mut flag = std::process::Command::new(env!("CARGO_BIN_EXE_daimon-engine-flag"));
-        flag.env("DAIMON_CORE_RELEASES", dir.path().join("releases"));
-        let out = flag.arg(&path).args(args).output().unwrap();
-        (out.status.success(), String::from_utf8(out.stdout).unwrap())
+/// Each thing that waits in the journal: what it says, and the id that whoever
+/// brought it gave.
+fn waiting(s: &FlagStore) -> Vec<(String, String)> {
+    let said = |e: &daimon_engine_flag::JournalEntry, of: &str| {
+        e.payload[of].as_str().unwrap_or_default().to_owned()
     };
-    let here = key().to_string();
-    let hear = |id: &str, text: &str| {
-        let given = json!({"text": text, "place": "kitchen", "microphone": "table",
-            "at": 1_767_225_600_000_u64});
-        run(&["heard", &here, id, &given.to_string()])
-    };
-    let another = |id: &str| {
-        let raw = json!({"module": "m", "kind": "alert", "text": "t", "dedup": id}).to_string();
-        for args in [
-            vec!["alert", &here, id, "An alert"],
-            vec!["say-in-app", &here, "100:1", id, "A notice"],
-            vec!["admit", &here, "new", "alert", "return", "a:1", &raw],
-            vec!["admit", &here, "new", "alert", "return", id, "{}"],
-        ] {
-            let (ok, said) = run(&args);
-            let told = said.contains(&format!("nothing was written under {id}"));
-            assert!(!ok && told, "{args:?}: {said}");
-        }
-    };
-    another("heard:test:1");
-    assert!(hear("test:1", "One").0);
-    assert!(hear("test:2", "Two").0);
-    another("heard:test:2");
-    let (ok, again) = hear("test:2", "Two");
-    assert!(ok && again.contains("true"), "{again}");
-    assert!(run(&["alert", &here, "test:2", "An alert"]).0);
-    let journal = FlagStore::open(&path).unwrap().journal(&key()).unwrap();
-    let said = |e: &daimon_engine_flag::JournalEntry| (e.dedup.clone(), e.payload["text"].clone());
-    assert_eq!(
-        json!(journal.iter().map(said).collect::<Vec<_>>()),
-        json!([
-            ["heard:test:1", "One"],
-            ["heard:test:2", "Two"],
-            ["test:2", "An alert"]
-        ])
-    );
+    let journal = s.journal(&key()).unwrap();
+    (journal.iter().map(|e| (said(e, "text"), said(e, "dedup")))).collect()
 }
 
-/// Two producers that give the same id have each its own.
+/// An alert, as `daimon-engine-flag STORE alert` writes it. Whether it is one that
+/// was given before.
+fn alert(s: &mut FlagStore, id: &str) -> bool {
+    let payload = json!({"module": "alerts", "kind": "alert", "dedup": id, "text": "An alert"});
+    let (door, kind) = (EntryPoint::Alert, IngressKind::Return);
+    let given = s.journal_for_owner(&key(), door, kind, id, &payload, 2);
+    again(&given.unwrap())
+}
+
+fn again(given: &daimon_engine_flag::Admission) -> bool {
+    use daimon_engine_flag::Admission;
+    match given {
+        Admission::Journaled { duplicate, .. } => *duplicate,
+        Admission::Direct { .. } => true,
+    }
+}
+
+/// Who gave something says which it is, and never its id: what a microphone heard
+/// and an alert under the same text are two, whichever comes first, and each given
+/// again is one. No text is of the microphone alone.
 #[test]
-fn what_was_heard_shares_no_id_with_another_producer() {
+fn what_was_heard_and_an_alert_of_the_same_id_are_two_in_any_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let releases = installed(dir.path(), &[("core-c", true)]);
+    for first in ["heard", "alert"] {
+        for id in ["tg:1", "heard:tg:1", "gone_back:c-e0000000004"] {
+            let mut s = FlagStore::memory().unwrap();
+            knows_heard(&mut s, &key());
+            let hear = |s: &mut FlagStore| {
+                let given = s.journal_heard(Some(key()), heard(id), &releases, 2);
+                again(&given.unwrap().unwrap().admission)
+            };
+            for round in [false, true] {
+                let orders = match first {
+                    "heard" => [hear(&mut s), alert(&mut s, id)],
+                    _ => [alert(&mut s, id), hear(&mut s)],
+                };
+                assert_eq!(orders, [round, round], "{first} {id}");
+            }
+            let mut there = vec![
+                ("Are you there?".to_owned(), id.to_owned()),
+                ("An alert".to_owned(), id.to_owned()),
+            ];
+            if first == "alert" {
+                there.reverse();
+            }
+            assert_eq!(waiting(&s), there, "{first} {id}");
+            let found = s.admitted(id).unwrap().unwrap();
+            assert_eq!(found.payload["text"], "An alert", "{first} {id}");
+        }
+    }
+}
+
+/// The text that the journal keeps of something heard is nobody's: who gives the
+/// same one, an alert or a command, has it, and it is another from then on. So is
+/// that of a release from before, which kept the id as it was given.
+#[test]
+fn no_id_that_another_gives_is_taken_by_the_row_of_something_heard() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("flag.sqlite");
+    let releases = installed(dir.path(), &[("core-c", true)]);
+    let mut s = FlagStore::open(&path).unwrap();
+    s.register_entry(&key(), "Bee", 0).unwrap();
+    knows_heard(&mut s, &key());
+    let hear = |s: &mut FlagStore, id: &str| {
+        let given = s.journal_heard(Some(key()), heard(id), &releases, 1);
+        again(&given.unwrap().unwrap().admission)
+    };
+    for id in ["mic:1", "mic:2", "mic:3"] {
+        assert!(!hear(&mut s, id));
+    }
+    let [one, two, three] = &s.journal(&key()).unwrap()[..] else {
+        panic!("three were heard");
+    };
+    let sql = rusqlite::Connection::open(&path).unwrap();
+    for (seq, as_before) in [(two.seq, "mic:2"), (three.seq, "command:c")] {
+        let row = rusqlite::params![as_before, i64::try_from(seq).unwrap()];
+        let n = sql.execute("UPDATE journal SET dedup = ?1 WHERE seq = ?2", row);
+        assert_eq!(n.unwrap(), 1);
+    }
+    assert_eq!(s.journal_applied(&key(), &one.dedup).unwrap(), None);
+    assert!(!alert(&mut s, &one.dedup));
+    assert!(!alert(&mut s, "mic:2"));
+    command(&mut s, "c", 2);
+    for id in ["mic:1", "mic:2", "mic:3"] {
+        assert!(hear(&mut s, id), "{id} was heard already");
+    }
+    assert!(alert(&mut s, "mic:2"), "it was given already");
+    let given: Vec<String> = waiting(&s).into_iter().map(|(_, id)| id).collect();
+    assert_eq!(given, ["mic:1", "mic:2", "mic:3", &one.dedup, "mic:2"]);
+    let all = s.claim_conversation(Engine::New, &key(), 3, 50).unwrap();
+    assert_eq!(all.len(), 6, "each is taken, and the command");
+}
+
+/// What was set aside comes back also where somebody gave its text meanwhile.
+#[test]
+fn what_was_heard_comes_back_beside_what_the_earlier_release_took_under_its_text() {
     let dir = tempfile::tempdir().unwrap();
     let releases = installed(dir.path(), &[("core-c", true)]);
     let mut s = FlagStore::memory().unwrap();
     knows_heard(&mut s, &key());
-    let given = json!({"text": "Hello?", "place": "kitchen", "microphone": "table",
-        "at": 1_767_225_600_000_u64});
-    let now = 1_767_225_600_000;
-    let payload = daimon_engine_flag::heard::payload("tg:1", &given.to_string(), now).unwrap();
-    let here = || Some(key());
-    s.journal_heard(here(), payload.clone(), &releases, now)
+    s.journal_heard(Some(key()), heard("tg:1"), &releases, 1)
         .unwrap();
+    let text = s.journal(&key()).unwrap()[0].dedup.clone();
     let number = daimon_engine_flag::READS_HEARD;
     s.set_aside(&key(), number - 1).unwrap();
-    // The earlier release takes the message of the person with that id.
-    message(&mut s, "tg:1", now);
+    for id in ["tg:1", &text] {
+        assert!(!alert(&mut s, id));
+    }
     assert_eq!(s.put_back(&key(), number).unwrap(), 1);
-    let ids = || s.journal(&key()).unwrap().into_iter().map(|e| e.dedup);
-    assert_eq!(ids().collect::<Vec<_>>(), ["heard:tg:1", "tg:1"]);
-    assert_eq!(daimon_engine_flag::heard::given_as("heard:tg:1"), "tg:1");
+    let given: Vec<String> = waiting(&s).into_iter().map(|(_, id)| id).collect();
+    assert_eq!(given, ["tg:1", "tg:1", &text]);
 }

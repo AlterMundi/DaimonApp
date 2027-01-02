@@ -296,7 +296,6 @@ impl FlagStore {
     /// ([`FlagError::DeliveryConflict`]), never acknowledged. Returns this
     /// store's receipt for it.
     pub fn hand_to_gateway(&mut self, d: &GatewayDelivery, now: u64) -> Result<String, FlagError> {
-        crate::heard::reserved(&d.id, &serde_json::Value::Null)?;
         let receipt = format!("gateway:{}:{}", d.conversation.as_str(), d.id);
         if let Some(known) = self.gateway_delivery(&d.conversation, &d.id)? {
             let same = (
@@ -507,7 +506,10 @@ impl FlagStore {
         Ok(self
             .conn
             .query_row(
-                "SELECT applied FROM journal WHERE conversation = ?1 AND dedup = ?2",
+                &format!(
+                    "SELECT applied FROM journal WHERE conversation = ?1 AND dedup = ?2 AND NOT {}",
+                    crate::heard::ROW
+                ),
                 params![key.as_str(), dedup],
                 |r| r.get::<_, i64>(0),
             )

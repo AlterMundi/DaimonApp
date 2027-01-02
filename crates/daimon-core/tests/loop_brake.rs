@@ -2444,24 +2444,35 @@ fn what_is_heard_is_answered_up_to_the_bound_and_the_conversation_says_so() {
     s.complete(&sid, &turn, "here");
 }
 
-/// #2189: an id of what was heard is of nothing else, before it or after it: who
-/// gives one is told so, and is never answered with the other.
+/// #2189: who gave something says which it is, and never its id: what was heard,
+/// an alert and a word of the core's own ledger under one text are three, in any
+/// order, and each given again is the one that there was. So it is after a restart,
+/// and where an earlier release wrote them again and lost who gave one.
 #[test]
-fn an_id_of_what_was_heard_is_of_nothing_else() {
-    let mut s = sim(caps());
-    s.conversation("c1", "alpha");
-    for heard in [false, true] {
-        if heard {
-            s.hear("c1", "hello?"); // heard:h1
-        }
-        let received = s.core.receive(
-            daimon_core::ids::Timestamp(1),
-            daimon_core::engine::Incoming {
+fn the_same_id_of_two_producers_is_two_things_in_any_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = || CoreConfig {
+        adapter: daimon_core::contract::AdapterConfig::default(),
+        ..limited()
+    };
+    for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0], [1, 0, 2]] {
+        let path = dir.path().join(format!("{order:?}.sqlite"));
+        let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
+        s.conversation("c1", "alpha");
+        let give = |s: &mut Sim, who: usize| {
+            let name = [
+                "heard, on somebody else's words",
+                "alerts",
+                "session_request",
+            ][who];
+            let heard = serde_json::json!({"chat_type": null, "raw": null, "heard": {"place": "kitchen", "microphone": "table", "at": 1}});
+            let t = s.t();
+            let incoming = daimon_core::engine::Incoming {
                 conversation: c("c1"),
-                author: Author::Module { name: "m".into() },
+                author: Author::Module { name: name.into() },
                 surface: Surface::Internal,
                 kind: InputKind::Text,
-                text: "an alert".into(),
+                text: name.into(),
                 attachments: Vec::new(),
                 return_address: daimon_core::model::ReturnAddress {
                     surface: Surface::Internal,
@@ -2469,17 +2480,42 @@ fn an_id_of_what_was_heard_is_of_nothing_else() {
                     message: None,
                 },
                 audience: Audience::Everyone,
-                dedup: Some("heard:h1".into()),
-                envelope: None,
+                dedup: Some("gone_back:c-e0000000004".into()),
+                envelope: (who == 0).then(|| serde_json::from_value(heard).unwrap()),
                 wake: daimon_core::model::WakeClass::Routine,
-            },
-        );
-        let no = received.unwrap_err().to_string();
-        assert!(
-            no.contains("heard:h1 is of what a microphone heard"),
-            "{no}"
-        );
-        assert_eq!(s.core.originals().count(), usize::from(heard));
+            };
+            let before = s.core.received_before(&incoming).cloned();
+            let got = s.core.receive(t, incoming).unwrap();
+            assert_eq!(before, got.duplicate.then(|| got.original.clone()));
+            got
+        };
+        let first: Vec<_> = order.iter().map(|who| give(&mut s, *who)).collect();
+        assert!(first.iter().all(|r| !r.duplicate), "{order:?}: {first:?}");
+        for after in ["now", "a restart", "an earlier release"] {
+            if after == "an earlier release" {
+                let t = s.t();
+                s.core.stop(t, &c("c1"), &human()).unwrap();
+                s.core.set_heard_aside(t).unwrap();
+            }
+            if after != "now" {
+                let now = s.now + 10;
+                drop(s);
+                if after == "an earlier release" {
+                    written_before(&path, "original");
+                }
+                s = Sim::reopen(&path, config(), caps(), now);
+                let t = s.t();
+                s.core.serves_again(t).unwrap();
+            }
+            for (who, first) in order.iter().zip(&first) {
+                let again = give(&mut s, *who);
+                assert!(
+                    again.duplicate && again.original == first.original,
+                    "{after} {order:?} {who}"
+                );
+            }
+        }
+        assert_eq!(s.core.originals().count(), 3);
     }
 }
 

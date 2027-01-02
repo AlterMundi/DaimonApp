@@ -578,7 +578,7 @@ impl Sim {
                     message: None,
                 },
                 audience: Audience::Everyone,
-                dedup: Some(format!("heard:h{}", self.seq)),
+                dedup: Some(format!("h{}", self.seq)),
                 envelope: Some(serde_json::from_value(heard).unwrap()),
                 wake: daimon_core::model::WakeClass::Routine,
             },

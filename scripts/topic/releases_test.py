@@ -206,7 +206,7 @@ class Case(unittest.TestCase):
     def test_a_check_that_could_not_be_made_leaves_the_name_of_the_release(self):
         """The finding: an old release that could serve, and for a moment the reader of its acceptance does not run."""
         self.asks_the_releases()
-        run, there = subprocess.run, serves.there
+        run, there = subprocess.run, releases.there
 
         def fails(what, how):
             def runs(argv, *args, **more):
@@ -227,7 +227,7 @@ class Case(unittest.TestCase):
             return subprocess.CompletedProcess([], code, out, err)
         ways = [fails(program, how) for program in ('daimon-engine-flag', 'sha256sum', 'daimon-entry') for how in (busy, late, ended(-9), ended(1))]
         ways += [fails('daimon-entry', ended(0, 'x')), fails('daimon-engine-flag', ended(0, 'x')), fails('daimon-engine-flag', ended(1, '{"commit": "abc"}')), fails('daimon-engine-flag', ended(0, '{"commit": null}')), fails('daimon-engine-flag', ended(0, '[]')),
-                 fails('sha256sum', ended(1, 'bin/daimon-entry: FAILED open or read\n', 'Input/output error')), mock.patch.object(serves, 'there', cannot_look)]
+                 fails('sha256sum', ended(1, 'bin/daimon-entry: FAILED open or read\n', 'Input/output error')), mock.patch.object(releases, 'there', cannot_look)]
         self.package('core-old', 1)
         for n, way in enumerate(ways):
             with self.subTest(n=n):
@@ -393,6 +393,7 @@ class Answers(unittest.TestCase):
         for d in ('core-old', 'core-new'):
             (self.root / d).mkdir()
             self.installed(d)
+            (self.root / d / 'bin/daimon-entry').chmod(0o755)
         self.points('core-new', 100)
         self.relays = start.relay_runs
         self.states = {'core-old': 1, 'core-new': 2}
@@ -733,9 +734,10 @@ class Answers(unittest.TestCase):
         with subprocess.Popen([str(old / 'bin/daimon-entry'), '60']) as runs:
             self.assertRegex(self.retire('core-old'), f'still needed: process {runs.pid}. Nothing changed')
             # One that starts just then: it is put back.
-            with mock.patch.object(serves, 'held', mock.Mock(side_effect=[[], ['process 1']])):
+            last = {'core-old': ['t60']}
+            with mock.patch.object(releases, 'inventory', mock.Mock(side_effect=[({}, last), ({'core-old': ['process 1']}, last)])):
                 self.assertIn('was started meanwhile: process 1', self.retire('core-old'))
-            self.assertTrue((old / 'bin/daimon-entry').exists())
+            self.assertEqual(((old / 'bin/daimon-entry').exists(), kept.exists()), (True, False))
             runs.kill()
         (self.root / 'daimon-t61').mkdir()
         (self.root / 'daimon-t61/release.json').write_text('{')
@@ -751,6 +753,85 @@ class Answers(unittest.TestCase):
         (self.root / 'core-third').mkdir()
         self.assertRegex(self.retire('core-third'), 'core-third is retired. Deleted, .*: core-old')
         self.assertFalse(kept.exists())
+
+    def unseen(self, path):
+        """That nobody can look into this, for a moment."""
+        mode = path.stat().st_mode
+        path.chmod(0)
+        self.addCleanup(lambda: path.exists() and path.chmod(mode))
+        return lambda: path.chmod(mode)
+
+    def test_nothing_is_retired_nor_deleted_while_something_cannot_be_looked_at(self):
+        """The finding: the only reader of a Topic that sleeps was deleted, as its folder could not be looked into."""
+        releases.keep(self.at, {'opened': 'core-old', 'ran': 'core-old'})
+        third, kept, units = self.root / 'core-third', self.root / 'retired/core-old/bin/daimon-entry', self.root / 'units'
+        third.mkdir()
+        (units / 'a.service.d').mkdir(parents=True)
+        for name in ('a.service', 'a.service.d/b.conf'):
+            (units / name).write_text('[Service]\n')
+        hidden = (self.at, self.at / 'release.json', self.at / 'entry.json', units, units / 'a.service', units / 'a.service.d', units / 'a.service.d/b.conf')
+        for what in hidden:
+            with self.subTest(what=what.name, when='its program is installed'):
+                seen = self.unseen(what)
+                self.assertRegex(self.retire('core-old'), 'is not known: PermissionError.*Nothing changed')
+                seen()
+                self.assertEqual(((self.root / 'core-old/bin/daimon-entry').exists(), kept.exists()), (True, False))
+                self.assertEqual(releases.takes('core-new', self.at, 'core-old'), (None, None))
+        self.assertIn('is kept to say what it left', self.retire('core-old'))
+        for what in hidden:
+            with self.subTest(what=what.name, when='its program alone is kept'):
+                seen = self.unseen(what)
+                self.assertRegex(self.retire('core-third'), 'is not known: PermissionError.*Nothing changed')
+                seen()
+                self.assertEqual((third.exists(), kept.exists()), (True, True))
+                self.assertEqual(releases.takes('core-new', self.at, 'core-old'), (None, None))
+
+    def test_one_that_a_topic_needs_is_not_retired_where_its_program_is_nowhere(self):
+        releases.keep(self.at, {'opened': 'core-old', 'ran': 'core-old'})
+        (self.root / 'core-old/bin/daimon-entry').unlink()
+        self.assertRegex(self.retire('core-old'), 'the last one of t60, .* Put it back first. Nothing changed')
+        self.assertTrue((self.root / 'core-old').exists())
+        # What cannot be run is no reader either.
+        (self.root / 'core-old/bin/daimon-entry').write_text('')
+        self.assertRegex(self.retire('core-old'), 'Put it back first. Nothing changed')
+        self.assertEqual([p.name for p in (self.root / 'core-old').rglob('daimon-entry*')], ['daimon-entry'])
+        self.assertFalse((self.root / 'retired/core-old').exists())
+
+    def test_a_second_look_that_fails_leaves_the_program_where_it_was(self):
+        """The finding: it was left as `daimon-entry.retired`."""
+        releases.keep(self.at, {'opened': 'core-old', 'ran': 'core-old'})
+        unit, rename = self.root / 'units/a.service', pathlib.Path.rename
+        unit.parent.mkdir()
+        unit.write_text('[Service]\n')
+
+        def renames(path, to):
+            if to.name == 'daimon-entry.retired':
+                unit.chmod(0)
+            return rename(path, to)
+        with mock.patch.object(pathlib.Path, 'rename', renames), contextlib.suppress(PermissionError):
+            self.assertRegex(self.retire('core-old'), 'is not known: PermissionError.*Nothing changed')
+        unit.chmod(0o644)
+        self.assertEqual(sorted(str(p.relative_to(self.root / 'core-old')) for p in (self.root / 'core-old').rglob('*')), ['bin', 'bin/daimon-entry'])
+        self.assertFalse((self.root / 'retired/core-old').exists())
+        self.assertIn('is kept to say what it left', self.retire('core-old'))
+
+    def test_a_process_that_cannot_be_looked_at_holds_only_where_it_may_be_of_a_release(self):
+        releases.keep(self.at, {'opened': 'core-new', 'ran': 'core-new'})
+        shutil.copy2('/bin/sleep', self.root / 'core-old/bin/daimon-entry')
+        other, readlink = shutil.copy2('/bin/sleep', self.root / 'another'), os.readlink
+        for program, how, holds in ((self.root / 'core-old/bin/daimon-entry', PermissionError, True), (other, PermissionError, False), (other, FileNotFoundError, False),
+                                    (other, OSError, True)):
+            # Called by another name, as by a link: what it runs says only its program.
+            with self.subTest(program=program, how=how), subprocess.Popen(['x', '60'], executable=str(program)) as runs:
+                def cannot(path, *more, runs=runs, how=how, **named):
+                    if str(path).startswith(f'/proc/{runs.pid}/'):
+                        raise how(5, 'no')
+                    return readlink(path, *more, **named)
+                (self.root / 'core-old').mkdir(exist_ok=True)
+                with mock.patch.object(os, 'readlink', cannot):
+                    said = self.retire('core-old')
+                runs.kill()
+                self.assertRegex(said, 'is not known: .*Nothing changed' if holds else '^core-old is retired\n')
 
     def test_nobody_uses_one_that_would_lose_where_something_was_heard(self):
         releases.keep(self.at, {'opened': 'core-new', 'ran': 'core-new'})

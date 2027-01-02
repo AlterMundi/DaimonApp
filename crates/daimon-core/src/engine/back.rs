@@ -138,8 +138,7 @@ impl Core {
 
     /// Puts a request in the queue of another conversation of its family.
     fn moves(&mut self, mut o: Original, to: ConversationId) {
-        if let Some(key) = &o.dedup {
-            let was = (o.conversation.clone(), key.clone());
+        if let Some(was) = o.key() {
             self.state.dedup.remove(&was);
         }
         o.conversation = to;

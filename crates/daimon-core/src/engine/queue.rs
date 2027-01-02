@@ -14,8 +14,8 @@ use crate::ids::{AttemptId, ConversationId, Order, OriginalId, SessionId, Timest
 use crate::model::{
     Attachment, Attempt, AttemptState, AttemptVia, Audience, Author, BindingState, Delivery,
     Evidence, EvidenceKind, FenceReason, InputKind, InterruptCause, Obligation, ObligationState,
-    Original, Phase, ProjectMark, Receipts, ReturnAddress, Session, SessionState, Shown, Surface,
-    SurfaceEnvelope, Turn, TurnClock, TurnKind, TurnResult, TurnState, WakeClass,
+    Original, Phase, Producer, ProjectMark, Receipts, ReturnAddress, Session, SessionState, Shown,
+    Surface, SurfaceEnvelope, Turn, TurnClock, TurnKind, TurnResult, TurnState, WakeClass,
 };
 
 /// An original as a transport hands it to the core.
@@ -50,17 +50,15 @@ pub struct Incoming {
 
 impl Incoming {
     /// Whether the core takes a message of that client, and an answer for the
-    /// one it asks for ([`Surface::admitted`]). An id that begins with `heard:` is
-    /// of what a microphone heard, and of nothing else.
+    /// one it asks for ([`Surface::admitted`]).
     pub(crate) fn admitted(&self) -> Result<(), CoreError> {
-        let heard = self.envelope.as_ref().is_some_and(|e| e.heard.is_some());
-        if let Some(id) = (self.dedup.as_ref()).filter(|id| !heard && id.starts_with("heard:")) {
-            return Err(CoreError::Rejected(format!(
-                "{id} is of what a microphone heard"
-            )));
-        }
         self.surface.admitted()?;
         self.return_address.surface.admitted()
+    }
+
+    /// Who gives it ([`Producer`]).
+    pub(crate) fn producer(&self) -> Producer {
+        Producer::of(&self.author, self.envelope.as_ref())
     }
 }
 
@@ -232,7 +230,8 @@ impl Core {
         let key = incoming.dedup.as_ref()?;
         let at = self.family(&incoming.conversation);
         at.into_iter()
-            .find_map(|c| self.state.dedup.get(&(c, key.clone())).cloned())
+            .find_map(|c| self.state.dedup.get(&(c, incoming.producer(), key.clone())))
+            .cloned()
     }
 
     pub(crate) fn receive_inner(&mut self, incoming: Incoming) -> Result<Received, CoreError> {

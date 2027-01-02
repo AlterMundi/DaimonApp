@@ -186,8 +186,7 @@ impl Core {
                 core.dirty.insert(("original", o.id.0.clone()));
                 core.state.idx.original(o, false);
                 core.state.originals.remove(&o.id);
-                if let Some(key) = &o.dedup {
-                    let key = (o.conversation.clone(), key.clone());
+                if let Some(key) = o.key() {
                     core.state.dedup.remove(&key);
                 }
             }
@@ -222,6 +221,8 @@ impl Core {
             (envelope.heard, envelope.on_heard) = (of.heard, of.on_heard);
             self.store_original(o);
         }
+        // Who gave each is known again, also of two that had the same id.
+        self.state.index_keys();
         for (id, heard) in aside.asked_on {
             if let Some(mut c) = self.state.consultations.get(&id).cloned() {
                 c.on_heard = Some(heard);

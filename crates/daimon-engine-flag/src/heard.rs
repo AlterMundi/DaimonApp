@@ -23,30 +23,47 @@ use crate::{Admission, ConversationKey, EntryPoint, FlagError, IngressKind};
 /// The module that brings it.
 pub const MODULE: &str = "heard";
 
-/// What the id of each thing heard begins with wherever it is kept, and no
-/// other's does ([`reserved`]): two producers may give the same one.
-const KEYS: &str = "heard:";
+/// Whether a row of the journal is something heard, by who gave it and never by
+/// its id. One is found by the id that its payload says ([`given`]); the journal's
+/// own `dedup`, which no two rows of a conversation share, is for the others: of
+/// something heard it is a label that nobody gave ([`label`]), and it is another
+/// one as soon as somebody else gives that text ([`cede`]). The table is as it
+/// was, and an earlier release reads each row as before.
+pub(crate) const ROW: &str = "(entry = 'alert' AND json_extract(payload, '$.module') IS 'heard'
+    AND json_type(payload, '$.dedup') IS 'text')";
 
-/// That an item which is not of this module has no id of it, neither its own nor
-/// the one that its payload says: it is told, and never taken for the other.
-pub(crate) fn reserved(dedup: &str, payload: &Value) -> Result<(), FlagError> {
-    let said = [Some(dedup), payload["dedup"].as_str()];
-    match said.into_iter().flatten().find(|id| id.starts_with(KEYS)) {
-        Some(id) if payload["module"] != MODULE => Err(FlagError::Reserved(id.into())),
-        _ => Ok(()),
+/// The id that whoever heard it gave, of an item that is something heard.
+pub(crate) fn given(entry: EntryPoint, payload: &Value) -> Option<&str> {
+    let heard = entry == EntryPoint::Alert && payload["module"] == MODULE;
+    payload["dedup"].as_str().filter(|_| heard)
+}
+
+/// A text that no row of the conversation's journal has.
+pub(crate) fn label(conn: &Connection, key: &ConversationKey) -> Result<String, FlagError> {
+    loop {
+        let sql = "SELECT lower(hex(randomblob(16)))";
+        let label: String = conn.query_row(sql, [], |r| r.get(0))?;
+        let sql = "SELECT EXISTS(SELECT 1 FROM journal WHERE conversation = ?1 AND dedup = ?2)";
+        if !conn.query_row(sql, params![key.as_str(), label], |r| r.get(0))? {
+            return Ok(label);
+        }
     }
 }
 
-/// The id under which what was given as `dedup` is kept.
-#[must_use]
-pub fn key(dedup: &str) -> String {
-    format!("{KEYS}{dedup}")
-}
-
-/// What was given, of the id under which it is kept.
-#[must_use]
-pub fn given_as(key: &str) -> &str {
-    key.strip_prefix(KEYS).unwrap_or(key)
+/// Another gives this id: what was heard leaves it, if it has it as its label (or
+/// as its id, by a release from before the labels).
+pub(crate) fn cede(conn: &Connection, key: &ConversationKey, dedup: &str) -> Result<(), FlagError> {
+    let sql = format!("SELECT seq FROM journal WHERE conversation = ?1 AND dedup = ?2 AND {ROW}");
+    let seq: Option<i64> = conn
+        .query_row(&sql, params![key.as_str(), dedup], |r| r.get(0))
+        .optional()?;
+    if let Some(seq) = seq {
+        conn.execute(
+            "UPDATE journal SET dedup = ?2 WHERE seq = ?1",
+            params![seq, label(conn, key)?],
+        )?;
+    }
+    Ok(())
 }
 
 const HOUR: u64 = 3_600_000;
@@ -110,7 +127,7 @@ pub fn payload(dedup: &str, given: &str, now: u64) -> Result<Value, String> {
             heard["sure"] = sure.into();
         }
         return Ok(
-            json!({"module": MODULE, "kind": "heard", "dedup": key(dedup), "text": text, "heard": heard}),
+            json!({"module": MODULE, "kind": "heard", "dedup": dedup, "text": text, "heard": heard}),
         );
     };
     Err(wrong)
@@ -215,8 +232,11 @@ impl FlagStore {
         let admission = journal_in(&tx, &to, door, kind, &dedup, &payload, now)?;
         // Of the same one given again, how it came in the first time.
         let held = tx.query_row(
-            "SELECT json_extract(payload, '$.heard.cap.past') = 1 FROM journal
-             WHERE conversation = ?1 AND dedup = ?2",
+            &format!(
+                "SELECT json_extract(payload, '$.heard.cap.past') = 1 FROM journal
+                 WHERE conversation = ?1 AND json_extract(payload, '$.dedup') = ?2 AND {ROW}
+                 ORDER BY seq LIMIT 1"
+            ),
             params![to.as_str(), dedup],
             |r| r.get::<_, Option<bool>>(0),
         );

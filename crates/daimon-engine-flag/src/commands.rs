@@ -213,7 +213,6 @@ impl FlagStore {
         payload: &Value,
         now: u64,
     ) -> Result<CommandAdmission, FlagError> {
-        crate::heard::reserved(dedup, payload)?;
         let tx = self.tx()?;
         expire_in(&tx, now)?;
         let known: Option<i64> = tx
@@ -233,10 +232,12 @@ impl FlagStore {
             CommandAdmission::NotTaken
         } else {
             // A position of the journal, taken and left empty there.
+            let place = format!("command:{dedup}");
+            crate::heard::cede(&tx, key, &place)?;
             tx.execute(
                 "INSERT INTO journal(conversation, entry, kind, dedup, payload, at)
                  VALUES(?1, 'web', 'control', ?2, 'null', ?3)",
-                params![key.as_str(), format!("command:{dedup}"), i(now)],
+                params![key.as_str(), place, i(now)],
             )?;
             let seq = tx.last_insert_rowid();
             tx.execute("DELETE FROM journal WHERE seq = ?1", [seq])?;
@@ -263,10 +264,12 @@ impl FlagStore {
     /// conversation it went to first.
     pub fn admitted(&self, dedup: &str) -> Result<Option<JournalEntry>, FlagError> {
         for table in ["journal", "told", "commands"] {
+            let of = (table == "journal").then(|| format!("AND NOT {}", crate::heard::ROW));
+            let of = of.unwrap_or_default();
             let found = entries(
                 &self.conn,
                 &format!(
-                    "SELECT {ENTRY_COLUMNS} FROM {table} WHERE dedup = ?1 ORDER BY seq LIMIT 1"
+                    "SELECT {ENTRY_COLUMNS} FROM {table} WHERE dedup = ?1 {of} ORDER BY seq LIMIT 1"
                 ),
                 &[&dedup],
             )?;
