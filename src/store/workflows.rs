@@ -2699,6 +2699,12 @@ mod tests {
         let (_file, s, e, plan) = setup();
         let report = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(report.path(), br#"{"state":"pending"}"#).unwrap();
+        for lane in super::heartbeat::HeartbeatLane::ALL {
+            if lane != super::heartbeat::HeartbeatLane::Reports {
+                s.heartbeat_control(100, e.key, H::PauseLane { lane })
+                    .unwrap();
+            }
+        }
         s.heartbeat_control(100, e.key, H::Pause).unwrap();
         let resources = crate::store::heartbeat::test_contract();
         let expiry = resources.expires_at_unix_ms;

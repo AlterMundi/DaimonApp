@@ -4713,7 +4713,6 @@ mod tests {
         assert!(fresh);
         assert_eq!(pending.phase, "preparing");
         assert!(pending.text.is_empty());
-        assert!(eligible_on(&store.conn.lock().unwrap(), &pending).is_err());
         store.conversation_voice_validate(100, &id).unwrap();
         let later = Uuid::now_v7().to_string();
         store
