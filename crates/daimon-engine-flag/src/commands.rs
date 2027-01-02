@@ -214,47 +214,7 @@ impl FlagStore {
         now: u64,
     ) -> Result<CommandAdmission, FlagError> {
         let tx = self.tx()?;
-        expire_in(&tx, now)?;
-        let known: Option<i64> = tx
-            .query_row(
-                "SELECT seq FROM commands WHERE conversation = ?1 AND dedup = ?2",
-                params![key.as_str(), dedup],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let admission = if let Some(seq) = known {
-            CommandAdmission::Queued { seq: u(seq) }
-        } else if handover_of(&tx, key)?.is_some() {
-            CommandAdmission::Moving
-        } else if owner_in(&tx, key)?.engine != Some(Engine::New) {
-            CommandAdmission::OldEngine
-        } else if !takes_in(&tx, key)? {
-            CommandAdmission::NotTaken
-        } else {
-            // A position of the journal, taken and left empty there.
-            let place = format!("command:{dedup}");
-            crate::heard::cede(&tx, key, &place)?;
-            tx.execute(
-                "INSERT INTO journal(conversation, entry, kind, dedup, payload, at)
-                 VALUES(?1, 'web', 'control', ?2, 'null', ?3)",
-                params![key.as_str(), place, i(now)],
-            )?;
-            let seq = tx.last_insert_rowid();
-            tx.execute("DELETE FROM journal WHERE seq = ?1", [seq])?;
-            tx.execute(
-                "INSERT INTO commands(seq, conversation, entry, kind, dedup, payload, at, revision)
-                 VALUES(?1, ?2, 'web', 'control', ?3, ?4, ?5, ?6)",
-                params![
-                    seq,
-                    key.as_str(),
-                    dedup,
-                    payload.to_string(),
-                    i(now),
-                    i(owner_in(&tx, key)?.revision)
-                ],
-            )?;
-            CommandAdmission::Queued { seq: u(seq) }
-        };
+        let admission = admit_command_in(&tx, key, dedup, payload, now)?;
         tx.commit()?;
         Ok(admission)
     }
@@ -377,6 +337,57 @@ impl FlagStore {
             &[&key.as_str()],
         )
     }
+}
+
+/// [`FlagStore::admit_command`], within a write.
+pub(crate) fn admit_command_in(
+    tx: &Transaction<'_>,
+    key: &ConversationKey,
+    dedup: &str,
+    payload: &Value,
+    now: u64,
+) -> Result<CommandAdmission, FlagError> {
+    expire_in(tx, now)?;
+    let known: Option<i64> = tx
+        .query_row(
+            "SELECT seq FROM commands WHERE conversation = ?1 AND dedup = ?2",
+            params![key.as_str(), dedup],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(if let Some(seq) = known {
+        CommandAdmission::Queued { seq: u(seq) }
+    } else if handover_of(tx, key)?.is_some() {
+        CommandAdmission::Moving
+    } else if owner_in(tx, key)?.engine != Some(Engine::New) {
+        CommandAdmission::OldEngine
+    } else if !takes_in(tx, key)? {
+        CommandAdmission::NotTaken
+    } else {
+        // A position of the journal, taken and left empty there.
+        let place = format!("command:{dedup}");
+        crate::heard::cede(tx, key, &place)?;
+        tx.execute(
+            "INSERT INTO journal(conversation, entry, kind, dedup, payload, at)
+             VALUES(?1, 'web', 'control', ?2, 'null', ?3)",
+            params![key.as_str(), place, i(now)],
+        )?;
+        let seq = tx.last_insert_rowid();
+        tx.execute("DELETE FROM journal WHERE seq = ?1", [seq])?;
+        tx.execute(
+            "INSERT INTO commands(seq, conversation, entry, kind, dedup, payload, at, revision)
+             VALUES(?1, ?2, 'web', 'control', ?3, ?4, ?5, ?6)",
+            params![
+                seq,
+                key.as_str(),
+                dedup,
+                payload.to_string(),
+                i(now),
+                i(owner_in(tx, key)?.revision)
+            ],
+        )?;
+        CommandAdmission::Queued { seq: u(seq) }
+    })
 }
 
 /// Whether an entry ever served a conversation, of whatever release.

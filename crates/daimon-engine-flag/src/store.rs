@@ -116,7 +116,12 @@ fn any_handover(conn: &Connection) -> Result<bool, FlagError> {
 /// The flag store.
 pub struct FlagStore {
     pub(crate) conn: Connection,
+    /// Which one who opened it asked for, where they said it ([`FlagStore::of`]).
+    of: Option<String>,
 }
+
+/// What `meta` calls which store this is: random, and made with it.
+const IDENTITY: &str = "identity";
 
 pub(crate) fn u(v: i64) -> u64 {
     u64::try_from(v).unwrap_or(0)
@@ -272,6 +277,11 @@ pub(crate) fn kept_in(conn: &Connection, key: &str) -> Result<Option<Value>, Fla
 /// Whether the old engine is switched off here ([`FlagStore::old_engine_off`]).
 pub(crate) fn off_in(conn: &Connection) -> Result<bool, FlagError> {
     Ok(kept_in(conn, "old_engine_off")? == Some(Value::Bool(true)))
+}
+
+fn identity_in(conn: &Connection) -> Result<Option<String>, FlagError> {
+    let sql = "SELECT value FROM meta WHERE key = ?1";
+    Ok(conn.query_row(sql, [IDENTITY], |r| r.get(0)).optional()?)
 }
 
 /// [`FlagStore::opener_works`], also within a write.
@@ -919,7 +929,54 @@ impl FlagStore {
         }
         let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         conn.busy_timeout(Duration::from_secs(10))?;
-        Ok(Self { conn })
+        Ok(Self { conn, of: None })
+    }
+
+    /// The store of this identity, for who knows something of that one and of no
+    /// other. A path, or a file, does not say which it is: another one may be in
+    /// its place, and what it does not have says nothing of the one that was
+    /// there. It is looked at here, and again in each write and in
+    /// [`FlagStore::notice_stands`], in their transaction; another reading may be of one
+    /// that came after. None is made here, nor is the schema of the one that is there.
+    ///
+    /// # Errors
+    /// [`FlagError::AnotherStore`], also where it has no identity; or none is there.
+    pub fn of(path: &Path, identity: &str) -> Result<Self, FlagError> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.busy_timeout(Duration::from_secs(10))?;
+        let of = Some(identity.to_owned());
+        let store = Self { conn, of };
+        store.is_that()?;
+        Ok(store)
+    }
+
+    /// Which store this is. None: one that no release that gives it opened yet, or
+    /// there is none. A copy of a store is the same one, as it was then.
+    pub fn identity(path: &Path) -> Result<Option<String>, FlagError> {
+        // The file is opened once and as it is. To look first whether it is there says
+        // nothing of when it is opened, and a store made meanwhile would be another one.
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+        let conn = match Connection::open_with_flags(path, flags) {
+            Ok(conn) => conn,
+            Err(e) => {
+                let why = std::fs::metadata(path).err().map(|e| e.kind());
+                let none = why == Some(std::io::ErrorKind::NotFound);
+                return if none { Ok(None) } else { Err(e.into()) };
+            }
+        };
+        conn.busy_timeout(Duration::from_secs(10))?;
+        identity_in(&conn)
+    }
+
+    pub(crate) fn is_that(&self) -> Result<(), FlagError> {
+        match &self.of {
+            Some(of) if identity_in(&self.conn)?.as_ref() != Some(of) => {
+                Err(FlagError::AnotherStore)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// An in-memory store for tests.
@@ -948,6 +1005,8 @@ impl FlagStore {
         tx.execute_batch(crate::commands::COMMANDS)?;
         tx.execute_batch(crate::pauses::PAUSES)?;
         tx.execute_batch(crate::holds::HOLDS)?;
+        tx.execute_batch(crate::away::PUT_AWAY)?;
+        tx.execute_batch(crate::given::GIVEN)?;
         tx.execute_batch(crate::aside::ASIDE)?;
         for (column, definition) in crate::gateway::GATEWAY_COLUMNS {
             let sql =
@@ -979,14 +1038,21 @@ impl FlagStore {
              ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE meta.value <> excluded.value",
             params![SCHEMA_VERSION],
         )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO meta(key, value) VALUES(?1, lower(hex(randomblob(16))))",
+            [IDENTITY],
+        )?;
         tx.commit()?;
-        Ok(Self { conn })
+        Ok(Self { conn, of: None })
     }
 
     pub(crate) fn tx(&mut self) -> Result<Transaction<'_>, FlagError> {
-        Ok(self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?)
+        let Self { conn, of } = self;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if of.is_some() && identity_in(&tx)? != *of {
+            return Err(FlagError::AnotherStore);
+        }
+        Ok(tx)
     }
 
     // ---- conversations of the new engine (#1778) -------------------------
@@ -1216,6 +1282,13 @@ impl FlagStore {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// What each conversation is called now, of those that an entry registered.
+    pub fn names(&self) -> Result<Vec<(ConversationKey, String)>, FlagError> {
+        let mut all = self.conn.prepare("SELECT id, name FROM conversations")?;
+        let all = all.query_map([], |r| Ok((ConversationKey(r.get(0)?), r.get(1)?)))?;
+        Ok(all.collect::<Result<_, _>>()?)
     }
 
     /// The conversation of the new engine a selector names: its key
@@ -1651,14 +1724,7 @@ impl FlagStore {
         let tx = self.tx()?;
         expire_in(&tx, now)?;
         let owner = owner_in(&tx, key)?;
-        let outcome = match handover_of(&tx, key)? {
-            None => StopOutcome::NoHandover { owner },
-            Some(h) if h.step == Step::Flipped => StopOutcome::AfterFlip { owner },
-            Some(h) => {
-                abort_in(&tx, &h, now, "human stop")?;
-                StopOutcome::Aborted { handover: h, owner }
-            }
-        };
+        let outcome = stop_first_in(&tx, key, now)?;
         let asleep = owner.engine.is_none() && receiving == Engine::Old;
         let admission = if asleep && quiet_in(&tx, key, receiving)? {
             Admission::Direct {
@@ -1699,6 +1765,23 @@ pub fn explicit_key(selector: &str) -> Option<(i64, i64)> {
 /// not a key.
 pub fn canonical_key(selector: &str) -> Option<String> {
     explicit_key(selector).map(|(chat, thread)| format!("{chat}:{thread}"))
+}
+
+/// A Stop comes before a move that did not end: it goes no further.
+pub(crate) fn stop_first_in(
+    tx: &Transaction<'_>,
+    key: &ConversationKey,
+    now: u64,
+) -> Result<StopOutcome, FlagError> {
+    let owner = owner_in(tx, key)?;
+    Ok(match handover_of(tx, key)? {
+        None => StopOutcome::NoHandover { owner },
+        Some(h) if h.step == Step::Flipped => StopOutcome::AfterFlip { owner },
+        Some(h) => {
+            abort_in(tx, &h, now, "human stop")?;
+            StopOutcome::Aborted { handover: h, owner }
+        }
+    })
 }
 
 /// [`FlagStore::journal_for_owner`], within a write.
@@ -2039,6 +2122,18 @@ impl FlagStore {
             &format!("SELECT {ENTRY_COLUMNS} FROM journal WHERE conversation = ?1 ORDER BY seq"),
             &[&key.as_str()],
         )
+    }
+
+    /// What came under an identity, in whatever conversation:
+    /// what waits or was applied, the commands, and what its person was told that nobody takes. Each one that there is, the first first.
+    pub fn with_identity(&self, dedup: &str) -> Result<Vec<JournalEntry>, FlagError> {
+        let of = |table: &str| format!("SELECT {ENTRY_COLUMNS} FROM {table} WHERE dedup = ?1");
+        let mut all = Vec::new();
+        for table in ["journal", "told", "commands"] {
+            all.extend(entries(&self.conn, &of(table), &[&dedup])?);
+        }
+        all.sort_by_key(|e| e.seq);
+        Ok(all)
     }
 
     /// The position up to which an engine took a conversation's items.
@@ -2724,15 +2819,7 @@ impl FlagStore {
     pub fn stop(&mut self, key: &ConversationKey, now: u64) -> Result<StopOutcome, FlagError> {
         let tx = self.tx()?;
         expire_in(&tx, now)?;
-        let owner = owner_in(&tx, key)?;
-        let outcome = match handover_of(&tx, key)? {
-            None => StopOutcome::NoHandover { owner },
-            Some(h) if h.step == Step::Flipped => StopOutcome::AfterFlip { owner },
-            Some(h) => {
-                abort_in(&tx, &h, now, "human stop")?;
-                StopOutcome::Aborted { handover: h, owner }
-            }
-        };
+        let outcome = stop_first_in(&tx, key, now)?;
         tx.commit()?;
         Ok(outcome)
     }

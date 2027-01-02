@@ -2,7 +2,7 @@
 
 ## One conversation
 
-`/stop`, `/interrupt` or a typed stop order (`src/stop_phrase.rs`) stops the
+`/stop`, `/interrupt` or a typed stop order (`crates/daimon-engine-flag/src/stop_phrase.rs`) stops the
 conversation where it is sent, and no other. It waits for `/resume`.
 
 ## Everything on this host, for a time (`/stop all`)

@@ -9,6 +9,14 @@ fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
     r.unwrap_or_else(|e| panic!("{e:?}"))
 }
 
+const STATUS: &str = "127.0.0.1:1";
+
+fn home(id: &str) -> Home {
+    ok(serde_json::from_value(
+        json!({"id": id, "name": "A", "harness": "h"}),
+    ))
+}
+
 /// The tables of the Gateway's store the writer reads and writes, as the
 /// old engine creates them (`src/store/integrator_stream.rs`); the paired
 /// human 100 is allowed, 200 is not.
@@ -18,8 +26,9 @@ fn store(dir: &Path, session: bool) -> PathBuf {
     ok(conn.execute_batch(
         "CREATE TABLE users(tg_user_id INTEGER PRIMARY KEY, allowed INTEGER NOT NULL);
          INSERT INTO users VALUES(100,1),(200,0),(300,1);
-         CREATE TABLE sessions(id INTEGER PRIMARY KEY, chat_id INTEGER NOT NULL, thread_id INTEGER,
-            creator_user_id INTEGER);
+         CREATE TABLE sessions(id INTEGER PRIMARY KEY, chat_id INTEGER NOT NULL, thread_id INTEGER, codex_thread_id TEXT,
+            creator_user_id INTEGER, session_title TEXT);
+         CREATE TABLE bot_state(key TEXT PRIMARY KEY, value TEXT NOT NULL);
          CREATE TABLE integrator_stream(
             seq INTEGER PRIMARY KEY AUTOINCREMENT,
             human_id INTEGER NOT NULL,
@@ -283,13 +292,36 @@ fn the_order_of_the_being_follows_the_table() {
     said.source = "core_deliveries";
     let mut echo = row("reply", "matrix:p1", 12);
     echo.source = "core_deliveries";
+    echo.doc["delivery"] = "m-p1".into();
     let state = row("status", "o-e0000000001:accepted:-", 11);
 
     gateways("web-1"); // a hole: it is not of this entry
-    let mut w = writer().followed("-1001:8");
+    let mut w = writer().followed(&home("-1001:8"), "/c/core.sqlite".into(), STATUS);
     ok(w.write(&[mail.clone(), state]));
     let its = "-1001:8|original|o-e0000000001|m1";
     assert_eq!(in_order(&path), [(2, Some(its.into())), (3, None)]);
+    // and what who reads them has to know of the conversation
+    let known = || {
+        let reader = daimon_stream::Reader::open(&index, "100");
+        let all = reader.and_then(|r| r.conversations());
+        ok(all.map_err(|e| e.to_string()))
+    };
+    let its = |native, name: &str| {
+        vec![daimon_stream::Conversation {
+            id: "-1001:8".into(),
+            topic: Some(daimon_stream::topic(5, -1001, Some(8), native)),
+            session: Some(5),
+            store: "/c/core.sqlite".into(),
+            name: name.into(),
+            status: Some(STATUS.into()),
+        }]
+    };
+    assert_eq!(known(), its(None, "A"));
+    {
+        let conn = ok(Connection::open(&path));
+        let sql = "UPDATE sessions SET codex_thread_id='n1', session_title='B' WHERE id=5";
+        ok(conn.execute_batch(sql));
+    }
 
     // somebody holds it: the app has the rows at once, and when it is let go it
     // has them too, though nothing else comes
@@ -305,14 +337,19 @@ fn the_order_of_the_being_follows_the_table() {
     assert_eq!(orders(&path).0.len(), 2);
     ok(holds.execute_batch("COMMIT"));
     let place = "-1001:8|delivery|d-e0000000001|";
-    assert_eq!(in_order(&path)[2..], [(4, Some(place.into())), (5, None)]);
+    let sent = "-1001:8|delivery|m-p1|";
+    assert_eq!(
+        in_order(&path)[2..],
+        [(4, Some(place.into())), (5, Some(sent.into()))]
+    );
+    assert_eq!(known(), its(Some("n1"), "B"));
     drop(w);
 
     // a release that does not know it wrote, and the next has nothing to write
     gateways("web-2");
     ok(writer().write(&[row("original", "o-e0000000002", 13)]));
     assert_eq!(orders(&path).0.len(), 4);
-    let w = writer().followed("-1001:8");
+    let w = writer().followed(&home("-1001:8"), "/c/core.sqlite".into(), STATUS);
     let place = "-1001:8|original|o-e0000000002|";
     assert_eq!(in_order(&path)[4..], [(7, Some(place.into()))]);
     drop(w);
@@ -322,9 +359,73 @@ fn the_order_of_the_being_follows_the_table() {
     for end in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{end}", index.display()));
     }
-    let mut w = writer().followed("-1001:8");
+    let mut w = writer().followed(&home("-1001:8"), "/c/core.sqlite".into(), STATUS);
     ok(w.write(&[mail]));
     assert_eq!(in_order(&path).len(), 5);
+}
+
+/// What the index calls the conversation 8, which has this title and was given
+/// this one by the person, if its entry says this of its door.
+fn called(title: Option<&str>, given: Option<&str>, door: Option<&str>) -> String {
+    let dir = ok(tempfile::tempdir());
+    let path = store(dir.path(), true);
+    let conn = ok(Connection::open(&path));
+    ok(conn.execute("UPDATE sessions SET session_title=?1 WHERE id=5", [title]));
+    if let Some(given) = given {
+        let sql = "INSERT INTO bot_state VALUES('session_title_owner:-1001:8',?1)";
+        ok(conn.execute(sql, [given]));
+    }
+    if let Some(door) = door {
+        ok(std::fs::write(dir.path().join("reception.json"), door));
+    }
+    // what the being is called changes, and the key of its body and memory does not
+    let config: crate::Config = ok(serde_json::from_value(json!({
+        "dir": dir.path(), "app_stream": {"store": path},
+        "adapter": {"program": "a", "profile": "p"},
+        "conversation": {"id": "-1001:8", "name": "L", "harness": "h"},
+        "flag_store": "/f", "telegram": "http://127.0.0.1:1/bot", "status": STATUS,
+        "ready_file": "/r", "human": "100", "being": "C-137", "embodiment": "e"
+    })));
+    let core = dir.path().join("core.sqlite");
+    let _w = ok(crate::app_writer(&config)).followed(&config.conversation, core, STATUS);
+    let index = path.with_file_name(daimon_stream::FILE);
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let all = daimon_stream::Reader::open(&index, "100").and_then(|r| r.conversations());
+        if let Ok([one]) = all.as_deref() {
+            return one.name.clone();
+        }
+        assert!(std::time::Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+const GENERAL: Option<&str> = Some(r#"{"unit": "door.service", "general": true}"#);
+
+#[test]
+fn the_general_one_without_a_name_has_the_one_of_the_being() {
+    assert_eq!(called(None, None, GENERAL), "L");
+    assert_eq!(called(Some(""), None, GENERAL), "L");
+}
+
+#[test]
+fn a_title_taken_from_what_was_said_is_no_name_of_the_general_one() {
+    assert_eq!(called(Some("Hola, me ayudas con…"), None, GENERAL), "L");
+}
+
+#[test]
+fn a_name_that_the_person_gave_is_the_one() {
+    let name = Some("Integradora");
+    assert_eq!(called(name, name, GENERAL), "Integradora");
+}
+
+#[test]
+fn another_conversation_is_called_as_it_was() {
+    let other = Some(r#"{"unit": "door.service"}"#);
+    for door in [None, other] {
+        assert_eq!(called(Some("Hola…"), None, door), "Hola…");
+        assert_eq!(called(None, None, door), "L");
+    }
 }
 
 /// A conversation has in the order only its own rows, and all of them, also
@@ -344,15 +445,41 @@ fn the_order_of_the_being_has_a_long_conversation_whole() {
     ok(conn.execute(sql, []));
     let mut other = ok(Writer::new(&path, "100", "-1001:80"));
     ok(other.write(&all[..3]));
-    let w = w.followed("-1001:8");
+    let w = w.followed(&home("-1001:8"), "/c/core.sqlite".into(), STATUS);
     let end = std::time::Instant::now() + Duration::from_secs(30);
     while !made(&path) || orders(&path).0.len() < 1203 {
         assert!(std::time::Instant::now() < end);
         std::thread::sleep(Duration::from_millis(50));
     }
-    let _other = other.followed("-1001:80");
+    let _other = other.followed(&home("-1001:80"), "/c/core.sqlite".into(), STATUS);
     assert_eq!(in_order(&path).len(), 1206);
     drop(w);
+}
+
+/// However many messages of Matrix come at once, each has its place, with
+/// nothing else to come after them.
+#[test]
+fn the_order_of_the_being_leaves_no_message_of_matrix_out() {
+    let dir = ok(tempfile::tempdir());
+    let path = store(dir.path(), true);
+    let all: Vec<_> = (0..4097)
+        .map(|n| {
+            let mut mail = row("original", &format!("matrix:m{n}"), n);
+            mail.batch = Some(format!("o-e{n:010}"));
+            mail
+        })
+        .collect();
+    let mut w = ok(Writer::new(&path, "100", "-1001:8")).followed(
+        &home("-1001:8"),
+        "/c/core.sqlite".into(),
+        STATUS,
+    );
+    ok(w.write(&all));
+    let end = std::time::Instant::now() + Duration::from_secs(60);
+    while !made(&path) || orders(&path).0.len() < all.len() {
+        assert!(std::time::Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// A key holding other content is a conflict: told, not taken as written,
@@ -1419,6 +1546,29 @@ fn what_the_being_sent_is_there_once_and_answers_nothing() {
     );
 }
 
+/// One that an earlier release wrote names no document: it is the same one, and
+/// it is not owed for ever.
+#[test]
+fn an_echo_from_before_it_was_in_the_core_is_the_same() {
+    let dir = ok(tempfile::tempdir());
+    let path = store(dir.path(), true);
+    let echo = Echo {
+        obligation: "a".repeat(64),
+        text: "the tide".into(),
+        at: 5,
+        parts: Vec::new(),
+    };
+    let now = sent(&echo, "-1001:8");
+    assert_eq!(now.doc["delivery"], format!("m-{}", echo.obligation));
+    let mut before = now.clone();
+    ok(before.doc.as_object_mut().ok_or("no doc")).remove("delivery");
+    ok(ok(Writer::new(&path, "100", "-1001:8")).write(&[before]));
+    let mut writer = ok(Writer::new(&path, "100", "-1001:8"));
+    let done = ok(writer.write(&[now]));
+    assert_eq!(done.map(|d| (d.replayed, d.conflicting)), Some((1, 0)));
+    assert_eq!(writer.shown, [true]);
+}
+
 /// An echo is there only by its own row, with every word: not by its key, by
 /// its start, or by another one that came with it.
 #[test]
@@ -1485,7 +1635,8 @@ fn a_peer_that_the_owner_named_is_called_so() {
     // As the being itself writes it, in small letters too.
     let names = std::collections::BTreeMap::from([("dm:being:v1:B".into(), "eKo".into())]);
     let of = |author: &str| {
-        ok(peer("m1", &json!({"being_ref": author}), &json!("Hi"), 3, "h").ok_or("none"))
+        let mail = words::mail("m1", &json!({"being_ref": author}), &json!("Hi"));
+        peer(&ok(mail.ok_or("none")), 3, "h")
     };
     let mut rows = [of("dm:being:v1:B"), of("dm:being:v1:C")];
     let before = rows[0].clone();
@@ -1809,6 +1960,12 @@ fn an_answer_settled_by_hand_ends_as_the_person_said() {
             answers: 1,
             receipts: daimon_core::model::Receipts::default(),
             dedup: None,
+            answers_at: daimon_core::model::ReturnAddress {
+                surface: Surface::Web,
+                conversation: "-1001:8".into(),
+                message: None,
+            },
+            client: None,
             commission: None,
             again: None,
             project: None,
@@ -1865,6 +2022,12 @@ fn asked(author: &str, surface: Surface, door: &str) -> daimon_core::observe::Or
             ..Receipts::default()
         },
         dedup: Some(door.into()),
+        answers_at: daimon_core::model::ReturnAddress {
+            surface: Surface::Web,
+            conversation: "-1001:8".into(),
+            message: None,
+        },
+        client: None,
         commission: None,
         again: None,
         project: None,
@@ -1891,6 +2054,12 @@ fn written(id: &str, author: Author, surface: Surface, text: &str) -> OriginalVi
         answers: 0,
         receipts: daimon_core::model::Receipts::default(),
         dedup: None,
+        answers_at: daimon_core::model::ReturnAddress {
+            surface: Surface::Web,
+            conversation: "-1001:8".into(),
+            message: None,
+        },
+        client: None,
         commission: None,
         again: None,
         project: None,
@@ -1957,6 +2126,18 @@ fn what_the_person_wrote_in_the_app_is_in_its_stream() {
             .iter()
             .all(|r| r.source != "core_originals")
     );
+    // By its own door: no Gateway shows it, on Telegram too.
+    obs.originals = vec![asked("100", Surface::Web, "door:in-1")];
+    obs.originals[0].answers_at.message = Some("door:in-1".into());
+    let mine = seen(&obs, "100", false);
+    assert_eq!(kinds(&mine), kinds(&seen(&obs, "100", true)));
+    assert_eq!(mine[0].text.as_deref(), Some("Hello"));
+    assert_eq!(mine[0].doc["client"], json!(null));
+    obs.originals[0].client = daimon_core::model::ClientSurface::reported(
+        &json!({"surface": "daimonapp", "device": "phone"}),
+    );
+    let client = &seen(&obs, "100", false)[0].doc["client"];
+    assert_eq!(*client, json!({"surface": "daimonapp", "device": "phone"}));
     // One sent on to this Topic is there by the Gateway: only what becomes of it.
     obs.originals = vec![asked("100", Surface::Web, "instruction:i-1")];
     let sent = seen(&obs, "100", true);
@@ -2127,8 +2308,9 @@ fn what_no_peer_wrote_over_matrix_stays_out() {
 #[test]
 fn a_tribu_request_is_a_peers_with_its_phases_and_without_the_note() {
     // Words that quote the note are only words.
-    let words = format!("@one what is new?{TRIBE_NOTE}, it said");
-    let text = format!("{words}{TRIBE_NOTE} from public Tribu (Matrix), ...]");
+    let note = words::TRIBE_NOTE;
+    let words = format!("@one what is new?{note}, it said");
+    let text = format!("{words}{note} from public Tribu (Matrix), ...]");
     // An earlier entry kept it under the paired human's own identifier.
     for id in [TRIBE_MEMBER, "100"] {
         let author = Author::Human {

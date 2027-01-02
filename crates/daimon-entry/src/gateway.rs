@@ -75,6 +75,9 @@ pub(crate) enum Handed {
 /// Hands one delivery that is `sending` (or left so by a crash) to the
 /// Gateway: its file's bytes first, then the delivery, then its publication.
 fn hand(handle: &HostHandle, config: &Config, flag: &Flag, d: &Delivery) -> Handed {
+    if crate::submit::asked_here(&d.destination) {
+        return Handed::Published("app-stream".into());
+    }
     let home = config.conversation.id.clone();
     let said = d.clone();
     let Some(whose) = call(handle, move |core, _| {

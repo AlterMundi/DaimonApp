@@ -11,10 +11,10 @@ use crate::error::CoreError;
 use crate::events::EventKind;
 use crate::ids::{ConsultationId, ConversationId, OriginalId, SessionId, Timestamp, TurnId};
 use crate::model::{
-    Attempt, AttemptState, Author, Commission, Consultation, Delivery, DeliveryKind, DeliveryState,
-    EarlyStop, Goal, Hold, InputKind, KeptText, LoopPause, Obligation, Phase, Producer, Receipts,
-    Restoration, RestoreRoute, SessionState, Shown, Surface, TurnKind, TurnProject, TurnResult,
-    TurnState,
+    Attempt, AttemptState, Author, ClientSurface, Commission, Consultation, Delivery, DeliveryKind,
+    DeliveryState, EarlyStop, Goal, Hold, InputKind, KeptText, LoopPause, Obligation, Phase,
+    Producer, Receipts, Restoration, RestoreRoute, ReturnAddress, SessionState, Shown, Surface,
+    TurnKind, TurnProject, TurnResult, TurnState,
 };
 
 /// Everything observable about the core's state.
@@ -162,6 +162,11 @@ pub struct OriginalView {
     pub receipts: Receipts,
     /// Surface dedup key.
     pub dedup: Option<String>,
+    /// Where its answer goes.
+    pub answers_at: ReturnAddress,
+    /// What the client that it was written in said of itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<ClientSurface>,
     /// The commission of a request of another entry served here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commission: Option<Commission>,
@@ -807,6 +812,8 @@ impl Core {
                     answers: answers.len(),
                     receipts: o.receipts.clone(),
                     dedup: o.dedup.clone(),
+                    answers_at: o.return_address.clone(),
+                    client: o.envelope.as_ref().and_then(|e| e.client.clone()),
                     commission: o.commission.clone(),
                     again: o.again.clone(),
                     project: o.project.clone(),

@@ -1,9 +1,10 @@
-//! Whether all that may come to have what a microphone heard keeps where it was
-//! heard (#2189): every release that is installed, as whatever opens a
+//! Whether all that may come to have something knows what it is: what a microphone
+//! heard, which has to keep where (#2189), and what a door of the apps or a module
+//! gives (#1787), which has to be given once and begin no turn. All are every release that is installed, as whatever opens a
 //! conversation (`daimon-release use`, or the one that it opened with last, in
 //! `start-topic`) is one of them, and the program that serves each conversation
 //! now, which may be of one that is gone. Each says it of itself
-//! (`takes-over`, `heard`). Nothing is written: it is looked at each time.
+//! (`takes-over`). Nothing is written: it is looked at each time.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -16,6 +17,32 @@ use std::time::{Duration, Instant};
 use rustix::fs::{FlockOperation, flock};
 
 use crate::{Engine, FlagError, FlagStore};
+
+/// Something that not every release knows.
+pub(crate) struct New {
+    /// How `takes-over` of a release that knows it says so.
+    says: &'static str,
+    /// What it is.
+    what: &'static str,
+    /// What one that does not know it would do.
+    would: &'static str,
+}
+
+pub(crate) const HEARD: New = New {
+    says: "heard",
+    what: "what a microphone heard",
+    would: "lose where it was heard",
+};
+pub(crate) const DOOR: New = New {
+    says: "door",
+    what: "what the person writes in their app",
+    would: "give it a second time",
+};
+pub(crate) const NOTICE: New = New {
+    says: "notice",
+    what: "what a module tells the person",
+    would: "begin a turn with it",
+};
 
 /// How long a program has to answer, which takes milliseconds.
 const SAYS_WITHIN: Duration = Duration::from_secs(5);
@@ -38,11 +65,12 @@ pub fn folder() -> Result<PathBuf, String> {
     })
 }
 
-/// That all of them keep it, and go on so while what this returns is held:
+/// That all of them know it, and go on so while what this returns is held:
 /// `daimon-release use` waits for its lock. What is not known is no yes.
-pub(crate) fn all_keep_heard(store: &FlagStore, releases: &Path) -> Result<File, FlagError> {
+pub(crate) fn all_know(it: &New, store: &FlagStore, releases: &Path) -> Result<File, FlagError> {
+    let would = it.would;
     let no = |at: &Path, why: &dyn std::fmt::Display| {
-        FlagError::NotYet(format!("{}: {why}", at.display()))
+        FlagError::NotYet(it.what, format!("{}: {why}", at.display()))
     };
     let at = releases.join("use.lock");
     let lock = File::options().append(true).create(true).open(&at);
@@ -55,7 +83,7 @@ pub(crate) fn all_keep_heard(store: &FlagStore, releases: &Path) -> Result<File,
     let mut keeps = |program: &Path| {
         let file = std::fs::metadata(program)?;
         let said = asked.entry((file.dev(), file.ino()));
-        Ok::<_, std::io::Error>(*said.or_insert_with(|| keeps_heard(program)))
+        Ok::<_, std::io::Error>(*said.or_insert_with(|| says(program, it.says)))
     };
     let (mut kept, mut retire) = (false, Vec::new());
     for one in std::fs::read_dir(releases).map_err(|e| no(releases, &e))? {
@@ -79,7 +107,7 @@ pub(crate) fn all_keep_heard(store: &FlagStore, releases: &Path) -> Result<File,
     let mut why = Vec::new();
     if !retire.is_empty() {
         why.push(format!(
-            "these releases would lose where it was heard, or do not say, and are to be retired (`daimon-release retire REL`) from {}: {}",
+            "these releases would {would}, or do not say, and are to be retired (`daimon-release retire REL`) from {}: {}",
             releases.display(),
             retire.join(", ")
         ));
@@ -96,20 +124,20 @@ pub(crate) fn all_keep_heard(store: &FlagStore, releases: &Path) -> Result<File,
         };
         if !keeps(Path::new(&format!("/proc/{process}/exe"))).unwrap_or(false) {
             why.push(format!(
-                "conversation {key} is served by a program that would lose where it was heard, or does not say, until it crosses (process {process}, `daimon-release status`)"
+                "conversation {key} is served by a program that would {would}, or does not say, until it crosses (process {process}, `daimon-release status`)"
             ));
         }
     }
     if why.is_empty() {
         Ok(lock)
     } else {
-        Err(FlagError::NotYet(why.join("; ")))
+        Err(FlagError::NotYet(it.what, why.join("; ")))
     }
 }
 
 /// What a program of a release says of itself. Of a configuration that is
 /// nowhere it says no more than that.
-fn keeps_heard(program: &Path) -> bool {
+fn says(program: &Path, it: &str) -> bool {
     let mut ask = Command::new(program);
     ask.args(["takes-over", "/dev/null/entry.json"]);
     ask.stdin(Stdio::null()).stderr(Stdio::null());
@@ -126,5 +154,5 @@ fn keeps_heard(program: &Path) -> bool {
     }
     let said = asked.wait_with_output().map(|done| done.stdout);
     let said = said.map(|said| serde_json::from_slice::<serde_json::Value>(&said));
-    matches!(said, Ok(Ok(said)) if said["heard"] == true)
+    matches!(said, Ok(Ok(said)) if said[it] == true)
 }

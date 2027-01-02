@@ -2,11 +2,14 @@
 //! order, and how one nobody takes ends.
 #![allow(clippy::unwrap_used)]
 
+mod releases;
+
 use daimon_engine_flag::heard::Receives;
 use daimon_engine_flag::{
     COMMAND_WAIT_MS, CommandAdmission, ConversationKey, Engine, EntryPoint, FlagStore, IngressKind,
     WriterEvidence,
 };
+use releases::installed;
 use serde_json::json;
 
 fn key() -> ConversationKey {
@@ -563,29 +566,6 @@ fn what_was_heard_waits_apart_while_an_earlier_release_serves() {
     }
     assert!(!s.waits(&key(), Engine::New).unwrap());
     assert!(s.journal_heard(here(), heard("m:3"), &releases, 7).is_ok());
-}
-
-/// A folder of releases, and whether each says that it keeps where something was
-/// heard, with what every such folder has besides.
-fn installed(at: &std::path::Path, all: &[(&str, bool)]) -> std::path::PathBuf {
-    let releases = at.join("releases");
-    for (name, keeps) in all {
-        let bin = releases.join(name).join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        let heard = if *keeps { r#","heard":true"# } else { "" };
-        let says = format!(
-            "#!/bin/sh\ntouch \"$0.asked\"\necho '{{\"ok\":false,\"state\":6{heard}}}'\nexit 1\n"
-        );
-        // Not written by this process, whose other tests start programs meanwhile:
-        // one of them would keep it open, and it could not be started.
-        let mut put = std::process::Command::new("sh");
-        put.args(["-c", "printf %s \"$1\" > \"$0\" && chmod 755 \"$0\""]);
-        put.arg(bin.join("daimon-entry")).arg(says);
-        assert!(put.status().unwrap().success());
-    }
-    let _ = std::os::unix::fs::symlink(all[0].0, releases.join("current"));
-    std::fs::write(releases.join("deploy-log.txt"), "").unwrap();
-    releases
 }
 
 /// Gives one thing heard and says why not. It is in the journal where it was

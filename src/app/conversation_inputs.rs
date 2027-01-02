@@ -1186,11 +1186,8 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
     // session owned by the new core is that session's control, journaled
     // for it; the general's own, without a selection, is the general's.
     let plain = request.files.is_empty() && request.visual.is_none();
-    let selector = crate::interaction::explicit_selector(&request.text);
-    let control = web_control(
-        selector.map_or(request.text.as_str(), |(_, body)| body),
-        plain,
-    );
+    let typed = daimon_engine_flag::Typed::read(&request.text, plain);
+    let (selector, control) = (typed.selector.map(|name| (name, typed.body)), typed.control);
     // Any other command: with a conversation of the new core selected it is
     // that conversation's, which answers it as it answers Telegram's. The
     // answer to a live question is an answer, whatever it starts with.
@@ -1198,14 +1195,12 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
         .reply
         .as_ref()
         .is_some_and(crate::store::ConversationReply::answers_question);
-    let command = crate::telegram::normalize_command(
-        selector.map_or(request.text.as_str(), |(_, body)| body),
-        None,
-    )
-    .filter(|_| plain && control.is_none() && (selector.is_some() || !answers));
+    let command = (typed.command)
+        .map(|(name, args)| (name, args.to_owned()))
+        .filter(|_| selector.is_some() || !answers);
     // What waited never acts as an order (SabioFable on #1788): a word about
     // what ran then would stop what runs now. Where an order could be read,
-    // which is what `web_control` looks at, it is refused and nothing is kept;
+    // which is what `daimon_engine_flag::control` looks at, it is refused and nothing is kept;
     // the person says it again. What was taken in time is not looked at again:
     // one sent again is answered from where it was taken, in each of the places
     // that know it, and the journal applies what it accepted.
@@ -1351,18 +1346,7 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
     let commands = command.is_some();
     let queued = command.filter(|(name, _)| {
         !retained
-            && (selected.is_some()
-                || matches!(
-                    name.as_str(),
-                    "/status"
-                        | "/pending"
-                        | "/model"
-                        | "/effort"
-                        | "/think"
-                        | "/rename"
-                        | "/new"
-                        | "/clear"
-                ))
+            && (selected.is_some() || daimon_engine_flag::OWN_COMMANDS.contains(&name.as_str()))
     });
     let queued = match queued {
         Some(command) if flag.enabled() && flag.foreign(target)? => Some(command),
@@ -1797,36 +1781,20 @@ fn selected_target(
     reply: Option<&crate::store::ConversationReply>,
     nothing: &str,
 ) -> Result<Option<SessionKey>> {
+    use daimon_engine_flag::Chosen;
     let store = &app.shared.store;
     let typed = match named {
-        Some(name) => {
-            let found = super::routing::profile(&app.shared)?.resolve(name);
-            anyhow::ensure!(
-                found.len() == 1,
-                "#{name} names no single conversation: {nothing}. Select the conversation again"
-            );
-            Some(found[0])
-        }
+        Some(name) => Some((name, super::routing::profile(&app.shared)?.resolve(name))),
         None => None,
     };
-    let replied = match reply {
-        Some(reply) => Some(
-            store
-                .conversation_reply_target(human, cfg.entry(), reply)?
-                .with_context(|| {
-                    format!("The selected conversation is no longer available: {nothing}. Select the conversation again")
-                })?,
-        ),
-        None => None,
+    let chosen = match reply {
+        None => Chosen::Nothing,
+        Some(reply) => store
+            .conversation_reply_target(human, cfg.entry(), reply)?
+            .map_or(Chosen::Gone, Chosen::One),
     };
-    if let (Some(typed), Some(replied)) = (typed, replied) {
-        anyhow::ensure!(
-            typed == replied,
-            "#{} and the selected conversation disagree: {nothing}. Select one conversation",
-            named.unwrap_or_default()
-        );
-    }
-    let selected = typed.or(replied);
+    let selected =
+        daimon_engine_flag::meant(typed, chosen, nothing).map_err(|why| anyhow::anyhow!(why))?;
     if let Some(target) = selected {
         anyhow::ensure!(
             store.get_session(target)?.is_none() || store.session_creator(target)? == human,
@@ -1836,32 +1804,11 @@ fn selected_target(
     Ok(selected)
 }
 
-/// The conversation control a typed app message is, if any, with nothing
-/// attached: `stop` (`/interrupt`, `/stop` or a stop phrase) or `resume`.
-pub(super) fn web_control(body: &str, plain: bool) -> Option<&'static str> {
-    if !plain {
-        return None;
-    }
-    if crate::stop_phrase::is_stop_order(body.trim()) {
-        return Some("stop");
-    }
-    // Read as every command is, so that no spelling of a control is taken
-    // for another command (SabioAstra on #1922).
-    match crate::telegram::normalize_command(body, None)? {
-        (_, args) if !args.is_empty() => None,
-        (name, _) => match name.as_str() {
-            "/stop" | "/interrupt" => Some("stop"),
-            "/resume" => Some("resume"),
-            _ => None,
-        },
-    }
-}
-
 /// A typed stop order of the app: `/interrupt`, `/stop` or a stop phrase,
 /// with nothing attached. One rule for the conversation's owning engine,
 /// whichever it is (SabioAstra r3 #1797-2).
 pub(super) fn web_stop(text: &str, plain: bool) -> bool {
-    web_control(text, plain) == Some("stop")
+    daimon_engine_flag::control(text, plain) == Some("stop")
 }
 
 /// Whether the worker proved a steer never reached the native session: a
@@ -2308,7 +2255,7 @@ async fn apply_route(
             let body = crate::interaction::explicit_selector(&input.text)
                 .map_or(input.text.as_str(), |(_, body)| body);
             if let Some(stop) = stopped
-                && crate::stop_phrase::is_stop_order(body)
+                && daimon_engine_flag::is_stop_order(body)
             {
                 app.confirm_stop_order(expected, stop, started, None);
             }

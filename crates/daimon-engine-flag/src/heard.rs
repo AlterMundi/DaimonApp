@@ -214,7 +214,7 @@ impl FlagStore {
         now: u64,
     ) -> Result<Option<Taken>, FlagError> {
         // Until this is written no other release comes to serve.
-        let _held = crate::installed::all_keep_heard(self, releases)?;
+        let _held = crate::installed::all_know(&crate::installed::HEARD, self, releases)?;
         let tx = self.tx()?;
         let receives = receives_in(&tx)?;
         let Some(to) = to.or_else(|| receives.as_ref().map(|r| r.conversation.clone())) else {
@@ -322,7 +322,12 @@ pub fn receipt(
     )
 }
 
-fn ask(door: &Path, key: &ConversationKey, said: &Value, wait_ms: u64) -> Result<Value, String> {
+pub(crate) fn ask(
+    door: &Path,
+    key: &ConversationKey,
+    said: &Value,
+    wait_ms: u64,
+) -> Result<Value, String> {
     let wait = Duration::from_millis(wait_ms) + Duration::from_secs(5);
     let answer = say_at(door, said, wait).map_err(|e| format!("{key} is not served now: {e}"))?;
     match answer["refused"].as_str() {

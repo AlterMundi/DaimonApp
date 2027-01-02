@@ -565,7 +565,7 @@ fn write(file: &Path, lease: &Lease) -> std::io::Result<()> {
 
 /// `systemctl` or `busctl`, of the user's manager: its output, and whether it
 /// succeeded.
-fn ask(program: &str, args: &[&str], limit: Duration) -> Result<(String, bool), String> {
+pub(crate) fn ask(program: &str, args: &[&str], limit: Duration) -> Result<(String, bool), String> {
     let mut child = Command::new(program)
         .arg("--user")
         .args(args)

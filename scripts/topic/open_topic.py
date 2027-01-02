@@ -410,6 +410,12 @@ class Host:
                 f.unlink()
             if (theirs := like.at / 'projects.json').exists():
                 text['projects.json'] = json.dumps({k: v for k, v in json.loads(theirs.read_text()).items() if k not in self.conf['drop']}, indent=2) + '\n'
+            # Who gives it what the person writes in an app, as in the model; but there is one general conversation alone. The entry reads it at each one.
+            door = at / 'core/reception.json'
+            door.unlink(missing_ok=True)
+            if (theirs := pathlib.Path(like.entry['dir']) / 'reception.json').exists():
+                door.parent.mkdir(mode=0o700, exist_ok=True)
+                private(door, json.dumps({'unit': json.loads(theirs.read_text())['unit']}) + '\n')
             for secret in ('control.secret',) if app else ('relay.secret', 'control.secret'):
                 if not (at / secret).exists():
                     private(at / secret, secrets.token_urlsafe(32) + '\n')

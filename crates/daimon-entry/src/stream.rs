@@ -112,19 +112,20 @@ use crate::order::{Order, Place};
 use daimon_core::Core;
 use daimon_core::files::MAX_FILE_BYTES;
 use daimon_core::host::HostHandle;
-use daimon_core::ids::{OriginalId, Timestamp, TurnId};
+use daimon_core::ids::{ConversationId, DeliveryId, OriginalId, Timestamp, TurnId};
 use daimon_core::model::{
     AloudOutcome, Audience, Author, ConsultationState, Delivery, DeliveryKind, DeliveryState,
     PEER_MESSAGES, ResolveAction, Surface, TRIBE_MEMBER, TurnResult, anothers, whose_turn,
 };
 use daimon_core::observe::{Observation, OriginalView, TurnView};
+use daimon_stream::words::{self, Mail};
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::publication::{Echo, Echoes};
 use crate::stream_point::{Point, Switch, Told};
-use crate::{Config, call, media};
+use crate::{Config, Home, call};
 
 /// What the stream keeps of a text, as the old engine's triggers do; the
 /// core keeps the whole text.
@@ -283,7 +284,7 @@ pub(crate) fn stamp(ms: u64) -> String {
 }
 
 /// What the app calls a message that `human` wrote in it, and the field that
-/// says it: the app's own id, or that of the instruction the Gateway made of it
+/// says it: the app's own id, by the Gateway or by a door, or that of the instruction the Gateway made of it
 /// for the Topic that was selected. None for what anybody else wrote.
 fn asked_in_app<'a>(
     o: &'a daimon_core::observe::OriginalView,
@@ -294,7 +295,7 @@ fn asked_in_app<'a>(
     }
     let (door, id) = o.dedup.as_deref()?.split_once(':')?;
     match door {
-        "web" => Some(("event_id", id)),
+        "web" | "door" => Some(("event_id", id)),
         "instruction" => Some(("instruction", id)),
         _ => None,
     }
@@ -333,55 +334,33 @@ pub(crate) fn visible_to(audience: &Audience, human: &str) -> bool {
     }
 }
 
-/// Where the Gateway's note for the model starts, after the words of a Tribu
-/// request (`tribe_text`, `src/app/new_core.rs`): the app shows the words. It
-/// is the last one: words that quote it are before, and the record inside the
-/// note is JSON, with no line break as it is.
-const TRIBE_NOTE: &str = "\n\n[This is the paired human's own deliberate @ request";
-
-/// What a peer wrote over Matrix, by whichever way it came: the same row, under
-/// the message's own id. Without its words, or its author, it is none.
-fn peer(id: &str, author: &Value, said: &Value, at: u64, home: &str) -> Option<Row> {
-    let said = said.as_str().filter(|t| !t.trim().is_empty())?;
-    let author = author["being_ref"].as_str()?;
+/// The row of what a peer wrote over Matrix, by whichever way it came: the same
+/// one, under the message's own id.
+fn peer(mail: &Mail, at: u64, home: &str) -> Row {
     // Nothing of how it came: the same message can come in another way.
-    let mut doc = json!({"channel": "matrix", "role": "peer", "author": author,
-        "message_id": id, "conversation": home, "engine": "new"});
-    let (text, whole) = message(said, std::iter::empty(), &mut doc);
-    Some(Row {
+    let mut doc = json!({"channel": "matrix", "role": "peer", "author": mail.author,
+        "message_id": mail.id, "conversation": home, "engine": "new"});
+    let (text, whole) = message(&mail.text, std::iter::empty(), &mut doc);
+    Row {
         kind: "original",
         source: "core_originals",
-        key: format!("matrix:{id}"),
+        key: format!("matrix:{}", mail.id),
         at,
         text,
         whole,
         doc,
         only: Only::Always,
         batch: None,
-    })
+    }
 }
 
 /// What peers wrote over Matrix in a batch of the messaging lane, a row for
-/// each message. The batch is the Gateway's (`batch_text`, `src/app/new_core.rs`):
-/// a heading, its policy and one JSON object, whose offers have their source
-/// inlined: a mail of the inbox, or the answer to a request.
+/// each message.
 fn peers(o: &OriginalView, home: &str) -> Vec<Row> {
-    let batch = (o.text.match_indices("\n\n{\n"))
-        .filter_map(|(at, _)| {
-            let mut found = serde_json::Deserializer::from_str(&o.text[at..]).into_iter::<Value>();
-            found.next()?.ok()
-        })
-        .find(|v| (v["schema"].as_str()).is_some_and(|s| s.starts_with("daimon.heartbeat-batch/")));
-    let offers = batch.as_ref().and_then(|b| b["offers"].as_array());
-    (offers.into_iter().flatten())
-        .filter_map(|offer| {
-            let key = offer["key"].as_str()?;
-            let id = (key.strip_prefix("matrix-inbox:")).or_else(|| key.strip_prefix("matrix:"))?;
-            let source = &offer["source"];
-            let at = o.receipts.reception.0;
-            let row = peer(id, &source["author"], &source["text"], at, home)?;
-            let batch = Some(o.id.0.clone());
-            Some(Row { batch, ..row })
+    (words::mails(&o.text).iter())
+        .map(|mail| Row {
+            batch: Some(o.id.0.clone()),
+            ..peer(mail, o.receipts.reception.0, home)
         })
         .collect()
 }
@@ -572,7 +551,7 @@ fn as_before(rows: &mut Vec<Row>, obs: &Observation, since: &Point) {
 ///
 /// `in_app`: the being is only in the app, where what the person wrote is
 /// part of the conversation as in a topic. One that is on Telegram too leaves
-/// that to the Gateway.
+/// that to the Gateway, but for what came by its own door (submit.rs).
 pub(crate) fn rows(
     obs: &Observation,
     home: &str,
@@ -599,7 +578,8 @@ pub(crate) fn rows(
         if matches!(&o.author, Author::Module { name } if name == PEER_MESSAGES) {
             out.extend(peers(o, home));
         }
-        let asked = (in_app && o.surface == Surface::Web)
+        let by_door = crate::submit::asked_here(&o.answers_at);
+        let asked = (o.surface == Surface::Web && (in_app || by_door))
             .then(|| asked_in_app(o, human))
             .flatten();
         if asked.is_some() {
@@ -641,18 +621,16 @@ pub(crate) fn rows(
         let mut only = Only::Always;
         if let Some((_, id)) = &asked {
             doc["channel"] = "conversation".into();
+            if by_door && let Some(client) = &o.client {
+                doc["client"] = json!(client);
+            }
             doc = of(doc);
             only = Only::Unless((*id).to_owned());
         }
         let files = o.attachments.iter();
         let files = files.map(|f| (&f.name, &f.media_type, f.bytes, &f.digest));
         // The note of a kept file is for the model, and the file is listed.
-        let mut said = media::without_note(&o.text, &o.attachments);
-        if tribe {
-            said = said
-                .rsplit_once(TRIBE_NOTE)
-                .map_or(said, |(words, _)| words);
-        }
+        let said = words::written(&o.text, &o.attachments, o.surface);
         let (text, whole) = message(said, files, &mut doc);
         // What was sent on to this Topic is here already: the Gateway shows it
         // under the Topic it was sent to.
@@ -937,10 +915,11 @@ pub(crate) fn rows(
     out
 }
 
-/// What the being sent over Matrix, by its echo.
+/// What the being sent over Matrix, by its echo. The core has its words, as a
+/// notice, before the row is written.
 pub(crate) fn sent(echo: &Echo, home: &str) -> Row {
     let mut doc = json!({"kind": "notice", "sent": "matrix", "publication": echo.obligation,
-        "conversation": home, "engine": "new"});
+        "delivery": DeliveryId::over_matrix(&echo.obligation).0, "conversation": home, "engine": "new"});
     let (text, whole) = message(&echo.text, std::iter::empty(), &mut doc);
     Row {
         kind: "reply",
@@ -1036,13 +1015,20 @@ impl Writer {
     }
 
     /// The order of the being follows from now on what the table has of this
-    /// conversation, apart.
-    pub(crate) fn followed(mut self, home: &str) -> Self {
+    /// conversation, apart. `core`: the store with its words; `status`: where
+    /// this entry says how it is. The folder of the entry is the one of `core`.
+    pub(crate) fn followed(mut self, home: &Home, core: PathBuf, status: &str) -> Self {
         self.order = Some(Order::follow(Place {
             store: self.path.clone(),
             human: self.human.to_string(),
             scope: self.scope.clone(),
-            home: home.to_owned(),
+            home: home.id.clone(),
+            dir: core.parent().unwrap_or(Path::new("")).to_owned(),
+            core,
+            chat: self.chat,
+            thread: self.thread,
+            name: home.name.clone(),
+            status: status.to_owned(),
         }));
         self
     }
@@ -1251,7 +1237,14 @@ impl Writer {
                     .optional()
                     .map_err(failed)?;
                 let same = held.is_some_and(|(whose, at, text, was)| {
-                    let same = |was: String| was == doc || !r.echo() && said(&was, &r.doc);
+                    let same = |was: String| {
+                        was == doc
+                            || if r.echo() {
+                                unnamed(&was, &r.doc)
+                            } else {
+                                said(&was, &r.doc)
+                            }
+                    };
                     (whose, at) == (human, Some(session))
                         && (text == r.text || with_note(r, text.as_deref()))
                         && was.is_some_and(same)
@@ -1328,10 +1321,20 @@ fn with_note(r: &Row, was: Option<&str>) -> bool {
     let (Some(was), Some(now)) = (was, r.text.as_deref()) else {
         return false;
     };
-    let start = if now.is_empty() { "" } else { "\n" }.to_owned() + media::KEPT_FOR_IT;
+    let start = if now.is_empty() { "" } else { "\n" }.to_owned() + words::KEPT_FOR_IT;
     let note = was.strip_prefix(now).unwrap_or_default();
     let cut = was.chars().count() == TEXT_BOUND && !note.is_empty() && start.starts_with(note);
     r.kind == "original" && r.doc["files"].is_array() && (note.starts_with(&start) || cut)
+}
+
+/// Whether the echo that is there is this one, from before the core had a
+/// document of it.
+fn unnamed(was: &str, now: &Value) -> bool {
+    let mut before = now.clone();
+    if let Some(doc) = before.as_object_mut() {
+        doc.remove("delivery");
+    }
+    serde_json::from_str::<Value>(was).is_ok_and(|was| was == before)
 }
 
 /// Whether the row that is there is this one as an earlier release wrote it,
@@ -1447,6 +1450,18 @@ pub(crate) fn run(
         let mut sent = sent.unwrap_or_else(|e| {
             unread = Some(format!("what was sent over Matrix is not read: {e}"));
             Vec::new()
+        });
+        // The core has the words first: the row only says where they are.
+        sent.retain(|echo| {
+            let (conversation, echo) = (ConversationId::new(home), echo.clone());
+            let kept = call(handle, move |core, now| {
+                let words = (echo.text.as_str(), Timestamp(echo.at));
+                core.sent_over_matrix(now, &conversation, &echo.obligation, words)
+            });
+            if let Some(Err(e)) = &kept {
+                unread = Some(format!("what was sent over Matrix is not kept: {e}"));
+            }
+            matches!(kept, Some(Ok(_)))
         });
         if unread != was_unread {
             if let Some(why) = &unread {

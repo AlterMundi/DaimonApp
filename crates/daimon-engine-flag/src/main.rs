@@ -11,6 +11,8 @@
 //! daimon-engine-flag STORE new-topics
 //! daimon-engine-flag STORE bot-write BOT
 //! daimon-engine-flag STORE bot-limited BOT SECONDS
+//! daimon-engine-flag STORE identity
+//! daimon-engine-flag STORE of IDENTITY COMMAND ...
 //! daimon-engine-flag acceptance
 //! daimon-engine-flag acceptance KEY REPORT
 //! daimon-engine-flag STORE birth KEY REPORT
@@ -47,11 +49,15 @@
 //! daimon-engine-flag STORE stop KEY
 //! daimon-engine-flag STORE admit KEY old|new ENTRY human|return|control DEDUP PAYLOAD_JSON
 //! daimon-engine-flag STORE alert KEY DEDUP TEXT
+//! daimon-engine-flag STORE notice KEY DEDUP TEXT
+//! daimon-engine-flag STORE notice-state KEY DEDUP
+//! daimon-engine-flag STORE notice-withdraw KEY DEDUP
 //! daimon-engine-flag STORE receives [KEY HOUR DAY]
 //! daimon-engine-flag STORE heard [KEY] DEDUP JSON
 //! daimon-engine-flag STORE heard-answer KEY DEDUP AFTER WAIT_MS
 //! daimon-engine-flag STORE heard-receipt KEY DEDUP PIECE spoken|not_spoken
 //! daimon-engine-flag STORE heard-receipt KEY DEDUP PIECE cut TEXT
+//! daimon-engine-flag STORE put-away [KEY yes|no WHO [AT]]
 //! daimon-engine-flag STORE say-in-app KEY HOME ID TEXT
 //! daimon-engine-flag STORE recover
 //! ```
@@ -76,6 +82,17 @@
 //! message: it waits in the journal of whichever engine owns it and begins a
 //! turn there. The same DEDUP is given once.
 //!
+//! `notice` is the same for the person ([`daimon_engine_flag::notice`]): the
+//! entry says it in the conversation, and no turn begins. The three commands say
+//! where it stands: `written`, `withdrawn`, `none`, or, once the entry took it,
+//! how it went there, `pending`, `delivered`, `dropped`, `in_doubt`, and `taken`
+//! while that is not known. `notice-withdraw` takes back one that is `written`:
+//! only after it says `withdrawn` may it be told in another way.
+//!
+//! `identity` says which store this is, or `null`. With `of IDENTITY` a command is
+//! for that store alone: with another one in its place it does nothing and says
+//! `another_store`. Where there is none it makes none and fails.
+//!
 //! `heard` gives it, by the same door, what a microphone heard that calls the
 //! daimon ([`daimon_engine_flag::heard`]): it is shown in the conversation as a
 //! message that comes in, and so is its answer. With no KEY it goes to the one
@@ -97,6 +114,10 @@
 //! then, which is its beginning. It is no message and begins no turn: the model
 //! reads it with the next thing that it reads there. Said again it is nothing;
 //! another outcome for the same piece is refused.
+//!
+//! `put-away` takes a conversation out of the list that the apps of the person
+//! show, or brings it back (`no`), and says through what they asked it (WHO) and,
+//! if it was not now, when (AT, ms): the latest that they said stands. With no KEY it only says what there is. It stops nothing of what goes on there.
 
 #![forbid(unsafe_code)]
 
@@ -104,6 +125,7 @@ use std::path::Path;
 
 use daimon_engine_flag::acceptance::{self, Accepted};
 use daimon_engine_flag::heard;
+use daimon_engine_flag::notice::{self, Stands};
 use daimon_engine_flag::{
     BotBudget, ConversationKey, Engine, FlagError, FlagStore, WriterEvidence,
 };
@@ -119,6 +141,25 @@ fn now() -> u64 {
 fn door(store: &FlagStore, key: &ConversationKey) -> Result<std::path::PathBuf, String> {
     let door = store.door(key).map_err(|e| e.to_string())?;
     door.ok_or_else(|| format!("no entry serves {key}"))
+}
+
+/// Where a notice stands, with what its entry knows of it. One that was written
+/// has its entry look at once.
+fn noticed(store: &FlagStore, key: &ConversationKey, dedup: &str, stands: Stands) -> Value {
+    let door = store.door(key).ok().flatten();
+    match (stands, door) {
+        (Stands::Written, Some(door)) => heard::ring(door, key),
+        // What was told long ago is in the journal no more.
+        (Stands::Taken | Stands::None, Some(door)) => {
+            if let Ok(went) = notice::went(&door, key, dedup)
+                && (stands == Stands::Taken || went["state"] != "taken")
+            {
+                return went["state"].clone();
+            }
+        }
+        _ => {}
+    }
+    json!(stands)
 }
 
 fn arg(args: &[String], n: usize) -> Result<&str, String> {
@@ -378,6 +419,18 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
             &json!({"module": "alerts", "kind": "alert", "dedup": arg(args, 2)?, "text": arg(args, 3)?}),
             t,
         )),
+        "notice" | "notice-state" | "notice-withdraw" => {
+            let (key, dedup) = (key()?, arg(args, 2)?);
+            let stands = match args[0].as_str() {
+                "notice" => {
+                    let releases = daimon_engine_flag::installed::folder()?;
+                    store.journal_notice(&key, dedup, arg(args, 3)?, &releases, t)?
+                },
+                "notice-withdraw" => (store.withdraw_notice(&key, dedup, t)).map_err(|e| e.to_string())?,
+                _ => store.notice_stands(&key, dedup).map_err(|e| e.to_string())?,
+            };
+            Ok(json!({"state": noticed(store, &key, dedup, stands)}))
+        }
         "heard" => {
             // With or without the conversation.
             let (to, n) = match args.len() {
@@ -417,6 +470,19 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
             }
             value(store.receives())
         }
+        "put-away" => {
+            if args.len() > 1 {
+                let away = match arg(args, 2)? {
+                    "yes" => true,
+                    "no" => false,
+                    other => return Err(format!("{other} is neither yes nor no")),
+                };
+                let at = args.get(4).map_or_else(|| Ok(now()), |_| num(args, 4))?;
+                let said = store.put_away(&key()?, away, arg(args, 3)?, at);
+                said.map_err(|e| e.to_string())?;
+            }
+            value(store.all_put_away())
+        }
         // Of a being with no Telegram, by who opens and starts its Topics:
         // one sentence of a conversation, which the Gateway shows in the app
         // conversation HOME once for each ID.
@@ -441,6 +507,18 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
     }
 }
 
+/// A command for one store and no other.
+fn only(path: &Path, args: &[String]) -> Result<Value, String> {
+    let [identity, command_of @ ..] = args else {
+        return Err("of IDENTITY COMMAND".into());
+    };
+    match FlagStore::of(path, identity) {
+        Err(FlagError::AnotherStore) => Ok(json!({"state": "another_store"})),
+        Err(e) => Err(e.to_string()),
+        Ok(mut store) => command(&mut store, command_of),
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(path) = args.first() else {
@@ -453,6 +531,10 @@ fn main() {
         // Whether they open by themselves here, as `/v1/health` says it. A
         // report asks it of the live store, before its release is installed.
         value(FlagStore::read_only(Path::new(path)).and_then(|s| s.new_topics(now())))
+    } else if args.get(1).is_some_and(|a| a == "identity") {
+        value(FlagStore::identity(Path::new(path)))
+    } else if args.get(1).is_some_and(|a| a == "of") {
+        only(Path::new(path), &args[2..])
     } else {
         FlagStore::open(Path::new(path))
             .map_err(|e| e.to_string())

@@ -273,7 +273,7 @@ sys.stdout.buffer.write(buf.getvalue())
         # 1. Non-zero exit -> RenderError, zero audio.wav, zero automatic retry
         fail_exe = write_executable(
             self.root / 'fail-tts',
-            """import io, sys, wave
+            f"""import io, os, sys, wave
 _ = sys.stdin.buffer.read()
 buf = io.BytesIO()
 with wave.open(buf, 'wb') as handle:
@@ -281,7 +281,7 @@ with wave.open(buf, 'wb') as handle:
     handle.writeframes(b'\\x01\\x00' * 4800)
 sys.stdout.buffer.write(buf.getvalue())
 sys.stdout.buffer.flush()
-sys.exit(7)
+sys.exit(0 if os.path.exists({str(self.root / 'works')!r}) else 7)
 """,
         )
         self.write_route(command=[str(fail_exe)], digest_files=[])
@@ -290,8 +290,13 @@ sys.exit(7)
         with self.assertRaisesRegex(speech.RenderError, 'unconfirmed'):
             speech.render(self.binding, req_fail)
         self.assertFalse((self.cache / ident / 'audio.wav').exists())
-        with self.assertRaisesRegex(speech.RenderError, 'retained-render-outcome-no-automatic-retry'):
+        # Nobody outside was asked: who asks again is not left without it for ever.
+        self.assertIsNone(speech.read_completed_wav(self.binding, req_fail))
+        with self.assertRaisesRegex(speech.RenderError, 'unconfirmed'):
             speech.render(self.binding, req_fail)
+        (self.root / 'works').touch()
+        self.assertFalse(speech.render(self.binding, req_fail)['cache_hit'])
+        self.assertTrue(speech.render(self.binding, req_fail)['cache_hit'])
 
         # 2. Timeout kills entire process tree (including detached background child!)
         child_started = self.root / 'child.started'
@@ -378,6 +383,33 @@ for _ in range(10):
         with self.assertRaisesRegex(speech.RenderError, 'unconfirmed'):
             speech.render(self.binding, req_big)
         self.assertFalse((self.cache / big_id / 'audio.wav').exists())
+
+    def test_a_whole_text_is_read_part_by_part(self):
+        whole = '# Título\n\n' + 'Una frase de la respuesta. ' * 40 + '\n\n1. Uno\n2. Dos'
+        program = Path(speech.__file__).resolve()
+        def part(offset, scope='stream:7'):
+            done = subprocess.run([sys.executable, str(program), '--part', '--binding', str(self.binding)],
+                                  input=json.dumps({'scope': scope, 'text': whole, 'offset': offset}),
+                                  capture_output=True, text=True, timeout=60)
+            return done.returncode, json.loads(done.stdout)
+        offset, parts = 0, []
+        while offset is not None:
+            code, said = part(offset)
+            self.assertEqual(code, 0, said)
+            begins, offset = offset, said['next_offset']
+            parts.append(whole[begins:offset])
+            self.assertLessEqual(len(parts[-1]), 240)
+            self.assertTrue(Path(said['audio_path']).is_file())
+        self.assertGreater(len(parts), 3)
+        self.assertEqual(''.join(parts), whole)
+        read = [json.loads(line)['req']['text'] for line in self.capture_log.read_text().splitlines()]
+        self.assertEqual(len(read), len(parts))
+        self.assertTrue(read[0].startswith('Título'))
+        # The same part of the same text is made once; of another, again.
+        self.assertTrue(part(0)[1]['cache_hit'])
+        self.assertFalse(part(0, 'stream:8')[1]['cache_hit'])
+        for wrong in (-1, len(whole), '0', True):
+            self.assertEqual(part(wrong)[0], 1)
 
     def test_48khz_accepted_only_for_local_command_and_rejected_for_other_providers(self):
         wav48 = wav_bytes(rate=48000, channels=1, frames=4800)

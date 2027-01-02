@@ -161,9 +161,11 @@ pub(crate) fn takes_over_cli(args: &[String]) -> i32 {
 /// What `takes-over` says. Only with `incompatible` is it a no. Without it the
 /// release could not look (`scripts/topic/releases.py`). `heard` is that it
 /// keeps where something was heard, also when a conversation goes back from it
-/// (#2189): what is heard is taken only where every release says so.
+/// (#2189); `door` and `notice`, that it knows what the person writes in their app
+/// and what a module tells them (#1787): each is taken only where every release
+/// says so.
 fn answer(read: &Result<(), Unfit>) -> Value {
-    let mut said = json!({ "ok": read.is_ok(), "state": STATE, "heard": true, "error": null });
+    let mut said = json!({ "ok": read.is_ok(), "state": STATE, "heard": true, "door": true, "notice": true, "error": null });
     if let Err(unfit) = read {
         said["error"] = json!(unfit.why());
         said["incompatible"] = json!(matches!(unfit, Unfit::Proved(_)));

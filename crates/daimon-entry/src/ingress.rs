@@ -30,6 +30,7 @@ use serde_json::Value;
 use crate::commands::{self, Choose};
 use crate::door::SessionRequest;
 use crate::media::{self, Brought, Media};
+use crate::notice;
 use crate::pending::Ask;
 use crate::settings::Settings;
 use crate::{
@@ -113,6 +114,8 @@ pub(crate) enum Item {
     Reply(Box<Incoming>, String),
     /// A notice to this address, once; nothing else changes.
     Tell(ReturnAddress, String),
+    /// What a module tells the person, under its DEDUP (notice.rs).
+    Notice { dedup: String, text: String },
     /// The person's interruption of the turn that ran when they asked (at
     /// this instant, ms): that turn alone, applied once (`SabioAstra` r6
     /// #1797-2).
@@ -500,7 +503,8 @@ fn apply(
             })
         }
         Item::Read(message, told) => {
-            let address = home(config, message_of(&e.payload)["message_id"].as_i64());
+            let message_id = message_of(&e.payload)["message_id"].as_i64();
+            let address = asked_in_app(config, e).unwrap_or_else(|| home(config, message_id));
             call(handle, move |core, now| {
                 core.apply_once(now, &key, |core, now| {
                     if let Some(told) = told {
@@ -546,6 +550,12 @@ fn apply(
             core.apply_once(now, &key, |core, now| core.notify(now, address, text))
                 .map(|_| ())
         }),
+        Item::Notice { dedup, text } => {
+            let home = home(config, None);
+            call(handle, move |core, now| {
+                notice::tell(core, now, &conv, &home, &dedup, &text)
+            })
+        }
         Item::Renew {
             author,
             reason,
@@ -922,7 +932,7 @@ fn who_asked(config: &Config, e: &JournalEntry) -> Option<(ReturnAddress, String
         EntryPoint::Telegram => &p["x_control"]["command"],
         _ => &p["command"],
     };
-    let typed = p["text"].as_str().and_then(typed_command);
+    let typed = (p["text"].as_str().filter(|_| !e.was_read())).and_then(typed_command);
     let name = command
         .as_str()
         .map(str::to_owned)
@@ -1625,6 +1635,7 @@ fn app_author(config: &Config, p: &Value) -> (Author, AuthorEvidence) {
 fn evidenced(mut incoming: Incoming, evidence: AuthorEvidence, p: &Value) -> Incoming {
     let mut envelope = daimon_core::model::SurfaceEnvelope::author(evidence);
     envelope.client = daimon_core::model::ClientSurface::reported(&p["client"]);
+    envelope.raw = p[crate::submit::DOOR].clone();
     incoming.envelope = Some(envelope);
     incoming
 }
@@ -1692,6 +1703,7 @@ fn web_files(config: &Config, p: &Value) -> WebFiles {
 /// The files of an app original, and the lines the model reads before its
 /// words: where a picture was marked, which the app shows on it, and which
 /// file could not be taken.
+#[derive(Default)]
 struct WebFiles {
     kept: Vec<daimon_core::model::Attachment>,
     marked: String,
@@ -1722,8 +1734,10 @@ pub(crate) fn web(config: &Config, p: &Value) -> Item {
     let text = p["text"].as_str().unwrap_or_default();
     let no_files = p["files"].as_array().is_none_or(Vec::is_empty);
     // A typed control journaled as a message by an older Gateway is still
-    // the conversation's control (SabioAstra r4 #1797-1).
-    if no_files && p["voice"] != true {
+    // the conversation's control (SabioAstra r4 #1797-1). What a door gave was read
+    // there: here it is words.
+    let by_door = daimon_engine_flag::was_read(p);
+    if no_files && p["voice"] != true && !by_door {
         let id = p["client_id"].as_str().filter(|id| !id.is_empty());
         if let Some((name, args)) = typed_command(text)
             && let Some(item) = app_command(config, p, &name, args, id)
@@ -1731,9 +1745,17 @@ pub(crate) fn web(config: &Config, p: &Value) -> Item {
             return item;
         }
     }
-    let files = web_files(config, p);
+    // A recording is written down as one of Telegram is.
+    let recording = (p["recording"] == true)
+        .then(|| media::recorded(&p["files"][0]))
+        .flatten();
+    let files = if recording.is_some() {
+        WebFiles::default()
+    } else {
+        web_files(config, p)
+    };
     let text = files.text(text);
-    if text.trim().is_empty() && files.kept.is_empty() {
+    if text.trim().is_empty() && files.kept.is_empty() && recording.is_none() {
         return Item::Refused("a web submission with no text".into());
     }
     let Some(id) = p["client_id"].as_str().filter(|id| !id.is_empty()) else {
@@ -1750,13 +1772,20 @@ pub(crate) fn web(config: &Config, p: &Value) -> Item {
             Surface::Web,
             &text,
             address,
-            format!("web:{id}"),
+            if by_door {
+                daimon_engine_flag::identity(id)
+            } else {
+                format!("web:{id}")
+            },
         ),
         evidence,
         p,
     );
     if p["voice"] == true {
         incoming.kind = InputKind::VoiceTranscript;
+    }
+    if let Some(recording) = recording {
+        return Item::Media(Box::new(incoming), recording);
     }
     files.put(&mut incoming);
     Item::Original(Box::new(incoming))
@@ -1901,6 +1930,13 @@ fn returned(config: &Config, entry: EntryPoint, p: &Value, dedup: &str) -> Item 
         }
         if p["module"] == HEARD && entry == EntryPoint::Alert {
             return heard(config, p, text, dedup);
+        }
+        if p["module"] == "alerts"
+            && p["kind"] == daimon_engine_flag::notice::KIND
+            && entry == EntryPoint::Alert
+        {
+            let text = text.into();
+            return Item::Notice { dedup, text };
         }
         let module = match (p["module"].as_str(), entry) {
             (Some("alerts"), _) => "alerts",

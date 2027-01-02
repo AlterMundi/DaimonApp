@@ -148,7 +148,7 @@ fn only_what_was_looked_at_is_incompatible() {
 
     assert_eq!(
         answer(&Ok(())),
-        json!({"ok": true, "state": STATE, "heard": true, "error": null})
+        json!({"ok": true, "state": STATE, "heard": true, "door": true, "notice": true, "error": null})
     );
     let unseen = answer(&Err(cut));
     assert_eq!(

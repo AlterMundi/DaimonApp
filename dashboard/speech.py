@@ -12,6 +12,7 @@ import stat
 import sys
 
 from scripts import speech_render
+from scripts.speech_render import speech_part
 
 
 async def retain_io(method, *args, **kwargs):
@@ -28,42 +29,6 @@ class SpeechUnavailable(Exception):
     pass
 
 
-def speech_part(source, bound=None):
-    """Choose an exact canonical prefix; offsets remain Unicode character counts."""
-    # Question labels and their synthetic prefixes keep the existing reader contract.
-    if source.get('kind') == 'native_question':
-        return source
-    text = source['text']
-    bound = bound or (240 if source['offset'] == 0 else 640)
-    if len(text) <= bound:
-        return source
-    window = text[:bound]
-    boundaries = []
-    for m in re.finditer(r'[.!?](?:\s|$)|\n', window):
-        if m.group().startswith('.'):
-            line_begin = window.rfind('\n', 0, m.start()) + 1
-            at_line_start = line_begin > 0 or source.get('offset', 0) == 0 or source.get('line_start') is True
-            if at_line_start and re.fullmatch(r'[ \t]{0,3}\d{1,9}', window[line_begin:m.start()]):
-                continue
-        cut = m.end() - 1 if m.group().endswith('\n') else m.end()
-        if cut >= 60:
-            boundaries.append(cut)
-    end = boundaries[-1] if boundaries else window.rfind(' ')
-    if end < 60:
-        end = bound
-    # Keep ordinary links/code/emphasis together rather than feeding a TTS
-    # segment half a label or URL. This is a conservative boundary preference;
-    # Markdown interpretation itself belongs to the standard parser.
-    spans = r'!?\[[^\]\n]*\]\([^\n]*?\)|(`+)[^`]*\1|\*\*[^*]*\*\*|__[^_]*__'
-    for match in re.finditer(spans, text):
-        if match.start() < end < match.end():
-            end = match.start() if match.start() >= 60 else match.end()
-            break
-    if end >= len(text):
-        return source
-    return {**source, 'text':text[:end], 'next_offset':source['offset']+end}
-
-
 def speech_request(source, language="en-US"):
     text = source['text']
     if source.get('kind') in ('worker_result','worker_progress','matrix_result') and source.get('offset') == 0:
@@ -76,13 +41,7 @@ def speech_request(source, language="en-US"):
         introduction = 'Novedades desde' if language.split('-')[0] == 'es' else 'Update from'
         text = introduction + ' ' + label[:198] + '\n\n' + text
     scope = speech_render.sha(speech_render.canonical([source['entry_binding'],source['id'],source['offset']]))
-    request = {'scope':scope,'text':text}
-    if source.get('offset', 0) > 0 and source.get('line_start') is not True:
-        request['line_start'] = False
-        # Known to continue a paragraph: its line break is a space inside the sentence.
-        if source.get('line_start') is False and re.match(r'[ \t]*\r?\n', text):
-            request['text'] = ' ' + text.lstrip()
-    return request
+    return speech_render.part_request(scope, {**source, 'text': text})
 
 
 def canonical_word_alignment(source, payload, language, alignment):

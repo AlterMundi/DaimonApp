@@ -52,7 +52,8 @@ takes effect at once.
 | `stream.events` | `GET /api/gateway/v1/stream?after=SEQ` | the paired owner's [integrator stream](#integrator-stream) |
 | `event.text` | `GET /api/gateway/v1/stream/{seq}/text` | the whole text of one event of it |
 | `file.read` | `GET /api/gateway/v1/stream/{seq}/files/{sha256}` | the bytes of one file of an event |
-| `topic.list` | `GET /api/gateway/v1/topics` | the person's conversations and how each one is (`/api/interaction/sessions`) |
+| `topic.list` | `GET /api/gateway/v1/topics` | the person's conversations and how each one is (`/api/interaction/sessions`); with `?archived=true`, those that they put away, only from `daimon-reception` |
+| `topic.archive` | `POST /api/gateway/v1/topics/{topic}/archive` | takes a conversation out of that list, or brings it back: `{"archived": bool}`, only in `daimon-reception`; what the person says there later, or is told there, brings it back by itself |
 | `topic.commands` | `GET /api/gateway/v1/commands` | the commands that a conversation takes (`/api/interaction/commands`) |
 | `changes` | `GET /api/gateway/v1/changes` | notices, as SSE, that something changed (`/api/interaction/events`) |
 | `file.upload` | `POST /api/gateway/v1/files` | one file that an original will name (`/api/interaction/files`) |
@@ -72,6 +73,14 @@ device descriptor lists only what that permission allows.
 When the voice of `speech.read` cannot read, the refusal says whether another one can
 (`backup_available`, `backup_provider`). It is never used by itself: the client shows it,
 and asks again with it as `speech_provider`, from the same offset, when the person wants.
+
+With `daimon-reception` the recording itself is the original. It is answered as soon as its
+conversation has it in its journal, in the order in which it came, and that conversation
+writes it down as it does a voice message of Telegram: what comes later waits for it. If it
+cannot be written down the conversation gets the recording as a file, and the app shows that.
+With `sounds` (`folder`, `days`, `most` bytes) in its configuration the recording is
+then kept for that time, for who wants to choose one later: see
+`crates/daimon-reception/src/sounds.rs`.
 
 The names from `topic.list` to `request.decide` are for the native app. Each is
 another name of the route beside it: the same handler and the same permission.
@@ -207,8 +216,14 @@ no method for topic history, topic events or trace yet.
 original's receipt. One that the new core owns gives `id`, `binding`,
 `phase: "journaled"` and, when it can be read, `entry_binding`: the original is
 in the journal, and the same one sent again gets the same answer.
-`original.receipt` does not find it (503); its status and answers come in
-`stream.events`. A receipt has no `instructions` when they could not be read
+The web does not find it by `original.receipt` (503); its status and answers come
+in `stream.events`. `daimon-reception` does: `phase` is that of the new core,
+`turn` is `{id, state}` with `state` `running`, `not_started`, `completed`,
+`failed`, `interrupted` or `uncertain`, and there is no `local_turn`. It
+tells only what it gave itself. Of any other, also one that the Gateway gave, it
+says 409 `original_not_known`: neither that it arrived nor that there is none,
+and submitted again under that ID it is not taken and the answer is 503. One of
+another person is 409 `original_foreign`, and when it cannot be read now, 503. A receipt has no `instructions` when they could not be read
 after the original was written.
 
 `POST /api/interaction/inputs/{id}/voice-again` with `{binding, audio_sha256,

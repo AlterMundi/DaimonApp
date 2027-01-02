@@ -482,6 +482,7 @@
               "event.text",
               "file.read",
               "topic.list",
+              "topic.archive",
               "topic.commands",
               "changes",
               "file.upload",
@@ -829,7 +830,7 @@
       "type": "string"
     },
     "originalJournaled": {
-      "description": "An original in the journal of the new core. The same one sent again has the\nsame answer. `original.receipt` does not find it there yet: its answers and\nwhere it stands come in `stream.events`. It has more fields than these.",
+      "description": "An original in the journal of the new core. The same one sent again has the\nsame answer. Its answers and where it stands come in `stream.events`, and\n`daimon-reception` also says it in `original.receipt`. It has more fields\nthan these.",
       "properties": {
         "binding": {
           "$ref": "#/$defs/binding",
