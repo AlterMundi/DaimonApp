@@ -95,6 +95,22 @@ fn the_label_is_derived_from_the_registry_and_the_binding() {
     assert_eq!(derived.labels["g2"].being_ref, BEING);
     assert_eq!(crate::body::base_context(&c).labels, derived.labels);
 
+    // One that chose how it is called is shown so, also where others read who
+    // wrote, and the label that the registry gives is the one compared.
+    let mut called = registry(&json!({BEING: "kit", OTHER: "other"}));
+    called["display_names"] = json!({BEING: "Ñandú D'Or"});
+    put(&d.0.join("registry.json"), &called, 0o600);
+    let same = json!({"embodiment_label": {"being": "kit", "host": "itaca"}});
+    let shown = derive(&config(&d.0, &same));
+    assert_eq!(shown.said, Vec::<String>::new());
+    assert_eq!(shown.labels["h"].label, "Ñandú D'Or.h@itaca");
+    assert_eq!(shown.labels["h"].being_ref, BEING);
+    let names = names(&c);
+    assert_eq!((&*names[BEING], &*names[OTHER]), ("Ñandú D'Or", "Other"));
+    called["display_names"] = json!({});
+    put(&d.0.join("registry.json"), &called, 0o600);
+    assert_eq!(derive(&c), derived);
+
     // An owner's earlier parts that agree say nothing; that differ are said
     // and never serve.
     let same = config(
@@ -206,6 +222,42 @@ fn the_registry_is_validated_by_daimon_matrixs_rules() {
         validate(&registry(&json!({BEING: "kit", OTHER: "kit"}))),
         Err("labels_being_name_duplicated".into())
     );
+    let called = |names: Value| {
+        let mut r = registry(&json!({BEING: "kit", OTHER: "other"}));
+        r["display_names"] = names;
+        validate(&r)
+    };
+    for good in [
+        "L",
+        "C-137",
+        "Ana María",
+        "O'Hara",
+        "美咲",
+        "सीता",
+        "กิตติ",
+        &"ก".repeat(40),
+    ] {
+        assert_eq!(called(json!({BEING: good})), Ok(()), "{good}");
+    }
+    for bad in [
+        "",
+        " ",
+        "a\nb",
+        "L\n",
+        "L\u{1b}",
+        "a\u{2028}b",
+        &"k".repeat(41),
+    ] {
+        assert_eq!(called(json!({BEING: bad})), invalid, "{bad:?}");
+    }
+    let nobody = "dm:being:v1:CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC";
+    for bad in [json!([]), json!({BEING: 1}), json!({nobody: "L"})] {
+        assert_eq!(called(bad.clone()), invalid, "{bad}");
+    }
+    for taken in [json!({BEING: "Other"}), json!({BEING: "L", OTHER: "l"})] {
+        let twice = Err("labels_display_name_duplicated".into());
+        assert_eq!(called(taken.clone()), twice, "{taken}");
+    }
     let with = |overrides: Value| json!({"schema": "dm.labels.registry/v1", "beings": {BEING: "kit"}, "overrides": overrides});
     assert_eq!(
         validate(&with(json!({"embodiment:e1": {"harness": "other-kind"}}))),

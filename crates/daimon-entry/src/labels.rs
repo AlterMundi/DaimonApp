@@ -12,6 +12,10 @@
 //! holds any, no label is derived rather than one that may differ from the
 //! owner's. `embodiment_label`, an owner's earlier parts of the label, is no
 //! source: only checked against what is derived.
+//!
+//! A being that chose how it is called (`display_names`, daimon-matrix
+//! `docs/runbooks/renaming-a-being.md`) is shown by that name, in its label too.
+//! What it writes in its memory is signed with the registry's name as ever.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -33,6 +37,7 @@ pub(crate) struct Derived {
 /// Each harness's label, from the registry and its DMK binding.
 pub(crate) fn derive(config: &Config) -> Derived {
     let mut d = Derived::default();
+    let mut shown = BTreeMap::new();
     let adapters = config.harness_adapters().unwrap_or_default();
     match &config.labels_registry {
         None => d
@@ -43,7 +48,8 @@ pub(crate) fn derive(config: &Config) -> Derived {
                 "the labels registry {} gives no label: {e}",
                 file.display()
             )),
-            Ok(beings) => {
+            Ok((beings, chosen)) => {
+                shown = chosen;
                 for (harness, adapter) in &adapters {
                     match label(&beings, harness, adapter.mcp_servers.as_deref()) {
                         Ok(label) => {
@@ -71,25 +77,35 @@ pub(crate) fn derive(config: &Config) -> Derived {
             }
         }
     }
+    for of in d.labels.values_mut() {
+        if let (Some(name), Some((_, body))) = (shown.get(&of.being_ref), of.label.split_once('.'))
+        {
+            of.label = format!("{name}.{body}");
+        }
+    }
     d
 }
 
 /// The owner's names of beings, by their refs, as they are shown. One that the
 /// registry does not name has none.
 pub(crate) fn names(config: &Config) -> BTreeMap<String, String> {
-    let beings = config.labels_registry.as_deref().map(registry);
-    let beings = beings.and_then(Result::ok).unwrap_or_default();
+    let read = config.labels_registry.as_deref().map(registry);
+    let (beings, chosen) = read.and_then(Result::ok).unwrap_or_default();
     let shown = |name: &str| {
         let mut rest = name.chars();
         let first = rest.next().map(|c| c.to_uppercase().to_string());
         first.unwrap_or_default() + rest.as_str()
     };
     let shown = beings.into_iter().map(|(r, name)| (r, shown(&name)));
-    shown.collect()
+    shown.chain(chosen).collect()
 }
 
-/// The registry's beings, after daimon-matrix's rules.
-fn registry(file: &Path) -> Result<BTreeMap<String, String>, String> {
+/// Names by being ref.
+type Names = BTreeMap<String, String>;
+
+/// The registry's beings, and how the ones that chose a name are called, after
+/// daimon-matrix's rules.
+fn registry(file: &Path) -> Result<(Names, Names), String> {
     let text = crate::identity::owned_file(file)?;
     let value: Value =
         serde_json::from_str(&text).map_err(|_| "labels_registry_invalid".to_string())?;
@@ -103,22 +119,26 @@ fn registry(file: &Path) -> Result<BTreeMap<String, String>, String> {
                 .into(),
         );
     }
-    Ok(value["beings"]
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter_map(|(r, n)| Some((r.clone(), n.as_str()?.to_string())))
-        .collect())
+    let names = |of: &str| {
+        let rows = value.get(of).and_then(Value::as_object).into_iter();
+        let rows = rows.flatten();
+        rows.filter_map(|(r, n)| Some((r.clone(), n.as_str()?.to_string())))
+            .collect()
+    };
+    Ok((names("beings"), names("display_names")))
 }
 
-/// daimon-matrix `labels.validate_registry`, rule for rule: exactly the keys
-/// schema, beings and overrides; valid being refs and names, no shared name;
+/// daimon-matrix `labels.validate_registry`, rule for rule but for what a chosen
+/// name may be (`chosen`): exactly the keys
+/// schema, beings and overrides, and `display_names` where a being chose one;
+/// valid being refs and names, no shared name;
 /// overrides keyed by embodiment ID with only discriminator, harness and
 /// host.
 pub(crate) fn validate(value: &Value) -> Result<(), String> {
     let invalid = || "labels_registry_invalid".to_string();
     let top = value.as_object().ok_or_else(invalid)?;
     let mut keys: Vec<&str> = top.keys().map(String::as_str).collect();
+    keys.retain(|k| *k != "display_names");
     keys.sort_unstable();
     if keys != ["beings", "overrides", "schema"] || top["schema"] != SCHEMA {
         return Err(invalid());
@@ -154,6 +174,30 @@ pub(crate) fn validate(value: &Value) -> Result<(), String> {
             if !ok {
                 return Err(invalid());
             }
+        }
+    }
+    top.get("display_names")
+        .map_or(Ok(()), |v| chosen(v, beings))
+}
+
+/// How the beings that chose a name are called. What a name may be is
+/// daimon-matrix's to say, and its rules follow the scripts of the world: here it
+/// is one short line, of a being of this registry, and nobody is called as
+/// another one is. So nothing that daimon-matrix takes is refused.
+fn chosen(value: &Value, beings: &serde_json::Map<String, Value>) -> Result<(), String> {
+    let invalid = || "labels_registry_invalid".to_string();
+    let rows = value.as_object().ok_or_else(invalid)?;
+    for (being, name) in rows {
+        if !beings.contains_key(being) || !name.as_str().is_some_and(display_name) {
+            return Err(invalid());
+        }
+    }
+    let folded = |v: &Value| v.as_str().map(str::to_lowercase);
+    for (being, name) in rows {
+        let name = folded(name);
+        let others = beings.iter().chain(rows).filter(|(r, _)| *r != being);
+        if others.into_iter().any(|(_, other)| folded(other) == name) {
+            return Err("labels_display_name_duplicated".into());
         }
     }
     Ok(())
@@ -238,6 +282,11 @@ fn word(s: &str, max: usize) -> bool {
 
 fn being_name(s: &str) -> bool {
     word(s, 30)
+}
+
+fn display_name(s: &str) -> bool {
+    let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    !s.trim().is_empty() && s.chars().count() <= 40 && !s.contains(breaks)
 }
 
 fn label_part(s: &str) -> bool {
