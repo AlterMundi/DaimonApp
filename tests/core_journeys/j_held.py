@@ -40,7 +40,9 @@ def held(alpha, seconds, *when):
 
 
 def quiet(node):
-    wait(f'{node.name} at rest', lambda: all(t['result'] for t in node.observe()['turns']) and node.observe()['turns'])
+    # A turn cut by a restart before its harness had the message is withdrawn, with no result: another one gives it.
+    wait(f'{node.name} at rest', lambda: [t for t in node.observe()['turns'] if t['result']]
+         and all(t['result'] or t['state'] == 'withdrawn' for t in node.observe()['turns']))
 
 
 def turns(node):
