@@ -40,6 +40,8 @@ pub(crate) struct Here {
     conversation: String,
     /// None: it is here, and its words are not kept any more.
     text: Option<String>,
+    /// What they said aloud in it, once its conversation has it.
+    said: Option<String>,
     phase: String,
     turn: Option<(String, &'static str)>,
 }
@@ -93,6 +95,7 @@ pub(crate) fn stands(
         topic: of.and_then(|c| c.topic.clone()),
         conversation: given.conversation,
         text: text.map(str::to_owned),
+        said: None,
         phase: JOURNALED.into(),
         turn: None,
     })))
@@ -121,6 +124,7 @@ fn here(
         topic: of.topic.clone(),
         conversation: of.id.clone(),
         text: words::of_original(original, None),
+        said: Some(words::said(original).trim().to_owned()),
         phase: phase.unwrap_or_default(),
         turn,
     })))
@@ -141,11 +145,10 @@ fn state(turn: &Turn) -> &'static str {
 }
 
 impl Here {
-    /// The words of a recording: None while it is not known, and none of them once its
-    /// conversation has it without.
+    /// The words of its recording, and not what was written beside it: None while they are
+    /// not known, and none of them once its conversation has it without.
     pub(crate) fn words(&self) -> Option<&str> {
-        let said = self.text.as_deref().unwrap_or_default().trim();
-        (!said.is_empty() || self.phase != JOURNALED).then_some(said)
+        self.said.as_deref()
     }
 
     /// As the contract says it. Its turn is of the new core, whose name is no

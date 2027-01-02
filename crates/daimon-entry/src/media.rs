@@ -35,7 +35,9 @@ use daimon_core::host::HostHandle;
 use daimon_core::ids::ConversationId;
 use daimon_core::model::{Attachment, InputKind};
 use daimon_engine_flag::JournalEntry;
-use daimon_stream::words::{KEPT_FOR_IT, KEPT_OF_APP, NOT_GIVEN, OPEN_IT, kept_as};
+use daimon_stream::words::{
+    KEPT_FOR_IT, KEPT_OF_APP, NOT_GIVEN, OPEN_IT, SAID, kept_as, with_said,
+};
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -69,6 +71,9 @@ command=$!
 { read -r _ <&3; kill -9 0; } >/dev/null &
 exec 3<&- >/dev/null
 wait $command"#;
+/// Where the door says which file of a message is a recording, in what it says of
+/// the client.
+const SPOKEN: &str = "spoken";
 /// How much of a transcript the person is shown.
 const SHOWN: usize = 1_800;
 /// How long a download may be silent: a local Bot API answers `getFile`
@@ -125,6 +130,8 @@ pub(crate) struct Brought {
     /// The digest under which the door of the apps left it beside the journal.
     /// None: it is at Telegram.
     left: Option<String>,
+    /// It came with what they wrote, or with files: those go in its message too.
+    beside: bool,
 }
 
 /// What the person said in an app: the recording that its item names.
@@ -139,6 +146,23 @@ pub(crate) fn recorded(file: &Value) -> Option<Brought> {
         bytes: 0,
         seconds: 0,
         left: Some(of("sha256")?),
+        beside: false,
+    })
+}
+
+/// The same, where it is one of the files of a message: the client says which one
+/// its microphone made. An earlier release does not look at it, and gives it as a file.
+pub(crate) fn recorded_beside(p: &Value) -> Option<Brought> {
+    let its = p["client"][SPOKEN].as_str()?;
+    let sound = |f: &&Value| {
+        f["media_type"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("audio/"))
+    };
+    let file = (p["files"].as_array()?.iter()).find(|f| f["sha256"] == its && sound(f))?;
+    Some(Brought {
+        beside: true,
+        ..recorded(file)?
     })
 }
 
@@ -193,10 +217,26 @@ pub(crate) fn brought(m: &Value) -> Option<Brought> {
         bytes: size(file),
         seconds: file["duration"].as_u64().unwrap_or(0),
         left: None,
+        beside: false,
     })
 }
 
 impl Brought {
+    /// The digest of a recording that came with more, which is read apart.
+    pub(crate) fn beside(&self) -> Option<&str> {
+        self.left.as_deref().filter(|_| self.beside)
+    }
+
+    /// What the person is told of one that has no words, and why.
+    fn unsaid(why: &str, after: [&str; 2]) -> String {
+        format!(
+            "[No se pudo transcribir la grabación: {}.{}]\n[The recording was not written down: {why}.{}]",
+            spanish(why),
+            after[0],
+            after[1],
+        )
+    }
+
     /// The name of its copy in `incoming/`: the beginning of its digest, so
     /// that the same file has the same name after any restart and two files
     /// never one, and its own name with only plain characters, and an ending
@@ -407,11 +447,17 @@ fn transcript(said: &str) -> String {
     if told.len() < said.len() {
         told.push_str(" [...]");
     }
-    format!("Transcripción automática · Automatic voice transcript:\n{told}")
+    format!("{SAID}{told}")
 }
 
+/// What is said after it where the conversation has the sound.
+const AS_SOUND: [&str; 2] = [
+    " Se la pasé a la conversación como audio.",
+    " The conversation has it as a sound.",
+];
+
 /// The message as the conversation gets it, when anything is left of it, and
-/// what the person is told.
+/// what the person is told. What it has already stays with it.
 pub(crate) fn finish(
     mut message: Incoming,
     brought: &Brought,
@@ -422,18 +468,21 @@ pub(crate) fn finish(
     match got {
         Got::File(file) => {
             message.kind = InputKind::File;
-            message.attachments = vec![file];
-            (Some(message), None)
+            message.attachments.push(file);
+            let told = (brought.beside).then(|| Brought::unsaid(NOT_TWICE, AS_SOUND));
+            (Some(message), told)
         }
         Got::Speech(said, file) => {
             let told = transcript(&said);
             message.kind = InputKind::VoiceTranscript;
-            message.text = if caption {
+            message.text = if brought.beside {
+                with_said(&message.text, &said)
+            } else if caption {
                 format!("{}\n{said}", message.text)
             } else {
                 said
             };
-            message.attachments = file.into_iter().collect();
+            message.attachments.extend(file);
             // The app shows the words where the person said them.
             (Some(message), brought.left.is_none().then_some(told))
         }
@@ -476,13 +525,9 @@ pub(crate) fn finish(
             let _ = write!(told, "📎 {} · {} → {shown}", file.name, size(file.bytes));
             if brought.left.is_some() {
                 // They saw no words of it: why, and that it is not lost.
-                told = format!(
-                    "[No se pudo transcribir la grabación: {}. Se la pasé a la conversación como audio.]\n\
-                     [The recording was not written down: {why}. The conversation has it as a sound.]",
-                    spanish(&why)
-                );
+                told = Brought::unsaid(&why, AS_SOUND);
             }
-            message.attachments = vec![file];
+            message.attachments.push(file);
             (Some(message), Some(told))
         }
         Got::Unkept { said, why } => {
@@ -501,6 +546,10 @@ pub(crate) fn finish(
             message.text = text.join("\n");
             message.kind = InputKind::VoiceTranscript;
             (Some(message), Some(told))
+        }
+        // It is among the files of its message, as any other.
+        Got::Nothing(why) if brought.beside => {
+            (Some(message), Some(Brought::unsaid(&why, ["", ""])))
         }
         Got::Nothing(why) if caption => {
             message.text = format!(

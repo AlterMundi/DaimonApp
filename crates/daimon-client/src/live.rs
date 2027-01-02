@@ -109,8 +109,8 @@ pub struct DictationEnded {
     pub how: How,
     /// How long ago, in milliseconds.
     pub closed_ago_ms: u64,
-    /// The message that it went as, where it went alone: the door finds its words
-    /// there. Without it there are none to compare.
+    /// The message that it went as, if it went: the door finds there what was
+    /// said, and nothing of what was written with it. Without it there are no words to compare.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original: Option<OriginalId>,
 }

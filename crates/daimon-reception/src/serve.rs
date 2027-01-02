@@ -746,6 +746,12 @@ async fn given(
             give::hold(&store, &of.audio)?;
         }
         give::give(&message)?;
+        let recorded = match (recorded, &config.sounds) {
+            (None, Some(_)) => {
+                give::said_beside(&store, &said).map(|(mime, audio)| Recorded { mime, audio })
+            }
+            (recorded, _) => recorded,
+        };
         // It is there already: the app is not told that it is not for this.
         if let (Some(sounds), Some(of)) = (&config.sounds, recorded) {
             let source = json!({"id": said.id, "conversation": message.to()});

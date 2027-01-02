@@ -411,6 +411,7 @@ async fn an_app_of_today_writes_and_is_told_what_came_of_it() {
         name: "a b.txt".into(),
         mime: "text/plain".into(),
         size: 3,
+        spoken: false,
     };
     client.upload(&file, bytes).await.unwrap();
     let binding = client.originals().await.unwrap().binding;
@@ -557,6 +558,7 @@ async fn a_door_that_only_reads_takes_nothing() {
         name: "a".into(),
         mime: "text/plain".into(),
         size: 0,
+        spoken: false,
     };
     assert!(client.upload(&file, Vec::new()).await.is_err());
 }

@@ -264,7 +264,7 @@ pub(crate) fn run(
                     whole = false;
                     break;
                 };
-                let (message, told) = media::finish(*message, &brought, got);
+                let (message, told) = finished(config, &e.payload, *message, &brought, got);
                 what = Item::Read(Box::new(message), told);
             }
             // The adapter checks a choice apart: a Stop behind it goes on.
@@ -1647,10 +1647,12 @@ const MAX_WEB_FILE: u64 = 20 * 1024 * 1024;
 /// Gateway beside the flag store, kept here under their digest, as a
 /// Telegram file is. The text says which point the person marked on a
 /// picture, and which file could not be taken: never silently dropped.
-fn web_files(config: &Config, p: &Value) -> WebFiles {
+/// One of them may be read apart (`but`, its digest).
+fn web_files(config: &Config, p: &Value, but: Option<&str>) -> WebFiles {
     let mut kept = Vec::new();
     let (mut marked, mut said) = (Vec::new(), Vec::new());
-    for f in p["files"].as_array().into_iter().flatten() {
+    let all = p["files"].as_array().into_iter().flatten();
+    for f in all.filter(|f| but.is_none_or(|but| f["sha256"] != but)) {
         let name = f["name"].as_str().unwrap_or("file").to_owned();
         let at = |field: &str| f["point"][field].as_u64();
         if let (Some(x), Some(y), Some(width), Some(height)) =
@@ -1728,6 +1730,24 @@ impl WebFiles {
     }
 }
 
+/// A message whose file was read. What came beside a recording of an app is in the
+/// same message: the other files, and the recording itself where nothing was made of it.
+pub(crate) fn finished(
+    config: &Config,
+    p: &Value,
+    mut message: Incoming,
+    brought: &Brought,
+    got: media::Got,
+) -> (Option<Incoming>, Option<String>) {
+    if let Some(its) = brought.beside() {
+        let apart = (!matches!(got, media::Got::Nothing(_))).then_some(its);
+        let files = web_files(config, p, apart);
+        message.text = files.text(&message.text);
+        files.put(&mut message);
+    }
+    media::finish(message, brought, got)
+}
+
 /// A DaimonApp submission, text or voice transcript, with its files,
 /// answered in the app.
 pub(crate) fn web(config: &Config, p: &Value) -> Item {
@@ -1746,13 +1766,18 @@ pub(crate) fn web(config: &Config, p: &Value) -> Item {
         }
     }
     // A recording is written down as one of Telegram is.
-    let recording = (p["recording"] == true)
-        .then(|| media::recorded(&p["files"][0]))
-        .flatten();
+    let recording = if p["recording"] == true {
+        media::recorded(&p["files"][0])
+    } else if by_door {
+        media::recorded_beside(p)
+    } else {
+        None
+    };
+    // What came with it is read once it is ([`finished`]), not at each look.
     let files = if recording.is_some() {
         WebFiles::default()
     } else {
-        web_files(config, p)
+        web_files(config, p, None)
     };
     let text = files.text(text);
     if text.trim().is_empty() && files.kept.is_empty() && recording.is_none() {
@@ -1996,7 +2021,7 @@ fn returned(config: &Config, entry: EntryPoint, p: &Value, dedup: &str) -> Item 
                     return item;
                 }
                 let (author, evidence) = app_author(config, p);
-                let files = web_files(config, p);
+                let files = web_files(config, p, None);
                 let text = files.text(text);
                 let mut incoming = evidenced(
                     incoming(config, author, Surface::Web, &text, address, dedup),

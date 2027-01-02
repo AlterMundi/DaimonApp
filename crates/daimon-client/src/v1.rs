@@ -8,6 +8,15 @@ use serde_json::{Map, Value};
 
 /// The identity of the API in its own answers.
 pub const API: &str = "daimon.gateway-client/v1";
+/// What this client understands of it. It goes up with a change that a client of
+/// before would not understand, or would take for something else.
+pub const UNDERSTANDS: u32 = 1;
+/// The header where each request says it: a program that serves it may refuse an
+/// older one.
+pub const UNDERSTANDS_HEADER: &str = "x-client-understands";
+/// The code of the 409 that answers a receipt of an original that the home does not
+/// know of. No other answer says that one did not arrive.
+pub const NOT_KNOWN: &str = "original_not_known";
 /// The most events one page of the stream has.
 pub const STREAM_PAGE: usize = 256;
 /// The most instructions one read of `stream.events` may name.
@@ -570,6 +579,12 @@ pub struct OriginalFile {
     pub mime: String,
     /// Its bytes: at most 20 MiB, and 40 MiB all those of an original.
     pub size: u64,
+    /// Whether it is a recording of what the person said for this message: it is written
+    /// down beside their words. Of one file at most. `daimon-reception` takes it; one
+    /// that does not know it gives the sound as a file. Not for `dashboard`, which takes
+    /// no field that it does not know.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spoken: bool,
 }
 
 /// What is said of a recording that is an original.
