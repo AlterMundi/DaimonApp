@@ -2,7 +2,8 @@
 
 With `--state` it says how the one that runs is, by what it wrote at its last look. With `--settle DELIVERY OUTCOME`
 somebody who looked says what came of a notice of `deliveries_unknown`: `failed`, nobody was told, or `uncertain`, it
-cannot be known. The one that runs gives it to the service, and it is not told again.
+cannot be known. That is left for the one that runs, which alone ends a notice, at its next look. Asked again, it says
+where it stands: `decided`, `settled`, `told` if it was being told already, or `not_unknown`.
 """
 import argparse
 import fcntl
@@ -75,9 +76,9 @@ def main():
         if not (on(config, 'alerts') or watches and on(config, 'traffic')):
             raise ValueError('not enabled')
         if args.settle:
-            settled = settle(config, *args.settle)
-            print(json.dumps({'state': 'settled' if settled else 'not_unknown'}))
-            return 0 if settled else 1
+            stands = settle(config, *args.settle)
+            print(json.dumps({'state': stands}))
+            return 0 if stands in ('decided', 'settled') else 1
         if watches:
             return watch(config)
         receiving = receiving_of(Client(config['alerts']), config, Being(config))

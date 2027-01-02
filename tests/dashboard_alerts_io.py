@@ -62,7 +62,7 @@ class NoticeSender:
     held, outage = (), None
     def settled(self, latest, goes_on): return []
     def forget(self, db, name): pass
-    def send(self, name, projection, latest, card=None):
+    def send(self, name, request, projection, latest, card=None):
         self.calls.append(projection)
         return dict(self.outcome)
 
@@ -697,7 +697,7 @@ print(json.dumps(dict(state=one['state'] if one else 'none')))
         self.resolve(work_preserved=False)
         receiver.tick()
         self.assertEqual(receiver.snapshot()['deliveries_unknown'], [])
-        self.assertFalse(settle(self.config, name, 'failed'), 'it is not known yet that no look settles it')
+        self.assertEqual(settle(self.config, name, 'failed'), 'not_unknown', 'it is not known yet that no look settles it')
         self.older(receiver, 3600)
         for _ in range(2):
             receiver = self.make_receiver()
@@ -707,12 +707,132 @@ print(json.dumps(dict(state=one['state'] if one else 'none')))
             self.assertEqual((said['incident_id'], said['problem_code'], said['work_preserved']), (name, 'notification_unavailable', False))
         with self.assertRaises(ValueError):
             settle(self.config, name, 'delivered')
-        self.assertTrue(settle(self.config, name, 'failed'))
+        self.assertEqual([settle(self.config, name, 'failed') for _ in range(2)], ['decided'] * 2)
+        self.assertEqual(self.attempt(receiver, name)['receipt'], None, 'the command ends none')
         receiver.tick()
         receiver.tick()
+        self.assertEqual((settle(self.config, name, 'failed'), settle(self.config, name, 'uncertain')), ('settled', 'not_unknown'))
         self.assertEqual((receiver.snapshot()['deliveries_unknown'], json.loads(receiver.daimon_report_path.read_text())['incidents']), ([], []))
         ended = next(d for d in self.incident()['deliveries'] if d['delivery_id'] == name)
         self.assertEqual((ended['state'], self.asked('notice')), ('failed', []))
+
+    def attempt(self, receiver, name):
+        with receiver.database() as db:
+            return dict(db.execute('SELECT * FROM attempts WHERE delivery_id=?', (name,)).fetchone())
+
+    def test_of_who_settles_one_and_who_tells_it_the_first_alone_ends_it(self):
+        for where in ('before', 'answer'):
+            for first in ('settles', 'tells'):
+                with self.subTest(where=where, first=first):
+                    self.tearDown()
+                    self.setUp()
+                    receiver = self.core()
+                    self.cut(receiver, where)
+                    receiver = self.make_receiver()
+                    self.older(receiver, 3600)
+                    name = self.incident()['deliveries'][0]['delivery_id']
+                    send, stands = receiver.sender.send, []
+                    def sends(*args, **fields):
+                        # The other one comes in at the last step before it is offered, or right after it.
+                        if first == 'settles':
+                            stands.append(settle(self.config, name, 'failed'))
+                        ended = send(*args, **fields)
+                        if first == 'tells':
+                            stands.append(settle(self.config, name, 'failed'))
+                        return ended
+                    with patch.object(receiver.sender, 'send', side_effect=sends):
+                        receiver.tick()
+                    self.assertEqual(stands, ['decided' if first == 'settles' else 'told'])
+                    self.stands('delivered') if first == 'tells' else None
+                    for _ in range(2):
+                        receiver = self.make_receiver()
+                        receiver.tick()
+                    self.assertEqual(len(self.asked('notice')), 0 if first == 'settles' else 1)
+                    self.assertEqual(self.incident()['deliveries'][0]['state'], 'failed' if first == 'settles' else 'delivered')
+                    self.assertEqual((self.given(receiver), receiver.snapshot()['deliveries_unknown']), ([], []))
+
+    def test_one_that_is_withheld_after_it_was_settled_ends_as_it_was_settled(self):
+        self.resolve()
+        receiver = self.core()
+        self.cut(receiver, 'answer')
+        receiver = self.make_receiver()
+        self.older(receiver, 3600)
+        [name], ended, stands = [d['delivery_id'] for d in self.incident()['deliveries'] if d['state'] == 'uncertain'], receiver.ended, []
+        def ends(delivery_id, outcome):
+            stands.append(settle(self.config, name, 'uncertain')) if delivery_id == name else None
+            return ended(delivery_id, outcome)
+        with patch.object(receiver, 'ended', side_effect=ends):
+            receiver.tick()
+        self.assertEqual(stands, ['decided'])
+        receiver.tick()
+        self.assertEqual((json.loads(self.attempt(receiver, name)['receipt'])['outcome'], self.asked('notice')), ('uncertain', []))
+
+    def test_one_settled_that_waits_at_the_service_ends_there_and_is_never_told(self):
+        for answers in (True, False):
+            with self.subTest(answers=answers):
+                self.tearDown()
+                self.setUp()
+                receiver = self.core()
+                self.cut(receiver, 'before')
+                receiver = self.make_receiver()
+                with receiver.database() as db:
+                    db.execute("UPDATE attempts SET state='claim_unconfirmed'")  # Of a release that wrote it so.
+                self.older(receiver, 3600)
+                name = self.incident()['deliveries'][0]['delivery_id']
+                self.assertEqual(self.incident()['deliveries'][0]['state'], 'pending')
+                self.assertEqual(settle(self.config, name, 'failed'), 'decided')
+                call = self.client.call
+                if not answers:  # The service does not take it for now, and it is kept for as long as that lasts.
+                    def no(method, route, *rest):
+                        if name in route:
+                            raise AlertsUnavailable('claim_conflict')
+                        return call(method, route, *rest)
+                    self.client.call = no
+                receiver.tick()
+                self.client.call = call
+                self.assertEqual(self.attempt(receiver, name)['state'], 'receipted' if answers else 'refused')
+                self.assertEqual(self.incident()['deliveries'][0]['state'], 'failed' if answers else 'pending')
+                # A month later, with others that came since and after starting again.
+                self.older(receiver, 31 * 86400)
+                self.publish({**self.projection, 'incident_id': 'another'})
+                for _ in range(2):
+                    receiver = self.make_receiver()
+                    receiver.tick()
+                self.assertNotIn(name, [row[1] for row in self.asked('notice')])
+                self.assertEqual(len(self.asked('notice')), 1)
+
+    def test_one_that_ended_at_the_service_is_closed_here_and_one_of_another_is_kept(self):
+        for outcome, state in (('failed', 'closed'), (None, 'not_dispatched')):
+            with self.subTest(outcome=outcome):
+                self.tearDown()
+                self.setUp()
+                receiver = self.core()
+                self.cut(receiver, 'before')
+                name = self.incident()['deliveries'][0]['delivery_id']
+                self.client.call('POST', f'/v1/deliveries/{name}/claim', 'Claim', {'request_id': 'another'})
+                if outcome:
+                    self.client.call('PUT', f'/v1/deliveries/{name}/receipt', 'Delivery', {'request_id': 'another', 'outcome': outcome})
+                receiver = self.make_receiver()
+                receiver.tick()
+                self.assertEqual((self.attempt(receiver, name)['state'], self.asked('notice')), (state, []))
+
+    def test_one_that_the_service_does_not_have_is_asked_once(self):
+        receiver = self.core()
+        self.cut(receiver, 'answer')
+        receiver = self.make_receiver()
+        name, call, asked = self.incident()['deliveries'][0]['delivery_id'], self.client.call, []
+        def none(method, route, *rest):
+            if name in route:
+                asked.append(route)
+                raise AlertsUnavailable('not_found')
+            said = call(method, route, *rest)
+            return {**said, 'items': []} if route.startswith('/v1/deliveries?') else said
+        self.client.call = none
+        for _ in range(3):
+            receiver.tick()
+        self.older(receiver, 3600)
+        receiver.tick()
+        self.assertEqual((len(asked), receiver.snapshot()['deliveries_unknown'], self.asked('notice')), (1, [name], []))
 
     def test_one_that_is_there_is_not_offered_again_and_changes_only_if_what_it_says_is_not_so(self):
         receiver = self.core()

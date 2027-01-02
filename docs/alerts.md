@@ -69,12 +69,20 @@ In each home, in this order, by its release:
    earlier one takes an old file for what is so now. The old path may say meanwhile that it is not
    available.
 3. In one change, the web that has no receiver goes in and this unit starts, with the same
-   journal and the same credentials. The other way back is the same change: this unit stops
-   first. Never two at a time; if they were, the journal still lets each notice go once. Where the
+   journal and the same credentials, and the receiver of the web is retired there: no program that
+   has one is left that could be started in that home. Never two at a time. Where the
    meter of the bot names who sends (`[sources]` in docs/bot-traffic.md), it names this unit.
 4. The door is given `person_file`, and the heartbeat `daimon_file`, once this unit wrote them.
 5. `python3 -I RELEASE/alerts --config FILE --state` says `available`, and one real notice was
    seen delivered or withheld. Only then is the web turned off there.
+
+**There is no way back to the web.** The state of a notice is in the journal, and only the unit that
+runs ends one. The receiver of the web cannot read what this one wrote there: it would tell again what
+was told, or tell what somebody had settled. So once a home has changed it goes forward, or to an
+earlier release of this same service, and the page of the web without a receiver. While that is
+repaired the notices wait, and the bot says so.
+For that reason Ítaca changes first, and no other home does until a real alert was told there in the
+conversation.
 
 ## Who tells the person, and who says that alerts do not arrive
 
@@ -355,13 +363,19 @@ was claimed with another request is of another. What nobody can prove (`claim_un
 release before this one, or a service that does not have it) is never told again by itself. After
 ten minutes it is in `deliveries_unknown` of `view.json` and in what the daimon is reported, also
 once its incident ended, until somebody who looked says what came of it: `--settle DELIVERY failed`
-(nobody was told) or `uncertain` (it cannot be known). A receipt that the service refuses for
-good (`REFUSED` in `alerts/receiver.py`) stays in the journal and holds nothing else.
+(nobody was told) or `uncertain` (it cannot be known).
+**A notice has one state, in this journal, and only the service that runs ends one, in one step.**
+`--settle` leaves what was decided (`decided`) and the service applies it at its next look; or it answers
+`told`, where it was being told already, and nothing changes. `given` is written only while the attempt is
+still the same, without an end and without a decision. What is settled and still waits at the service is
+claimed with the request of this attempt and ended there, and nobody is told.
+A receipt that the service refuses for good (`REFUSED` in `alerts/receiver.py`) stays in the journal and
+holds nothing else.
 Uncertain/failed local outcomes remain visible even after the service is readable
-again. Terminal service-confirmed journal entries may expire after 30 days;
+again. Only what ended at the service too (`receipted`, `closed`) is erased, after 30 days;
 unconfirmed entries are retained and a 10,000-entry admission cap fails visibly.
 
-Keep the journal on software rollback. Before changing software, back up the
+Keep the journal where another release of this service is installed, also an earlier one. Before changing software, back up the
 delivery SQLite file with its online backup API and verify integrity.
 
 ## Sessions and acknowledgment

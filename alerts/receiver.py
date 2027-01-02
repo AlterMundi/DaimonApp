@@ -12,7 +12,7 @@ when it holds: one that is old, or cannot be read, says that it is not known.
 - `view.json`: the whole look with its deliveries, for who repairs.
 Each says whose it is (`receiving`): one of another scope, person or credential is of nobody here.
 """
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import hashlib
 import json
 import os
@@ -142,35 +142,38 @@ def told_by(row):
 REFUSED = frozenset({'not_found', 'invalid_request', 'provenance_conflict', 'claim_conflict', 'receipt_conflict', 'receipt_binding_mismatch'})
 
 
-def settle(config, delivery_id, outcome):
-    """What somebody who looked says of a notice that no look settles. Whether it was one of them."""
-    if outcome not in ('failed', 'uncertain'):
-        raise ValueError('Invalid outcome')
-    path = Path(config['state_dir']) / 'alerts' / 'delivery.sqlite3'
-    db = sqlite3.connect(f'file:{path}?mode=rw', uri=True, timeout=10)
-    try:
-        with db:
-            db.execute('BEGIN IMMEDIATE')
-            given = db.execute("SELECT 1 FROM sqlite_master WHERE name='given'").fetchone()
-            row = db.execute(f'SELECT request_id FROM attempts WHERE delivery_id=? AND updated<=? AND {UNSETTLED}'
-                             + (' AND delivery_id NOT IN (SELECT delivery_id FROM given)' if given else ''),
-                             (identifier(delivery_id), int(time.time()) - SETTLES)).fetchone()
-            if row is None:
-                return False
-            db.execute('UPDATE attempts SET state=?,receipt=?,updated=? WHERE delivery_id=?',
-                       (outcome, json.dumps({'request_id': row[0], 'outcome': outcome}), int(time.time()), delivery_id))
-            return True
-    finally:
-        db.close()
-
-
 # An attempt of which nothing was offered to anybody: who offers one writes it first in `given`. One of a release before
 # this is `claim_unconfirmed`, and may have been told.
 CLAIMING = 'claiming'
-# Of those that are not settled: without a receipt, and not waiting for who tells them.
-UNSETTLED = "receipt IS NULL AND state IN ('claiming','claim_unconfirmed')"
+# What somebody who looked says of a notice. It ends none: the one that runs does, in its turn.
+DECIDED = 'CREATE TABLE IF NOT EXISTS decided(delivery_id TEXT PRIMARY KEY, outcome TEXT NOT NULL)'
+# Of those that are not settled: without a receipt or a decision, and not waiting for who tells them.
+UNSETTLED = f"receipt IS NULL AND state IN ('{CLAIMING}','claim_unconfirmed')"
+UNDECIDED = 'delivery_id NOT IN (SELECT delivery_id FROM decided)'
 # For how long one of them is the work of the next looks, and not yet something to be looked at by somebody.
 SETTLES = 600
+# Those that ended at the service: it offers them never again, and after 30 days they are taken from here. No other is.
+ENDED, KEPT = "state IN ('receipted','closed')", 30 * 86400
+
+
+def settle(config, delivery_id, outcome):
+    """Leaves what somebody who looked says of a notice that no look settles, for the one that runs. Where it stands:
+    `decided`, it will be applied; `settled`, it was; `told`, it was being told already; `not_unknown`, it is none of them."""
+    if outcome not in ('failed', 'uncertain'):
+        raise ValueError('Invalid outcome')
+    name, path = identifier(delivery_id), Path(config['state_dir']) / 'alerts' / 'delivery.sqlite3'
+    with closing(sqlite3.connect(f'file:{path}?mode=rw', uri=True, timeout=10)) as db, db:
+        db.execute('BEGIN IMMEDIATE')
+        db.execute(DECIDED)
+        tables = {row[0] for row in db.execute('SELECT name FROM sqlite_master')}
+        if 'given' in tables and db.execute('SELECT 1 FROM given WHERE delivery_id=?', (name,)).fetchone():
+            return 'told'
+        if db.execute(f'SELECT 1 FROM attempts WHERE delivery_id=? AND updated<=? AND {UNSETTLED}', (name, int(time.time()) - SETTLES)).fetchone():
+            db.execute('INSERT OR REPLACE INTO decided VALUES(?,?)', (name, outcome))
+            return 'decided'
+        row = db.execute('SELECT receipt FROM attempts WHERE delivery_id=?', (name,)).fetchone()
+        ended = json.loads(row[0])['outcome'] if row and row[0] else None
+        return 'settled' if ended == outcome else 'told' if ended == 'delivered' else 'not_unknown'
 
 
 class Receiver:
@@ -210,7 +213,7 @@ class Receiver:
                 CREATE TABLE IF NOT EXISTS attempts(delivery_id TEXT PRIMARY KEY,
                     request_id TEXT NOT NULL,state TEXT NOT NULL,receipt TEXT,updated INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS withheld(delivery_id TEXT PRIMARY KEY,
-                    reason TEXT NOT NULL,updated INTEGER NOT NULL);''')
+                    reason TEXT NOT NULL,updated INTEGER NOT NULL);''' + DECIDED)
             previous = db.execute('SELECT value FROM binding').fetchone()
             if previous and previous[0] != self.binding:
                 raise ValueError('Alerts receiving binding changed; preserve journal and requalify')
@@ -328,6 +331,7 @@ class Receiver:
         try:
             self.authorized()
             if self.deliver:
+                self.applies()
                 self.settle()  # Also with no service: what the entry took may be told by now, and that none arrives is told.
                 if self.sender.outage is not None:
                     self.sender.outage.look()
@@ -469,7 +473,7 @@ class Receiver:
         with self.database() as db:
             given = ' AND delivery_id NOT IN (SELECT delivery_id FROM given)' if self.sender is not None and db.execute(
                 "SELECT 1 FROM sqlite_master WHERE name='given'").fetchone() else ''
-            return [row for row in db.execute(f'SELECT * FROM attempts WHERE {UNSETTLED}{given} ORDER BY updated') if row['state'] in states]
+            return [row for row in db.execute(f'SELECT * FROM attempts WHERE {UNSETTLED} AND {UNDECIDED}{given} ORDER BY updated') if row['state'] in states]
 
     def resume(self):
         """Goes on with each attempt that was cut before anything of it was offered. The service keeps with which request
@@ -499,28 +503,54 @@ class Receiver:
             except AlertsUnavailable as error:
                 if str(error) != 'not_found':
                     raise
-                continue  # Nobody can say: it is for somebody to look at.
+                with self.database() as db:  # Nobody can say: it is for somebody to look at, and is not asked again.
+                    db.execute("UPDATE attempts SET state='claim_unconfirmed' WHERE delivery_id=? AND state=? AND receipt IS NULL", (name, CLAIMING))
+                continue
             if not claim['dispatch_allowed'] and claim['state'] != 'uncertain':
-                self.not_ours(name)
+                self.not_ours(name, claim['state'])
 
-    def not_ours(self, delivery_id):
-        """Another one claimed it, or it needed none."""
+    def not_ours(self, delivery_id, state='uncertain'):
+        """Another one claimed it, or it needed none. `state`: of the service."""
         with self.database() as db:
-            db.execute("UPDATE attempts SET state='not_dispatched' WHERE delivery_id=? AND state=? AND receipt IS NULL", (delivery_id, CLAIMING))
+            db.execute('UPDATE attempts SET state=? WHERE delivery_id=? AND state=? AND receipt IS NULL',
+                       ('not_dispatched' if state in ('pending', 'uncertain') else 'closed', delivery_id, CLAIMING))
+
+    def applies(self):
+        """What somebody decided of a notice ends it here, in one step, if nobody told it meanwhile. This is the only one
+        that ends any. Its receipt goes with the others."""
+        with self.database() as db:
+            db.execute('BEGIN IMMEDIATE')
+            for row in db.execute('SELECT * FROM decided').fetchall():
+                db.execute(f"""UPDATE attempts SET state=?,receipt=json_object('request_id',request_id,'outcome',?),updated=?
+                    WHERE delivery_id=? AND {UNSETTLED} AND delivery_id NOT IN (SELECT delivery_id FROM given)""",
+                           (row['outcome'], row['outcome'], int(time.time()), row['delivery_id']))
+            db.execute('DELETE FROM decided')
 
     def unknown(self, now):
         """Those of which nobody knows whether the person was told, and that no look settles: for somebody to look at."""
         return [row for row in self.unsettled(CLAIMING, 'claim_unconfirmed') if now - row['updated'] >= SETTLES]
 
     def gives(self, delivery_id, value):
-        """Its receipt to the service. One that it will not take stays here, and holds neither the others nor what is to be told."""
+        """Its receipt to the service. One that waits there still, which is settled here and is told to nobody, is claimed to
+        end it there too. One that it will not take stays here, and holds neither the others nor what is to be told."""
         try:
-            self.receipt(delivery_id, value)
+            try:
+                self.receipt(delivery_id, value)
+                return
+            except AlertsUnavailable as error:
+                if str(error) != 'claim_conflict':
+                    raise
+            claim = self.client.call('POST', f'/v1/deliveries/{identifier(delivery_id)}/claim', 'Claim', {'request_id': value['request_id']})
+            if claim['dispatch_allowed']:
+                self.receipt(delivery_id, value)
+                return
+            state = 'refused' if claim['state'] in ('pending', 'uncertain') else 'closed'
         except AlertsUnavailable as error:
             if str(error) not in REFUSED:
                 raise
-            with self.database() as db:  # Not given again: neither what it says nor what it is of changes.
-                db.execute("UPDATE attempts SET state='refused' WHERE delivery_id=?", (delivery_id,))
+            state = 'refused'
+        with self.database() as db:  # Not given again: neither what it says nor what it is of changes.
+            db.execute('UPDATE attempts SET state=? WHERE delivery_id=?', (state, delivery_id))
 
     def settle(self):
         """Keeps how each one ended that was given before, and was not known until now, one by one: what comes after it, or
@@ -550,7 +580,8 @@ class Receiver:
         return latest
 
     def ended(self, delivery_id, outcome):
-        """Its receipt, kept. None: the service did not say if it takes that it was withheld, and the next look says it again."""
+        """Its receipt, kept. None: the service did not say if it takes that it was withheld, and the next look says it again;
+        or it ended already, or somebody decided how, and that stays."""
         try:
             if outcome['outcome'] == 'withheld' and not self.takes_withheld():
                 outcome = {**outcome, 'outcome': 'failed'}
@@ -560,9 +591,14 @@ class Receiver:
         if outcome['outcome'] == 'failed':
             outcome = {'outcome': 'failed'}
         with self.database() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute(f'SELECT request_id FROM attempts WHERE delivery_id=? AND receipt IS NULL AND {UNDECIDED}', (delivery_id,)).fetchone()
+            if row is None:
+                self.sender.forget(db, delivery_id)
+                return None
             if reason:
                 db.execute('INSERT OR REPLACE INTO withheld VALUES(?,?,?)', (delivery_id, reason, int(time.time())))
-            result = {'request_id': db.execute('SELECT request_id FROM attempts WHERE delivery_id=?', (delivery_id,)).fetchone()[0], **outcome}
+            result = {'request_id': row['request_id'], **outcome}
             validate(result, 'ReceiptInput')
             db.execute('UPDATE attempts SET state=?,receipt=?,updated=? WHERE delivery_id=?',
                        (result['outcome'], json.dumps(result), time.time(), delivery_id))
@@ -816,8 +852,8 @@ class Receiver:
         with self.database() as db:
             # Read-only: a delivery already claimed here returns before any service call,
             # so a re-read that can no longer succeed never touches it again.
-            claimed = db.execute("SELECT * FROM attempts WHERE delivery_id=? AND NOT (state='receipted' AND updated<?)",
-                                 (delivery_id, int(time.time()) - 30 * 86400)).fetchone()
+            claimed = db.execute(f'SELECT * FROM attempts WHERE delivery_id=? AND NOT ({ENDED} AND updated<?)',
+                                 (delivery_id, int(time.time()) - KEPT)).fetchone()
         # One that was cut before the service had its claim is the same attempt: the service gives it to one alone.
         again = claimed is not None and any(row['delivery_id'] == delivery_id for row in self.unsettled(CLAIMING))
         if claimed and not again:
@@ -838,7 +874,7 @@ class Receiver:
         if withhold and self.takes_withheld():
             unsent = {'outcome': 'withheld', 'withheld_reason': withhold}
         with self.database() as db:
-            db.execute("DELETE FROM attempts WHERE state IN ('receipted','refused') AND updated<?", (int(time.time()) - 30 * 86400,))
+            db.execute(f'DELETE FROM attempts WHERE {ENDED} AND updated<?', (int(time.time()) - KEPT,))
             db.execute('DELETE FROM withheld WHERE delivery_id NOT IN (SELECT delivery_id FROM attempts)')
             if not again and db.execute('SELECT count(*) FROM attempts').fetchone()[0] >= 10000:
                 raise AlertsUnavailable('local_capacity_exceeded')
@@ -856,7 +892,7 @@ class Receiver:
             raise AlertsUnavailable('claim_binding_mismatch')
         if not claim['dispatch_allowed']:
             if not again:  # One that was claimed before may be of this attempt: `resume` sees of whom.
-                self.not_ours(delivery_id)
+                self.not_ours(delivery_id, claim['state'])
             return
         if claim['state'] != 'uncertain':
             raise AlertsUnavailable('claim_binding_mismatch')
@@ -875,7 +911,7 @@ class Receiver:
             if kept or value['processing_state'] == 'resolved':
                 unsent = {'outcome': 'withheld', 'withheld_reason': kept['reason'] if kept else 'resolution_silent'}
         card = self.cards.pointer(value) if self.cards is not None and not unsent else None
-        ended = unsent or self.sender.send(delivery_id, value, self.latest(), card=card)
+        ended = unsent or self.sender.send(delivery_id, request_id, value, self.latest(), card=card)
         result = ended and self.ended(delivery_id, ended)
         if result:
             self.gives(delivery_id, result)

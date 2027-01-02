@@ -124,7 +124,7 @@ class NoticeSender:
     def ready(self): pass
     def settled(self, latest, goes_on): return []
     def forget(self, db, name): pass
-    def send(self, name, projection, latest, card=None):
+    def send(self, name, request, projection, latest, card=None):
         self.calls.append((projection, card, self.notices.render(projection, card=card)))
         return {'outcome': 'delivered', 'message_ref': 'message-17', 'destination_ref': 'human-100'}
 

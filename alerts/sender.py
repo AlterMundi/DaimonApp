@@ -127,15 +127,17 @@ class Sender:
         if bot_of(self.provider) != self.token:
             raise AlertsUnavailable('bot_binding_changed')
 
-    def send(self, name, projection, latest, card=None):
+    def send(self, name, request, projection, latest, card=None):
         """How it ended, or None while that is not known: `settled` says it at a later look. `projection`: what it is of.
-        Who writes it is who offers it, and nobody else does."""
+        Who writes it is who offers it, and nobody else does: in one step, and only while its attempt is
+        this one and nobody ended it or decided how it ends."""
         now = time.time()
         with self.database() as db:
             fresh = db.execute("""INSERT OR IGNORE INTO given(delivery_id,dedup,about,card,producer_id,incident_id,conversation,at,waits)
-                          VALUES(?,?,?,?,?,?,?,?,?)""",
+                          SELECT ?,?,?,?,?,?,?,?,? FROM attempts WHERE delivery_id=? AND request_id=? AND state='claiming' AND receipt IS NULL
+                          AND delivery_id NOT IN (SELECT delivery_id FROM decided)""",
                        (name, name, json.dumps(projection), card, projection['producer_id'], projection['incident_id'],
-                        self.key, int(now), now)).rowcount == 1
+                        self.key, int(now), now, name, request)).rowcount == 1
         return self.looked(name, latest) if fresh else None
 
     def settled(self, latest, goes_on):
