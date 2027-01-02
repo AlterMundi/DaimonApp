@@ -239,7 +239,15 @@ fn the_registry_is_validated_by_daimon_matrixs_rules() {
     ] {
         assert_eq!(called(json!({BEING: good})), Ok(()), "{good}");
     }
-    for bad in ["", " ", "a\nb", "L\n", "L\u{1b}", &"k".repeat(41)] {
+    for bad in [
+        "",
+        " ",
+        "a\nb",
+        "L\n",
+        "L\u{1b}",
+        "a\u{2028}b",
+        &"k".repeat(41),
+    ] {
         assert_eq!(called(json!({BEING: bad})), invalid, "{bad:?}");
     }
     let nobody = "dm:being:v1:CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC";

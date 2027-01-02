@@ -128,7 +128,8 @@ fn registry(file: &Path) -> Result<(Names, Names), String> {
     Ok((names("beings"), names("display_names")))
 }
 
-/// daimon-matrix `labels.validate_registry`, rule for rule: exactly the keys
+/// daimon-matrix `labels.validate_registry`, rule for rule but for what a chosen
+/// name may be (`chosen`): exactly the keys
 /// schema, beings and overrides, and `display_names` where a being chose one;
 /// valid being refs and names, no shared name;
 /// overrides keyed by embodiment ID with only discriminator, harness and
@@ -284,7 +285,8 @@ fn being_name(s: &str) -> bool {
 }
 
 fn display_name(s: &str) -> bool {
-    !s.trim().is_empty() && s.chars().count() <= 40 && !s.contains(char::is_control)
+    let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    !s.trim().is_empty() && s.chars().count() <= 40 && !s.contains(breaks)
 }
 
 fn label_part(s: &str) -> bool {

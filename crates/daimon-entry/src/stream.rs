@@ -398,10 +398,7 @@ fn name_peers(rows: &mut [Row], names: &std::collections::BTreeMap<String, Strin
             continue;
         };
         if let Some(name) = doc["author"].as_str().and_then(|a| names.get(a)) {
-            // The registry has only small letters.
-            let mut rest = name.chars();
-            let first = rest.next().into_iter().flat_map(char::to_uppercase);
-            doc["name"] = first.chain(rest).collect::<String>().into();
+            doc["name"] = name.as_str().into();
         }
     }
 }

@@ -85,11 +85,12 @@ BEING_REF = re.compile(r'dm:being:v1:[A-Za-z0-9_-]{43}')
 DISCRIMINATOR = re.compile(r'[a-z0-9]{2,8}')
 EMBODIMENT_ID = re.compile(r'embodiment:[A-Za-z0-9:._-]{1,180}')
 OVERRIDE_FIELDS = frozenset({'discriminator', 'harness', 'host'})
-DISPLAY_NAME = re.compile(r'(?=.*\S)[^\x00-\x1f\x7f-\x9f]{1,40}')  # what else it may be, daimon-matrix says
+DISPLAY_NAME = re.compile(r'(?=.*\S)[^\x00-\x1f\x7f-\x9f\u2028\u2029]{1,40}')  # what else it may be, daimon-matrix says
 
 
 def validate_registry(value):
-    """daimon-matrix `labels.validate_registry`, mirrored rule for rule (rule 7.2): exactly the
+    """daimon-matrix `labels.validate_registry`, mirrored rule for rule (rule 7.2) but for what
+    a chosen name may be (DISPLAY_NAME): exactly the
     keys schema, beings and overrides, and display_names where a being chose one (it is shown,
     and never signs); valid being refs and names, no shared name; overrides keyed by embodiment
     ID with only discriminator, harness and host. Patterns match whole strings (a trailing
