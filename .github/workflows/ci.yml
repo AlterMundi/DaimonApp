@@ -210,6 +210,7 @@ jobs:
       - run: python3 -B deploy/daimon-deploy/test_daimon_deploy.py -v
       - run: python3 -B scripts/model_registry_test.py -v
       - run: python3 -B tests/core_journeys/own_processes_test.py -v
+      - run: python3 -B scripts/identity_audit_test.py -v
       - run: python3 -B scripts/old_engine_close_test.py -v
       - run: python3 -B scripts/ci_battery_test.py -v
   speech-rendering:
