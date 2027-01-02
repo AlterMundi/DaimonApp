@@ -23,7 +23,7 @@ use std::io::{ErrorKind, Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -35,13 +35,14 @@ use daimon_core::host::HostHandle;
 use daimon_core::ids::ConversationId;
 use daimon_core::model::{Attachment, InputKind};
 use daimon_engine_flag::JournalEntry;
+use daimon_engine_flag::transcriber::Failed;
 use daimon_stream::words::{KEPT_FOR_IT, KEPT_OF_APP, NOT_GIVEN, OPEN_IT, kept_as};
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::http::{self, Saved};
-use crate::{Config, call};
+use crate::{Config, Flag, call, now};
 
 /// The largest picture that goes in a prompt.
 const MAX_PICTURE: u64 = 4 * 1024 * 1024;
@@ -60,6 +61,9 @@ const SWEEP: Duration = Duration::from_secs(3600);
 /// day after the last waiting message that carried it.
 const KEPT: Duration = Duration::from_secs(25 * 3600);
 const STOPPED: &str = "the person stopped";
+const NOT_WRITTEN: &str = "it could not be written down; send it again or write it";
+/// What it needs is missing on this host, so it began nothing (#2199).
+const CANNOT_BEGIN: &str = "the command that writes voice down cannot begin on this host: a module, a program or its binding is missing there; write it, or send it again once that is repaired";
 const NOT_TWICE: &str = "this entry stopped while it was written down, which is not asked twice";
 /// Runs a command, and ends its whole group when the standard input closes:
 /// this entry holds the other end, so no command outlives it, however it ends.
@@ -346,8 +350,12 @@ fn spanish(why: &str) -> String {
         ),
         ("nothing is heard in it", "no se oye nada"),
         (
-            "it could not be written down; send it again or write it",
+            NOT_WRITTEN,
             "no se pudo transcribir; envialo de nuevo o escribilo",
+        ),
+        (
+            CANNOT_BEGIN,
+            "el comando que transcribe no puede arrancar en esta máquina: le falta un módulo, un programa o su configuración; escribilo, o envialo de nuevo cuando se arregle",
         ),
         (
             CHANGED,
@@ -551,6 +559,7 @@ impl Stopped {
 pub(crate) struct Media {
     handle: HostHandle,
     config: Config,
+    flag: Arc<Flag>,
     jobs: BTreeMap<u64, (JoinHandle<Got>, Stopped)>,
     swept: Option<Instant>,
     /// The receipts of an entry before this one were looked at.
@@ -560,10 +569,11 @@ pub(crate) struct Media {
 }
 
 impl Media {
-    pub fn new(handle: &HostHandle, config: &Config) -> Self {
+    pub fn new(handle: &HostHandle, config: &Config, flag: &Arc<Flag>) -> Self {
         Self {
             handle: handle.clone(),
             config: config.clone(),
+            flag: flag.clone(),
             jobs: BTreeMap::new(),
             swept: None,
             looked: false,
@@ -590,6 +600,7 @@ impl Media {
             let reader = Reader {
                 handle: self.handle.clone(),
                 config: self.config.clone(),
+                flag: self.flag.clone(),
                 receipt: self.receipt(seq),
                 stopped: Stopped::default(),
             };
@@ -926,6 +937,7 @@ type NotGiven = (Option<String>, String);
 struct Reader {
     handle: HostHandle,
     config: Config,
+    flag: Arc<Flag>,
     receipt: PathBuf,
     stopped: Stopped,
 }
@@ -1325,7 +1337,8 @@ impl Reader {
 
     /// Speech as text, as the old engine takes it: the whole clip is decoded
     /// first and silence is not sent; the command runs once, and what it did
-    /// not finish is not asked again.
+    /// not finish is not asked again. Only one that could not begin, and called
+    /// no provider for sure, is tried again a few times.
     fn transcribe(&self, file: &Attachment, path: &Path) -> Result<String, String> {
         let voice = self.config.voice.as_ref();
         let voice = voice.ok_or("this entry has nobody to write it down")?;
@@ -1347,12 +1360,69 @@ impl Reader {
             return Err("nothing is heard in it".into());
         }
         self.reached(&Step::AskedWith(file.clone()))?;
-        let mut command = tied(program);
-        command.args(args).arg(path);
         let wait = Duration::from_secs(voice.timeout_seconds);
-        run(command, 64 * 1024, wait, &self.stopped)
-            .and_then(|out| said(&out))
-            .ok_or_else(|| "it could not be written down; send it again or write it".into())
+        for tries in 1.. {
+            let mut command = tied(program);
+            command.args(args).arg(path);
+            let Some((out, status)) = ran(command, 64 * 1024, wait, &self.stopped) else {
+                break;
+            };
+            if status.success() {
+                let said = said(&out).ok_or(NOT_WRITTEN)?;
+                self.transcriber_works(true);
+                return Ok(said);
+            }
+            let failed = if out.is_empty() && !there(program) {
+                Failed::NO_PROGRAM
+            } else {
+                Failed::of(&out, status.code())
+            };
+            let again = failed.again_after(tries);
+            eprintln!(
+                "daimon-entry: a voice message was not written down: {}, a provider called: {}, try {tries}, {}",
+                if failed.not_started {
+                    "the command could not begin"
+                } else {
+                    "the command failed"
+                },
+                failed
+                    .provider_called
+                    .map_or("not known", |called| if called { "maybe" } else { "no" }),
+                again.map_or("not tried again".into(), |wait| format!(
+                    "again in {} s",
+                    wait.as_secs()
+                )),
+            );
+            if !failed.not_started {
+                break;
+            }
+            self.transcriber_works(false);
+            let until = Instant::now() + again.ok_or(CANNOT_BEGIN)?;
+            while Instant::now() < until {
+                if self.stopped.is() {
+                    return Err(STOPPED.into());
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        Err(NOT_WRITTEN.into())
+    }
+
+    /// Said where the Gateway reads it, which raises one alert for this host.
+    fn transcriber_works(&self, works: bool) {
+        if let Some(Err(e)) = self.flag.with(|s| s.transcriber_works(works, now())) {
+            eprintln!("daimon-entry: whether voice can be written down is not noted: {e}");
+        }
+    }
+}
+
+/// Whether a program is there to be started, by its path or its name.
+fn there(program: &str) -> bool {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    if program.contains('/') {
+        Path::new(program).exists()
+    } else {
+        std::env::split_paths(&path).any(|dir| dir.join(program).exists())
     }
 }
 
@@ -1489,19 +1559,19 @@ pub(crate) fn tied(program: &str) -> Command {
 
 /// What a command writes, when it ends well: see [`ran`].
 fn run(command: Command, most: u64, wait: Duration, stopped: &Stopped) -> Option<Vec<u8>> {
-    let (out, well) = ran(command, most, wait, stopped)?;
-    well.then_some(out)
+    let (out, status) = ran(command, most, wait, stopped)?;
+    status.success().then_some(out)
 }
 
 /// What a command writes, when it ends in time with no more than `most`
-/// bytes, and the person does not stop; and whether it ended well. Nothing it
+/// bytes, and the person does not stop; and how it ended. Nothing it
 /// started outlives it.
 pub(crate) fn ran(
     mut command: Command,
     most: u64,
     wait: Duration,
     stopped: &Stopped,
-) -> Option<(Vec<u8>, bool)> {
+) -> Option<(Vec<u8>, ExitStatus)> {
     let end = Instant::now() + wait;
     command.process_group(0);
     command.stdin(Stdio::piped()).stderr(Stdio::null());
@@ -1524,17 +1594,17 @@ pub(crate) fn ran(
         }
     };
     let out = out.filter(|o| o.len() as u64 <= most);
-    let mut well = None;
+    let mut ended = None;
     while out.is_some() && goes_on() {
         if let Ok(Some(status)) = child.try_wait() {
-            well = Some(status.success());
+            ended = Some(status);
             break;
         }
         std::thread::sleep(tick);
     }
     let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
     let _ = child.wait();
-    out.zip(well)
+    out.zip(ended)
 }
 
 #[cfg(test)]
@@ -1654,7 +1724,8 @@ mod tests {
             "this entry has nobody to write it down",
             "it cannot be decoded, or is longer than two minutes",
             "nothing is heard in it",
-            "it could not be written down; send it again or write it",
+            NOT_WRITTEN,
+            CANNOT_BEGIN,
             LOST,
             CHANGED,
         ] {
