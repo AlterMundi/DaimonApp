@@ -14,6 +14,9 @@ pub const UNDERSTANDS: u32 = 1;
 /// The header where each request says it: a program that serves it may refuse an
 /// older one.
 pub const UNDERSTANDS_HEADER: &str = "x-client-understands";
+/// The code of the 409 that answers a receipt of an original that the home does not
+/// know of. No other answer says that one did not arrive.
+pub const NOT_KNOWN: &str = "original_not_known";
 /// The most events one page of the stream has.
 pub const STREAM_PAGE: usize = 256;
 /// The most instructions one read of `stream.events` may name.
