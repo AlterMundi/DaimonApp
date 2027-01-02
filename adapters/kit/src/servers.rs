@@ -725,6 +725,7 @@ impl Kit {
             "seat.json",
             "harness.json",
             "context.json",
+            crate::context::PLACED,
         ] {
             let path = self.args.state_dir.join(name);
             if is_report(&path) {
@@ -843,21 +844,26 @@ impl Kit {
     /// Writes a report of the running harness, whole or not at all, under the
     /// name the entry started this adapter for.
     pub fn report(&self, name: &str, report: &Value) {
-        let mut report = report.clone();
-        if let Some(harness) = &self.args.harness {
-            report["harness"] = json!(harness);
-        }
-        let path = self.args.state_dir.join(name);
-        if path.symlink_metadata().is_ok() && !is_report(&path) {
-            eprintln!("{name}: what is there is not a report of an adapter: left as it is");
-            return;
-        }
-        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-        if let Err(e) =
-            std::fs::write(&tmp, report.to_string()).and_then(|()| std::fs::rename(&tmp, &path))
-        {
-            eprintln!("{name}: {e}");
-        }
+        write_report(&self.args, name, report);
+    }
+}
+
+/// [`Kit::report`], for what has only the adapter's arguments.
+pub(crate) fn write_report(args: &crate::Args, name: &str, report: &Value) {
+    let mut report = report.clone();
+    if let Some(harness) = &args.harness {
+        report["harness"] = json!(harness);
+    }
+    let path = args.state_dir.join(name);
+    if path.symlink_metadata().is_ok() && !is_report(&path) {
+        eprintln!("{name}: what is there is not a report of an adapter: left as it is");
+        return;
+    }
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    if let Err(e) =
+        std::fs::write(&tmp, report.to_string()).and_then(|()| std::fs::rename(&tmp, &path))
+    {
+        eprintln!("{name}: {e}");
     }
 }
 

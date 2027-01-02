@@ -276,6 +276,10 @@ fn a_placement_is_recorded_only_with_its_answer() {
         daimon_core::files::digest(first.as_bytes())
     );
     assert_eq!(lines[1]["session"], "t1");
+    // The latest is a report of its own, which the entry shows.
+    let latest = std::fs::read(dir.path().join(PLACED)).unwrap();
+    let latest: serde_json::Value = serde_json::from_slice(&latest).unwrap();
+    assert_eq!(latest, lines[1]);
     // Off: the append placement, with why.
     let off = placement(
         &args(&[("identity-first", "off")]),
