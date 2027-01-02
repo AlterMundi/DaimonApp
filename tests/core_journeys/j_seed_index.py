@@ -258,8 +258,12 @@ def files_stay():
 
 def the_pass_before_its_entry():
     with Being() as b:
+        def ended():
+            """How many are answered by what the table and the index have: an entry that is closed before that puts the rest as it starts again."""
+            rows = b.whole() or ()
+            return min(sum(row[1] == 'core_originals' and ':answered:' in row[2] for row in rows), sum(row[1::2] == ('core_deliveries', 'reply') and '/matrix:' not in row[2] for row in rows))
         answers(b.x, 1)
-        wait('the index has what was said', lambda: b.index.exists() and b.whole())
+        wait('the index has what was said, and that it is answered', lambda: b.index.exists() and ended() == 1)
         stops(b.x)
         stops(b.y)
         for path in b.at.glob('being-stream.sqlite3*'):
@@ -277,7 +281,7 @@ def the_pass_before_its_entry():
         b.x.start()
         wait('its entry puts them', b.whole)
         answers(b.x, 2)
-        wait('the index has what came later', lambda: b.whole() and len(index()) > len(before))
+        wait('the index has what came later', lambda: ended() == 2)
         assert [row for row in index() if row[5]] == before, (before, index())
         assert ['human'] * 2 == [json.loads(links)['role'] for _, _, doc, _, links, moved in index() if doc == 'original' and not moved], index()
         assert 'something else is there' not in (b.x.root / 'entry.log').read_text()
