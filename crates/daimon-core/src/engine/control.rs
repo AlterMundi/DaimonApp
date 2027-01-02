@@ -152,6 +152,7 @@ impl Core {
                 untold_cuts: Vec::new(),
                 home_surface: None,
                 told_closed: false,
+                left_out: Vec::new(),
             });
             Ok(())
         })
@@ -253,6 +254,22 @@ impl Core {
                 sent_again: send_again,
             });
             Ok(sid)
+        })
+    }
+
+    /// Leaves out stretches of what was said: its person asked not to carry
+    /// them on. Nothing is deleted.
+    pub fn leave_out(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+        stretches: Vec<crate::model::LeftOut>,
+    ) -> Result<(), CoreError> {
+        self.run(now, |core| {
+            let mut conv = core.conversation(conversation)?;
+            conv.left_out.extend(stretches);
+            core.put_conversation(conv);
+            Ok(())
         })
     }
 

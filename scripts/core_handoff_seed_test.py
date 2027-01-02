@@ -164,6 +164,22 @@ class Tests(unittest.TestCase):
             core_native_transcript.export(str(self.x.source), str(link))
         self.assertEqual(target.read_text(), 'kept')
 
+    def test_a_stretch_not_carried_on_is_nowhere_in_the_seed(self):
+        out = self.x.root / 'seed.md'
+        args = [str(self.x.entry), '--to', 'beta', '--reason', 'asked', '--operator', 'op',
+                '--leave-out', '1-2,1796500000000-', '--out', str(out)]
+        core_handoff_seed.main(args)
+        text = out.read_text()
+        self.assertIn('Old words', text)
+        self.assertIn('is not carried on, because your person asked so:', text)
+        for gone in ('Second paragraph, verbatim', 'Start it', 'Review it', 'notes.md'):
+            self.assertNotIn(gone, text)
+        core_handoff_seed.main([*args[:2], 'alpha', *args[3:]])
+        self.assertIn('goes on in a new native session', out.read_text())
+        # A transcript has all of it.
+        with self.assertRaises(SystemExit):
+            core_handoff_seed.main([*args, '--native-transcript', str(self.x.source)])
+
     def test_seed_names_the_records_and_changes_nothing(self):
         store = self.x.root / 'core' / 'core.sqlite'
         before = store.read_bytes()

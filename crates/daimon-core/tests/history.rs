@@ -178,6 +178,35 @@ fn another_harness_finds_what_the_person_said_before() {
     );
 }
 
+/// A stretch that its person asked not to carry on is in no search and in no
+/// session, which say how much they leave out; a turn that is named has it.
+#[test]
+fn a_stretch_that_is_not_carried_on_is_not_shown() {
+    let (_dir, mut s, first) = kept();
+    s.say("c1", "the orchard is ours");
+    s.serve(&first, "ours, yes");
+    let from = s.t();
+    s.say("c1", "the orchard is forbidden");
+    let inside = s.serve(&first, "forbidden, I said");
+    let to = s.t();
+    let second = switch(&mut s, &first, "beta");
+    let now = s.t();
+    let stretch = daimon_core::model::LeftOut { from, to };
+    s.core.leave_out(now, &c("c1"), vec![stretch]).unwrap();
+    s.say("c1", "what about the orchard?");
+    let (turn, _) = s.start(&second);
+    for ask in [find("orchard"), of_session(&first)] {
+        let told = read(&mut s, &second, Some(&turn), ask).unwrap();
+        assert!(told.contains("the orchard is ours"), "{told}");
+        assert!(!told.contains("forbidden"), "{told}");
+        assert!(told.contains("2 more are of a stretch"), "{told}");
+    }
+    let told = read(&mut s, &second, Some(&turn), of_session(&first)).unwrap();
+    assert!(told.contains("ours, yes"), "{told}");
+    let told = read(&mut s, &second, Some(&turn), of_turn(&inside, None)).unwrap();
+    assert!(told.contains("the orchard is forbidden"), "{told}");
+}
+
 /// What it sent over Matrix is in the record of the conversation that sent it,
 /// once, as its own: it is published, answers nothing and waits for nothing.
 #[test]

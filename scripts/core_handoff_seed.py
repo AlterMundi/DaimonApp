@@ -51,6 +51,16 @@ def when(ms):
     return datetime.datetime.fromtimestamp(ms / 1000, datetime.timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
 
 
+def stretches(text):
+    """`FROM-TO`, or `FROM-` until now, comma-separated."""
+    pairs = [s.split('-') for s in text.split(',')]
+    return [(int(a), int(b) if b else None) for a, b in pairs]
+
+
+def left(args, ms):
+    return any(a <= (ms or 0) and (b is None or ms <= b) for a, b in args.leave_out)
+
+
 def number(doc_id):
     """The order of the core's ids (`o-e0000000645`)."""
     digits = ''.join(ch for ch in doc_id if ch.isdigit())
@@ -129,11 +139,18 @@ def build(args):
         consultations = [c for c in docs(db, 'consultation') if home in (c.get('from'), c.get('return_to'))]
         turns = sorted((t for t in docs(db, 'turn') if t['conversation'] == home),
                        key=lambda t: (t.get('started_at') or 0, number(t['id'])))
+        # Its person asked not to carry these on: nothing of them is named here.
+        turns = [t for t in turns if not left(args, t.get('started_at'))]
+        originals = [o for o in originals if not left(args, (o.get('receipts') or {}).get('reception'))]
+        deliveries = [d for d in deliveries if not left(args, d.get('created_at'))]
+        consultations = [c for c in consultations if not left(args, c.get('opened_at'))]
     finally:
         db.close()
         copy.unlink(missing_ok=True)
         copy.parent.rmdir()
 
+    if args.leave_out and (args.native_transcript or args.transcript_export):
+        sys.exit('a transcript has what is left out: give none with --leave-out')
     now = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
     out = []
     w = out.append
@@ -157,10 +174,19 @@ def build(args):
             w(f'- {line}')
         w('')
     w('## Why you are reading this\n')
-    w(f'This conversation moved from harness **{conv.get("harness")}** to **{args.to}**: a new native')
-    w(f'session, with the same workspace, MCP servers and standing identity. Reason: {args.reason}')
+    if args.to == conv.get('harness'):
+        w('This conversation goes on in a new native session, with the same workspace, MCP servers and')
+        w(f'standing identity. Reason: {args.reason}')
+    else:
+        w(f'This conversation moved from harness **{conv.get("harness")}** to **{args.to}**: a new native')
+        w(f'session, with the same workspace, MCP servers and standing identity. Reason: {args.reason}')
     w(f'The previous native session ({session.get("native_session") or "unknown"}, core session')
     w(f'{conv.get("session")}) is archived read-only: its full transcript is named under Pointers.\n')
+    if args.leave_out:
+        w('Some of what was said here is not carried on, because your person asked so:')
+        for a, b in args.leave_out:
+            w(f"- from {when(a)} to {when(b) if b else 'this change'}")
+        w('\nIt is kept in the record. What is open goes on: the core brings it to you.\n')
     if args.transcript_export:
         w(f'**The whole conversation so far is in `{args.transcript_export}`** (in your workspace): every')
         w('message you were given and every answer, in order, with tool steps condensed. This handoff')
@@ -288,6 +314,8 @@ def build(args):
     for path in workspace.rglob('*'):
         try:
             if path.is_file() and '.git' not in path.parts:
+                if left(args, path.stat().st_mtime * 1000):
+                    continue
                 files.append((path.stat().st_mtime, path.stat().st_size, path))
         except OSError:
             pass
@@ -320,6 +348,9 @@ def main(argv=None):
     p.add_argument('--operator', required=True, help='who assembles it (attribution)')
     p.add_argument('--native-transcript')
     p.add_argument('--transcript-export', help='the readable export in the workspace (core_native_transcript.py)')
+    p.add_argument('--leave-out', type=stretches, default=[], metavar='FROM-TO,FROM-',
+                   help='stretches (ms since 1970) that are not carried on, as its person asked;'
+                        ' give the same to `switch-harness` or `renew`')
     p.add_argument('--recent', type=int, default=8)
     p.add_argument('--item-bytes', type=int, default=2500)
     p.add_argument('--identity-bytes', type=int, default=20000)

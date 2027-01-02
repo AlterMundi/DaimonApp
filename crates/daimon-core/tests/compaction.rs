@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::{Sim, human};
+use common::{Sim, c, human};
 use daimon_core::contract::{AdapterEvent, ContinuationDecision, ControllerOp, Request, TurnInput};
 use daimon_core::engine::continuity::{EXCHANGES, HEAD, MAX_BYTES};
 use daimon_core::ids::{RequestId, SessionId, TurnId};
@@ -214,6 +214,28 @@ fn a_turn_refused_before_it_was_prepared_leaves_the_record_to_the_next() {
     s.advance(60_000);
     let (_, _, again) = prepare(&mut s, &sid);
     assert_eq!(again, block, "the harness never had it: the next turn does");
+}
+
+/// What its person asked not to carry on is not given back.
+#[test]
+fn a_stretch_that_is_not_carried_on_is_not_given_back() {
+    let mut s = Sim::new();
+    let sid = s.conversation("t", "alpha");
+    exchange(&mut s, &sid, "the orchard is ours", "ours, yes");
+    let from = s.t();
+    exchange(&mut s, &sid, "we decided: it is forbidden", "forbidden");
+    let now = s.t();
+    let stretch = daimon_core::model::LeftOut { from, to: now };
+    s.core.leave_out(now, &c("t"), vec![stretch]).unwrap();
+    exchange(&mut s, &sid, "we plant today", "today");
+    compacted(&mut s, &sid, None);
+    s.say("t", "Where were we?");
+    let block = prepare(&mut s, &sid).2.unwrap();
+    assert!(
+        block.contains("the orchard is ours") && block.contains("we plant today"),
+        "{block}"
+    );
+    assert!(!block.contains("forbidden"), "{block}");
 }
 
 #[test]

@@ -24,7 +24,7 @@ use crate::events::{CoreEvent, EventKind};
 use crate::ids::{ConversationId, HumanId, OriginalId, SessionId, Timestamp, TurnId};
 use crate::margin;
 use crate::model::{
-    Audience, Author, AuthorEvidence, Delivery, DeliveryKind, DeliveryState, InputKind,
+    Audience, Author, AuthorEvidence, Delivery, DeliveryKind, DeliveryState, InputKind, LeftOut,
     ON_ANOTHERS_WORDS, Original, PEER_MESSAGES, Session, SessionState, Surface, Turn, TurnResult,
     TurnState,
 };
@@ -67,6 +67,8 @@ pub struct Reader {
     pub live: Option<TurnId>,
     /// It is kept for a project, so its documents are stored apart.
     pub apart: bool,
+    /// What its person asked not to carry on: only a turn that is named gives it.
+    pub left_out: Vec<LeftOut>,
 }
 
 /// One read, ready to be done off the core's thread.
@@ -240,6 +242,8 @@ struct Record<'a> {
     unread: usize,
     /// Fragments one person alone may see, and not in this turn.
     hidden: usize,
+    /// Fragments of a stretch that is not carried on.
+    left: usize,
     /// From when what was looked at is, hidden or not.
     dates: Began,
     sessions: BTreeMap<SessionId, Session>,
@@ -257,6 +261,7 @@ impl<'a> Record<'a> {
             cut: false,
             unread: 0,
             hidden: 0,
+            left: 0,
             dates: Began::default(),
             sessions: BTreeMap::new(),
             turns: BTreeMap::new(),
@@ -335,6 +340,7 @@ impl<'a> Record<'a> {
     /// Everything said here that `wanted` takes, by the turn it is of.
     fn fragments(
         &mut self,
+        named: Option<&TurnId>,
         wanted: impl Fn(Option<&TurnId>) -> bool,
     ) -> Result<Vec<Fragment>, rusqlite::Error> {
         let mut all = Vec::new();
@@ -382,6 +388,12 @@ impl<'a> Record<'a> {
             }
         }
         self.turns = turns;
+        let of = all.len();
+        all.retain(|f| {
+            f.turn.as_ref().is_some_and(|t| named == Some(t))
+                || !reader.left_out.iter().any(|l| l.has(f.at))
+        });
+        self.left = of - all.len();
         let alone = reader.alone.as_ref();
         self.dates = Began::of(all.iter().map(|f| f.at));
         let before = all.len();
@@ -409,7 +421,7 @@ impl<'a> Record<'a> {
             ));
         }
         let live = self.reader.live.clone();
-        let all = self.fragments(|t| t.is_none() || t != live.as_ref())?;
+        let all = self.fragments(None, |t| t.is_none() || t != live.as_ref())?;
         let mut found: Vec<(u8, usize, Fragment)> = all
             .into_iter()
             .filter_map(|f| query.finds(&f.text).map(|(how, at)| (how, at, f)))
@@ -455,7 +467,7 @@ impl<'a> Record<'a> {
                 margin::name(id.as_str())
             )));
         }
-        let all = self.fragments(|t| t == Some(id))?;
+        let all = self.fragments(Some(id), |t| t == Some(id))?;
         let title = format!("Turn {id}, whole:");
         Ok(self.page(&title, &all, from))
     }
@@ -473,7 +485,7 @@ impl<'a> Record<'a> {
             .filter(|(_, t)| &t.session == id)
             .map(|(t, _)| t.clone())
             .collect();
-        let mut all = self.fragments(|t| t.is_some_and(|t| of.contains(t)))?;
+        let mut all = self.fragments(None, |t| t.is_some_and(|t| of.contains(t)))?;
         // It may quote what was said before it, and nothing says for whom that
         // was: it is for the paired human alone.
         let seed = s.seed.filter(|t| !t.trim().is_empty());
@@ -571,6 +583,13 @@ impl<'a> Record<'a> {
                 out.push_str("This call came from no turn that runs now, so nobody is known to be its only reader.\n");
             }
         }
+        if self.left > 0 {
+            let _ = writeln!(
+                out,
+                "\n{} more are of a stretch of this conversation that you were asked not to carry on. They are kept, and not shown here.",
+                self.left
+            );
+        }
         if self.cut {
             out.push_str("\nThe time for one read was over: the oldest part was not looked at.\n");
         }
@@ -584,7 +603,7 @@ impl<'a> Record<'a> {
     }
 
     fn list(&mut self, from: Offset) -> Result<String, Lacks> {
-        let loose = self.fragments(|t| t.is_none())?.len();
+        let loose = self.fragments(None, |t| t.is_none())?.len();
         let turns = self.turns.values().map(|t| t.started);
         let first = std::mem::take(&mut self.dates).and(&Began::of(turns));
         let mut spans: BTreeMap<&SessionId, (Timestamp, Timestamp, usize)> = BTreeMap::new();

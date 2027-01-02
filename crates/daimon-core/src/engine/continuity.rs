@@ -125,6 +125,8 @@ impl Core {
         head: &str,
         direction: &str,
     ) -> Option<String> {
+        let of = self.state.conversations.get(conv);
+        let left_out = of.map_or(&[][..], |c| &c.left_out);
         let mut humans: Vec<&Original> = self
             .state
             .originals
@@ -140,6 +142,7 @@ impl Core {
                 )
             })
             .filter(|o| o.again.is_none())
+            .filter(|o| !left_out.iter().any(|l| l.has(o.receipts.reception)))
             .filter(|o| {
                 !matches!(
                     o.phase,

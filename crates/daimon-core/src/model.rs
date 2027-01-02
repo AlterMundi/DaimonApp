@@ -3002,6 +3002,28 @@ pub struct Conversation {
     /// the entry: a renewed session, or the next start, may be what ends it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub told_closed: bool,
+    /// Stretches its person asked not to carry on: the record given back after
+    /// a compaction and the `history` tool leave them out. All of it is kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<LeftOut>,
+}
+
+/// A stretch of a conversation that is not carried on, from its first moment
+/// to the one it was left out at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LeftOut {
+    /// Its first moment.
+    pub from: Timestamp,
+    /// Its last one.
+    pub to: Timestamp,
+}
+
+impl LeftOut {
+    /// Whether that moment is in it.
+    #[must_use]
+    pub fn has(&self, at: Timestamp) -> bool {
+        (self.from..=self.to).contains(&at)
+    }
 }
 
 /// A text a native session wrote outside any turn, kept until the request
