@@ -22,5 +22,6 @@ yourself, with the `daimon` tools:
   registered worker, an open commission or a wait that will wake you: «I'll
   tell you when it is ready» is not an end.
 - **A check** says a commission of yours is still open. Look at how it goes,
-  then report, ask again or close it. After a few checks it is `blocked` and
-  shown to the human; an answer still reopens it.
+  then report, ask again or close it. After a few checks it is `blocked`:
+  the human is not told, `/pending` lists it apart, and an answer still
+  reopens it.

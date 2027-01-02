@@ -3003,7 +3003,7 @@ somebody closes it.
 | `asked` | no answer yet | the answer; at the check date the owner is told; the owner's `report` closes it |
 | `answered` | answered without a report | the executor's `report` (it is reminded at the check date) or `<daimon-result>`; the owner's `report` |
 | `progress` | something still runs | the same; a worker registered for it wakes the executor at its end, and puts the check off meanwhile |
-| `blocked` | needs somebody, or its checks ran out; shown to the human | any later answer, report or end of the work reopens it; the owner's `report` closes it |
+| `blocked` | needs somebody, or its checks ran out; its owner is told, and `/pending` lists it apart. Only what was opened for the person is shown to them | any later answer, report or end of the work reopens it; the owner's `report` closes it |
 | `done`, `declined` | closed | a new consultation that names it (a `follow` that reopens the same one is a later change); the owner's `report` with `declined`, while its executor is not done |
 
 A request served here is reminded only while nothing works on it: while it waits
