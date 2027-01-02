@@ -281,6 +281,42 @@ fn it_stays_in_a_pause_that_the_other_release_does_not_read() {
     assert_eq!(crossing.waits(None), None);
 }
 
+/// #2189: while a request made on something heard is open, whoever it is of, it
+/// does not leave for a release that does not know that; with none, it does.
+#[test]
+fn a_request_made_on_something_heard_keeps_it_from_an_earlier_release() {
+    for (says, known) in [(5, false), (6, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let says = format!("echo '{{\"ok\":true,\"state\":{says},\"error\":null}}'");
+        let this = between(dir.path(), &says, &json!({}));
+        let store = dir.path().join("flag.sqlite");
+        let mut flag = FlagStore::open(&store).unwrap();
+        this.reads_pause(Arc::new(Flag(Mutex::new(FlagStore::open(&store).unwrap()))));
+        assert_eq!(this.waits(None), None);
+        let from = daimon_engine_flag::ConversationKey::new("100:1");
+        let request = daimon_engine_flag::Obligation {
+            id: "direct:one".into(),
+            requester: from.clone(),
+            executor: daimon_engine_flag::ConversationKey::new("100:2"),
+            instruction: "i".into(),
+            author: json!({"on_heard": {"place": "kitchen", "microphone": "table", "at": 1}}),
+            state: "open".into(),
+            epoch: String::new(),
+        };
+        flag.register_obligation(&request, 1).unwrap();
+        let holds =
+            |w: Option<&str>| w.is_some_and(|w| w.contains("direct:one") && w.contains("other"));
+        // Before that release has answered too.
+        assert!(known || holds(this.waits(None).as_deref()));
+        waits_for(&this, None, |w| {
+            lock(&this.next).state.is_some() && holds(w) != known
+        });
+        assert_eq!(this.knows_heard(), Some(known));
+        flag.withdraw(&from, None, 2).unwrap();
+        assert_eq!(this.waits(None), None);
+    }
+}
+
 /// A being that is only in the app never leaves for a release that cannot serve
 /// one, by that release's own word; one on Telegram is not asked about.
 #[test]

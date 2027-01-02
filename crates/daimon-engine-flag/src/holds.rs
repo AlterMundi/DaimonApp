@@ -115,9 +115,9 @@ impl FlagStore {
             }
         }
         if !all.is_empty() {
-            let locks = crate::pauses::locked();
+            let locks = crate::pauses::locked()?;
             for (row, (pid, start)) in &mut all {
-                row.current = self.holder(&row.conversation, &locks) == Some(*pid)
+                row.current = self.holder(&row.conversation, &locks)? == Some(*pid)
                     && started(*pid).as_ref() == Some(start);
             }
         }

@@ -1697,10 +1697,19 @@ fn admit_in(
 ) -> Result<Admission, FlagError> {
     let owner = owner_in(tx, key)?;
     let handover = handover_of(tx, key)?.is_some();
+    // What was heard and what another gave are two things, also under one id.
+    let (heard, row) = (crate::heard::given(entry, payload), crate::heard::ROW);
+    let (id, same) = match heard {
+        Some(id) => (
+            id,
+            format!("json_extract(payload, '$.dedup') = ?2 AND {row}"),
+        ),
+        None => (dedup, format!("dedup = ?2 AND NOT {row}")),
+    };
     let existing: Option<(i64, Option<String>, bool)> = tx
         .query_row(
-            "SELECT seq, taken_by, applied FROM journal WHERE conversation = ?1 AND dedup = ?2",
-            params![key.as_str(), dedup],
+            &format!("SELECT seq, taken_by, applied FROM journal WHERE conversation = ?1 AND {same} ORDER BY seq LIMIT 1"),
+            params![key.as_str(), id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)),
         )
         .optional()?;
@@ -1741,7 +1750,7 @@ fn admit_in(
             |r| r.get(0),
         )
         .optional()?;
-    if let Some(seq) = told {
+    if let Some(seq) = told.filter(|_| heard.is_none()) {
         return Ok(Admission::Journaled {
             seq: u(seq),
             duplicate: true,
@@ -1763,6 +1772,14 @@ fn admit_in(
             id: admission,
         });
     }
+    let label;
+    let dedup = if heard.is_some() {
+        label = crate::heard::label(tx, key)?;
+        &label
+    } else {
+        crate::heard::cede(tx, key, dedup)?;
+        dedup
+    };
     tx.execute(
             "INSERT INTO journal(conversation, entry, kind, dedup, payload, at) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
             params![key.as_str(), entry.as_str(), kind.as_str(), dedup, payload.to_string(), i(now)],

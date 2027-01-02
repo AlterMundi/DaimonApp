@@ -23,6 +23,49 @@ use crate::{Admission, ConversationKey, EntryPoint, FlagError, IngressKind};
 /// The module that brings it.
 pub const MODULE: &str = "heard";
 
+/// Whether a row of the journal is something heard, by who gave it and never by
+/// its id. One is found by the id that its payload says ([`given`]); the journal's
+/// own `dedup`, which no two rows of a conversation share, is for the others: of
+/// something heard it is a label that nobody gave ([`label`]), and it is another
+/// one as soon as somebody else gives that text ([`cede`]). The table is as it
+/// was, and an earlier release reads each row as before.
+pub(crate) const ROW: &str = "(entry = 'alert' AND json_extract(payload, '$.module') IS 'heard'
+    AND json_type(payload, '$.dedup') IS 'text')";
+
+/// The id that whoever heard it gave, of an item that is something heard.
+pub(crate) fn given(entry: EntryPoint, payload: &Value) -> Option<&str> {
+    let heard = entry == EntryPoint::Alert && payload["module"] == MODULE;
+    payload["dedup"].as_str().filter(|_| heard)
+}
+
+/// A text that no row of the conversation's journal has.
+pub(crate) fn label(conn: &Connection, key: &ConversationKey) -> Result<String, FlagError> {
+    loop {
+        let sql = "SELECT lower(hex(randomblob(16)))";
+        let label: String = conn.query_row(sql, [], |r| r.get(0))?;
+        let sql = "SELECT EXISTS(SELECT 1 FROM journal WHERE conversation = ?1 AND dedup = ?2)";
+        if !conn.query_row(sql, params![key.as_str(), label], |r| r.get(0))? {
+            return Ok(label);
+        }
+    }
+}
+
+/// Another gives this id: what was heard leaves it, if it has it as its label (or
+/// as its id, by a release from before the labels).
+pub(crate) fn cede(conn: &Connection, key: &ConversationKey, dedup: &str) -> Result<(), FlagError> {
+    let sql = format!("SELECT seq FROM journal WHERE conversation = ?1 AND dedup = ?2 AND {ROW}");
+    let seq: Option<i64> = conn
+        .query_row(&sql, params![key.as_str(), dedup], |r| r.get(0))
+        .optional()?;
+    if let Some(seq) = seq {
+        conn.execute(
+            "UPDATE journal SET dedup = ?2 WHERE seq = ?1",
+            params![seq, label(conn, key)?],
+        )?;
+    }
+    Ok(())
+}
+
 const HOUR: u64 = 3_600_000;
 
 /// The longest that its answer is waited for.
@@ -159,13 +202,19 @@ impl FlagStore {
     /// Gives something heard ([`payload`]) to a conversation, or to the one
     /// that receives what names none, once for its id. `None`: none is named and
     /// none receives it, and nothing is written. Nor is it where the release
-    /// that serves that one does not know it ([`FlagError::NotRead`]).
+    /// that serves that one does not know it ([`FlagError::NotRead`]), nor while
+    /// any that may come to have it would lose where it was heard, or that is not
+    /// known ([`FlagError::NotYet`], [`crate::installed`]). This is the one way in,
+    /// whoever names whom.
     pub fn journal_heard(
         &mut self,
         to: Option<ConversationKey>,
         mut payload: Value,
+        releases: &Path,
         now: u64,
     ) -> Result<Option<Taken>, FlagError> {
+        // Until this is written no other release comes to serve.
+        let _held = crate::installed::all_keep_heard(self, releases)?;
         let tx = self.tx()?;
         let receives = receives_in(&tx)?;
         let Some(to) = to.or_else(|| receives.as_ref().map(|r| r.conversation.clone())) else {
@@ -183,8 +232,11 @@ impl FlagStore {
         let admission = journal_in(&tx, &to, door, kind, &dedup, &payload, now)?;
         // Of the same one given again, how it came in the first time.
         let held = tx.query_row(
-            "SELECT json_extract(payload, '$.heard.cap.past') = 1 FROM journal
-             WHERE conversation = ?1 AND dedup = ?2",
+            &format!(
+                "SELECT json_extract(payload, '$.heard.cap.past') = 1 FROM journal
+                 WHERE conversation = ?1 AND json_extract(payload, '$.dedup') = ?2 AND {ROW}
+                 ORDER BY seq LIMIT 1"
+            ),
             params![to.as_str(), dedup],
             |r| r.get::<_, Option<bool>>(0),
         );

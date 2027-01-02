@@ -36,6 +36,7 @@ mod gateway;
 mod handover;
 pub mod heard;
 mod holds;
+pub mod installed;
 mod intent;
 mod journal;
 mod local_topics;
@@ -64,8 +65,8 @@ pub use holds::{HoldRow, HoldSaid};
 pub use intent::WithdrawalIntent;
 pub use journal::{Admission, EntryPoint, IngressKind, JournalEntry, typed_command};
 pub use obligation::{
-    Asked, EffectAdmission, OPENER, OVER_MATRIX, Obligation, ObligationEvent, Request, SWEPT,
-    TakenConsultation, request_content,
+    Asked, EffectAdmission, OPENER, OVER_MATRIX, Obligation, ObligationEvent, OnHeard, Request,
+    SWEPT, TakenConsultation, request_content,
 };
 pub use outbox::{OutItem, OutState};
 pub use pauses::{Pause, PauseAnswer, PauseAsk, PauseCame, PauseState, writer_lock};
@@ -281,4 +282,16 @@ pub enum FlagError {
         "{0} is not served by a release that knows what is `{1}`, so nothing was written. Give it again once `daimon-release status` has it on one that does: a conversation crosses at its first rest, and one that is closed when somebody writes there"
     )]
     NotRead(ConversationKey, &'static str),
+    /// What a microphone heard may come to a release that would lose where, or
+    /// that is not known: in words.
+    #[error(
+        "what a microphone heard is not taken yet, and nothing was written: {0}. Give it again once that is over"
+    )]
+    NotYet(String),
+    /// Who holds a lock could not be read: it is not that nobody does.
+    #[error("whether a conversation is served now is not known: {0}")]
+    Locks(std::io::Error),
+    /// A request made on something heard is open, by its words.
+    #[error("{0} is open, and an earlier release would lose where it was heard")]
+    OpenOnHeard(String),
 }

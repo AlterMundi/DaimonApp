@@ -27,7 +27,7 @@ use crate::events::EventKind;
 use crate::ids::{ConsultationId, ConversationId, HoldId, OriginalId, Timestamp};
 use crate::model::{
     Commission, CommissionState, Consultation, ConsultationState, Delivery, DeliveryState, Hold,
-    HoldScope, ModuleRecord, Phase, SessionState,
+    HoldScope, ModuleRecord, Original, Phase, Producer, SessionState,
 };
 
 use super::{Core, turns::CORRECTIONS};
@@ -1025,10 +1025,7 @@ impl Core {
                 if let Some(o) = &o {
                     s.idx.original(o, false);
                 }
-                if let Some(key) = o
-                    .as_ref()
-                    .and_then(|o| o.dedup.clone().map(|d| (o.conversation.clone(), d)))
-                {
+                if let Some(key) = o.as_ref().and_then(Original::key) {
                     s.dedup.remove(&key);
                 }
                 o.is_some()
@@ -1284,10 +1281,11 @@ impl Core {
                 return Ok(None);
             };
             let known = match &key {
-                Some(ReturnKey::Event(event)) => core
-                    .state
-                    .dedup
-                    .contains_key(&(c.from.clone(), event.clone())),
+                Some(ReturnKey::Event(event)) => {
+                    core.state
+                        .dedup
+                        .contains_key(&(c.from.clone(), Producer::Own, event.clone()))
+                }
                 Some(ReturnKey::Given(id)) => core.state.originals.contains_key(id),
                 None => false,
             };

@@ -506,7 +506,10 @@ impl FlagStore {
         Ok(self
             .conn
             .query_row(
-                "SELECT applied FROM journal WHERE conversation = ?1 AND dedup = ?2",
+                &format!(
+                    "SELECT applied FROM journal WHERE conversation = ?1 AND dedup = ?2 AND NOT {}",
+                    crate::heard::ROW
+                ),
                 params![key.as_str(), dedup],
                 |r| r.get::<_, i64>(0),
             )

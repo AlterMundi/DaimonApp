@@ -2444,6 +2444,81 @@ fn what_is_heard_is_answered_up_to_the_bound_and_the_conversation_says_so() {
     s.complete(&sid, &turn, "here");
 }
 
+/// #2189: who gave something says which it is, and never its id: what was heard,
+/// an alert and a word of the core's own ledger under one text are three, in any
+/// order, and each given again is the one that there was. So it is after a restart,
+/// and where an earlier release wrote them again and lost who gave one.
+#[test]
+fn the_same_id_of_two_producers_is_two_things_in_any_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = || CoreConfig {
+        adapter: daimon_core::contract::AdapterConfig::default(),
+        ..limited()
+    };
+    for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0], [1, 0, 2]] {
+        let path = dir.path().join(format!("{order:?}.sqlite"));
+        let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
+        s.conversation("c1", "alpha");
+        let give = |s: &mut Sim, who: usize| {
+            let name = [
+                "heard, on somebody else's words",
+                "alerts",
+                "session_request",
+            ][who];
+            let heard = serde_json::json!({"chat_type": null, "raw": null, "heard": {"place": "kitchen", "microphone": "table", "at": 1}});
+            let t = s.t();
+            let incoming = daimon_core::engine::Incoming {
+                conversation: c("c1"),
+                author: Author::Module { name: name.into() },
+                surface: Surface::Internal,
+                kind: InputKind::Text,
+                text: name.into(),
+                attachments: Vec::new(),
+                return_address: daimon_core::model::ReturnAddress {
+                    surface: Surface::Internal,
+                    conversation: "c1".into(),
+                    message: None,
+                },
+                audience: Audience::Everyone,
+                dedup: Some("gone_back:c-e0000000004".into()),
+                envelope: (who == 0).then(|| serde_json::from_value(heard).unwrap()),
+                wake: daimon_core::model::WakeClass::Routine,
+            };
+            let before = s.core.received_before(&incoming).cloned();
+            let got = s.core.receive(t, incoming).unwrap();
+            assert_eq!(before, got.duplicate.then(|| got.original.clone()));
+            got
+        };
+        let first: Vec<_> = order.iter().map(|who| give(&mut s, *who)).collect();
+        assert!(first.iter().all(|r| !r.duplicate), "{order:?}: {first:?}");
+        for after in ["now", "a restart", "an earlier release"] {
+            if after == "an earlier release" {
+                let t = s.t();
+                s.core.stop(t, &c("c1"), &human()).unwrap();
+                s.core.set_heard_aside(t).unwrap();
+            }
+            if after != "now" {
+                let now = s.now + 10;
+                drop(s);
+                if after == "an earlier release" {
+                    written_before(&path, "original");
+                }
+                s = Sim::reopen(&path, config(), caps(), now);
+                let t = s.t();
+                s.core.serves_again(t).unwrap();
+            }
+            for (who, first) in order.iter().zip(&first) {
+                let again = give(&mut s, *who);
+                assert!(
+                    again.duplicate && again.original == first.original,
+                    "{after} {order:?} {who}"
+                );
+            }
+        }
+        assert_eq!(s.core.originals().count(), 3);
+    }
+}
+
 /// #2189: what joins the turn that answers another counts as one with its own:
 /// a loudspeaker heard by its microphone does not go on for ever in one turn.
 #[test]
@@ -2659,7 +2734,7 @@ fn what_was_heard_and_a_turn_has_ends_first_or_a_person_closes_it() {
     assert_eq!(s.core.heard_begun(), [(c("c1"), one.clone())]);
     let t = s.t();
     let no = s.core.set_heard_aside(t).unwrap_err().to_string();
-    assert!(no.contains(&one.0) && no.contains("under way"), "{no}");
+    assert!(no.contains(&one.0) && no.contains("is open"), "{no}");
     assert!(s.core.owes_heard_aside());
     let t = s.t();
     let closed = s.core.close_projects(t, "it does not start").unwrap();

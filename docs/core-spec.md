@@ -1268,7 +1268,9 @@ its harness's subagents, what it asks and what it registers are of that one.
   dispatches nothing, and `Core::serves_again` takes them away.
   The same for what a microphone heard (#2189): `Core::set_heard_aside` takes
   what waits out of what an earlier release reads, with the origin of the rest,
-  and `Core::serves_again` puts it back; one that a turn has refuses it.
+  and `Core::serves_again` puts it back; one that a turn has refuses it, and so does an open request
+  made on that, by a conversation here or to it (`Core::heard_open`), which holds
+  the crossing to such a release (`Successor::knows_heard`).
   `Core::close_projects` closes, by a person's order
   and with no harness, all that was begun, something heard among it, with its reason to whoever asked.
 
