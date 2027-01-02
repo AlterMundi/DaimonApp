@@ -210,6 +210,70 @@ fn what_is_not_kept_is_said_and_what_cannot_be_read_is_an_error() {
     assert!(matches!(door.answer(&events), Err(Refusal::Unavailable(_))));
 }
 
+/// Its entry writes `human` of whoever wrote in a group, and a document may not be
+/// there any more. What is not of the person never comes as theirs.
+#[test]
+fn a_row_is_of_the_person_only_where_its_document_is() {
+    let mut being = Being::new();
+    let wrote = |id: &str, author: Value| wrote(id, &author, "Hola", &json!([]));
+    let mut mention = wrote("o-5", human());
+    mention["surface"] = "matrix".into();
+    mention["dedup"] = "tribu:1".into();
+    let mut presumed = wrote("o-6", human());
+    presumed["envelope"] = json!({"chat_type": null, "raw": null, "author": "presumed"});
+    for (seq, doc) in [
+        (1, wrote("o-1", human())),
+        (2, wrote("o-2", json!({"kind": "human", "id": "999"}))),
+        (3, wrote("o-3", json!({"kind": "module", "name": "goal"}))),
+        (5, mention),
+        (6, presumed),
+    ] {
+        being.keeps("original", &doc);
+        let words = Some(("original", doc["id"].as_str().unwrap()));
+        being.linked(
+            seq,
+            "original",
+            "1:8",
+            words,
+            None,
+            &json!({"role": "human"}),
+        );
+    }
+    let gone = Some(("original", "o-none"));
+    being.linked(4, "original", "1:8", gone, None, &json!({"role": "human"}));
+    let authored = json!({"role": "authored"});
+    being.linked(
+        7,
+        "original",
+        "1:8",
+        Some(("original", "o-3")),
+        None,
+        &authored,
+    );
+    let all = page(
+        &mut being.door(),
+        &json!({"operation": "stream.events", "before": 0}),
+    );
+    let who = |doc: &Map<String, Value>| {
+        let of = |name| Some(doc.get(name)?.as_str()?.to_owned());
+        (of("role").unwrap(), of("author"))
+    };
+    let all: Vec<_> = (all.items.iter())
+        .map(|i| who(i.doc.as_ref().unwrap()))
+        .collect();
+    let peer = |name: &str| ("peer".to_owned(), Some(name.to_owned()));
+    let expected = [
+        ("human".to_owned(), None),
+        peer("another person"),
+        peer("goal"),
+        peer("author unknown"),
+        peer("tribe-member"),
+        peer("author unknown"),
+        ("authored".to_owned(), None),
+    ];
+    assert_eq!(all, expected);
+}
+
 /// That a row points to it is no permission.
 #[test]
 fn nothing_said_to_another_is_given() {
@@ -270,6 +334,33 @@ fn a_document_kept_apart_is_read_unless_an_earlier_release_wrote_it_since() {
 }
 
 #[test]
+fn the_past_is_read_unless_the_core_has_that_document() {
+    let mut being = Being::new();
+    let path = being.dir.path().join("beside.bin");
+    std::fs::write(&path, b"beside").unwrap();
+    let digest = digest_of(b"beside".as_slice()).unwrap().0;
+    let file = json!([{"name": "b", "media_type": "text/plain", "bytes": 6,
+        "digest": digest, "kept_at": path}]);
+    being.keeps("past_original", &wrote("o-1", &human(), "", &file));
+    being.keeps("past_delivery", &said("d-1", &human(), "old"));
+    let sha = digest.trim_start_matches("sha256:");
+    let links = json!({"files": [{"name": "b", "media_type": "text/plain", "bytes": 6,
+        "sha256": sha}]});
+    let at = Some(("original", "o-1"));
+    being.linked(1, "original", "1:8", at, None, &links);
+    being.row(2, "reply", "1:8", Some(("delivery", "d-1")));
+    let mut door = being.door();
+    assert_eq!(door.file(1, sha).unwrap().1, b"beside");
+    let text = |door: &mut Door| match door.answer(&Ask::Text { seq: 2 }) {
+        Ok(Answer::Text(t)) => t.text,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(text(&mut door), "old");
+    being.keeps("delivery", &said("d-1", &human(), "its own"));
+    assert_eq!(text(&mut door), "its own");
+}
+
+#[test]
 fn a_file_is_the_one_that_its_event_names() {
     let mut being = Being::new();
     let of = |body: &[u8]| digest_of(body).unwrap().0;
@@ -302,6 +393,61 @@ fn a_file_is_the_one_that_its_event_names() {
     assert_eq!(door.file(1, &beside).unwrap_err(), Refusal::Gone);
     std::fs::remove_file(&path).unwrap();
     assert_eq!(door.file(1, &beside).unwrap_err(), Refusal::Gone);
+}
+
+/// The core let go of it once it was sent, and the 30 days are over.
+#[test]
+fn a_file_that_a_row_names_is_given_from_where_it_is_kept_for_as_long_as_its_row() {
+    use daimon_engine_flag::{
+        FlagStore, gateway_files, keep_gateway_file, kept_files, stage_gateway_file,
+    };
+    let mut being = Being::new();
+    let store = being.dir.path().join("flag.sqlite");
+    let flags = FlagStore::open(&store).unwrap();
+    let mut shas = Vec::new();
+    for (seq, body, named) in [(1, b"named", true), (2, b"other", false)] {
+        let sha = stage_gateway_file(&store, body).unwrap();
+        if named {
+            assert!(keep_gateway_file(&store, &sha).unwrap());
+        }
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60 * 24 * 3600);
+        std::fs::File::open(gateway_files(&store).join(&sha))
+            .and_then(|f| f.set_modified(old))
+            .unwrap();
+        let id = format!("d-{seq}");
+        let mut sent = said(&id, &human(), "");
+        sent["file"] = json!({"path": "r", "name": "r", "media_type": "text/plain", "bytes": 5,
+            "digest": format!("sha256:{sha}")});
+        being.keeps("delivery", &sent);
+        let links = json!({"files": [{"name": "r", "media_type": "text/plain", "bytes": 5,
+            "sha256": sha}]});
+        being.linked(seq, "reply", "1:8", Some(("delivery", &id)), None, &links);
+        shas.push(sha);
+    }
+    flags.bound_gateway_files(&store).unwrap();
+    let mut door = Door::at(&being.dir.path().join(FILE), "100", Some(store.clone())).unwrap();
+    assert_eq!(door.file(1, &shas[0]).unwrap().1, b"named");
+    assert_eq!(door.file(2, &shas[1]).unwrap_err(), Refusal::Gone);
+    // How much they take, and which of them no row names.
+    for body in [&b"of no row"[..], b"of the old store"] {
+        let sha = stage_gateway_file(&store, body).unwrap();
+        assert!(keep_gateway_file(&store, &sha).unwrap());
+        shas.push(sha);
+    }
+    let old = Connection::open(being.dir.path().join("telegram.sqlite3")).unwrap();
+    old.execute_batch("CREATE TABLE integrator_stream(doc TEXT)")
+        .unwrap();
+    let doc = json!({"files": [{"sha256": shas[3]}]}).to_string();
+    old.execute("INSERT INTO integrator_stream VALUES(?1)", [doc])
+        .unwrap();
+    let config: Config = serde_json::from_value(json!({
+        "person": "100", "index": being.dir.path().join(FILE), "files": store}))
+    .unwrap();
+    let told = crate::files(&config, true).unwrap();
+    let all = (told.files, told.bytes, told.not_named, told.not_named_bytes);
+    assert_eq!(all, (3, 30, 1, 9));
+    assert_eq!(told.let_go, 0, "its row may be to come: it is of this hour");
+    assert!(kept_files(&store).join(&shas[2]).exists());
 }
 
 #[test]

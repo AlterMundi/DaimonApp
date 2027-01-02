@@ -63,8 +63,8 @@ pub use away::PutAway;
 pub use bot::BotBudget;
 pub use commands::{COMMAND_WAIT_MS, ClosedCommand, CommandAdmission};
 pub use gateway::{
-    GatewayDelivery, GatewayFile, JournalOutcome, gateway_files, read_gateway_file,
-    stage_gateway_file,
+    GatewayDelivery, GatewayFile, JournalOutcome, all_kept, gateway_files, keep_gateway_file,
+    kept_files, let_go_gateway_file, read_gateway_file, read_kept_file, stage_gateway_file,
 };
 pub use given::{Gave, Given, Giving, Known, Way, identity};
 pub use handover::{Handover, Step, StopOutcome, WriterEvidence};

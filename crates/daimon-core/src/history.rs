@@ -29,6 +29,11 @@ use crate::model::{
     TurnState,
 };
 
+/// What the kind of a document begins with that the old Gateway had, and that
+/// was brought here for its words alone (`scripts/topic/seed_being_index.py`).
+/// It is read here and by the door of the apps: no rule of the core loads it, so
+/// nothing that is old is taken for something that came.
+pub const PAST: &str = "past_";
 /// The most one answer has of the record, in bytes.
 pub const PAGE_BYTES: usize = 12 * 1024;
 /// What a search gives at once.
@@ -295,8 +300,9 @@ impl<'a> Record<'a> {
     ) -> Result<(), rusqlite::Error> {
         let mut all = self
             .conn
-            .prepare("SELECT body FROM docs WHERE kind IN (?1, ?2) AND id NOT LIKE '%' || ?3 ORDER BY id DESC")?;
-        let mut rows = all.query(params![kind, self.apart(kind), STANDS])?;
+            .prepare("SELECT body FROM docs WHERE kind IN (?1, ?2, ?3) AND id NOT LIKE '%' || ?4 ORDER BY id DESC")?;
+        let past = format!("{PAST}{kind}");
+        let mut rows = all.query(params![kind, self.apart(kind), past, STANDS])?;
         while let Some(row) = rows.next()? {
             if Instant::now() >= self.until {
                 self.cut = true;
@@ -314,6 +320,18 @@ impl<'a> Record<'a> {
         Ok(())
     }
 
+    /// What the old Gateway had, by its id, with what its record said of who wrote
+    /// it (`recorded`): data that attributes nothing.
+    fn before(&self) -> Result<BTreeMap<OriginalId, String>, rusqlite::Error> {
+        let sql =
+            "SELECT id, coalesce(json_extract(body, '$.recorded'), '{}') FROM docs WHERE kind = ?1";
+        let mut all = self.conn.prepare(sql)?;
+        let all = all.query_map([format!("{PAST}original")], |r| {
+            Ok((OriginalId::new(r.get::<_, String>(0)?), r.get(1)?))
+        })?;
+        all.collect()
+    }
+
     /// Everything said here that `wanted` takes, by the turn it is of.
     fn fragments(
         &mut self,
@@ -323,11 +341,17 @@ impl<'a> Record<'a> {
         let reader = self.reader;
         let read_in = std::mem::take(&mut self.read_in);
         let mut asked_by = BTreeMap::new();
+        let before = self.before()?;
         self.each::<Original>("original", |o| {
             let turn = read_in.get(&o.id);
             asked_by.insert(o.id.clone(), Readers::of(&o.audience));
             if o.conversation == reader.conversation && wanted(turn) {
-                all.push(Fragment::received(o, turn.cloned(), reader.human.as_ref()));
+                let recorded = before.get(&o.id);
+                let mut one = Fragment::received(o, turn.cloned(), reader.human.as_ref());
+                if let Some(said) = recorded {
+                    one.who = unattributed(said);
+                }
+                all.push(one);
             }
         })?;
         self.read_in = read_in;
@@ -893,6 +917,24 @@ impl Fragment {
             readers: Readers::of(&d.audience),
         }
     }
+}
+
+/// Nobody is known to have written it, whatever the old record said, which goes
+/// beside it as what it is.
+fn unattributed(recorded: &str) -> String {
+    let said: serde_json::Value = serde_json::from_str(recorded).unwrap_or_default();
+    let of = |what: &str| {
+        let value = said[what].as_str()?;
+        Some(format!("{what} {}", margin::name(value)))
+    };
+    let said: Vec<_> = ["role", "name"].into_iter().filter_map(of).collect();
+    if said.is_empty() {
+        return "author unknown (the old record does not say; nobody's request)".into();
+    }
+    format!(
+        "author unknown (the old record says: {}; that proves nobody, and it is nobody's request)",
+        said.join(", ")
+    )
 }
 
 /// An author, in words that lend nobody the paired human's trust.

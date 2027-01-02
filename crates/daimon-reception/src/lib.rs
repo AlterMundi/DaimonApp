@@ -13,6 +13,7 @@
 
 mod accept;
 mod cores;
+mod files;
 mod give;
 mod grants;
 mod permits;
@@ -41,6 +42,7 @@ use serde_json::{Map, Value};
 
 pub use accept::Accepts;
 use cores::{Cores, Lacks};
+pub use files::{Files, files};
 pub use grants::{Device, Grants, Unknown};
 pub use permits::{Act, Authority, Gives, Permits};
 pub use sounds::Sounds;
@@ -268,16 +270,14 @@ impl Door {
 
     /// Opens the index. What it points to is opened when it is asked for.
     pub fn open(config: &Config) -> Result<Self, Refusal> {
-        let mut door = Self::at(&config.index, &config.person)?;
-        door.store.clone_from(&config.files);
-        Ok(door)
+        Self::at(&config.index, &config.person, config.files.clone())
     }
 
-    fn at(index: &Path, person: &str) -> Result<Self, Refusal> {
+    fn at(index: &Path, person: &str, store: Option<PathBuf>) -> Result<Self, Refusal> {
         Ok(Self {
             index: Reader::open(index, person)?,
-            cores: Cores::of(person),
-            store: None,
+            cores: Cores::of(person, store.clone()),
+            store,
         })
     }
 
@@ -371,6 +371,13 @@ impl Door {
         let doc = serde_json::from_str::<Option<Map<String, Value>>>(&row.links);
         let mut doc = doc.ok().flatten();
         if let Some(doc) = &mut doc {
+            if row.kind == "original"
+                && doc.get("role").is_some_and(|role| role == "human")
+                && let Some(another) = self.another(row, known)?
+            {
+                doc.insert("role".into(), "peer".into());
+                doc.insert("author".into(), another.into());
+            }
             // How its text is cut is of the row that it was made from.
             doc.remove("cut");
             doc.remove("chars");
@@ -396,6 +403,18 @@ impl Door {
             text,
             doc,
         })
+    }
+
+    /// Who wrote a row that says that the person did, if its document says another.
+    /// One with no words has no document, and is as it was written.
+    fn another(&mut self, row: &Line, known: &Known) -> Result<Option<String>, Refusal> {
+        let Some(at) = &row.words else {
+            return Ok(None);
+        };
+        match known.get(&at.core) {
+            Some(of) => Ok(self.cores.another(of, at)?),
+            None => Ok(Some("author unknown".into())),
+        }
     }
 
     /// The words of a row; none where it has none.

@@ -95,6 +95,57 @@ conversation, a file; then **the person** writes one message from there. It has 
 the conversation, answered once, with its original saying which door gave it and which client.
 Then the same with one that sleeps, a file, and a recording.
 
+## The history of before, and its limits
+
+`scripts/topic/seed_being_index.py` brings to the index what the old Gateway had, once in each
+house (`plan`, then `apply`; it says what it does at its head). It writes what the source
+recorded: what was not recorded is not said.
+
+- **Who sees it.** Every document that it makes is for the paired person alone. What was said
+  before in a conversation of a group is seen in the app by them and by nobody else: the others
+  have it where they had it. `plan` counts, by conversation, what the old web showed to another
+  person, and where there is any `apply` writes nothing until it is decided.
+- **Before the door of a house is opened, `left to their entries` is zero.** What an entry wrote, or puts
+  in the index as it starts, is its own, and the pass leaves it out. Where an entry did not start
+  on this release yet, its rows are not in the index, and the door would not show them. So: that entry
+  has started on this release, and then `seed_being_index.py check STORE` says `"left to their entries": {}`.
+- **Where its words are.** Every row that the pass writes with words or files has a document of its
+  own. None is said to be one that the core had: where the core had the same words, the being finds
+  them twice in its own record (`seen twice`). A row that an entry wrote stays as it wrote it; only where it does
+  not say where the words are of what went over Matrix, the pass says it (`its place filled`).
+- **Who wrote it** is not said of any row that the pass writes: `author unknown`, for an app and in the
+  record of the being. What the old record said is beside it as data, in `recorded`
+  ([the contract](../gateway-client-api-v1.md)). Nothing is inferred.
+- **What is there twice.** An answer that the old engine published again in the general is left out where
+  the row of its very turn is in the same conversation with the same words (`published again`).
+  Nothing else is joined: what the record has twice, as a notice that was repeated, is there twice.
+- **Where it lives.** A row that is of another conversation now goes there, and what the pass had
+  written of it in the earlier one is taken away once the index says so. Where that core is open,
+  `apply` says how many stay and ends with 3: another run does the rest.
+- **Files that only the source's table names** (`only in their table`) are counted apart: their rows
+  do not link them, so the app cannot open them and nothing keeps them: a staged one goes after its
+  30 days.
+- **How much it is.** Measured on a copy of one house (02/01/2027), in about 130 s: 158,238 rows, of which 6,705
+  are text and 142,568 in the index. Of these, 28,701 are as an entry wrote them (of 146 the pass says where
+  the words are), 44,370 have a document of their own (`seen twice`: 34,121) and 69,497 have nothing to
+  read. Left out: 7,813 that two entries put as they start on this release, and 1,152 published again.
+  Of those that the pass wrote, also as text, the record said `human` of 10,920, `authored` of
+  4,860 and `peer` of 11; of 32,288 with something to read it said nothing. The rows name 73 files, 89 MB. Another 341 rows have files in their source's
+  table only, all of them there yet. The old web had shown nothing to another person.
+- **The block for the machine** that an answer ended with is not in its words, as it was not in what
+  was published; where the links did not have it as `claim` they have it as `block`.
+
+## The files that rows name
+
+They are in `FLAG_STORE.kept`, for as long as the row that names them: a second name of the file, and no
+copy, so it has to be in the same file system as `FLAG_STORE.files`. How much they take, and how
+much of it no row names any more:
+
+    bin/daimon-reception files ~/.config/daimon-reception/door.json
+    bin/daimon-reception files ~/.config/daimon-reception/door.json let-go   # those that no row names go
+
+Past 5 GB the entries say so in their log, each hour, and remove none.
+
 ## Use it
 
 The door and the web do not know what was given by the other one: each has its own name for what

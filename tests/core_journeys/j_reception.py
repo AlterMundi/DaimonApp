@@ -39,6 +39,8 @@ R8. an order is none of its words: what the Gateway makes of each thing that a
     door makes too, in the conversation that it says or in none. A stop phrase
     stops what works there. Each order is done or answered by who serves it, and
     no model reads it. The same recording many times at once is one.
+R9. a file that a turn makes for the app alone: the person opens it there once the turn
+    is settled, the core has let go of it and the entry has swept what was staged.
 
 usage: j_reception.py <daimon-entry> <daimon-reference-adapter> <telecodex (release)> [<earlier programs>]
 (daimon-engine-flag, daimon-reception and daimon-stream are taken from beside daimon-entry)
@@ -47,6 +49,7 @@ import concurrent.futures
 import hashlib
 import io
 import json
+import os
 import pathlib
 import re
 import shutil
@@ -759,6 +762,26 @@ def orders():
         assert door.speaks(many, same)[0] == 200 and receipts() == 5, receipts()
 
 
+def a_file_for_the_app():
+    with Gateway() as g, rig(g) as x, Door(g, x) as door:
+        door.give('Hazlo [fixture:file=modelo.glb]')
+
+        def made():
+            return [(e['seq'], f) for e in door.stream() if e['kind'] == 'reply' for f in e['doc'].get('files') or []]
+        [(seq, file)] = wait('its row', made)
+        digest = f'sha256:{file["sha256"]}'
+        wait('the core lets go of it', lambda: core_sql(x, f"SELECT count(*) FROM files WHERE digest='{digest}'") == [(0,)])
+        staged = x.root / 'flag.sqlite.files'
+        assert list(staged.iterdir())
+        for path in staged.iterdir():
+            os.utime(path, (time.time() - 31 * 24 * 3600,) * 2)
+        x.restart()
+        wait('the sweep', lambda: not list(staged.iterdir()))
+        with urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{door.port}/api/gateway/v1/stream/{seq}/files/{file["sha256"]}',
+                                                           headers={'authorization': f'Companion {SECRET}'}), timeout=40) as r:
+            assert hashlib.sha256(r.read()).hexdigest() == file['sha256']
+
+
 def with_the_earlier():
     """Words, an order and a recording, each with the earlier release installed, with it serving, and once it is retired."""
     with Gateway() as g, rig(g) as x, Door(g, x) as door:
@@ -836,4 +859,5 @@ if __name__ == '__main__':
         ('R4 a conversation that sleeps gets its words, and the general one has none of them', asleep),
         ('R6 where a message stands, a conversation that is put away, what is wrong, and what the person may', beside_the_messages),
         ('R7 what is said aloud keeps its place, and is written down once', spoken_in_order),
-        ('R8 an order is none of its words, and the same recording at once is one', orders)])
+        ('R8 an order is none of its words, and the same recording at once is one', orders),
+        ('R9 a file made for the app alone is opened there for as long as its row is', a_file_for_the_app)])
