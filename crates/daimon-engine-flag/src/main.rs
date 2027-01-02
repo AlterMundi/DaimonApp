@@ -422,7 +422,10 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
         "notice" | "notice-state" | "notice-withdraw" => {
             let (key, dedup) = (key()?, arg(args, 2)?);
             let stands = match args[0].as_str() {
-                "notice" => store.journal_notice(&key, dedup, arg(args, 3)?, t)?,
+                "notice" => {
+                    let releases = daimon_engine_flag::installed::folder()?;
+                    store.journal_notice(&key, dedup, arg(args, 3)?, &releases, t)?
+                },
                 "notice-withdraw" => (store.withdraw_notice(&key, dedup, t)).map_err(|e| e.to_string())?,
                 _ => store.notice_stands(&key, dedup).map_err(|e| e.to_string())?,
             };
@@ -435,7 +438,8 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
                 _ => (Some(key()?), 2),
             };
             let payload = heard::payload(arg(args, n)?, arg(args, n + 1)?, t)?;
-            let taken = store.journal_heard(to, payload, t).map_err(|e| e.to_string())?;
+            let releases = daimon_engine_flag::installed::folder()?;
+            let taken = store.journal_heard(to, payload, &releases, t).map_err(|e| e.to_string())?;
             let taken = taken.ok_or("no conversation is named, and none receives what comes for the being: name it, or write it with `receives KEY HOUR DAY`")?;
             if let Ok(Some(door)) = store.door(&taken.conversation) {
                 heard::ring(door, &taken.conversation);

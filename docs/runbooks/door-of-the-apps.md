@@ -6,6 +6,19 @@ read the same conversations, and both write in the same journals.
 
 Nothing of this needs root but the address, which is in the proxy.
 
+**It is installed and off until every release on the host knows it.** One from before the
+door would give a second time what it was given and nobody confirmed. So while one of them
+is installed, or serves a conversation, or that cannot be known, no entry takes anything
+from a door: the person is told which release it is, and nothing is written. Who keeps the
+releases retires it (`daimon-release retire REL`), and then the door may be turned on. It is
+the same look that what a microphone heard waits for
+(`crates/daimon-engine-flag/src/installed.rs`).
+
+**New devices are accepted by the web**, also once the door is on, until the page, the list of
+the devices and the way to take one back are served here, all three in one act: two that
+write the same permissions do not know what the other one has half done. So leave `accepts`
+out of the settings until then.
+
 ## Install it, with nobody using it
 
 1. **The release** has `bin/daimon-reception` and `bin/daimon-stream`.
@@ -21,7 +34,7 @@ Nothing of this needs root but the address, which is in the proxy.
    | `files` | the `flag_store` of the entries |
    | `devices` | `folder`: the `grants_dir` of the web, the same one; `settings`: the TOML of the web, which says for whom and for what they stand, below |
    | `state` | a folder of its own, 0700: until where the apps were told, for the next process |
-   | `accepts` | `entry`: its path in the Home (`/interaction/`), for a new device |
+   | `accepts` | leave it out for now, above: no new device asks here |
    | `alerts` | `person.json` of who watches the alerts. While the web watches them, leave it out |
    | `reads` | `command`, `voices`, `voice`: who reads aloud, and the voices with the file of each |
    | `sounds` | `folder`, `days`, `most`: where the recordings are kept, and the bounds of it |
@@ -39,7 +52,7 @@ Nothing of this needs root but the address, which is in the proxy.
    the web stays for as long as this door does, also once the web is gone.
 
    **How an app is cut.** The person takes its device back in their Home: what it asks next is
-   refused. Only they have devices here, and only they accept one, signed in at their Home.
+   refused. Only they have devices here. A new one is accepted in the web, as now.
    `/deny` in Telegram is of who writes to the Gateway, and does not cut an app.
 
    An order (`/stop`, a stop phrase, `/resume`, another command) is for who serves the
@@ -113,7 +126,8 @@ on its way or in doubt. Only the app knows what it has in doubt, so it is the ap
 4. With all the devices in use seen at the door, and not before, and the person of each one
    saying that it works and has nothing waiting to be sent, the proxy sends here also
    `/interaction/api/gateway/v1*`, `/interaction/pair*`, `/interaction/assets/pair*` and
-   `/interaction/api/interaction/access`, and the web may be turned off. New devices ask there.
+   `/interaction/api/interaction/access`, and the web may be turned off. Not before new devices
+   are accepted, listed and taken back here (above).
 
 ## The way back
 
@@ -123,12 +137,11 @@ on its way or in doubt. Only the app knows what it has in doubt, so it is the ap
   until the door is there or the person deletes that message.
 - **The door alone**: `systemctl --user disable --now daimon-reception`. Without the
   `reception.json` no entry takes anything from it.
-- **The release**: the one before does not have the program. Change the address first: the
-  unit has nothing to start. Its entries serve with `reception.json` there, which they do not read. What the person
-  wrote by the door and is not confirmed yet, also a recording that is not written down, is not
-  given to them: they would give it a second time. It is kept beside the journal, `rollback-check`
-  says how many there are, and this release takes them, once, when it serves again. An order
-  (`/stop`) goes to the one that serves.
+- **The release**: one from before the door is not installed while the door is in use, and with
+  one there nothing is taken. Who has to go back to one changes the address and
+  turns the door off first, lets each conversation answer what it was given, and then
+  installs it: it has no such program, and its entries serve with `reception.json` there,
+  which they do not read.
 - **What does not come back by itself**: a conversation that was put away stays so in the
   store, and the web shows it in the list as the others; a recording that the door kept
   is in its folder, not in that of the web.

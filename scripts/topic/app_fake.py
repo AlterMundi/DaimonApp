@@ -17,6 +17,7 @@ if how == 'before':
     sys.exit(1)
 with sqlite3.connect(store) as db:
     db.execute({TABLE!r})
+    db.execute('CREATE TABLE IF NOT EXISTS obligations(id, author, state)')  # which the store always has
     db.execute('INSERT OR IGNORE INTO gateway_answers VALUES(?, ?, ?, ?, NULL)', (id, key, home, text))
     [(there, words)] = db.execute('SELECT destination, text FROM gateway_answers WHERE id = ? AND conversation = ?', (id, key))
 sys.exit(1 if how or (there, words) != (home, text) else 0)

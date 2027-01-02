@@ -72,6 +72,9 @@ mod pause;
 mod pending;
 mod project;
 mod publication;
+#[cfg(test)]
+#[path = "../../daimon-engine-flag/tests/releases/mod.rs"]
+mod releases;
 mod role;
 mod rollback;
 mod sessions;

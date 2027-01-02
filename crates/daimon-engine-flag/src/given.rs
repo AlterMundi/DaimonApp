@@ -12,17 +12,20 @@
 //! way knows the other's (#2197). That it is not given twice is of the app, which
 //! changes of way with nothing in doubt.
 //!
-//! Nor does an earlier release know it: words for a conversation that one serves
-//! wait beside its journal until a later one does ([`crate::aside`]).
+//! Nor does an earlier release know it, and it would give a second time, under its
+//! own name, what it was given and nobody confirmed. So nothing is taken while one
+//! that may come to have it does not know it ([`crate::installed`]).
+
+use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension as _, params};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use crate::commands::admit_command_in;
-use crate::store::{FlagStore, i, journal_in, owner_in, stop_first_in};
+use crate::store::{FlagStore, i, journal_in, stop_first_in};
 use crate::{
-    Admission, CommandAdmission, ConversationKey, Engine, EntryPoint, FlagError, IngressKind, aside,
+    Admission, CommandAdmission, ConversationKey, EntryPoint, FlagError, IngressKind, installed,
 };
 
 /// The table, created with the store.
@@ -161,9 +164,19 @@ impl FlagStore {
     }
 
     /// Writes it in the journal of its conversation, for whoever serves it, if its
-    /// identity is new.
-    pub fn give(&mut self, it: Giving<'_>, now: u64) -> Result<Given, FlagError> {
+    /// identity is new. This is the one way in, whichever door it is.
+    ///
+    /// # Errors
+    /// A release that may come to have it would give it a second time, or is not
+    /// known ([`FlagError::NotYet`]): nothing is written. Or the store.
+    pub fn give(&mut self, it: Giving<'_>, releases: &Path, now: u64) -> Result<Given, FlagError> {
         let (key, content) = (ConversationKey::new(it.gave.to), it.gave.content());
+        // Until this is written no other release comes to serve. Of one that is
+        // there already it is not asked.
+        let _held = match known_in(&self.conn, it.dedup)? {
+            Some(_) => None,
+            None => Some(installed::all_know(&installed::DOOR, self, releases)?),
+        };
         let tx = self.tx()?;
         if let Some(known) = known_in(&tx, it.dedup)? {
             return Ok(if known.content == content {
@@ -205,13 +218,6 @@ impl FlagStore {
             let Admission::Journaled { .. } = taken else {
                 return Ok(Given::Refused("nobody takes what is for it"));
             };
-            if it.way == Way::Words
-                && crate::was_read(it.item)
-                && owner_in(&tx, &key)?.engine == Some(Engine::New)
-                && !aside::knows(&tx, &key, aside::DOOR)?
-            {
-                aside::apart(&tx, &key, it.dedup)?;
-            }
         }
         tx.execute(
             "INSERT INTO given(dedup, conversation, person, content, at) VALUES(?1, ?2, ?3, ?4, ?5)",

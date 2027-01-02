@@ -22,7 +22,7 @@ use crate::model::{
     Author, AuthorEvidence, BindingState, BoundAfter, ConsultScope, Consultation,
     ConsultationState, Conversation, Delivery, DeliveryKind, DeliveryState, Embodiment,
     FenceReason, Goal, GoalStatus, Hold, HoldScope, InputKind, InterruptCause, InterruptReason,
-    Obligation, ObligationState, Original, Phase, ProgressText, ProjectMark, Receipts,
+    Obligation, ObligationState, Original, Phase, Producer, ProgressText, ProjectMark, Receipts,
     RefusalReason, ResolveAction, ReturnAddress, Session, SessionState, Spend, StopRecord, Surface,
     SurfaceEnvelope, Turn, TurnClock, TurnKind, TurnResult, TurnState, WakeClass,
 };
@@ -3684,7 +3684,7 @@ impl Core {
         };
         let dedup = id.map(|id| format!("external:{id}"));
         if dedup.as_ref().is_some_and(|key| {
-            let key = (s.conversation.clone(), key.clone());
+            let key = (s.conversation.clone(), Producer::Own, key.clone());
             self.state.dedup.contains_key(&key)
         }) {
             return;

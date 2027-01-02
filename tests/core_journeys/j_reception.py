@@ -19,12 +19,11 @@ R4. a conversation that sleeps: the general one leaves the words in its journal
     and has nothing of them, not in its core, its stream nor its turns. They are
     answered there, and say who received them. The same when the person chooses
     it by writing `#its name` first, to no conversation in particular.
-R5. (only with the earlier release's programs) the earlier entry starts and
-    serves with the file that names the door, which it does not know; nothing is
-    given to it, and that is said. What a door gave it before, and it did not
-    confirm, is no second message there nor after: it waits for this release, also
-    a recording that was not written down yet. What came by the web the earlier one
-    has as always. This release goes on after it.
+R5. (only with the earlier release's programs) while that one is installed the door
+    gives nothing, be it words, an order or a recording: the person is told which
+    release it is, and nothing is written. The same where the releases cannot be
+    looked at. Going back to it sets nothing aside, and it serves. Once it is
+    retired, with another one of now beside this, the same message is taken, once.
 R6. beside the messages: where each one stands, for who gave it and never
     "it did not arrive" when it is not known; what the Gateway has under the same
     id of the app, which changes nothing of what the door says, and the other way;
@@ -68,7 +67,7 @@ import own_manager
 if __name__ == '__main__':
     own_manager.own()
 
-from harness import run
+from harness import Releases, run
 from j_app_stream import HUMAN, Gateway, core_sql
 from j_files import BIN, CHAT, THREAD, Rig, wait
 
@@ -761,85 +760,76 @@ def orders():
 
 
 def with_the_earlier():
-    earlier = pathlib.Path(sys.argv[4]) / 'daimon-entry'
+    """Words, an order and a recording, each with the earlier release installed, with it serving, and once it is retired."""
     with Gateway() as g, rig(g) as x, Door(g, x) as door:
         config = str(x.root / 'entry.json')
-
-        def stops():
-            x.entry.kill()
-            x.entry.wait(10)
 
         def asks(program, *args):
             p = subprocess.run([str(program), *args], capture_output=True, text=True, timeout=40)
             assert p.returncode in (0, 1), p.stderr
             return json.loads(p.stdout)
-        number = str(asks(earlier, 'takes-over', config)['state'])
 
-        def goes_back():
-            """To the earlier one, as the launcher of a Topic does it."""
-            stops()
-            said = asks(BIN / 'daimon-entry', 'rollback-check', config, '--for', number)
-            assert said['ok'], said
-            x.start(earlier)
-            return ' '.join(said.get('notes', []))
+        def journal(sql):
+            with closing(sqlite3.connect(x.root / 'flag.sqlite', timeout=10)) as flag:
+                return flag.execute(sql).fetchall()
 
-        def journal(sql, *args):
-            with closing(sqlite3.connect(x.root / 'flag.sqlite', timeout=10)) as flag, flag:
-                return flag.execute(sql, args).fetchall()
+        def all_of_it():
+            tables = ('journal', 'journal_aside', 'commands', 'told', 'given')
+            return {t: journal(f'SELECT * FROM {t} ORDER BY 1') for t in tables}, [o['text'] for o in x.observe()['originals']]
 
-        def words():
-            return [o['text'].split(' [')[0] for o in x.observe()['originals']]
+        def refused(why):
+            """Nothing of what is given is anywhere, and the person is told which release it is."""
+            was, ids = all_of_it(), []
+            for text in ('Nobody has this [fixture:reply=Ahora si]', '/stop'):
+                id, code, said = door.give(text)
+                assert code == 409 and why in json.dumps(said), (code, said)
+                ids.append(id)
+            code, said = door.speaks(sound(), str(uuid.uuid4()))
+            assert code == 409 and why in json.dumps(said), (code, said)
+            time.sleep(2)
+            assert all_of_it() == was, (was, all_of_it())
+            assert not (x.root / 'heard').exists()
+            return ids[0]
         id, code, _ = door.give('Before [fixture:reply=Antes]')
         assert code == 200
         answered(door, x, id, 'Antes')
-        # the entry ended before it confirmed what it was given, and one came by the web
-        stops()
-        [(of_web,)] = journal("SELECT payload FROM journal WHERE dedup = ?", f'door:{id}')
-        journal("UPDATE journal SET applied = 0 WHERE dedup = ?", f'door:{id}')
-        of_web = {k: v for k, v in json.loads(of_web).items() if k != 'door'} | {'client_id': str(uuid.uuid4()), 'text': 'By the web [fixture:reply=De la web]'}
-        journal("INSERT INTO journal(conversation, entry, kind, dedup, payload, at) VALUES(?, 'web', 'human', ?, ?, ?)",
-                x.key, f"web:{of_web['client_id']}", json.dumps(of_web), int(time.time() * 1000))
-        # it does not know what was put away, and goes on beside it
-        journal("INSERT INTO put_away VALUES('1:2',1,1,'phone')")
-        told = goes_back()
-        wait('the earlier one has what came by the web', lambda: x.texts('De la web'))
+        # It is installed and nobody opened it: what would be taken now could be given to it later.
+        RELEASES.install('earlier', EARLIER)
+        refused('earlier')
+        x.entry.kill()
+        x.entry.wait(10)
+        number = str(asks(EARLIER / 'daimon-entry', 'takes-over', config)['state'])
+        aside = journal('SELECT * FROM journal_aside')
+        said = asks(BIN / 'daimon-entry', 'rollback-check', config, '--for', number)
+        assert said['ok'] and journal('SELECT * FROM journal_aside') == aside == [], said
+        x.start(EARLIER / 'daimon-entry')
         x.say('With the earlier [fixture:reply=Con la anterior]')
         wait('the earlier one answers', lambda: x.texts('Con la anterior'))
-        assert words() == ['Before', 'By the web', 'With the earlier'], words()
-        assert '1 of what the person wrote' in told, told
-        assert door.ask(f'/originals/{id}')[1]['phase'] == 'answered'
-        lost, code, said = door.give('Given to the earlier [fixture:reply=Despues]')
-        assert code in (409, 503), said
+        assert door.give('Given to the earlier')[1] in (409, 503)
         assert not originals(x, 'Given to the earlier')
-        stops()
+        x.entry.kill()
+        x.entry.wait(10)
         x.start()
-        _, code, _ = door.give('Given to the earlier [fixture:reply=Despues]', lost)
+        lost = refused('earlier')
+        # Another one that knows it may come, and this one may go back to it.
+        RELEASES.retire('earlier')
+        RELEASES.install('another', BIN)
+        away = RELEASES.at.with_name(f'{RELEASES.at.name}-away')
+        RELEASES.at.rename(away)
+        try:
+            refused(str(RELEASES.at))  # which ones there are is not known
+        finally:
+            away.rename(RELEASES.at)
+        _, code, _ = door.give('Nobody has this [fixture:reply=Ahora si]', lost)
         assert code == 200
-        answered(door, x, lost, 'Despues')
-        _, code, _ = door.give('Before [fixture:reply=Antes]', id)
-        assert code == 200
-        was = ['Before', 'By the web', 'With the earlier', 'Given to the earlier']
-        assert words() == was and not journal('SELECT seq FROM journal_aside'), words()
-        # one that was not written down yet waits for this one
-        (x.root / 'slow').touch()
-        said = door.speak(sound())
-        wait('it is being written down', (x.root / 'heard').exists)
-        assert '1 of what the person wrote' in goes_back()
-        x.say('With the earlier again [fixture:reply=Otra vez]')
-        wait('the earlier one answers', lambda: x.texts('Otra vez'))
-        code, here = door.ask(f'/originals/{said}')
-        assert (code, here['phase']) == (200, 'journaled') and words() == [*was, 'With the earlier again'], (here, words())
-        # the earlier one forgot that it was asked: it is written down again, and is one message
-        stops()
-        (x.root / 'slow').unlink()
-        x.start()
-        answered(door, x, said, 'Oido')
-        assert words() == [*was, 'With the earlier again', 'Hablado'] and not journal('SELECT seq FROM journal_aside'), words()
-        assert (x.root / 'heard').read_text() == 'xx'
+        answered(door, x, lost, 'Ahora si')
+        RELEASES.retire('another')
 
 
 if __name__ == '__main__':
-    run([('R5 the earlier release serves beside the file that names the door, and this one goes on', with_the_earlier)] if len(sys.argv) > 4 else [
+    RELEASES = Releases(new=BIN)
+    EARLIER = pathlib.Path(sys.argv[4]).resolve() if len(sys.argv) > 4 else None
+    run([('R5 nothing is given while an earlier release is installed, which is named, and going back to it leaves nothing aside', with_the_earlier)] if EARLIER else [
         ('R1 what the person writes in the app is answered, once, and says how it came', from_the_app),
         ('R2 only the main process of the unit of the door gives it', only_the_door),
         ('R3 another version of the door, and back: the same device, and nothing twice', another_version),

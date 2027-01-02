@@ -9,7 +9,7 @@ use crate::ingress::{self, Item};
 const ID: &str = "3b1f0c2e-0000-4000-8000-000000000001";
 
 struct Here {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     config: Config,
     flag: Flag,
 }
@@ -27,13 +27,9 @@ fn here() -> Here {
     let mut store = FlagStore::open(&config.flag_store).unwrap();
     let key = ConversationKey::new("100:8");
     store.assign(&key, Engine::New, 1).unwrap();
-    // as the entry that serves each one says when it starts
-    for id in ["100:8", "100:9"] {
-        let key = ConversationKey::new(id);
-        store.put_back(&key, crate::rollback::STATE).unwrap();
-    }
+    crate::releases::installed(dir.path(), &[("core-b", true)]);
     Here {
-        _dir: dir,
+        dir,
         config,
         flag: Flag(Mutex::new(store)),
     }
@@ -62,13 +58,39 @@ impl Here {
 
     fn takes(&self, more: &Value, general: bool) -> Result<Value, String> {
         let door = json!({"unit": "door.service"});
-        keep(&self.config, &self.flag, &said(more), general, &door)
+        let releases = self.dir.path().join("releases");
+        keep(
+            &self.config,
+            &self.flag,
+            &said(more),
+            general,
+            &door,
+            &releases,
+        )
     }
 
     fn journal(&self) -> Vec<daimon_engine_flag::JournalEntry> {
         let key = ConversationKey::new("100:8");
         self.flag.with(|s| s.journal(&key)).unwrap().unwrap()
     }
+}
+
+/// While a conversation may go back to a release that does not know it, nothing is
+/// taken, and the person is told which one it is.
+#[test]
+fn nothing_is_taken_while_an_earlier_release_may_have_it() {
+    let here = here();
+    crate::releases::installed(here.dir.path(), &[("core-a", false)]);
+    for more in [json!({}), json!({"text": "/stop"})] {
+        let no = here.gives(&more).unwrap_err();
+        assert!(
+            no.contains("core-a") && no.contains("nothing was written"),
+            "{no}"
+        );
+    }
+    assert!(here.journal().is_empty());
+    std::fs::remove_dir_all(here.dir.path().join("releases/core-a")).unwrap();
+    assert_eq!(here.gives(&json!({})), Ok(json!({ "submitted": ID })));
 }
 
 #[test]

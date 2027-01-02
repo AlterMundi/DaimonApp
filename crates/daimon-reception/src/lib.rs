@@ -473,5 +473,9 @@ fn standing(named: &[String]) -> Result<StreamInstructions, Refusal> {
 }
 
 #[cfg(test)]
+#[path = "../../daimon-engine-flag/tests/releases/mod.rs"]
+mod releases;
+
+#[cfg(test)]
 #[path = "../tests/unit/door.rs"]
 mod tests;

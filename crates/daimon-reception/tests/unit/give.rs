@@ -449,7 +449,8 @@ fn one_that_was_given_is_there_when_it_comes_again() {
             refused: None,
         };
         let mut flag = FlagStore::open(&of.store).unwrap();
-        flag.give(it, 1).unwrap();
+        let releases = crate::releases::installed(of.store.parent().unwrap(), &[("core-b", true)]);
+        flag.give(it, &releases, 1).unwrap();
         flag.register_conversation(&ConversationKey::new("100:8"), "Moved", 2)
             .unwrap();
         let again = |of: &Typed| {

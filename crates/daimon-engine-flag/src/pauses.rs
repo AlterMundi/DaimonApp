@@ -240,7 +240,7 @@ impl FlagStore {
             "SELECT (SELECT name FROM conversations WHERE id = ?2), r.state, r.detail
              FROM (SELECT 1) LEFT JOIN pause_receipts r ON r.pause = ?1 AND r.conversation = ?2",
         )?;
-        let locks = locked();
+        let locks = locked()?;
         let mut all = Vec::new();
         for (conversation, owner) in self.owners()? {
             if owner.engine != Some(Engine::New) {
@@ -250,7 +250,7 @@ impl FlagStore {
                 .query_row(params![pause, conversation.as_str()], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?))
                 })?;
-            let holder = self.holder(&conversation, &locks);
+            let holder = self.holder(&conversation, &locks)?;
             all.push(PauseAnswer {
                 name: name.unwrap_or_else(|| conversation.to_string()),
                 // A state of another release is none that is known here.
@@ -267,10 +267,21 @@ impl FlagStore {
 
     /// The entry that holds the writer's lock of this conversation. Read,
     /// never taken: an entry that starts meanwhile would find it busy.
-    pub(crate) fn holder(&self, key: &ConversationKey, locks: &Locks) -> Option<u32> {
-        let store = std::fs::canonicalize(self.conn.path()?).ok()?;
-        let lock = std::fs::metadata(writer_lock(&store, key)).ok()?;
-        locks.get(&lock.ino()).copied()
+    pub(crate) fn holder(
+        &self,
+        key: &ConversationKey,
+        locks: &Locks,
+    ) -> Result<Option<u32>, FlagError> {
+        // One in memory is of this process alone.
+        let Some(store) = self.conn.path().filter(|path| !path.is_empty()) else {
+            return Ok(None);
+        };
+        let store = std::fs::canonicalize(store).map_err(FlagError::Locks)?;
+        match std::fs::metadata(writer_lock(&store, key)) {
+            Ok(lock) => Ok(locks.get(&lock.ino()).copied()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(FlagError::Locks(e)),
+        }
     }
 }
 
@@ -289,12 +300,16 @@ pub(crate) type Locks = BTreeMap<u64, u32>;
 /// The inodes that some process holds a lock on. The kernel gives the list in
 /// pieces, and a lock let go between two of them hides another that is held:
 /// what any of several readings shows counts.
-pub(crate) fn locked() -> Locks {
-    (0..5).flat_map(|_| locks_now()).collect()
+pub(crate) fn locked() -> Result<Locks, FlagError> {
+    let mut held = Locks::new();
+    for _ in 0..5 {
+        let all = std::fs::read_to_string("/proc/locks").map_err(FlagError::Locks)?;
+        held.extend(locks_in(&all));
+    }
+    Ok(held)
 }
 
-fn locks_now() -> Vec<(u64, u32)> {
-    let all = std::fs::read_to_string("/proc/locks").unwrap_or_default();
+fn locks_in(all: &str) -> Vec<(u64, u32)> {
     // `1: FLOCK  ADVISORY  WRITE 1234 09:02:5678 0 EOF`
     all.lines()
         .filter(|l| l.contains("FLOCK") && !l.contains("->"))

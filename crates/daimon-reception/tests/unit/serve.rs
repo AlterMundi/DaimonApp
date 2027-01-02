@@ -463,8 +463,9 @@ async fn an_app_of_today_writes_and_is_told_what_came_of_it() {
         item: &item,
         refused: None,
     };
+    let releases = crate::releases::installed(served.dir.path(), &[("core-b", true)]);
     daimon_engine_flag::FlagStore::open(&served.dir.path().join("flag.sqlite"))
-        .and_then(|mut s| s.give(it, 1))
+        .and_then(|mut s| s.give(it, &releases, 1))
         .unwrap();
     let receipt = client.receipt(&named).await.unwrap();
     assert_eq!(

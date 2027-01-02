@@ -68,7 +68,8 @@ impl Being {
             item: &item,
             refused: None,
         };
-        self.journal.give(it, 1).unwrap();
+        let releases = crate::releases::installed(self.dir.path(), &[("core-b", true)]);
+        self.journal.give(it, &releases, 1).unwrap();
     }
 
     /// As the Gateway writes it.
@@ -258,7 +259,8 @@ fn an_order_that_a_door_gave_is_here_after_it_was_applied() {
             item: &item,
             refused: None,
         };
-        being.journal.give(it, 1).unwrap();
+        let releases = crate::releases::installed(being.dir.path(), &[("core-b", true)]);
+        being.journal.give(it, &releases, 1).unwrap();
     };
     gives("100", 1);
     gives("200", 2);

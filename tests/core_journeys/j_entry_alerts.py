@@ -69,7 +69,7 @@ import time
 import urllib.request
 
 import own_processes
-from harness import run
+from harness import Releases, run
 from j_files import ADAPTER, BIN, CHAT, KEY, Rig, breakable, wait
 
 GENERAL = f'{CHAT}:7'
@@ -570,6 +570,7 @@ def trials():
 
 
 def told_by_a_module():
+    releases = Releases(new=BIN)  # noqa: F841 - its folder is there while this is
     with Rig(door=lambda root: str(root / 'entry.sock')) as x:
         x.say('Hello')
         wait('the answer', lambda: x.texts('Hello'))
