@@ -792,7 +792,8 @@ class Answers(unittest.TestCase):
         third.mkdir()
         releases.keep(self.at, {'opened': 'core-old', 'ran': 'core-old'})
         whole = path.read_bytes()
-        hurt = (b'', b'{', b'[]', b'null', whole.replace(b'core', b'c\xffre'), b'{"opened": ["core-old"], "ran": "core-old"}', b'{"ran": 5}')
+        hurt = (b'', b'{', b'[]', b'null', whole.replace(b'core', b'c\xffre'), b'{"opened": ["core-old"], "ran": "core-old"}', b'{"ran": 5}',
+                *(f'{{"ran": {ran}, "opened": {opened}}}'.encode() for ran, opened in (('0', '""'), ('false', '""'), ('""', '[]'), ('""', '{}'), ('null', '""'))))
         for name, there in (('core-old', False), ('core-third', True)):
             if there:
                 self.assertIn('is kept to say what it left', self.retire('core-old'))
