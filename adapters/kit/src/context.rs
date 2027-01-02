@@ -257,6 +257,12 @@ pub fn block(base: &BaseContext, facts: &Facts<'_>) -> String {
             fact(label)
         ));
     }
+    if let Some(voice) = &base.voice {
+        lines.push(format!(
+            "- The voice in which your answers are read aloud to your person is {}.",
+            voice.told()
+        ));
+    }
     lines.push(format!("- Engine: {}.", fact(&base.engine)));
     let harness = if facts.harness == facts.profile {
         fact(facts.harness)

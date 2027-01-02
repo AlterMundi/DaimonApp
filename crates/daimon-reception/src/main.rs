@@ -5,6 +5,7 @@
 //!   each. It opens no port.
 //! - `daimon-reception devices CONFIG`: the devices that have access, one on each
 //!   line, and whether each one comes by this door or still goes by the web.
+//! - `daimon-reception voice CONFIG`: the voice that reads aloud, and who chose it.
 //! - `daimon-reception asks CONFIG`: the apps that wait to be accepted, one on each
 //!   line.
 //! - `daimon-reception accept CONFIG [CODE] --operator WHO [--authorization WORDS]`:
@@ -27,10 +28,11 @@ fn main() -> ExitCode {
         ["check", config] => read(config).and_then(|config| checks(&config)),
         ["ask", config] => read(config).and_then(|config| ask(&config)),
         ["devices", config] => read(config).and_then(|config| devices(&config)),
+        ["voice", config] => read(config).and_then(|c| lines(&[daimon_reception::voice(&c)?])),
         ["asks", config] => read(config).and_then(|config| asks(&config)),
         ["accept", config, ref rest @ ..] => read(config).and_then(|c| accept(&c, rest)),
         _ => {
-            eprintln!("usage: daimon-reception serve|check|ask|devices|asks CONFIG");
+            eprintln!("usage: daimon-reception serve|check|ask|devices|voice|asks CONFIG");
             eprintln!(
                 "       daimon-reception accept CONFIG [CODE] --operator WHO [--authorization WORDS]"
             );

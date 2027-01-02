@@ -488,6 +488,9 @@
               "file.upload",
               "voice.submit",
               "speech.read",
+              "voice.list",
+              "voice.sample",
+              "voice.choose",
               "request.list",
               "request.read",
               "request.receipt",
@@ -1641,6 +1644,62 @@
       "description": "A topic of the paired person.",
       "pattern": "^[a-f0-9]{24}$",
       "type": "string"
+    },
+    "voice": {
+      "additionalProperties": false,
+      "description": "One of them.",
+      "properties": {
+        "label": {
+          "description": "How a person calls it.",
+          "type": "string"
+        },
+        "name": {
+          "description": "Which one it is. It is chosen by it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "label"
+      ],
+      "type": "object"
+    },
+    "voices": {
+      "additionalProperties": false,
+      "description": "The voices that can read what the daimon says, and which one does.",
+      "properties": {
+        "chosen_at": {
+          "description": "When the person chose it, in seconds since 1970; null when it is the one that the home came with.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "schema": {
+          "const": "daimon.gateway-voices/v1",
+          "description": "The version of this document.",
+          "type": "string"
+        },
+        "voice": {
+          "description": "The name of the one that reads, on each device of the person.",
+          "type": "string"
+        },
+        "voices": {
+          "description": "All that there are.",
+          "items": {
+            "$ref": "#/$defs/voice"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "schema",
+        "voices",
+        "voice",
+        "chosen_at"
+      ],
+      "type": "object"
     }
   },
   "$id": "https://github.com/AlterMundi/DaimonApp/dashboard/contracts/gateway-client-v1.json",

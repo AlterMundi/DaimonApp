@@ -230,6 +230,7 @@ pub(crate) fn base_context(config: &Config) -> BaseContext {
         human: paired(config),
         display_name: config.display_name.clone(),
         labels: crate::labels::derive(config).labels,
+        voice: crate::voice::now(&config.dir),
     }
 }
 

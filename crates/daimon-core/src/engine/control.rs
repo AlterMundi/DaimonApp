@@ -1588,7 +1588,7 @@ impl Core {
                 // An older adapter would drop it: the next prepared turn says it.
                 let reads = self.link(sid).descriptor;
                 let note = if reads.is_some_and(|d| d.contract.reads_notes()) {
-                    let aloud = self.aloud_note(&session.conversation, &turn, None);
+                    let aloud = self.heard_note(sid, &session.conversation, &turn, None);
                     let off = self.taken_off_note(&session.conversation, &turn);
                     let aloud = aloud.map(|note| format!("\n{note}"));
                     let notes: Vec<String> = aloud.into_iter().chain(off).collect();
@@ -2025,7 +2025,7 @@ impl Core {
         if let Some(note) = self.taken_off_note(conversation, &turn) {
             input.text.push_str(&note);
         }
-        if let Some(note) = self.aloud_note(conversation, &turn, None) {
+        if let Some(note) = self.heard_note(sid, conversation, &turn, None) {
             input.text = format!("{note}\n\n{}", input.text);
         }
         let trial = self.trial_starts(conversation);

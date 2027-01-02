@@ -48,7 +48,7 @@ pub use sounds::Sounds;
 use stands::{Stands, stands};
 pub use tail::{Kept, Missed, Tail};
 pub use topics::{Row, Topics, list};
-pub use voice::Reads;
+pub use voice::{Reads, Voice};
 
 /// The identity of the documents of the stream.
 const STREAM: &str = "daimon.gateway-stream/v1";
@@ -100,6 +100,15 @@ pub struct Config {
 pub fn devices(config: &Config) -> Result<Vec<serde_json::Value>, String> {
     let (person, grants, state) = kept(config)?;
     seen::devices(grants, person, state).map_err(|e| format!("{e:?}"))
+}
+
+/// The voice that reads aloud here, and who chose it and when, if somebody did.
+pub fn voice(config: &Config) -> Result<serde_json::Value, String> {
+    let reads = config.reads.as_ref().ok_or("nobody reads aloud here")?;
+    let chosen = (reads.chosen(config.state.as_deref())).map_err(|e| format!("{e:?}"))?;
+    let now = reads.reads(chosen.as_ref());
+    let chosen = (chosen.as_ref()).filter(|c| c.voice == now && c.by_them());
+    Ok(serde_json::json!({"voice": now, "chosen": chosen}))
 }
 
 /// The apps that wait to be a device of the person: the code that each one shows,
