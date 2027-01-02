@@ -570,6 +570,12 @@ pub struct OriginalFile {
     pub mime: String,
     /// Its bytes: at most 20 MiB, and 40 MiB all those of an original.
     pub size: u64,
+    /// Whether it is a recording of what the person said for this message: it is written
+    /// down beside their words. Of one file at most. `daimon-reception` takes it; one
+    /// that does not know it gives the sound as a file. Not for `dashboard`, which takes
+    /// no field that it does not know.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spoken: bool,
 }
 
 /// What is said of a recording that is an original.

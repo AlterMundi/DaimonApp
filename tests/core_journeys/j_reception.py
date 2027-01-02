@@ -238,9 +238,9 @@ class Door:
         assert code == 200, topics
         return {t['id']: t['destination'] for t in topics['sessions']}
 
-    def leaves(self, name, data):
+    def leaves(self, name, data, mime='text/plain'):
         """A file that a message will name."""
-        said = {'file_id': str(uuid.uuid4()), 'sha256': hashlib.sha256(data).hexdigest(), 'name': name, 'mime': 'text/plain', 'size': len(data)}
+        said = {'file_id': str(uuid.uuid4()), 'sha256': hashlib.sha256(data).hexdigest(), 'name': name, 'mime': mime, 'size': len(data)}
         headers = {'authorization': f'Companion {SECRET}', 'x-dashboard-csrf': SECRET, 'x-file-reference': json.dumps(said).replace('"', '%22')}
         with urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{self.port}/api/gateway/v1/files', data, headers), timeout=40) as r:
             return json.loads(r.read())
@@ -571,6 +571,19 @@ def beside_the_messages():
         kept = json.loads(receipt.read_text())
         assert kept['source'] == {'id': said_id, 'conversation': x.key}, kept
         assert (door.root / 'sounds' / kept['audio_sha256']).read_bytes() == sound()
+
+        # said beside what was written and a file: one message with the three, and its sound is kept too
+        note = door.leaves('voice', sound(7), 'audio/wav')
+        picture = door.leaves('a.txt', b'what is in it')
+        both, code, said = door.give('Written', files=[{**note, 'spoken': True}, picture])
+        assert code == 200, said
+        answered(door, x, both, 'Oido')
+        [it] = [o for o in x.observe()['originals'] if (o['dedup'] or '').endswith(both)]
+        assert it['text'] == 'Written\n\nTranscripción automática · Automatic voice transcript:\nHablado [fixture:reply=Oido]', it
+        assert [f['name'] for f in it['attachments']] == ['a.txt'], it
+        assert door.give('Written', id=both, files=[note, picture])[1] == 200
+        assert len([o for o in x.observe()['originals'] if (o['dedup'] or '').endswith(both)]) == 1
+        wait('the sound of it', lambda: (door.root / 'sounds' / note['sha256']).exists())
 
         # put away, and brought back
         def lists():

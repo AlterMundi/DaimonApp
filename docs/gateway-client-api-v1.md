@@ -82,6 +82,12 @@ With `daimon-reception` the recording itself is the original. It is answered as 
 conversation has it in its journal, in the order in which it came, and that conversation
 writes it down as it does a voice message of Telegram: what comes later waits for it. If it
 cannot be written down the conversation gets the recording as a file, and the app shows that.
+A recording that goes with words or other files is one of the `files` of `original.submit`,
+with `"spoken": true`: it is one message, what was written first and then what was said, after
+a line that says that it is a transcript, and the other files. If it cannot be written down
+it is a file as the others, and the person is told. A door or a conversation of an earlier
+release does not look at that field and gives the sound as a file; `dashboard` refuses a
+field that it does not know, so an app does not send it there.
 With `sounds` (`folder`, `days`, `most` bytes) in its configuration the recording is
 then kept for that time, for who wants to choose one later: see
 `crates/daimon-reception/src/sounds.rs`.
