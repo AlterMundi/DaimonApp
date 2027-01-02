@@ -1273,7 +1273,9 @@ class Provider:
                 row, doc = self.stream_event(seq, db)
             # Where the general has no native thread, what the new core says is a notice of the Gateway.
             noticed = row['source'] == 'audit_log' and doc.get('kind') == 'original_notice'
-            if row['kind'] != 'reply' or not noticed and (row['source'] != 'core_deliveries' or doc.get('kind') not in ('answer', 'progress')):
+            # Where a Gateway has only the app, the general's answers are those of its own turns; the event names their Topic by its session.
+            turned = row['source'] in ('turns', 'interaction_native_messages', 'interaction_results') and not doc.get('internal')
+            if row['kind'] != 'reply' or not (noticed or turned) and (row['source'] != 'core_deliveries' or doc.get('kind') not in ('answer', 'progress')):
                 raise ProviderUnavailable('Selected reply has nothing to hear')
             text = _conversation_answer(self.stream_text(seq)['text'])
         except (LookupError, sqlite3.Error):
@@ -1282,6 +1284,10 @@ class Provider:
             raise ProviderUnavailable('Selected reply changed')
         if noticed:
             chat, thread = doc['origin']['chat_id'], doc['origin']['thread_id']
+        elif turned:
+            chat, thread = next(((r['chat_id'], r['thread_id']) for r in self.bindings() if r['id'] == row['session_id']), (None, None))
+            if chat is None:
+                raise ProviderUnavailable('Selected reply is of no current conversation')
         else:
             chat, _, thread = row['source_key'].split('/')[1].rpartition(':')
             chat, thread = int(chat), int(thread) if thread else None
