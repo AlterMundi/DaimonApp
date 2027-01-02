@@ -10,8 +10,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, to_bytes};
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -34,7 +35,7 @@ use crate::{
 };
 use daimon_client::v1::{
     API, Archived, Binding, Instructions, Journaled, OriginalId, OriginalJournaled, OriginalPage,
-    OriginalSubmit, Reference, StreamPage, operation,
+    OriginalSubmit, Reference, StreamPage, UNDERSTANDS_HEADER, operation,
 };
 use daimon_engine_flag::{ConversationKey, FlagStore};
 
@@ -131,6 +132,14 @@ async fn succeeded() {
 
 /// What answers, and who looks for news for as long as it does.
 pub(crate) fn app(config: Config) -> Result<(Router, tokio::task::JoinHandle<()>, Works), String> {
+    app_for(config, SERVES)
+}
+
+/// The same, for the apps that understand this much or more.
+fn app_for(
+    config: Config,
+    serves: u32,
+) -> Result<(Router, tokio::task::JoinHandle<()>, Works), String> {
     let person = (config.person.parse())
         .map_err(|_| format!("the person {} is not a number", config.person))?;
     let grants = config.devices.clone().ok_or("the devices are not said")?;
@@ -163,7 +172,6 @@ pub(crate) fn app(config: Config) -> Result<(Router, tokio::task::JoinHandle<()>
         works: works.clone(),
     });
     let app = Router::new()
-        .route("/v1/health", get(health))
         .route("/api/gateway/v1", get(descriptor))
         .route("/api/gateway/v1/stream", get(events))
         .route("/api/gateway/v1/stream/{seq}/text", get(text))
@@ -172,14 +180,38 @@ pub(crate) fn app(config: Config) -> Result<(Router, tokio::task::JoinHandle<()>
         .route("/api/gateway/v1/topics/{topic}/archive", post(archives))
         .route("/api/gateway/v1/changes", get(changes))
         .route("/api/gateway/v1/originals", get(originals).post(submit))
-        .route("/api/gateway/v1/originals/{original}", get(receipt))
         .route("/api/gateway/v1/files", post(upload))
         .route("/api/gateway/v1/voice", post(recording))
         .route("/api/gateway/v1/speech", post(speech))
         .route("/api/gateway/v1/alerts", get(alerts))
+        .route_layer(middleware::from_fn(move |asks: Request, next: Next| {
+            let enough = understands(asks.headers()).is_some_and(|it| it >= serves);
+            async move {
+                if enough {
+                    next.run(asks).await
+                } else {
+                    No::Older.into_response()
+                }
+            }
+        }))
+        // An older one still knows where stands what it gave here: it goes back to
+        // the web only with nothing in doubt.
+        .route("/api/gateway/v1/originals/{original}", get(receipt))
+        .route("/v1/health", get(health))
         .merge(pages())
         .with_state(shared);
     Ok((app, follows, works))
+}
+
+/// The apps that this door serves: those that understand this much of the contract
+/// or more (`v1::UNDERSTANDS`). It goes up in the same change that an older app
+/// would not understand. One that was published stays for ever in some phone: it is
+/// told no before anything is done, and goes on by the web.
+const SERVES: u32 = 1;
+
+/// What the app says that it understands. None: it says nothing, or nothing known.
+fn understands(headers: &HeaderMap) -> Option<u32> {
+    headers.get(UNDERSTANDS_HEADER)?.to_str().ok()?.parse().ok()
 }
 
 /// How it goes, for who takes care of it: no word of anybody.
@@ -264,6 +296,8 @@ enum No {
     Told(StatusCode, &'static str),
     /// What the person wrote was not given, and why.
     Given(String),
+    /// This door does not serve an app that understands so little. Nothing was done.
+    Older,
 }
 
 impl IntoResponse for No {
@@ -275,6 +309,12 @@ impl IntoResponse for No {
                 let all = json!({"detail": detail, "code": "not_submitted", "reason": why,
                     "submission_attempted": false});
                 (StatusCode::CONFLICT, Json(all)).into_response()
+            }
+            Self::Older => {
+                let why = "This door serves newer apps";
+                let all = json!({"detail": why, "code": "not_submitted", "reason": why,
+                    "submission_attempted": false});
+                (StatusCode::UPGRADE_REQUIRED, Json(all)).into_response()
             }
         }
     }
@@ -931,7 +971,7 @@ async fn receipt(
         Ok(match stands {
             Stands::Here(here) => Ok(here.receipt(&config, id)),
             Stands::Foreign => Err("original_foreign"),
-            Stands::NotKnown => Err("original_not_known"),
+            Stands::NotKnown => Err(daimon_client::v1::NOT_KNOWN),
         })
     });
     Ok(match stands.await? {

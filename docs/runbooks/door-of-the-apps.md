@@ -109,6 +109,12 @@ on its way or in doubt. Only the app knows what it has in doubt, so it is the ap
    it is: apps before that one, and those with a message in doubt, go on with the web.
    An app that finds nobody at the door goes on with the web and says nothing. Once it went
    over, the door is its only way: then it is without connection, as with the web today.
+   Each request of an app says how much of the contract it understands (`x-client-understands`,
+   `v1::UNDERSTANDS`), and the door answers 426 to one that understands less than it serves
+   (`SERVES` in `serve.rs`) or says nothing. That app goes on with the web, or goes back to it,
+   without a word. A change of the door that an app already published would not understand raises
+   both numbers, in that change. Only where stands a message that it gave here is still told to
+   an older one, so that nothing in doubt keeps it here.
    While the web is who watches the alerts, this door has none to tell, and the proxy sends
    `/app/api/gateway/v1/alerts` to the web, before the line of the rest: it knows the same
    devices, and the app asks for it as it does now. Nothing tells the app that one changed: it
@@ -127,7 +133,8 @@ on its way or in doubt. Only the app knows what it has in doubt, so it is the ap
    saying that it works and has nothing waiting to be sent, the proxy sends here also
    `/interaction/api/gateway/v1*`, `/interaction/pair*`, `/interaction/assets/pair*` and
    `/interaction/api/interaction/access`, and the web may be turned off. Not before new devices
-   are accepted, listed and taken back here (above).
+   are accepted, listed and taken back here (above). An app that says nothing of what it
+   understands (before 0.3.14) has no way in from then on.
 
 ## The way back
 

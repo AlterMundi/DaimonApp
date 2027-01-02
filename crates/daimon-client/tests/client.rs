@@ -258,7 +258,10 @@ async fn only_the_word_of_the_home_says_that_it_does_not_know_an_original() {
         ("400 Bad Request", r#"{"detail":"Why"}"#.into()),
     ] {
         let error = read(status, body.clone()).await;
-        assert!(matches!(error, Error::Refused(_)), "{status} {body}: {error}");
+        assert!(
+            matches!(error, Error::Refused(_)),
+            "{status} {body}: {error}"
+        );
     }
     let error = read("503 Service Unavailable", said("original_not_known")).await;
     assert!(matches!(error, Error::Unavailable(_)), "{error}");

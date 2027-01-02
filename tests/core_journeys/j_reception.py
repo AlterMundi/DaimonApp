@@ -202,7 +202,7 @@ class Door:
         wait('the door', lambda: self.ask('/v1/health', prefix='')[0] == 200)
 
     def ask(self, path, body=None, prefix='/api/gateway/v1'):
-        headers = {'authorization': f'Companion {SECRET}', 'x-dashboard-csrf': SECRET, 'content-type': 'application/json'}
+        headers = {'authorization': f'Companion {SECRET}', 'x-dashboard-csrf': SECRET, 'x-client-understands': '1', 'content-type': 'application/json'}
         data = None if body is None else json.dumps(body).encode()
         try:
             with urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{self.port}{prefix}{path}', data, headers), timeout=40) as r:
@@ -220,7 +220,7 @@ class Door:
         return id
 
     def speaks(self, sound, id):
-        headers = {'authorization': f'Companion {SECRET}', 'x-dashboard-csrf': SECRET, 'content-type': 'audio/wav', 'x-input-id': id,
+        headers = {'authorization': f'Companion {SECRET}', 'x-dashboard-csrf': SECRET, 'x-client-understands': '1', 'content-type': 'audio/wav', 'x-input-id': id,
                    'x-input-binding': self.ask('/originals')[1]['binding'], 'x-audio-sha256': hashlib.sha256(sound).hexdigest()}
         try:
             with urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{self.port}/api/gateway/v1/voice', sound, headers), timeout=40) as r:
@@ -237,7 +237,7 @@ class Door:
     def leaves(self, name, data):
         """A file that a message will name."""
         said = {'file_id': str(uuid.uuid4()), 'sha256': hashlib.sha256(data).hexdigest(), 'name': name, 'mime': 'text/plain', 'size': len(data)}
-        headers = {'authorization': f'Companion {SECRET}', 'x-dashboard-csrf': SECRET, 'x-file-reference': json.dumps(said).replace('"', '%22')}
+        headers = {'authorization': f'Companion {SECRET}', 'x-dashboard-csrf': SECRET, 'x-client-understands': '1', 'x-file-reference': json.dumps(said).replace('"', '%22')}
         with urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{self.port}/api/gateway/v1/files', data, headers), timeout=40) as r:
             return json.loads(r.read())
 

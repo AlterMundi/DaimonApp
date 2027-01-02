@@ -1,6 +1,6 @@
 use std::os::unix::fs::PermissionsExt as _;
 
-use daimon_client::{Client, Device as Held};
+use daimon_client::{Client, Device as Held, Press};
 use daimon_stream::{FILE, Index, Line};
 use rusqlite::Connection;
 
@@ -193,6 +193,7 @@ async fn raw(at: &str, path: &str, says: &[(&str, &str)], body: Option<&[u8]>) -
     for (name, value) in [
         ("authorization", who.as_str()),
         ("x-dashboard-csrf", SECRET),
+        (UNDERSTANDS_HEADER, "1"),
     ]
     .iter()
     .chain(says)
@@ -256,6 +257,56 @@ async fn an_app_of_today_reads_it_and_one_that_was_taken_back_does_not() {
     );
 }
 
+/// An app that stays in a phone as it was published, once the door needs a newer one.
+#[tokio::test]
+async fn an_app_older_than_what_the_door_serves_is_told_no_before_anything_is_done() {
+    let (_dir, _index, config) = one(&[1], true, |_| None);
+    let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = format!("http://{}", listen.local_addr().unwrap());
+    let (app, follows, _) = app_for(config, daimon_client::v1::UNDERSTANDS + 1).unwrap();
+    let serves = tokio::spawn(async move { axum::serve(listen, app).await });
+    let held = json!({"origin": "https://h.example", "prefix": "", "expires": 0,
+        "authorization": format!("Companion {SECRET}"), "csrf": SECRET});
+    let client = Client::at(&at, serde_json::from_value(held).unwrap()).unwrap();
+    assert!(!client.is_served().await.unwrap());
+    assert!(matches!(
+        client.stream_after(0).await,
+        Err(daimon_client::Error::Refused(_))
+    ));
+    // The client as it is: what it wrote did not leave, and it may go by the web.
+    let id = "00000000-0000-4000-8000-000000000001";
+    let one = json!({"binding": "b".repeat(64), "id": id, "text": "hello"});
+    let sent = client
+        .submit(&serde_json::from_value(one).unwrap(), Press::new())
+        .await;
+    assert!(
+        matches!(sent, Err(daimon_client::Error::AttemptRefused(_))),
+        "{sent:?}"
+    );
+    // Where stands what it gave here before is still said.
+    let path = format!("/originals/{id}");
+    assert_ne!(raw(&at, &path, &[], None).await.0, 426);
+    assert_eq!(raw(&at, "/originals", &[], None).await.0, 426);
+    serves.abort();
+    follows.abort();
+}
+
+#[tokio::test]
+async fn an_app_that_does_not_say_what_it_understands_is_not_served() {
+    let served = Served::new(&[1]).await;
+    assert!(served.client().is_served().await.unwrap());
+    for (says, code) in [("1", 200), ("2", 200), ("0", 426), ("", 426), ("new", 426)] {
+        let http = reqwest::Client::new();
+        let mut ask = http
+            .get(format!("{}/api/gateway/v1", served.at))
+            .header("authorization", format!("Companion {SECRET}"));
+        if !says.is_empty() {
+            ask = ask.header(UNDERSTANDS_HEADER, says);
+        }
+        assert_eq!(ask.send().await.unwrap().status().as_u16(), code, "{says}");
+    }
+}
+
 #[tokio::test]
 async fn nobody_without_one_credential_is_answered() {
     let served = Served::new(&[1]).await;
@@ -293,7 +344,7 @@ async fn nobody_without_one_credential_is_answered() {
             use std::io::{Read as _, Write as _};
             let mut to = std::net::TcpStream::connect(at).unwrap();
             let ask = format!(
-                "GET /api/gateway/v1{path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{says}\r\n"
+                "GET /api/gateway/v1{path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{UNDERSTANDS_HEADER}: 1\r\n{says}\r\n"
             );
             to.write_all(ask.as_bytes()).unwrap();
             let mut got = String::new();
@@ -380,8 +431,8 @@ async fn a_door_that_cannot_read_opens_it_again() {
 /// As an app of today does it: what it reads first, the file, the message.
 #[tokio::test]
 async fn an_app_of_today_writes_and_is_told_what_came_of_it() {
+    use daimon_client::Error;
     use daimon_client::v1::{OriginalFile, OriginalId, OriginalSubmitted};
-    use daimon_client::{Error, Press};
     use std::io::{BufRead as _, Write as _};
     let id = "0190aaaa-0000-4000-8000-000000000001";
     let mut served = Served::that(&[1], true).await;
@@ -446,7 +497,10 @@ async fn an_app_of_today_writes_and_is_told_what_came_of_it() {
     entry.join().unwrap();
     // it does not know whether it arrived, and asks
     let named = OriginalId(id.into());
-    assert!(client.receipt(&named).await.is_err());
+    assert!(matches!(
+        client.receipt(&named).await,
+        Err(daimon_client::Error::NotKnown(_))
+    ));
     let item = json!({"text": "Hola", "author": "100"});
     let it = daimon_engine_flag::Giving {
         dedup: &daimon_engine_flag::identity(id),
@@ -642,8 +696,8 @@ const SOUND: &[u8] = b"RIFF and what follows";
 /// writes it down. Said again, it is asked there, which has one of each.
 #[tokio::test]
 async fn an_app_of_today_speaks_and_its_recording_is_the_original() {
+    use daimon_client::Error;
     use daimon_client::v1::{OriginalSubmitted, VoiceOriginal};
-    use daimon_client::{Error, Press};
     let id = "0190aaaa-0000-4000-8000-000000000002";
     let mut served = Served::that(&[1], true).await;
     let listen = served.entry();
