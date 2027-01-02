@@ -6,7 +6,6 @@ use daimon_a2a::{Action, Coordination, Delivery, Event, FailureReason, Return, T
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub(crate) const OPERATION: &str = "coordination_graph";
 const MAX_PAGE: usize = 24;
 
 #[derive(Default, Deserialize)]
@@ -454,43 +453,6 @@ impl Store {
             next_before,
         })
     }
-}
-
-pub(super) fn dependency_state_on(
-    conn: &Connection,
-    owner: i64,
-    caller: SessionKey,
-    id: Uuid,
-) -> Result<Option<TaskState>> {
-    let page = Store::coordination_graph_on(
-        conn,
-        owner,
-        caller.chat_id,
-        Some(caller),
-        GraphQuery {
-            request_id: Some(id),
-            ..Default::default()
-        },
-    )?;
-    Ok(page
-        .edges
-        .first()
-        .filter(|edge| edge.from == caller)
-        .and_then(|edge| match edge.projection_gap {
-            None => edge.state,
-            // A confirmed final outcome settles its dependents even when the
-            // provider gave no reason. A rejection whose turn still runs may
-            // be requeued, so it stays open.
-            Some(ProjectionGap::FailureReasonUnavailable)
-                if edge.delivery == Delivery::Confirmed =>
-            {
-                Some(TaskState::Failed)
-            }
-            Some(ProjectionGap::RejectionReasonUnavailable) if edge.finished_at.is_some() => {
-                Some(TaskState::Rejected)
-            }
-            Some(_) => None,
-        }))
 }
 
 /// Join either the reserved final instruction or the retained progress event

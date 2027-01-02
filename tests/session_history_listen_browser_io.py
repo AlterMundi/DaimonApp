@@ -23,7 +23,7 @@ import time
 import wave
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from conversation_cold_entry_http_io import ColdEntry
+from gateway_journey import Gateway
 import speech_render as speech_fixture
 
 
@@ -73,17 +73,18 @@ def qualify(binary, output, which=('history', 'core')):
     from dashboard.companion import Grants
     from dashboard.provider import Provider
     output = Path(output).resolve()
-    j = ColdEntry(str(Path(binary).resolve()))
+    j = Gateway(str(Path(binary).resolve()))
     voice = speech_fixture.Render(); voice.setUp(); voice.data = tone(1.2)
     server = None
     try:
         j.prepare()
-        # The seed above arrived through the receiver's Telegram path. Its
-        # retained turn prompt is the request this topic answered.
+        # A turn of before the new core, which the Topic still shows.
+        telegram_request = 'Revisá el stash, por favor.'
         with sqlite3.connect(j.root / 'state.sqlite') as db:
-            telegram_request = db.execute('''SELECT t.prompt FROM turns t JOIN sessions s ON s.id=t.session_id
-                WHERE s.thread_id=7 ORDER BY t.id LIMIT 1''').fetchone()[0]
-        print('Telegram-admitted request:', telegram_request[:200], flush=True)
+            [session] = db.execute('SELECT id FROM sessions WHERE thread_id=7').fetchone()
+            db.execute("UPDATE sessions SET codex_thread_id='native-topic-7' WHERE id=?", (session,))
+            db.execute("""INSERT INTO turns(id,session_id,from_user_id,prompt,status,started_at,completed_at,native_thread_id,assistant_text)
+                VALUES(1,?,100,?,'completed','2026-12-04T21:02:00Z','2026-12-04T21:03:00Z','native-topic-7',?)""", (session, telegram_request, TELEGRAM_REPLY))
         with sqlite3.connect(j.root / 'state.sqlite') as db:
             db.execute("UPDATE sessions SET session_title='Wiggle Stash' WHERE thread_id=7")
         native_home = j.root / 'history-fixture'; sessions = native_home / 'sessions'; sessions.mkdir(parents=True)
@@ -102,14 +103,12 @@ def qualify(binary, output, which=('history', 'core')):
             db.execute('CREATE TABLE threads(id TEXT,rollout_path TEXT,archived INTEGER)')
             db.execute('INSERT INTO threads VALUES(?,?,0)', ('native-topic-7', str(history)))
         # The page draws the Topic from the stream, where Gateway's triggers
-        # record these same replies; the seed's own answer is not in this history.
+        # record these same replies; that turn's own answer is not in this history.
         with sqlite3.connect(j.root / 'state.sqlite') as db:
-            seeded = db.execute("""SELECT m.local_turn,m.native_turn FROM interaction_native_messages m JOIN turns t ON t.id=m.local_turn
-                JOIN sessions s ON s.id=t.session_id WHERE s.thread_id=7""").fetchone()
             db.execute("DELETE FROM integrator_stream WHERE kind='reply' AND source='interaction_native_messages'")
             for item, text in (('telegram-reply', TELEGRAM_REPLY), ('long-report', LONG_REPLY)):
                 db.execute("""INSERT INTO interaction_native_messages(native_thread,native_turn,item_id,local_turn,phase,text,observed_at,internal_handoff)
-                    VALUES('native-topic-7',?,?,?,'final_answer',?,'2026-12-05T09:14:00Z',0)""", (seeded[1], item, seeded[0], text))
+                    VALUES('native-topic-7',?,?,?,'final_answer',?,'2026-12-05T09:14:00Z',0)""", ('turn-1', item, 1, text))
         port = int(os.environ.get('LISTEN_PORT', '18765'))
         origin = f'https://127.0.0.1:{port}'
         config = {'receiver_config': str(j.config), 'state_dir': str(j.root / 'dashboard'), 'origin': origin, 'bot_id': 123,

@@ -61,7 +61,7 @@ topic_id=8
             'companion':{'enabled':True,'grants_dir':str(self.root/'grants')}}
         self.provider=Provider(self.config)
         # Registry selection is owned by the receiving control service. These
-        # cache/HTTP cases isolate that read; conversation_cold_entry_http_io
+        # cache/HTTP cases isolate that read; native_voice_first_entry_io
         # covers the actual registry rather than duplicating its SQL here.
         self.destinations=[];self.entry_latest=None
         self.choices=[{'selector':'t7','label':'Alpha'},{'selector':'t8','label':'Selected but not owned'}]

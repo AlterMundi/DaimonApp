@@ -1,7 +1,6 @@
 //! Durable usage log and quota accounting for consult-only arbiter topics.
 use super::*;
-use crate::interaction::arbiter::{ArbiterRequest, ArbiterTopic};
-use chrono::{DateTime, TimeDelta, TimeZone, Utc};
+use chrono::{DateTime, TimeZone, Utc};
 
 pub(super) fn init_on(conn: &Connection) -> Result<()> {
     conn.execute_batch(
@@ -66,81 +65,6 @@ fn timestamp(value: i64) -> Option<DateTime<Utc>> {
     Utc.timestamp_opt(value, 0).single()
 }
 
-/// Charged consultations in [from, until). A held consultation that was
-/// canceled or expired before it ran, or whose turn failed at the provider's
-/// quota with no arbiter answer recorded, releases its reserved slot.
-fn charged_on(
-    conn: &Connection,
-    human: i64,
-    arbiter: SessionKey,
-    caller: SessionKey,
-    from: DateTime<Utc>,
-    until: DateTime<Utc>,
-) -> Result<u32> {
-    let count: i64 = conn.query_row(
-        "SELECT count(*) FROM arbiter_consultations a
-         LEFT JOIN interaction_session_requests r ON r.id=a.request_id
-         WHERE a.human_id=?1 AND a.arbiter_chat=?2 AND a.arbiter_topic=?3
-           AND a.caller_chat=?4 AND a.caller_topic=?5
-           AND a.charged_at>=?6 AND a.charged_at<?7
-           AND coalesce(json_extract(r.doc,'$.hold.phase'),'') NOT IN ('canceled','expired')
-           AND (json_type(r.doc,'$.quota_return') IS NOT 'object'
-             OR a.answered_at IS NOT NULL)",
-        params![
-            human,
-            arbiter.chat_id,
-            arbiter.thread_id,
-            caller.chat_id,
-            caller.thread_id,
-            from.timestamp(),
-            until.timestamp()
-        ],
-        |row| row.get(0),
-    )?;
-    Ok(u32::try_from(count).unwrap_or(u32::MAX))
-}
-
-/// Reserve the consultation in the usage log inside the admission transaction
-/// and return the time it is charged to: now, or the first window with room.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn admit_on(
-    tx: &Connection,
-    human: i64,
-    caller: SessionKey,
-    arbiter: SessionKey,
-    policy: &ArbiterTopic,
-    request: &ArbiterRequest,
-    request_id: &str,
-    parent: &str,
-    request_tokens: u32,
-    now: DateTime<Utc>,
-) -> Result<DateTime<Utc>> {
-    let slot = crate::interaction::arbiter::quota_slot(now, policy, |from, until| {
-        charged_on(tx, human, arbiter, caller, from, until)
-    })?
-    .context("The caller's arbiter quota has no free window within the seven-day hold limit; retry after the reserved consultations run")?;
-    tx.execute(
-        "INSERT INTO arbiter_consultations(request_id,human_id,arbiter_chat,arbiter_topic,
-            caller_chat,caller_topic,parent_instruction,reason,evidence,request_tokens,
-            requested_at,charged_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
-        params![
-            request_id,
-            human,
-            arbiter.chat_id,
-            arbiter.thread_id,
-            caller.chat_id,
-            caller.thread_id,
-            parent,
-            request.reason,
-            serde_json::to_string(&request.evidence)?,
-            request_tokens,
-            now.timestamp(),
-            slot.timestamp()
-        ],
-    )?;
-    Ok(slot)
-}
-
 /// Record the single answer; a second answer for the same request is refused.
 pub(super) fn record_answer_on(
     tx: &Connection,
@@ -161,49 +85,7 @@ pub(super) fn record_answer_on(
     Ok(())
 }
 
-fn usage_on(
-    conn: &Connection,
-    human: i64,
-    caller: SessionKey,
-    arbiter: SessionKey,
-    policy: &ArbiterTopic,
-    now: DateTime<Utc>,
-) -> Result<Value> {
-    use crate::interaction::arbiter::{day_start, week_start};
-    let day = day_start(now);
-    let week = week_start(now);
-    Ok(json!({
-        "arbiter": arbiter,
-        "caller": caller,
-        "limits": policy,
-        "day_used": charged_on(conn, human, arbiter, caller, day, day + TimeDelta::days(1))?,
-        "day_resets_at": day + TimeDelta::days(1),
-        "week_used": charged_on(conn, human, arbiter, caller, week, week + TimeDelta::days(7))?,
-        "week_resets_at": week + TimeDelta::days(7),
-    }))
-}
-
 impl Store {
-    /// The caller's current quota use for every configured arbiter topic.
-    pub(crate) fn arbiter_usage(
-        &self,
-        human: i64,
-        caller: SessionKey,
-        config: &crate::interaction::InteractionConfig,
-    ) -> Result<Value> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        let now = Utc::now();
-        config
-            .arbiter_topics
-            .iter()
-            .map(|policy| {
-                let arbiter = SessionKey::new(config.chat_id, Some(policy.topic_id));
-                usage_on(&conn, human, caller, arbiter, policy, now)
-            })
-            .collect::<Result<Vec<_>>>()
-            .map(Value::from)
-    }
-
     /// Owner-read usage log, newest first, bounded to at most 200 rows.
     pub(crate) fn arbiter_usage_log(&self, human: i64, limit: usize) -> Result<Value> {
         let conn = self.conn.lock().expect("store mutex poisoned");

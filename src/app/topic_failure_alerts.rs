@@ -36,14 +36,6 @@ kept (owner_unknown). Exits: `/new` in that topic starts a fresh native session 
 the owner's login to the pool (or repair the unreadable record), after which the next turn moves the \
 session to its owner's slot by itself.";
 
-/// Whether a general delivery id carries one of these alerts.
-pub(super) fn delivery(id: &str) -> bool {
-    [KIND, super::identity_alerts::KIND].iter().any(|kind| {
-        id.strip_prefix(kind)
-            .is_some_and(|rest| rest.starts_with(':'))
-    })
-}
-
 pub(super) async fn run(app: &App, human: i64) -> Result<()> {
     run_in(app, human, console_state_root().as_deref()).await
 }
@@ -84,11 +76,8 @@ pub(super) async fn run_in(
             }
         };
         let source = format!("{}:{}", alert.incident, alert.stage.name());
-        match super::general::deliver_alert(app, human, cfg.entry(), KIND, &source, &body).await {
-            Ok(true) => store.topic_failure_alert_done(&alert.incident, alert.stage)?,
-            Ok(false) => {}
-            Err(_) => tracing::warn!("A topic failure alert to the general remains pending"),
-        }
+        super::general::deliver_alert(app, cfg.entry(), KIND, &source, &body)?;
+        store.topic_failure_alert_done(&alert.incident, alert.stage)?;
     }
     Ok(())
 }
@@ -303,22 +292,6 @@ needed. You will get one more notice when a turn there completes again.",
 mod tests {
     use super::*;
 
-    fn alert(stage: TopicAlertStage) -> TopicFailureAlert {
-        TopicFailureAlert {
-            incident: "topic-failures-41-9001".into(),
-            stage,
-            session: 41,
-            chat_id: 100,
-            thread_id: 7,
-            title: Some("Fixture topic".into()),
-            reason: "console_unit_start_failed".into(),
-            failures: 2,
-            first_failed_at: 1_796_858_535,
-            last_failed_at: 1_796_858_685,
-            body: None,
-        }
-    }
-
     #[test]
     fn redaction_keeps_the_failure_and_drops_private_detail() {
         let screen = "\x1b[2mThis session was started in Code Mode (experimental), but \
@@ -399,55 +372,5 @@ CLAUDE_EXITED=1
             .unwrap();
             assert_eq!(ConsoleEvidence::read(other.path(), now - 60).screen, None);
         }
-    }
-
-    #[test]
-    fn packets_name_topic_reason_and_screen_and_are_bounded() {
-        let evidence = ConsoleEvidence {
-            startup: Some("ValueError at console-worker.py:564".into()),
-            screen: Some((
-                "last console screen",
-                1_796_858_690,
-                "CLAUDE_EXITED=1".into(),
-            )),
-        };
-        let open = packet(&alert(TopicAlertStage::Open), &evidence);
-        for expected in [
-            "[Gateway topic alert · topic-failures-41-9001 · open]",
-            "\"Fixture topic\" (Gateway session 41, thread 7)",
-            "2 turns in a row failed",
-            "console_unit_start_failed (its console could not start",
-            "ValueError at console-worker.py:564",
-            "CLAUDE_EXITED=1",
-            "not sent to the human",
-            "do not resend them",
-        ] {
-            assert!(open.contains(expected), "{expected} missing: {open}");
-        }
-        assert!(open.len() <= 16 * 1024, "Within the general delivery bound");
-        let resolved = packet(
-            &alert(TopicAlertStage::Resolved),
-            &ConsoleEvidence::default(),
-        );
-        assert!(resolved.contains("completed a turn again"));
-        assert!(!resolved.contains("CLAUDE_EXITED"));
-        let bare = packet(&alert(TopicAlertStage::Open), &ConsoleEvidence::default());
-        assert!(bare.contains("No console screen of this episode was retained."));
-        assert!(!bare.contains("owner_outside_pool"));
-        let mut owner = alert(TopicAlertStage::Open);
-        owner.reason = OWNER_DIALOG.into();
-        let owner = packet(&owner, &ConsoleEvidence::default());
-        for expected in [
-            "Failure reason: console_account_owner_dialog (its console could not start or a dialog held it)",
-            "the owner's login is in no pool slot",
-            "`/new` in that topic starts a fresh native session there at once",
-            "the next turn moves the session to its owner's slot by itself",
-        ] {
-            assert!(owner.contains(expected), "{expected} missing: {owner}");
-        }
-        assert!(delivery(
-            "topic_failure_alert:topic-failures-41-9001:open@1"
-        ));
-        assert!(!delivery("goal:topic_failure_alert@1"));
     }
 }

@@ -90,16 +90,33 @@ fn purpose_source_carried(
         },
         "Select the actual retained human original channel"
     );
-    let (source, _) = crate::store::dialogue::original_owned_carried_on(
-        conn,
-        entry,
-        human,
-        native,
-        &purpose.input_ref,
-        &purpose.channel,
-        false,
-        carried,
-    )?;
+    let given = match purpose.input_ref {
+        InputReference::Telegram(update) => crate::store::dialogue::journaled_original_on(
+            conn,
+            entry,
+            human,
+            update,
+            &purpose.channel,
+            carried,
+        )?,
+        InputReference::Conversation(_) => None,
+    };
+    let source = match given {
+        Some(source) => source,
+        None => {
+            crate::store::dialogue::original_owned_carried_on(
+                conn,
+                entry,
+                human,
+                native,
+                &purpose.input_ref,
+                &purpose.channel,
+                false,
+                carried,
+            )?
+            .0
+        }
+    };
     anyhow::ensure!(
         !source.text.trim().is_empty() && source.text.len() <= 16384,
         "Bounded retained human operating purpose required"
@@ -326,9 +343,6 @@ pub(in crate::store) struct Parent {
 
 /// Messaging lane incident after this long without an offer for retained mail.
 pub(crate) const MESSAGING_STALL_ALERT_MS: i64 = 30 * 60 * 1000;
-/// After this long waiting behind a busy native conversation, Messaging takes
-/// its turn: a Claude-served general queues the batch behind the running turn.
-pub(crate) const MESSAGING_BUSY_BOUND_MS: i64 = 10 * 60 * 1000;
 /// Owner exclusions kept per producer.
 const MAX_INBOX_EXCLUSIONS: usize = 64;
 
@@ -793,16 +807,6 @@ pub(in crate::store) fn current(
     }
     offers_current(conn, p, r)
 }
-/// The return's own admission (binding, lane, purpose, expiry) still holds,
-/// but at least one offered source moved to a newer revision. Nothing was
-/// submitted for it; the next check offers the newer revision instead.
-pub(in crate::store) fn superseded(
-    conn: &Connection,
-    p: &Parent,
-    r: &WorkflowReturn,
-) -> Result<bool> {
-    Ok(admission_current(conn, p, r, true)? && !offers_current(conn, p, r)?)
-}
 fn admission_current(
     conn: &Connection,
     p: &Parent,
@@ -914,8 +918,7 @@ fn offer_current(conn: &Connection, p: &Parent, offer: &Offer) -> Result<bool> {
 }
 pub(in crate::store) fn output(r: &WorkflowReturn) -> String {
     json!({"schema":"daimon.heartbeat-batch/v1","return_id":r.id,"evidence":r.envelope,
-        "after_review":{"operation":"heartbeat_reported","arguments":{"return_id":r.id,"revision":r.envelope["revision"]}},
-        "policy":"A finite heartbeat observed these new canonical source revisions. This is attributed internal evidence, not human speech or new authority. Read each supplied exact source reader before reporting its contents; source_complete inline metadata needs no additional read. Existing human originals and workflow scopes retain their own authority; preserve peer authorship and uncertain effects. Use the same integrator to decide responses, selected existing-session work, deferral or a human decision. Report heartbeat-caused actions and useful results in this Conversation so its existing audio client can speak them; distinguish planned, submitted, delivered and unconfirmed effects. Do not announce an empty check or publish private peer material. For an original genuinely requiring neither a response nor further work, record matrix_response action no_reply with its exact message_id/revision and a reason. Keep unresolved work explicitly deferred; no_reply is not task completion. Invoke after_review only after reviewing this exact batch. That records review, not hearing, task completion or peer delivery; ordinary source incorporation calls remain separate."}).to_string()
+        "policy":"A finite heartbeat observed these new canonical source revisions. This is attributed internal evidence, not human speech or new authority. Read each supplied exact source reader before reporting its contents; source_complete inline metadata needs no additional read. Existing human originals and workflow scopes retain their own authority; preserve peer authorship and uncertain effects. Use the same integrator to decide responses, selected existing-session work, deferral or a human decision. Report heartbeat-caused actions and useful results in this Conversation so its existing audio client can speak them; distinguish planned, submitted, delivered and unconfirmed effects. Do not announce an empty check or publish private peer material. For an original genuinely requiring neither a response nor further work, record matrix_response action no_reply with its exact message_id/revision and a reason. Keep unresolved work explicitly deferred; no_reply is not task completion. Ordinary source incorporation calls remain separate."}).to_string()
 }
 pub(in crate::store) fn configure_on(
     conn: &Connection,
@@ -1026,7 +1029,6 @@ pub(super) fn status_on(
     conn: &Connection,
     human: i64,
     session: i64,
-    moved: bool,
     paused: Paused<'_>,
 ) -> Result<Value> {
     let Some(p) = load(conn, human, session)? else {
@@ -1084,7 +1086,7 @@ pub(super) fn status_on(
             "originals":"retained; exact attempted revisions are not automatically replayed"})
         });
     Ok(
-        json!({"state":state,"last_completed_without_review":completed_without_review,"last_attention_failure":last_attention_failure,"mode":if super::resources::continuous_on(conn, p.session, p.human)? {"continuous"} else {"finite"},"contract":p.contract,"checks":p.checks,"next_check_ms":p.next_check_ms,"cursor_entries":p.seen.len(),"retained_returns":p.native_returns.len(),"max_cursor_entries":cursor_room(&p),"cursor_reserved":in_flight_keys(&p).len(),"awaiting_outcome":p.awaiting_outcome.len(),"outcomes_given_up":p.outcomes_given_up,"last_late_outcome":p.last_late_outcome,"max_returns":metadata_limits(conn, &p)?.0,"max_document_bytes":metadata_limits(conn, &p)?.1,"stopped_reason":p.stopped_reason,"rearmed_after_stop":p.rearmed_after_stop,"carried_epochs":p.carried_epochs.len(),"purpose_error":purpose_on(conn, &p).err().map(|e|e.to_string()),"inactive":if matches!(state,"binding_retired"|"purpose_retired") {p.inactive.clone()} else {None},"pending":pending(&p),"unoffered_inbox":unoffered_inbox,"inbox_observation":p.inbox_state,"last_check":p.last_check,"previous_messaging_check":p.previous_messaging_check,"matrix_inbox_recovery":p.matrix_inbox_recovery,"last_success_at_unix_ms":p.last_success_at_unix_ms,"observation_window_renewal":p.observation_renewal,"inbox_rebind":p.inbox_rebind,"inbox_excluded":p.inbox_excluded.len(),"messaging_waiting_since_ms":p.messaging_waiting_since_ms,"lane_health":match control_on(conn, human, session)? {Some(control) => json!(lane_health_on(conn, &p, &control, None, &|a, b| paused(p.entry, a, b), Utc::now().timestamp_millis(), moved)?), None => json!({})},"finite_review":super::review::status_on(conn, &p)?,"observation_meaning":"Source checks only; not native execution, delivery or current operational readiness","sources":"selected_canonical_matrix_inbox_replies_workflows_and_owned_reports"}),
+        json!({"state":state,"last_completed_without_review":completed_without_review,"last_attention_failure":last_attention_failure,"mode":if super::resources::continuous_on(conn, p.session, p.human)? {"continuous"} else {"finite"},"contract":p.contract,"checks":p.checks,"next_check_ms":p.next_check_ms,"cursor_entries":p.seen.len(),"retained_returns":p.native_returns.len(),"max_cursor_entries":cursor_room(&p),"cursor_reserved":in_flight_keys(&p).len(),"awaiting_outcome":p.awaiting_outcome.len(),"outcomes_given_up":p.outcomes_given_up,"last_late_outcome":p.last_late_outcome,"max_returns":metadata_limits(conn, &p)?.0,"max_document_bytes":metadata_limits(conn, &p)?.1,"stopped_reason":p.stopped_reason,"rearmed_after_stop":p.rearmed_after_stop,"carried_epochs":p.carried_epochs.len(),"purpose_error":purpose_on(conn, &p).err().map(|e|e.to_string()),"inactive":if matches!(state,"binding_retired"|"purpose_retired") {p.inactive.clone()} else {None},"pending":pending(&p),"unoffered_inbox":unoffered_inbox,"inbox_observation":p.inbox_state,"last_check":p.last_check,"previous_messaging_check":p.previous_messaging_check,"matrix_inbox_recovery":p.matrix_inbox_recovery,"last_success_at_unix_ms":p.last_success_at_unix_ms,"observation_window_renewal":p.observation_renewal,"inbox_rebind":p.inbox_rebind,"inbox_excluded":p.inbox_excluded.len(),"messaging_waiting_since_ms":p.messaging_waiting_since_ms,"lane_health":match control_on(conn, human, session)? {Some(control) => json!(lane_health_on(conn, &p, &control, None, &|a, b| paused(p.entry, a, b), Utc::now().timestamp_millis())?), None => json!({})},"finite_review":super::review::status_on(conn, &p)?,"observation_meaning":"Source checks only; not native execution, delivery or current operational readiness","sources":"selected_canonical_matrix_inbox_replies_workflows_and_owned_reports"}),
     )
 }
 pub(in crate::store) fn retained(
@@ -1226,13 +1228,11 @@ fn open_batch(r: &WorkflowReturn) -> bool {
         )
 }
 /// Whether the conversation, the one native session that every lane shares,
-/// can take a batch now: not while an execution of it is unresolved or one of
-/// its deliveries is uncertain, since it would refuse. It holds no lane: what
-/// waits spends no attempt, and [`pending_in`] alone says which lane is taken.
+/// can take a batch now: not while an execution of it is unresolved, since it
+/// would refuse. It holds no lane: what waits spends no attempt, and [`pending_in`] alone says which lane is taken.
 /// Not for a conversation that has `moved` (see [`Store::moved`]).
 pub(in crate::store) fn local_fence_on(conn: &Connection, p: &Parent, moved: bool) -> Result<bool> {
-    Ok(unresolved_here_on(conn, p.human, p.entry, moved)?
-        || (!moved && super::super::general_deliveries::uncertain_on(conn, p.session)?))
+    unresolved_here_on(conn, p.human, p.entry, moved)
 }
 /// An unresolved execution in the native session that the conversation has now.
 fn unresolved_here_on(
@@ -1242,45 +1242,6 @@ fn unresolved_here_on(
     moved: bool,
 ) -> Result<bool> {
     Ok(!moved && executions::unresolved_on(conn, human, entry)?)
-}
-/// The delivery whose settlement the conversation waits for: none when it has
-/// `moved`.
-fn uncertain_here_on(
-    conn: &Connection,
-    session: i64,
-    moved: bool,
-) -> Result<Option<(String, i64)>> {
-    if moved {
-        return Ok(None);
-    }
-    super::super::general_deliveries::oldest_uncertain_on(conn, session)
-}
-/// The oldest uncertain delivery of the general, once past the bound of a batch
-/// with no outcome. No heartbeat order settles it: its owner does, with what
-/// was observed.
-fn unsettled_delivery_on(
-    conn: &Connection,
-    session: i64,
-    now: i64,
-    moved: bool,
-) -> Result<Option<(String, i64)>> {
-    Ok(uncertain_here_on(conn, session, moved)?
-        .filter(|(_, since)| now - since >= RETAINED_UNDISPATCHED_MS))
-}
-/// What a resume leaves waiting beside the batches: see [`local_fence_on`].
-pub(super) fn unsettled_on(conn: &Connection, session: i64, moved: bool) -> Result<Option<Value>> {
-    Ok(
-        uncertain_here_on(conn, session, moved)?.map(
-            |(id, since)| {
-                json!({"delivery_id":id,"since_unix_ms":since,
-                    "why":"The general may have received it, and takes nothing more until its owner settles it. No heartbeat order does that.",
-                    "order":settle_order(&id)})
-            },
-        ),
-    )
-}
-fn settle_order(delivery: &str) -> String {
-    format!("general settle-uncertain {delivery} EVIDENCE")
 }
 fn pending(p: &Parent) -> bool {
     p.native_returns.iter().any(open_batch)
@@ -2162,13 +2123,11 @@ fn lane_health_on(
     configured: Option<&HeartbeatInboxSource>,
     stood: Stood<'_>,
     now: i64,
-    moved: bool,
 ) -> Result<BTreeMap<String, Value>> {
     let state = producer_state_on(conn, p)?;
     let continuous = super::resources::continuous_on(conn, p.session, p.human)?;
     let resources = resources::status_on(conn, p.session, p.human).unwrap_or(Value::Null);
     let turns = recent_turns_on(conn, p.session)?;
-    let unsettled = unsettled_delivery_on(conn, p.session, now, moved)?;
     let mut health = BTreeMap::new();
     let lanes = active_lanes(p, control);
     for &lane in &lanes {
@@ -2253,8 +2212,6 @@ fn lane_health_on(
         } else if last_check.is_some_and(|at| now - at >= late_after) {
             // No evidence yet (a fresh producer) is not a stall.
             reason = Some("checks_stalled");
-        } else if unsettled.is_some() {
-            reason = Some("general_delivery_uncertain");
         }
         health.insert(
             name.clone(),
@@ -2269,7 +2226,6 @@ fn lane_health_on(
                 "mode":if continuous {"continuous"} else {"finite"},
                 "recovery":p.lane_recovery.get(&name),
                 "unsent_retired":retired,
-                "unsettled_delivery":unsettled.as_ref().map(|(id, _)| id),
                 "ended_by_resume":p.ended_by_resume.iter().rfind(|e| e["lane"] == name),
                 "alert":p.lane_alerts.get(&name)}),
         );
@@ -2527,7 +2483,7 @@ fn recover_lane_on(
             p.next_check_ms = 0;
             if local_fence_on(conn, p, moved)? {
                 Err(anyhow::anyhow!(
-                    "the conversation takes nothing: unresolved execution or uncertain delivery"
+                    "the conversation takes nothing: an execution of it is unresolved"
                 ))
             } else {
                 Ok("check_made_due")
@@ -3346,8 +3302,6 @@ impl Store {
             attempts: 1,
             human,
             entry,
-            native: p.native.clone(),
-            epoch: p.epoch.clone(),
             output: output(&r),
             attention_generation: r.attention_generation,
         };
@@ -3369,60 +3323,6 @@ impl Store {
         save(&tx, &p)?;
         tx.commit()?;
         Ok(if retaining_review { None } else { Some(result) })
-    }
-    /// `delivered_in` is the local turn of a Claude-served general that
-    /// carries this batch: the batch is reviewed inside the delivery turn, before
-    /// that turn settles its receipt, as Codex reviews an accepted tool output.
-    pub(crate) fn heartbeat_reported(
-        &self,
-        human: i64,
-        entry: SessionKey,
-        native: &str,
-        id: &str,
-        revision: &str,
-        delivered_in: Option<i64>,
-    ) -> Result<()> {
-        let mut conn = self.conn.lock().expect("store mutex poisoned");
-        let tx = conn.transaction()?;
-        let (mut p, index) = load_return(&tx, id)?.context("Unknown heartbeat source")?;
-        anyhow::ensure!(
-            p.human == human && p.entry == entry && p.native == native && bound(&tx, &p)?,
-            "Heartbeat owner retired"
-        );
-        let r = &p.native_returns[index];
-        let in_delivery =
-            delivered_in.is_some_and(|local| r.local == Some(local) && r.phase == "submitting");
-        // A batch whose physical turn reached the native session and ended
-        // failed or interrupted (`attention_failed` / `attention_interrupted`
-        // with a recorded `native_turn`) may still have been read by the being;
-        // closing it at its exact revision records the review and clears
-        // `last_attention_failure` without replaying anything.
-        let closed_terminal = r.native_turn.is_some()
-            && matches!(
-                r.phase.as_str(),
-                "attention_failed" | "attention_interrupted"
-            );
-        anyhow::ensure!(
-            r.envelope["revision"] == revision
-                && (r.phase.starts_with("accepted") || in_delivery || closed_terminal),
-            "Heartbeat batch was not accepted at this exact revision"
-        );
-        if r.reported_revision.as_deref() == Some(revision) {
-            return Ok(());
-        }
-        // Its physical close already moved the source cursors, and later batches
-        // may have moved them further: a late review only marks this batch.
-        if !closed_terminal && !r.phase.starts_with("accepted_terminal") {
-            let offers: Vec<Offer> = serde_json::from_value(r.envelope["offers"].clone())?;
-            for offer in offers {
-                p.seen.insert(offer.key, offer.revision);
-            }
-        }
-        p.native_returns[index].reported_revision = Some(revision.into());
-        note_late(&mut p, id, "reviewed", json!(true));
-        save(&tx, &p)?;
-        tx.commit()?;
-        Ok(())
     }
 }
 
@@ -3462,17 +3362,6 @@ impl Store {
         Ok(())
     }
 
-    /// Since when retained mail has waited behind a busy native conversation.
-    pub(crate) fn heartbeat_messaging_waiting_since(
-        &self,
-        human: i64,
-        entry: SessionKey,
-    ) -> Result<Option<i64>> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        let (session, _) = super::super::presentation::entry_on(&conn, human, entry)?;
-        Ok(load(&conn, human, session)?.and_then(|p| p.messaging_waiting_since_ms))
-    }
-
     /// Self-healing, called by the heartbeat tick before its check: renew an
     /// expiring observation contract, and give each lane broken past its bound
     /// one model-free recovery attempt with exponential back-off.
@@ -3510,7 +3399,6 @@ impl Store {
             configured,
             &|a, b| self.stood(entry, a, b),
             now,
-            moved,
         )?;
         for (lane, value) in &health {
             match value["reason"].as_str() {
@@ -3556,7 +3444,6 @@ impl Store {
                 configured,
                 &|a, b| self.stood(entry, a, b),
                 now_ms,
-                moved,
             )?,
             None => BTreeMap::new(),
         };
@@ -3611,8 +3498,6 @@ impl Store {
                 control.generation
             ))
         };
-        // Told from the start: an incident says its orders only once.
-        let unsettled = uncertain_here_on(&tx, session, moved)?;
         let now = now_ms / 1000;
         let mut payloads = vec![];
         let lanes: std::collections::BTreeSet<String> =
@@ -3660,32 +3545,10 @@ impl Store {
                         "cursor_capacity" => format!(
                             "The heartbeat {lane} lane offers nothing new: the cursor of attempted sources is full and all of them could still come back."
                         ),
-                        "general_delivery_uncertain" => format!(
-                            "The heartbeat {lane} lane offers nothing new: the general may have received a delivery whose outcome nobody knows, and takes nothing more until its owner settles it."
-                        ),
                         other => format!("The heartbeat {lane} lane is not operational: {other}."),
                     };
                     let mut action = "Read heartbeat status (producer.lane_health). The Gateway retries model-free recovery with back-off; inbox moves wait 30 minutes for an owner rebind-inbox. Work is kept; no reply or work was started.".to_owned();
-                    if let Some((delivery, _)) = &unsettled {
-                        // Two facts, two orders: neither settles the other.
-                        action = "Read heartbeat status (producer.lane_health). Work is kept; nothing is sent twice.".to_owned();
-                        if let Some(order) = &order {
-                            action += &format!(
-                                " This order {}: {order} (if stale, take the generations from the status).",
-                                if reason == "cursor_capacity" {
-                                    "gives the cursor more room"
-                                } else {
-                                    "ends the batch past its bound"
-                                }
-                            );
-                        }
-                        action += &format!(
-                            " And the owner settles the general's uncertain delivery, with what was seen of it: {}",
-                            settle_order(delivery)
-                        );
-                    } else if let Some(order) =
-                        order.as_ref().filter(|_| reason == "cursor_capacity")
-                    {
+                    if let Some(order) = order.as_ref().filter(|_| reason == "cursor_capacity") {
                         action += &format!(
                             " This order gives the cursor more room and offers nothing again: {order} (if refused as stale, take the generations from the status)."
                         );
@@ -5089,83 +4952,6 @@ mod inbox_tests {
     }
 
     #[test]
-    fn owner_window_renewal_preserves_pending_source_and_all_counters() {
-        let (_f, s, e, source) = setup();
-        let c = s.heartbeat_begin_check(100, e).unwrap().unwrap();
-        let selected = selection(&s, e, &source);
-        let original = s
-            .heartbeat_finish_check(
-                &c,
-                Some(Ok((selected.clone(), page(&selected, vec![item(1)])))),
-            )
-            .unwrap()
-            .unwrap();
-        let status = s.heartbeat_control(100, e, H::Pause).unwrap();
-        let generation = status["generation"].as_u64().unwrap();
-        let expired = Utc::now().timestamp_millis() - 1000;
-        let renewed = Utc::now().timestamp_millis() + 3_600_000;
-        let before = {
-            let mut conn = s.conn.lock().unwrap();
-            let (session, _) = super::super::super::presentation::entry_on(&conn, 100, e).unwrap();
-            let tx = conn.transaction().unwrap();
-            resources::reserve_on(&tx, session, 100).unwrap();
-            let mut p = load(&tx, 100, session).unwrap().unwrap();
-            p.contract.expires_at_unix_ms = expired;
-            // Explicit owner renewal replaces any earlier automatic receipt.
-            p.observation_renewal = None;
-            p.native_returns[0].phase = "retained_unsent".into();
-            p.native_returns[0].attempts = 3;
-            p.native_returns[0].retry_after = None;
-            save(&tx, &p).unwrap();
-            tx.execute("UPDATE bot_state SET value=json_set(value,'$.contract.expires_at_unix_ms',?2) WHERE key=?1",
-                params![format!("heartbeat_resources:100:{session}"),expired]).unwrap();
-            tx.commit().unwrap();
-            serde_json::to_value(p).unwrap()
-        };
-        assert!(
-            s.heartbeat_renew_window(100, e, generation + 1, expired, renewed)
-                .is_err()
-        );
-        s.heartbeat_renew_window(100, e, generation, expired, renewed)
-            .unwrap();
-        // An exact lost-ACK observation cannot renew a second time or refill.
-        s.heartbeat_renew_window(100, e, generation, expired, renewed)
-            .unwrap();
-        let after = s.heartbeat_control(100, e, H::Status).unwrap();
-        assert_eq!(after["admission_paused"], true);
-        assert_eq!(after["generation"], generation);
-        assert_eq!(after["resources"]["reserved_provider_attempts"], 3);
-        assert_eq!(after["producer"]["checks"], 1);
-        let conn = s.conn.lock().unwrap();
-        let (session, _) = super::super::super::presentation::entry_on(&conn, 100, e).unwrap();
-        let mut expected = before;
-        expected["contract"]["expires_at_unix_ms"] = json!(renewed);
-        let actual = serde_json::to_value(load(&conn, 100, session).unwrap().unwrap()).unwrap();
-        assert_eq!(actual, expected);
-        assert_eq!(actual["native_returns"][0]["id"], original.id);
-        drop(conn);
-        s.heartbeat_control(100, e, H::Resume { generation })
-            .unwrap();
-        let retry = s.heartbeat_returns_recover_unsent(100, e).unwrap();
-        assert_eq!(retry.len(), 1);
-        assert_eq!(retry[0].id, original.id);
-        assert_eq!(retry[0].attempts, 4);
-        assert!(
-            s.heartbeat_returns_recover_unsent(100, e)
-                .unwrap()
-                .is_empty()
-        );
-        s.workflow_native_outcome_attempt(&original.id, 4, "retained_unsent", None)
-            .unwrap();
-        // A failed fourth admission cannot consume the same owner permit again.
-        assert!(
-            s.heartbeat_returns_recover_unsent(100, e)
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    #[test]
     fn production_recovery_is_single_use_for_proved_unsent_original() {
         let (_f, s, e, source) = setup();
         let check = s.heartbeat_begin_check(100, e).unwrap().unwrap();
@@ -6070,116 +5856,6 @@ mod inbox_tests {
     }
 
     #[test]
-    fn what_arrives_after_a_batch_was_ended_is_recorded_once_and_breaks_nothing() {
-        let (mut x, batch, local) = uncertain_reports();
-        x.run(60);
-        assert_eq!(resume_reports(&x)["ended"][0]["return_id"], batch.id);
-        let before = x.parent();
-        let find = |p: &Parent| {
-            let r = p.native_returns.iter().find(|r| r.id == batch.id);
-            r.unwrap().clone()
-        };
-        let revision = find(&before).envelope["revision"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        for _ in 0..2 {
-            // The lost acknowledgment, the end of its turn, then its review.
-            x.s.heartbeat_native_started(local, "late-turn").unwrap();
-            x.s.workflow_native_outcome_attempt(&batch.id, 1, "accepted", Some("late-turn"))
-                .unwrap();
-            x.s.heartbeat_native_terminal(local, "late-turn", "completed")
-                .unwrap();
-            x.s.heartbeat_reported(100, x.e, &batch.native, &batch.id, &revision, None)
-                .unwrap();
-        }
-        let p = x.parent();
-        let late = &receipts(&p)[0]["arrived_later"];
-        assert_eq!(late["delivery"]["native_turn"], "late-turn", "{late}");
-        assert_eq!(
-            (&late["turn"], &late["reviewed"]),
-            (&json!("completed"), &json!(true))
-        );
-        assert_eq!(receipts(&p).as_array().unwrap().len(), 1);
-        assert_eq!(p.seen, before.seen, "its sources stay as they were");
-        assert_eq!(p.native_returns.len(), before.native_returns.len());
-        assert_eq!(find(&p).attempts, 1);
-        assert_eq!(
-            find(&p).reported_revision.as_deref(),
-            Some(revision.as_str())
-        );
-        assert!(!pending_in(&p, HeartbeatLane::Reports));
-        assert!(
-            x.s.heartbeat_returns_recover_unsent(100, x.e)
-                .unwrap()
-                .is_empty()
-        );
-        let offered = x.batches.len();
-        x.run(10);
-        let again = |b: &ReturnDispatch| b.output.contains("report:disks");
-        assert!(!x.batches[offered..].iter().any(again), "not offered again");
-        assert_eq!(find(&x.parent()).phase, "accepted_terminal_reviewed");
-        // A late proof that it was not sent is recorded too.
-        let (mut x, batch, local) = uncertain_reports();
-        x.run(60);
-        resume_reports(&x);
-        x.s.heartbeat_native_not_submitted(local).unwrap();
-        x.s.workflow_native_outcome_attempt(&batch.id, 1, "retained_unsent", None)
-            .unwrap();
-        let p = x.parent();
-        let late = &receipts(&p)[0]["arrived_later"];
-        assert_eq!(late["delivery"]["state"], "retained_unsent");
-        assert!(!pending_in(&p, HeartbeatLane::Reports));
-    }
-
-    #[test]
-    fn the_order_ends_a_batch_whose_hand_off_failed_and_its_sources_come_back() {
-        let (mut x, batch, _) = uncertain_reports();
-        x.edit(|p| {
-            // Never linked to a turn, and the correction was not written.
-            let r = p.native_returns.iter_mut().find(|r| r.id == batch.id);
-            let r = r.unwrap();
-            (r.phase, r.local) = ("reserved".into(), None);
-        });
-        x.s.conn
-            .lock()
-            .unwrap()
-            .execute(
-                "DELETE FROM bot_state WHERE key LIKE 'heartbeat_execution:%'",
-                [],
-            )
-            .unwrap();
-        x.only = None;
-        x.repaired = 0;
-        x.run(20);
-        assert_eq!(resume_reports(&x)["still_held"][0]["return_id"], batch.id);
-        x.run(40);
-        let offered = x.batches.len();
-        let done = resume_reports(&x);
-        assert_eq!(done["still_held"], json!([]), "{done}");
-        assert_eq!(done["ended"][0]["return_id"], batch.id, "{done}");
-        assert_eq!(done["ended"][0]["may_have_been_delivered"], false);
-        // A worker that still had it cannot send it.
-        assert!(x.s.workflow_native_submitting(&batch.id).is_err());
-        x.run(4);
-        let again = |b: &&ReturnDispatch| b.output.contains("report:disks");
-        assert_eq!(x.batches[offered..].iter().filter(again).count(), 1);
-        assert_eq!(x.told("reports").last().unwrap().1, 2, "resolved");
-    }
-
-    #[test]
-    fn a_batch_that_a_stop_left_uncertain_can_be_ended_and_the_producer_returns() {
-        let (mut x, batch, _) = uncertain_reports();
-        x.edit(|p| p.epoch = "before-the-stop".into());
-        x.run(60);
-        let offered = x.batches.len();
-        assert_eq!(resume_reports(&x)["ended"][0]["return_id"], batch.id);
-        x.run(4);
-        assert_eq!(x.parent().epoch, batch.epoch, "re-armed");
-        assert!(x.batches.len() > offered);
-    }
-
-    #[test]
     fn a_stall_of_a_conversation_often_busy_is_one_incident_and_backs_off() {
         for reports in [false, true] {
             let mut x = Stall::new(reports);
@@ -6292,8 +5968,7 @@ mod inbox_tests {
             let control = control_on(&conn, 100, session).unwrap().unwrap();
             let mut p = p;
             p.lane_checks.insert("reports".into(), now);
-            let health =
-                lane_health_on(&conn, &p, &control, None, &|_, _| stood, now, false).unwrap();
+            let health = lane_health_on(&conn, &p, &control, None, &|_, _| stood, now).unwrap();
             health["reports"]["reason"].clone()
         };
         let reason = |x: &Stall, now| with(x, Some(0), now);
@@ -6400,82 +6075,6 @@ mod inbox_tests {
             return_phases(&s, e),
             vec![(original.id, "retired_unsent".to_owned())]
         );
-    }
-
-    #[test]
-    fn a_retired_batch_releases_its_original_to_busy_scheduling_and_one_fresh_offer() {
-        let (_f, s, e, source) = setup();
-        let original = exhausted_messaging_batch(&s, e, &source);
-        resume_lane(&s, e, HeartbeatLane::Messaging, "messaging");
-        assert_eq!(s.heartbeat_messaging_waiting_since(100, e).unwrap(), None);
-        let status = s.heartbeat_control(100, e, H::Status).unwrap();
-        assert_eq!(status["producer"]["unoffered_inbox"], true);
-        // A busy Messaging check with an empty page keeps the mail waiting.
-        let mut busy = None;
-        for _ in 0..8 {
-            due(&s, e);
-            let c = s.heartbeat_begin_check(100, e).unwrap().unwrap();
-            let read = c.matrix_inbox.as_ref().map(|_| {
-                let selected = selection(&s, e, &source);
-                Ok((selected.clone(), page(&selected, vec![])))
-            });
-            let messaging = c.activation.lane == HeartbeatLane::Messaging;
-            assert!(
-                s.heartbeat_finish_observation(&c, read, false)
-                    .unwrap()
-                    .is_none()
-            );
-            if messaging {
-                busy = s.heartbeat_messaging_waiting_since(100, e).unwrap();
-                break;
-            }
-        }
-        assert!(busy.is_some(), "retired mail must count as waiting");
-        // The bounded offer: one fresh batch with the original once.
-        due(&s, e);
-        let c = s.heartbeat_begin_check(100, e).unwrap().unwrap();
-        let read = c.matrix_inbox.as_ref().map(|_| {
-            let selected = selection(&s, e, &source);
-            Ok((selected.clone(), page(&selected, vec![])))
-        });
-        let fresh = s
-            .heartbeat_finish_check(&c, read)
-            .unwrap()
-            .expect("fresh batch");
-        assert_ne!(fresh.id, original.id);
-        assert_eq!(fresh.attempts, 1);
-        // Another check offers nothing more while the fresh batch is pending.
-        due(&s, e);
-        let c = s.heartbeat_begin_check(100, e).unwrap().unwrap();
-        let read = c.matrix_inbox.as_ref().map(|_| {
-            let selected = selection(&s, e, &source);
-            Ok((selected.clone(), page(&selected, vec![])))
-        });
-        assert!(s.heartbeat_finish_check(&c, read).unwrap().is_none());
-        let status = s.heartbeat_control(100, e, H::Status).unwrap();
-        assert_eq!(status["producer"]["unoffered_inbox"], false);
-        let conn = s.conn.lock().unwrap();
-        let (session, _) = super::super::super::presentation::entry_on(&conn, 100, e).unwrap();
-        let p = load(&conn, 100, session).unwrap().unwrap();
-        assert_eq!(p.native_returns.len(), 2);
-        let mut keys = std::collections::BTreeMap::<String, usize>::new();
-        for r in p
-            .native_returns
-            .iter()
-            .filter(|r| r.phase != "retired_unsent")
-        {
-            for offer in r.envelope["offers"].as_array().unwrap() {
-                *keys
-                    .entry(offer["key"].as_str().unwrap().to_owned())
-                    .or_default() += 1;
-            }
-        }
-        let retired = &p.native_returns[0];
-        assert_eq!(retired.id, original.id);
-        for offer in retired.envelope["offers"].as_array().unwrap() {
-            assert_eq!(keys.get(offer["key"].as_str().unwrap()), Some(&1));
-        }
-        assert!(keys.values().all(|n| *n == 1));
     }
 
     #[test]
@@ -7324,61 +6923,6 @@ mod inbox_tests {
     }
 
     #[test]
-    fn messaging_wait_behind_a_busy_native_is_recorded_and_cleared_by_an_offer() {
-        let (_f, s, e, source) = setup();
-        let c = s.heartbeat_begin_check(100, e).unwrap().unwrap();
-        let selected = selection(&s, e, &source);
-        let mail = item(1);
-        assert!(
-            s.heartbeat_finish_observation(
-                &c,
-                Some(Ok((selected.clone(), page(&selected, vec![mail.clone()])))),
-                false
-            )
-            .unwrap()
-            .is_none()
-        );
-        let since = s.heartbeat_messaging_waiting_since(100, e).unwrap();
-        assert!(
-            since.is_some(),
-            "A busy native leaves retained mail waiting"
-        );
-        // A second busy check keeps the first waiting time: the bound is absolute.
-        due(&s, e);
-        let c = s.heartbeat_begin_check(100, e).unwrap().unwrap();
-        let selected = selection(&s, e, &source);
-        s.heartbeat_finish_observation(
-            &c,
-            Some(Ok((selected.clone(), page(&selected, vec![])))),
-            false,
-        )
-        .unwrap();
-        assert_eq!(s.heartbeat_messaging_waiting_since(100, e).unwrap(), since);
-        assert!(
-            Utc::now().timestamp_millis() - since.unwrap() < MESSAGING_BUSY_BOUND_MS,
-            "The busy bound is not reached yet"
-        );
-        // Once allowed (idle or past the bound), the waiting mail is offered.
-        due(&s, e);
-        let c = s.heartbeat_begin_check(100, e).unwrap().unwrap();
-        let selected = selection(&s, e, &source);
-        let attention = s
-            .heartbeat_finish_observation(
-                &c,
-                Some(Ok((selected.clone(), page(&selected, vec![])))),
-                true,
-            )
-            .unwrap()
-            .unwrap();
-        assert!(
-            attention
-                .output
-                .contains(mail["message_id"].as_str().unwrap())
-        );
-        assert_eq!(s.heartbeat_messaging_waiting_since(100, e).unwrap(), None);
-    }
-
-    #[test]
     fn messaging_lane_alert_opens_for_a_moved_inbox_or_stalled_mail_and_resolves() {
         let (_f, s, e, source) = setup();
         let settings = alert_settings();
@@ -7616,8 +7160,7 @@ mod inbox_tests {
         let conn = x.s.conn.lock().unwrap();
         let control = control_on(&conn, 100, p.session).unwrap().unwrap();
         let stood = |_, _| Some(0);
-        lane_health_on(&conn, &p, &control, None, &stood, x.start, false).unwrap()[lane]["reason"]
-            .clone()
+        lane_health_on(&conn, &p, &control, None, &stood, x.start).unwrap()[lane]["reason"].clone()
     }
 
     /// Production 2026-12-30: a review that is checked every 15 minutes read as
@@ -7875,6 +7418,129 @@ mod inbox_tests {
             read(&s)["contract"]["matrix_inbox"],
             serde_json::to_value(&source).unwrap()
         );
+    }
+
+    #[test]
+    fn owner_window_renewal_preserves_pending_source_and_all_counters() {
+        let (_f, s, e, source) = setup();
+        let c = s.heartbeat_begin_check(100, e).unwrap().unwrap();
+        let selected = selection(&s, e, &source);
+        let original = s
+            .heartbeat_finish_check(
+                &c,
+                Some(Ok((selected.clone(), page(&selected, vec![item(1)])))),
+            )
+            .unwrap()
+            .unwrap();
+        let status = s.heartbeat_control(100, e, H::Pause).unwrap();
+        let generation = status["generation"].as_u64().unwrap();
+        let expired = Utc::now().timestamp_millis() - 1000;
+        let renewed = Utc::now().timestamp_millis() + 3_600_000;
+        let before = {
+            let mut conn = s.conn.lock().unwrap();
+            let (session, _) = super::super::super::presentation::entry_on(&conn, 100, e).unwrap();
+            let tx = conn.transaction().unwrap();
+            let mut p = load(&tx, 100, session).unwrap().unwrap();
+            p.contract.expires_at_unix_ms = expired;
+            // Explicit owner renewal replaces any earlier automatic receipt.
+            p.observation_renewal = None;
+            p.native_returns[0].phase = "retained_unsent".into();
+            p.native_returns[0].attempts = 3;
+            p.native_returns[0].retry_after = None;
+            save(&tx, &p).unwrap();
+            // One execution was charged, and then the contract expired.
+            tx.execute("UPDATE bot_state SET value=json_set(value,'$.contract.expires_at_unix_ms',?2,'$.reserved_provider_attempts',3) WHERE key=?1",
+                params![format!("heartbeat_resources:100:{session}"),expired]).unwrap();
+            tx.commit().unwrap();
+            serde_json::to_value(p).unwrap()
+        };
+        assert!(
+            s.heartbeat_renew_window(100, e, generation + 1, expired, renewed)
+                .is_err()
+        );
+        s.heartbeat_renew_window(100, e, generation, expired, renewed)
+            .unwrap();
+        // An exact lost-ACK observation cannot renew a second time or refill.
+        s.heartbeat_renew_window(100, e, generation, expired, renewed)
+            .unwrap();
+        let after = s.heartbeat_control(100, e, H::Status).unwrap();
+        assert_eq!(after["admission_paused"], true);
+        assert_eq!(after["generation"], generation);
+        assert_eq!(after["resources"]["reserved_provider_attempts"], 3);
+        assert_eq!(after["producer"]["checks"], 1);
+        let conn = s.conn.lock().unwrap();
+        let (session, _) = super::super::super::presentation::entry_on(&conn, 100, e).unwrap();
+        let mut expected = before;
+        expected["contract"]["expires_at_unix_ms"] = json!(renewed);
+        let actual = serde_json::to_value(load(&conn, 100, session).unwrap().unwrap()).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(actual["native_returns"][0]["id"], original.id);
+        drop(conn);
+        s.heartbeat_control(100, e, H::Resume { generation })
+            .unwrap();
+        let retry = s.heartbeat_returns_recover_unsent(100, e).unwrap();
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].id, original.id);
+        assert_eq!(retry[0].attempts, 4);
+        assert!(
+            s.heartbeat_returns_recover_unsent(100, e)
+                .unwrap()
+                .is_empty()
+        );
+        s.workflow_native_outcome_attempt(&original.id, 4, "retained_unsent", None)
+            .unwrap();
+        // A failed fourth admission cannot consume the same owner permit again.
+        assert!(
+            s.heartbeat_returns_recover_unsent(100, e)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_batch_that_a_stop_left_uncertain_can_be_ended_and_the_producer_returns() {
+        let (mut x, batch, _) = uncertain_reports();
+        let epoch = x.parent().epoch;
+        x.edit(|p| p.epoch = "before-the-stop".into());
+        x.run(60);
+        let offered = x.batches.len();
+        assert_eq!(resume_reports(&x)["ended"][0]["return_id"], batch.id);
+        x.run(4);
+        assert_eq!(x.parent().epoch, epoch, "re-armed");
+        assert!(x.batches.len() > offered);
+    }
+
+    #[test]
+    fn the_order_ends_a_batch_whose_hand_off_failed_and_its_sources_come_back() {
+        let (mut x, batch, _) = uncertain_reports();
+        x.edit(|p| {
+            // Never linked to a turn, and the correction was not written.
+            let r = p.native_returns.iter_mut().find(|r| r.id == batch.id);
+            let r = r.unwrap();
+            (r.phase, r.local) = ("reserved".into(), None);
+        });
+        x.s.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "DELETE FROM bot_state WHERE key LIKE 'heartbeat_execution:%'",
+                [],
+            )
+            .unwrap();
+        x.only = None;
+        x.repaired = 0;
+        x.run(20);
+        assert_eq!(resume_reports(&x)["still_held"][0]["return_id"], batch.id);
+        x.run(40);
+        let offered = x.batches.len();
+        let done = resume_reports(&x);
+        assert_eq!(done["still_held"], json!([]), "{done}");
+        assert_eq!(done["ended"][0]["return_id"], batch.id, "{done}");
+        assert_eq!(done["ended"][0]["may_have_been_delivered"], false);
+        x.run(4);
+        let again = |b: &&ReturnDispatch| b.output.contains("report:disks");
+        assert_eq!(x.batches[offered..].iter().filter(again).count(), 1);
+        assert_eq!(x.told("reports").last().unwrap().1, 2, "resolved");
     }
 }
 

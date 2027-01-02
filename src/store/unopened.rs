@@ -1,5 +1,4 @@
-//! With the old engine switched off, its topics are opened on the new core by
-//! `scripts/topic/move_topic.py`. When that stops looking, what a person had
+//! The topics of the new core are opened by `scripts/topic/open_topic.py`. When that stops looking, what a person had
 //! written waits with nobody to say so. One incident for each time it stops:
 //! an Alerts incident (open, then resolved) and one sentence in each topic.
 use super::*;
@@ -43,7 +42,7 @@ impl Store {
                 "resource_ref":settings.resource_ref,"severity":"error",
                 "problem_code":"dispatch_unresolved",
                 "summary": if open {
-                    "The old engine is switched off and nothing opens its Topics on the new core: what was written or commissioned there waits."
+                    "Nothing opens the Topics on the new core: what was written or commissioned there waits."
                 } else {
                     "The Topics that wait are looked at again, or none waits any more."
                 },

@@ -1,6 +1,5 @@
 //! Typed, model-free conditions for a retained local handoff.
-use anyhow::{Result, ensure};
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -89,35 +88,6 @@ pub(crate) struct HeldQuotaBoundary {
     pub reset: DateTime<Utc>,
 }
 
-impl HoldSpec {
-    pub(crate) fn conditions(&self) -> &[HoldCondition] {
-        match &self.start {
-            HoldStart::All { all } => all,
-            HoldStart::Single(condition) => std::slice::from_ref(condition),
-        }
-    }
-
-    pub(crate) fn validate(&self, now: DateTime<Utc>) -> Result<()> {
-        ensure!(
-            self.expires_at > now && self.expires_at - now <= TimeDelta::days(7),
-            "The hold must expire within the next seven days"
-        );
-        ensure!(
-            !self.conditions().is_empty(),
-            "A hold needs at least one start condition"
-        );
-        for condition in self.conditions() {
-            if let HoldCondition::Time { not_before } = condition {
-                ensure!(
-                    *not_before < self.expires_at,
-                    "The start time must precede the hold expiry"
-                );
-            }
-        }
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,16 +104,15 @@ mod tests {
             ]},
             "expires_at":"2026-11-30T14:00:00Z"
         })).unwrap();
-        assert_eq!(hold.conditions().len(), 4);
+        let HoldStart::All { all } = hold.start else {
+            panic!("one condition only")
+        };
+        assert_eq!(all.len(), 4);
         assert_eq!(
-            hold.conditions()[3],
+            all[3],
             HoldCondition::Idle {
                 idle: HoldIdle::Target
             }
-        );
-        assert!(
-            hold.validate("2026-11-30T12:00:00Z".parse().unwrap())
-                .is_ok()
         );
         for malformed in [
             json!({"probe":{"command":"ignored"}}),
@@ -158,39 +127,5 @@ mod tests {
                 .is_err()
             );
         }
-    }
-
-    #[test]
-    fn validates_finite_start_and_expiry() {
-        let now = "2026-11-30T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
-        let start = HoldStart::Single(HoldCondition::Time {
-            not_before: now + TimeDelta::minutes(3),
-        });
-        assert!(
-            HoldSpec {
-                start: start.clone(),
-                expires_at: now + TimeDelta::days(7)
-            }
-            .validate(now)
-            .is_ok()
-        );
-        for expires_at in [now, now + TimeDelta::minutes(3), now + TimeDelta::days(8)] {
-            assert!(
-                HoldSpec {
-                    start: start.clone(),
-                    expires_at
-                }
-                .validate(now)
-                .is_err()
-            );
-        }
-        assert!(
-            HoldSpec {
-                start: HoldStart::All { all: vec![] },
-                expires_at: now + TimeDelta::hours(1)
-            }
-            .validate(now)
-            .is_err()
-        );
     }
 }

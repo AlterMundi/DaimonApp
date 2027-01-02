@@ -1,6 +1,6 @@
 //! Authenticated conversation ingress into the existing native worker and steer.
 use super::*;
-use crate::store::{ConversationInput, ConversationInputEvent as E};
+use crate::store::ConversationInput;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -44,28 +44,6 @@ fn is_late(given_ago_ms: Option<u64>) -> bool {
 #[serde(rename_all = "snake_case")]
 enum InputTarget {
     Claude,
-}
-
-/// Whether an original goes through the Claude route of the general.
-///
-/// A Claude-served general (the selected harness, or Claude standing in for an
-/// exhausted Codex) takes every original, and only the paired human's
-/// `submit-human` reaches it. The deploy canary is the operator's probe, not
-/// the human: it addresses its own zero-quota Interaction target with an
-/// explicit `#target` selector, which the ordinary selector route delivers
-/// without any integrating model turn. Sending it to Claude refused it
-/// ("Claude requires the paired Interaction actor") and rolled healthy
-/// releases back while Codex was exhausted. An explicit Claude target still
-/// takes the Claude route.
-fn takes_general_claude_route(
-    claude_target: bool,
-    general_claude: bool,
-    text: &str,
-    client: Option<crate::client_surface::ClientSurface>,
-) -> bool {
-    let canary_probe = crate::client_surface::ClientSurface::is_deploy_canary(client)
-        && crate::interaction::explicit_selector(text).is_some();
-    claude_target || (general_claude && !canary_probe)
 }
 
 /// Only a leading explicit command with a request can interrupt for Avatar.
@@ -331,10 +309,11 @@ pub(super) async fn command(app: &App, human: i64, args: &str) -> Result<Value> 
             current["binding"] == selected.binding,
             "Voice initialization binding changed"
         );
-        if current["entry_binding"][3]
-            .as_str()
-            .is_some_and(|s| !s.is_empty())
-        {
+        // The anchor of a general that Claude serves stays: this voice is Codex's.
+        if current["entry_binding"][3].as_str().is_some_and(|native| {
+            !crate::store::no_thread(native)
+                || (!native.is_empty() && cfg.general_claude(cfg.entry()).is_some())
+        }) {
             return Ok(current);
         }
         let session = app
@@ -346,7 +325,7 @@ pub(super) async fn command(app: &App, human: i64, args: &str) -> Result<Value> 
         let native = app
             .shared
             .codex
-            .initialize_voice_context(&session, &super::dialogue::tool_specs(), || {
+            .initialize_voice_context(&session, || {
                 app.shared.store.conversation_voice_initialize_claim(
                     human,
                     cfg.entry(),
@@ -438,39 +417,8 @@ pub(super) async fn command(app: &App, human: i64, args: &str) -> Result<Value> 
                 "meaning":"Writer changed or completed; no input or replacement was started"}),
             );
         }
-        let worker = app.workers.lock().await.get(&cfg.entry()).cloned();
-        if let Some(worker) =
-            worker.filter(|w| w.cancel.lock().expect("cancel mutex poisoned").is_some())
-        {
-            let local = worker
-                .steer
-                .lock()
-                .expect("steer mutex poisoned")
-                .as_ref()
-                .map(|s| s.turn_id);
-            let collecting = local.and_then(|local| {
-                super::controller::collecting_native_turn(&app.shared, human, cfg.entry(), local)
-            });
-            return Ok(
-                json!({"binding":current["binding"],"entry_binding":current["entry_binding"],"state":if collecting.as_deref()==Some(selected.native_turn.as_str()) {"collecting"}else{"pending"},
-                "native_turn":selected.native_turn,
-                "meaning":"Existing collector observation only; no duplicate worker or input"}),
-            );
-        }
-        // Reuse the exact-current writer attachment. It never kicks off work,
-        // alters a goal or replays the voice delegation already admitted by Core.
-        let mut result = super::goals::attach_active(
-            app,
-            human,
-            &format!(
-                "{} {} {} {}",
-                cfg.chat_id, cfg.topic_id, selected.native_thread, selected.native_turn
-            ),
-        )
-        .await?;
-        result["binding"] = current["binding"].clone();
-        result["entry_binding"] = current["entry_binding"].clone();
-        Ok(result)
+        // The turns of this thread have no collector here any more.
+        bail!("Native voice collection is not available: nothing was started")
     } else if matches!(args, "voice native capabilities" | "voice native current") {
         let mut result = app
             .shared
@@ -743,13 +691,7 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
         }
         let selected: Delegate = serde_json::from_str(body)?;
         let _ingress = app.shared.conversation_ingress.lock().await;
-        // Freeze the listener-owned execution before checking the journal.
-        // A later execution cannot inherit the pending request's interrupt.
-        let target = if selected.live_window.is_some() {
-            boxed(|| avatar_interrupt_snapshot(app, cfg.entry(), human)).await
-        } else {
-            None
-        };
+        let asked_at = crate::engine_flag::now();
         let (input, fresh) = if let Some(window) = selected.live_window {
             #[cfg(unix)]
             {
@@ -797,10 +739,10 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
                     delegation.live_window.is_some() && foreground_interrupt_requested(&input.text)
                 });
             if priority {
-                boxed(|| enqueue_avatar_interruption(app, &input, target)).await?;
+                super::new_core::admit_interruption(app, &input, asked_at)?;
             } else {
                 // Only the existing integrator decides downstream work.
-                boxed(|| submit(app.clone(), input.clone())).await?;
+                super::new_core::admit_input(app, &input)?;
             }
         }
         return response(
@@ -1118,27 +1060,9 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
             .store
             .conversation_input_trace(human, cfg.entry(), id)?;
         if let Some(routes) = trace["routes"].as_array_mut() {
-            let single = routes.len() == 1;
             for route in routes {
                 let target: SessionKey = serde_json::from_value(route["target"].clone())?;
                 route["label"] = json!(super::routing::label(&app.shared, target));
-                if single
-                    && route["target_available"] == true
-                    && route["native_acceptance"] == true
-                    && let Some(instruction) = route["instruction"].as_str()
-                    && let Ok(Some(local)) = super::routing::active_conversation_turn(
-                        &app.shared,
-                        human,
-                        cfg.entry(),
-                        id,
-                        instruction,
-                        target,
-                    )
-                {
-                    route["active_execution"] = json!({
-                        "status":"running", "instruction":instruction, "local_turn":local,
-                    });
-                }
             }
         }
         return Ok(trace);
@@ -1175,11 +1099,11 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
         !(selects && matches!(request.target, Some(InputTarget::Claude))),
         "An explicit Claude target cannot also select a session; send it without the selection"
     );
-    // Core M4: the web client and the Gateway client API resolve the owning
-    // engine of the entry conversation before anything is captured. What the
+    // Core M4: the web client and the Gateway client API resolve who
+    // has the entry conversation before anything is captured. What the
     // submission is comes first (SabioAstra r3 #1797-2): a typed stop is the
     // conversation's Stop, journaled as a control as Telegram's is, never a
-    // message for the owning engine's turn; a selecting reply goes where it
+    // message for a turn; a selecting reply goes where it
     // selects, and that session's own route resolves its owner
     // (routing::dispatch), never the entry's turn.
     let dedup = format!("web:{}", request.id);
@@ -1206,8 +1130,7 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
     // the person says it again. What was taken in time is not looked at again:
     // one sent again is answered from where it was taken, in each of the places
     // that know it, and the journal applies what it accepted.
-    let late =
-        plain && is_late(request.given_ago_ms) && !crate::engine_flag::EngineFlag::applying_one();
+    let late = plain && is_late(request.given_ago_ms);
     if super::stop_all::typed_in_app(command.as_ref()) {
         anyhow::ensure!(
             !late || super::stop_all::known_in_app(&app.shared, &request.id)?,
@@ -1225,21 +1148,16 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
         return Ok(journaled_receipt(app, human, cfg, &request, None));
     }
     let flag = &app.shared.engine_flag;
-    let capturing = !crate::engine_flag::EngineFlag::applying_one() && flag.enabled();
-    // An original this engine already retained is its own: answered below
+    // An original this Gateway already retained is its own: answered below
     // from its row, never journaled besides.
-    let retained = capturing
-        && app
-            .shared
-            .store
-            .conversation_input_read(human, cfg.entry(), &request.id)
-            .is_ok();
+    let retained = app
+        .shared
+        .store
+        .conversation_input_read(human, cfg.entry(), &request.id)
+        .is_ok();
     // Sent again under its id: whatever its text would select now (a renamed
     // topic, another page), it stays where it went first, once.
-    if capturing
-        && !retained
-        && let Some(first) = flag.admitted(&dedup)?
-    {
+    if !retained && let Some(first) = flag.admitted(&dedup)? {
         let sent = |field: &str| first.payload[field].as_str().map(str::to_owned);
         anyhow::ensure!(
             sent("typed")
@@ -1255,7 +1173,7 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
             sent("binding"),
         ));
     }
-    // So does a command a Topic of this engine took under this id: `/new`
+    // So does a command a Topic of this Gateway took under this id: `/new`
     // leaves nothing the first page's selection names.
     if command.is_some()
         && let Ok(id) = Uuid::parse_str(&request.id)
@@ -1280,7 +1198,7 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
     // Nothing is journaled, and so nothing takes effect, for a page that
     // shows another entry generation (SabioAstra on #1922, 2): the same check
     // the retained original has.
-    if capturing && !retained {
+    if !retained {
         let current = app
             .shared
             .store
@@ -1345,7 +1263,6 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
     let own = command
         .clone()
         .filter(|_| !retained && selected.is_some_and(|topic| topic != cfg.entry()));
-    let commands = command.is_some();
     let queued = command.filter(|(name, _)| {
         !retained
             && (selected.is_some() || daimon_engine_flag::OWN_COMMANDS.contains(&name.as_str()))
@@ -1378,23 +1295,26 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
                 ""
             }
         );
-        // A Topic of this engine has `/clear` as `/new` with no name.
+        // A Topic of this Gateway has `/clear` as `/new` with no name.
         let command = if name == "/clear" {
             "/new".to_owned()
         } else {
             format!("{name} {args}")
         };
-        return own_command(app, human, cfg, &request, target, &command).await;
+        anyhow::bail!(
+            "Nobody serves this conversation now: {} was not taken and nothing was changed",
+            command.trim_end()
+        );
     }
     // The person writes to the Claude body, which is a conversation of the new
-    // core: signed over Matrix, and never the general's, on either engine.
+    // core: signed over Matrix, and never the general's.
     let signed = matches!(request.target, Some(InputTarget::Claude))
         && cfg
             .claude_foreground
             .as_ref()
             .is_some_and(|claude| claude.new_core_conversation.is_some());
-    // With the old engine off, or the general on the new core, no general of
-    // this engine reads `#Topic ...` to send it on: the Gateway routes it, as
+    // With the Gateway off, or the general on the new core, no general of
+    // this Gateway reads `#Topic ...` to send it on: the Gateway routes it, as
     // it does a selection, with no model.
     let selects = selects
         || (!retained
@@ -1403,6 +1323,7 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
             && super::routing::picked_for_gateway(app, cfg.entry(), &request.text)?);
     // Nobody serves the one it selects: its Stop is answered like the rest.
     let stays = selected.is_some() && flag.nobody_answers(target)?;
+    let theirs = selected.is_some() && flag.foreign(target)?;
     let control_item = |op: &str| {
         serde_json::json!({
             "op": op, "client_id": request.id, "author": human,
@@ -1410,54 +1331,43 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
             "return": super::new_core::web_return(cfg.entry(), &request.id),
         })
     };
-    let route = if retained || (signed && control.is_none()) {
-        crate::engine_flag::Route::Here(None)
-    } else if let Some(op) = control.filter(|op| *op == "resume" || stays) {
+    let journaled = if retained || (signed && control.is_none()) {
+        false
+    } else if let Some(op) = control.filter(|op| *op == "resume" || stays || theirs) {
         flag.admit(
             target,
             crate::engine_flag::EntryPoint::Web,
             crate::engine_flag::IngressKind::Control,
             &dedup,
             || control_item(op),
-        )?
-    } else if control == Some("stop") && selected.is_some() && flag.foreign(target)? {
-        app.shared.engine_flag.stop_first(
-            target,
-            crate::engine_flag::EntryPoint::Web,
-            &dedup,
-            || control_item("stop"),
-        )?
+        )?;
+        true
     } else if selects || selected.is_some() {
-        crate::engine_flag::Route::Here(None)
+        false
     } else if web_stop(&request.text, plain) {
-        app.shared.engine_flag.stop_or_keep(
+        flag.admit(
             cfg.entry(),
             crate::engine_flag::EntryPoint::Web,
+            crate::engine_flag::IngressKind::Control,
             &dedup,
             || control_item("stop"),
-            || super::telegram_ingress::at_rest(app, cfg.entry()),
-        )?
+        )?;
+        true
     } else {
-        let entry = cfg.entry();
-        if !commands {
-            super::telegram_ingress::moves_from_app(app, entry, human)?;
-        }
         // The files go with the journal item as files (SabioAstra r4
-        // #1797-3): the new core reads no reference into this store. The same
-        // while it moves there.
+        // #1797-3): the new core reads no reference into this store.
         let files = if plain {
             Vec::new()
         } else {
-            super::new_core::files_to_hand(app, entry, &request.files, request.visual.as_ref())?
+            super::new_core::staged_files(app, &request.files, request.visual.as_ref())?
         };
-        app.shared.engine_flag.admit(
+        flag.admit(
             cfg.entry(),
             crate::engine_flag::EntryPoint::Web,
             crate::engine_flag::IngressKind::Human,
             &dedup,
             // One representation per entry point: the canonical web fields
-            // (text, client id, author, audience) and, for this engine's own
-            // replay, the request itself.
+            // (text, client id, author, audience) and the request itself.
             || {
                 serde_json::json!({
                     "text": request.text, "client_id": request.id, "author": human,
@@ -1468,68 +1378,23 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
                     "return": super::new_core::web_return(cfg.entry(), &request.id),
                 })
             },
-        )?
+        )?;
+        true
     };
-    if route == crate::engine_flag::Route::Journaled {
+    if journaled {
         super::new_core::say_asleep(app, target, &request.id, None);
         return Ok(journaled_receipt(app, human, cfg, &request, None));
     }
-    let _confirm = app.shared.engine_flag.confirm_on_drop(route);
-    // A Claude-served general takes every original through its Claude route,
-    // files and a visual selection included (the routed Claude attachments
-    // contract), except the deploy canary's explicit #target probe (see
-    // takes_general_claude_route). An explicit Claude target of a Codex
-    // general stays text.
-    if !selects
-        && takes_general_claude_route(
-            matches!(request.target, Some(InputTarget::Claude)),
-            cfg.general_claude(cfg.entry()).is_some(),
-            &request.text,
-            request.client,
-        )
-    {
-        let attachments = cfg.general_claude(cfg.entry()).is_some();
+    // What is addressed to the Claude body goes signed, by its private route.
+    if matches!(request.target, Some(InputTarget::Claude)) {
         anyhow::ensure!(
-            attachments || (request.visual.is_none() && request.files.is_empty()),
+            request.visual.is_none() && request.files.is_empty(),
             "The private Claude route currently accepts text without files"
         );
         let receiver = cfg
             .claude_foreground
             .as_ref()
             .context("Claude is unavailable")?;
-        if receiver.interaction_direct && !signed {
-            anyhow::ensure!(
-                private_host_access,
-                "Claude requires the paired Interaction actor"
-            );
-            let _ingress = app.shared.conversation_ingress.lock().await;
-            let store = &app.shared.store;
-            // Device-reported context (a reply reference, playback progress)
-            // is retained and reaches Claude beside the text.
-            let (input, fresh) = store.capture_portable_turn_with_context(
-                human,
-                cfg.entry(),
-                &request.binding,
-                &request.id,
-                &request.text,
-                &receiver.transport.source,
-                request.visual,
-                request.files,
-                None,
-                request.reply,
-                request.playback,
-                request.client,
-            )?;
-            if fresh && !boxed(|| stop_general(app, &input)).await? && !steer_general(app, &input)?
-            {
-                boxed(|| admit_portable(app, &input)).await?;
-            }
-            return response(
-                app,
-                &store.conversation_input_read(human, cfg.entry(), &input.id)?,
-                fresh,
-            );
-        }
         // The signed private route carries text only: a human message is never
         // refused for its device-reported context, which is left out here.
         let context_omitted = request.reply.is_some() || request.playback.is_some();
@@ -1604,10 +1469,8 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
             .conversation_input_read(human, cfg.entry(), &request.id)
             .is_err()
     {
-        boxed(|| super::conversation_requests::validate_reply(app, human, request.reply.as_ref()))
-            .await?;
+        super::conversation_requests::validate_reply(request.reply.as_ref())?;
     }
-    let interruption_targets = boxed(|| super::voice::snapshot(app)).await;
     let _ingress = app.shared.conversation_ingress.lock().await;
     let (input, fresh) = app.shared.store.conversation_input_capture_from(
         human,
@@ -1622,22 +1485,8 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
         private_host_access,
         request.client,
     )?;
-    if fresh
-        && input.phase == "answered"
-        && input
-            .reply
-            .as_ref()
-            .is_some_and(|reply| reply.source.starts_with("handoff-ack:"))
-    {
-        app.shared.handoff_ready.notify_one();
-    }
     if fresh && input.phase == "retained" {
-        if let Err(error) = boxed(|| {
-            super::voice::INTERRUPT_TARGETS
-                .scope(interruption_targets, deliver(app, input.clone(), None))
-        })
-        .await
-        {
+        if let Err(error) = boxed(|| deliver(app, input.clone(), None)).await {
             app.shared
                 .store
                 .conversation_input_finish(human, &input.id)?;
@@ -1653,99 +1502,15 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
     )
 }
 
-/// A paired human's plain-text original of a Claude-served general: the kind
-/// that may steer its running turn or stop it.
-fn general_plain_text(app: &App, input: &ConversationInput) -> bool {
-    super::general::claude(&app.shared, input.entry).is_some()
-        && input.paired_actor
-        && input.files.is_empty()
-        && input.visual.is_none()
-        && input.voice.is_none()
-}
-
-/// A paired human's original of a Claude-served general that may steer its
-/// running turn: plain text, text with attached files, or a committed voice
-/// transcript. Visual originals and voice still awaiting its transcript keep
-/// their own turn.
-fn general_steerable(app: &App, input: &ConversationInput) -> bool {
-    super::general::claude(&app.shared, input.entry).is_some()
-        && input.paired_actor
-        && input.visual.is_none()
-        && input
-            .voice
-            .as_ref()
-            .is_none_or(|voice| voice.transcription.is_some())
-}
-
-/// A typed stop order or `/interrupt` in a Claude-served general while one of
-/// its turns runs is the same scoped interruption as in Telegram: the worker's
-/// native interrupt when it negotiated one, confirmed only when the harness
-/// confirmed it. It is consumed as a control, never a prompt or a steer.
-/// False keeps it an ordinary original (no running turn).
-async fn stop_general(app: &App, input: &ConversationInput) -> Result<bool> {
-    if !general_plain_text(app, input)
-        || !web_stop(&input.text, true)
-        || !app.stop_order_interrupt(input.entry, None).await
-    {
-        return Ok(false);
-    }
-    app.shared.store.portable_input_interruption(input)?;
-    Ok(true)
-}
-
 /// The receipt of a submission that waits for the conversation's owning
 /// engine, for the page `binding` names (this one's, unless it was sent
 /// first from another). The dashboard takes none without the entry it is for:
 /// the person would read a journaled message as unconfirmed.
-/// The commands of a Topic of this engine that the app gives it as Telegram
+/// The commands of a Topic of this Gateway that the app gives it as Telegram
 /// does.
 const OWN_COMMANDS: [&str; 7] = [
     "/status", "/model", "/effort", "/think", "/rename", "/new", "/clear",
 ];
-
-/// A command for a Topic of this engine selected in the app: its Telegram
-/// handler runs, once per request, and its answer is shown in the app.
-async fn own_command(
-    app: &App,
-    human: i64,
-    cfg: &crate::interaction::InteractionConfig,
-    request: &Submit,
-    target: SessionKey,
-    command: &str,
-) -> Result<Value> {
-    let current = app
-        .shared
-        .store
-        .conversation_request_binding(human, cfg.entry())?;
-    anyhow::ensure!(
-        current["binding"] == request.binding,
-        "The conversation changed since this page showed it: nothing was changed. Reload it and send again"
-    );
-    let flag = &app.shared.engine_flag;
-    let command = command.trim_end();
-    // Held as any effect here is, so that no handover rests under it.
-    let route = flag.try_direct(target)?;
-    anyhow::ensure!(
-        !flag.asleep(target)?,
-        "The engine that served this conversation is switched off: {command} was not taken and nothing was changed"
-    );
-    anyhow::ensure!(
-        matches!(route, crate::engine_flag::Route::Here(_)),
-        "The conversation is moving between engines now: {command} was not taken and nothing was changed. Send it again in a moment"
-    );
-    let _confirm = flag.confirm_on_drop(route);
-    let id = Uuid::parse_str(&request.id)?;
-    let told = super::telegram_ingress::run_app_command(app, target, human, id, command).await?;
-    if let Some(text) = told {
-        let key = daimon_engine_flag::ConversationKey::new(format!(
-            "{}:{}",
-            target.chat_id, target.thread_id
-        ));
-        let id = format!("own-{}", request.id);
-        super::new_core::answer_at(app, &id, &key, None, Some(&request.id), text)?;
-    }
-    Ok(journaled_receipt(app, human, cfg, request, None))
-}
 
 fn journaled_receipt(
     app: &App,
@@ -1807,389 +1572,19 @@ fn selected_target(
 }
 
 /// A typed stop order of the app: `/interrupt`, `/stop` or a stop phrase,
-/// with nothing attached. One rule for the conversation's owning engine,
-/// whichever it is (SabioAstra r3 #1797-2).
+/// with nothing attached. One rule, whoever has the conversation
+/// (SabioAstra r3 #1797-2).
 pub(super) fn web_stop(text: &str, plain: bool) -> bool {
     daimon_engine_flag::control(text, plain) == Some("stop")
 }
 
-/// Whether the worker proved a steer never reached the native session: a
-/// rejection, or a turn that requires a fresh execution. Human and delivery
-/// steers of the general read this one rule.
-pub(super) fn steer_proven_unsent(error: &CodexSteerError) -> bool {
-    matches!(
-        error,
-        CodexSteerError::Rejected(_) | CodexSteerError::FreshExecutionRequired
-    )
-}
-
-/// Offer a fresh portable original of a Claude-served general to its running
-/// turn, as Codex steers its general. False keeps the queued behavior: no
-/// running turn offered steering, or an earlier original still waits. True
-/// means the original was steered, or held behind an earlier unresolved
-/// steer: it is admitted, in ingress order, once that steer resolves, so a
-/// later original never overtakes an earlier one the worker refuses. A steer
-/// the worker proves unsent returns to the queue; one that may have reached
-/// the native session stays unconfirmed and is never resent.
-fn steer_general(app: &App, input: &ConversationInput) -> Result<bool> {
-    // A typed command keeps its own turn; a spoken one is ordinary speech.
-    if !general_steerable(app, input)
-        || (input.voice.is_none() && input.text.trim_start().starts_with('/'))
-    {
-        return Ok(false);
-    }
-    // Attached files reach the running turn as references to the retained
-    // originals, as a fresh turn receives them; files that no longer verify,
-    // or a steer over the native byte limit, keep the original's own turn.
-    // A voice transcript carries its machine-transcription attribution, as
-    // its fresh turn would, followed by the reference to its retained clip.
-    let text = if let Some(voice) = &input.voice {
-        let Some(prompt) = super::foreground::portable_transcription_prompt(input) else {
-            return Ok(false);
-        };
-        if input.files.is_empty() {
-            prompt
-        } else {
-            if !crate::voice::original_clip_matches(&input.files, &voice.audio_sha256) {
-                return Ok(false);
-            }
-            let Ok(references) = crate::files::rendered(&app.shared.config.db_path, &input.files)
-            else {
-                tracing::warn!(input = %input.id, "Retained voice original did not verify; the original keeps its own turn");
-                return Ok(false);
-            };
-            if prompt.len() + references.len() + 1024 > 16 * 1024 {
-                return Ok(false);
-            }
-            format!("{prompt}{references}")
-        }
-    } else if input.files.is_empty() {
-        input.portable_prompt()
-    } else {
-        let Ok(references) = crate::files::rendered(&app.shared.config.db_path, &input.files)
-        else {
-            tracing::warn!(input = %input.id, "Retained files did not verify; the original keeps its own turn");
-            return Ok(false);
-        };
-        if input.text.len() + references.len() + 1024 > 16 * 1024 {
-            return Ok(false);
-        }
-        format!("{}{references}", input.portable_prompt())
-    };
-    let Some(active) = app
-        .shared
-        .general_steer
-        .lock()
-        .expect("general steer mutex poisoned")
-        .clone()
-    else {
-        return Ok(false);
-    };
-    let local = active.turn_id;
-    match app.shared.store.portable_steer_begin(input, local)? {
-        crate::store::PortableSteerBegin::Begun => {}
-        crate::store::PortableSteerBegin::Held => return Ok(true),
-        crate::store::PortableSteerBegin::Declined => return Ok(false),
-    }
-    let (send, receive) = oneshot::channel();
-    let shared = app.shared.clone();
-    let (id, human) = (input.id.clone(), input.human);
-    let packet = CodexSteerRequest {
-        tool_output: None,
-        observation: None,
-        images: vec![],
-        admission_check: Some(crate::codex::SteerInputAdmission::Sync(Arc::new(
-            move || shared.store.portable_steer_validate(human, &id, local),
-        ))),
-        client_message_id: Some(format!(
-            "{}{}",
-            super::foreground::GENERAL_HUMAN_STEER,
-            input.id
-        )),
-        text,
-        goal: None,
-        response: send,
-    };
-    if active.sender.send(packet).is_err() {
-        // The turn ended before the request reached it.
-        return Ok(!app.shared.store.portable_steer_known_unsent(input, local)?);
-    }
-    let (app, input) = (app.clone(), input.clone());
-    tokio::spawn(async move {
-        // The native receipt is recorded by the turn itself; a correction may
-        // wait for a tool boundary, so there is no local deadline.
-        let answer = receive.await;
-        let _ingress = app.shared.conversation_ingress.lock().await;
-        let result: Result<()> = match answer {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(error)) if steer_proven_unsent(&error) => app
-                .shared
-                .store
-                .portable_steer_known_unsent(&input, local)
-                .map(|requeued| {
-                    if !requeued {
-                        tracing::warn!("General steer was already settled");
-                    }
-                }),
-            _ => app.shared.store.portable_steer_unconfirmed(&input, local),
-        };
-        if let Err(error) = result {
-            tracing::warn!(%error, "General steer outcome retained without automatic replay");
-        }
-        // The steer is resolved: its own original (when proven unsent) and
-        // the originals held behind it take their turns in ingress order.
-        admit_general_released(&app, &input).await;
-    });
-    Ok(true)
-}
-
-/// Owner-local authenticated Tribu admission shares the existing original,
-/// controller, native writer and return surface. It is not a browser endpoint.
-/// A Telegram text original in a Claude-served general takes the same Claude
-/// route as an app original. Its identity derives from the retained update,
-/// so a repeated update is the same original and never a second turn.
-pub(super) async fn submit_general_telegram(
-    app: &App,
-    human: i64,
-    update: i64,
-    text: &str,
-) -> Result<Value> {
-    let (_, binding, id) = general_telegram_original(app, human, update)?;
-    app.shared.store.general_telegram_origin(&id, update)?;
-    command(
-        app,
-        human,
-        &format!(
-            "submit-human {}",
-            // Written in Telegram: its turn says so ("From: Telegram").
-            json!({"binding": binding, "id": id, "text": text, "client": crate::client_surface::ClientSurface::TELEGRAM})
-        ),
-    )
-    .await
-}
-
-/// The owner, binding and update-derived identity of a Telegram original of
-/// a Claude-served general.
-fn general_telegram_original(
-    app: &App,
-    human: i64,
-    update: i64,
-) -> Result<(crate::interaction::InteractionConfig, String, String)> {
-    let cfg = super::routing::profile(&app.shared)?;
-    anyhow::ensure!(
-        cfg.human_id == human && cfg.general_claude(cfg.entry()).is_some(),
-        "The general conversation is not served by Claude"
-    );
-    let binding = app
-        .shared
-        .store
-        .interaction_presentation_list(human, cfg.entry(), 0, 0)?["binding"]
-        .as_str()
-        .context("General conversation binding unavailable")?
-        .to_owned();
-    let id = uuid::Uuid::new_v5(
-        &uuid::Uuid::NAMESPACE_URL,
-        format!("telegram:{}:{update}", app.shared.bot_id).as_bytes(),
-    )
-    .to_string();
-    Ok((cfg, binding, id))
-}
-
-/// Whether the original of this Telegram update is already retained, so a
-/// repeated update neither downloads its media nor captures it again.
-pub(super) fn general_telegram_original_retained(
-    app: &App,
-    human: i64,
-    update: i64,
-) -> Result<bool> {
-    let (cfg, _, id) = general_telegram_original(app, human, update)?;
-    Ok(app
-        .shared
-        .store
-        .conversation_input_read(human, cfg.entry(), &id)
-        .is_ok())
-}
-
-/// A Telegram voice clip (after its committed transcription) or a direct
-/// file/photo original of a Claude-served general takes the same Claude route
-/// as its text, with the routed Claude attachments contract. Its identity
-/// derives from the retained update, so a repeated update is the same
-/// original and never a second turn.
-pub(super) async fn submit_general_telegram_original(
-    app: &App,
-    human: i64,
-    update: i64,
-    text: &str,
-    files: Vec<crate::files::FileReference>,
-    voice: Option<crate::store::ConversationVoice>,
-) -> Result<Value> {
-    let (cfg, binding, id) = general_telegram_original(app, human, update)?;
-    app.shared.store.general_telegram_origin(&id, update)?;
-    let receiver = cfg
-        .general_claude(cfg.entry())
-        .context("The general conversation is not served by Claude")?;
-    let _ingress = app.shared.conversation_ingress.lock().await;
-    // Written in Telegram: its turn says so ("From: Telegram"), as a routed
-    // topic's does.
-    let (input, fresh) = app.shared.store.capture_portable_turn(
-        human,
-        cfg.entry(),
-        &binding,
-        &id,
-        text,
-        &receiver.transport.source,
-        None,
-        files,
-        voice,
-        Some(crate::client_surface::ClientSurface::TELEGRAM),
-    )?;
-    // An attachment joins a running turn that offered steering, as text does.
-    if fresh && !steer_general(app, &input)? {
-        admit_portable(app, &input).await?;
-    }
-    response(
-        app,
-        &app.shared
-            .store
-            .conversation_input_read(human, cfg.entry(), &input.id)?,
-        fresh,
-    )
-}
-
-/// Admit, in ingress order, the general originals that are retained again
-/// after a steer resolved: the requeued steer itself and the originals held
-/// behind it. One that cannot be admitted is finished known unsent, a visible
-/// outcome, so nothing stays silently retained.
-async fn admit_general_released(app: &App, input: &ConversationInput) {
-    let store = &app.shared.store;
-    let released = match store.portable_steer_release(input) {
-        Ok(released) => released,
-        Err(error) => {
-            tracing::warn!(%error, "General originals held behind a steer were not released");
-            return;
-        }
-    };
-    for held in released {
-        if let Err(error) = admit_portable(app, &held).await {
-            tracing::warn!(%error, "General original finished known unsent after its steer");
-            if let Err(error) = store.conversation_input_finish(held.human, &held.id) {
-                tracing::warn!(%error, "General original outcome unavailable");
-            }
-        }
-    }
-}
-
-/// Queue a retained original of the selected Claude route on its worker.
-/// An original that cannot be scheduled is finished known unsent.
-pub(super) async fn admit_portable(app: &App, input: &ConversationInput) -> Result<()> {
-    let store = &app.shared.store;
-    if app.shared.engine_flag.old_engine_off() {
-        return Ok(());
-    }
-    if input.phase == "retained" && store.queue_portable_turn(input)? {
-        let scheduled = app
-            .worker_for(input.entry)
-            .await
-            .and_then(|worker| enqueue(app, input, worker.sender));
-        if scheduled.is_err() {
-            store.conversation_input_finish(input.human, &input.id)?;
-        }
-    }
-    Ok(())
-}
-
-pub(super) async fn admit_tribu(app: &App, record: Value) -> Result<Value> {
-    let p = app.shared.config.tribu.as_ref().context("Tribu disabled")?;
-    let _ingress = app.shared.conversation_ingress.lock().await;
-    let (input, fresh) = app.shared.store.conversation_tribu_capture(
-        p.human_id,
-        p.key(),
-        crate::interaction::TribuSource { record },
-        p.max_pending,
-    )?;
-    // A Claude-served general takes a Tribu original as one attributed
-    // delivery; a Codex general keeps the original route unchanged.
-    if input.phase == "retained"
-        && super::routing::profile(&app.shared)
-            .is_ok_and(|cfg| cfg.general_claude(input.entry).is_some())
-    {
-        if let Err(error) = super::general::deliver_tribu(app, &input).await {
-            tracing::warn!(%error, "Tribu original retained for the general delivery recovery");
-        }
-    } else if fresh && input.phase == "retained" {
-        if let Err(error) = deliver(app, input.clone(), None).await {
-            app.shared
-                .store
-                .conversation_input_finish(input.human, &input.id)?;
-            return Err(error);
-        }
-    }
-    let current = app
-        .shared
-        .store
-        .conversation_input_read(input.human, input.entry, &input.id)?;
-    Ok(json!({"id":current.id,"state":current.phase,"duplicate":!fresh}))
-}
-
 async fn deliver(app: &App, input: ConversationInput, resolve: Option<&str>) -> Result<()> {
-    if input
-        .reply
-        .as_ref()
-        .is_some_and(|r| r.source.starts_with("request:") && !r.context_only)
-        && crate::interaction::explicit_selector(&input.text).is_none()
-        && resolve.is_none()
-    {
-        return super::conversation_requests::answer_original(app, &input).await;
-    }
     let profile = super::routing::profile(&app.shared)?;
     let action = app
         .shared
         .store
         .conversation_route(input.human, &input.id, &profile, resolve)?;
     apply_route(app, input, action).await
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Clarification {
-    pending_input: String,
-    input_ref: crate::interaction::InputReference,
-    selector: String,
-}
-pub(super) async fn clarify(
-    app: &App,
-    human: i64,
-    native: &str,
-    args: Value,
-    closed: &CancellationToken,
-) -> Result<Value> {
-    let selected: Clarification = serde_json::from_value(args)?;
-    let profile = super::routing::profile(&app.shared)?;
-    if closed.is_cancelled() {
-        bail!("Clarification request closed");
-    }
-    let action = app.shared.store.conversation_route_clarified(
-        human,
-        &selected.pending_input,
-        &profile,
-        &selected.selector,
-        (native, &selected.input_ref, closed),
-    )?;
-    let input = app.shared.store.conversation_input_read(
-        human,
-        profile.entry(),
-        &selected.pending_input,
-    )?;
-    apply_route(app, input, action).await?;
-    response(
-        app,
-        &app.shared.store.conversation_input_read(
-            human,
-            profile.entry(),
-            &selected.pending_input,
-        )?,
-        false,
-    )
 }
 
 async fn apply_route(
@@ -2215,52 +1610,21 @@ async fn apply_route(
             }
             return Ok(());
         }
-        Some(crate::store::ConversationRouteAction::Interrupt(expected))
-            if super::new_core::owned_by_new(app, expected) =>
-        {
-            // The selected session is the new core's: its Stop, journaled for
-            // it (SabioAstra r4 #1797-1), never this engine's no_active_turn.
+        Some(crate::store::ConversationRouteAction::Interrupt(expected)) => {
+            // Its Stop, journaled for the new core, which has the session.
             let flag = &app.shared.engine_flag;
-            let route = flag.stop_first(
+            flag.admit(
                 expected,
                 crate::engine_flag::EntryPoint::Web,
+                crate::engine_flag::IngressKind::Control,
                 &format!("web:{}", input.id),
                 || serde_json::json!({ "op": "stop", "client_id": input.id, "author": input.human }),
             )?;
-            let _confirm = flag.confirm_on_drop(route);
-            let journaled = route == crate::engine_flag::Route::Journaled;
             app.shared.store.conversation_interruption_apply(
                 input.human,
                 &input.id,
-                |_, target| (target == expected).then_some(journaled),
+                |_, target| (target == expected).then_some(true),
             )?;
-            return Ok(());
-        }
-        Some(crate::store::ConversationRouteAction::Interrupt(expected)) => {
-            let started = std::time::Instant::now();
-            let mut stopped = None;
-            app.shared.store.conversation_interruption_apply(
-                input.human,
-                &input.id,
-                |conn, target| {
-                    if target != expected {
-                        return None;
-                    }
-                    let captured = super::voice::captured_stop(target)?;
-                    if let Some(stop) = &captured {
-                        stop.order(|turn| crate::store::mark_person_stopped_on(conn, turn));
-                    }
-                    stopped = captured;
-                    Some(stopped.is_some())
-                },
-            )?;
-            let body = crate::interaction::explicit_selector(&input.text)
-                .map_or(input.text.as_str(), |(_, body)| body);
-            if let Some(stop) = stopped
-                && daimon_engine_flag::is_stop_order(body)
-            {
-                app.confirm_stop_order(expected, stop, started, None);
-            }
             return Ok(());
         }
         None => {}
@@ -2273,489 +1637,24 @@ async fn apply_route(
         return Ok(());
     }
     // A selection that named no other session leaves the original to its
-    // own conversation: the new core's, when it owns it or is to (SabioAstra
-    // r4 #1797-3), never this engine's native thread.
-    let route = super::new_core::admit_input(app, &current)?;
-    if route == crate::engine_flag::Route::Journaled {
-        return Ok(());
-    }
-    let _confirm = app.shared.engine_flag.confirm_on_drop(route);
-    // A Claude-served general never hands an original the router could not
-    // place to the retained Codex thread: no cross-provider turn.
-    let profile = super::routing::profile(&app.shared)?;
-    anyhow::ensure!(
-        !(current.portable.is_none()
-            && current.entry == profile.entry()
-            && profile.general_harness() == crate::execution::Harness::Claude),
-        "This selection no longer names a session; send the message again without it"
-    );
-    app.shared
-        .store
-        .conversation_input_event(input.human, &input.id, E::Queue)?;
-    submit(app.clone(), input).await
-}
-
-/// Queue a retained portable original on its writer again (the Claude-served
-/// general's quota continuation). Same path as its first admission.
-pub(super) async fn resume_portable(app: &App, input: &ConversationInput) -> Result<()> {
-    let store = &app.shared.store;
-    anyhow::ensure!(
-        !app.shared.engine_flag.old_engine_off(),
-        "The old engine is switched off: the input stays retained"
-    );
-    if !store.queue_portable_turn(input)? {
-        return Ok(());
-    }
-    let scheduled = app
-        .worker_for(input.entry)
-        .await
-        .and_then(|worker| enqueue(app, input, worker.sender));
-    if scheduled.is_err() {
-        store.conversation_input_finish(input.human, &input.id)?;
-    }
-    scheduled
-}
-
-const STEER_BATCH: usize = 8;
-
-async fn submit(app: App, input: ConversationInput) -> Result<()> {
-    let worker = app.worker_for(input.entry).await?;
-    let slot = worker.steer.lock().expect("steer mutex poisoned");
-    let Some(active) = slot.as_ref() else {
-        return defer_and_enqueue(&app, &input, &worker, None, "steer_unavailable");
-    };
-    if !active.human_steer_allowed(&app.shared.store, input.entry, input.human)? {
-        return defer_and_enqueue(&app, &input, &worker, None, "private_turn");
-    }
-    if offer_older_inputs(&app, &worker, active, input.entry, input.human)? {
-        return defer_and_enqueue(&app, &input, &worker, None, "older_inputs_waiting");
-    }
-    steer(&app, input, &worker, active)
-}
-
-pub(super) async fn reconsider_at_native_start(
-    app: &App,
-    entry: SessionKey,
-    human: i64,
-    turn: i64,
-) {
-    if !app
-        .shared
-        .config
-        .interaction
-        .as_ref()
-        .is_some_and(|config| config.entry() == entry && config.human_id == human)
-    {
-        return;
-    }
-    let worker = app.workers.lock().await.get(&entry).cloned();
-    if let Some(worker) = worker {
-        let slot = worker.steer.lock().expect("steer mutex poisoned");
-        if let Some(active) = slot.as_ref().filter(|v| v.turn_id == turn)
-            && let Err(error) = offer_older_inputs(app, &worker, active, entry, human)
-        {
-            tracing::warn!(%error, "Could not reconsider queued Conversation inputs");
-        }
-    }
-}
-
-fn offer_older_inputs(
-    app: &App,
-    worker: &SessionWorkerHandle,
-    active: &ActiveTurnSteerHandle,
-    entry: SessionKey,
-    human: i64,
-) -> Result<bool> {
-    if !active.human_steer_allowed(&app.shared.store, entry, human)? {
-        return Ok(false);
-    }
-    let ready = active
-        .physical_turn
-        .lock()
-        .expect("native correlation mutex poisoned")
-        .is_some();
-    let limit = if ready { STEER_BATCH } else { 1 };
-    let candidates = app.shared.store.conversation_input_steer_candidates(
-        entry,
-        human,
-        active.turn_id,
-        limit,
-    )?;
-    if !ready {
-        // A new arrival may join an initial native packet, but it must not
-        // bypass older saved inputs waiting for the actual native start.
-        return Ok(!candidates.is_empty());
-    }
-    let mut offered = 0;
-    for input in candidates {
-        if steer(app, input, worker, active).is_ok() {
-            offered += 1;
-        } else {
-            // The ordinary queue still owns this original. A binding or fence
-            // may have changed since it was selected for reconsideration.
-            tracing::warn!("A queued Conversation input could not be steered");
-        }
-    }
-    Ok(offered == STEER_BATCH)
-}
-
-fn defer_and_enqueue(
-    app: &App,
-    input: &ConversationInput,
-    worker: &SessionWorkerHandle,
-    attempted_turn: Option<i64>,
-    reason: &str,
-) -> Result<()> {
-    if app
-        .shared
-        .store
-        .conversation_input_defer_steer(input, attempted_turn, reason)?
-    {
-        enqueue(app, input, worker.sender.clone())?;
-    }
-    Ok(())
-}
-
-fn steer(
-    app: &App,
-    input: ConversationInput,
-    worker: &SessionWorkerHandle,
-    active: &ActiveTurnSteerHandle,
-) -> Result<()> {
-    let (send, receive) = oneshot::channel();
-    let shared = app.shared.clone();
-    let id = input.id.clone();
-    let human = input.human;
-    let entry = input.entry;
-    let local = active.turn_id;
-    let attributed_root = active.attributed_root;
-    let retained_text = format!(
-        "{}{}",
-        input.rendered(),
-        crate::files::rendered(&app.shared.config.db_path, &input.files)?
-    );
-    let packet = CodexSteerRequest {
-        tool_output: None,
-        observation: None,
-        images: crate::visual::attachments(&app.shared.config.db_path, input.visual.as_ref())?
-            .into_iter()
-            .map(|a| a.path)
-            .collect(),
-        admission_check: Some(crate::codex::SteerInputAdmission::Async(Arc::new(
-            move || {
-                let shared = shared.clone();
-                let id = id.clone();
-                Box::pin(async move {
-                    super::tribu::validate_conversation(&shared, human, entry, &id).await?;
-                    anyhow::ensure!(
-                        shared
-                            .store
-                            .human_steer_allowed(local, entry, human, attributed_root)?,
-                        "Human steering admission changed"
-                    );
-                    shared.store.conversation_input_validate(human, &id)
-                })
-            },
-        ))),
-        client_message_id: Some(format!("conversation:{}", input.id)),
-        text: match &active.controller_hint {
-            Some(hint) => {
-                format!("{retained_text}\n\n[Controller access for this execution]{hint}")
-            }
-            None => retained_text,
-        },
-        goal: None,
-        response: send,
-    };
-    app.shared.store.conversation_input_event(
-        input.human,
-        &input.id,
-        E::Begin {
-            local_turn: active.turn_id,
-            steer: true,
-        },
-    )?;
-    let turn = active.turn_id;
-    if active.sender.send(packet).is_err() {
-        return defer_and_enqueue(app, &input, worker, Some(turn), "steer_channel_closed");
-    }
-    let app = app.clone();
-    let worker = worker.clone();
-    tokio::spawn(async move {
-        let result: Result<()> = async {
-            match tokio::time::timeout(Duration::from_secs(10), receive).await {
-                Ok(Ok(Ok(_))) => {
-                    app.shared.store.conversation_input_event(
-                        human,
-                        &input.id,
-                        E::Accepted { local_turn: turn },
-                    )?;
-                    let slot = worker.steer.lock().expect("steer mutex poisoned");
-                    if let Some(active) = slot.as_ref().filter(|v| v.turn_id == turn) {
-                        offer_older_inputs(&app, &worker, active, entry, human)?;
-                    }
-                }
-                Ok(Ok(Err(
-                    error
-                    @ (CodexSteerError::Rejected(_) | CodexSteerError::FreshExecutionRequired),
-                ))) => {
-                    let reason = match error {
-                        CodexSteerError::FreshExecutionRequired => "fresh_execution_required",
-                        _ => "steer_rejected",
-                    };
-                    let _slot = worker.steer.lock().expect("steer mutex poisoned");
-                    defer_and_enqueue(&app, &input, &worker, Some(turn), reason)?;
-                }
-                _ => {
-                    app.shared.store.conversation_input_event(
-                        human,
-                        &input.id,
-                        E::Uncertain { local_turn: turn },
-                    )?;
-                }
-            }
-            Ok(())
-        }
-        .await;
-        if result.is_err() {
-            let _ = app.shared.store.conversation_input_finish(human, &input.id);
-            tracing::warn!(
-                "Conversation input outcome retained without confirmed submission; no automatic replay"
-            );
-        }
-    });
-    Ok(())
-}
-
-#[derive(PartialEq, Eq)]
-struct AvatarInterruptTarget {
-    local: i64,
-    thread: String,
-    physical: String,
-}
-
-async fn avatar_interrupt_snapshot(
-    app: &App,
-    entry: SessionKey,
-    human: i64,
-) -> Option<AvatarInterruptTarget> {
-    let workers = app.workers.lock().await;
-    let worker = workers.get(&entry)?;
-    let active = worker.steer.lock().expect("steer mutex poisoned").clone()?;
-    let physical = active
-        .physical_turn
-        .lock()
-        .expect("native correlation mutex poisoned")
-        .clone()?;
-    let thread = app
-        .shared
-        .store
-        .controller_native_turn(active.turn_id, entry, human)
-        .ok()?;
-    Some(AvatarInterruptTarget {
-        local: active.turn_id,
-        thread,
-        physical,
-    })
+    // own conversation (SabioAstra r4 #1797-3).
+    super::new_core::admit_input(app, &current)
 }
 
 /// Delivers a committed transcript in the order of its conversation: where the
 /// person selected, else as its text would go.
 async fn deliver_transcript(app: &App, ready: ConversationInput) -> Result<()> {
-    use crate::engine_flag::Route;
     let selects = ready
         .reply
         .as_ref()
         .is_some_and(crate::store::ConversationReply::routes_by_gateway)
         || (ready.portable.is_none()
             && super::routing::picked_for_gateway(app, ready.entry, &ready.text)?);
-    let route = if selects {
-        Route::Here(None)
+    if selects {
+        deliver(app, ready, None).await
     } else {
-        super::new_core::admit_input(app, &ready)?
-    };
-    if route == Route::Journaled {
-        return Ok(());
+        super::new_core::admit_input(app, &ready)
     }
-    let _confirm = app.shared.engine_flag.confirm_on_drop(route);
-    goes_on(app, ready, None).await
-}
-
-/// What this engine does with a retained original of the app once it is its
-/// own, when it comes and when it is given back alike. `target`: the turn that
-/// an interruption ends, which is only one that ran when the person spoke.
-async fn goes_on(
-    app: &App,
-    input: ConversationInput,
-    target: Option<AvatarInterruptTarget>,
-) -> Result<()> {
-    let voice = input.voice.as_ref();
-    if voice.is_some_and(|v| v.avatar_interrupt == Some(true)) {
-        enqueue_avatar_interruption(app, &input, target).await
-    } else if input.portable.is_some() {
-        admit_portable(app, &input).await
-    } else {
-        deliver(app, input, None).await
-    }
-}
-
-/// The spoken interruption and its request, for the engine that has the
-/// conversation, or will: the turn that still runs here ends either way.
-async fn avatar_interruption(
-    app: &App,
-    input: ConversationInput,
-    target: Option<AvatarInterruptTarget>,
-    asked_at: u64,
-) -> Result<()> {
-    let route = super::new_core::admit_interruption(app, &input, asked_at)?;
-    let _confirm = app.shared.engine_flag.confirm_on_drop(route);
-    if route == crate::engine_flag::Route::Journaled {
-        interrupt_avatar_target(app, &input, target).await;
-        return Ok(());
-    }
-    goes_on(app, input, target).await
-}
-
-/// An original of the app that waited in the journal and is this engine's in
-/// the end. It is the same one: it goes on from its own row, by what it was
-/// kept as when it came, and ends as admitted, or kept with a sentence that
-/// says so to the person. `None`: this engine never retained it. An error is
-/// no end: it is given back again.
-pub(super) async fn taken_back(app: &App, human: i64, id: &str) -> Option<Result<()>> {
-    let store = &app.shared.store;
-    let input = match store.conversation_input_back(human, id) {
-        Ok(input) => input?,
-        Err(error) => return Some(Err(error)),
-    };
-    let entry = input.entry;
-    if input.phase == "retained"
-        && let Err(error) = goes_on(app, input, None).await
-    {
-        tracing::warn!(
-            input_id = id,
-            "An original taken back was not admitted: {error:#}"
-        );
-        if let Err(error) = store.conversation_input_finish(human, id) {
-            return Some(Err(error));
-        }
-    }
-    let told = store
-        .conversation_input_read(human, entry, id)
-        .and_then(|now| {
-            if now.phase != "retained_unsent" {
-                return Ok(());
-            }
-            let text = if super::support::spanish(&app.shared) {
-                "No hice lo que me pediste en este mensaje: llegó mientras la conversación cambiaba de motor y después no pudo entrar. Está guardado. Decímelo de nuevo."
-            } else {
-                "I did not do what this message asks: it came while the conversation was changing engines, and could not go in afterwards. It is kept. Tell me again."
-            };
-            // Once for this message, also when it is given back again after a cut.
-            super::new_core::answer_at(
-                app,
-                &format!("not-back-{id}"),
-                &crate::engine_flag::key(entry),
-                None,
-                Some(id),
-                text.to_owned(),
-            )
-        });
-    Some(told)
-}
-
-async fn enqueue_avatar_interruption(
-    app: &App,
-    input: &ConversationInput,
-    target: Option<AvatarInterruptTarget>,
-) -> Result<()> {
-    let worker = app.worker_for(input.entry).await?;
-    if input.phase == "retained" {
-        app.shared
-            .store
-            .conversation_input_event(input.human, &input.id, E::Queue)?;
-    }
-    enqueue(app, input, worker.sender)?;
-    // The original stays queued if that execution ended or its ACK is uncertain.
-    interrupt_avatar_target(app, input, target).await;
-    Ok(())
-}
-
-/// Only the exact active execution selected at ingress can be interrupted.
-async fn interrupt_avatar_target(
-    app: &App,
-    input: &ConversationInput,
-    target: Option<AvatarInterruptTarget>,
-) {
-    if let Some(target) = target
-        && avatar_interrupt_snapshot(app, input.entry, input.human)
-            .await
-            .as_ref()
-            == Some(&target)
-        && let Err(error) = app
-            .shared
-            .codex
-            .interrupt_selected_turn(&target.thread, &target.physical)
-            .await
-    {
-        tracing::warn!(%error, "Avatar interruption acknowledgement unavailable");
-    }
-}
-
-fn enqueue(
-    app: &App,
-    input: &ConversationInput,
-    sender: mpsc::UnboundedSender<QueuedTurn>,
-) -> Result<()> {
-    if input.portable.is_none() {
-        app.shared
-            .store
-            .conversation_input_validate(input.human, &input.id)?;
-    }
-    sender
-        .send(QueuedTurn {
-            flag_return: None,
-            heartbeat_fence: None,
-            request: TurnRequest {
-                session_key: input.entry,
-                from_user_id: input.human,
-                prompt: if input.portable.is_some() {
-                    input.portable_prompt()
-                } else {
-                    format!(
-                        "{}{}",
-                        input.rendered(),
-                        crate::files::rendered(&app.shared.config.db_path, &input.files)?
-                    )
-                },
-                runtime_instructions: None,
-                attachments: crate::visual::attachments(
-                    &app.shared.config.db_path,
-                    input.visual.as_ref(),
-                )?
-                .into_iter()
-                .chain(crate::files::attachments(
-                    &app.shared.config.db_path,
-                    &input.files,
-                )?)
-                .collect(),
-                review_mode: None,
-                override_search_mode: None,
-            },
-            chat_kind: "conversation".into(),
-            update_id: None,
-            conversation_input: Some(input.id.clone()),
-            workflow_return: None,
-            tribu_admission: None,
-            general_tribu: None,
-            general_quota: None,
-            general_goal: None,
-            goal: None,
-            stop_resume: None,
-            interaction: None,
-            admission_epoch: input.epoch.clone(),
-        })
-        .map_err(|_| anyhow!("Conversation worker unavailable"))?;
-    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -2929,7 +1828,7 @@ async fn voice_submit(
         .conversation_input_read(human, entry, &request.id)
         .is_err()
     {
-        super::conversation_requests::validate_reply(app, human, request.reply.as_ref()).await?;
+        super::conversation_requests::validate_reply(request.reply.as_ref())?;
     }
     // An ordinary paired clip of a Claude-served general is prepared as usual
     // and its transcript then takes the general's Claude route. Foreground
@@ -2964,20 +1863,9 @@ async fn voice_submit(
             portable
         }
     };
-    let avatar_target = if request.avatar_interrupt {
-        avatar_interrupt_snapshot(app, entry, human).await
-    } else {
-        None
-    };
     // When the person asked: a new core interrupts only the turn that ran
-    // then (SabioAstra r6 #1797-2), as `avatar_target` names it here.
+    // then (SabioAstra r6 #1797-2).
     let asked_at = crate::engine_flag::now();
-    let interruption_targets = if request.foreground_dialogue.is_some() || request.avatar_interrupt
-    {
-        Default::default()
-    } else {
-        super::voice::snapshot(app).await
-    };
     let permit = if request.defer_foreground {
         None
     } else {
@@ -3074,7 +1962,7 @@ async fn voice_submit(
         let captured = input.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let preparation = super::voice::INTERRUPT_TARGETS.scope(interruption_targets, async {
+            let preparation = async {
                 worker
                     .shared
                     .store
@@ -3134,7 +2022,7 @@ async fn voice_submit(
                             "Prepared transcript does not confirm the explicit Avatar interruption"
                         ))
                     } else if avatar {
-                        avatar_interruption(&worker, ready, avatar_target, asked_at).await
+                        super::new_core::admit_interruption(&worker, &ready, asked_at)
                     } else {
                         deliver_transcript(&worker, ready).await
                     };
@@ -3147,7 +2035,7 @@ async fn voice_submit(
                     }
                 }
                 Ok::<_, anyhow::Error>(())
-            });
+            };
             let result = tokio::select! {biased;_ = worker.shared.voice_shutdown.cancelled()=>Err(anyhow!(crate::voice::VoiceFailureStage::ListenerShutdown)),result=preparation=>result};
             if let Err(error) = result {
                 let mut diagnostic = crate::voice::VoiceFailureDiagnostic::from_error(
@@ -3191,35 +2079,7 @@ async fn voice_submit(
 
 #[cfg(test)]
 mod tests {
-    use super::{foreground_interrupt_requested, takes_general_claude_route};
-    use crate::client_surface::ClientSurface;
-
-    #[test]
-    fn the_deploy_canary_probe_keeps_the_selector_route_in_a_claude_general() {
-        let canary = serde_json::from_str::<ClientSurface>(r#"{"surface":"deploy-canary"}"#).ok();
-        let web = serde_json::from_str::<ClientSurface>(r#"{"surface":"daimonapp-web"}"#).ok();
-        // (explicit Claude target, Claude-served general, text, client, Claude route)
-        let cases = [
-            // The canary's explicit #target probe is not the human: ordinary route.
-            (false, true, "#Canary canary-1", canary, false),
-            (false, true, "/self#Canary canary-1", canary, false),
-            // Everything else still goes to Claude in a Claude-served general.
-            (false, true, "canary-1", canary, true),
-            (false, true, "#Canary canary-1", web, true),
-            (false, true, "#Canary canary-1", None, true),
-            (true, false, "#Canary canary-1", canary, true),
-            // A Codex-served general is unchanged.
-            (false, false, "#Canary canary-1", canary, false),
-            (false, false, "hello", None, false),
-        ];
-        for (target, general, text, client, claude) in cases {
-            assert_eq!(
-                takes_general_claude_route(target, general, text, client),
-                claude,
-                "{target} {general} {text} {client:?}"
-            );
-        }
-    }
+    use super::foreground_interrupt_requested;
 
     #[test]
     fn avatar_priority_requires_explicit_leading_command_and_request() {

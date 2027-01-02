@@ -1,10 +1,11 @@
-//! Old-engine admission under the engine flag (core M4; cross-check of
+//! Admission under the engine flag (core M4; cross-check of
 //! 2026-12-13, items 2 and 11): routes that mutate a conversation hold a
 //! direct admission for the whole operation, retained returns are handed
 //! once by their stable id, and the journal keeps a conversation's order.
 use super::*;
 use crate::engine_flag::{EngineFlag, EngineFlagConfig, key, now};
-use daimon_engine_flag::{Engine, EntryPoint, FlagStore, IngressKind, WriterEvidence};
+use crate::models::UserRole;
+use daimon_engine_flag::{Engine, EntryPoint, FlagStore, IngressKind};
 use serde_json::{Value, json};
 use std::sync::Mutex as StdMutex;
 use tempfile::{NamedTempFile, TempDir};
@@ -21,23 +22,27 @@ const B: SessionKey = SessionKey {
 /// An app whose engine flag engages every conversation, and the handover
 /// driver's view of the same flag store.
 pub(super) fn flagged_app() -> (App, NamedTempFile, TempDir, FlagStore) {
-    flagged_app_cross(false)
+    flagged_app_with(false, &[])
 }
 
-/// As [`flagged_app`], with requests across engines on or off.
-fn flagged_app_cross(cross_engine: bool) -> (App, NamedTempFile, TempDir, FlagStore) {
+/// As [`flagged_app`], with requests across engines on or off, and the topics
+/// that go on in another.
+fn flagged_app_with(
+    cross_engine: bool,
+    goes_on: &[(&str, &str)],
+) -> (App, NamedTempFile, TempDir, FlagStore) {
     let (mut app, db) = super::tests::sample_app();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("flag.sqlite");
     let shared = Arc::get_mut(&mut app.shared).unwrap();
     shared.engine_flag = EngineFlag::open(Some(&EngineFlagConfig {
         store: path.clone(),
-        topics: vec!["*".into()],
         cross_engine,
         doors: Default::default(),
-        old_engine_off: false,
         global_stop: None,
-        goes_on: Default::default(),
+        goes_on: (goes_on.iter())
+            .map(|(old, new)| (old.to_string(), new.to_string()))
+            .collect(),
         new_topic_door: None,
     }))
     .unwrap()
@@ -51,382 +56,6 @@ fn flagged_app_cross(cross_engine: bool) -> (App, NamedTempFile, TempDir, FlagSt
             .unwrap();
     }
     (app, db, dir, FlagStore::open(&path).unwrap())
-}
-
-/// Takes handover `id` one step further: 1 = at rest ... 6 = verified.
-fn advance(driver: &mut FlagStore, id: &str, step: usize) {
-    let t = now();
-    match step {
-        1 => driver.at_rest(id, t).map(drop),
-        2 => driver
-            .writer_yielded(id, Some(WriterEvidence::NotDeclared), t)
-            .map(drop),
-        3 => driver.exported(id, "digest", t).map(drop),
-        4 => driver.positioned(id, t).map(drop),
-        5 => driver.imported(id, t).map(drop),
-        6 => driver.verified(id, true, t).map(drop),
-        _ => unreachable!(),
-    }
-    .unwrap();
-}
-
-/// No direct admission of `k` is left: a new handover reaches rest.
-fn released(driver: &mut FlagStore, k: SessionKey) {
-    let h = driver.begin(&key(k), Engine::New, now(), 60_000).unwrap();
-    driver.at_rest(&h.id, now()).unwrap();
-    driver.abort(&h.id, "test", now()).unwrap();
-}
-
-fn refused(result: Result<Value>) {
-    let error = format!("{:#}", result.unwrap_err());
-    assert!(error.contains("being handed over"), "{error}");
-}
-
-fn phase(db: &NamedTempFile, dedup: &str) -> String {
-    rusqlite::Connection::open(db.path())
-        .unwrap()
-        .query_row(
-            "SELECT phase FROM engine_flag_returns WHERE dedup=?1",
-            [dedup],
-            |r| r.get(0),
-        )
-        .unwrap()
-}
-
-fn returns(db: &NamedTempFile) -> Vec<String> {
-    let conn = rusqlite::Connection::open(db.path()).unwrap();
-    let mut q = conn
-        .prepare("SELECT dedup FROM engine_flag_returns ORDER BY dedup")
-        .unwrap();
-    q.query_map([], |r| r.get(0))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap()
-}
-
-/// A worker of `k` whose queue the test reads; `None` when it is gone (its
-/// receiver dropped: every send hands the turn back).
-async fn worker(
-    app: &App,
-    k: SessionKey,
-    live: bool,
-) -> Option<mpsc::UnboundedReceiver<QueuedTurn>> {
-    let (sender, receiver) = mpsc::unbounded_channel();
-    app.workers.lock().await.insert(
-        k,
-        SessionWorkerHandle {
-            sender,
-            cancel: Arc::new(StdMutex::new(None)),
-            steer: Arc::new(StdMutex::new(None)),
-        },
-    );
-    live.then_some(receiver)
-}
-
-fn queued(receiver: &mut mpsc::UnboundedReceiver<QueuedTurn>) -> Vec<String> {
-    std::iter::from_fn(|| receiver.try_recv().ok())
-        .map(|turn| turn.request.prompt)
-        .collect()
-}
-
-#[tokio::test]
-async fn owner_socket_commands_of_one_conversation_hold_the_direct_right_and_release_it() {
-    let (app, _db, _dir, mut driver) = flagged_app();
-    let commands = [
-        "topics own-goal-allowed 100 7",
-        "topics own-goal-withdraw 100 7",
-        "topics console-output 100 7 0193b0f4-58c1-7000-8000-000000000001 aGk=",
-        "attach-active 100 7 native-thread native-turn",
-    ];
-    let h = driver.begin(&key(A), Engine::New, now(), 60_000).unwrap();
-    for step in 0..=6 {
-        if step > 0 {
-            advance(&mut driver, &h.id, step);
-        }
-        for command in commands {
-            refused(stopping::command(&app, 100, command, None).await);
-        }
-    }
-    driver.abort(&h.id, "test", now()).unwrap();
-    // Admitted now; whatever the outcome (an answer, or a later failure: no
-    // interaction profile, no native server), the admission is released.
-    for command in commands {
-        if let Err(error) = stopping::command(&app, 100, command, None).await {
-            let error = format!("{error:#}");
-            assert!(!error.contains("being handed over"), "{error}");
-        }
-        released(&mut driver, A);
-    }
-}
-
-#[tokio::test]
-async fn controller_calls_hold_the_direct_right_and_release_it() {
-    let (app, _db, _dir, mut driver) = flagged_app();
-    controller::test_lease(&app.shared, "token", A, 100);
-    let call = r#"{"token":"token","operation":"capabilities","arguments":{}}"#;
-    let h = driver.begin(&key(A), Engine::New, now(), 60_000).unwrap();
-    for step in 0..=6 {
-        if step > 0 {
-            advance(&mut driver, &h.id, step);
-        }
-        refused(controller::command(&app, 100, call).await);
-    }
-    driver.abort(&h.id, "test", now()).unwrap();
-    // Admitted; no execution of the lease's turn: refused after admission,
-    // which is released.
-    let error = format!(
-        "{:#}",
-        controller::command(&app, 100, call).await.unwrap_err()
-    );
-    assert!(!error.contains("being handed over"), "{error}");
-    released(&mut driver, A);
-}
-
-#[tokio::test]
-async fn a_retained_return_waits_for_a_handover_and_is_handed_once_after_it() {
-    let (app, db, _dir, mut driver) = flagged_app();
-    let mut receiver = worker(&app, A, true).await.unwrap();
-    app.shared
-        .store
-        .engine_flag_return_retain(A, 100, "ret:1", "first return")
-        .unwrap();
-    let h = driver.begin(&key(A), Engine::New, now(), 60_000).unwrap();
-    for step in 0..=6 {
-        if step > 0 {
-            advance(&mut driver, &h.id, step);
-        }
-        telegram_ingress::deliver_flag_returns(&app).await;
-        assert!(queued(&mut receiver).is_empty());
-        assert_eq!(phase(&db, "ret:1"), "retained");
-    }
-    driver.abort(&h.id, "test", now()).unwrap();
-    telegram_ingress::deliver_flag_returns(&app).await;
-    telegram_ingress::deliver_flag_returns(&app).await;
-    let handed = queued(&mut receiver);
-    assert_eq!(handed.len(), 1);
-    assert!(handed[0].contains("first return"));
-    // In the worker's channel only: not yet submitted.
-    assert_eq!(phase(&db, "ret:1"), "queued");
-    released(&mut driver, A);
-}
-
-#[tokio::test]
-async fn a_return_its_worker_handed_back_stays_retained_and_is_handed_once_later() {
-    let (app, db, _dir, mut driver) = flagged_app();
-    assert!(worker(&app, A, false).await.is_none());
-    app.shared
-        .store
-        .engine_flag_return_retain(A, 100, "ret:2", "second return")
-        .unwrap();
-    telegram_ingress::deliver_flag_returns(&app).await;
-    // Known unsent: the same row (same id) is retained again.
-    assert_eq!(phase(&db, "ret:2"), "retained");
-    assert_eq!(returns(&db), ["ret:2"]);
-    released(&mut driver, A);
-    let mut receiver = worker(&app, A, true).await.unwrap();
-    for _ in 0..3 {
-        telegram_ingress::deliver_flag_returns(&app).await;
-    }
-    let handed = queued(&mut receiver);
-    assert_eq!(handed.len(), 1);
-    assert!(handed[0].contains("second return"));
-    assert_eq!(phase(&db, "ret:2"), "queued");
-}
-
-#[tokio::test]
-async fn a_return_its_worker_drops_for_a_new_admission_epoch_is_retained_and_handed_once_later() {
-    let (app, db, _dir, _driver) = flagged_app();
-    let mut receiver = worker(&app, A, true).await.unwrap();
-    app.shared
-        .store
-        .engine_flag_return_retain(A, 100, "ret:3", "third return")
-        .unwrap();
-    telegram_ingress::deliver_flag_returns(&app).await;
-    let turn = receiver.try_recv().unwrap();
-    assert_eq!(turn.flag_return.as_deref(), Some("ret:3"));
-    assert_eq!(phase(&db, "ret:3"), "queued");
-    // A Stop between the channel and the worker gives a new admission epoch:
-    // the worker drops the turn before its submission point.
-    app.shared
-        .store
-        .save_bot_state("stop_admission_epoch:100", "after-stop")
-        .unwrap();
-    let cancel = Arc::new(StdMutex::new(None));
-    let steer = Arc::new(StdMutex::new(None));
-    let result = turns::process_turn(app.clone(), cancel, steer, turn, None, None).await;
-    super::flag_return_outcome(&app.shared, "ret:3", &result);
-    assert_eq!(phase(&db, "ret:3"), "retained");
-    for _ in 0..3 {
-        telegram_ingress::deliver_flag_returns(&app).await;
-    }
-    let handed: Vec<QueuedTurn> = std::iter::from_fn(|| receiver.try_recv().ok()).collect();
-    assert_eq!(handed.len(), 1);
-    assert_eq!(handed[0].admission_epoch, "after-stop");
-    assert_eq!(phase(&db, "ret:3"), "queued");
-}
-
-#[tokio::test]
-async fn a_return_in_the_channel_when_a_handover_reaches_rest_never_reaches_submission_here() {
-    let (app, db, _dir, mut driver) = flagged_app();
-    let mut receiver = worker(&app, A, true).await.unwrap();
-    app.shared
-        .store
-        .engine_flag_return_retain(A, 100, "ret:9", "ninth return")
-        .unwrap();
-    telegram_ingress::deliver_flag_returns(&app).await;
-    let turn = receiver.try_recv().unwrap();
-    // R2 begins and reaches rest while the turn waits in the channel: the
-    // hand-off's admission is gone, so nothing holds the rest.
-    let h = driver.begin(&key(A), Engine::New, now(), 60_000).unwrap();
-    driver.at_rest(&h.id, now()).unwrap();
-    let cancel = Arc::new(StdMutex::new(None));
-    let steer = Arc::new(StdMutex::new(None));
-    let result = turns::process_turn(app.clone(), cancel, steer, turn, None, None).await;
-    super::flag_return_outcome(&app.shared, "ret:9", &result);
-    assert_eq!(phase(&db, "ret:9"), "retained");
-    telegram_ingress::deliver_flag_returns(&app).await;
-    assert!(queued(&mut receiver).is_empty());
-    // The handover is aborted: the return is handed once more, only once.
-    driver.abort(&h.id, "test", now()).unwrap();
-    for _ in 0..3 {
-        telegram_ingress::deliver_flag_returns(&app).await;
-    }
-    assert_eq!(queued(&mut receiver).len(), 1);
-    assert_eq!(phase(&db, "ret:9"), "queued");
-}
-
-#[tokio::test]
-async fn at_a_restart_a_return_in_the_channel_is_retained_and_one_past_submission_is_uncertain() {
-    let (app, db, _dir, _driver) = flagged_app();
-    let mut receiver = worker(&app, A, true).await.unwrap();
-    let store = &app.shared.store;
-    for (dedup, text) in [("ret:4", "fourth"), ("ret:5", "fifth")] {
-        store
-            .engine_flag_return_retain(A, 100, dedup, text)
-            .unwrap();
-    }
-    telegram_ingress::deliver_flag_returns(&app).await;
-    assert_eq!(queued(&mut receiver).len(), 2);
-    // The worker reached ret:5's submission point; then the process died.
-    assert!(
-        store
-            .engine_flag_return_move("ret:5", ",handing,queued,", "submitting")
-            .unwrap()
-    );
-    assert_eq!(store.engine_flag_returns_recover().unwrap(), ["ret:5"]);
-    assert_eq!(phase(&db, "ret:4"), "retained");
-    assert_eq!(phase(&db, "ret:5"), "uncertain");
-    let mut receiver = worker(&app, A, true).await.unwrap();
-    for _ in 0..3 {
-        telegram_ingress::deliver_flag_returns(&app).await;
-    }
-    let handed = queued(&mut receiver);
-    assert_eq!(handed.len(), 1);
-    assert!(handed[0].contains("fourth"));
-}
-
-#[tokio::test]
-async fn a_return_past_its_submission_point_ends_by_its_turns_outcome() {
-    let (app, db, _dir, _driver) = flagged_app();
-    let store = &app.shared.store;
-    let cases: [(&str, Result<()>, &str); 3] = [
-        ("ret:6", Ok(()), "submitted"),
-        (
-            "ret:7",
-            Err(anyhow::anyhow!("failed after submission")),
-            "uncertain",
-        ),
-        (
-            "ret:8",
-            Err(anyhow::Error::new(crate::codex::NativeInputNotSubmitted)),
-            "retained",
-        ),
-    ];
-    for (dedup, result, expected) in cases {
-        store.engine_flag_return_retain(A, 100, dedup, "x").unwrap();
-        for (from, to) in [
-            (",retained,", "handing"),
-            (",handing,", "queued"),
-            (",queued,", "submitting"),
-        ] {
-            assert!(store.engine_flag_return_move(dedup, from, to).unwrap());
-        }
-        super::flag_return_outcome(&app.shared, dedup, &result);
-        assert_eq!(phase(&db, dedup), expected);
-    }
-}
-
-#[tokio::test]
-async fn sixteen_returns_of_conversations_not_served_here_do_not_starve_the_next() {
-    let (app, db, _dir, mut driver) = flagged_app();
-    const C: SessionKey = SessionKey {
-        chat_id: 100,
-        thread_id: 9,
-    };
-    let mut receiver = worker(&app, A, true).await.unwrap();
-    // C is being handed over: none of its returns may be handed here.
-    driver.begin(&key(C), Engine::New, now(), 60_000).unwrap();
-    for n in 0..16 {
-        app.shared
-            .store
-            .engine_flag_return_retain(C, 100, &format!("ret:c{n:02}"), "for C")
-            .unwrap();
-    }
-    app.shared
-        .store
-        .engine_flag_return_retain(A, 100, "ret:a", "for A")
-        .unwrap();
-    telegram_ingress::deliver_flag_returns(&app).await;
-    assert_eq!(queued(&mut receiver).len(), 1);
-    assert_eq!(phase(&db, "ret:a"), "queued");
-    for n in 0..16 {
-        assert_eq!(phase(&db, &format!("ret:c{n:02}")), "retained");
-    }
-}
-
-#[tokio::test]
-async fn a_recoverable_journal_failure_holds_its_conversation_and_others_advance() {
-    let (app, db, _dir, mut driver) = flagged_app();
-    let _a = worker(&app, A, true).await;
-    let _b = worker(&app, B, true).await;
-    // Journaled for this engine during handovers that are then aborted.
-    let ha = driver.begin(&key(A), Engine::New, now(), 60_000).unwrap();
-    let hb = driver.begin(&key(B), Engine::New, now(), 60_000).unwrap();
-    for (k, entry, kind, dedup, payload) in [
-        (
-            A,
-            EntryPoint::Web,
-            IngressKind::Human,
-            "web:a1",
-            json!({"submit": "{}"}),
-        ),
-        (
-            A,
-            EntryPoint::Mailbox,
-            IngressKind::Return,
-            "mail:a2",
-            json!({"text": "A second"}),
-        ),
-        (
-            B,
-            EntryPoint::Mailbox,
-            IngressKind::Return,
-            "mail:b1",
-            json!({"text": "B first"}),
-        ),
-    ] {
-        driver
-            .admit(&key(k), Engine::New, entry, kind, dedup, &payload, now())
-            .unwrap();
-    }
-    driver.abort(&ha.id, "test", now()).unwrap();
-    driver.abort(&hb.id, "test", now()).unwrap();
-    // A's first item fails recoverably (no entry profile yet): A's second
-    // item waits behind it, B's advances; the same on the retry.
-    for _ in 0..2 {
-        telegram_ingress::engine_flag_pass(&app).await;
-        assert_eq!(returns(&db), ["mail:b1"]);
-    }
 }
 
 /// A journal row of the flag store, as the test reads or damages it.
@@ -518,387 +147,6 @@ fn tg_update(k: SessionKey, update: i64, text: &str) -> Value {
         "from": {"id": 100, "is_bot": false, "first_name": "Human"}, "text": text}})
 }
 
-/// SabioGPT review of #1576 (blocking): when the items this engine already
-/// reserved cannot be read, a pass claims nothing new, so a later human
-/// message never passes a reserved Stop; once readable, the Stop runs first.
-#[test]
-fn an_unreadable_reserved_stop_holds_every_fresh_claim_and_then_runs_first() {
-    // The whole ingress pass (Stop, then a human turn) runs on this test's
-    // stack; debug builds need more than the 2 MiB default on CI runners.
-    std::thread::Builder::new()
-        .stack_size(16 << 20)
-        .spawn(|| {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(an_unreadable_reserved_stop_body());
-        })
-        .unwrap()
-        .join()
-        .unwrap();
-}
-
-async fn an_unreadable_reserved_stop_body() {
-    let (mut app, db, dir, mut driver) = flagged_app();
-    // A local Telegram API that accepts the Stop's status message.
-    let (api, calls) = telegram_stub().await;
-    // A local Codex that answers its login status, so the human message's
-    // authentication check needs no host binary or credentials.
-    use std::os::unix::fs::PermissionsExt;
-    let codex_dir = tempfile::tempdir().unwrap();
-    let codex = codex_dir.path().join("codex");
-    std::fs::write(
-        &codex,
-        "#!/bin/sh\nif [ \"$1 $2\" = \"login status\" ]; then echo 'Logged in via local test'; exit 0; fi\nexit 1\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let shared = Arc::get_mut(&mut app.shared).unwrap();
-    shared.telegram = TelegramClient::new("test-token".into(), api);
-    shared.codex = CodexRunner::new(codex);
-    let mut receiver = worker(&app, A, true).await.unwrap();
-    // A bare /stop journaled for this engine and reserved by it (claimed, not
-    // yet applied), as after a crash or an aborted outbound move.
-    let h = driver.begin(&key(A), Engine::New, now(), 60_000).unwrap();
-    driver
-        .admit(
-            &key(A),
-            Engine::New,
-            EntryPoint::Telegram,
-            IngressKind::Control,
-            "tg:1",
-            &tg_update(A, 1, "/stop"),
-            now(),
-        )
-        .unwrap();
-    driver.abort(&h.id, "test", now()).unwrap();
-    let reserved = app.shared.engine_flag.claim(50).unwrap();
-    assert_eq!(reserved.len(), 1);
-    // A later human message of the same conversation, not yet claimed.
-    let h = driver.begin(&key(A), Engine::New, now(), 60_000).unwrap();
-    driver
-        .admit(
-            &key(A),
-            Engine::New,
-            EntryPoint::Telegram,
-            IngressKind::Human,
-            "tg:2",
-            &tg_update(A, 2, "after the stop"),
-            now(),
-        )
-        .unwrap();
-    driver.abort(&h.id, "test", now()).unwrap();
-    // One read failure of the reserved items.
-    let flag = flag_db(&dir);
-    let entry: String = flag
-        .query_row("SELECT entry FROM journal WHERE dedup='tg:1'", [], |r| {
-            r.get(0)
-        })
-        .unwrap();
-    flag.execute(
-        "UPDATE journal SET entry='unreadable' WHERE dedup='tg:1'",
-        [],
-    )
-    .unwrap();
-    assert!(app.shared.engine_flag.unapplied().is_err());
-    Box::pin(telegram_ingress::engine_flag_pass(&app)).await;
-    // Zero native work: nothing claimed, taken or queued.
-    let unclaimed: Option<String> = flag
-        .query_row("SELECT taken_by FROM journal WHERE dedup='tg:2'", [], |r| {
-            r.get(0)
-        })
-        .unwrap();
-    assert_eq!(unclaimed, None);
-    let taken: i64 = rusqlite::Connection::open(db.path())
-        .unwrap()
-        .query_row(
-            "SELECT COUNT(*) FROM incoming_updates WHERE update_id IN (1,2)",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(taken, 0);
-    assert!(queued(&mut receiver).is_empty());
-    assert!(calls.lock().unwrap().is_empty());
-    // Readable again: the Stop is applied first (its reply is the first call),
-    // then the human message.
-    flag.execute("UPDATE journal SET entry=?1 WHERE dedup='tg:1'", [&entry])
-        .unwrap();
-    Box::pin(telegram_ingress::engine_flag_pass(&app)).await;
-    // The Stop's reply is the first Telegram call. The human message is then
-    // admitted as native work (below); any status it sends comes after.
-    let calls = calls.lock().unwrap().clone();
-    assert!(!calls.is_empty(), "{calls:#?}");
-    assert!(calls[0].contains("No active turn"), "{calls:#?}");
-    assert!(
-        calls[1..].iter().all(|c| !c.contains("No active turn")),
-        "{calls:#?}"
-    );
-    assert_eq!(queued(&mut receiver).len(), 1);
-    let applied: i64 = flag
-        .query_row(
-            "SELECT COUNT(*) FROM journal WHERE applied=1 AND dedup IN ('tg:1','tg:2')",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(applied, 2);
-}
-
-/// SabioGPT review of #1576 (P1): a worker's direct admission for a retained
-/// return is guarded from the moment it is granted, so a phase update that
-/// fails or matches no row returns the conversation to rest at once.
-#[tokio::test]
-async fn a_failed_or_empty_submission_phase_update_releases_the_direct_admission() {
-    let (app, db, _dir, mut driver) = flagged_app();
-    let mut receiver = worker(&app, A, true).await.unwrap();
-    for (dedup, fail) in [("ret:empty", false), ("ret:fail", true)] {
-        app.shared
-            .store
-            .engine_flag_return_retain(A, 100, dedup, "x")
-            .unwrap();
-        telegram_ingress::deliver_flag_returns(&app).await;
-        let turn = receiver.try_recv().unwrap();
-        assert_eq!(turn.flag_return.as_deref(), Some(dedup));
-        let conn = rusqlite::Connection::open(db.path()).unwrap();
-        if fail {
-            conn.execute_batch(
-                "CREATE TRIGGER fail_phase BEFORE UPDATE ON engine_flag_returns
-                 BEGIN SELECT RAISE(ABORT, 'injected phase failure'); END;",
-            )
-            .unwrap();
-        } else {
-            // Zero matched rows: the return is no longer handing or queued.
-            assert!(
-                app.shared
-                    .store
-                    .engine_flag_return_move(dedup, ",queued,", "submitted")
-                    .unwrap()
-            );
-        }
-        let cancel = Arc::new(StdMutex::new(None));
-        let steer = Arc::new(StdMutex::new(None));
-        let result = turns::process_turn(app.clone(), cancel, steer, turn, None, None).await;
-        if fail {
-            let error = format!("{:#}", result.unwrap_err());
-            assert!(error.contains("injected phase failure"), "{error}");
-            conn.execute_batch("DROP TRIGGER fail_phase;").unwrap();
-        } else {
-            result.unwrap();
-        }
-        // Back to rest: a new handover reaches it.
-        released(&mut driver, A);
-        assert!(queued(&mut receiver).is_empty());
-    }
-}
-
-/// The new core's conversation that consults `A` (rewrite entry).
-const REWRITE: SessionKey = SessionKey {
-    chat_id: 100,
-    thread_id: 77,
-};
-
-/// A consultation of `A` from the new core: its obligation in the ledger,
-/// retained here under `obligation:<id>`. Its dedup.
-fn consultation(app: &App, id: &str, text: &str) -> String {
-    app.shared
-        .engine_flag
-        .register_obligation(&crate::engine_flag::obligation(
-            id,
-            REWRITE,
-            A,
-            &format!("instr-{id}"),
-            "epoch",
-        ))
-        .unwrap();
-    let dedup = format!("obligation:{id}");
-    app.shared
-        .store
-        .engine_flag_return_retain(A, 100, &dedup, text)
-        .unwrap();
-    dedup
-}
-
-/// The ledger events of obligation `id`: (event id, body).
-fn ledger_events(dir: &TempDir, id: &str) -> Vec<(String, Value)> {
-    let db = flag_db(dir);
-    let mut q = db
-        .prepare(
-            "SELECT event_id, body FROM obligation_events WHERE obligation=?1 ORDER BY event_id",
-        )
-        .unwrap();
-    q.query_map([id], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            serde_json::from_str(&r.get::<_, String>(1)?).unwrap(),
-        ))
-    })
-    .unwrap()
-    .collect::<rusqlite::Result<_>>()
-    .unwrap()
-}
-
-/// Rewrite entry (#1582) on #1576's hand-off: with requests across engines
-/// off, a consultation is refused before the ownership check (here, while a
-/// handover holds the conversation), with one refusal event, its row closed
-/// `retained` -> `answered`; it never reaches a worker and holds none of
-/// the conversation's later returns.
-#[tokio::test]
-async fn a_consultation_with_cross_engine_off_is_refused_before_the_ownership_check() {
-    let (app, db, dir, mut driver) = flagged_app_cross(false);
-    let mut receiver = worker(&app, A, true).await.unwrap();
-    let dedup = consultation(&app, "c1", "What is the build status?");
-    let h = driver.begin(&key(A), Engine::New, now(), 60_000).unwrap();
-    for _ in 0..3 {
-        telegram_ingress::deliver_flag_returns(&app).await;
-    }
-    assert!(queued(&mut receiver).is_empty());
-    assert_eq!(phase(&db, &dedup), "answered");
-    let events = ledger_events(&dir, "c1");
-    assert_eq!(events.len(), 1, "{events:?}");
-    assert_eq!(events[0].0, "c1:final_unconfirmed:refused");
-    assert!(
-        events[0].1["text"]
-            .as_str()
-            .unwrap()
-            .contains("does not take requests from the new engine"),
-        "{events:?}"
-    );
-    driver.abort(&h.id, "test", now()).unwrap();
-    app.shared
-        .store
-        .engine_flag_return_retain(A, 100, "ret:after", "a later return")
-        .unwrap();
-    for _ in 0..3 {
-        telegram_ingress::deliver_flag_returns(&app).await;
-    }
-    let handed = queued(&mut receiver);
-    assert_eq!(handed.len(), 1, "{handed:?}");
-    assert!(handed[0].contains("a later return"));
-    assert_eq!(ledger_events(&dir, "c1").len(), 1);
-}
-
-/// Rewrite entry (#1582) on #1576's hand-off: with requests across engines
-/// on, a consultation is handed by its stable id with a prompt naming its
-/// obligation; once its turn ended (`submitted`, or `uncertain` after a
-/// failure past submission) its answer is one ledger event, emitted once.
-#[tokio::test]
-async fn a_consultation_with_cross_engine_on_is_answered_once_after_its_turn() {
-    let (app, db, dir, _driver) = flagged_app_cross(true);
-    let mut receiver = worker(&app, A, true).await.unwrap();
-    let store = &app.shared.store;
-    let ok = consultation(&app, "c2", "What is the build status?");
-    let failed = consultation(&app, "c3", "And the deploy?");
-    telegram_ingress::deliver_flag_returns(&app).await;
-    let handed: Vec<QueuedTurn> = std::iter::from_fn(|| receiver.try_recv().ok()).collect();
-    assert_eq!(handed.len(), 2);
-    assert_eq!(handed[0].flag_return.as_deref(), Some(ok.as_str()));
-    assert!(handed[0].request.prompt.contains("[obligation c2]"));
-    assert!(
-        handed[0]
-            .request
-            .prompt
-            .contains("What is the build status?")
-    );
-    assert!(handed[1].request.prompt.contains("[obligation c3]"));
-    assert_eq!(phase(&db, &ok), "queued");
-    let session: i64 = rusqlite::Connection::open(db.path())
-        .unwrap()
-        .query_row(
-            "SELECT id FROM sessions WHERE chat_id=?1 AND thread_id=?2",
-            [A.chat_id, A.thread_id],
-            |r| r.get(0),
-        )
-        .unwrap();
-    // Each turn passes its submission point, runs and ends.
-    for (turn, (status, answer, result)) in handed.iter().zip([
-        ("completed", Some("All green."), Ok(())),
-        (
-            "failed",
-            None,
-            Err(anyhow::anyhow!("failed after submission")),
-        ),
-    ]) {
-        let dedup = turn.flag_return.as_deref().unwrap();
-        assert!(
-            store
-                .engine_flag_return_move(dedup, ",queued,", "submitting")
-                .unwrap()
-        );
-        // Not answered while its turn runs.
-        telegram_ingress::answer_flag_obligations(&app);
-        assert_eq!(phase(&db, dedup), "submitting");
-        // Its local turn is recorded linked to it (item 5 of the #1582
-        // review), as the worker records it.
-        let local = store
-            .record_turn_started_mode(session, &turn.request, None, Some(dedup))
-            .unwrap();
-        store.record_turn_finished(local, status, answer).unwrap();
-        super::flag_return_outcome(&app.shared, dedup, &result);
-    }
-    // The completed one may already be answered (the pass above, while the
-    // second ran); the failed one ended past its submission point.
-    assert!(["submitted", "answered"].contains(&phase(&db, &ok).as_str()));
-    assert_eq!(phase(&db, &failed), "uncertain");
-    for _ in 0..3 {
-        telegram_ingress::answer_flag_obligations(&app);
-    }
-    assert_eq!(phase(&db, &ok), "answered");
-    assert_eq!(phase(&db, &failed), "answered");
-    let answered = ledger_events(&dir, "c2");
-    assert_eq!(answered.len(), 1, "{answered:?}");
-    assert_eq!(answered[0].1["text"], "All green.");
-    assert_eq!(answered[0].1["answer"], "All green.");
-    let unanswered = ledger_events(&dir, "c3");
-    assert_eq!(unanswered.len(), 1, "{unanswered:?}");
-    assert!(
-        unanswered[0].1["text"]
-            .as_str()
-            .unwrap()
-            .contains("ended failed without an answer"),
-        "{unanswered:?}"
-    );
-    assert!(unanswered[0].1.get("answer").is_none());
-}
-
-/// #1580's stop fence with #1582's refusal: while requests across engines
-/// are off, a consultation to a topic stopped here is still refused (and
-/// closed) at once, so the asking side never waits on that stop; an ordinary
-/// return of the topic stays held by the stop.
-#[tokio::test]
-async fn a_consultation_to_a_stopped_topic_is_refused_while_its_returns_wait() {
-    let (app, db, dir, _driver) = flagged_app_cross(false);
-    let mut receiver = worker(&app, A, true).await.unwrap();
-    let id = "core-stop-100-7-1";
-    let doc = json!({"id": id, "human": 100, "phase": "stopped", "scope": "topic", "targets": [{
-        "key": {"chat_id": 100, "thread_id": 7}, "native": null, "was_busy": false, "before": null,
-        "paused": null, "phase": "native_stopped", "reason": "stopped on the new engine",
-        "resume_turn": null, "physical": null}]});
-    rusqlite::Connection::open(db.path())
-        .unwrap()
-        .execute(
-            "INSERT INTO stop_operations(id,human,nonce,phase,document) VALUES(?1,100,?1,'stopped',?2)",
-            rusqlite::params![id, doc.to_string()],
-        )
-        .unwrap();
-    assert!(app.shared.store.stop_fenced(A).unwrap());
-    app.shared
-        .store
-        .engine_flag_return_retain(A, 100, "ret:held", "held by the stop")
-        .unwrap();
-    let dedup = consultation(&app, "c4", "Are you there?");
-    for _ in 0..3 {
-        telegram_ingress::deliver_flag_returns(&app).await;
-    }
-    assert!(queued(&mut receiver).is_empty());
-    assert_eq!(phase(&db, &dedup), "answered");
-    assert_eq!(phase(&db, "ret:held"), "retained");
-    let events = ledger_events(&dir, "c4");
-    assert_eq!(events.len(), 1, "{events:?}");
-    assert_eq!(events[0].0, "c4:final_unconfirmed:refused");
-}
-
 /// A conversation with a heartbeat over one owned report, and its first batch.
 fn heartbeat_batch(app: &App, k: SessionKey) -> (NamedTempFile, crate::store::ReturnDispatch) {
     let report = NamedTempFile::new().unwrap();
@@ -920,11 +168,9 @@ fn heartbeat_batch(app: &App, k: SessionKey) -> (NamedTempFile, crate::store::Re
 #[tokio::test]
 async fn a_heartbeat_batch_of_a_new_core_conversation_is_journaled_not_a_native_turn() {
     let (app, _db, dir, mut driver) = flagged_app();
-    let mut receiver = worker(&app, A, true).await.unwrap();
     let (_report, selected) = heartbeat_batch(&app, A);
     driver.assign(&key(A), Engine::New, now()).unwrap();
     workflows::deliver(&app, selected.clone()).await.unwrap();
-    assert!(queued(&mut receiver).is_empty(), "no native turn here");
     let journal = driver.journal(&key(A)).unwrap();
     assert_eq!(journal.len(), 1, "{journal:?}");
     let item = &journal[0];
@@ -984,26 +230,6 @@ async fn a_heartbeat_batch_of_a_new_core_conversation_is_journaled_not_a_native_
             .unwrap(),
         1
     );
-}
-
-/// #1785: with the flag, a heartbeat of a conversation this engine owns
-/// still goes to its native session, as before: nothing is journaled.
-#[tokio::test]
-async fn a_heartbeat_batch_of_an_old_engine_conversation_is_unchanged() {
-    let (app, _db, _dir, driver) = flagged_app();
-    let mut receiver = worker(&app, B, true).await.unwrap();
-    let (_report, selected) = heartbeat_batch(&app, B);
-    let _ = workflows::deliver(&app, selected).await;
-    assert!(driver.journal(&key(B)).unwrap().is_empty());
-    assert!(
-        app.shared
-            .store
-            .heartbeat_journaled_returns(100, B)
-            .unwrap()
-            .is_empty()
-    );
-    let handed = queued(&mut receiver);
-    assert_eq!(handed.len(), 1, "the native session took the batch");
 }
 
 /// #1785: a new-core answer for the app is shown once in the conversation
@@ -1367,7 +593,6 @@ async fn a_heartbeat_batch_a_stop_ended_is_offered_again_only_if_it_never_ran() 
     for outcome in [JournalOutcome::NotRun, JournalOutcome::Dropped] {
         let unrun = outcome == JournalOutcome::NotRun;
         let (app, _db, _dir, mut driver) = flagged_app();
-        let _receiver = worker(&app, A, true).await.unwrap();
         let (_report, selected) = heartbeat_batch(&app, A);
         driver.assign(&key(A), Engine::New, now()).unwrap();
         workflows::deliver(&app, selected.clone()).await.unwrap();
@@ -1418,7 +643,6 @@ async fn a_heartbeat_batch_a_stop_ended_is_offered_again_only_if_it_never_ran() 
 #[tokio::test]
 async fn a_heartbeat_batch_the_new_core_did_not_answer_stays_unreviewed() {
     let (app, _db, _dir, mut driver) = flagged_app();
-    let _receiver = worker(&app, A, true).await.unwrap();
     let (_report, selected) = heartbeat_batch(&app, A);
     driver.assign(&key(A), Engine::New, now()).unwrap();
     workflows::deliver(&app, selected.clone()).await.unwrap();
@@ -1455,118 +679,6 @@ async fn a_heartbeat_batch_the_new_core_did_not_answer_stays_unreviewed() {
     assert_eq!(driver.journal(&key(A)).unwrap().len(), 1);
 }
 
-/// The same crash, and this engine has the conversation back before the next
-/// pass: the batch is the new core's still. It is not sent natively nor offered
-/// again under another id, and what became of it there settles it here.
-#[tokio::test]
-async fn a_batch_journaled_before_a_crash_is_not_sent_by_the_engine_that_is_back() {
-    let (mut app, _db, _dir, mut driver) = flagged_app();
-    Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(
-        serde_json::from_value(json!({
-            "human_id": 100, "chat_id": A.chat_id, "topic_id": A.thread_id
-        }))
-        .unwrap(),
-    );
-    let mut receiver = worker(&app, A, true).await.unwrap();
-    let (_report, selected) = heartbeat_batch(&app, A);
-    driver.assign(&key(A), Engine::New, now()).unwrap();
-    let store = &app.shared.store;
-    let revision = store
-        .heartbeat_return_revision(&selected.id)
-        .unwrap()
-        .unwrap();
-    let dedup = format!("heartbeat:{}:{revision}", selected.id);
-    app.shared
-        .engine_flag
-        .admit(A, EntryPoint::Heartbeat, IngressKind::Return, &dedup, || {
-            json!({"heartbeat": {"return_id": selected.id, "revision": revision}, "dedup": dedup, "text": "batch"})
-        })
-        .unwrap();
-    let taken = driver
-        .claim_conversation(Engine::New, &key(A), now(), 10)
-        .unwrap();
-    driver.ack(Engine::New, taken[0].seq).unwrap();
-    handed(&mut driver, A, Engine::Old);
-    store
-        .workflow_native_outcome_attempt(&selected.id, 1, "retained_unsent", None)
-        .unwrap();
-    super::heartbeat::recover_unsent(&app).await.unwrap();
-    assert!(queued(&mut receiver).is_empty(), "not sent natively");
-    assert_eq!(
-        store.heartbeat_journaled_returns(100, A).unwrap(),
-        vec![(selected.id.clone(), revision)],
-        "held as the new core's"
-    );
-    // Its fate there is known: the next pass settles it.
-    driver
-        .record_outcome(
-            &key(A),
-            &dedup,
-            daimon_engine_flag::JournalOutcome::Reviewed,
-            now(),
-        )
-        .unwrap();
-    super::heartbeat::recover_unsent(&app).await.unwrap();
-    let status = store
-        .heartbeat_control(100, A, crate::store::HeartbeatCommand::Status)
-        .unwrap();
-    assert_eq!(status["producer"]["pending"], false, "{status}");
-    assert!(queued(&mut receiver).is_empty());
-}
-
-/// The conversation goes back to this engine before the new core took the
-/// batch: this engine takes the item, as a return of its own that reaches the
-/// conversation once, and the batch ends there, marked or not. The next
-/// incident is offered.
-#[tokio::test]
-async fn a_journaled_batch_this_engine_takes_back_ends_and_holds_nothing() {
-    for marked in [true, false] {
-        let (app, _db, _dir, mut driver) = flagged_app();
-        let mut receiver = worker(&app, A, true).await.unwrap();
-        let (report, selected) = heartbeat_batch(&app, A);
-        driver.assign(&key(A), Engine::New, now()).unwrap();
-        let store = &app.shared.store;
-        if marked {
-            workflows::deliver(&app, selected.clone()).await.unwrap();
-        } else {
-            let revision = store
-                .heartbeat_return_revision(&selected.id)
-                .unwrap()
-                .unwrap();
-            let dedup = format!("heartbeat:{}:{revision}", selected.id);
-            app.shared
-                .engine_flag
-                .admit(A, EntryPoint::Heartbeat, IngressKind::Return, &dedup, || {
-                    json!({"heartbeat": {"return_id": selected.id, "revision": revision}, "dedup": dedup, "text": "batch"})
-                })
-                .unwrap();
-        }
-        handed(&mut driver, A, Engine::Old);
-        for _ in 0..3 {
-            telegram_ingress::engine_flag_pass(&app).await;
-            new_core::settle_heartbeat(&app, 100, A).unwrap();
-        }
-        assert_eq!(queued(&mut receiver).len(), 1, "marked {marked}: once");
-        let status = store
-            .heartbeat_control(100, A, crate::store::HeartbeatCommand::Status)
-            .unwrap();
-        assert_eq!(status["producer"]["pending"], false, "{marked}: {status}");
-        store.heartbeat_test_due(100, A).unwrap();
-        assert!(
-            store.heartbeat_produce(100, A).unwrap().is_none(),
-            "{marked}: the same incident is not offered twice"
-        );
-        std::fs::write(
-            report.path(),
-            br#"{"offers":[{"incident_id":"i-2","severity":"high","producer_id":"Eko"}]}"#,
-        )
-        .unwrap();
-        store.heartbeat_test_due(100, A).unwrap();
-        let next = store.heartbeat_produce(100, A).unwrap().unwrap();
-        assert_ne!(next.id, selected.id, "{marked}");
-    }
-}
-
 /// Only a resume of its lane ends a journaled batch with no outcome. What the
 /// new core records later is kept once: neither a reviewed batch nor one that a
 /// Stop interrupted, maybe after some work, is offered again; one that never
@@ -1579,7 +691,6 @@ async fn an_outcome_after_a_resume_ended_the_batch_is_recorded_once() {
         daimon_engine_flag::JournalOutcome::NotRun,
     ] {
         let (app, db, _dir, mut driver) = flagged_app();
-        let _receiver = worker(&app, A, true).await.unwrap();
         let (_report, mut selected) = heartbeat_batch(&app, A);
         // Made two hours ago.
         let (prefix, _) = selected.id.rsplit_once(':').unwrap();
@@ -1643,7 +754,6 @@ async fn an_outcome_after_a_resume_ended_the_batch_is_recorded_once() {
 #[tokio::test]
 async fn a_batch_journaled_before_a_crash_is_never_offered_again() {
     let (app, _db, _dir, mut driver) = flagged_app();
-    let _receiver = worker(&app, A, true).await.unwrap();
     let (report, selected) = heartbeat_batch(&app, A);
     driver.assign(&key(A), Engine::New, now()).unwrap();
     let store = &app.shared.store;
@@ -1653,14 +763,13 @@ async fn a_batch_journaled_before_a_crash_is_never_offered_again() {
         .unwrap();
     let dedup = format!("heartbeat:{}:{revision}", selected.id);
     // The admission of the crashed process: in the flag, unmarked here.
-    let route = app
+    app
         .shared
         .engine_flag
         .admit(A, EntryPoint::Heartbeat, IngressKind::Return, &dedup, || {
             json!({"heartbeat": {"return_id": selected.id, "revision": revision}, "dedup": dedup, "text": "batch"})
         })
         .unwrap();
-    assert_eq!(route, crate::engine_flag::Route::Journaled);
     std::fs::write(
         report.path(),
         br#"{"offers":[{"incident_id":"i-2","severity":"high","producer_id":"Eko"}]}"#,
@@ -1733,7 +842,7 @@ async fn a_new_core_general_reaches_the_gateway_duties() {
     assert!(refused.contains("consult"), "{refused}");
 }
 
-/// A general that began on the new core has no native session of this engine,
+/// A general that began on the new core has no native session of this Gateway,
 /// and every duty answers it as it answers one that had a session.
 #[tokio::test]
 async fn a_general_with_no_native_session_reaches_the_same_duties() {
@@ -1843,34 +952,16 @@ async fn a_general_with_no_native_session_reaches_the_same_duties() {
     );
 }
 
-/// The Gateway of a fixture, with the old engine switched off.
-fn switch_off(app: &mut App, dir: &TempDir) {
-    let shared = Arc::get_mut(&mut app.shared).unwrap();
-    shared.engine_flag = EngineFlag::open(Some(&EngineFlagConfig {
-        store: dir.path().join("flag.sqlite"),
-        topics: vec!["*".into()],
-        cross_engine: false,
-        doors: Default::default(),
-        new_topic_door: None,
-        old_engine_off: true,
-        global_stop: None,
-        goes_on: Default::default(),
-    }))
-    .unwrap()
-    .into();
-}
-
 /// Whether the heartbeat can offer to a general of the new core is read from
 /// its source and its resources: it has no native
-/// session of this engine, and the native server is not asked.
+/// session of this Gateway, and the native server is not asked.
 #[tokio::test]
 async fn the_heartbeat_is_ready_for_a_new_core_general_without_a_native_session() {
-    let (mut app, db, dir, _driver) = general_on(Engine::New);
+    let (app, db, _dir, _driver) = general_on(Engine::New);
     // Born on the new core: no native session was ever bound to it here.
     let conn = rusqlite::Connection::open(db.path()).unwrap();
     conn.execute("UPDATE sessions SET codex_thread_id = NULL", [])
         .unwrap();
-    switch_off(&mut app, &dir);
     let pending = tokio::spawn(std::future::pending::<()>());
     *app.shared.heartbeat_loop.lock().unwrap() = Some(pending.abort_handle());
     let held = std::sync::atomic::Ordering::Release;
@@ -1895,7 +986,7 @@ async fn the_heartbeat_is_ready_for_a_new_core_general_without_a_native_session(
         for field in ["fence", "migration_hold"] {
             value[field] = fenced[field].clone();
         }
-        super::heartbeat::annotate_readiness(&app, 100, entry, &mut value).await;
+        super::heartbeat::annotate_readiness(&app, &mut value).await;
         value["operational_evidence"]["reason"].clone()
     };
     assert_eq!(told(A).await, "ready");
@@ -1914,9 +1005,9 @@ async fn the_heartbeat_is_ready_for_a_new_core_general_without_a_native_session(
 }
 
 /// The goal of a topic of the new core is that core's: reading it here says
-/// so, and asks nothing of the old engine's native server.
+/// so, and asks nothing of the Gateway's native server.
 #[tokio::test]
-async fn the_goal_of_a_new_core_topic_is_read_without_the_old_engines_harness() {
+async fn the_goal_of_a_new_core_topic_is_read_without_the_gateways_harness() {
     let (mut app, _db, dir, mut driver) = general_on(Engine::New);
     let (binary, asked) = (dir.path().join("codex"), dir.path().join("asked"));
     std::fs::write(
@@ -1944,27 +1035,16 @@ async fn the_goal_of_a_new_core_topic_is_read_without_the_old_engines_harness() 
     let call = json!({"conversation": "100:7", "operation": "goal_inspect",
         "arguments": {"selector": "t8"}});
     let call = format!("new-core controller {call}");
-    // Of the old engine still: its native server is asked, as always.
-    let old = stopping::command(&app, 100, &call, None).await.unwrap();
-    assert_eq!(old["availability"], "unknown", "{old}");
-    assert!(asked.exists());
-    std::fs::remove_file(&asked).unwrap();
-    // With that engine off, one that nobody serves has no goal that runs, and
-    // neither that question nor its new name starts the native server.
-    switch_off(&mut app, &dir);
+    // One that nobody serves has no goal that runs, and neither that question
+    // nor its new name starts the native server.
     let asleep = stopping::command(&app, 100, &call, None).await.unwrap();
     assert_eq!(asleep["availability"], "not_served", "{asleep}");
-    assert_eq!(asleep["target_binding"], old["target_binding"]);
-    let named = super::rename::apply(&app.shared, B, "Orchard")
-        .await
-        .unwrap();
-    assert!(named.to_string().contains("saved"), "{named}");
     driver.assign(&key(B), Engine::New, now()).unwrap();
     let new = stopping::command(&app, 100, &call, None).await.unwrap();
     assert_eq!(new["availability"], "new_core", "{new}");
-    assert_eq!(new["target_binding"], old["target_binding"]);
-    assert_eq!(new["native_thread"], old["native_thread"]);
-    assert!(!asked.exists(), "the old engine's harness was asked");
+    assert_eq!(new["target_binding"], asleep["target_binding"]);
+    assert_eq!(new["native_thread"], asleep["native_thread"]);
+    assert!(!asked.exists(), "the Gateway's harness was asked");
 }
 
 /// #1785: only this Gateway's general, only while the new core owns it, and
@@ -1982,7 +1062,7 @@ async fn the_gateway_duties_refuse_another_conversation_or_owner() {
     assert!(other.unwrap_err().to_string().contains("general"));
     let owner = stopping::command(&app, 200, &call("100:7"), None).await;
     assert!(owner.is_err());
-    // A general of the old engine: its own controller serves it, not this one.
+    // A general of the Gateway: its own controller serves it, not this one.
     let (app, _db, _dir, _driver) = general_on(Engine::Old);
     let old = stopping::command(&app, 100, &call("100:7"), None).await;
     assert!(old.unwrap_err().to_string().contains("new core"));
@@ -2099,7 +1179,7 @@ fn web_submit(app: &App, text: &str, reply: Value) -> String {
 }
 
 /// SabioAstra r4 #1797-1: with session B selected and owned by the new core,
-/// a typed stop is B's Stop, journaled for B, never this engine's
+/// a typed stop is B's Stop, journaled for B, never this Gateway's
 /// `no_active_turn`; nothing lands in the general's journal.
 #[tokio::test]
 async fn a_web_stop_with_a_new_core_session_selected_is_that_sessions_stop() {
@@ -2241,63 +1321,6 @@ async fn a_fresh_new_core_general_without_a_native_thread_gets_its_heartbeat() {
     assert!(journal[0].payload["text"].as_str().unwrap().contains("Eko"));
 }
 
-/// An uncertain delivery that this engine left in a conversation it handed over
-/// says nothing about the native session it has in the new core: its Heartbeat
-/// batch is journaled. It fences again once this engine has it back.
-#[tokio::test]
-async fn an_uncertain_delivery_of_the_old_engine_fences_only_what_this_engine_owns() {
-    let (app, db, _dir, mut driver) = general_on(Engine::Old);
-    let store = &app.shared.store;
-    let report = NamedTempFile::new().unwrap();
-    let incident = |id: &str| {
-        let offers = json!({"offers":[{"incident_id":id,"severity":"high","producer_id":"Eko"}]});
-        std::fs::write(report.path(), offers.to_string()).unwrap();
-        store.heartbeat_test_due(100, A).unwrap();
-    };
-    store.configure_test_report_heartbeat(100, A, report.path());
-    let session = store.get_session(A).unwrap().unwrap().id;
-    rusqlite::Connection::open(db.path())
-        .unwrap()
-        .execute(
-            "INSERT INTO general_deliveries(id,input_id,human_id,session_id,generation,kind,source,
-               attempt,harness,body,phase,instance_id,created_at,updated_at)
-             VALUES('d-1','i-1',100,?1,'g','notice','n-1',1,'claude','','uncertain','old',?2,?2)",
-            rusqlite::params![session, "2026-12-20T10:00:00+00:00"],
-        )
-        .unwrap();
-    let health = || {
-        let status = store.heartbeat_control(100, A, crate::store::HeartbeatCommand::Status);
-        status.unwrap()["producer"]["lane_health"]["reports"].clone()
-    };
-    incident("i-1");
-    assert!(store.heartbeat_produce(100, A).unwrap().is_none(), "fenced");
-    assert_eq!(health()["reason"], "general_delivery_uncertain");
-
-    handed(&mut driver, A, Engine::New);
-    assert_eq!(health()["reason"], Value::Null);
-    assert_eq!(health()["unsettled_delivery"], Value::Null);
-    store.heartbeat_test_due(100, A).unwrap();
-    super::heartbeat::tick(&app).await.unwrap();
-    let journal = driver.journal(&key(A)).unwrap();
-    assert_eq!(journal.len(), 1, "{journal:?}");
-    assert_eq!(journal[0].entry, EntryPoint::Heartbeat);
-    let taken = driver
-        .claim_conversation(Engine::New, &key(A), now(), 10)
-        .unwrap();
-    driver.ack(Engine::New, taken[0].seq).unwrap();
-    let reviewed = daimon_engine_flag::JournalOutcome::Reviewed;
-    driver
-        .record_outcome(&key(A), &taken[0].dedup, reviewed, now())
-        .unwrap();
-    new_core::settle_heartbeat(&app, 100, A).unwrap();
-
-    handed(&mut driver, A, Engine::Old);
-    incident("i-2");
-    assert!(store.heartbeat_produce(100, A).unwrap().is_none(), "fenced");
-    assert_eq!(health()["reason"], "general_delivery_uncertain");
-    assert_eq!(health()["unsettled_delivery"], "d-1");
-}
-
 /// SabioAstra r4 #1797-3: an app original's file reaches a new-core general
 /// as the file itself, staged beside the flag store, with or without text.
 #[tokio::test]
@@ -2305,14 +1328,11 @@ async fn an_app_file_reaches_a_new_core_general_as_its_bytes() {
     let (app, _db, dir, driver) = general_on(Engine::New);
     let download = dir.path().join("informe.pdf");
     std::fs::write(&download, b"%PDF-1.4\nfixture\n%%EOF").unwrap();
-    let file = crate::files::retain_downloads(
+    let file = crate::files::kept(
         &app.shared.config.db_path,
         &[crate::models::LocalAttachment {
             path: download,
             file_name: "informe.pdf".into(),
-            mime_type: Some("application/pdf".into()),
-            kind: crate::models::AttachmentKind::Document,
-            transcript: None,
         }],
     )
     .unwrap()
@@ -2435,26 +1455,6 @@ async fn what_waited_too_long_to_be_an_order_is_refused_and_nothing_is_kept() {
     }
 }
 
-/// #1788: the moment is looked at when it comes in, once. What was accepted and
-/// is applied later, as when the general is on its way from one engine to the
-/// other, enters.
-#[tokio::test]
-async fn what_was_accepted_in_time_enters_whenever_it_is_applied() {
-    let (app, _db, _dir, _driver) = general_on(Engine::Old);
-    let id = uuid::Uuid::now_v7().to_string();
-    let request = json!({"binding": page_binding(&app), "id": id, "text": "dale",
-        "given_ago_ms": 3_600_000});
-    let command = format!("submit {request}");
-    let submit = || conversation_inputs::command_input(&app, 100, &command);
-    assert!(submit().await.is_err());
-    let read = || app.shared.store.conversation_input_read(100, A, &id);
-    assert!(read().is_err());
-    crate::engine_flag::applying(A, submit()).await.unwrap();
-    assert_eq!(read().unwrap().text, "dale");
-    // This engine has it now: sent again, it is answered from there.
-    submit().await.unwrap();
-}
-
 /// A voice capture's transcript: voice, with the device its client said.
 #[tokio::test]
 async fn a_voice_capture_for_the_new_core_says_what_it_was_spoken_into() {
@@ -2483,7 +1483,7 @@ async fn a_voice_capture_for_the_new_core_says_what_it_was_spoken_into() {
             capture_stop: None,
             transcription: None,
         });
-        new_core::journal_input(&app, &input).unwrap();
+        new_core::admit_input(&app, &input).unwrap();
         driver.journal(&key(A)).unwrap().pop().unwrap().payload
     };
     let phone = spoken(Some(json!({"surface": "daimonapp-web", "device": "phone"})));
@@ -2526,12 +1526,9 @@ fn given_to(app: &App, k: SessionKey, text: &str) -> String {
 enum Selects {
     Topic,
     Work,
-    Question,
-    /// Heard, and not answered: it is for the conversation they wrote in.
-    QuestionAsContext,
 }
 
-/// A general of this engine whose transcriber works only when the person asked
+/// A general of this Gateway whose transcriber works only when the person asked
 /// for a new attempt, and one clip of it that failed (#2045).
 #[cfg(unix)]
 struct FailedClip {
@@ -2671,11 +1668,6 @@ echo '{{"cause":"no_receipt"}}'; exit 1"#,
         let reply = match what {
             Selects::Topic => selected(&f.app, B),
             Selects::Work => f.work_of_bee().1,
-            Selects::Question | Selects::QuestionAsContext => {
-                let mut asked = f.question_of_bee().await;
-                asked["context_only"] = json!(matches!(what, Selects::QuestionAsContext));
-                asked
-            }
         };
         let sent = f.send(reply).await;
         assert!(sent["phase"] == "preparing", "{sent}");
@@ -2684,8 +1676,6 @@ echo '{{"cause":"no_receipt"}}'; exit 1"#,
         let store = &f.app.shared.store;
         let kept = store.conversation_input_read(100, A, &id).unwrap();
         assert_eq!(kept.focus.unwrap().target, B, "what it was for is kept");
-        // The question closes, and with it what waits for its answer.
-        f.app.shared.pending_questions.lock().await.clear();
         for _ in 0..100 {
             if Arc::strong_count(&f.app.shared) == 1 {
                 break;
@@ -2704,44 +1694,6 @@ echo '{{"cause":"no_receipt"}}'; exit 1"#,
         let given = store.interaction_source(&given, 100).unwrap().event_id;
         let reply = store.conversation_continuation(100, A, &given).unwrap();
         (given, json!(reply.unwrap()))
-    }
-
-    /// The turn of topic B for a message from the app asks the person something:
-    /// what selects that question.
-    async fn question_of_bee(&self) -> Value {
-        let store = &self.app.shared.store;
-        let (given, _) = self.work_of_bee();
-        let request = super::tests::sample_turn_request(B);
-        let session = store.get_session(B).unwrap().unwrap().id;
-        let turn = store.record_turn_started(session, &request).unwrap();
-        store.record_turn_native_thread(turn, "native-bee").unwrap();
-        self.change(&format!(
-            "INSERT OR REPLACE INTO conversation_returns(human_id,native_thread,source_input,selected_at)
-             VALUES(100,'native-bee','{given}','2027-01-01T00:00:00Z')"
-        ));
-        let asks = serde_json::from_value(json!({"threadId": "native-bee", "turnId": "t",
-            "itemId": "i", "isBlocking": true,
-            "questions": [{"id": "q", "header": "Bed", "question": "Which bed?"}]}))
-        .unwrap();
-        let (app, id) = (
-            self.app.clone(),
-            crate::user_input::NativeRequestId::Number(1),
-        );
-        let (closed, route) = (self.app.shared.shutdown.clone(), None);
-        // Its turn is not there to take an answer: it only has to be open.
-        let answer = questions::begin_dialogue(app, B, turn, 100, id, asks, closed, route);
-        std::mem::forget(answer.await.unwrap());
-        for _ in 0..100 {
-            let open = conversation_requests::command(&self.app, 100, "list 0").await;
-            let open = open.unwrap()["items"].as_array_mut().unwrap().pop();
-            let open = open.unwrap_or_default();
-            if open["actionable"] == true {
-                let id = open["id"].as_str().unwrap();
-                return json!({"source": format!("request:{id}"), "revision": open["revision"]});
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        panic!("the question is not open");
     }
 
     /// Another clip, sent now. It is the only one left.
@@ -2808,10 +1760,8 @@ echo '{{"cause":"no_receipt"}}'; exit 1"#,
         let shared = Arc::get_mut(&mut self.app.shared).unwrap();
         shared.engine_flag = EngineFlag::open(Some(&EngineFlagConfig {
             store: self.dir.path().join("flag.sqlite"),
-            topics: vec!["*".into()],
             cross_engine: false,
             doors,
-            old_engine_off: false,
             new_topic_door: None,
             global_stop: None,
             goes_on: Default::default(),
@@ -2835,7 +1785,7 @@ async fn the_daimon_is_told_once_of_a_clip_that_could_not_be_written_down() {
     let woken = f.app.shared.alerts_wakeup.notified();
     let woken = tokio::time::timeout(std::time::Duration::from_secs(1), woken).await;
     assert!(woken.is_ok(), "the failure wakes the alert loop");
-    assert!(f.told().is_empty(), "the old engine is left as it was");
+    assert!(f.told().is_empty(), "the Gateway is left as it was");
     f.move_to_new_core(Arc::new(StdMutex::new(Some(true))));
     let told = f.told();
     assert_eq!(told.len(), 1, "{told:?}");
@@ -2863,27 +1813,6 @@ async fn the_daimon_is_told_once_of_a_clip_that_could_not_be_written_down() {
     f.again(1).await.unwrap();
     assert_eq!(f.settled().await["phase"], "journaled");
     assert_eq!(f.told(), told);
-}
-
-/// #2187: with no selection, or one that is only context, it is for the
-/// conversation the person wrote in.
-#[cfg(unix)]
-#[tokio::test]
-async fn a_failed_clip_that_selects_nothing_is_told_where_it_was_said() {
-    let f = FailedClip::selecting(Selects::QuestionAsContext).await;
-    assert_eq!(f.told_each(), (1, 0), "only context");
-    f.change("DELETE FROM sessions WHERE thread_id=8");
-    assert_eq!(f.told_each(), (1, 0));
-}
-
-/// SabioAstra on #2192, 1: the answer to another Topic's question is told there,
-/// also once the question is no longer open.
-#[cfg(unix)]
-#[tokio::test]
-async fn a_failed_answer_is_told_to_the_topic_that_asked() {
-    let f = FailedClip::selecting(Selects::Question).await;
-    assert_eq!(f.told_each(), (0, 1));
-    assert_eq!(f.told_each(), (0, 1));
 }
 
 /// SabioAstra on #2192, 1: and one on another Topic's work, to that Topic.
@@ -3019,19 +1948,19 @@ async fn only_a_recent_clip_of_the_person_with_sound_is_told() {
     assert!(!text.contains("sound is kept") && !text.contains("Transcribe again"));
 }
 
-/// #2045: a clip that failed while this engine had the conversation, and that
+/// #2045: a clip that failed while this Gateway had the conversation, and that
 /// the person asks to transcribe again once the new core has it: one call, one
 /// message there, whatever they press.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_clip_transcribed_again_reaches_the_engine_that_has_the_conversation_once() {
     let mut f = FailedClip::new(None).await;
+    f.move_to_new_core(Arc::new(StdMutex::new(Some(true))));
     assert_eq!(
         f.settled().await["voice_again"],
         json!({"offered": true, "why_not": null, "asked": 0,
             "failure": {"class": "network", "exit_status": 1}})
     );
-    f.move_to_new_core(Arc::new(StdMutex::new(Some(true))));
     let digest = f.request["audio_sha256"].take();
     f.request["audio_sha256"] = json!("0".repeat(64));
     assert!(f.again(0).await.is_err());
@@ -3057,7 +1986,8 @@ async fn a_clip_transcribed_again_reaches_the_engine_that_has_the_conversation_o
 #[cfg(unix)]
 #[tokio::test]
 async fn one_press_is_one_call_also_when_its_request_comes_again_after_a_failure() {
-    let f = FailedClip::new(None).await;
+    let mut f = FailedClip::new(None).await;
+    f.move_to_new_core(Arc::new(StdMutex::new(Some(true))));
     let fails = f.dir.path().join("fails");
     std::fs::write(&fails, "").unwrap();
     f.again(0).await.unwrap();
@@ -3084,7 +2014,8 @@ async fn one_press_is_one_call_also_when_its_request_comes_again_after_a_failure
 #[cfg(unix)]
 #[tokio::test]
 async fn a_live_clip_with_no_receipt_is_transcribed_from_its_sound() {
-    let f = FailedClip::new(Some("openai-live")).await;
+    let mut f = FailedClip::new(Some("openai-live")).await;
+    f.move_to_new_core(Arc::new(StdMutex::new(Some(true))));
     assert_eq!(f.calls(), 1, "one call of the file transcriber");
     let failed = json!({"offered": true, "why_not": null, "asked": 0,
         "failure": {"class": "network", "exit_status": 1}});
@@ -3113,7 +2044,8 @@ async fn a_live_clip_with_no_receipt_is_transcribed_from_its_sound() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_live_receipt_is_read_before_any_call_and_a_wrong_one_is_a_failure() {
-    let f = FailedClip::new(Some("openai-live")).await;
+    let mut f = FailedClip::new(Some("openai-live")).await;
+    f.move_to_new_core(Arc::new(StdMutex::new(Some(true))));
     std::fs::write(f.dir.path().join("wrong"), "").unwrap();
     f.again(0).await.unwrap();
     let state = &f.settled().await["voice_again"];
@@ -3154,10 +2086,6 @@ async fn nothing_is_transcribed_while_the_owner_takes_no_work_or_cannot_be_read(
         assert_eq!(state["asked"], 0, "{why}");
         assert_eq!(f.calls(), 1, "{why}");
     };
-    let lease = now() + 60_000;
-    let moving = f.driver.begin(&key(A), Engine::New, now(), lease).unwrap();
-    refused(&f, "moving").await;
-    f.driver.abort(&moving.id, "test", now()).unwrap();
     let takes = Arc::new(StdMutex::new(Some(false)));
     f.move_to_new_core(takes.clone());
     refused(&f, "held").await;
@@ -3337,91 +2265,11 @@ async fn every_target_indication_of_a_control_is_valid_and_agrees() {
     }
 }
 
-/// SabioAstra r2 #1842-1: a queued heartbeat return is checked against its
-/// pass before any inventory read or write (supersession included): a stale
-/// pass is refused by the fence, never by the return's own row.
-#[tokio::test]
-async fn a_queued_heartbeat_return_is_fenced_before_its_supersession_check() {
-    let (app, _db, _dir, mut driver) = flagged_app();
-    let pass = heartbeat::fence::begin(&app.shared.engine_flag, &app.shared.store, 100, A).unwrap();
-    // Old -> new -> old while the return waits in the channel.
-    for to in [Engine::New, Engine::Old] {
-        let t = now();
-        let h = driver.begin(&key(A), to, t, 60_000).unwrap();
-        for step in 1..=6 {
-            advance(&mut driver, &h.id, step);
-        }
-        driver.flip(&h.id, || t).unwrap();
-        driver.release(&h.id, t).unwrap();
-    }
-    let turn = QueuedTurn {
-        flag_return: None,
-        heartbeat_fence: Some(pass),
-        request: super::tests::sample_turn_request(A),
-        chat_kind: "supergroup".into(),
-        update_id: None,
-        conversation_input: None,
-        // No such row: reading it first would fail with another error.
-        workflow_return: Some("heartbeat-return-not-in-this-store".into()),
-        tribu_admission: None,
-        general_tribu: None,
-        general_quota: None,
-        general_goal: None,
-        goal: None,
-        stop_resume: None,
-        interaction: None,
-        admission_epoch: app.shared.store.stop_admission_epoch(A).unwrap(),
-    };
-    let cancel = Arc::new(StdMutex::new(None));
-    let steer = Arc::new(StdMutex::new(None));
-    let result = turns::process_turn(app.clone(), cancel, steer, turn, None, None).await;
-    let error = result.unwrap_err();
-    assert!(
-        matches!(
-            error.downcast_ref::<heartbeat::fence::Fenced>(),
-            Some(heartbeat::fence::Fenced::EpochChanged { .. })
-        ),
-        "{error:#}"
-    );
-}
-
-/// SabioAstra r3 #1842, bridge probe 1: a reverse handover that begins
-/// inside a bridge write (after its check) cannot reach rest until the
-/// write's reservation is released.
-#[tokio::test]
-async fn a_bridge_write_holds_rest_until_it_is_done() {
-    let (app, _db, _dir, mut driver) = flagged_app();
-    let (_report, _selected) = heartbeat_batch(&app, A);
-    driver.assign(&key(A), Engine::New, now()).unwrap();
-    let flag = &app.shared.engine_flag;
-    let store = &app.shared.store;
-    let pass = heartbeat::fence::begin(flag, store, 100, A).unwrap();
-    assert!(pass.bridge());
-    let mut handover = None;
-    heartbeat::fence::commit(flag, store, pass, || {
-        let h = driver.begin(&key(A), Engine::Old, now(), 60_000).unwrap();
-        assert!(
-            driver.at_rest(&h.id, now()).is_err(),
-            "rest overtook a bridge write"
-        );
-        handover = Some(h.id);
-        Ok(())
-    })
-    .unwrap();
-    // Released: rest is reached, and a bridge write is now refused.
-    let id = handover.unwrap();
-    driver.at_rest(&id, now()).unwrap();
-    assert!(
-        heartbeat::fence::commit(flag, store, pass, || Ok(()))
-            .is_err_and(|e| heartbeat::fence::is_fenced(&e))
-    );
-}
-
-/// SabioAstra r3 #1842, bridge probe 2: a batch admitted before the
+/// SabioAstra r3 #1842: a batch admitted before the
 /// migration hold may still be journaled, and the hold reports stopped only
 /// once that work drained; after it, nothing more is journaled.
 #[tokio::test]
-async fn the_hold_reports_stopped_only_once_bridge_work_drained() {
+async fn the_hold_reports_stopped_only_once_its_work_drained() {
     let (app, _db, dir, mut driver) = flagged_app();
     let (_report, selected) = heartbeat_batch(&app, A);
     driver.assign(&key(A), Engine::New, now()).unwrap();
@@ -3448,7 +2296,7 @@ async fn the_hold_reports_stopped_only_once_bridge_work_drained() {
             .unwrap()
     };
     assert_eq!(journaled(), 1);
-    // Stopped: a bridge pass neither begins nor writes, and a delivery is
+    // Stopped: a pass neither begins nor writes, and a delivery is
     // refused before the journal.
     assert!(heartbeat::fence::begin(flag, store, 100, A).is_err());
     assert!(heartbeat::fence::admit(flag, store, pass).is_err());
@@ -3456,7 +2304,7 @@ async fn the_hold_reports_stopped_only_once_bridge_work_drained() {
     assert_eq!(journaled(), 1);
 }
 
-/// #1917: a topic the new engine owns and this engine never served.
+/// #1917: a topic the new core owns and this Gateway never served.
 const C: SessionKey = SessionKey {
     chat_id: 100,
     thread_id: 9,
@@ -3467,16 +2315,6 @@ fn given(driver: &FlagStore, k: SessionKey) -> Vec<daimon_engine_flag::JournalEn
     let mut given = driver.journal(&key(k)).unwrap();
     given.extend(driver.commands(&key(k)).unwrap());
     given
-}
-
-/// The conversation moved to `to`: a whole handover, released.
-fn handed(driver: &mut FlagStore, k: SessionKey, to: Engine) {
-    let h = driver.begin(&key(k), to, now(), 60_000).unwrap();
-    for step in 1..=6 {
-        advance(driver, &h.id, step);
-    }
-    driver.flip(&h.id, now).unwrap();
-    driver.release(&h.id, now()).unwrap();
 }
 
 /// An entry of this release starts serving the conversation.
@@ -3644,10 +2482,8 @@ async fn a_submission_sent_again_keeps_its_first_conversation() {
         Arc::get_mut(&mut app.shared).unwrap().engine_flag = Arc::new(
             EngineFlag::open(Some(&EngineFlagConfig {
                 store: dir.path().join("flag.sqlite"),
-                topics: vec!["*".into()],
                 cross_engine: false,
                 doors: Default::default(),
-                old_engine_off: false,
                 global_stop: None,
                 goes_on: Default::default(),
                 new_topic_door: None,
@@ -3689,82 +2525,51 @@ async fn a_command_never_waits_for_an_entry_that_does_not_take_it() {
 }
 
 /// #1922 review, 3: a command already waiting when an earlier entry takes the
-/// conversation over, or when it goes back to the old engine, is answered in
+/// conversation over, or when it goes back to the Gateway, is answered in
 /// the app, once; no engine applies it, then or later.
 #[tokio::test]
 async fn a_waiting_command_nobody_takes_is_answered_in_the_app() {
-    // "returned": the Gateway looks only after the conversation went to the
-    // old engine and came back.
-    for back in ["entry", "engine", "returned"] {
-        let (app, _db, _dir, mut driver) = general_with_bee(Engine::New);
-        entry_starts(&mut driver, B);
-        let id = uuid::Uuid::now_v7().to_string();
-        let page = page_binding(&app);
-        let sent = submitted(&app, &id, &page, "#Bee /goal clear").await;
-        assert_eq!(sent.unwrap()["phase"], "journaled");
-        // Its entry is only slow: it still waits for it.
-        Box::pin(super::telegram_ingress::engine_flag_pass(&app)).await;
-        assert!(shown(&app).is_empty(), "{back}: {:?}", shown(&app));
-        if back == "entry" {
-            let at = now() + 1;
-            driver.register_conversation(&key(B), "Bee", at).unwrap();
-            // The earlier entry reads its journal: nothing of it is there.
-            assert!(driver.journal(&key(B)).unwrap().is_empty());
-        } else {
-            handed(&mut driver, B, Engine::Old);
-        }
-        if back == "returned" {
-            handed(&mut driver, B, Engine::New);
-            entry_starts(&mut driver, B);
-        }
-        for _ in 0..2 {
-            Box::pin(super::telegram_ingress::engine_flag_pass(&app)).await;
-        }
-        let told = shown(&app);
-        assert_eq!(told.len(), 1, "{back}: {told:?}");
-        assert!(
-            told[0].contains("/goal was not applied") && told[0].contains("Nothing was changed"),
-            "{back}: {told:?}"
-        );
-        // This release's entry comes back: it does not find it.
-        if back == "engine" {
-            handed(&mut driver, B, Engine::New);
-        }
-        entry_starts(&mut driver, B);
-        let late = driver
-            .claim_conversation(Engine::New, &key(B), now(), 50)
-            .unwrap();
-        assert!(late.is_empty(), "{back}: {late:?}");
-        // Compacted, and the same id sent again from the page of now: it is
-        // that command, already answered, and never clears a later goal
-        // (review of 3c7895f4, 2).
-        assert_eq!(driver.compact(now() + 10_000, 1).unwrap(), 1, "{back}");
-        let again = submitted(&app, &id, &page_binding(&app), "#Bee /goal clear").await;
-        assert_eq!(again.unwrap()["phase"], "journaled", "{back}");
-        Box::pin(super::telegram_ingress::engine_flag_pass(&app)).await;
-        let late = driver
-            .claim_conversation(Engine::New, &key(B), now(), 50)
-            .unwrap();
-        assert!(late.is_empty(), "{back}: {late:?}");
-        assert_eq!(given(&driver, B).len(), 1, "{back}");
-        assert_eq!(shown(&app).len(), 1, "{back}");
-    }
-}
-
-/// #1922 review, 3, the same cause in the controls that travel in the
-/// journal: a Resume of the app the old engine takes back is not confirmed in
-/// silence.
-#[tokio::test]
-async fn an_app_resume_the_old_engine_takes_back_is_answered() {
     let (app, _db, _dir, mut driver) = general_with_bee(Engine::New);
+    entry_starts(&mut driver, B);
     let id = uuid::Uuid::now_v7().to_string();
-    let sent = submitted(&app, &id, &page_binding(&app), "#Bee /resume").await;
+    let page = page_binding(&app);
+    let sent = submitted(&app, &id, &page, "#Bee /goal clear").await;
     assert_eq!(sent.unwrap()["phase"], "journaled");
-    handed(&mut driver, B, Engine::Old);
+    // Its entry is only slow: it still waits for it.
     Box::pin(super::telegram_ingress::engine_flag_pass(&app)).await;
+    assert!(shown(&app).is_empty(), "{:?}", shown(&app));
+    let at = now() + 1;
+    driver.register_conversation(&key(B), "Bee", at).unwrap();
+    // The earlier entry reads its journal: nothing of it is there.
+    assert!(driver.journal(&key(B)).unwrap().is_empty());
+    for _ in 0..2 {
+        Box::pin(super::telegram_ingress::engine_flag_pass(&app)).await;
+    }
     let told = shown(&app);
     assert_eq!(told.len(), 1, "{told:?}");
-    assert!(told[0].contains("resume was not applied"), "{told:?}");
+    assert!(
+        told[0].contains("/goal was not applied") && told[0].contains("Nothing was changed"),
+        "{told:?}"
+    );
+    // This release's entry comes back: it does not find it.
+    entry_starts(&mut driver, B);
+    let late = driver
+        .claim_conversation(Engine::New, &key(B), now(), 50)
+        .unwrap();
+    assert!(late.is_empty(), "{late:?}");
+    // Compacted, and the same id sent again from the page of now: it is
+    // that command, already answered, and never clears a later goal
+    // (review of 3c7895f4, 2).
+    assert_eq!(driver.compact(now() + 10_000, 1).unwrap(), 1);
+    let again = submitted(&app, &id, &page_binding(&app), "#Bee /goal clear").await;
+    assert_eq!(again.unwrap()["phase"], "journaled");
+    Box::pin(super::telegram_ingress::engine_flag_pass(&app)).await;
+    let late = driver
+        .claim_conversation(Engine::New, &key(B), now(), 50)
+        .unwrap();
+    assert!(late.is_empty(), "{late:?}");
+    assert_eq!(given(&driver, B).len(), 1);
+    assert_eq!(shown(&app).len(), 1);
 }
 
 fn from_sender(k: SessionKey, update: i64, sender: i64, bot: bool) -> crate::telegram::Update {
@@ -3808,7 +2613,7 @@ async fn a_handed_over_message_creates_its_topics_session_once_bound_to_its_send
         Box::pin(telegram_ingress::run_journaled_update(&app, update)).await;
         assert_eq!(sessions_of(&db, C), [(101, None, true)]);
     }
-    // The new engine alone serves it: every message waits in its journal, and
+    // The new core alone serves it: every message waits in its journal, and
     // here there is no worker, no turn and no Telegram call.
     let journaled: Vec<String> = flag_db(&dir)
         .prepare("SELECT dedup FROM journal WHERE taken_by IS NULL ORDER BY seq")
@@ -3819,7 +2624,6 @@ async fn a_handed_over_message_creates_its_topics_session_once_bound_to_its_send
         .unwrap();
     assert_eq!(journaled, ["tg:1", "tg:2", "tg:3"]);
     assert!(app.shared.engine_flag.foreign(C).unwrap());
-    assert!(app.workers.lock().await.is_empty());
     assert!(calls.lock().unwrap().is_empty());
 }
 
@@ -3850,14 +2654,13 @@ fn polled(update: i64, text: &str, forwarded: bool) -> crate::telegram::Update {
     crate::telegram::Update::from_poll(raw).unwrap()
 }
 
-/// A forwarded "/stop" is quoted text: it neither aborts a move that began
-/// nor goes ahead of what waits, as the person's own does.
+/// A forwarded "/stop" is quoted text: it does not go ahead of what waits, as
+/// the person's own does.
 #[tokio::test]
-async fn a_forwarded_stop_never_aborts_a_move_nor_passes_what_waits() {
+async fn a_forwarded_stop_never_passes_what_waits() {
     for text in ["/stop", "/interrupt", "Detente"] {
         assert!(text.starts_with('/') || daimon_engine_flag::is_stop_order(text));
-        let (app, _db, _dir, mut driver) = flagged_app();
-        let h = driver.begin(&key(A), Engine::New, now(), 60_000).unwrap();
+        let (app, _db, _dir, driver) = flagged_app();
         for update in [
             polled(1, "earlier", false),
             polled(2, text, true),
@@ -3866,8 +2669,6 @@ async fn a_forwarded_stop_never_aborts_a_move_nor_passes_what_waits() {
             assert!(!telegram_ingress::stops(&app, &update));
             Box::pin(telegram_ingress::run_journaled_update(&app, update)).await;
         }
-        let begun = driver.handover(&key(A)).unwrap().map(|h| h.id);
-        assert_eq!(begun, Some(h.id), "{text} forwarded keeps the move");
         let taken = given(&driver, A);
         let shape: Vec<_> = taken
             .iter()
@@ -3885,17 +2686,17 @@ async fn a_forwarded_stop_never_aborts_a_move_nor_passes_what_waits() {
         assert!(taken[1].payload["forwarded_origin"].is_object());
 
         // The same text written by the person is their Stop.
-        let (app, _db, _dir, mut driver) = flagged_app();
-        driver.begin(&key(A), Engine::New, now(), 60_000).unwrap();
+        let (app, _db, _dir, driver) = flagged_app();
         let own = polled(4, text, false);
         assert_eq!(telegram_ingress::stops(&app, &own), text.starts_with('/'));
         Box::pin(telegram_ingress::run_journaled_update(&app, own)).await;
-        assert!(driver.handover(&key(A)).unwrap().is_none(), "{text}");
+        let taken = given(&driver, A);
+        assert!(taken[0].payload.get("x_control").is_some(), "{text}");
     }
 }
 
 /// #1778: with the switch on, a topic the paired human opens belongs to the
-/// new engine before they write in it, and what they write waits in the
+/// new core before they write in it, and what they write waits in the
 /// journal. With it off, or for a topic this configuration names, nothing
 /// changes.
 #[tokio::test]
@@ -3952,11 +2753,9 @@ async fn a_topic_the_human_opens_is_born_on_the_new_engine_only_with_the_switch(
         shared.config.interaction.as_mut().unwrap().topic_id = entry_topic;
         shared.engine_flag = EngineFlag::open(Some(&EngineFlagConfig {
             store: dir.path().join("flag.sqlite"),
-            topics: vec!["*".into()],
             cross_engine: false,
             doors: Default::default(),
             new_topic_door: on.then(|| "/run/t{thread}/door.sock".into()),
-            old_engine_off: false,
             global_stop: None,
             goes_on: Default::default(),
         }))
@@ -3976,8 +2775,7 @@ async fn a_topic_the_human_opens_is_born_on_the_new_engine_only_with_the_switch(
         let named = driver.conversation_named("garden").unwrap();
         assert_eq!(named.is_some(), born);
         if born {
-            let route = app
-                .shared
+            app.shared
                 .engine_flag
                 .admit(
                     k,
@@ -3987,18 +2785,16 @@ async fn a_topic_the_human_opens_is_born_on_the_new_engine_only_with_the_switch(
                     || json!({}),
                 )
                 .unwrap();
-            assert_eq!(route, crate::engine_flag::Route::Journaled);
             assert_eq!(driver.waiting().unwrap().len(), 1);
         }
     }
 }
 
-/// With this engine switched off, a topic the paired human opens while the new
-/// one takes none is held with what they write, told once, and goes to it whole
-/// once it takes new ones, also after a restart here. One with a Stop, and any
-/// while this engine serves, stay.
+/// A topic the paired human opens while the core takes none is held with what
+/// they write, told once, and goes to it whole once it takes new ones, also
+/// after a restart here. One with a Stop stays.
 #[tokio::test]
-async fn a_topic_the_new_engine_does_not_take_waits_for_it_with_this_one_off() {
+async fn a_topic_the_core_does_not_take_yet_waits_for_it() {
     let update = |id: i64, more: Value| -> crate::telegram::Update {
         let mut message = json!({"message_id":id,"message_thread_id":88,
             "chat":{"id":100,"type":"private"},"from":{"id":100,"is_bot":false,"first_name":"Human"}});
@@ -4010,21 +2806,15 @@ async fn a_topic_the_new_engine_does_not_take_waits_for_it_with_this_one_off() {
     };
     let here = daimon_engine_flag::acceptance::commit();
     let k = SessionKey::new(100, Some(88));
-    for (off, stop, born) in [
-        (true, false, true),
-        (true, true, false),
-        (false, false, false),
-    ] {
+    for (stop, born) in [(false, true), (true, false)] {
         let (mut app, db, dir, mut driver) = flagged_app();
         driver.opener_worked(now()).unwrap();
         let open = || {
             let flag = EngineFlag::open(Some(&EngineFlagConfig {
                 store: dir.path().join("flag.sqlite"),
-                topics: vec![],
                 cross_engine: false,
                 doors: Default::default(),
                 new_topic_door: Some("/run/t{thread}/door.sock".into()),
-                old_engine_off: off,
                 global_stop: None,
                 goes_on: Default::default(),
             }))
@@ -4046,8 +2836,7 @@ async fn a_topic_the_new_engine_does_not_take_waits_for_it_with_this_one_off() {
         ))
         .await
         .unwrap();
-        let unrecorded = (!off).then_some(Engine::Old);
-        assert_eq!(driver.owner(&key(k)).unwrap().engine, unrecorded);
+        assert_eq!(driver.owner(&key(k)).unwrap().engine, None);
         let says = |id: i64, text: &str| {
             let stop = matches!(text, "/stop");
             let payload = || {
@@ -4066,16 +2855,11 @@ async fn a_topic_the_new_engine_does_not_take_waits_for_it_with_this_one_off() {
             flag.admit(k, EntryPoint::Telegram, kind, &format!("tg:{id}"), payload)
                 .unwrap()
         };
-        let route = says(2001, "Hello");
-        if !off {
-            assert!(matches!(route, crate::engine_flag::Route::Here(_)));
-        } else {
-            assert_eq!(route, crate::engine_flag::Route::Journaled);
-            let told = || new_core::asleep_text(&app, k, 100, false);
-            assert!(told().unwrap().contains("could not open this new Topic"));
-            says(2002, "And this?");
-            assert_eq!(told(), None);
-        }
+        says(2001, "Hello");
+        let told = || new_core::asleep_text(&app, k, 100, false);
+        assert!(told().unwrap().contains("could not open this new Topic"));
+        says(2002, "And this?");
+        assert_eq!(told(), None);
         if stop {
             says(2003, "/stop");
         }
@@ -4083,7 +2867,7 @@ async fn a_topic_the_new_engine_does_not_take_waits_for_it_with_this_one_off() {
             unopened::run(&app, 100, None, &mut None).await.unwrap();
         };
         look(app.clone()).await;
-        assert_eq!(driver.owner(&key(k)).unwrap().engine, unrecorded);
+        assert_eq!(driver.owner(&key(k)).unwrap().engine, None);
 
         // This Gateway starts again, and the report of the class is valid.
         let accepted = json!({"commit": here, "report_sha256": "r", "words": {},
@@ -4099,8 +2883,8 @@ async fn a_topic_the_new_engine_does_not_take_waits_for_it_with_this_one_off() {
         look(app.clone()).await;
         assert_eq!(
             driver.owner(&key(k)).unwrap().engine,
-            if born { Some(Engine::New) } else { unrecorded },
-            "{off} {stop}"
+            born.then_some(Engine::New),
+            "{stop}"
         );
         assert_eq!(driver.conversation_named("garden").unwrap().is_some(), born);
         let waiting = driver.waiting().unwrap();
@@ -4111,7 +2895,7 @@ async fn a_topic_the_new_engine_does_not_take_waits_for_it_with_this_one_off() {
     }
 }
 
-/// #1778: a topic a conversation of the new engine created is found here by
+/// #1778: a topic a conversation of the new core created is found here by
 /// its name before anyone writes in it.
 #[tokio::test]
 async fn a_topic_the_new_engine_created_is_known_by_its_name() {
@@ -4133,11 +2917,9 @@ async fn a_topic_the_new_engine_created_is_known_by_its_name() {
         let shared = Arc::get_mut(&mut app.shared).unwrap();
         shared.engine_flag = EngineFlag::open(Some(&EngineFlagConfig {
             store: dir.path().join("flag.sqlite"),
-            topics: vec!["*".into()],
             cross_engine: false,
             doors: Default::default(),
             new_topic_door: door,
-            old_engine_off: false,
             global_stop: None,
             goes_on: Default::default(),
         }))
@@ -4145,15 +2927,13 @@ async fn a_topic_the_new_engine_created_is_known_by_its_name() {
         .into();
         telegram_ingress::know_born_topics(&app).unwrap();
         let flag = &app.shared.engine_flag;
-        // With the switch off nothing here changes: it is not known.
         assert_eq!(flag.refuses_cross_engine(k).unwrap(), !on);
         assert_eq!(flag.door(k).unwrap().is_some(), on);
         // As it starts, this Gateway says for the gate what it runs with.
         flag.name_store(db.path()).unwrap();
         assert_eq!(driver.new_topics(now()).unwrap()["gateway"], json!(on));
-        let session = app.shared.store.get_session(k).unwrap();
-        assert_eq!(session.is_some(), on);
-        let Some(session) = session else { continue };
+        // It is known with the switch of new topics and without it.
+        let session = app.shared.store.get_session(k).unwrap().unwrap();
         assert_eq!(session.session_title.as_deref(), Some("Garden"));
         let profile = routing::profile(&app.shared).unwrap();
         assert_eq!(
@@ -4166,8 +2946,68 @@ async fn a_topic_the_new_engine_created_is_known_by_its_name() {
     }
 }
 
-/// #1778: the gate of a birth reads here what this engine served of a topic:
-/// its messages as this engine keeps them, with every key of a topic's life
+/// One that was given to the new core with nothing lived here is chosen like one
+/// that was born there, and so is one that lived here, by the name it has.
+#[tokio::test]
+async fn a_conversation_given_to_the_new_engine_is_known_too() {
+    let (mut app, _db, dir, mut driver) = flagged_app();
+    Arc::get_mut(&mut app.shared).unwrap().config.interaction =
+        super::tests::cold_interaction_config(
+            dir.path().join("unused.sqlite"),
+            dir.path().into(),
+            100,
+        )
+        .interaction;
+    let store = &app.shared.store;
+    let [given, lived] = [88, 89].map(|t| SessionKey::new(100, Some(t)));
+    for (k, name) in [(given, "Garden"), (lived, "Orchard")] {
+        driver.assign(&key(k), Engine::New, now()).unwrap();
+        driver.register_conversation(&key(k), name, now()).unwrap();
+        // As one that its person opened here: with no thread, and no anchor.
+        store
+            .ensure_session(k, 100, &app.shared.session_defaults)
+            .unwrap();
+    }
+    store
+        .set_session_codex_thread(lived, "native-lived")
+        .unwrap();
+    store.set_session_title(lived, Some("Old-name")).unwrap();
+    rusqlite::Connection::open(dir.path().join("flag.sqlite"))
+        .unwrap()
+        .execute("UPDATE owners SET revision = 1", [])
+        .unwrap();
+    let listed = |k: SessionKey| {
+        let name = format!("engine_flag_born:{}", key(k).as_str());
+        store.bot_state_value(&name).unwrap().is_some()
+    };
+    telegram_ingress::know_born_topics(&app).unwrap();
+    assert_eq!([given, lived].map(listed), [true, true]);
+    let profile = routing::profile(&app.shared).unwrap();
+    for (name, k) in [("Garden", given), ("Old-name", lived)] {
+        let chosen = store.interaction_select(&profile, name).unwrap();
+        assert_eq!(chosen, [k], "{name}");
+    }
+    // The name that it has does not stay when its person gives it another one:
+    // the one that its entry took from a `/rename` is shown, and chosen.
+    for (k, name) in [(given, "Plot"), (lived, "Meadow")] {
+        driver.rename_conversation(&key(k), name).unwrap();
+    }
+    super::new_core::take_renames(&app);
+    telegram_ingress::know_born_topics(&app).unwrap();
+    let profile = routing::profile(&app.shared).unwrap();
+    for (name, k) in [("Plot", given), ("Meadow", lived)] {
+        let session = store.get_session(k).unwrap().unwrap();
+        assert_eq!(session.session_title.as_deref(), Some(name));
+        assert_eq!(store.interaction_select(&profile, name).unwrap(), [k]);
+    }
+    for name in ["Garden", "Old-name"] {
+        let none = store.interaction_select(&profile, name).unwrap();
+        assert!(none.is_empty(), "{name}: {none:?}");
+    }
+}
+
+/// #1778: the gate of a birth reads here what this Gateway served of a topic:
+/// its messages as this Gateway keeps them, with every key of a topic's life
 /// null in an ordinary one. Its opening, and a message handed to its owner, are
 /// none.
 #[test]
@@ -4196,6 +3036,9 @@ fn what_this_engine_served_of_a_topic_is_its_history() {
     assert_eq!(history(), 0);
     keep(3, json!({"text":"served here"}));
     app.shared.store.begin_update(3).unwrap();
+    // Not while it is being taken: it may be on its way to its owner.
+    assert_eq!(history(), 0);
+    app.shared.store.finish_update_dispatch(3, true).unwrap();
     let kept: String = rusqlite::Connection::open(db.path())
         .unwrap()
         .query_row(
@@ -4210,5 +3053,134 @@ fn what_this_engine_served_of_a_topic_is_its_history() {
 
 #[path = "app_only_tests.rs"]
 mod app_only;
+
+/// A conversation of the new core (A) that asks topic B, "FrontDesk", with no
+/// message of the person behind.
+struct Asked {
+    app: App,
+    _db: NamedTempFile,
+    dir: TempDir,
+    driver: FlagStore,
+}
+
+impl Asked {
+    fn new(goes_on: &[(&str, &str)]) -> Self {
+        let (mut app, db, dir, mut driver) = flagged_app_with(true, goes_on);
+        Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(
+            serde_json::from_value(json!({"human_id": 100, "chat_id": 100, "topic_id": 9,
+                "targets": [{"name": "FrontDesk", "topic_id": B.thread_id}]}))
+            .unwrap(),
+        );
+        driver.assign(&key(A), Engine::New, now()).unwrap();
+        // Its entry names it, and the Gateway knows it by that.
+        (driver.register_conversation(&key(A), "Asker", now())).unwrap();
+        telegram_ingress::know_born_topics(&app).unwrap();
+        // Nobody has B, which lived before the new core.
+        (app.shared.store)
+            .set_session_codex_thread(B, "native-b")
+            .unwrap();
+        Self {
+            app,
+            _db: db,
+            dir,
+            driver,
+        }
+    }
+
+    async fn asks(&mut self, consultation: &str) {
+        let request = daimon_engine_flag::Request {
+            requester: key(A),
+            consultation: consultation.into(),
+            body: json!({"selector": "t8", "text": "What of it?",
+                "parent": null, "private": true}),
+            reason: None,
+        };
+        self.driver.request(&request, 1).unwrap();
+        session_requests::of_new_engine(&self.app).await;
+        let refused = self.driver.requests(Some("refused"), None).unwrap();
+        assert!(refused.is_empty(), "{refused:?}");
+    }
+
+    fn told(&self) -> Vec<(daimon_engine_flag::EventKind, String)> {
+        let events = self.driver.obligation_events(&key(A)).unwrap();
+        (events.into_iter())
+            .map(|e| (e.kind, e.body["text"].as_str().unwrap().to_owned()))
+            .collect()
+    }
+
+    /// Several looks at what nobody answered, `patience` for every wait.
+    fn looks(&self, patience: std::time::Duration) {
+        for _ in 0..3 {
+            let patience = session_requests::Patience {
+                look: patience,
+                ended: patience,
+                queued: patience,
+            };
+            session_requests::answer_new_engine_within(&self.app, patience).unwrap();
+        }
+    }
+}
+
+/// Whoever commissions something to a conversation that stays reads once that
+/// nobody answers there. It names no other one, and it is theirs to withdraw.
+#[tokio::test]
+async fn who_asks_a_conversation_that_stays_reads_that_nobody_answers() {
+    let mut x = Asked::new(&[("100:8", "100:10")]);
+    // The new core has the one it goes on in.
+    let on = daimon_engine_flag::ConversationKey::topic(100, 10);
+    x.driver.assign(&on, Engine::New, 1).unwrap();
+    x.asks("c-in").await;
+    x.looks(std::time::Duration::from_secs(3600));
+    assert!(x.told().is_empty());
+    x.looks(std::time::Duration::ZERO);
+    let told = x.told();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].0, daimon_engine_flag::EventKind::Progress);
+    for part in ["is blocked", "Nobody answers in that topic"] {
+        assert!(told[0].1.contains(part), "{part}: {told:?}");
+    }
+    assert!(!told[0].1.contains("topic 10"), "{told:?}");
+}
+
+/// Review of #1882, blocker 3: a request that the ledger does not take is
+/// refused once its patience ends, and then it is withdrawn here too.
+#[tokio::test]
+async fn a_request_the_ledger_does_not_take_is_refused_and_withdrawn() {
+    let mut x = Asked::new(&[]);
+    let ledger = rusqlite::Connection::open(x.dir.path().join("flag.sqlite")).unwrap();
+    ledger
+        .execute_batch(
+            "CREATE TRIGGER fault BEFORE INSERT ON obligations BEGIN SELECT RAISE(ABORT, 'held'); END",
+        )
+        .unwrap();
+    x.asks("c").await;
+    let store = &x.app.shared.store;
+    let (asked, helper) = store.new_engine_admitted(A, "c").unwrap().unwrap();
+    session_requests::of_new_engine_within(&x.app, std::time::Duration::ZERO).await;
+    let held = |state| {
+        let one = x
+            .driver
+            .requests(Some(state), Some((&key(A), "c")))
+            .unwrap();
+        one.into_iter().next()
+    };
+    let why = held("refused").unwrap().reason.unwrap();
+    assert!(why.contains("did not run and will not"), "{why}");
+    ledger.execute_batch("DROP TRIGGER fault").unwrap();
+    session_requests::of_new_engine(&x.app).await;
+    let flag = &x.app.shared.engine_flag;
+    flag.reconcile_withdrawals(store).unwrap();
+    assert_eq!(
+        x.driver.obligation(&asked.id).unwrap().unwrap().state,
+        "withdrawn"
+    );
+    assert!(held("refused").is_some());
+    assert!(x.told().is_empty());
+    // The target has an entry now: what was refused is not given to it.
+    x.driver.assign(&key(B), Engine::New, now()).unwrap();
+    (routing::dispatch(&x.app, &helper.id, 100).await).unwrap();
+    assert!(!store.engine_flag_request_open(&asked.id).unwrap());
+    assert!(given(&x.driver, B).is_empty());
+}
 #[path = "typed_in_app_tests.rs"]
 mod typed_in_app;

@@ -1,15 +1,15 @@
 //! The Gateway's alerts: what goes wrong here is told to the human through
 //! the Alerts service, and to the daimon in its general conversation. It is a
 //! loop of its own, with its own clock and configuration (`[alerts]`): the
-//! recovery of goals and quota (`goal_recovery`), which belongs to the old
-//! engine, may be off or absent and nothing here changes.
+//! recovery of goals and quota (`goal_recovery`), which belongs to the
+//! Gateway, may be off or absent and nothing here changes.
 use super::*;
 
 pub(super) async fn run(app: App) {
     let config = &app.shared.config;
     let service = config.alert_service();
     let human = config.interaction.as_ref().map(|cfg| cfg.human_id);
-    // The incidents of the old engine's own goals, while it recovers them.
+    // The incidents of the Gateway's own goals, while it recovers them.
     let goals = config.goal_recovery.enabled && config.codex.shared_app_server;
     if human.is_none() && !(goals && service.is_some()) {
         return;
@@ -41,7 +41,7 @@ pub(super) async fn run(app: App) {
             }
             // Repeatedly failing topics raise one incident and tell the human once.
             tell_failing_topics(&app, human, service);
-            // With the old engine off: nobody opens the topics that wait.
+            // With the Gateway off: nobody opens the topics that wait.
             if super::unopened::run(&app, human, service, &mut unopened)
                 .await
                 .is_err()

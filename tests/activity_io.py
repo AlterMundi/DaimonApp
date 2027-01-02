@@ -127,9 +127,9 @@ class ActivityIO(unittest.TestCase):
                 for topic in range(1, 13):
                     self.publisher.update(f'100:{topic}', 100, topic, f'turn-{topic}', label, clock[0],
                                           markup=activity.pending_markup(True),
-                                          interval=activity.BACKGROUND_INTERVAL)
+                                          interval=activity.IDLE_INTERVAL)
         times = [call for call in self.calls]
-        self.assertLessEqual(len(times), 12 * (3600 // activity.BACKGROUND_INTERVAL + 1))
+        self.assertLessEqual(len(times), 12 * (3600 // activity.IDLE_INTERVAL + 1))
         self.assertTrue(all(method in ('sendMessage', 'editMessageText') for method, _ in times))
         # Work resuming on an idle card is shown at once, not after the idle cadence.
         before = len(self.calls)
@@ -245,44 +245,11 @@ class ActivityIO(unittest.TestCase):
             database.execute("UPDATE app_instance_lock SET instance_id='replacement'")
             self.assertIsNone(activity.portable_activity(database, 100, 7, 100, started + 61))
 
-    def background(self, count, now, overflow=0):
-        observed = {'resident': True, 'sessionId': 'claude-native', 'overflow': overflow, 'lastReplyAt': now - 100,
-                    'items': [{'kind': 'agent' if n % 2 == 0 else 'shell', 'description': f'Task {n}',
-                               'startedAt': now - 60 * (count - n)} for n in range(count)]}
-        return activity.background_view(observed)
-
-    def test_background_card_is_one_compact_card_after_the_quiet(self):
-        now = int(time.time())
-        self.assertIsNone(activity.background_view({'resident': False, 'items': [{'kind': 'agent'}]}))
-        self.assertIsNone(activity.background_view({'resident': True, 'items': []}))
-        work = self.background(7, now, overflow=3)
-        text = activity.background_text(work, now)
-        self.assertEqual(text.splitlines(), [
-            '⚙ 10 background task(s) working · 7m',
-            '• agent · Task 0 · 7m', '• command · Task 1 · 6m', '• agent · Task 2 · 5m',
-            '• command · Task 3 · 4m', '• agent · Task 4 · 3m', '+5 more'])
-        self.assertEqual(activity.background_text(work, now, during_turn=True), '⚙ 10 background task(s)')
-        latest = {'message_id': 41, 'at': now - 5}
-        hidden, position = activity.background_card(work, latest, now, 10)
-        self.assertIsNone(hidden)
-        self.assertEqual(position, {'exchange': now - 100, 'input_id': 41})
-        shown, _ = activity.background_card(work, latest, now + 5, 10)
-        self.assertEqual(shown, activity.background_text(work, now + 5))
-        # A console reply is an exchange too.
-        work['last_reply_at'] = now
-        self.assertIsNone(activity.background_card(work, None, now + 9, 10)[0])
-        self.assertIsNotNone(activity.background_card(work, None, now + 10, 10)[0])
-
     def test_card_labels_follow_the_selected_human_language(self):
         now = int(time.time())
-        work = self.background(2, now)
         self.assertIs(activity.card_labels({}), activity.CARD_LABELS['en'])
         self.assertIs(activity.card_labels({'telegram': {'human_request_language': 'xx'}}), activity.CARD_LABELS['en'])
         spanish = activity.card_labels({'telegram': {'human_request_language': 'es'}})
-        self.assertEqual(activity.background_text(work, now, labels=spanish).splitlines(), [
-            '⚙ 2 tarea(s) trabajando en segundo plano · 2m', '• agente · Task 0 · 2m', '• comando · Task 1 · 1m'])
-        self.assertEqual(activity.background_text(work, now, during_turn=True, labels=spanish),
-                         '⚙ 2 tarea(s) en segundo plano')
         self.assertEqual(set(activity.CARD_LABELS['es']), set(activity.CARD_LABELS['en']))
         with closing(self.pending_database()) as database:
             database.executescript("""
@@ -297,47 +264,6 @@ class ActivityIO(unittest.TestCase):
             started = activity.timestamp('2026-11-26T08:00:00Z')
             card = activity.portable_activity(database, 100, 7, 100, started + 61, labels=spanish)
             self.assertIn('Claude Code · iniciando · 1m · 1 en espera', card['text'])
-
-    def test_background_card_is_edited_at_most_every_few_minutes_and_retired_when_work_ends(self):
-        now = int(time.time())
-        work = self.background(2, now)
-        def publish(at, value=work, **kwargs):
-            text = activity.background_text(value, at) if value else None
-            self.publisher.update('100:7', 100, 7, 'background:claude-native', text, at,
-                                  position={'exchange': now - 100, 'input_id': 41},
-                                  native_thread='claude-native', interval=activity.BACKGROUND_INTERVAL, **kwargs)
-        publish(now)
-        self.assertEqual([method for method, _ in self.calls], ['sendMessage'])
-        self.assertTrue(self.calls[0][1]['disable_notification'])
-        for later in (60, 120, 299):
-            publish(now + later)  # The age changed, the card waits.
-        self.assertEqual(len(self.calls), 1)
-        publish(now + 300)
-        self.assertEqual([method for method, _ in self.calls], ['sendMessage', 'editMessageText'])
-        self.assertIn('2 background task(s) working · 7m', self.calls[1][1]['text'])
-        # The work ended: the one card is retired at once, no new message.
-        publish(now + 310, value=None)
-        self.assertEqual([method for method, _ in self.calls], ['sendMessage', 'editMessageText', 'deleteMessage'])
-        self.assertNotIn('100:7', json.loads(self.path.read_text()))
-
-    def test_console_topics_join_the_sweep_and_background_reaches_the_inventory(self):
-        with closing(self.pending_database()) as database:
-            database.executescript("""
-                ALTER TABLE sessions ADD COLUMN force_fresh_thread INTEGER DEFAULT 0;
-                CREATE TABLE turns(id INTEGER,session_id INTEGER,from_user_id INTEGER,
-                    execution_harness TEXT,status TEXT,started_at TEXT,native_thread_id TEXT);
-                INSERT INTO sessions VALUES(3,100,9,NULL,100,0);
-            """)
-            self.assertEqual(sorted(row['thread_id'] for row in activity.activity_topics(database, True)), [7, 8])
-            self.assertEqual(sorted(row['thread_id'] for row in activity.activity_topics(database, True, [3])), [7, 8, 9])
-            self.assertEqual(sorted(row['thread_id'] for row in activity.activity_topics(database, False, [3])), [7, 8])
-        consoles = self.root / 'consoles'
-        for name in ('3', '12', 'tmp', '04x'):
-            (consoles / name).mkdir(parents=True)
-        self.assertEqual(activity.console_sessions(consoles), [3, 12])
-        self.assertEqual(activity.console_sessions(self.root / 'missing'), [])
-        reader = activity.load_console_background()
-        self.assertIsNotNone(reader)
 
     def test_pending_metadata_is_scoped_and_native_channels_require_a_fresh_owner(self):
         database=self.pending_database()
@@ -649,7 +575,7 @@ class ActivityIO(unittest.TestCase):
         args = SimpleNamespace(config=config, state_dir=self.root / 'observer', inventory=False,
             restore_topic_markers=False, probe=False, topic_markers=False,
             status_requests=False, pending_update_record=None, activity_days=7,
-            claude_console_state=self.root / 'consoles', retain_projections=True,
+            retain_projections=True,
             telegram_budget_dir=None)
         threads = SimpleNamespace(Event=Stopped, Thread=threading.Thread,
                                   Lock=threading.Lock, RLock=threading.RLock)
@@ -1395,19 +1321,6 @@ class TopicActivityIO(unittest.TestCase):
     def inventory(self, **kwargs):
         return activity.topic_activity_inventory(self.database, self.snapshot, now=self.now, **kwargs)
 
-    def test_inventory_carries_a_fresh_console_background_for_its_human_only(self):
-        work = {'native': 'claude-native', 'count': 1, 'overflow': 0, 'last_reply_at': None,
-                'items': [{'kind': 'agent', 'description': 'Review', 'started_at': int(self.now) - 60}]}
-        self.snapshot['observations']['100:11'] = {'native': 'claude-native', 'human': 100, 'goal_state': 'unavailable',
-            'execution': 'working', 'observed_at': self.now, 'background': work}
-        items = {item['key']: item for item in self.inventory()['items']}
-        self.assertEqual(items['100:11']['background'], work)
-        self.assertIsNone(items['100:7']['background'])
-        self.snapshot['observations']['100:11']['observed_at'] = self.now - 21
-        self.assertIsNone({item['key']: item for item in self.inventory()['items']}['100:11']['background'])
-        self.snapshot['observations']['100:11'].update(observed_at=self.now, human=101)
-        self.assertIsNone({item['key']: item for item in self.inventory()['items']}['100:11']['background'])
-
     def test_goal_work_passive_and_unknown_are_separate_with_evidence_only_recency(self):
         self.snapshot['observations']['100:9']['last_conversation_at'] = self.now - 60
         self.database.execute('INSERT INTO bot_state VALUES(?,?)', ('topic_catalog:100:7',
@@ -1528,8 +1441,7 @@ class TopicActivityIO(unittest.TestCase):
                 pass
         args = SimpleNamespace(config=config, state_dir=state, inventory=False,
             restore_topic_markers=False, probe=True, topic_markers=False,
-            status_requests=False, pending_update_record=None, activity_days=7,
-            claude_console_state=self.root / 'consoles')
+            status_requests=False, pending_update_record=None, activity_days=7)
         with (mock.patch.object(activity, 'Native', Native),
               mock.patch.object(activity.signal, 'signal'),
               mock.patch.dict(os.environ, {'CODEX_HOME': str(home)}),
@@ -1564,7 +1476,7 @@ class CoreTopicStateIO(unittest.TestCase):
                 (1,100,7,100,'old-thread-7',0,'Moved active'),
                 (2,100,8,100,'old-thread-8',0,'Moved paused'),
                 (3,100,9,100,'old-thread-9',0,'Moved silent'),
-                (4,100,10,100,'old-thread-10',0,'Old engine'),
+                (4,100,10,100,'old-thread-10',0,'Kept as text'),
                 (5,100,11,100,'old-thread-11',0,'Sleeping kept');
             INSERT INTO turns VALUES(1,1,100,'2026-12-01T00:00:00Z','completed','codex');
             INSERT INTO interaction_instructions VALUES
@@ -1580,7 +1492,6 @@ class CoreTopicStateIO(unittest.TestCase):
                 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE journal(seq INTEGER PRIMARY KEY AUTOINCREMENT, conversation TEXT NOT NULL,
                     entry TEXT, kind TEXT, dedup TEXT, payload TEXT, at INTEGER, taken_by TEXT, applied INTEGER DEFAULT 0);''')
-            flag.execute("INSERT INTO meta VALUES('old_engine_off', 'false')")
             flag.executemany("INSERT INTO owners(conversation, engine) VALUES(?, 'new')",
                              [('100:7',), ('100:8',), ('100:9',)])
             flag.commit()
@@ -1686,8 +1597,7 @@ class CoreTopicStateIO(unittest.TestCase):
         self.serve_core('silent', '100:9', {'/v1/health': {'ok': True}}, delay=2.5)
         # Without a configured flag_store, there is no new core and everything stays as before.
         unconfigured = activity.read_core_states(None, core_state_root=self.state_root, timeout=0.4, cache_ttl=0)
-        self.assertEqual((unconfigured['new_owners'], unconfigured['entries'], unconfigured['old_engine_off']),
-                         (set(), {}, False))
+        self.assertEqual((unconfigured['new_owners'], unconfigured['entries']), (set(), {}))
         self.assertEqual(hits7, [])
         self.assertEqual(hits8, [])
 
@@ -1723,7 +1633,7 @@ class CoreTopicStateIO(unittest.TestCase):
                          ('new', False, 'unknown', 'unknown', None))
         self.assertIsNone(t9['last_observed_conversation_at'])
         self.assertIsNone(t9['runtime'])
-        # 100:10: old-engine Topic unchanged.
+        # 100:10: a Topic of the Gateway.
         t10 = items['100:10']
         self.assertEqual((t10['fresh'], t10['execution'], t10['goal_state']), (True, 'working', 'active'))
         # Counts reflect core active_goal (100:7) + old active_goal (100:10) = 2; 100:8 and 100:9 are unknown.
@@ -1752,9 +1662,8 @@ class CoreTopicStateIO(unittest.TestCase):
         self.assertEqual(len(hits7), count_after_first)
         self.assertEqual(cached1['states']['100:7'], cached2['states']['100:7'])
 
-    def test_sleeping_old_engine_topic_reports_kept_originals_when_old_engine_off(self):
+    def test_a_topic_of_the_gateway_sleeps_and_reports_its_kept_originals(self):
         with sqlite3.connect(self.flag_path) as flag:
-            flag.execute("UPDATE meta SET value='true' WHERE key='old_engine_off'")
             flag.execute("INSERT INTO journal(conversation, applied) VALUES('100:11', 0)")
             flag.commit()
         core_states = activity.read_core_states(self.flag_path, core_state_root=self.state_root,

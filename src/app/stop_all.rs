@@ -559,13 +559,6 @@ fn order(app: &App, sent: &Sent, human: i64, now: u64) -> Result<String> {
     if let Some(apart) = apart {
         text.push_str(&format!("\n{apart}"));
     }
-    if !flag.old_engine_off() {
-        text.push_str(&say(
-            shared,
-            "\nLos Topics que siguen en el motor anterior no paran con esto: /stop en cada uno.",
-            "\nThe Topics still on the engine before do not stop with this: /stop in each.",
-        ));
-    }
     Ok(text)
 }
 

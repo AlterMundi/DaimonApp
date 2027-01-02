@@ -186,13 +186,6 @@ pub(crate) struct StandingIdentity {
     pub identity_first: bool,
 }
 
-impl StandingIdentity {
-    /// Digest a worker must read back from its harness for these exact bytes.
-    pub(crate) fn sha256(&self) -> String {
-        format!("{:x}", Sha256::digest(self.text.as_bytes()))
-    }
-}
-
 #[derive(Serialize)]
 pub(crate) struct IdentityPreview<'a> {
     file: &'a Path,
@@ -372,33 +365,6 @@ impl IdentityPromptConfig {
     )> {
         let (identity, fault) = self.identity_text(record)?;
         Ok((identity, self.style()?, fault))
-    }
-
-    pub(crate) fn for_claude(
-        &self,
-        topic: Option<i64>,
-        body: &Value,
-    ) -> Result<Option<StandingIdentity>> {
-        self.for_harness(IdentityHarness::Claude, topic, body)
-    }
-
-    pub(crate) fn for_harness(
-        &self,
-        harness: IdentityHarness,
-        topic: Option<i64>,
-        body: &Value,
-    ) -> Result<Option<StandingIdentity>> {
-        if !self.selects(harness, topic) {
-            return Ok(None);
-        }
-        ensure!(
-            body["beingRef"].as_str() == Some(self.being_ref.as_str()),
-            "Standing identity source belongs to a different being"
-        );
-        Ok(Some(StandingIdentity {
-            text: self.read()?,
-            identity_first: self.identity_first(harness, topic),
-        }))
     }
 
     /// Codex runs as this Gateway's own native harness, without a signed
@@ -660,73 +626,114 @@ fn read_candidate(path: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+
+    #[test]
+    fn codex_base_instructions_need_a_reviewed_appendix_for_the_model() {
+        let identity = "Identity.\n";
+        let default = codex_base_instructions(identity, None).unwrap();
+        assert!(default.starts_with("Identity.\n\n"));
+        assert!(default.len() > identity.len() + 2);
+        for (model, appendix) in CODEX_APPENDICES {
+            let composed = codex_base_instructions(identity, Some(model)).unwrap();
+            assert!(composed.ends_with(appendix.trim_end()));
+        }
+        assert!(codex_base_instructions(identity, Some("unreviewed-model")).is_none());
+    }
+
+    #[test]
+    fn identity_writer_refuses_invalid_text_and_keeps_the_previous_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("STANDING-IDENTITY.md");
+        std::fs::write(&file, "Previous.\n").unwrap();
+        let config: IdentityPromptConfig = toml::from_str(&format!(
+            "being_ref = \"dm:being:v1:fixture\"\nfile = {:?}\nclaude_all_topics = true\n",
+            file
+        ))
+        .unwrap();
+        let candidate = dir.path().join("candidate.md");
+        for bad in ["x".repeat(MAX_BYTES + 1), "  \n".into(), "a\0b".into()] {
+            std::fs::write(&candidate, &bad).unwrap();
+            assert!(config.check_candidate(&candidate).is_err());
+            assert!(config.write_checked(&candidate).is_err());
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "Previous.\n");
+        }
+        std::fs::write(&candidate, [0xff, 0xfe]).unwrap();
+        assert!(config.write_checked(&candidate).is_err());
+        let link = dir.path().join("link.md");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(config.check_candidate(&link).is_err());
+
+        let next = format!("{}\n", "n".repeat(MAX_BYTES - 1));
+        std::fs::write(&candidate, &next).unwrap();
+        let checked = config.check_candidate(&candidate).unwrap();
+        assert_eq!(checked["bytes"], MAX_BYTES);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "Previous.\n");
+        let report = config.write_checked(&candidate).unwrap();
+        assert_eq!(report["written"], true);
+        assert_eq!(report["previous_sha256"], sha256_hex("Previous.\n"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), next);
+        assert_eq!(std::fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("STANDING-IDENTITY.md.last-valid")).unwrap(),
+            next
+        );
+        assert_eq!(
+            config
+                .preview_claude(Some(1))
+                .unwrap()
+                .unwrap()
+                .revision_sha256,
+            checked["revision_sha256"]
+        );
+    }
+
+    #[test]
+    fn shared_conversation_style_is_short_and_being_neutral() {
+        let style = SHARED_CONVERSATION_STYLE;
+        assert!(style.ends_with('\n') && style.len() <= MAX_STYLE_BYTES);
+        assert!(style.lines().count() <= 12);
+        assert!(!style.contains("CompAII"));
+    }
+
+    /// What a topic of this harness is given first, by the preview of the owner.
+    fn first(config: &IdentityPromptConfig, harness: IdentityHarness, topic: i64) -> bool {
+        let preview = config.preview(harness, Some(topic)).unwrap().unwrap();
+        matches!(
+            preview.position,
+            "claude_code.system_prompt.custom.first" | "codex.base_instructions.first"
+        )
+    }
 
     #[test]
     fn same_owner_text_is_used_for_selected_topic_and_matrix_only() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("standing.md");
-        let mut config = IdentityPromptConfig {
-            being_ref: "dm:being:v1:fixture".into(),
-            file,
-            claude_topics: vec![7],
-            claude_all_topics: false,
-            claude_identity_first_topics: vec![7],
-            identity_first: false,
-            identity_first_disabled_topics: vec![],
-            codex_topics: vec![],
-            codex_all_topics: false,
-            claude_matrix: true,
-            antigravity_topics: vec![],
-            antigravity_all_topics: false,
-            muse_topics: vec![],
-            muse_all_topics: false,
-            conversation_style: false,
-            conversation_style_file: None,
-            health: Default::default(),
+        std::fs::write(&file, "Line one.\nLine two.\n").unwrap();
+        let load = |extra: &str| -> IdentityPromptConfig {
+            toml::from_str(&format!(
+                "being_ref = \"dm:being:v1:fixture\"\nfile = {file:?}\nconversation_style = false\n{extra}"
+            ))
+            .unwrap()
         };
-        let body = json!({"beingRef": "dm:being:v1:fixture"});
-        let foreign = json!({"beingRef": "dm:being:v1:foreign"});
-        std::fs::write(&config.file, "Line one.\nLine two.\n").unwrap();
+        let config = load(
+            "claude_topics = [7]\nclaude_identity_first_topics = [7]\nidentity_first = false\nclaude_matrix = true\n",
+        );
+        config.validate().unwrap();
         for topic in [Some(7), None] {
-            let readback = config.preview_claude(topic).unwrap().unwrap();
-            assert_eq!(
-                config.for_claude(topic, &body).unwrap().unwrap().text,
-                readback.text
-            );
-            assert_eq!(
-                config
-                    .for_claude(topic, &body)
-                    .unwrap()
-                    .unwrap()
-                    .identity_first,
-                topic.is_some()
-            );
-            assert_eq!(readback.position.ends_with("custom.first"), topic.is_some());
-            assert!(config.for_claude(topic, &foreign).is_err());
+            let preview = config.preview_claude(topic).unwrap().unwrap();
+            assert_eq!(preview.text, "Line one.\nLine two.\n");
+            assert_eq!(preview.position.ends_with("custom.first"), topic.is_some());
         }
-        assert!(config.for_claude(Some(8), &foreign).unwrap().is_none());
         assert!(config.preview_claude(Some(8)).unwrap().is_none());
-        config.claude_all_topics = true;
-        config.claude_matrix = false;
-        assert!(
-            !config
-                .for_claude(Some(8), &body)
-                .unwrap()
-                .unwrap()
-                .identity_first
-        );
-        assert!(config.for_claude(Some(8), &foreign).is_err());
-        assert!(config.for_claude(None, &body).unwrap().is_none());
 
-        let prior = config.preview_claude(Some(7)).unwrap().unwrap();
-        std::fs::write(&config.file, "Updated line.\n").unwrap();
-        let current = config.preview_claude(Some(7)).unwrap().unwrap();
+        let all = load("claude_all_topics = true\nidentity_first = false\n");
+        assert!(!first(&all, IdentityHarness::Claude, 8));
+        assert!(all.preview_claude(None).unwrap().is_none());
+        let prior = all.preview_claude(Some(7)).unwrap().unwrap();
+        std::fs::write(&file, "Updated line.\n").unwrap();
+        let current = all.preview_claude(Some(7)).unwrap().unwrap();
         assert_ne!(prior.revision_sha256, current.revision_sha256);
-        assert_eq!(
-            config.for_claude(Some(7), &body).unwrap().unwrap().text,
-            current.text
-        );
+        assert_eq!(current.text, "Updated line.\n");
     }
 
     #[test]
@@ -740,55 +747,47 @@ mod tests {
         ))
         .unwrap();
         config.validate().unwrap();
-        let body = json!({"beingRef": "dm:being:v1:fixture"});
-        let foreign = json!({"beingRef": "dm:being:v1:foreign"});
         let agy = config
-            .for_harness(IdentityHarness::Antigravity, Some(11), &body)
+            .preview(IdentityHarness::Antigravity, Some(11))
             .unwrap()
             .unwrap();
-        assert!(!agy.identity_first);
         assert_eq!(
-            agy.sha256(),
+            agy.revision_sha256,
             sha256_hex(&format!(
                 "Standing identity.\n\n{SHARED_CONVERSATION_STYLE}"
             ))
         );
         assert!(
             config
-                .for_harness(IdentityHarness::Antigravity, Some(12), &body)
+                .preview(IdentityHarness::Antigravity, Some(12))
                 .unwrap()
                 .is_none()
         );
         assert!(
             config
-                .for_harness(IdentityHarness::Antigravity, None, &body)
+                .preview(IdentityHarness::Antigravity, None)
                 .unwrap()
                 .is_none()
         );
         assert!(
             config
-                .for_harness(IdentityHarness::Antigravity, Some(11), &foreign)
-                .is_err()
-        );
-        assert!(
-            config
-                .for_harness(IdentityHarness::Muse, Some(12), &body)
+                .preview(IdentityHarness::Muse, Some(12))
                 .unwrap()
                 .is_some()
         );
         assert!(
             config
-                .for_harness(IdentityHarness::Muse, None, &body)
+                .preview(IdentityHarness::Muse, None)
                 .unwrap()
                 .is_none()
         );
-        assert!(config.for_claude(Some(11), &body).unwrap().is_none());
+        assert!(config.preview_claude(Some(11)).unwrap().is_none());
         let preview = config
             .preview(IdentityHarness::Muse, Some(12))
             .unwrap()
             .unwrap();
         assert_eq!(preview.position, "muse.run.system_prompt_append");
-        assert_eq!(preview.revision_sha256, agy.sha256());
+        assert_eq!(preview.revision_sha256, agy.revision_sha256);
         assert_eq!(
             config
                 .preview(IdentityHarness::Antigravity, Some(11))
@@ -821,19 +820,12 @@ mod tests {
             config.validate().unwrap();
             config
         };
-        let body = json!({"beingRef": "dm:being:v1:fixture"});
-        let first = |config: &IdentityPromptConfig, harness, topic| {
-            config
-                .for_harness(harness, topic, &body)
-                .unwrap()
-                .unwrap()
-                .identity_first
-        };
         let on = load("");
-        assert!(first(&on, IdentityHarness::Claude, Some(5)));
-        assert!(!first(&on, IdentityHarness::Muse, Some(5)));
-        assert!(!first(&on, IdentityHarness::Antigravity, Some(5)));
-        assert!(!first(&on, IdentityHarness::Claude, None));
+        assert!(first(&on, IdentityHarness::Claude, 5));
+        assert!(!first(&on, IdentityHarness::Muse, 5));
+        assert!(!first(&on, IdentityHarness::Antigravity, 5));
+        let matrix = on.preview_claude(None).unwrap().unwrap();
+        assert_eq!(matrix.position, "claude_code.system_prompt.append.first");
         assert!(on.for_codex(5).unwrap().unwrap().identity_first);
         assert!(on.for_codex(7).unwrap().is_none());
         assert_eq!(
@@ -845,15 +837,15 @@ mod tests {
         );
 
         let topic_off = load("identity_first = true\nidentity_first_disabled_topics = [5]\n");
-        assert!(!first(&topic_off, IdentityHarness::Claude, Some(5)));
-        assert!(!first(&topic_off, IdentityHarness::Muse, Some(5)));
+        assert!(!first(&topic_off, IdentityHarness::Claude, 5));
+        assert!(!first(&topic_off, IdentityHarness::Muse, 5));
         assert!(!topic_off.for_codex(5).unwrap().unwrap().identity_first);
         assert!(topic_off.for_codex(6).unwrap().unwrap().identity_first);
 
         let being_off = load("identity_first = false\nclaude_identity_first_topics = [6]\n");
-        assert!(!first(&being_off, IdentityHarness::Claude, Some(5)));
-        assert!(first(&being_off, IdentityHarness::Claude, Some(6)));
-        assert!(!first(&being_off, IdentityHarness::Muse, Some(6)));
+        assert!(!first(&being_off, IdentityHarness::Claude, 5));
+        assert!(first(&being_off, IdentityHarness::Claude, 6));
+        assert!(!first(&being_off, IdentityHarness::Muse, 6));
         assert!(!being_off.for_codex(6).unwrap().unwrap().identity_first);
         assert_eq!(
             being_off
@@ -865,18 +857,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn codex_base_instructions_need_a_reviewed_appendix_for_the_model() {
-        let identity = "Identity.\n";
-        let default = codex_base_instructions(identity, None).unwrap();
-        assert!(default.starts_with("Identity.\n\n"));
-        assert!(default.len() > identity.len() + 2);
-        for (model, appendix) in CODEX_APPENDICES {
-            let composed = codex_base_instructions(identity, Some(model)).unwrap();
-            assert!(composed.ends_with(appendix.trim_end()));
-        }
-        assert!(codex_base_instructions(identity, Some("unreviewed-model")).is_none());
-    }
     #[test]
     fn shared_conversation_style_follows_the_identity_unless_off_or_overridden() {
         let dir = tempfile::tempdir().unwrap();
@@ -891,7 +871,6 @@ mod tests {
             ))
             .unwrap()
         };
-        let body = json!({"beingRef": "dm:being:v1:fixture"});
         let shared = load("");
         shared.validate().unwrap();
         let expected = format!("Standing identity.\n\n{SHARED_CONVERSATION_STYLE}");
@@ -901,14 +880,9 @@ mod tests {
             IdentityHarness::Muse,
             IdentityHarness::Codex,
         ] {
-            let served = shared
-                .for_harness(harness, Some(3), &body)
-                .unwrap()
-                .unwrap();
-            assert_eq!(served.text, expected);
             let preview = shared.preview(harness, Some(3)).unwrap().unwrap();
             assert_eq!(preview.text, expected);
-            assert_eq!(preview.revision_sha256, served.sha256());
+            assert_eq!(preview.revision_sha256, sha256_hex(&expected));
             assert_eq!(preview.identity_sha256, sha256_hex("Standing identity."));
             assert_eq!(preview.conversation_style.source, "shared");
             assert_eq!(
@@ -969,14 +943,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("STANDING-IDENTITY.md");
         let config: IdentityPromptConfig = toml::from_str(&format!(
-            "being_ref = \"dm:being:v1:fixture\"\nfile = {:?}\nclaude_all_topics = true\nconversation_style = false\n",
+            "being_ref = \"dm:being:v1:fixture\"\nfile = {:?}\ncodex_all_topics = true\nclaude_all_topics = true\nconversation_style = false\n",
             file
         ))
         .unwrap();
-        let body = json!({"beingRef": "dm:being:v1:fixture"});
         // No valid revision ever seen: refused as before, but recorded.
         std::fs::write(&file, "x".repeat(MAX_BYTES + 1)).unwrap();
-        assert!(config.for_claude(Some(1), &body).is_err());
+        assert!(config.for_codex(1).is_err());
         let fault = config.fault().unwrap();
         assert!(
             fault.reason.contains("over the 16384-byte limit"),
@@ -988,10 +961,7 @@ mod tests {
         // 16 KiB is accepted, and becomes the last valid revision.
         let valid = "y".repeat(MAX_BYTES);
         std::fs::write(&file, &valid).unwrap();
-        assert_eq!(
-            config.for_claude(Some(1), &body).unwrap().unwrap().text,
-            valid
-        );
+        assert_eq!(config.for_codex(1).unwrap().unwrap().text, valid);
         assert!(config.fault().is_none());
         let kept = dir.path().join("STANDING-IDENTITY.md.last-valid");
         assert_eq!(std::fs::read_to_string(&kept).unwrap(), valid);
@@ -999,10 +969,7 @@ mod tests {
 
         // A bad edit: turns keep the last valid revision, the fault is loud.
         std::fs::write(&file, "z".repeat(MAX_BYTES + 400)).unwrap();
-        assert_eq!(
-            config.for_claude(Some(1), &body).unwrap().unwrap().text,
-            valid
-        );
+        assert_eq!(config.for_codex(1).unwrap().unwrap().text, valid);
         let fault = config.probe().unwrap();
         assert_eq!(fault.last_valid_sha256, Some(sha256_hex(&valid)));
         let preview = config.preview_claude(Some(1)).unwrap().unwrap();
@@ -1020,60 +987,5 @@ mod tests {
             config.preview_claude(Some(1)).unwrap().unwrap().served_from,
             "file"
         );
-    }
-
-    #[test]
-    fn identity_writer_refuses_invalid_text_and_keeps_the_previous_revision() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("STANDING-IDENTITY.md");
-        std::fs::write(&file, "Previous.\n").unwrap();
-        let config: IdentityPromptConfig = toml::from_str(&format!(
-            "being_ref = \"dm:being:v1:fixture\"\nfile = {:?}\nclaude_all_topics = true\n",
-            file
-        ))
-        .unwrap();
-        let candidate = dir.path().join("candidate.md");
-        for bad in ["x".repeat(MAX_BYTES + 1), "  \n".into(), "a\0b".into()] {
-            std::fs::write(&candidate, &bad).unwrap();
-            assert!(config.check_candidate(&candidate).is_err());
-            assert!(config.write_checked(&candidate).is_err());
-            assert_eq!(std::fs::read_to_string(&file).unwrap(), "Previous.\n");
-        }
-        std::fs::write(&candidate, [0xff, 0xfe]).unwrap();
-        assert!(config.write_checked(&candidate).is_err());
-        let link = dir.path().join("link.md");
-        std::os::unix::fs::symlink(&file, &link).unwrap();
-        assert!(config.check_candidate(&link).is_err());
-
-        let next = format!("{}\n", "n".repeat(MAX_BYTES - 1));
-        std::fs::write(&candidate, &next).unwrap();
-        let checked = config.check_candidate(&candidate).unwrap();
-        assert_eq!(checked["bytes"], MAX_BYTES);
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "Previous.\n");
-        let report = config.write_checked(&candidate).unwrap();
-        assert_eq!(report["written"], true);
-        assert_eq!(report["previous_sha256"], sha256_hex("Previous.\n"));
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), next);
-        assert_eq!(std::fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("STANDING-IDENTITY.md.last-valid")).unwrap(),
-            next
-        );
-        assert_eq!(
-            config
-                .preview_claude(Some(1))
-                .unwrap()
-                .unwrap()
-                .revision_sha256,
-            checked["revision_sha256"]
-        );
-    }
-
-    #[test]
-    fn shared_conversation_style_is_short_and_being_neutral() {
-        let style = SHARED_CONVERSATION_STYLE;
-        assert!(style.ends_with('\n') && style.len() <= MAX_STYLE_BYTES);
-        assert!(style.lines().count() <= 12);
-        assert!(!style.contains("CompAII"));
     }
 }

@@ -39,11 +39,6 @@ impl Store {
         Ok(())
     }
 
-    pub fn artifact_job_stage(&self, local: i64, human: i64, doc: &Value) -> Result<()> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        artifact_job_stage_on(&conn, local, human, doc)
-    }
-
     /// An explicit owner may recover selected retained bytes for an actual final
     /// in this same logical conversation. Authority and staging share one transaction.
     pub fn artifact_recovery_stage(
@@ -70,11 +65,6 @@ impl Store {
         artifact_job_stage_on(&tx, local, human, doc)?;
         tx.commit()?;
         Ok(())
-    }
-
-    pub fn artifact_job_projects(&self, local: i64) -> Result<bool> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM interaction_artifact_jobs WHERE local=?1 AND json_extract(doc,'$.publish_files')=1)",[local],|r|r.get(0))?)
     }
 
     /// Byte copying is retryable; native inputs and publication effects are not.
@@ -356,10 +346,6 @@ impl Store {
         Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM interaction_artifacts a JOIN interaction_artifact_blobs b ON b.sha256=a.sha256 WHERE a.source_local=?1 AND a.human_id=?2 AND a.name=?3 AND a.sha256=?4 AND a.phase='ready' AND b.present=1 AND julianday(a.expires_at)>julianday('now'))",params![local,human,name,sha],|r|r.get(0))?)
     }
 
-    pub fn artifact_output(&self, local: i64, human: i64) -> Result<Option<Value>> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        Ok(conn.query_row("SELECT m.native_thread,m.native_turn,m.item_id FROM interaction_native_messages m JOIN turns t ON t.id=m.local_turn JOIN sessions s ON s.id=t.session_id JOIN users u ON u.tg_user_id=s.creator_user_id WHERE m.local_turn=?1 AND t.from_user_id=?2 AND s.creator_user_id=?2 AND u.allowed=1 AND (m.phase='final_answer' OR m.phase IS NULL) ORDER BY m.rowid DESC LIMIT 1",params![local,human],|r|Ok(json!({"native":r.get::<_,String>(0)?,"turn":r.get::<_,String>(1)?,"item":r.get::<_,String>(2)?}))).optional()?)
-    }
     pub fn artifact_entry_binding(&self, human: i64, entry: SessionKey) -> Result<Value> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let(session,native):(i64,String)=conn.query_row("SELECT s.id,COALESCE(s.codex_thread_id,'') FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND u.allowed=1",params![entry.chat_id,entry.thread_id,human],|r|Ok((r.get(0)?,r.get(1)?))).context("Artifact conversation owner unavailable")?;
@@ -543,10 +529,7 @@ mod tests {
                     session_key: worker,
                     from_user_id: 100,
                     prompt: "Work".into(),
-                    runtime_instructions: None,
-                    attachments: vec![],
                     review_mode: None,
-                    override_search_mode: None,
                 },
             )
             .unwrap();
@@ -706,147 +689,6 @@ mod tests {
                 &(Utc::now() + Duration::hours(24)).to_rfc3339(),
             )
             .unwrap()
-    }
-    #[test]
-    fn goal_files_follow_acknowledged_execution_and_frozen_origin_without_replay() {
-        let (file, s, local, entry, worker) = setup_with_coverage(false);
-        let original = Uuid::now_v7().to_string();
-        let later = Uuid::now_v7().to_string();
-        let other = SessionKey::new(100, Some(8));
-        let entry_id = s.get_session(entry).unwrap().unwrap().id;
-        let other_id = s.get_session(other).unwrap().unwrap().id;
-        {
-            let conn = s.conn.lock().unwrap();
-            for (id, session) in [(&original, entry_id), (&later, other_id)] {
-                conn.execute("INSERT INTO conversation_inputs(id,human_id,session_id,native_thread,phase,doc,instance_id,created_at) VALUES(?1,100,?2,'other-native','accepted','{}','fixture',?3)",params![id,session,now_string()]).unwrap();
-            }
-            conn.execute(
-                "UPDATE interaction_native_messages SET presentation_input=?1 WHERE local_turn=?2",
-                params![original, local],
-            )
-            .unwrap();
-            // A later surface selection must not grant this completed file.
-            conn.execute(
-                "INSERT INTO conversation_returns VALUES(100,'old-native',?1,?2)",
-                params![later, now_string()],
-            )
-            .unwrap();
-            conn.execute("INSERT INTO interaction_goal_controls VALUES('goal',100,100,1,100,7,'submitted',?1,NULL,'fixture')",[json!({"worker_execution":{"local":local,"native":"wrong-native"}}).to_string()]).unwrap();
-        }
-        s.artifact_job_stage(
-            local,
-            100,
-            &json!({"output":{"native":"old-native","turn":"physical","item":"final"}}),
-        )
-        .unwrap();
-        let id = register(&s, local, "goal.json");
-        assert!(s.artifact_get(100, entry, &id).is_err());
-        assert!(
-            s.artifact_list(100, entry).unwrap()["jobs"]
-                .as_array()
-                .unwrap()
-                .is_empty()
-        );
-        assert!(s.artifact_get(100, worker, &id).is_ok());
-        s.conn
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE interaction_goal_controls SET phase='acknowledged'",
-                [],
-            )
-            .unwrap();
-        assert!(
-            s.artifact_get(100, entry, &id).is_err(),
-            "Wrong execution cannot grant file access"
-        );
-        s.conn
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE interaction_goal_controls SET doc=?1",
-                [json!({"worker_execution":{"local":local,"native":"old-native"}}).to_string()],
-            )
-            .unwrap();
-        {
-            let reader = s.presentation_reader.lock().unwrap();
-            let source_row: i64 = reader
-                .query_row(
-                    "SELECT rowid FROM interaction_native_messages WHERE local_turn=?1 AND item_id='final'",
-                    [local],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(
-                views_on(&reader, 100, entry_id, None, Some(source_row), false).unwrap()[0]["id"],
-                id
-            );
-            assert!(
-                views_on(&reader, 100, other_id, None, Some(source_row), false)
-                    .unwrap()
-                    .is_empty()
-            );
-            assert_eq!(
-                reader
-                    .query_row(
-                        "SELECT count(*) FROM interaction_artifact_audiences WHERE artifact=?1 AND session_id=?2",
-                        params![id, entry_id],
-                        |row| row.get::<_, i64>(0),
-                    )
-                    .unwrap(),
-                0
-            );
-        }
-        assert_eq!(s.artifact_get(100, entry, &id).unwrap().id, id);
-        assert_eq!(
-            s.artifact_list(100, entry).unwrap()["jobs"][0]["phase"],
-            "pending"
-        );
-        assert!(s.artifact_get(100, other, &id).is_err());
-        assert!(s.artifact_get(101, entry, &id).is_err());
-        assert_eq!(
-            s.artifact_list(100, entry).unwrap()["items"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
-        // Simulate a file registered by the previous version, then recover it
-        // through its retained proof after restart rather than running the goal.
-        s.conn
-            .lock()
-            .unwrap()
-            .execute(
-                "DELETE FROM interaction_artifact_audiences WHERE artifact=?1 AND session_id=?2",
-                params![id, entry_id],
-            )
-            .unwrap();
-        drop(s);
-        let reopened =
-            Store::open(file.path(), &[100, 101], &super::super::tests::defaults()).unwrap();
-        assert_eq!(
-            reopened.artifact_get(100, entry, &id).unwrap().sha256,
-            "ab".repeat(32)
-        );
-        assert_eq!(
-            reopened.artifact_list(100, entry).unwrap()["items"][0]["id"],
-            id
-        );
-        let conn = reopened.conn.lock().unwrap();
-        assert_eq!(
-            conn.query_row("SELECT count(*) FROM turns", [], |r| r.get::<_, i64>(0))
-                .unwrap(),
-            1
-        );
-        assert_eq!(
-            conn.query_row(
-                "SELECT count(*) FROM interaction_artifact_audiences WHERE artifact=?1",
-                [id],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
-            2
-        );
     }
     /// A message and its files, each open to `audience`.
     fn message(s: &Store, local: i64, item: &str, files: i64, hours: i64, audience: &[i64]) {
@@ -1065,154 +907,7 @@ mod tests {
             "{status_few} {status_many}"
         );
     }
-    #[test]
-    fn file_publications_keep_logical_ownership_and_never_retry_unknown_receipts() {
-        let (_file, s, local, _, worker) = setup();
-        s.topic_projection_register(local, 100, worker).unwrap();
-        s.artifact_job_stage(local, 100, &json!({"publish_files":true}))
-            .unwrap();
-        let id = register(&s, local, "output.txt");
-        let publication = s
-            .topic_publication_claim_files(worker, 100)
-            .unwrap()
-            .unwrap();
-        assert_eq!(publication.kind, "artifact");
-        assert_eq!(publication.source, id);
-        s.record_native_message(
-            local,
-            "old-native",
-            "physical",
-            "progress",
-            Some("commentary"),
-            "Independent text",
-        )
-        .unwrap();
-        let text = s.topic_publication_claim(worker, 100).unwrap().unwrap();
-        assert_eq!(text.kind, "native");
-        s.topic_publication_parts(text.id, &["Independent text".into()])
-            .unwrap();
-        assert!(s.topic_publication_reserve(text.id, 0).unwrap());
-        s.topic_publication_receipt(text.id, 0, Some(800), false)
-            .unwrap();
-        s.topic_publication_finish(text.id).unwrap();
-        s.set_session_codex_thread(worker, "renewed").unwrap();
-        assert_eq!(
-            s.topic_file_caption(publication.id).unwrap(),
-            "File · output.txt"
-        );
-        s.topic_publication_parts(publication.id, &["output.txt".into()])
-            .unwrap();
-        assert!(s.topic_publication_reserve(publication.id, 0).unwrap());
-        s.topic_publication_receipt(publication.id, 0, None, false)
-            .unwrap();
-        s.topic_publication_finish(publication.id).unwrap();
-        assert_eq!(id, register(&s, local, "output.txt"));
-        assert!(
-            s.topic_publication_claim_files(worker, 100)
-                .unwrap()
-                .is_none()
-        );
-        register(&s, local, "denied.txt");
-        s.conn
-            .lock()
-            .unwrap()
-            .execute("UPDATE users SET allowed=0 WHERE tg_user_id=100", [])
-            .unwrap();
-        assert!(
-            s.topic_publication_claim_files(worker, 100)
-                .unwrap()
-                .is_none()
-        );
-        let conn = s.conn.lock().unwrap();
-        assert_eq!(
-            conn.query_row(
-                "SELECT COUNT(*) FROM topic_publications WHERE kind='artifact'",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
-            2
-        );
-        assert_eq!(
-            conn.query_row(
-                "SELECT phase FROM topic_publications WHERE id=?1",
-                [publication.id],
-                |r| r.get::<_, String>(0)
-            )
-            .unwrap(),
-            "uncertain"
-        );
-    }
-    #[test]
-    fn artifact_checkpoints_are_distinct_and_legacy_jobs_survive_migration() {
-        let (file, s, local, _, _) = setup();
-        let first = json!({"out":"owned","output":{"native":"old-native","turn":"physical","item":"first"}});
-        {
-            let conn = s.conn.lock().unwrap();
-            conn.execute_batch("DROP TABLE interaction_artifact_jobs; CREATE TABLE interaction_artifact_jobs(local INTEGER PRIMARY KEY REFERENCES turns(id),human INTEGER NOT NULL,doc TEXT NOT NULL,phase TEXT NOT NULL,instance_id TEXT NOT NULL);").unwrap();
-            conn.execute(
-                "INSERT INTO interaction_artifact_jobs VALUES(?1,100,?2,'pending','')",
-                params![local, first.to_string()],
-            )
-            .unwrap();
-        }
-        s.release_instance_lock().unwrap();
-        drop(s);
-        let s = Store::open(file.path(), &[100, 101], &super::super::tests::defaults()).unwrap();
-        let (job, actual, doc) = s.artifact_job_claim(100).unwrap().unwrap();
-        assert_eq!((actual, doc), (local, first));
-        s.artifact_job_finish(&job, "done").unwrap();
-        let second = json!({"out":"owned","output":{"native":"old-native","turn":"physical","item":"second"}});
-        s.artifact_job_stage(local, 100, &second).unwrap();
-        s.artifact_job_stage(local, 100, &second).unwrap();
-        let (next, actual, doc) = s.artifact_job_claim(100).unwrap().unwrap();
-        assert_ne!(next, job);
-        assert_eq!((actual, doc), (local, second));
-        assert!(s.artifact_job_claim(100).unwrap().is_none());
-    }
 
-    #[test]
-    fn concurrent_checkpoint_jobs_keep_the_first_file_owner_before_copying() {
-        let (_file, s, local, _, _) = setup();
-        let first = json!({"output":{"native":"old-native","turn":"physical","item":"one","files":{"first.txt":[1,2,3]}}});
-        let second = json!({"output":{"native":"old-native","turn":"physical","item":"two","files":{"first.txt":[1,2,3],"second.txt":[4,5,6]}}});
-        s.artifact_job_stage(local, 100, &first).unwrap();
-        let (_, _, claimed) = s.artifact_job_claim(100).unwrap().unwrap();
-        assert_eq!(claimed, first);
-        // The first copy is still running when the next canonical final arrives.
-        s.artifact_job_stage(local, 100, &second).unwrap();
-        let (_, _, claimed) = s.artifact_job_claim(100).unwrap().unwrap();
-        assert!(claimed["output"]["files"].get("first.txt").is_none());
-        assert_eq!(claimed["output"]["files"]["second.txt"], json!([4, 5, 6]));
-    }
-
-    #[test]
-    fn artifact_jobs_resume_only_file_work_after_restart() {
-        let (file, s, local, _, _) = setup();
-        let doc = json!({"out":"owned-output","device":1,"inode":2,"output":{"native":"old-native","turn":"physical","item":"final"}});
-        s.artifact_job_stage(local, 100, &doc).unwrap();
-        assert!(s.artifact_job_claim(101).unwrap().is_none());
-        let (job, claimed_local, claimed_doc) = s.artifact_job_claim(100).unwrap().unwrap();
-        assert_eq!((claimed_local, claimed_doc), (local, doc.clone()));
-        assert!(s.artifact_job_claim(100).unwrap().is_none());
-        s.release_instance_lock().unwrap();
-        drop(s);
-        let s = Store::open(file.path(), &[100, 101], &super::super::tests::defaults()).unwrap();
-        assert_eq!(
-            s.artifact_job_claim(100).unwrap().unwrap(),
-            (job.clone(), local, doc)
-        );
-        s.artifact_job_finish(&job, "done").unwrap();
-        assert!(s.artifact_job_claim(100).unwrap().is_none());
-        assert_eq!(
-            s.conn
-                .lock()
-                .unwrap()
-                .query_row("SELECT COUNT(*) FROM turns", [], |r| r.get::<_, i64>(0))
-                .unwrap(),
-            1
-        );
-    }
     #[test]
     fn artifacts_preserve_actual_provenance_and_logical_audience_after_native_renewal() {
         let (_file, s, local, entry, worker) = setup();

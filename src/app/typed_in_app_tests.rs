@@ -81,11 +81,8 @@ async fn what_a_person_types_in_an_app_goes_where_it_says() {
             let file = crate::models::LocalAttachment {
                 path,
                 file_name: "a.txt".into(),
-                mime_type: Some("text/plain".into()),
-                kind: crate::models::AttachmentKind::Document,
-                transcript: None,
             };
-            let kept = crate::files::retain_downloads(&app.shared.config.db_path, &[file]);
+            let kept = crate::files::kept(&app.shared.config.db_path, &[file]);
             request["files"] = json!([kept.unwrap().remove(0)]);
         }
         let said =
@@ -151,11 +148,8 @@ async fn what_a_door_has_under_the_same_id_is_not_taken_for_this_one() {
     let file = crate::models::LocalAttachment {
         path,
         file_name: "different.txt".into(),
-        mime_type: Some("text/plain".into()),
-        kind: crate::models::AttachmentKind::Document,
-        transcript: None,
     };
-    let kept = crate::files::retain_downloads(&app.shared.config.db_path, &[file]).unwrap();
+    let kept = crate::files::kept(&app.shared.config.db_path, &[file]).unwrap();
     let request =
         json!({"binding": page_binding(&app), "text": "hola", "id": id, "files": [kept[0]]});
     let said = conversation_inputs::command_input(&app, 100, &format!("submit {request}")).await;

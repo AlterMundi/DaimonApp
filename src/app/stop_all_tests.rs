@@ -33,10 +33,8 @@ fn app_where(says: Option<&str>) -> (App, NamedTempFile, TempDir, FlagStore) {
     shared.engine_flag = Arc::new(
         EngineFlag::open(Some(&EngineFlagConfig {
             store: path.clone(),
-            topics: vec!["*".into()],
             cross_engine: false,
             doors: Default::default(),
-            old_engine_off: true,
             global_stop,
             goes_on: Default::default(),
             new_topic_door: None,

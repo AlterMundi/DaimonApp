@@ -4,9 +4,9 @@
 //! state only and make no Telegram call.
 use super::*;
 use crate::store::{ArchiveAction, ArchiveScope, Decision, Unsettled};
-use serde_json::{Value, json};
+use serde_json::Value;
 
-pub(super) const OWNER_USAGE: &str = "Use: topics archive --chat CHAT --request-id ID [--dismiss-unknown-attempt INSTRUCTION_UUID | --close-unsettled] --reason TEXT [--] THREAD [THREAD...] | topics restore --chat CHAT --request-id ID [--reason TEXT] [--] THREAD [THREAD...] | topics archived [--chat CHAT]";
+pub(super) const OWNER_USAGE: &str = "Use: topics archive --chat CHAT --request-id ID [--close-unsettled] --reason TEXT [--] THREAD [THREAD...] | topics restore --chat CHAT --request-id ID [--reason TEXT] [--] THREAD [THREAD...] | topics archived [--chat CHAT]";
 
 static ARCHIVE_WRITER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -66,14 +66,6 @@ pub(super) async fn owner_command(app: &App, human: i64, args: &str) -> Result<V
                 in_reason = true;
                 reason_seen = true;
                 index += 1;
-            }
-            "--dismiss-unknown-attempt" if !reason_seen => {
-                anyhow::ensure!(unsettled == Unsettled::Refuse, "{OWNER_USAGE}");
-                unsettled = Unsettled::Dismiss(uuid::Uuid::parse_str(
-                    rest.get(index + 1).context(OWNER_USAGE)?,
-                )?);
-                index += 2;
-                in_reason = false;
             }
             "--close-unsettled" if !reason_seen => {
                 anyhow::ensure!(unsettled == Unsettled::Refuse, "{OWNER_USAGE}");
@@ -137,28 +129,6 @@ pub(super) async fn owner_command(app: &App, human: i64, args: &str) -> Result<V
     }
 }
 
-async fn apply(
-    app: &App,
-    scope: &ArchiveScope,
-    action: ArchiveAction,
-    request_id: &str,
-    reason: Option<&str>,
-    chat: i64,
-    threads: &[i64],
-) -> Result<Value> {
-    apply_deciding(
-        app,
-        scope,
-        action,
-        request_id,
-        reason,
-        chat,
-        threads,
-        Unsettled::Refuse,
-    )
-    .await
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn apply_deciding(
     app: &App,
@@ -171,30 +141,6 @@ async fn apply_deciding(
     unsettled: Unsettled,
 ) -> Result<Value> {
     let _writer = ARCHIVE_WRITER.lock().await;
-    let dismisses = matches!(unsettled, Unsettled::Dismiss(_));
-    let _direct = if let Some(selected) = threads.first().filter(|_| dismisses) {
-        let key = SessionKey {
-            chat_id: chat,
-            thread_id: *selected,
-        };
-        if threads.len() == 1
-            && action == ArchiveAction::Archive
-            && *selected >= 0
-            && scope.chats.contains(&chat)
-            && !scope.protected.contains(&key)
-        {
-            let route = app.shared.engine_flag.try_direct(key)?;
-            anyhow::ensure!(
-                route != crate::engine_flag::Route::Journaled,
-                "This conversation is served by the other engine or is being handed over"
-            );
-            Some(app.shared.engine_flag.confirm_on_drop(route))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
     let store = &app.shared.store;
     // What never ended is closed only where nothing can end it any more, and that
     // is so until the close is written. A request that was answered already gets
@@ -203,138 +149,16 @@ async fn apply_deciding(
         Unsettled::Close => (app.shared.engine_flag).while_asleep(key, scope.human, work),
         _ => work(),
     };
-    let mut document = store.session_archive_apply_deciding(
+    let document = store.session_archive_apply_deciding(
         scope, action, request_id, reason, chat, threads, unsettled, &decide,
     )?;
-    if action != ArchiveAction::Archive {
-        return Ok(document);
-    }
-    let replay = document["replayed"] == true;
-    let mut inventory = None;
-    for receipt in document["receipts"].as_array_mut().into_iter().flatten() {
-        if !matches!(
-            receipt["outcome"].as_str(),
-            Some("archived" | "already_archived")
-        ) {
-            continue;
-        }
-        let (Some(thread), Some(session)) = (
-            receipt["thread_id"].as_i64(),
-            receipt["session_id"].as_i64(),
-        ) else {
-            continue;
-        };
-        let key = SessionKey {
-            chat_id: chat,
-            thread_id: thread,
-        };
-        let operation = format!("archive_console_release:{chat}:{thread}:{session}:{request_id}");
-        let outcome = if let Some(previous) = store.bot_state_value(&operation)? {
-            serde_json::from_str(&previous)?
-        } else if replay {
-            json!({"state":"not_observed","reason":"release_receipt_missing"})
-        } else if !store.session_archived(key)? {
-            json!({"state":"not_attempted","reason":"session_restored"})
-        } else if store.claim_bot_state(
-            &operation,
-            r#"{"state":"unconfirmed","reason":"release_started"}"#,
-        )? {
-            let proof = super::silence::release_archived_console(
-                app,
-                scope.human,
-                key,
-                session,
-                &mut inventory,
-            )
-            .await;
-            store.save_bot_state(&operation, &proof.to_string())?;
-            proof
-        } else {
-            json!({"state":"unconfirmed","reason":"release_started"})
-        };
-        receipt["console_release"] = outcome;
-    }
     Ok(document)
-}
-
-pub(super) fn controller_capabilities(capabilities: &mut Value) {
-    for (operation, description) in [
-        (
-            "archive",
-            "Hide exact owned sessions without losing history, native binding or workspace. A separate receipt describes release of the managed Claude console; no Telegram call.",
-        ),
-        (
-            "restore",
-            "Return exact archived sessions to visible. One receipt per selector: restored, not_archived or refused. List archived sessions with targets {include_archived:true}.",
-        ),
-    ] {
-        capabilities["operations"][operation] = json!({"arguments":{
-            "selectors":"exact stable tIDs (from targets, or targets include_archived for restore), 1-100; or selector for one",
-            "parent_instruction":"a direct human input of this turn that asks for it",
-            "request_id":"stable caller-chosen id; a rerun returns the same receipts",
-            "reason":if operation == "archive" {"why, up to 500 characters (required)"} else {"optional, up to 500 characters"}},
-            "description":description});
-    }
-}
-
-/// The controller operation 'archive' or 'restore' of a session in this
-/// Interaction chat. 'direct_human_parent' tells whether parent_instruction
-/// is a direct human input of this turn.
-pub(super) async fn controller(
-    app: &App,
-    cfg: &crate::interaction::InteractionConfig,
-    human: i64,
-    operation: &str,
-    arguments: &Value,
-    direct_human_parent: bool,
-) -> Value {
-    let rejected = |reason: String| json!({"kind":format!("{operation}_rejected"),"reason":reason});
-    let Some(action) = ArchiveAction::parse(operation) else {
-        return rejected("Unknown operation".into());
-    };
-    if arguments["parent_instruction"].as_str().is_none() || !direct_human_parent {
-        return rejected("parent_instruction must be a direct human input of this turn.".into());
-    }
-    let Some(request_id) = arguments["request_id"].as_str() else {
-        return rejected("Supply a stable request_id.".into());
-    };
-    let raw: Vec<&Value> = match (&arguments["selectors"], &arguments["selector"]) {
-        (Value::Array(items), Value::Null) => items.iter().collect(),
-        (Value::Null, one @ Value::String(_)) => vec![one],
-        _ => return rejected("Supply selectors (exact stable tIDs) or one selector.".into()),
-    };
-    let mut threads = Vec::with_capacity(raw.len());
-    for selector in raw {
-        let Some(id) = selector
-            .as_str()
-            .and_then(|s| s.strip_prefix('t'))
-            .and_then(|t| t.parse::<i64>().ok())
-        else {
-            return rejected("Selectors must be exact stable tIDs.".into());
-        };
-        threads.push(id);
-    }
-    let scope = ArchiveScope {
-        human,
-        chats: vec![cfg.chat_id],
-        protected: vec![cfg.entry()],
-    };
-    apply(
-        app,
-        &scope,
-        action,
-        request_id,
-        arguments["reason"].as_str(),
-        cfg.chat_id,
-        &threads,
-    )
-    .await
-    .unwrap_or_else(|error| rejected(error.to_string()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     /// Telegram disabled; a listener that is never accepted proves that no
     /// Telegram call is made.
@@ -349,297 +173,6 @@ mod tests {
             format!("http://{}", listener.local_addr().unwrap()),
         );
         (app, db, listener)
-    }
-
-    /// A Telegram API that answers sendChatAction with a missing thread and
-    /// accepts sendMessage. Returns its base URL and the methods called.
-    fn missing_thread_telegram() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
-        use std::io::{Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen = calls.clone();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { break };
-                let mut request = Vec::new();
-                let mut buffer = [0u8; 4096];
-                while let Ok(read) = stream.read(&mut buffer) {
-                    if read == 0 {
-                        break;
-                    }
-                    request.extend_from_slice(&buffer[..read]);
-                    let text = String::from_utf8_lossy(&request).to_string();
-                    if let Some(end) = text.find("\r\n\r\n") {
-                        let headers = text[..end].to_ascii_lowercase();
-                        let length = headers.lines().find_map(|l| {
-                            l.strip_prefix("content-length:")
-                                .map(|v| v.trim().parse::<usize>().unwrap_or(0))
-                        });
-                        let complete = match length {
-                            Some(length) => request.len() >= end + 4 + length,
-                            None if headers.contains("transfer-encoding: chunked") => {
-                                text.ends_with("0\r\n\r\n")
-                            }
-                            None => true,
-                        };
-                        if complete {
-                            break;
-                        }
-                    }
-                }
-                let text = String::from_utf8_lossy(&request).to_string();
-                let method = text
-                    .split_whitespace()
-                    .nth(1)
-                    .and_then(|path| path.rsplit('/').next())
-                    .unwrap_or_default()
-                    .to_owned();
-                seen.lock().unwrap().push(method.clone());
-                let (status, body) = if method == "sendChatAction" {
-                    ("400 Bad Request", r#"{"ok":false,"error_code":400,"description":"Bad Request: message thread not found"}"#.to_owned())
-                } else {
-                    ("200 OK", r#"{"ok":true,"result":{"message_id":1,"date":0,"chat":{"id":-1001,"type":"supergroup"}}}"#.to_owned())
-                };
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-            }
-        });
-        (base, calls)
-    }
-
-    #[tokio::test]
-    async fn a_missing_telegram_topic_is_recorded_and_its_session_kept() {
-        let (mut app, _db) = super::super::tests::sample_app();
-        let (base, calls) = missing_thread_telegram();
-        Arc::get_mut(&mut app.shared).unwrap().telegram = TelegramClient::new("token".into(), base);
-        let store = &app.shared.store;
-        let defaults = super::super::tests::sample_defaults();
-        let (probed, sent) = (
-            SessionKey::new(-1001, Some(7)),
-            SessionKey::new(-1001, Some(8)),
-        );
-        for key in [probed, sent] {
-            store.ensure_session(key, 100, &defaults).unwrap();
-            store.set_session_codex_thread(key, "native").unwrap();
-        }
-        let chat = crate::telegram::Chat {
-            id: -1001,
-            kind: "supergroup".into(),
-            is_forum: Some(true),
-            username: None,
-            title: None,
-        };
-        let session = store.get_session(probed).unwrap().unwrap();
-        let alive = app
-            .prune_missing_forum_sessions(&chat, vec![session.clone()])
-            .await
-            .unwrap();
-        assert!(alive.is_empty());
-        // Recorded, kept, not archived; a later sync does not probe it again.
-        assert!(store.topic_deleted_in_telegram(probed).unwrap());
-        assert_eq!(store.get_session(probed).unwrap().unwrap().id, session.id);
-        assert!(!store.session_archived(probed).unwrap());
-        assert!(
-            app.prune_missing_forum_sessions(&chat, vec![session])
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        assert_eq!(
-            calls
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|m| *m == "sendChatAction")
-                .count(),
-            1
-        );
-
-        let missing = anyhow::Error::new(crate::telegram::TelegramError {
-            status: reqwest::StatusCode::BAD_REQUEST,
-            description: "Bad Request: message thread not found".into(),
-            retry_after: None,
-        });
-        assert!(
-            app.retry_status_without_missing_thread(-1001, Some(8), "status", &missing)
-                .await
-                .unwrap()
-        );
-        assert!(store.topic_deleted_in_telegram(sent).unwrap());
-        assert_eq!(
-            store
-                .get_session(sent)
-                .unwrap()
-                .unwrap()
-                .codex_thread_id
-                .as_deref(),
-            Some("native")
-        );
-        assert!(!store.session_archived(sent).unwrap());
-        let inventory = store.topic_inventory(100, 7).unwrap();
-        let items = inventory["items"].as_array().unwrap();
-        assert_eq!(items.len(), 2);
-        assert!(items.iter().all(|item| item["offer_archive"] == true));
-    }
-
-    #[tokio::test]
-    async fn a_human_message_gets_an_archive_notice_without_awakening_the_topic() {
-        let (mut app, _db) = super::super::tests::sample_app();
-        let (base, calls) = missing_thread_telegram();
-        Arc::get_mut(&mut app.shared).unwrap().telegram = TelegramClient::new("token".into(), base);
-        let key = SessionKey::new(100, Some(7));
-        app.shared
-            .store
-            .ensure_session(key, 100, &app.shared.session_defaults)
-            .unwrap();
-        app.shared
-            .store
-            .set_session_codex_thread(key, "retained-native")
-            .unwrap();
-        let archived = owner_command(
-            &app,
-            100,
-            "archive --chat 100 --request-id archive-notice --reason done -- 7",
-        )
-        .await
-        .unwrap();
-        assert_eq!(archived["receipts"][0]["outcome"], "archived");
-        let update = serde_json::from_value(json!({
-            "update_id":17,
-            "message":{"message_id":11,"date":0,"message_thread_id":7,"is_topic_message":true,
-                "chat":{"id":100,"type":"private"},
-                "from":{"id":100,"is_bot":false,"first_name":"Owner"},
-                "text":"May I continue?"}
-        }))
-        .unwrap();
-        Box::pin(app.process_update(update)).await.unwrap();
-        assert!(app.shared.store.session_archived(key).unwrap());
-        assert!(app.workers.lock().await.is_empty());
-        let session = app.shared.store.get_session(key).unwrap().unwrap();
-        assert_eq!(session.codex_thread_id.as_deref(), Some("retained-native"));
-        assert_eq!(calls.lock().unwrap().as_slice(), &["sendMessage"]);
-    }
-
-    /// The command as its owner types it: the words of the reason stay words.
-    #[tokio::test]
-    async fn the_reason_of_an_archive_never_dismisses_an_attempt() {
-        let (app, db, _telegram) = app_without_telegram();
-        let store = &app.shared.store;
-        let session = store
-            .ensure_session(
-                SessionKey::new(100, Some(7)),
-                100,
-                &super::super::tests::sample_defaults(),
-            )
-            .unwrap()
-            .id;
-        let instruction = uuid::Uuid::new_v4().to_string();
-        let native = uuid::Uuid::new_v4().to_string();
-        let side = rusqlite::Connection::open(db.path()).unwrap();
-        side.execute(
-            "INSERT INTO turns(session_id,from_user_id,prompt,status,started_at,execution_harness,native_thread_id)
-             VALUES(?1,100,'retained','failed','test','claude',?2)",
-            rusqlite::params![session, native],
-        )
-        .unwrap();
-        let turn = side.last_insert_rowid();
-        side.execute(
-            "INSERT INTO turn_failure_reasons(turn_id,reason) VALUES(?1,'console_draft_unconfirmed')",
-            [turn],
-        )
-        .unwrap();
-        side.execute(
-            "INSERT INTO interaction_sources(id,human_id,update_id,channel,event_id,origin_chat,origin_thread,origin_message,doc,created_at)
-             VALUES('original',100,198,'telegram:fixture','event',100,7,13,'{}','test')",
-            [],
-        )
-        .unwrap();
-        side.execute(
-            "INSERT INTO interaction_instructions(id,input_id,session_id,sequence,phase,doc,instance_id)
-             VALUES(?1,'original',?2,1,'uncertain',?3,'fixture')",
-            rusqlite::params![
-                instruction,
-                session,
-                json!({"phase":"uncertain","local_turn":turn,"native_thread":native}).to_string()
-            ],
-        )
-        .unwrap();
-        side.execute(
-            "INSERT INTO bot_state(key,value) VALUES(?1,json_quote(?2))",
-            rusqlite::params![format!("execution_root:{turn}"), instruction],
-        )
-        .unwrap();
-        let phase = || -> String {
-            side.query_row(
-                "SELECT phase FROM interaction_instructions WHERE id=?1",
-                [&instruction],
-                |r| r.get(0),
-            )
-            .unwrap()
-        };
-        let run = |tail: &[&str]| {
-            let args: Vec<String> = [
-                "telecodex",
-                "--control",
-                "gateway.toml",
-                "topics",
-                "archive",
-                "--chat",
-                "100",
-                "--request-id",
-            ]
-            .iter()
-            .chain(tail)
-            .map(|word| word.to_string())
-            .collect();
-            let command = crate::owner_control_command(&args).unwrap();
-            let app = app.clone();
-            async move { stopping::command(&app, 100, &command, None).await }
-        };
-        let quoted = format!("NO usar --dismiss-unknown-attempt {instruction}");
-
-        let refused = run(&["said-no", "--reason", &quoted, "--", "7"])
-            .await
-            .unwrap();
-        assert_eq!(refused["receipts"][0]["detail"], "unsettled_work");
-        assert_eq!(phase(), "uncertain");
-        // Another option in between does not make it one either.
-        assert!(
-            run(&[
-                "said-no-2",
-                "--reason",
-                "NO",
-                "--chat",
-                "100",
-                "--dismiss-unknown-attempt",
-                &instruction,
-                "--",
-                "7",
-            ])
-            .await
-            .is_err()
-        );
-        assert_eq!(phase(), "uncertain");
-
-        let archived = run(&[
-            "said-yes",
-            "--dismiss-unknown-attempt",
-            &instruction,
-            "--reason",
-            &quoted,
-            "--",
-            "7",
-        ])
-        .await
-        .unwrap();
-        let receipt = &archived["receipts"][0];
-        assert_eq!(receipt["outcome"], "archived");
-        assert_eq!(receipt["dismissal"]["reason"], quoted);
-        assert_eq!(phase(), "cancelled");
     }
 
     #[tokio::test]
@@ -669,7 +202,7 @@ mod tests {
             async move { stopping::command(&app, 100, &words, None).await }
         };
         let close = "--close-unsettled --reason not used -- 7";
-        // The old engine runs: it can still end what it left.
+        // The Gateway runs: it can still end what it left.
         assert!(
             run(&app, &format!("--request-id on {close}"))
                 .await
@@ -680,11 +213,9 @@ mod tests {
         let off = |name: &str| {
             let config = EngineFlagConfig {
                 store: dir.path().join(name),
-                topics: vec!["*".into()],
                 cross_engine: false,
                 doors: Default::default(),
                 new_topic_door: None,
-                old_engine_off: true,
                 global_stop: None,
                 goes_on: Default::default(),
             };
@@ -708,8 +239,14 @@ mod tests {
         // A Stop that nobody took waits too, although nothing else does.
         let flag = off("stopped.sqlite");
         let stop = || json!({"op": "stop", "author": 100});
-        flag.stop_or_keep(topic, EntryPoint::Telegram, "tg:stop", stop, || Ok(true))
-            .unwrap();
+        flag.admit(
+            topic,
+            EntryPoint::Web,
+            IngressKind::Control,
+            "web:stop",
+            stop,
+        )
+        .unwrap();
         assert!(flag.held(100).unwrap().is_empty());
         set(&mut app, flag);
         assert!(
@@ -781,15 +318,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(again["receipts"], asked["receipts"]);
-        // After the reason they are words of it, and one decision is taken.
+        // After the reason they are words of it.
         let quoted = "--request-id quoted --reason do not --close-unsettled -- 7";
         let refused = run(&app, quoted).await.unwrap();
         assert_eq!(refused["receipts"][0]["detail"], "unsettled_work");
-        let both = format!(
-            "--request-id both --dismiss-unknown-attempt {} {close}",
-            uuid::Uuid::new_v4()
-        );
-        assert!(run(&app, &both).await.is_err());
         let done = run(&app, &format!("--request-id close {close}"))
             .await
             .unwrap();
@@ -842,7 +374,7 @@ mod tests {
             .is_err()
         );
 
-        // What a topic left in this engine before it moved is closed the same way.
+        // What a topic left in this Gateway before it moved is closed the same way.
         let moved = off("moved.sqlite");
         daimon_engine_flag::FlagStore::open(&dir.path().join("moved.sqlite"))
             .unwrap()
@@ -1002,7 +534,7 @@ mod tests {
             telegram.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
         );
-        // Usage errors and the paired Telegram route.
+        // Usage errors.
         assert!(
             stopping::command(
                 &app,
@@ -1023,90 +555,99 @@ mod tests {
             .await
             .is_err()
         );
-        for denied in [
-            "topics archive --chat 100 --request-id t --reason r 1",
-            "topics restore --chat 100 --request-id t 1",
-            "topics archived",
-        ] {
-            let error = stopping::telegram_command(&app, 100, denied, None)
-                .await
-                .unwrap_err();
-            assert!(error.to_string().contains("require the local owner socket"));
-        }
+    }
+
+    /// Answers every call well, and says which ones were made.
+    fn telegram_that_takes_all() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 4096];
+                while let Ok(read) = stream.read(&mut buffer) {
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                    let text = String::from_utf8_lossy(&request).to_string();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let headers = text[..end].to_ascii_lowercase();
+                        let length = headers.lines().find_map(|l| {
+                            l.strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                        });
+                        let complete = match length {
+                            Some(length) => request.len() >= end + 4 + length,
+                            None if headers.contains("transfer-encoding: chunked") => {
+                                text.ends_with("0\r\n\r\n")
+                            }
+                            None => true,
+                        };
+                        if complete {
+                            break;
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&request).to_string();
+                let method = text
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|path| path.rsplit('/').next())
+                    .unwrap_or_default()
+                    .to_owned();
+                seen.lock().unwrap().push(method.clone());
+                let body = r#"{"ok":true,"result":{"message_id":1,"date":0,"chat":{"id":-1001,"type":"supergroup"}}}"#;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (base, calls)
     }
 
     #[tokio::test]
-    async fn controller_archive_requires_a_direct_human_parent_and_exact_selectors() {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let defaults = super::super::tests::sample_defaults();
+    async fn a_missing_telegram_topic_is_recorded_and_its_session_kept() {
         let (mut app, _db) = super::super::tests::sample_app();
-        Arc::get_mut(&mut app.shared).unwrap().store =
-            crate::store::Store::open(file.path(), &[100, 101], &defaults).unwrap();
+        let (base, calls) = telegram_that_takes_all();
+        Arc::get_mut(&mut app.shared).unwrap().telegram = TelegramClient::new("token".into(), base);
         let store = &app.shared.store;
-        let cfg: crate::interaction::InteractionConfig = serde_json::from_value(
-            json!({"human_id":100,"chat_id":-1001,"topic_id":1,"targets":[{"name":"Work","topic_id":7}]}),
-        )
-        .unwrap();
-        for (topic, owner) in [(1, 100), (7, 100), (8, 100), (9, 101)] {
+        let defaults = super::super::tests::sample_defaults();
+        let sent = SessionKey::new(-1001, Some(8));
+        store.ensure_session(sent, 100, &defaults).unwrap();
+        store.set_session_codex_thread(sent, "native").unwrap();
+        let missing = anyhow::Error::new(crate::telegram::TelegramError {
+            status: reqwest::StatusCode::BAD_REQUEST,
+            description: "Bad Request: message thread not found".into(),
+            retry_after: None,
+        });
+        assert!(
+            app.retry_status_without_missing_thread(-1001, Some(8), "status", &missing)
+                .await
+                .unwrap()
+        );
+        // What it said went to the chat itself.
+        assert_eq!(*calls.lock().unwrap(), ["sendMessage"]);
+        assert_eq!(
             store
-                .ensure_session(SessionKey::new(-1001, Some(topic)), owner, &defaults)
-                .unwrap();
-        }
-        let args = json!({"selectors":["t7","t8","t9","t1"],"parent_instruction":"input-1","request_id":"ctl-1","reason":"done"});
-        let refused = controller(&app, &cfg, 100, "archive", &args, false).await;
-        assert_eq!(refused["kind"], "archive_rejected");
-        assert!(
-            refused["reason"]
-                .as_str()
+                .get_session(sent)
                 .unwrap()
-                .contains("direct human input")
-        );
-        let mut missing = args.clone();
-        missing
-            .as_object_mut()
-            .unwrap()
-            .remove("parent_instruction");
-        assert_eq!(
-            controller(&app, &cfg, 100, "archive", &missing, true).await["kind"],
-            "archive_rejected"
-        );
-        let names = json!({"selectors":["Work"],"parent_instruction":"input-1","request_id":"ctl-0","reason":"done"});
-        assert_eq!(
-            controller(&app, &cfg, 100, "archive", &names, true).await["kind"],
-            "archive_rejected"
-        );
-        assert!(
-            !store
-                .session_archived(SessionKey::new(-1001, Some(7)))
                 .unwrap()
+                .codex_thread_id
+                .as_deref(),
+            Some("native")
         );
-
-        let done = controller(&app, &cfg, 100, "archive", &args, true).await;
-        let outcomes = done["receipts"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|r| (r["outcome"].as_str().unwrap(), r["detail"].as_str()))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            outcomes,
-            vec![
-                ("archived", None),
-                ("archived", None),
-                ("refused", Some("not_owned")),
-                ("refused", Some("entry_conversation"))
-            ]
-        );
-        assert_eq!(
-            controller(&app, &cfg, 100, "archive", &args, true).await["receipts"],
-            done["receipts"]
-        );
-        assert!(store.interaction_target_labels(&cfg).unwrap().is_empty());
-        let restore = json!({"selector":"t7","parent_instruction":"input-2","request_id":"ctl-2"});
-        assert_eq!(
-            controller(&app, &cfg, 100, "restore", &restore, true).await["receipts"][0]["outcome"],
-            "restored"
-        );
-        assert_eq!(store.interaction_target_labels(&cfg).unwrap().len(), 1);
+        assert!(!store.session_archived(sent).unwrap());
+        let inventory = store.topic_inventory(100, 7).unwrap();
+        let items = inventory["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["lifecycle"], "deleted");
+        assert_eq!(items[0]["offer_archive"], true);
     }
 }

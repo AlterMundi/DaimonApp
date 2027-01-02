@@ -63,7 +63,6 @@ anyhow = "1.0.98"
 base64 = "0.22.1"
 chrono = { version = "0.4.42", features = ["clock", "serde"] }
 dotenvy = "0.15.7"
-flate2 = "1.1.9"
 futures-util = "0.3.31"
 html-escape = "0.2.13"
 libc = "0.2.183"
@@ -76,19 +75,12 @@ serde_json = "1.0.157"
 sha2 = "0.10.9"
 tempfile = "3.23.0"
 tokio = { version = "1.47.1", features = ["full"] }
-tokio-stream = "0.1.17"
 tokio-tungstenite = { version = "0.28.0", default-features = false, features = ["handshake"] }
 tokio-util = "0.7.17"
 toml = "0.9.7"
-unicode-normalization = "0.1"
 tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.20", features = ["env-filter", "fmt"] }
-transcribe-rs = { version = "0.3.0", features = ["onnx"], optional = true }
 uuid = { version = "1.18.1", features = ["serde", "v4", "v5", "v7"] }
-
-[features]
-default = ["audio-transcription"]
-audio-transcription = ["dep:transcribe-rs"]
 
 [dev-dependencies]
 tokio = { version = "1.47.1", features = ["test-util"] }

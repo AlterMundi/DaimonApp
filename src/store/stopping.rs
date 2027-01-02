@@ -1,7 +1,6 @@
 //! Human-scoped, durable Stop operations. A native fence is not host quiescence.
 use super::*;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StopTarget {
@@ -48,17 +47,7 @@ pub(super) const FENCED: &str = "EXISTS(SELECT 1 FROM stop_operations o WHERE o.
 pub(super) fn fenced_on(conn: &Connection, key: SessionKey) -> Result<bool> {
     Ok(conn.query_row(&format!("SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.chat_id=? AND s.thread_id=? AND {FENCED})"),params![key.chat_id,key.thread_id],|r|r.get(0))?)
 }
-/// The same, for the continuity commands, which open no [`Store`].
-pub(crate) fn stop_fences(conn: &Connection, chat: i64, thread: i64) -> Result<bool> {
-    fenced_on(conn, SessionKey::new(chat, Some(thread)))
-}
 impl Store {
-    /// The newest Stop that still fences this conversation, if any.
-    pub fn stop_holding(&self, key: SessionKey) -> Result<Option<String>> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        Ok(conn.query_row("SELECT o.id FROM sessions s JOIN stop_operations o ON o.human=s.creator_user_id WHERE s.chat_id=? AND s.thread_id=? AND o.phase NOT IN ('resumed','resumed_with_failures','released','superseded')
-            AND (json_extract(o.document,'$.scope') IS NOT 'topic' OR EXISTS(SELECT 1 FROM json_each(o.document,'$.targets') x WHERE json_extract(x.value,'$.key.chat_id')=s.chat_id AND json_extract(x.value,'$.key.thread_id')=s.thread_id)) ORDER BY o.rowid DESC LIMIT 1",params![key.chat_id,key.thread_id],|r|r.get(0)).optional()?)
-    }
     pub(super) fn init_stopping(&self) -> Result<()> {
         self.conn.lock().expect("store mutex poisoned").execute_batch("CREATE TABLE IF NOT EXISTS stop_operations(id TEXT PRIMARY KEY,human INTEGER NOT NULL,nonce TEXT NOT NULL,phase TEXT NOT NULL,document TEXT NOT NULL,UNIQUE(human,nonce));")?;
         // Retain fences on restart. Never replay a native mutation or continuation.
@@ -137,34 +126,6 @@ impl Store {
         tx.commit()?;
         Ok((op, true))
     }
-    /// An explicit maintenance request survives one restart, never retries effects.
-    pub fn stop_arm_restart(&self, human: i64, id: &str) -> Result<bool> {
-        let op = self.stop_read(human, id)?;
-        if op.phase != "stopped" {
-            anyhow::bail!("Restart requires an observed stopped operation");
-        }
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        Ok(conn.execute("INSERT INTO bot_state(key,value) SELECT ?,? WHERE EXISTS(SELECT 1 FROM stop_operations WHERE id=? AND human=? AND phase='stopped') ON CONFLICT(key) DO NOTHING",params![format!("stop_restart:{id}"),format!("armed:{}",self.instance_id),id,human])? == 1)
-    }
-    pub fn stop_claim_restarts(&self) -> Result<Vec<(i64, String)>> {
-        let mut conn = self.conn.lock().expect("store mutex poisoned");
-        let tx = conn.transaction()?;
-        let rows = {
-            let mut q=tx.prepare("SELECT o.human,o.id FROM stop_operations o JOIN bot_state b ON b.key='stop_restart:'||o.id JOIN users u ON u.tg_user_id=o.human WHERE b.value LIKE 'armed:%' AND b.value!=? AND u.allowed=1")?;
-            q.query_map([format!("armed:{}", self.instance_id)], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<(i64, String)>>>()?
-        };
-        for (_, id) in &rows {
-            tx.execute(
-                "UPDATE bot_state SET value='claimed' WHERE key=? AND value LIKE 'armed:%'",
-                [format!("stop_restart:{id}")],
-            )?;
-        }
-        tx.commit()?;
-        Ok(rows)
-    }
     pub fn stop_latest(&self, human: i64) -> Result<Option<String>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         Ok(conn.query_row("SELECT id FROM stop_operations WHERE human=? AND phase!='superseded' ORDER BY rowid DESC LIMIT 1",[human],|r|r.get(0)).optional()?)
@@ -195,14 +156,6 @@ impl Store {
         }
         Ok(())
     }
-    pub fn stop_binding(&self, human: i64, target: &StopTarget) -> Result<()> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        let valid:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id WHERE s.chat_id=? AND s.thread_id=? AND s.creator_user_id=? AND u.allowed=1 AND s.codex_thread_id IS ?)",params![target.key.chat_id,target.key.thread_id,human,target.native],|r|r.get(0))?;
-        if !valid {
-            anyhow::bail!("Stop destination binding or owner changed");
-        }
-        Ok(())
-    }
     /// Admission epochs survive release and restart: old queue entries never revive.
     pub fn stop_admission_epoch(&self, key: SessionKey) -> Result<String> {
         let conn = self.conn.lock().expect("store mutex poisoned");
@@ -211,131 +164,6 @@ impl Store {
     pub fn stop_fenced(&self, key: SessionKey) -> Result<bool> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         fenced_on(&conn, key)
-    }
-    pub fn stop_validate_resume(&self, id: &str, key: SessionKey, human: i64) -> Result<()> {
-        let op = self.stop_read(human, id)?;
-        if op.phase != "resuming" {
-            anyhow::bail!("Resume operation no longer admits native work");
-        }
-        let target = op
-            .targets
-            .iter()
-            .find(|t| t.key == key)
-            .context("Resume is outside this Stop scope")?;
-        if !matches!(
-            target.phase.as_str(),
-            "resume_intent" | "resume_queued" | "resume_submitting"
-        ) {
-            anyhow::bail!("Resume input already transmitted or unconfirmed");
-        }
-        self.stop_binding(human, target)?;
-        if self
-            .bot_state_value(&format!(
-                "native_writer_hold:{}:{}",
-                key.chat_id, key.thread_id
-            ))?
-            .is_some()
-        {
-            anyhow::bail!("Independent maintenance hold remains");
-        }
-        Ok(())
-    }
-    pub fn stop_retain_input(&self, id: i64) -> Result<()> {
-        self.conn.lock().expect("store mutex poisoned").execute("UPDATE incoming_updates SET status='stop_held',updated_at=? WHERE update_id=? AND turn_id IS NULL AND status IN ('processing','queued')",params![now_string(),id])?;
-        Ok(())
-    }
-    pub fn stop_resume_event(
-        &self,
-        id: &str,
-        key: SessionKey,
-        phase: &str,
-        local: Option<i64>,
-        native: Option<&str>,
-    ) -> Result<Vec<SessionKey>> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        let doc: String = conn.query_row(
-            "SELECT document FROM stop_operations WHERE id=?",
-            [id],
-            |r| r.get(0),
-        )?;
-        let mut op: StopOperation = serde_json::from_str(&doc)?;
-        let t = op
-            .targets
-            .iter_mut()
-            .find(|t| t.key == key)
-            .context("Resume target missing")?;
-        if phase == "resume_queued" && t.phase != "resume_intent" {
-            return Ok(vec![]);
-        }
-        if phase == "resume_accepted" && t.phase.starts_with("resume_turn_") {
-            return Ok(vec![]);
-        }
-        if let Some(local) = local {
-            if t.resume_turn.is_some_and(|old| old != local) {
-                anyhow::bail!("Resume physical execution changed");
-            }
-        }
-        t.phase = phase.to_string();
-        if local.is_some() {
-            t.resume_turn = local;
-        }
-        if let Some(native) = native {
-            t.physical = Some(native.into());
-        }
-        let current: String =
-            conn.query_row("SELECT phase FROM stop_operations WHERE id=?", [id], |r| {
-                r.get(0)
-            })?;
-        if matches!(
-            current.as_str(),
-            "resuming" | "resumed" | "resumed_with_failures"
-        ) && op.targets.iter().all(|t| {
-            matches!(
-                t.phase.as_str(),
-                "resume_accepted"
-                    | "resume_turn_completed"
-                    | "resume_turn_failed"
-                    | "resume_turn_interrupted"
-                    | "resume_unchanged"
-            )
-        }) {
-            op.phase = if op.targets.iter().any(|t| {
-                matches!(
-                    t.phase.as_str(),
-                    "resume_turn_failed" | "resume_turn_interrupted"
-                )
-            }) {
-                "resumed_with_failures"
-            } else {
-                "resumed"
-            }
-            .into();
-        } else {
-            op.phase = current.clone();
-        }
-        conn.execute(
-            "UPDATE stop_operations SET phase=?,document=? WHERE id=?",
-            params![op.phase, serde_json::to_string(&op)?, id],
-        )?;
-        Ok(
-            if current == "resuming"
-                && matches!(op.phase.as_str(), "resumed" | "resumed_with_failures")
-            {
-                op.targets.into_iter().map(|target| target.key).collect()
-            } else {
-                vec![]
-            },
-        )
-    }
-    pub fn stop_metadata(&self, human: i64) -> Result<Value> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        let mut q=conn.prepare("SELECT id,phase FROM stop_operations WHERE human=? AND phase NOT IN ('resumed','resumed_with_failures','released','superseded') ORDER BY rowid DESC")?;
-        let rows = q
-            .query_map([human], |r| {
-                Ok(json!({"id":r.get::<_,String>(0)?,"state":r.get::<_,String>(1)?}))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(json!(rows))
     }
 }
 
@@ -409,168 +237,5 @@ mod tests {
         let (op, _) = store.stop_begin(100, "all").unwrap();
         assert_eq!(op.targets.len(), 200);
         assert!(store.stop_fenced(SessionKey::new(100, Some(200))).unwrap());
-    }
-    #[test]
-    fn retired_admission_and_explicit_restart_request_survive_reboot_once() {
-        let tmp = tempfile::tempdir().unwrap();
-        let db = tmp.path().join("stop.sqlite");
-        let store = Store::open(&db, &[100], &defaults()).unwrap();
-        let key = SessionKey::new(100, Some(7));
-        store.ensure_session(key, 100, &defaults()).unwrap();
-        let before = store.stop_admission_epoch(key).unwrap();
-        let update:crate::telegram::Update=serde_json::from_value(serde_json::json!({"update_id":10,"message":{"message_id":1,"date":1,"chat":{"id":100,"type":"private"},"from":{"id":100,"is_bot":false,"first_name":"Synthetic"},"message_thread_id":7,"text":"slow attachment"}})).unwrap();
-        store.admit_update(&update).unwrap();
-
-        let (mut op, _) = store.stop_begin(100, "stop").unwrap();
-        assert_ne!(before, store.stop_admission_epoch(key).unwrap());
-        assert_eq!(
-            store.bot_state_value("stop_input_epoch:10").unwrap(),
-            Some(before.clone())
-        );
-
-        op.phase = "stopped".into();
-        store.stop_save(&op, "stopping").unwrap();
-        assert!(store.stop_arm_restart(100, &op.id).unwrap());
-        assert!(!store.stop_arm_restart(100, &op.id).unwrap());
-        assert!(store.stop_claim_restarts().unwrap().is_empty()); // Not the same boot.
-        drop(store);
-        let store = Store::open(&db, &[100], &defaults()).unwrap();
-        assert_eq!(
-            store.stop_claim_restarts().unwrap(),
-            vec![(100, op.id.clone())]
-        );
-        assert!(store.stop_claim_restarts().unwrap().is_empty());
-        op.phase = "released".into();
-        store.stop_save(&op, "stopped").unwrap();
-        assert!(!store.stop_fenced(key).unwrap());
-        assert_ne!(before, store.stop_admission_epoch(key).unwrap());
-    }
-    #[test]
-    fn resume_does_not_open_admission_or_claim_delivery_from_queue_attempts() {
-        let tmp = tempfile::tempdir().unwrap();
-        let db = tmp.path().join("stop.sqlite");
-        let store = Store::open(&db, &[100], &defaults()).unwrap();
-        let key = SessionKey::new(100, Some(7));
-        store.ensure_session(key, 100, &defaults()).unwrap();
-        let (mut op, _) = store.stop_begin(100, "stop").unwrap();
-        op.phase = "stopped".into();
-        op.targets[0].phase = "native_stopped".into();
-        store.stop_save(&op, "stopping").unwrap();
-        op.phase = "resuming".into();
-        op.targets[0].phase = "resume_intent".into();
-        store.stop_save(&op, "stopped").unwrap();
-        assert!(store.stop_fenced(key).unwrap());
-        store.stop_validate_resume(&op.id, key, 100).unwrap();
-        assert!(
-            store
-                .stop_resume_event(&op.id, key, "resume_queued", None, None)
-                .unwrap()
-                .is_empty()
-        );
-        assert!(store.stop_fenced(key).unwrap());
-        assert_eq!(store.stop_read(100, &op.id).unwrap().phase, "resuming");
-        assert_eq!(
-            store
-                .stop_resume_event(&op.id, key, "resume_accepted", Some(99), Some("physical"))
-                .unwrap(),
-            vec![key]
-        );
-        assert!(!store.stop_fenced(key).unwrap());
-        assert_eq!(store.stop_read(100, &op.id).unwrap().phase, "resumed");
-        store
-            .stop_resume_event(&op.id, key, "resume_queued", None, None)
-            .unwrap();
-        assert_eq!(
-            store.stop_read(100, &op.id).unwrap().targets[0].phase,
-            "resume_accepted"
-        );
-        assert!(store.stop_validate_resume(&op.id, key, 100).is_err());
-        store
-            .stop_resume_event(
-                &op.id,
-                key,
-                "resume_turn_failed",
-                Some(99),
-                Some("physical"),
-            )
-            .unwrap();
-        assert_eq!(
-            store.stop_read(100, &op.id).unwrap().phase,
-            "resumed_with_failures"
-        );
-        assert!(!store.stop_fenced(key).unwrap()); // An accepted failed turn is never replayed.
-    }
-    /// Crosscheck 7a and 7c: a stop of one topic (one that the way back
-    /// once wrote) holds that topic alone, survives a restart, never stands in
-    /// for a new stop of every topic, keeps its scope through the
-    /// coordinator's own writes, and holds the topic's retained returns
-    /// until it is lifted; then each is selected and handed once.
-    #[test]
-    fn a_stop_of_one_topic_holds_that_topic_alone_and_its_retained_returns() {
-        let tmp = tempfile::tempdir().unwrap();
-        let db = tmp.path().join("stop.sqlite");
-        let store = Store::open(&db, &[100], &defaults()).unwrap();
-        let (stopped, other) = (SessionKey::new(100, Some(7)), SessionKey::new(100, Some(8)));
-        store.ensure_session(stopped, 100, &defaults()).unwrap();
-        store.ensure_session(other, 100, &defaults()).unwrap();
-        let id = "core-stop-100-7-5";
-        let doc = json!({"id": id, "human": 100, "phase": "stopped", "scope": "topic", "targets": [{
-            "key": {"chat_id": 100, "thread_id": 7}, "native": null, "was_busy": false, "before": null,
-            "paused": null, "phase": "native_stopped", "reason": "stopped on the new engine",
-            "resume_turn": null, "physical": null}]});
-        store.conn.lock().unwrap().execute(
-            "INSERT INTO stop_operations(id,human,nonce,phase,document) VALUES(?1,100,?1,'stopped',?2)",
-            params![id, doc.to_string()],
-        ).unwrap();
-        store
-            .engine_flag_return_retain(stopped, 100, "ret:a", "for the stopped topic")
-            .unwrap();
-        store
-            .engine_flag_return_retain(other, 100, "ret:b", "for the other topic")
-            .unwrap();
-        let due = |s: &Store| -> Vec<String> {
-            s.engine_flag_returns_due(0, false)
-                .unwrap()
-                .into_iter()
-                .map(|r| r.1)
-                .collect()
-        };
-        assert!(store.stop_fenced(stopped).unwrap());
-        assert!(!store.stop_fenced(other).unwrap());
-        assert_eq!(store.stop_holding(stopped).unwrap().as_deref(), Some(id));
-        assert_eq!(due(&store), vec!["ret:b".to_string()]);
-        drop(store);
-        let store = Store::open(&db, &[100], &defaults()).unwrap();
-        assert!(store.stop_fenced(stopped).unwrap() && !store.stop_fenced(other).unwrap());
-        assert_eq!(due(&store), vec!["ret:b".to_string()]);
-        // A stop of every topic is a new operation, not this one.
-        let (mut all, fresh) = store.stop_begin(100, "every-topic").unwrap();
-        assert!(fresh && all.id != id && store.stop_fenced(other).unwrap());
-        all.phase = "released".into();
-        store.stop_save(&all, "stopping").unwrap();
-        // Lifted by the human: its scope kept through the coordinator's write.
-        let mut op = store.stop_read(100, id).unwrap();
-        assert_eq!(op.scope.as_deref(), Some("topic"));
-        op.phase = "resuming".into();
-        store.stop_save(&op, "stopped").unwrap();
-        assert!(
-            !store.stop_fenced(other).unwrap(),
-            "a resuming topic stop holds its topic alone"
-        );
-        op.phase = "released".into();
-        store.stop_save(&op, "resuming").unwrap();
-        assert!(!store.stop_fenced(stopped).unwrap());
-        assert_eq!(due(&store), vec!["ret:a".to_string(), "ret:b".to_string()]);
-        assert!(
-            store
-                .engine_flag_return_move("ret:a", ",retained,", "handing")
-                .unwrap()
-        );
-        assert!(
-            !store
-                .engine_flag_return_move("ret:a", ",retained,", "handing")
-                .unwrap()
-        );
-        assert_eq!(due(&store), vec!["ret:b".to_string()]);
     }
 }

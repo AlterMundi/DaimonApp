@@ -2,7 +2,7 @@
 //! the being is a commission of the conversation that is that body
 //! (`new_core_conversation`), and its answer goes back signed as it.
 //!
-//! The request is a direct obligation of the ledger both engines share, asked
+//! The request is a direct obligation of the ledger, asked
 //! by `matrix:BODY` (the body that signed it) and kept under the message's
 //! identity: it survives a restart of either side and is handed once. The
 //! conversation's entry says which body it answered as and whether that body
@@ -31,23 +31,18 @@ const SIGNED_LIMIT: usize = 16384;
 /// How long the operator's command waits for the end; `status` reads it later.
 const PATIENCE: Duration = Duration::from_secs(1800);
 
-/// The conversation of the new core that runs what this body is asked, or
-/// None: the old engine's worker does. Refused, before anything is sent, where
-/// neither can.
-pub(in crate::app) fn runs_in(app: &App, config: &ForegroundConfig) -> Result<Option<String>> {
-    let Some(named) = &config.new_core_conversation else {
-        anyhow::ensure!(
-            !app.shared.engine_flag.old_engine_off(),
-            "The old engine is switched off and no conversation of the new core is named for this body (new_core_conversation): nothing was sent"
-        );
-        return Ok(None);
-    };
+/// The conversation of the new core that runs what this body is asked. Refused,
+/// before anything is sent, where there is none.
+pub(in crate::app) fn runs_in(app: &App, config: &ForegroundConfig) -> Result<String> {
+    let named = (config.new_core_conversation.as_ref()).context(
+        "No conversation of the new core is named for this body (new_core_conversation): nothing was sent",
+    )?;
     let key = config.new_core_key().context("Invalid conversation")?;
     anyhow::ensure!(
         super::super::new_core::owned_by_new(app, key),
         "The conversation named for this body ({named}) is not one of the new core: nothing was sent"
     );
-    Ok(Some(named.clone()))
+    Ok(named.clone())
 }
 
 fn obligation_id(event: &str) -> String {
@@ -550,7 +545,7 @@ fn hand(app: &App, cfg: &InteractionConfig, c: &WeCommission) -> Result<()> {
         .and_then(|engine| cfg.matrix_foreground(engine))
         .context("Selected native foreground route is unavailable")?;
     anyhow::ensure!(
-        runs_in(app, config)?.as_deref() == Some(c.conversation.as_str()),
+        runs_in(app, config)? == c.conversation.as_str(),
         "Another conversation is named for this body now"
     );
     let (author, event) = (&c.original.author, &c.original.event_id);

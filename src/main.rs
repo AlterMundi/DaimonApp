@@ -3,10 +3,8 @@ mod ascii;
 mod backend;
 mod client_surface;
 mod codex;
-mod codex_history;
 mod commands;
 mod config;
-mod continuity;
 mod control_client;
 mod engine_door;
 mod engine_flag;
@@ -20,17 +18,13 @@ mod limits;
 mod model_registry;
 mod models;
 mod render;
-mod repetition;
 mod store;
 mod tele_daimon;
 mod telegram;
-mod transcribe;
-mod user_input;
 mod visual;
 mod voice;
 
 use anyhow::{Context, Result};
-use tokio::time::{Duration, sleep};
 use tracing_subscriber::EnvFilter;
 
 /// Stack of each runtime worker thread. Tokio's default is 2 MiB. An
@@ -56,10 +50,6 @@ async fn run() -> Result<()> {
         .and_then(std::ffi::OsStr::to_str);
     let gateway = executable == Some("daimon-gateway");
     let first = args.get(1).map(String::as_str);
-    // Read-only continuity export and verify (core-spec §2); never starts the Gateway.
-    if first == Some("continuity") && executable != Some("teledaimon") {
-        return continuity::cli(&args[2..]);
-    }
     let adapter_config = match (executable, first) {
         (Some("teledaimon"), Some(path)) if args.len() == 2 && !path.starts_with('-') => Some(path),
         (Some("teledaimon"), _) => anyhow::bail!("Usage: teledaimon CONFIG"),
@@ -137,50 +127,6 @@ async fn run() -> Result<()> {
     if gateway && first == Some("--preflight") {
         anyhow::ensure!(args.len() == 3, "Usage: daimon-gateway --preflight CONFIG");
         let config = config::Config::load_gateway_preflight(args[2].clone().into())?;
-        if let Some(interaction) = &config.interaction {
-            use interaction::ForegroundEngine;
-            let workers = [
-                (
-                    ForegroundEngine::Claude,
-                    interaction.claude_foreground.as_ref(),
-                ),
-                (
-                    ForegroundEngine::Goose,
-                    interaction.goose_foreground.as_ref(),
-                ),
-                (ForegroundEngine::Muse, interaction.muse_foreground.as_ref()),
-                (
-                    ForegroundEngine::Antigravity,
-                    interaction.antigravity_foreground.as_ref(),
-                ),
-                (
-                    ForegroundEngine::Antigravity,
-                    interaction.antigravity_matrix_foreground.as_ref(),
-                ),
-            ];
-            for (engine, worker) in workers {
-                let Some(command) =
-                    worker.and_then(|worker| worker.worker_preflight_command.as_deref())
-                else {
-                    continue;
-                };
-                use std::process::Stdio;
-                let mut process = tokio::process::Command::new(&command[0]);
-                process
-                    .args(&command[1..])
-                    .env_clear()
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .kill_on_drop(true);
-                let result = tokio::time::timeout(Duration::from_secs(8), process.status()).await;
-                anyhow::ensure!(
-                    matches!(result, Ok(Ok(status)) if status.success()),
-                    "{} worker package preflight failed",
-                    engine.name()
-                );
-            }
-        }
         if store::Store::preflight_receiving(&config)? {
             println!("Gateway profile and selected Reports record are readable.");
         } else {
@@ -198,19 +144,10 @@ async fn run() -> Result<()> {
         let config = load_config(args[2].clone().into())?;
         return control_client::new_core_mcp(&config, &args[3]).await;
     }
-    if first == Some("--controller") {
-        if args.len() != 4 {
-            anyhow::bail!(
-                "Usage: {} --controller TURN_ACCESS_FILE OPERATION_JSON",
-                executable.unwrap_or("daimon-gateway")
-            );
-        }
-        return control_client::controller(std::path::Path::new(&args[2]), &args[3]).await;
-    }
     if first == Some("--control") {
         if owner_control_command(&args).is_none() {
             anyhow::bail!(
-                "Usage: {} --control CONFIG stop status ID|resume ID; attach-active CHAT TOPIC NATIVE_THREAD NATIVE_TURN; coordination graph [JSON]; presentation list|before DELIVERY_CURSOR NATIVE_CURSOR [MATRIX_CURSOR]|part SOURCE REVISION OFFSET; creation empty JSON|status-original UPDATE|status ID|reconcile ID EVENT_UPDATE|resume ID; workflow status ID|result ID STEP REVISION OFFSET|recover ID REVISION; input submit|retry JSON|recover-retained-telegram INSTRUCTION|status UUID|list CURSOR|silent list|silent settle INSTRUCTION REASON; requests list CURSOR|detail ID OFFSET [REVISION]|decide JSON; matrix status UUID|return JSON; topics list DAYS|notices NATIVE_THREAD [AFTER]; heartbeat status|pause|resume GENERATION|select-review GENERATION CONTRACT_JSON|configure-resources GENERATION CONTRACT_JSON|renew-window GENERATION PREVIOUS_EXPIRY_MS NEW_EXPIRY_MS|renew-observation GENERATION PREVIOUS_EXPIRY_MS NEW_EXPIRY_MS [MAX_CHECKS]; observer observe #Topic [--retry]|summary #Topic|sources #Topic; general deliveries|settle-uncertain DELIVERY_ID EVIDENCE; quota arm INSTRUCTION AUTHORIZATION_UPDATE COMPLETED_LOCAL_TURN RETURN_IDS",
+                "Usage: {} --control CONFIG stop status [ID]|resume [ID]|release [ID]; arbiter usage [LIMIT]; coordination graph [JSON]; presentation list|before DELIVERY_CURSOR NATIVE_CURSOR [MATRIX_CURSOR]|part SOURCE REVISION OFFSET; input submit|retry JSON|status UUID|list CURSOR|delivery UUID|retire-unsent UUID; requests list CURSOR|detail ID OFFSET [REVISION]|decide JSON; matrix status UUID|return JSON; topics list DAYS|publications|archive|restore|archived; heartbeat status|pause|resume GENERATION|select-review GENERATION CONTRACT_JSON|configure-resources GENERATION CONTRACT_JSON|renew-window GENERATION PREVIOUS_EXPIRY_MS NEW_EXPIRY_MS|renew-observation GENERATION PREVIOUS_EXPIRY_MS NEW_EXPIRY_MS [MAX_CHECKS]",
                 executable.unwrap_or("daimon-gateway")
             );
         }
@@ -246,9 +183,6 @@ async fn run() -> Result<()> {
         return Ok(());
     }
     init_logging(!gateway);
-    if let Some(delay_ms) = restart_delay_ms_from_env() {
-        sleep(Duration::from_millis(delay_ms)).await;
-    }
 
     let config_path = match (gateway, first) {
         (true, Some(path)) if args.len() == 2 && !path.starts_with('-') => path,
@@ -294,23 +228,14 @@ fn init_logging(load_dotenv: bool) {
         .init();
 }
 
-fn restart_delay_ms_from_env() -> Option<u64> {
-    std::env::var("TELECODEX_RESTART_DELAY_MS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|value| *value > 0)
-}
-
 fn owner_control_command(args: &[String]) -> Option<String> {
     if args.len() < 5 {
         return None;
     }
     match args[3].as_str() {
         "stop" => Some(args[4..].join(" ")),
-        "attach-active" | "presentation" | "input" | "requests" | "matrix" | "observer"
-        | "heartbeat" | "topics" | "goal" | "workflow" | "creation" | "owner-action" | "quota"
-        | "coordination" | "hold" | "rollout" | "arbiter" | "new-core" | "maintenance"
-        | "general" => Some(args[3..].join(" ")),
+        "presentation" | "input" | "requests" | "matrix" | "heartbeat" | "topics"
+        | "owner-action" | "coordination" | "arbiter" | "new-core" => Some(args[3..].join(" ")),
         _ => None,
     }
 }
@@ -319,68 +244,28 @@ fn owner_control_command(args: &[String]) -> Option<String> {
 mod control_cli_tests {
     use super::owner_control_command;
     #[test]
-    fn workflow_owner_cli_keeps_verb_and_exact_revision() {
-        let args = |tail: &[&str]| {
-            [vec!["telecodex", "--control", "config.toml"], tail.to_vec()]
+    fn the_owner_cli_knows_only_what_the_gateway_answers() {
+        let command = |tail: &[&str]| {
+            let args = [&["telecodex", "--control", "config.toml"], tail]
                 .concat()
                 .into_iter()
                 .map(str::to_owned)
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            owner_control_command(&args)
         };
+        for tail in [
+            vec!["topics", "list", "7"],
+            vec!["arbiter", "usage", "20"],
+            vec!["input", "submit", r#"{"text":"two words"}"#],
+        ] {
+            assert_eq!(command(&tail), Some(tail.join(" ")));
+        }
         assert_eq!(
-            owner_control_command(&args(&["creation", "reconcile", "id", "22"])).as_deref(),
-            Some("creation reconcile id 22")
-        );
-        assert_eq!(
-            owner_control_command(&args(&["workflow", "status", "id"])).as_deref(),
-            Some("workflow status id")
-        );
-        assert_eq!(
-            owner_control_command(&args(&["workflow", "recover", "id", "revision"])).as_deref(),
-            Some("workflow recover id revision")
-        );
-        assert_eq!(
-            owner_control_command(&args(&["stop", "status", "id"])).as_deref(),
+            command(&["stop", "status", "id"]).as_deref(),
             Some("status id")
         );
-        assert!(owner_control_command(&args(&["unknown", "id"])).is_none());
-        assert_eq!(
-            owner_control_command(&args(&[
-                "general",
-                "settle-uncertain",
-                "id",
-                "the evidence"
-            ]))
-            .as_deref(),
-            Some("general settle-uncertain id the evidence")
-        );
-        assert_eq!(
-            owner_control_command(&args(&["general", "deliveries"])).as_deref(),
-            Some("general deliveries")
-        );
-        assert_eq!(
-            owner_control_command(&args(&["rollout", "cancel", "operation-id"])).as_deref(),
-            Some("rollout cancel operation-id")
-        );
-        assert_eq!(
-            owner_control_command(&args(&["rollout", "begin", "operation-id", "600"])).as_deref(),
-            Some("rollout begin operation-id 600")
-        );
-        assert_eq!(
-            owner_control_command(&args(&["arbiter", "usage", "20"])).as_deref(),
-            Some("arbiter usage 20")
-        );
-        assert_eq!(
-            owner_control_command(&args(&[
-                "maintenance",
-                "writer-hold",
-                "release",
-                "160773344",
-                "352477",
-                "cutover-1829:x"
-            ]))
-            .as_deref(),
-            Some("maintenance writer-hold release 160773344 352477 cutover-1829:x")
-        );
+        for gone in ["unknown", "workflow", "creation", "rollout", "general"] {
+            assert!(command(&[gone, "status", "id"]).is_none(), "{gone}");
+        }
     }
 }

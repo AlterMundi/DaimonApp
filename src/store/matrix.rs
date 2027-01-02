@@ -156,7 +156,7 @@ impl Store {
         Ok(())
     }
 
-    /// [`Self::interaction_matrix_prepare_of`] for an original of this engine.
+    /// [`Self::interaction_matrix_prepare_of`] for an original of this Gateway.
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn interaction_matrix_prepare(
@@ -188,7 +188,7 @@ impl Store {
     /// Freeze selected original content, destination and return scope atomically.
     /// There is no native write or receiving model call at this boundary.
     /// `written`: the original as the flag journal keeps it, for a conversation
-    /// of the new core, which has no turn of this engine to find it by.
+    /// of the new core, which has no turn of this Gateway to find it by.
     #[allow(clippy::too_many_arguments)]
     pub fn interaction_matrix_prepare_of(
         &self,
@@ -785,10 +785,7 @@ mod tests {
                     session_key: entry,
                     from_user_id: 100,
                     prompt: "Owning entry context".into(),
-                    runtime_instructions: None,
-                    attachments: vec![],
                     review_mode: None,
-                    override_search_mode: None,
                 },
             )
             .unwrap();
@@ -1313,158 +1310,6 @@ mod tests {
     }
 
     #[test]
-    fn direct_receipt_leaves_the_first_matrix_selection_available() {
-        let (_file, store, entry) = setup();
-        let reference = original(&store, entry, 27);
-        let (mut source, _) = store
-            .interaction_entry_original(entry, 100, "entry-native", &reference, "telegram:fixture")
-            .unwrap();
-        {
-            let conn = store.conn.lock().unwrap();
-            super::super::interaction::retain_direct_parent_on(
-                &conn,
-                &source,
-                entry,
-                &store.instance_id,
-            )
-            .unwrap();
-        }
-        let target = store
-            .ensure_session(
-                SessionKey::new(100, Some(7)),
-                100,
-                &super::super::tests::defaults(),
-            )
-            .unwrap();
-        store
-            .set_session_codex_thread(target.key, "local-target")
-            .unwrap();
-        source.target_sessions = vec![target.id];
-        assert_eq!(prepare(&store, entry, &reference)["new_request"], true);
-        assert!(
-            store
-                .interaction_admit(&source, target.key, RequestRelation::New)
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn selected_original_return_binding_and_native_identity_are_not_model_rewrites() {
-        let (_file, store, entry) = setup();
-        let reference = original(&store, entry, 20);
-        let result = prepare(&store, entry, &reference);
-        let request = &result["request"];
-        assert_eq!(
-            request["original"]["text"],
-            "The exact retained question 20"
-        );
-        assert_eq!(
-            request["original"]["origin"],
-            json!({"chat_id":100,"thread_id":1,"message_id":20})
-        );
-        assert_eq!(result["phase"], "awaiting_execution");
-        assert_eq!(result["current"], true);
-        assert_eq!(prepare(&store, entry, &reference)["new_request"], false);
-        assert!(
-            store
-                .interaction_matrix_prepare(
-                    entry,
-                    100,
-                    "entry-native",
-                    &reference,
-                    "telegram:fixture",
-                    "Other",
-                    &MatrixDestination::Being {
-                        being_ref: format!("dm:being:v1:{}", "C".repeat(43))
-                    },
-                    RequestRelation::New,
-                    &CancellationToken::new()
-                )
-                .is_err()
-        );
-        assert!(
-            store
-                .interaction_entry_original(
-                    entry,
-                    100,
-                    "entry-native",
-                    &reference,
-                    "telegram:fixture"
-                )
-                .is_err()
-        );
-        let callback = reply(request);
-        let received = store
-            .interaction_matrix_return(100, entry, &callback)
-            .unwrap();
-        assert_eq!(received["results"][0]["result"]["text"], callback.text);
-        store
-            .interaction_matrix_return(100, entry, &callback)
-            .unwrap();
-        let mut changed = callback.clone();
-        changed.text = "Different bytes under the same SDK event".into();
-        assert!(
-            store
-                .interaction_matrix_return(100, entry, &changed)
-                .is_err()
-        );
-        assert_eq!(
-            store
-                .interaction_matrix_status(100, entry, &callback.request)
-                .unwrap()["results"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
-    }
-    #[test]
-    fn raced_telegram_creation_and_renamed_channel_cannot_reselect_original() {
-        let (_file, store, entry) = setup();
-        let reference = original(&store, entry, 26);
-        // Creation's preliminary read succeeds before its awaited context work.
-        store
-            .interaction_entry_original(entry, 100, "entry-native", &reference, "")
-            .unwrap();
-        let selected = prepare(&store, entry, &reference);
-        // Its actual transaction must see the intervening Matrix reservation.
-        assert!(
-            store
-                .interaction_prepare_creation(
-                    entry,
-                    100,
-                    "entry-native",
-                    reference.clone(),
-                    "Other",
-                    "Independent work",
-                    &json!({}),
-                    &CancellationToken::new()
-                )
-                .is_err()
-        );
-        assert!(
-            store
-                .interaction_creation_for_input(entry, 100, reference.clone())
-                .is_err()
-        );
-        let retained = store
-            .interaction_matrix_prepare(
-                entry,
-                100,
-                "entry-native",
-                &reference,
-                "telegram:renamed",
-                "SelectedPeer",
-                &destination(),
-                RequestRelation::New,
-                &CancellationToken::new(),
-            )
-            .unwrap();
-        assert_eq!(retained["request"], selected["request"]);
-        assert_eq!(retained["new_request"], false);
-    }
-
-    #[test]
     fn selection_before_native_ack_preserves_disposition_and_external_cursor() {
         use super::super::conversation_inputs::ConversationInputEvent as E;
         let (_file, store, entry) = setup();
@@ -1495,13 +1340,6 @@ mod tests {
             )
             .unwrap();
         let selected = prepare(&store, entry, &InputReference::Conversation(id.clone()));
-        assert_eq!(
-            store
-                .conversation_input_event(100, &id, E::Accepted { local_turn: local })
-                .unwrap()
-                .phase,
-            "matrix_requested"
-        );
         let callback = reply(&selected["request"]);
         store
             .interaction_matrix_return(100, entry, &callback)
@@ -1681,57 +1519,6 @@ mod tests {
         );
     }
     #[test]
-    fn local_native_admission_and_crossbody_selection_are_mutually_exclusive() {
-        let (_file, store, entry) = setup();
-        let reference = original(&store, entry, 22);
-        let worker = SessionKey::new(100, Some(7));
-        let target = store
-            .ensure_session(worker, 100, &super::super::tests::defaults())
-            .unwrap();
-        store
-            .set_session_codex_thread(worker, "worker-native")
-            .unwrap();
-        let (mut source, _) = store
-            .interaction_entry_original(entry, 100, "entry-native", &reference, "telegram:fixture")
-            .unwrap();
-        source.target_sessions = vec![target.id];
-        let selected = prepare(&store, entry, &reference);
-        assert!(
-            store
-                .interaction_admit(&source, worker, RequestRelation::New)
-                .is_err()
-        );
-        assert_eq!(
-            store
-                .interaction_matrix_status(100, entry, selected["request"]["id"].as_str().unwrap())
-                .unwrap()["phase"],
-            "awaiting_execution"
-        );
-        let second = original(&store, entry, 23);
-        let (mut local, _) = store
-            .interaction_entry_original(entry, 100, "entry-native", &second, "telegram:fixture")
-            .unwrap();
-        local.target_sessions = vec![target.id];
-        store
-            .interaction_admit(&local, worker, RequestRelation::New)
-            .unwrap();
-        assert!(
-            store
-                .interaction_matrix_prepare(
-                    entry,
-                    100,
-                    "entry-native",
-                    &second,
-                    "telegram:fixture",
-                    "SelectedPeer",
-                    &destination(),
-                    RequestRelation::New,
-                    &CancellationToken::new()
-                )
-                .is_err()
-        );
-    }
-    #[test]
     fn explicit_corrections_keep_selected_parent_and_recipient_without_refilling_execution() {
         let (_file, store, entry) = setup();
         let reference = original(&store, entry, 24);
@@ -1763,6 +1550,189 @@ mod tests {
         assert_eq!(
             store.interaction_matrix_status(100, entry, &id).unwrap()["phase"],
             "awaiting_execution"
+        );
+    }
+
+    /// The retained original as this Gateway reads it.
+    fn source(
+        store: &Store,
+        entry: SessionKey,
+        reference: &InputReference,
+    ) -> Result<crate::interaction::SourceInput> {
+        let conn = store.conn.lock().unwrap();
+        Ok(super::super::dialogue::original_on(
+            &conn,
+            entry,
+            100,
+            "entry-native",
+            reference,
+            "telegram:fixture",
+            false,
+        )?
+        .0)
+    }
+
+    #[test]
+    fn direct_receipt_leaves_the_first_matrix_selection_available() {
+        let (_file, store, entry) = setup();
+        let reference = original(&store, entry, 27);
+        let mut source = source(&store, entry, &reference).unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            super::super::interaction::retain_direct_parent_on(
+                &conn,
+                &source,
+                entry,
+                &store.instance_id,
+            )
+            .unwrap();
+        }
+        let target = store
+            .ensure_session(
+                SessionKey::new(100, Some(7)),
+                100,
+                &super::super::tests::defaults(),
+            )
+            .unwrap();
+        store
+            .set_session_codex_thread(target.key, "local-target")
+            .unwrap();
+        source.target_sessions = vec![target.id];
+        assert_eq!(prepare(&store, entry, &reference)["new_request"], true);
+        assert!(
+            store
+                .interaction_admit(&source, target.key, RequestRelation::New)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn selected_original_return_binding_and_native_identity_are_not_model_rewrites() {
+        let (_file, store, entry) = setup();
+        let reference = original(&store, entry, 20);
+        let result = prepare(&store, entry, &reference);
+        let request = &result["request"];
+        assert_eq!(
+            request["original"]["text"],
+            "The exact retained question 20"
+        );
+        assert_eq!(
+            request["original"]["origin"],
+            json!({"chat_id":100,"thread_id":1,"message_id":20})
+        );
+        assert_eq!(result["phase"], "awaiting_execution");
+        assert_eq!(result["current"], true);
+        assert_eq!(prepare(&store, entry, &reference)["new_request"], false);
+        assert!(
+            store
+                .interaction_matrix_prepare(
+                    entry,
+                    100,
+                    "entry-native",
+                    &reference,
+                    "telegram:fixture",
+                    "Other",
+                    &MatrixDestination::Being {
+                        being_ref: format!("dm:being:v1:{}", "C".repeat(43))
+                    },
+                    RequestRelation::New,
+                    &CancellationToken::new()
+                )
+                .is_err()
+        );
+        let callback = reply(request);
+        let received = store
+            .interaction_matrix_return(100, entry, &callback)
+            .unwrap();
+        assert_eq!(received["results"][0]["result"]["text"], callback.text);
+        store
+            .interaction_matrix_return(100, entry, &callback)
+            .unwrap();
+        let mut changed = callback.clone();
+        changed.text = "Different bytes under the same SDK event".into();
+        assert!(
+            store
+                .interaction_matrix_return(100, entry, &changed)
+                .is_err()
+        );
+        assert_eq!(
+            store
+                .interaction_matrix_status(100, entry, &callback.request)
+                .unwrap()["results"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_renamed_channel_cannot_reselect_an_original() {
+        let (_file, store, entry) = setup();
+        let reference = original(&store, entry, 26);
+        let selected = prepare(&store, entry, &reference);
+        let retained = store
+            .interaction_matrix_prepare(
+                entry,
+                100,
+                "entry-native",
+                &reference,
+                "telegram:renamed",
+                "SelectedPeer",
+                &destination(),
+                RequestRelation::New,
+                &CancellationToken::new(),
+            )
+            .unwrap();
+        assert_eq!(retained["request"], selected["request"]);
+        assert_eq!(retained["new_request"], false);
+    }
+
+    #[test]
+    fn local_native_admission_and_crossbody_selection_are_mutually_exclusive() {
+        let (_file, store, entry) = setup();
+        let reference = original(&store, entry, 22);
+        let worker = SessionKey::new(100, Some(7));
+        let target = store
+            .ensure_session(worker, 100, &super::super::tests::defaults())
+            .unwrap();
+        store
+            .set_session_codex_thread(worker, "worker-native")
+            .unwrap();
+        let mut first = source(&store, entry, &reference).unwrap();
+        first.target_sessions = vec![target.id];
+        let selected = prepare(&store, entry, &reference);
+        assert!(
+            store
+                .interaction_admit(&first, worker, RequestRelation::New)
+                .is_err()
+        );
+        assert_eq!(
+            store
+                .interaction_matrix_status(100, entry, selected["request"]["id"].as_str().unwrap())
+                .unwrap()["phase"],
+            "awaiting_execution"
+        );
+        let second = original(&store, entry, 23);
+        let mut local = source(&store, entry, &second).unwrap();
+        local.target_sessions = vec![target.id];
+        store
+            .interaction_admit(&local, worker, RequestRelation::New)
+            .unwrap();
+        assert!(
+            store
+                .interaction_matrix_prepare(
+                    entry,
+                    100,
+                    "entry-native",
+                    &second,
+                    "telegram:fixture",
+                    "SelectedPeer",
+                    &destination(),
+                    RequestRelation::New,
+                    &CancellationToken::new()
+                )
+                .is_err()
         );
     }
 }

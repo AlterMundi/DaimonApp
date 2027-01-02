@@ -1,5 +1,5 @@
 //! The alert loop alone: nothing here starts `goal_recovery::run`, so what
-//! arrives does not need the old engine's recovery to exist.
+//! arrives does not need the Gateway's recovery to exist.
 use super::*;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;

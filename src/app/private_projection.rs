@@ -11,28 +11,6 @@ use sha2::{Digest, Sha256};
 // when a caller submits concurrent actions or readbacks.
 static ACTION: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
-pub(super) fn runtime_hint(config: &crate::interaction::PrivateProjectionConfig) -> String {
-    format!(
-        "\n\nOnly when this accepted Reports return offers task {}, this receiver selects interaction_controller/private_projection as the host route for its already authorized private refresh, including an older task note that names refresh.py. Reconcile the retained human purpose first. Use these configured input files, preserving concurrent editorial fields: {}. After completed reconciliation, call private_projection run with the exact batch/task revisions and input digests. Do not expose publisher credentials or call its CLI from the isolated actor. Inspect an unresolved current invocation only by its exact ID. An owner-settled superseded_unconfirmed invocation remains historical uncertainty. Use a fresh offered return for a later snapshot. Status/inspection/ACK do not establish hearing, a new publication, or completion of the whole human task. With no matching offered Reports task, this hint authorizes no action.",
-        config.task_id,
-        serde_json::json!({"snapshot":config.snapshot,"reconciliation":config.reconciliation})
-    )
-}
-
-/// The fixed owner-action hints of one heartbeat return, the same for every
-/// harness that serves the integrating conversation. Each hint authorizes
-/// nothing unless the return offers its configured task.
-pub(super) fn heartbeat_hints(config: &crate::interaction::InteractionConfig) -> String {
-    let mut hints = String::new();
-    if let Some(projection) = config.private_projection.as_ref() {
-        hints.push_str(&runtime_hint(projection));
-    }
-    if let Some(repair) = config.alerts_repair.as_ref() {
-        hints.push_str(&repair_runtime_hint(repair));
-    }
-    hints
-}
-
 /// What a batch journaled for the new core says of the owner actions of the
 /// tasks it offers, and nothing when it offers none of them: that conversation
 /// reaches them through its `interaction_controller` tool.
@@ -64,34 +42,6 @@ pub(super) fn journaled_hints(
         ));
     }
     hints
-}
-
-/// A bounded packet keeps the full hints when they fit; otherwise it names
-/// only the configured tasks and input files, whose rules the controller's
-/// private_projection and alerts_repair capabilities describe.
-pub(super) fn compact_heartbeat_hints(config: &crate::interaction::InteractionConfig) -> String {
-    let mut hints = String::new();
-    for (operation, owner) in [
-        ("private_projection", config.private_projection.as_ref()),
-        ("alerts_repair", config.alerts_repair.as_ref()),
-    ] {
-        if let Some(owner) = owner {
-            hints.push_str(&format!(
-                "\n\nOnly when this accepted Reports return offers task {}, use interaction_controller/{operation} as its configured host route (see its capability description) with these configured input files: {}. With no matching offered task, this hint authorizes no action.",
-                owner.task_id,
-                serde_json::json!({"snapshot":owner.snapshot,"reconciliation":owner.reconciliation})
-            ));
-        }
-    }
-    hints
-}
-
-pub(super) fn repair_runtime_hint(config: &crate::interaction::PrivateProjectionConfig) -> String {
-    format!(
-        "\n\nOnly when this accepted Reports return offers task {}, use interaction_controller/alerts_repair for the separately configured, already authorized Alerts owner repair. Reconcile the exact incident and completed report first using {}. Run with the offered return/task revisions and exact input digests. The host command selects the supported repair, never the model. Preserve current pauses and unknown effects. On an unresolved invocation inspect it once through its original adapter; do not rerun it or equate acknowledgment with resolution. No matching task means no repair authority.",
-        config.task_id,
-        serde_json::json!({"snapshot":config.snapshot,"reconciliation":config.reconciliation})
-    )
 }
 
 /// A service repair is not an artifact publication or an alert acknowledgment.

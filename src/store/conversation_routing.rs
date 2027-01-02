@@ -498,9 +498,8 @@ enum ConversationPin {
 /// What is done with a message for a conversation that a person chose.
 #[derive(Debug)]
 pub(crate) enum ChoiceDecision {
-    /// It goes on. `same` is false only for one that the journal already has,
-    /// which is settled and moves nothing.
-    Goes { same: bool },
+    /// It goes on, also when the journal already has it: it is settled.
+    Goes,
     /// It waits here, marked so; with what could not be read, if that is why.
     Waits(Option<anyhow::Error>),
     /// It goes nowhere: it was cancelled here, for this proof, or it was
@@ -633,39 +632,6 @@ impl Store {
             }))
     }
 
-    /// Revalidate a retained session pin at every native admission boundary.
-    /// Ordinary routes keep their existing admission contract.
-    pub fn conversation_pin_dispatch_allowed(&self, human: i64, instruction: &str) -> Result<bool> {
-        let pinned = {
-            let conn = self.conn.lock().expect("store mutex poisoned");
-            pinned_input_on(&conn, human, instruction)?
-        };
-        if pinned.is_none() {
-            return Ok(true);
-        }
-        // Missing or retired pin authority is a refusal, never an ordinary route.
-        Ok(self
-            .conversation_pinned_instruction(human, instruction)
-            .unwrap_or(false))
-    }
-
-    /// Whether this engine can hand over a message for a conversation that its
-    /// person chose: this path is the one that delivers it, and its files are
-    /// here. It says nothing of the choice, and the new core does not ask it: it
-    /// gets the message, which names the files that are missing.
-    pub(crate) fn conversation_choice_deliverable(
-        &self,
-        human: i64,
-        instruction: &str,
-    ) -> Result<()> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        let Some(input) = pinned_input_on(&conn, human, instruction)? else {
-            return Ok(());
-        };
-        super::conversation_inputs::deliverable_on(&conn, &input)?;
-        super::conversation_inputs::validate_source_attachments(&conn, &input)
-    }
-
     fn may_be_moved(&self, key: SessionKey) -> Result<bool> {
         self.engine_flag.get().map_or(Ok(false), |f| f.foreign(key))
     }
@@ -685,7 +651,7 @@ impl Store {
         let decided = self.choice_decided(human, instruction, target, given);
         let Err(unread) = decided else { return decided };
         if given()? {
-            return Ok(ChoiceDecision::Goes { same: false });
+            return Ok(ChoiceDecision::Goes);
         }
         self.conversation_choice_waits(instruction, human)?;
         Ok(ChoiceDecision::Waits(Some(unread)))
@@ -701,7 +667,7 @@ impl Store {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some(input) = pinned_input_on(&tx, human, instruction)? else {
-            return Ok(ChoiceDecision::Goes { same: true });
+            return Ok(ChoiceDecision::Goes);
         };
         let queued: bool = tx.query_row(
             "SELECT phase='queued' FROM interaction_instructions WHERE id=?1",
@@ -715,8 +681,8 @@ impl Store {
         let pin = choice_on(&tx, human, instruction, &input, target, &moved)?;
         let mark = format!("{CHOICE_WAITS}{instruction}");
         let decision = match pin {
-            ConversationPin::Same => ChoiceDecision::Goes { same: true },
-            _ if given()? => ChoiceDecision::Goes { same: false },
+            ConversationPin::Same => ChoiceDecision::Goes,
+            _ if given()? => ChoiceDecision::Goes,
             ConversationPin::Held => ChoiceDecision::Waits(None),
             ConversationPin::Changed(proof) => {
                 super::interaction::cancel_unsent_on(&tx, instruction, human)?;
@@ -1003,14 +969,8 @@ impl Store {
             .map(|startup| startup.successor_reservation_on(&tx, entry, &selected))
             .transpose()?
             .flatten();
-        let changed = super::interaction::recover_on(
-            &tx,
-            instruction,
-            human,
-            &self.instance_id,
-            paired,
-            None,
-        )?;
+        let changed =
+            super::interaction::recover_on(&tx, instruction, human, &self.instance_id, paired)?;
         if changed && let Some(reservation) = reservation {
             tx.execute(
                 "UPDATE interaction_instructions SET doc=json_set(doc,'$.codex_successor_reservation',json(?2))
@@ -1074,20 +1034,6 @@ impl Store {
         resolve: Option<&str>,
     ) -> Result<Option<ConversationRouteAction>> {
         self.conversation_route_selected(human, id, profile, resolve, None)
-    }
-    pub fn conversation_route_clarified(
-        &self,
-        human: i64,
-        id: &str,
-        profile: &crate::interaction::InteractionConfig,
-        selector: &str,
-        clarification: (
-            &str,
-            &crate::interaction::InputReference,
-            &tokio_util::sync::CancellationToken,
-        ),
-    ) -> Result<Option<ConversationRouteAction>> {
-        self.conversation_route_selected(human, id, profile, Some(selector), Some(clarification))
     }
     fn conversation_route_selected(
         &self,
@@ -1247,7 +1193,7 @@ impl Store {
             && route.is_none()
             && !super::creation::empty_topic_profile_on(&tx, target, human)?
                 .is_some_and(|selected| selected.harness == crate::execution::Harness::Codex)
-            // The new core's needs no route of this engine.
+            // The new core's needs no route of this Gateway.
             && !self.moved(target)
         {
             bail!("Selected portable route is no longer available");
@@ -1398,36 +1344,6 @@ impl Store {
             fresh,
         )))
     }
-    pub fn conversation_pending_routes(
-        &self,
-        human: i64,
-        entry: SessionKey,
-        native: &str,
-    ) -> Result<Value> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        let (_, current) = super::presentation::entry_on(&conn, human, entry)?;
-        if current != native {
-            bail!("Entry native generation changed");
-        }
-        let epoch = super::stopping::admission_epoch_on(&conn, entry)?;
-        let mut query=conn.prepare("SELECT id FROM conversation_inputs WHERE human_id=?1 AND session_id=(SELECT id FROM sessions WHERE chat_id=?2 AND thread_id=?3) AND native_thread=?4 AND phase='awaiting_target' AND retired=0 AND json_extract(doc,'$.epoch')=?5 ORDER BY created_at DESC,id LIMIT 13")?;
-        let ids = query
-            .query_map(
-                params![human, entry.chat_id, entry.thread_id, native, epoch],
-                |r| r.get::<_, String>(0),
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let more = ids.len() > 12;
-        let mut items = Vec::new();
-        for id in ids.into_iter().take(12) {
-            let input = super::conversation_inputs::read_on(&conn, &id, human)?;
-            super::conversation_inputs::eligible_on(&conn, &input)?;
-            items.push(json!({"id":input.id,"text_excerpt":input.text.chars().take(2000).collect::<String>(),"excerpt_bounded":true,"voice":input.voice,"phase":input.phase}));
-        }
-        Ok(
-            json!({"kind":"pending_route_selections","items":items,"more":more,"authority":"Retained original inputs awaiting a destination, not permission to choose without a later human clarification"}),
-        )
-    }
     pub fn conversation_interruption_apply(
         &self,
         human: i64,
@@ -1470,330 +1386,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::interaction::{InputReference, InteractionConfig, RequestRelation};
-    #[test]
-    fn workspace_pin_routes_exact_original_without_integrating_turn_or_router_enrollment() {
-        let (_file, store, mut profile, binding) = setup();
-        profile.targets.clear();
-        let destinations = store
-            .conversation_workspace_destinations(100, profile.entry())
-            .unwrap();
-        let source = destinations["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|v| v["audio_key"] == "100:7")
-            .unwrap();
-        let reference: ConversationReply =
-            serde_json::from_value(source["destination"].clone()).unwrap();
-        let id = capture(
-            &store,
-            &profile,
-            &binding,
-            "#Other Keep these exact human words",
-            Some(reference),
-        );
-        let instruction = worker(store.conversation_route(100, &id, &profile, None).unwrap());
-        assert_eq!(instruction.target, SessionKey::new(100, Some(7)));
-        let original = store
-            .conversation_input_read(100, profile.entry(), &id)
-            .unwrap();
-        assert_eq!(original.text, "#Other Keep these exact human words");
-        assert_eq!(original.phase, "routed");
-        assert_eq!(original.local_turn, None);
-        assert!(
-            store
-                .conversation_pinned_instruction(100, &instruction.id)
-                .unwrap()
-        );
-        assert!(
-            store
-                .conversation_route(100, &id, &profile, None)
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            store
-                .conversation_pin_dispatch_allowed(100, &instruction.id)
-                .unwrap()
-        );
-        {
-            let conn = store.conn.lock().unwrap();
-            conn.execute("UPDATE sessions SET codex_thread_id='replacement' WHERE chat_id=100 AND thread_id=7", []).unwrap();
-        }
-        assert!(
-            !store
-                .conversation_pin_dispatch_allowed(100, &instruction.id)
-                .unwrap()
-        );
-        let conn = store.conn.lock().unwrap();
-        assert_eq!(
-            conn.query_row("SELECT count(*) FROM interaction_enrollments", [], |r| r
-                .get::<_, i64>(0))
-                .unwrap(),
-            0
-        );
-    }
-
-    #[test]
-    fn a_session_born_on_the_new_core_is_a_destination_only_while_that_has_it() {
-        use daimon_engine_flag::{ConversationKey, Engine, FlagStore};
-        let (_file, store, profile, binding) = setup();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("flag.sqlite");
-        let destination = |key: SessionKey| -> Option<ConversationReply> {
-            let all = store
-                .conversation_workspace_destinations(100, profile.entry())
-                .unwrap();
-            let key = format!("{}:{}", key.chat_id, key.thread_id);
-            let mut items = all["items"].as_array().unwrap().iter();
-            items
-                .find(|v| v["audio_key"] == key)
-                .map(|v| serde_json::from_value(v["destination"].clone()).unwrap())
-        };
-        let (alpha, garden) = (SessionKey::new(100, Some(7)), SessionKey::new(100, Some(9)));
-        let bare = SessionKey::new(100, Some(10));
-        let defaults = super::super::tests::defaults();
-        store.new_engine_anchor(garden, 100, &defaults).unwrap();
-        store.ensure_session(bare, 100, &defaults).unwrap();
-        let before = destination(alpha).unwrap();
-        // With no flag, and with one that says nothing of it, it is not one.
-        assert!(destination(garden).is_none());
-        let flag =
-            crate::engine_flag::EngineFlag::open(Some(&crate::engine_flag::EngineFlagConfig {
-                store: path.clone(),
-                topics: vec!["*".into()],
-                cross_engine: false,
-                doors: Default::default(),
-                old_engine_off: false,
-                global_stop: None,
-                goes_on: Default::default(),
-                new_topic_door: None,
-            }))
-            .unwrap();
-        store.set_engine_flag(flag.into()).unwrap();
-        assert!(destination(garden).is_none());
-
-        let mut driver = FlagStore::open(&path).unwrap();
-        for topic in [7, 9, 10] {
-            driver
-                .assign(
-                    &ConversationKey::new(format!("100:{topic}")),
-                    Engine::New,
-                    1,
-                )
-                .unwrap();
-        }
-        let reference = destination(garden).unwrap();
-        // One that never started here nor was born there takes no message.
-        assert!(destination(bare).is_none());
-        // One that had a destination keeps the same, whoever has it.
-        assert_eq!(destination(alpha).unwrap(), before);
-        let send = || {
-            store.conversation_input_capture_reply(
-                100,
-                profile.entry(),
-                &binding,
-                &Uuid::now_v7().to_string(),
-                "Water it",
-                Some(reference.clone()),
-            )
-        };
-        let (input, _) = send().unwrap();
-        let instruction = worker(
-            store
-                .conversation_route(100, &input.id, &profile, None)
-                .unwrap(),
-        );
-        assert_eq!(instruction.target, garden);
-        assert!(
-            store
-                .conversation_pin_dispatch_allowed(100, &instruction.id)
-                .unwrap()
-        );
-
-        // Another owner, or another generation: the reference is refused.
-        let owner = |engine: &str| {
-            rusqlite::Connection::open(&path)
-                .unwrap()
-                .execute(
-                    "UPDATE owners SET engine=?1 WHERE conversation='100:9'",
-                    [engine],
-                )
-                .unwrap();
-        };
-        owner("old");
-        assert!(destination(garden).is_none() && send().is_err());
-        assert!(
-            !store
-                .conversation_pin_dispatch_allowed(100, &instruction.id)
-                .unwrap()
-        );
-        owner("new");
-        assert!(send().is_ok());
-        store
-            .conn
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE conversation_entry_generations SET generation='another'
-                 WHERE session_id=(SELECT id FROM sessions WHERE chat_id=100 AND thread_id=9)",
-                [],
-            )
-            .unwrap();
-        assert!(send().is_err());
-        assert_ne!(destination(garden).unwrap(), reference);
-    }
-
-    #[test]
-    fn workspace_latest_reply_is_exact_owner_bound_and_revalidated_at_dispatch() {
-        let (_file, store, mut profile, binding) = setup();
-        profile.targets.clear();
-        let key = SessionKey::new(100, Some(7));
-        let session = store.get_session(key).unwrap().unwrap();
-        let local = store
-            .record_turn_started(
-                session.id,
-                &TurnRequest {
-                    session_key: key,
-                    from_user_id: 100,
-                    prompt: "Direct work".into(),
-                    runtime_instructions: None,
-                    attachments: vec![],
-                    review_mode: None,
-                    override_search_mode: None,
-                },
-            )
-            .unwrap();
-        store.record_turn_native_thread(local, "native-7").unwrap();
-        store
-            .record_native_message(
-                local,
-                "native-7",
-                "physical",
-                "first",
-                Some("final_answer"),
-                "First result",
-            )
-            .unwrap();
-        let destinations = store
-            .conversation_workspace_destinations(100, profile.entry())
-            .unwrap();
-        let selected = destinations["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|v| v["audio_key"] == "100:7")
-            .unwrap();
-        let reference: ConversationReply =
-            serde_json::from_value(selected["latest_reply"].clone()).unwrap();
-        assert!(reference.source.contains('/'));
-        reference.validate_context().unwrap();
-        store
-            .record_native_message(
-                local,
-                "native-7",
-                "physical",
-                "later",
-                Some("commentary"),
-                "Later progress",
-            )
-            .unwrap();
-        // A newer message does not silently retarget a previously clicked reply.
-        let id = capture(
-            &store,
-            &profile,
-            &binding,
-            "About the first result",
-            Some(reference.clone()),
-        );
-        let instruction = worker(store.conversation_route(100, &id, &profile, None).unwrap());
-        assert_eq!(instruction.target, key);
-        assert!(
-            store
-                .conversation_pin_dispatch_allowed(100, &instruction.id)
-                .unwrap()
-        );
-        assert!(
-            store
-                .conversation_input_read(100, profile.entry(), &id)
-                .unwrap()
-                .local_turn
-                .is_none()
-        );
-        let conn = store.conn.lock().unwrap();
-        let (_, focus, _) =
-            selected_destination_on(&conn, 100, profile.entry(), &reference.source, &|_| {
-                Ok(false)
-            })
-            .unwrap();
-        assert_eq!(focus.session, session.id);
-        // The row suffix cannot select a different owned session's message.
-        drop(conn);
-        let other = store
-            .get_session(SessionKey::new(100, Some(8)))
-            .unwrap()
-            .unwrap();
-        let forged = ConversationReply {
-            source: reference.source.replacen(
-                &format!("session:{}/", session.id),
-                &format!("session:{}/", other.id),
-                1,
-            ),
-            ..reference.clone()
-        };
-        assert!(
-            store
-                .conversation_input_capture_reply(
-                    100,
-                    profile.entry(),
-                    &binding,
-                    &Uuid::now_v7().to_string(),
-                    "Forged",
-                    Some(forged)
-                )
-                .is_err()
-        );
-        let altered = ConversationReply {
-            revision: "0".repeat(64),
-            ..reference.clone()
-        };
-        assert!(
-            store
-                .conversation_input_capture_reply(
-                    100,
-                    profile.entry(),
-                    &binding,
-                    &Uuid::now_v7().to_string(),
-                    "Altered reference",
-                    Some(altered)
-                )
-                .is_err()
-        );
-        store
-            .set_session_codex_thread(key, "replacement-native")
-            .unwrap();
-        assert!(
-            !store
-                .conversation_pin_dispatch_allowed(100, &instruction.id)
-                .unwrap()
-        );
-        assert!(
-            store
-                .conversation_input_capture_reply(
-                    100,
-                    profile.entry(),
-                    &binding,
-                    &Uuid::now_v7().to_string(),
-                    "Stale generation",
-                    Some(reference)
-                )
-                .is_err()
-        );
-        for value in ["1/0", "1/01", "1/2/3", "1/", "0/1", "1/-2"] {
-            assert!(session_parts(value).is_err());
-        }
-    }
+    use crate::interaction::{InteractionConfig, RequestRelation};
 
     #[test]
     fn workspace_pin_refuses_stale_owner_generation_and_foreign_references() {
@@ -1845,92 +1438,6 @@ mod tests {
         assert_eq!(original.local_turn, None);
     }
 
-    #[test]
-    fn integrator_message_reference_is_compact_context_without_a_worker_target() {
-        let (_file, store, profile, binding) = setup();
-        let reference = ConversationReply {
-            source: "native:42".into(),
-            revision: "a".repeat(64),
-            context_only: true,
-        };
-        assert!(reference.validate_context().is_ok());
-        let id = capture(
-            &store,
-            &profile,
-            &binding,
-            "About that earlier answer",
-            Some(reference.clone()),
-        );
-        let original = store
-            .conversation_input_read(100, profile.entry(), &id)
-            .unwrap();
-        assert_eq!(original.reply, Some(reference.clone()));
-        assert!(original.focus.is_none());
-        let rendered = original.rendered();
-        assert!(rendered.contains("native:42"));
-        assert!(rendered.contains("conversation_part"));
-        assert_eq!(original.text, "About that earlier answer");
-        for source in [
-            "native:0",
-            "native:01",
-            "native:-1",
-            "native:9223372036854775808",
-        ] {
-            assert!(
-                ConversationReply {
-                    source: source.into(),
-                    ..reference.clone()
-                }
-                .validate_context()
-                .is_err()
-            );
-        }
-        assert!(
-            ConversationReply {
-                context_only: false,
-                ..reference
-            }
-            .validate_context()
-            .is_err()
-        );
-    }
-    #[test]
-    fn tribu_routing_preserves_authenticated_original_and_single_integrator() {
-        let (_file, store, profile, _) = setup();
-        let source = crate::interaction::TribuSource {
-            record: json!({
-                "schema":"dm.tribu-human-request/v1", "id":"a".repeat(64),
-                "revision":"b".repeat(64), "being_ref":"fixture-being",
-                "human":{"telegram_id":100}, "text":"#Alpha inspect the requested fixture",
-                "attestation":{"kind":"authenticated-telegram-ingress"}
-            }),
-        };
-        let (input, _) = store
-            .conversation_tribu_capture(100, profile.entry(), source.clone(), 20)
-            .unwrap();
-        let action = store
-            .conversation_route(100, &input.id, &profile, None)
-            .unwrap()
-            .unwrap();
-        let ConversationRouteAction::Worker(instruction, _) = action else {
-            panic!("expected existing worker route");
-        };
-        let routed = store.interaction_source(&instruction.id, 100).unwrap();
-        assert_eq!(routed.tribu_source, Some(source));
-        assert_eq!(routed.event_id, input.id);
-        assert_eq!(routed.channel, "conversation");
-        assert_eq!(routed.origin.thread_id, profile.topic_id);
-        assert_eq!(
-            store
-                .get_session(profile.entry())
-                .unwrap()
-                .unwrap()
-                .codex_thread_id
-                .as_deref(),
-            Some("native-1")
-        );
-    }
-
     fn setup() -> (tempfile::NamedTempFile, Store, InteractionConfig, String) {
         let file = tempfile::NamedTempFile::new().unwrap();
         let defaults = super::super::tests::defaults();
@@ -1969,218 +1476,6 @@ mod tests {
             ConversationRouteAction::Worker(i, true) => *i,
             _ => panic!("Expected one new worker instruction"),
         }
-    }
-    #[test]
-    fn closed_clarification_waiting_for_store_lock_cannot_admit() {
-        let (_file, store, p, binding) = setup();
-        let pending = capture(
-            &store,
-            &p,
-            &binding,
-            "#Unknown Preserve this original",
-            None,
-        );
-        assert!(
-            store
-                .conversation_route(100, &pending, &p, None)
-                .unwrap()
-                .is_none()
-        );
-        let later = capture(
-            &store,
-            &p,
-            &binding,
-            "#Beta A later actual human input",
-            None,
-        );
-        worker(store.conversation_route(100, &later, &p, None).unwrap());
-        let reference = InputReference::Conversation(later);
-        let store = std::sync::Arc::new(store);
-        let closed = tokio_util::sync::CancellationToken::new();
-        let guard = store.conn.lock().unwrap();
-        let (send, ready) = std::sync::mpsc::channel();
-        let task_store = store.clone();
-        let task_profile = p.clone();
-        let task_id = pending.clone();
-        let task_closed = closed.clone();
-        let task = std::thread::spawn(move || {
-            send.send(()).unwrap();
-            task_store
-                .conversation_route_clarified(
-                    100,
-                    &task_id,
-                    &task_profile,
-                    "Alpha",
-                    ("native-1", &reference, &task_closed),
-                )
-                .err()
-                .unwrap()
-                .to_string()
-        });
-        ready.recv().unwrap();
-        closed.cancel();
-        drop(guard);
-        assert!(task.join().unwrap().contains("closed before admission"));
-        assert_eq!(
-            store
-                .conversation_input_read(100, p.entry(), &pending)
-                .unwrap()
-                .phase,
-            "awaiting_target"
-        );
-        assert_eq!(
-            store
-                .conn
-                .lock()
-                .unwrap()
-                .query_row("SELECT count(*) FROM interaction_instructions", [], |r| r
-                    .get::<_, i64>(
-                    0
-                ))
-                .unwrap(),
-            1
-        );
-    }
-    #[test]
-    fn old_admission_epoch_does_not_hide_current_pending_routes() {
-        let (_file, store, p, binding) = setup();
-        let old = capture(
-            &store,
-            &p,
-            &binding,
-            "#Unknown Earlier pending original",
-            None,
-        );
-        store.conversation_route(100, &old, &p, None).unwrap();
-        store.conn.lock().unwrap().execute("INSERT INTO bot_state(key,value) VALUES('stop_admission_epoch:100','synthetic-new-epoch')",[]).unwrap();
-        let current = capture(
-            &store,
-            &p,
-            &binding,
-            "#Unknown Current pending original",
-            None,
-        );
-        store.conversation_route(100, &current, &p, None).unwrap();
-        let inventory = store
-            .conversation_pending_routes(100, p.entry(), "native-1")
-            .unwrap();
-        assert_eq!(inventory["items"].as_array().unwrap().len(), 1);
-        assert_eq!(inventory["items"][0]["id"], current);
-        assert_eq!(
-            store
-                .conversation_input_read(100, p.entry(), &old)
-                .unwrap()
-                .phase,
-            "awaiting_target"
-        );
-    }
-    #[test]
-    fn explicit_original_and_reply_reuse_requests_without_entry_model_or_retargeting() {
-        let (_file, store, p, binding) = setup();
-        let id = capture(&store, &p, &binding, "#Alpha Work on requirement13", None);
-        let first = worker(store.conversation_route(100, &id, &p, None).unwrap());
-        assert_eq!(first.target.thread_id, 7);
-        let root = store.conversation_input_read(100, p.entry(), &id).unwrap();
-        assert_eq!(root.phase, "routed");
-        assert_eq!(root.local_turn, None);
-        assert_eq!(
-            store
-                .conn
-                .lock()
-                .unwrap()
-                .query_row("SELECT count(*) FROM turns", [], |r| r.get::<_, i64>(0))
-                .unwrap(),
-            0
-        );
-        assert!(
-            store
-                .interaction_entry_original(
-                    p.entry(),
-                    100,
-                    "native-1",
-                    &InputReference::Conversation(id.clone()),
-                    ""
-                )
-                .is_ok()
-        );
-        assert!(
-            store
-                .interaction_entry_references(p.entry(), 100, "native-1")
-                .unwrap()
-                .contains(&InputReference::Conversation(id.clone()))
-        );
-        assert!(store.conversation_route(100, &id, &p, Some("t8")).is_err());
-        assert!(
-            store
-                .conversation_route(100, &id, &p, Some("t7"))
-                .unwrap()
-                .is_none()
-        );
-        let reply = store
-            .conversation_continuation(100, p.entry(), &id)
-            .unwrap()
-            .unwrap();
-        let amended = capture(
-            &store,
-            &p,
-            &binding,
-            "Use requirement17 instead",
-            Some(reply.clone()),
-        );
-        let second = worker(store.conversation_route(100, &amended, &p, None).unwrap());
-        assert_eq!(
-            second.relation,
-            RequestRelation::Amends(first.requests.clone())
-        );
-        let explicit = capture(
-            &store,
-            &p,
-            &binding,
-            "#Beta Start independent work",
-            Some(reply.clone()),
-        );
-        let other = worker(store.conversation_route(100, &explicit, &p, None).unwrap());
-        assert_eq!(other.target.thread_id, 8);
-        assert_eq!(other.relation, RequestRelation::New);
-        let mut forged = reply.clone();
-        forged.revision = "0".repeat(64);
-        assert!(
-            store
-                .conversation_input_capture_reply(
-                    100,
-                    p.entry(),
-                    &binding,
-                    &Uuid::now_v7().to_string(),
-                    "Forged focus",
-                    Some(forged)
-                )
-                .is_err()
-        );
-        assert!(
-            store
-                .conversation_input_capture_reply(
-                    100,
-                    p.entry(),
-                    &binding,
-                    &amended,
-                    "Use requirement17 instead",
-                    None
-                )
-                .is_err()
-        );
-        assert!(
-            !store
-                .conversation_input_capture_reply(
-                    100,
-                    p.entry(),
-                    &binding,
-                    &amended,
-                    "Use requirement17 instead",
-                    Some(reply)
-                )
-                .unwrap()
-                .1
-        );
     }
     #[test]
     fn ambiguous_route_survives_restart_and_accepts_one_explicit_choice() {
@@ -2551,5 +1846,456 @@ mod tests {
                 .is_err()
         );
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn workspace_pin_routes_exact_original_without_integrating_turn_or_router_enrollment() {
+        let (_file, store, mut profile, binding) = setup();
+        profile.targets.clear();
+        let destinations = store
+            .conversation_workspace_destinations(100, profile.entry())
+            .unwrap();
+        let source = destinations["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["audio_key"] == "100:7")
+            .unwrap();
+        let reference: ConversationReply =
+            serde_json::from_value(source["destination"].clone()).unwrap();
+        let id = capture(
+            &store,
+            &profile,
+            &binding,
+            "#Other Keep these exact human words",
+            Some(reference),
+        );
+        let instruction = worker(store.conversation_route(100, &id, &profile, None).unwrap());
+        assert_eq!(instruction.target, SessionKey::new(100, Some(7)));
+        let original = store
+            .conversation_input_read(100, profile.entry(), &id)
+            .unwrap();
+        assert_eq!(original.text, "#Other Keep these exact human words");
+        assert_eq!(original.phase, "routed");
+        assert_eq!(original.local_turn, None);
+        assert!(
+            store
+                .conversation_pinned_instruction(100, &instruction.id)
+                .unwrap()
+        );
+        assert!(
+            store
+                .conversation_route(100, &id, &profile, None)
+                .unwrap()
+                .is_none()
+        );
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute("UPDATE sessions SET codex_thread_id='replacement' WHERE chat_id=100 AND thread_id=7", []).unwrap();
+        }
+        // Another native session there: what was written for the one before is not its.
+        assert!(!matches!(
+            store.conversation_pinned_instruction(100, &instruction.id),
+            Ok(true)
+        ));
+        let conn = store.conn.lock().unwrap();
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM interaction_enrollments", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_session_born_on_the_new_core_is_a_destination_only_while_that_has_it() {
+        use daimon_engine_flag::{ConversationKey, Engine, FlagStore};
+        let (_file, store, profile, binding) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flag.sqlite");
+        let destination = |key: SessionKey| -> Option<ConversationReply> {
+            let all = store
+                .conversation_workspace_destinations(100, profile.entry())
+                .unwrap();
+            let key = format!("{}:{}", key.chat_id, key.thread_id);
+            let mut items = all["items"].as_array().unwrap().iter();
+            items
+                .find(|v| v["audio_key"] == key)
+                .map(|v| serde_json::from_value(v["destination"].clone()).unwrap())
+        };
+        let (alpha, garden) = (SessionKey::new(100, Some(7)), SessionKey::new(100, Some(9)));
+        let bare = SessionKey::new(100, Some(10));
+        let defaults = super::super::tests::defaults();
+        store.new_engine_anchor(garden, 100, &defaults).unwrap();
+        store.ensure_session(bare, 100, &defaults).unwrap();
+        let before = destination(alpha).unwrap();
+        // While nobody has it, it is not one.
+        assert!(destination(garden).is_none());
+        let flag =
+            crate::engine_flag::EngineFlag::open(Some(&crate::engine_flag::EngineFlagConfig {
+                store: path.clone(),
+                cross_engine: false,
+                doors: Default::default(),
+                global_stop: None,
+                goes_on: Default::default(),
+                new_topic_door: None,
+            }))
+            .unwrap();
+        store.set_engine_flag(flag.into()).unwrap();
+        assert!(destination(garden).is_none());
+
+        let mut driver = FlagStore::open(&path).unwrap();
+        for topic in [7, 9, 10] {
+            driver
+                .assign(
+                    &ConversationKey::new(format!("100:{topic}")),
+                    Engine::New,
+                    1,
+                )
+                .unwrap();
+        }
+        let reference = destination(garden).unwrap();
+        // One that never started here nor was born there takes no message.
+        assert!(destination(bare).is_none());
+        // One that had a destination keeps the same, whoever has it.
+        assert_eq!(destination(alpha).unwrap(), before);
+        let send = || {
+            store.conversation_input_capture_reply(
+                100,
+                profile.entry(),
+                &binding,
+                &Uuid::now_v7().to_string(),
+                "Water it",
+                Some(reference.clone()),
+            )
+        };
+        let (input, _) = send().unwrap();
+        let instruction = worker(
+            store
+                .conversation_route(100, &input.id, &profile, None)
+                .unwrap(),
+        );
+        assert_eq!(instruction.target, garden);
+        assert!(
+            store
+                .conversation_pinned_instruction(100, &instruction.id)
+                .unwrap()
+        );
+
+        // Another owner, or another generation: the reference is refused.
+        let owner = |engine: &str| {
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute(
+                    "UPDATE owners SET engine=?1 WHERE conversation='100:9'",
+                    [engine],
+                )
+                .unwrap();
+        };
+        owner("old");
+        assert!(destination(garden).is_none() && send().is_err());
+        assert!(!matches!(
+            store.conversation_pinned_instruction(100, &instruction.id),
+            Ok(true)
+        ));
+        owner("new");
+        assert!(send().is_ok());
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE conversation_entry_generations SET generation='another'
+                 WHERE session_id=(SELECT id FROM sessions WHERE chat_id=100 AND thread_id=9)",
+                [],
+            )
+            .unwrap();
+        assert!(send().is_err());
+        assert_ne!(destination(garden).unwrap(), reference);
+    }
+
+    #[test]
+    fn workspace_latest_reply_is_exact_owner_bound_and_revalidated_at_dispatch() {
+        let (_file, store, mut profile, binding) = setup();
+        profile.targets.clear();
+        let key = SessionKey::new(100, Some(7));
+        let session = store.get_session(key).unwrap().unwrap();
+        let local = store
+            .record_turn_started(
+                session.id,
+                &TurnRequest {
+                    session_key: key,
+                    from_user_id: 100,
+                    prompt: "Direct work".into(),
+                    review_mode: None,
+                },
+            )
+            .unwrap();
+        store.record_turn_native_thread(local, "native-7").unwrap();
+        store
+            .record_native_message(
+                local,
+                "native-7",
+                "physical",
+                "first",
+                Some("final_answer"),
+                "First result",
+            )
+            .unwrap();
+        let destinations = store
+            .conversation_workspace_destinations(100, profile.entry())
+            .unwrap();
+        let selected = destinations["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["audio_key"] == "100:7")
+            .unwrap();
+        let reference: ConversationReply =
+            serde_json::from_value(selected["latest_reply"].clone()).unwrap();
+        assert!(reference.source.contains('/'));
+        reference.validate_context().unwrap();
+        store
+            .record_native_message(
+                local,
+                "native-7",
+                "physical",
+                "later",
+                Some("commentary"),
+                "Later progress",
+            )
+            .unwrap();
+        // A newer message does not silently retarget a previously clicked reply.
+        let id = capture(
+            &store,
+            &profile,
+            &binding,
+            "About the first result",
+            Some(reference.clone()),
+        );
+        let instruction = worker(store.conversation_route(100, &id, &profile, None).unwrap());
+        assert_eq!(instruction.target, key);
+        assert!(
+            store
+                .conversation_pinned_instruction(100, &instruction.id)
+                .unwrap()
+        );
+        assert!(
+            store
+                .conversation_input_read(100, profile.entry(), &id)
+                .unwrap()
+                .local_turn
+                .is_none()
+        );
+        let conn = store.conn.lock().unwrap();
+        let (_, focus, _) =
+            selected_destination_on(&conn, 100, profile.entry(), &reference.source, &|_| {
+                Ok(false)
+            })
+            .unwrap();
+        assert_eq!(focus.session, session.id);
+        // The row suffix cannot select a different owned session's message.
+        drop(conn);
+        let other = store
+            .get_session(SessionKey::new(100, Some(8)))
+            .unwrap()
+            .unwrap();
+        let forged = ConversationReply {
+            source: reference.source.replacen(
+                &format!("session:{}/", session.id),
+                &format!("session:{}/", other.id),
+                1,
+            ),
+            ..reference.clone()
+        };
+        assert!(
+            store
+                .conversation_input_capture_reply(
+                    100,
+                    profile.entry(),
+                    &binding,
+                    &Uuid::now_v7().to_string(),
+                    "Forged",
+                    Some(forged)
+                )
+                .is_err()
+        );
+        let altered = ConversationReply {
+            revision: "0".repeat(64),
+            ..reference.clone()
+        };
+        assert!(
+            store
+                .conversation_input_capture_reply(
+                    100,
+                    profile.entry(),
+                    &binding,
+                    &Uuid::now_v7().to_string(),
+                    "Altered reference",
+                    Some(altered)
+                )
+                .is_err()
+        );
+        store
+            .set_session_codex_thread(key, "replacement-native")
+            .unwrap();
+        assert!(!matches!(
+            store.conversation_pinned_instruction(100, &instruction.id),
+            Ok(true)
+        ));
+        assert!(
+            store
+                .conversation_input_capture_reply(
+                    100,
+                    profile.entry(),
+                    &binding,
+                    &Uuid::now_v7().to_string(),
+                    "Stale generation",
+                    Some(reference)
+                )
+                .is_err()
+        );
+        for value in ["1/0", "1/01", "1/2/3", "1/", "0/1", "1/-2"] {
+            assert!(session_parts(value).is_err());
+        }
+    }
+
+    #[test]
+    fn integrator_message_reference_is_compact_context_without_a_worker_target() {
+        let (_file, store, profile, binding) = setup();
+        let reference = ConversationReply {
+            source: "native:42".into(),
+            revision: "a".repeat(64),
+            context_only: true,
+        };
+        assert!(reference.validate_context().is_ok());
+        let id = capture(
+            &store,
+            &profile,
+            &binding,
+            "About that earlier answer",
+            Some(reference.clone()),
+        );
+        let original = store
+            .conversation_input_read(100, profile.entry(), &id)
+            .unwrap();
+        assert_eq!(original.reply, Some(reference.clone()));
+        assert!(original.focus.is_none());
+        assert_eq!(original.text, "About that earlier answer");
+        for source in [
+            "native:0",
+            "native:01",
+            "native:-1",
+            "native:9223372036854775808",
+        ] {
+            assert!(
+                ConversationReply {
+                    source: source.into(),
+                    ..reference.clone()
+                }
+                .validate_context()
+                .is_err()
+            );
+        }
+        assert!(
+            ConversationReply {
+                context_only: false,
+                ..reference
+            }
+            .validate_context()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn explicit_original_and_reply_reuse_requests_without_entry_model_or_retargeting() {
+        let (_file, store, p, binding) = setup();
+        let id = capture(&store, &p, &binding, "#Alpha Work on requirement13", None);
+        let first = worker(store.conversation_route(100, &id, &p, None).unwrap());
+        assert_eq!(first.target.thread_id, 7);
+        let root = store.conversation_input_read(100, p.entry(), &id).unwrap();
+        assert_eq!(root.phase, "routed");
+        assert_eq!(root.local_turn, None);
+        assert_eq!(
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row("SELECT count(*) FROM turns", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert!(store.conversation_route(100, &id, &p, Some("t8")).is_err());
+        assert!(
+            store
+                .conversation_route(100, &id, &p, Some("t7"))
+                .unwrap()
+                .is_none()
+        );
+        let reply = store
+            .conversation_continuation(100, p.entry(), &id)
+            .unwrap()
+            .unwrap();
+        let amended = capture(
+            &store,
+            &p,
+            &binding,
+            "Use requirement17 instead",
+            Some(reply.clone()),
+        );
+        let second = worker(store.conversation_route(100, &amended, &p, None).unwrap());
+        assert_eq!(
+            second.relation,
+            RequestRelation::Amends(first.requests.clone())
+        );
+        let explicit = capture(
+            &store,
+            &p,
+            &binding,
+            "#Beta Start independent work",
+            Some(reply.clone()),
+        );
+        let other = worker(store.conversation_route(100, &explicit, &p, None).unwrap());
+        assert_eq!(other.target.thread_id, 8);
+        assert_eq!(other.relation, RequestRelation::New);
+        let mut forged = reply.clone();
+        forged.revision = "0".repeat(64);
+        assert!(
+            store
+                .conversation_input_capture_reply(
+                    100,
+                    p.entry(),
+                    &binding,
+                    &Uuid::now_v7().to_string(),
+                    "Forged focus",
+                    Some(forged)
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .conversation_input_capture_reply(
+                    100,
+                    p.entry(),
+                    &binding,
+                    &amended,
+                    "Use requirement17 instead",
+                    None
+                )
+                .is_err()
+        );
+        assert!(
+            !store
+                .conversation_input_capture_reply(
+                    100,
+                    p.entry(),
+                    &binding,
+                    &amended,
+                    "Use requirement17 instead",
+                    Some(reply)
+                )
+                .unwrap()
+                .1
+        );
     }
 }

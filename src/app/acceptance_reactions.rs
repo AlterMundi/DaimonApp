@@ -12,8 +12,6 @@
 //! the nearest allowed emoji stand for them.
 use super::*;
 
-/// The Gateway received the message.
-pub(super) const RECEIVED: &str = "👀";
 /// The harness natively accepted it: the model is preparing the reply.
 pub(super) const ACCEPTED: &str = "✍";
 /// The turn completed and its answer was observed sent.
@@ -86,7 +84,6 @@ mod tests {
         for stage in ["accepted", "done", "failed", "held"] {
             assert!(allowed.contains(&super::reaction(stage).unwrap()));
         }
-        assert!(allowed.contains(&super::RECEIVED));
         assert_eq!(super::reaction("received"), None);
         assert_eq!(super::reaction("cleared"), None);
     }

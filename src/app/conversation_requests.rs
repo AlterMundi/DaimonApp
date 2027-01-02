@@ -1,4 +1,5 @@
-//! Canonical owner controls reuse the live native question/approval responders.
+//! The questions and approvals that a turn from before the new core left: what was
+//! decided of each, and what was not, to read. Nothing waits for an answer.
 use super::*;
 use crate::store::ConversationRequest;
 use serde::{Deserialize, Serialize};
@@ -22,28 +23,6 @@ struct Decision {
     action: Action,
 }
 
-fn question_payload(p: &questions::PendingDialogue) -> Value {
-    let q = &p.request.questions[p.index];
-    let mut body = format!("{}\n\n{}", q.header, q.question);
-    let mut choices = Vec::new();
-    for (index, option) in q.options.iter().flatten().enumerate() {
-        body.push_str(&format!(
-            "\n\n{}. {} — {}",
-            index + 1,
-            option.label,
-            option.description
-        ));
-        choices.push(json!({"action":{"kind":"option","index":index},"label":option.label.chars().take(200).collect::<String>()}));
-    }
-    json!({"kind":"question","question_id":q.id,"source_turn":p.request.turn_id,"body":body,"choices":choices,"allows_text":true,
-        "can_cancel":true,"question_index":p.index,"question_total":p.request.questions.len(),"blocking":p.request.is_blocking})
-}
-fn approval_payload(p: &PendingApproval) -> Value {
-    json!({"kind":"approval","body":p.request.prompt,"allows_text":false,"can_cancel":false,
-        "choices":p.request.options.iter().map(|choice|json!({
-            "action":{"kind":"approval","choice":presentation::approval_button_code(*choice)},
-            "label":presentation::approval_button_text(*choice)})).collect::<Vec<_>>()})
-}
 fn revision(snapshot: &ConversationRequest, payload: &Value) -> String {
     format!(
         "{:x}",
@@ -123,33 +102,15 @@ fn retained_receipt(
         .context("Decision recording unconfirmed")?;
     Ok(receipt(&binding, &doc, fresh))
 }
-fn question_matches(
-    p: &questions::PendingDialogue,
-    snapshot: &ConversationRequest,
-    human: i64,
-) -> bool {
-    p.requester == human
-        && p.local_turn_id == snapshot.item.local_turn
-        && p.native_session == snapshot.key
-        && p.request.thread_id == snapshot.item.native_thread
-        && !p.closed.is_cancelled()
-        && !p.responder.is_closed()
-}
-fn approval_matches(p: &PendingApproval, snapshot: &ConversationRequest, human: i64) -> bool {
-    p.requester_user_id == human
-        && p.local_turn == Some(snapshot.item.local_turn)
-        && !p.responder.is_closed()
-}
 fn selected_response(
     app: &App,
     entry: SessionKey,
     snapshot: &ConversationRequest,
     payload: &Value,
     offset: usize,
-    live: bool,
 ) -> Result<Value> {
     let mut result = response(snapshot, payload, offset)?;
-    result["actionable"] = json!(live && snapshot.item.state == "pending");
+    result["actionable"] = json!(false);
     result["label"] = json!(if snapshot.key == entry {
         "Conversation".into()
     } else {
@@ -187,27 +148,10 @@ async fn detail_scoped(
     offset: usize,
     internal: bool,
 ) -> Result<Value> {
-    {
-        let guard = app.shared.pending_questions.lock().await;
-        let snapshot = request_snapshot(app, human, entry, id, internal)?;
-        if let Some(p) = guard
-            .get(id)
-            .filter(|p| question_matches(p, &snapshot, human))
-        {
-            return selected_response(app, entry, &snapshot, &question_payload(p), offset, true);
-        }
-    }
-    let guard = app.shared.pending_approvals.lock().await;
     let snapshot = request_snapshot(app, human, entry, id, internal)?;
-    if let Some(p) = guard
-        .get(id)
-        .filter(|p| approval_matches(p, &snapshot, human))
-    {
-        return selected_response(app, entry, &snapshot, &approval_payload(p), offset, true);
-    }
     let payload = json!({"kind":snapshot.item.source["kind"],"body":snapshot.item.action,
         "choices":[],"allows_text":false,"can_cancel":false});
-    selected_response(app, entry, &snapshot, &payload, offset, false)
+    selected_response(app, entry, &snapshot, &payload, offset)
 }
 fn already_recorded(
     app: &App,
@@ -215,7 +159,6 @@ fn already_recorded(
     entry: SessionKey,
     d: &Decision,
     action: &Value,
-    source_input: Option<&str>,
 ) -> Result<Option<Value>> {
     let binding = app
         .shared
@@ -229,7 +172,7 @@ fn already_recorded(
             .store
             .conversation_decision_receipt(human, entry, &d.id, &d.revision)?
     {
-        if doc["action"] != *action || source_input.is_some_and(|id| doc["source_input"] != id) {
+        if doc["action"] != *action {
             bail!("A recorded decision cannot be replaced");
         }
         return Ok(Some(receipt(&binding, &doc, false)));
@@ -250,7 +193,7 @@ pub(super) async fn command(app: &App, human: i64, args: &str) -> Result<Value> 
     let entry = cfg.entry();
     if let Some(raw) = args.strip_prefix("internal decide ") {
         let decision: Decision = serde_json::from_str(raw)?;
-        return decide_scoped(app, human, entry, decision, None, None, true).await;
+        return decide(app, human, entry, decision, true).await;
     }
     if let Some(raw) = args.strip_prefix("internal dismiss ") {
         #[derive(Deserialize)]
@@ -261,19 +204,13 @@ pub(super) async fn command(app: &App, human: i64, args: &str) -> Result<Value> 
             revision: String,
         }
         let selected: Dismissal = serde_json::from_str(raw)?;
-        let mut armed = app.shared.pending_task_text.lock().await;
-        let result = app.shared.store.internal_dismiss_human_task(
+        return app.shared.store.internal_dismiss_human_task(
             human,
             entry,
             &selected.binding,
             &selected.id,
             &selected.revision,
-        )?;
-        let target: SessionKey = serde_json::from_value(result["target"].clone())?;
-        if armed.get(&(target, human)) == Some(&selected.id) {
-            armed.remove(&(target, human));
-        }
-        return Ok(result);
+        );
     }
     if let Some(args) = args.strip_prefix("internal ") {
         let fields: Vec<_> = args.split_whitespace().collect();
@@ -365,19 +302,13 @@ pub(super) async fn command(app: &App, human: i64, args: &str) -> Result<Value> 
             revision: String,
         }
         let selected: Dismissal = serde_json::from_str(raw)?;
-        let mut armed = app.shared.pending_task_text.lock().await;
-        let result = app.shared.store.conversation_dismiss_human_task(
+        return app.shared.store.conversation_dismiss_human_task(
             human,
             entry,
             &selected.binding,
             &selected.id,
             &selected.revision,
-        )?;
-        let target: SessionKey = serde_json::from_value(result["target"].clone())?;
-        if armed.get(&(target, human)) == Some(&selected.id) {
-            armed.remove(&(target, human));
-        }
-        return Ok(result);
+        );
     }
     if let Some(args) = args.strip_prefix("tasks ") {
         let fields: Vec<_> = args.split_whitespace().collect();
@@ -430,7 +361,7 @@ pub(super) async fn command(app: &App, human: i64, args: &str) -> Result<Value> 
     }
     if let Some(raw) = args.strip_prefix("decide ") {
         let decision: Decision = serde_json::from_str(raw)?;
-        return decide(app, human, entry, decision, None, None).await;
+        return decide(app, human, entry, decision, false).await;
     }
     let fields: Vec<_> = args.split_whitespace().collect();
     match fields.as_slice() {
@@ -480,349 +411,34 @@ pub(super) async fn command(app: &App, human: i64, args: &str) -> Result<Value> 
     }
 }
 
-/// Check a frozen human question selection before capture, without answering it.
-/// Delivery rechecks the revision after any transcription or other delay.
-pub(super) async fn validate_reply(
-    app: &App,
-    human: i64,
-    reply: Option<&crate::store::ConversationReply>,
-) -> Result<()> {
-    let Some(reply) = reply else { return Ok(()) };
-    if reply.context_only {
-        // Ownership is checked in the capture transaction. A question that
-        // advanced after playback remains context, never an implicit answer.
-        return Ok(());
-    }
-    let Some(id) = reply.source.strip_prefix("request:") else {
-        return Ok(());
+/// Check a frozen human question selection before capture: no question is open.
+pub(super) fn validate_reply(reply: Option<&crate::store::ConversationReply>) -> Result<()> {
+    // What was only listened to is context, never an answer.
+    let asks = |reply: &&crate::store::ConversationReply| {
+        !reply.context_only && reply.source.starts_with("request:")
     };
-    let profile = super::routing::profile(&app.shared)?;
-    let view = detail(app, human, profile.entry(), id, 0).await?;
-    if view["kind"] != "question"
-        || view["actionable"] != true
-        || view["revision"] != reply.revision
-    {
-        bail!("Selected question is no longer current");
-    }
-    Ok(())
-}
-/// Answer only the selected live native question from the retained original.
-pub(super) async fn answer_original(
-    app: &App,
-    input: &crate::store::ConversationInput,
-) -> Result<()> {
-    let selected = input.reply.as_ref().context("Question selection missing")?;
-    let id = selected
-        .source
-        .strip_prefix("request:")
-        .context("Not a native question reply")?;
-    let binding = app
-        .shared
-        .store
-        .conversation_request_binding(input.human, input.entry)?;
-    let d = Decision {
-        binding: binding["binding"]
-            .as_str()
-            .context("Missing entry binding")?
-            .into(),
-        id: id.into(),
-        revision: selected.revision.clone(),
-        action: Action::Answer {
-            text: input.question_answer_text(&app.shared.config.db_path),
-        },
-    };
-    decide(app, input.human, input.entry, d, Some(&input.id), None).await?;
+    anyhow::ensure!(
+        reply.filter(asks).is_none(),
+        "Selected question is no longer current"
+    );
     Ok(())
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ContextQuestion {
-    input_ref: String,
-    #[serde(default)]
-    offset: usize,
-    #[serde(default)]
-    question: Option<QuestionSelection>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct QuestionSelection {
-    id: String,
-    revision: String,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct QuestionCatalog {
-    input_ref: String,
-    #[serde(default)]
-    after: i64,
-}
-
-pub(super) async fn questions(
-    app: &App,
-    human: i64,
-    entry: SessionKey,
-    native: &str,
-    arguments: Value,
-    closed: &CancellationToken,
-) -> Result<Value> {
-    let args: QuestionCatalog = serde_json::from_value(arguments)?;
-    let input = app
-        .shared
-        .store
-        .conversation_input_read(human, entry, &args.input_ref)?;
-    if input.native != native || closed.is_cancelled() {
-        bail!("Question inspection belongs to another native conversation");
-    }
-    let page = command(app, human, &format!("list {}", args.after)).await?;
-    let mut items = Vec::new();
-    for item in page["items"].as_array().context("Missing questions")? {
-        if item["kind"] != "question" {
-            continue;
-        }
-        let mut item = item.clone();
-        item["available_at_capture"] = json!(app.shared.store.conversation_question_at_capture(
-            human,
-            entry,
-            &input.id,
-            item["id"].as_str().context("Missing question identity")?
-        )?);
-        items.push(item);
-    }
-    Ok(
-        json!({"input_ref":input.id,"items":items,"cursor":page["cursor"],"more":page["more"],"selection":"No answer or destination selected; inspect the full question before interpreting an original"}),
-    )
-}
-
-/// Classify a retained contextual input without model-authored answer text.
-pub(super) async fn interpret_context(
-    app: &App,
-    human: i64,
-    entry: SessionKey,
-    native: &str,
-    arguments: Value,
-    closed: &CancellationToken,
-    answer: bool,
-) -> Result<Value> {
-    let args: ContextQuestion = serde_json::from_value(arguments)?;
-    let input = app
-        .shared
-        .store
-        .conversation_input_read(human, entry, &args.input_ref)?;
-    let (id, selected_revision, explicit) = if let Some(selected) = &args.question {
-        if selected.id.len() != 32 || selected.revision.len() != 64 {
-            bail!("Invalid question selection");
-        }
-        (selected.id.as_str(), selected.revision.as_str(), true)
-    } else {
-        let selected = input.reply.as_ref().filter(|r| r.context_only).context(
-            "This input has no contextual source; inspect questions and select one explicitly",
-        )?;
-        (
-            selected
-                .source
-                .strip_prefix("request:")
-                .context("Context is not a native question")?,
-            selected.revision.as_str(),
-            false,
-        )
-    };
-    if input.native != native || closed.is_cancelled() {
-        bail!("Context interpretation belongs to another native conversation");
-    }
-    if !answer {
-        let view = detail(app, human, entry, id, args.offset).await?;
-        return Ok(
-            json!({"reported_context":input.reply,"selection":{"id":id,"revision":selected_revision},"matches_current":view["revision"]==selected_revision,"available_at_capture":app.shared.store.conversation_question_at_capture(human,entry,&input.id,id)?,"question":view}),
-        );
-    }
-    if args.offset != 0 {
-        bail!("An answer does not select a fragment");
-    }
-    let binding = app
-        .shared
-        .store
-        .conversation_request_binding(human, entry)?;
-    let decision = Decision {
-        binding: binding["binding"]
-            .as_str()
-            .context("Missing conversation binding")?
-            .into(),
-        id: id.into(),
-        revision: selected_revision.into(),
-        action: Action::Answer {
-            text: input.question_answer_text(&app.shared.config.db_path),
-        },
-    };
-    decide(
-        app,
-        human,
-        entry,
-        decision,
-        Some(&input.id),
-        Some((native, closed, explicit)),
-    )
-    .await
-}
-
+/// What was recorded of a decision sent again; nothing takes a new one.
 async fn decide(
     app: &App,
     human: i64,
     entry: SessionKey,
     d: Decision,
-    source_input: Option<&str>,
-    interpretation: Option<(&str, &CancellationToken, bool)>,
-) -> Result<Value> {
-    decide_scoped(app, human, entry, d, source_input, interpretation, false).await
-}
-async fn decide_scoped(
-    app: &App,
-    human: i64,
-    entry: SessionKey,
-    d: Decision,
-    source_input: Option<&str>,
-    interpretation: Option<(&str, &CancellationToken, bool)>,
     internal: bool,
 ) -> Result<Value> {
     if d.id.len() > 64 || d.revision.len() != 64 {
         bail!("Invalid request decision identity");
     }
     let action = serde_json::to_value(&d.action)?;
-    if let Some(result) = already_recorded(app, human, entry, &d, &action, source_input)? {
+    if let Some(result) = already_recorded(app, human, entry, &d, &action)? {
         return Ok(result);
     }
-    let snapshot = request_snapshot(app, human, entry, &d.id, internal)?;
-    if snapshot.item.state != "pending" {
-        bail!("Native request no longer pending");
-    }
-    if snapshot.item.source["kind"] == "question" {
-        let mut guard = app.shared.pending_questions.lock().await;
-        let snapshot = request_snapshot(app, human, entry, &d.id, internal)?;
-        if let Some(result) = already_recorded(app, human, entry, &d, &action, source_input)? {
-            return Ok(result);
-        }
-        let p = guard
-            .get(&d.id)
-            .filter(|p| question_matches(p, &snapshot, human))
-            .context("Native question response channel closed")?;
-        if revision(&snapshot, &question_payload(p)) != d.revision {
-            bail!("Question changed; read its current request");
-        }
-        let value = match &d.action {
-            Action::Answer { text }
-                if !text.trim().is_empty() && text.len() <= 32768 && !text.contains('\0') =>
-            {
-                Some(text.clone())
-            }
-            Action::Option { index } => Some(
-                p.request.questions[p.index]
-                    .options
-                    .as_ref()
-                    .and_then(|v| v.get(*index))
-                    .context("Invalid answer option")?
-                    .label
-                    .clone(),
-            ),
-            Action::Cancel => None,
-            _ => bail!("Invalid question action"),
-        };
-        let final_answer = value.is_none() || p.index + 1 == p.request.questions.len();
-        let next = if final_answer {
-            None
-        } else {
-            let q = &p.request.questions[p.index + 1];
-            Some((q.header.as_str(), q.question.as_str(), p.index + 1))
-        };
-        let state = if value.is_none() {
-            "cancelled"
-        } else if final_answer {
-            "answering"
-        } else {
-            "pending"
-        };
-        let fresh = app.shared.store.conversation_request_decide(
-            human,
-            entry,
-            &snapshot,
-            &d.revision,
-            &action,
-            &question_payload(p),
-            &json!({"question_id":p.request.questions[p.index].id,"answer":value}),
-            state,
-            next,
-            source_input,
-            interpretation,
-        )?;
-        if !fresh {
-            return retained_receipt(app, human, entry, &d.id, &d.revision, false);
-        }
-        let mut p = guard.remove(&d.id).expect("validated live question");
-        p.retire_telegram_controls();
-        let sent = if let Some(value) = value {
-            p.apply_answer(value);
-            if final_answer {
-                p.responder
-                    .send(UserInputDecision::Answers(p.answers))
-                    .is_ok()
-            } else {
-                guard.insert(d.id.clone(), p);
-                true
-            }
-        } else {
-            p.responder.send(UserInputDecision::Cancel).is_ok()
-        };
-        if !sent {
-            app.shared
-                .store
-                .conversation_request_channel_closed(human, &d.id)?;
-        }
-    } else if snapshot.item.source["kind"] == "approval" {
-        let mut guard = app.shared.pending_approvals.lock().await;
-        let snapshot = request_snapshot(app, human, entry, &d.id, internal)?;
-        if let Some(result) = already_recorded(app, human, entry, &d, &action, source_input)? {
-            return Ok(result);
-        }
-        let p = guard
-            .get(&d.id)
-            .filter(|p| approval_matches(p, &snapshot, human))
-            .context("Native approval response channel closed")?;
-        if revision(&snapshot, &approval_payload(p)) != d.revision {
-            bail!("Approval changed; read its current request");
-        }
-        let Action::Approval { choice } = &d.action else {
-            bail!("Invalid approval action");
-        };
-        let selected = p
-            .request
-            .options
-            .iter()
-            .find(|option| presentation::approval_button_code(**option) == choice)
-            .copied()
-            .context("Approval choice was not offered")?;
-        let fresh = app.shared.store.conversation_request_decide(
-            human,
-            entry,
-            &snapshot,
-            &d.revision,
-            &action,
-            &approval_payload(p),
-            &json!({"code":choice,"label":presentation::approval_button_text(selected)}),
-            "answering",
-            None,
-            None,
-            None,
-        )?;
-        if !fresh {
-            return retained_receipt(app, human, entry, &d.id, &d.revision, false);
-        }
-        let pending = guard.remove(&d.id).expect("validated live approval");
-        if pending.responder.send(selected).is_err() {
-            app.shared
-                .store
-                .conversation_request_channel_closed(human, &d.id)?;
-        }
-    } else {
-        bail!("Unsupported native request");
-    }
-    retained_receipt(app, human, entry, &d.id, &d.revision, true)
+    request_snapshot(app, human, entry, &d.id, internal)?;
+    bail!("Native request no longer pending")
 }

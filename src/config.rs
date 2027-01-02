@@ -21,13 +21,9 @@ pub struct Config {
     pub startup_admin_ids: Vec<i64>,
     #[serde(default = "default_poll_timeout_seconds")]
     pub poll_timeout_seconds: u32,
-    #[serde(default = "default_edit_debounce_ms")]
-    pub edit_debounce_ms: u64,
     #[serde(default = "default_max_text_chunk")]
     pub max_text_chunk: usize,
     pub tmp_dir: Option<PathBuf>,
-    #[serde(default)]
-    pub background_maintenance: bool,
     /// Explicit human-only admission. Omitted on ordinary listeners.
     pub tribu: Option<TribuConfig>,
     pub session_control: Option<SessionControlConfig>,
@@ -53,6 +49,55 @@ const RETIRED: &[&str] = &[
     // Another provider answers only when the person says so (2026-12-08).
     "interaction.provider_fallback",
     "nexus",
+    // The engine that this Gateway had before is gone (#Rewrite), and with it
+    // whatever chose what ran on it.
+    "engine_flag.old_engine_off",
+    "engine_flag.topics",
+    // The Gateway downloads no attachment: the entry of each conversation does.
+    "telegram.local_file_root",
+    // What only the sessions of that engine used.
+    "goal_recovery.batch_size",
+    "interaction.daimon_name",
+    "interaction.independent_topic_workspace",
+    "interaction.max_active_workers",
+    "interaction.observer_model",
+    "interaction.observer_reasoning_effort",
+    "interaction.original_delivery.backfill_since",
+    "interaction.original_delivery.interval_seconds",
+    "interaction.original_delivery.late_after_seconds",
+    "interaction.repetition_guard",
+    "interaction.supervision.console_budget",
+    "interaction.supervision.console_health_reopen",
+    "interaction.supervision.enabled",
+    "interaction.supervision.failure_threshold",
+    "interaction.supervision.failure_window_seconds",
+    "interaction.supervision.human_waiting",
+    "interaction.supervision.human_waiting_dir",
+    "interaction.supervision.interval_seconds",
+    "interaction.supervision.status_after_seconds",
+    "interaction.telegram_ingress",
+    "interaction.work_record",
+    "interaction.claude_foreground.lean_resume_tokens",
+    "interaction.claude_foreground.resident_worker",
+    "interaction.claude_foreground.worker_preflight_command",
+    "interaction.goose_foreground.lean_resume_tokens",
+    "interaction.goose_foreground.resident_worker",
+    "interaction.goose_foreground.worker_preflight_command",
+    "interaction.muse_foreground.lean_resume_tokens",
+    "interaction.muse_foreground.resident_worker",
+    "interaction.muse_foreground.worker_preflight_command",
+    "interaction.qwen_foreground.lean_resume_tokens",
+    "interaction.qwen_foreground.resident_worker",
+    "interaction.qwen_foreground.worker_preflight_command",
+    "interaction.minimax_foreground.lean_resume_tokens",
+    "interaction.minimax_foreground.resident_worker",
+    "interaction.minimax_foreground.worker_preflight_command",
+    "interaction.antigravity_foreground.lean_resume_tokens",
+    "interaction.antigravity_foreground.resident_worker",
+    "interaction.antigravity_foreground.worker_preflight_command",
+    "interaction.antigravity_matrix_foreground.lean_resume_tokens",
+    "interaction.antigravity_matrix_foreground.resident_worker",
+    "interaction.antigravity_matrix_foreground.worker_preflight_command",
 ];
 
 /// The same configuration without `names`, and which of them it had.
@@ -100,7 +145,6 @@ impl TelegramPollConfig {
 pub struct GoalRecoveryConfig {
     pub enabled: bool,
     pub interval_seconds: u64,
-    pub batch_size: usize,
     /// The earlier place of `[alerts.service]`, still read. Not both.
     pub alerts: Option<GoalRecoveryAlerts>,
 }
@@ -109,7 +153,6 @@ impl Default for GoalRecoveryConfig {
         Self {
             enabled: true,
             interval_seconds: 60,
-            batch_size: 4,
             alerts: None,
         }
     }
@@ -239,41 +282,6 @@ pub struct TelegramConfig {
     pub human_request_language: HumanRequestLanguage,
     #[serde(default = "default_telegram_api_base")]
     pub api_base: String,
-    /// Explicit trusted local Bot API storage; never inferred from API responses.
-    pub local_file_root: Option<PathBuf>,
-    #[serde(default = "default_true")]
-    pub use_message_drafts: bool,
-    #[serde(default = "default_true")]
-    pub show_unfinished_messages: bool,
-    pub primary_forum_chat_id: Option<i64>,
-    #[serde(default)]
-    pub auto_create_topics: bool,
-    #[serde(default = "default_forum_sync_topics_per_poll")]
-    pub forum_sync_topics_per_poll: usize,
-    pub stale_topic_days: Option<i64>,
-    #[serde(default)]
-    pub stale_topic_action: StaleTopicAction,
-    #[serde(default)]
-    pub completion_notify_usernames: Vec<String>,
-}
-
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum StaleTopicAction {
-    #[default]
-    None,
-    Close,
-    Delete,
-}
-
-impl StaleTopicAction {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Close => "close",
-            Self::Delete => "delete",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -282,8 +290,6 @@ pub struct CodexConfig {
     pub binary: PathBuf,
     #[serde(default)]
     pub shared_app_server: bool,
-    #[serde(default)]
-    pub auto_attach_latest_history: bool,
     pub default_cwd: PathBuf,
     pub default_model: Option<String>,
     /// Named native model profiles selected by exact local conversation key.
@@ -302,12 +308,6 @@ pub struct CodexConfig {
     pub default_search_mode: SearchMode,
     #[serde(default)]
     pub default_add_dirs: Vec<PathBuf>,
-    #[serde(default)]
-    pub seed_workspaces: Vec<PathBuf>,
-    #[serde(default = "default_true")]
-    pub import_desktop_history: bool,
-    #[serde(default = "default_true")]
-    pub import_cli_history: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -422,10 +422,8 @@ impl Config {
         if let Some(identity) = &self.identity_prompt {
             identity.validate()?;
         }
-        if !(5..=3600).contains(&self.goal_recovery.interval_seconds)
-            || !(1..=16).contains(&self.goal_recovery.batch_size)
-        {
-            bail!("Goal recovery interval must be 5..=3600 seconds and batch_size 1..=16");
+        if !(5..=3600).contains(&self.goal_recovery.interval_seconds) {
+            bail!("goal_recovery.interval_seconds must be 5..=3600");
         }
         if !(5..=3600).contains(&self.alert_interval().as_secs()) {
             bail!("Alerts interval must be 5..=3600 seconds");
@@ -562,22 +560,6 @@ impl Config {
             }
         }
 
-        for workspace in &mut self.codex.seed_workspaces {
-            if !workspace.is_absolute() {
-                bail!("codex.seed_workspaces entries must be absolute paths");
-            }
-            *workspace = normalize_path(
-                fs::canonicalize(&*workspace)
-                    .with_context(|| format!("failed to canonicalize {}", workspace.display()))?,
-            );
-            if !workspace.is_dir() {
-                bail!(
-                    "codex.seed_workspaces entry is not a directory: {}",
-                    workspace.display()
-                );
-            }
-        }
-
         if let Some(tmp_dir) = &mut self.tmp_dir {
             if !tmp_dir.is_absolute() {
                 bail!("tmp_dir must be an absolute path");
@@ -608,25 +590,6 @@ impl Config {
         if self.telegram.external_bot_id.is_some_and(|id| id <= 0) {
             bail!("External Telegram bot ID must be positive");
         }
-        if let Some(days) = self.telegram.stale_topic_days {
-            if days < 1 {
-                bail!("telegram.stale_topic_days must be >= 1 when set");
-            }
-        }
-        if self.telegram.forum_sync_topics_per_poll == 0 {
-            bail!("telegram.forum_sync_topics_per_poll must be >= 1");
-        }
-        let mut completion_notify_usernames = Vec::new();
-        for username in &self.telegram.completion_notify_usernames {
-            let username = normalize_completion_notify_username(username)?;
-            if !completion_notify_usernames
-                .iter()
-                .any(|existing: &String| existing.eq_ignore_ascii_case(&username))
-            {
-                completion_notify_usernames.push(username);
-            }
-        }
-        self.telegram.completion_notify_usernames = completion_notify_usernames;
 
         if self.codex.binary.as_os_str().is_empty() {
             bail!("codex.binary must not be empty");
@@ -696,10 +659,6 @@ fn default_poll_timeout_seconds() -> u32 {
     30
 }
 
-fn default_edit_debounce_ms() -> u64 {
-    900
-}
-
 fn default_max_text_chunk() -> usize {
     3500
 }
@@ -710,10 +669,6 @@ fn default_telegram_api_base() -> String {
 
 fn default_true() -> bool {
     true
-}
-
-fn default_forum_sync_topics_per_poll() -> usize {
-    2
 }
 
 fn default_codex_binary() -> PathBuf {
@@ -730,29 +685,6 @@ fn default_approval() -> String {
 
 fn default_search_mode() -> SearchMode {
     SearchMode::Live
-}
-
-fn normalize_completion_notify_username(input: &str) -> Result<String> {
-    let username = input.trim().trim_start_matches('@');
-    if username.is_empty() {
-        bail!("telegram.completion_notify_usernames entries must not be empty");
-    }
-    if !(5..=32).contains(&username.len()) {
-        bail!(
-            "telegram.completion_notify_usernames entry `{}` must be 5..=32 characters",
-            input
-        );
-    }
-    if !username
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-    {
-        bail!(
-            "telegram.completion_notify_usernames entry `{}` must contain only letters, digits, or underscores",
-            input
-        );
-    }
-    Ok(format!("@{username}"))
 }
 
 fn resolve_binary_path(input: &Path) -> Result<PathBuf> {
@@ -997,8 +929,10 @@ mod tests {
                  [telegram]\nenabled = false\n[codex]\nshared_app_server = true\nbinary = '{1}'\ndefault_cwd = '{0}'\n\
                  [nexus]\noperator = '/r/nexus.py'\n[[nexus.routes]]\ntable_id = 'table'\n\
                  [interaction]\nhuman_id = 100\nchat_id = 100\ntopic_id = 1\n\
-                 handoff_acknowledgement_topics = [7]\n{more}\
-                 [interaction.provider_fallback]\nenabled = true\nmin_wait_seconds = 5\n",
+                 handoff_acknowledgement_topics = [7]\nmax_active_workers = 20\nobserver_model = 'one'\n{more}\
+                 [interaction.provider_fallback]\nenabled = true\nmin_wait_seconds = 5\n\
+                 [interaction.supervision]\nenabled = true\nfailure_threshold = 3\nprojection = '{0}/seen.json'\n\
+                 [interaction.original_delivery]\nenabled = true\nlate_after_seconds = 60\n",
                 root.path().display(),
                 std::env::current_exe().unwrap().display(),
             )
@@ -1006,7 +940,9 @@ mod tests {
         let text = installed("");
         fs::write(&path, &text).unwrap();
         let config = Config::load_gateway_preflight(path.clone()).unwrap();
-        assert_eq!(config.interaction.unwrap().human_id, 100);
+        let interaction = config.interaction.unwrap();
+        assert_eq!(interaction.human_id, 100);
+        assert!(interaction.supervision.projection.is_some(), "still used");
         // Whoever only reads it, as what moves a topic does.
         assert!(Config::read(&path).is_ok());
         // The release before reads this same file.
@@ -1035,11 +971,9 @@ mod tests {
         let config: Config =
             toml::from_str("[telegram]\nbot_token = 'synthetic'\n[codex]\ndefault_cwd = '/tmp'\n")
                 .unwrap();
-        assert!(!config.background_maintenance);
         assert!(!config.telegram.lifecycle_notifications);
         assert!(!config.telegram.capture_message_reactions);
         assert!(config.telegram.acknowledge_human_messages);
-        assert!(!config.codex.auto_attach_latest_history);
         assert!(!config.codex.shared_app_server);
         assert_eq!(config.codex.default_search_mode, SearchMode::Live);
         for (value, expected) in [
@@ -1093,27 +1027,5 @@ mod tests {
                 .resolve_token()
                 .is_err()
         );
-    }
-
-    #[test]
-    fn normalizes_completion_notify_usernames() {
-        assert_eq!(
-            normalize_completion_notify_username(" sample_user ")
-                .unwrap()
-                .as_str(),
-            "@sample_user"
-        );
-        assert_eq!(
-            normalize_completion_notify_username("@sample_user")
-                .unwrap()
-                .as_str(),
-            "@sample_user"
-        );
-    }
-
-    #[test]
-    fn rejects_invalid_completion_notify_usernames() {
-        assert!(normalize_completion_notify_username("@bad-name").is_err());
-        assert!(normalize_completion_notify_username("@abc").is_err());
     }
 }

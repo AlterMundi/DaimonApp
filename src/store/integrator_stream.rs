@@ -169,7 +169,7 @@ pub(crate) const STREAM_EXCLUSIONS: &[(&str, &str)] = &[
     ("integrator_stream", "the stream itself"),
     (
         "engine_flag_returns",
-        "returns from another engine (core M4); each is handed to a native turn, whose prompt and answer reach the stream through turns",
+        "returns from the new core (M4); each is handed to a native turn, whose prompt and answer reach the stream through turns",
     ),
     (
         "engine_flag_return_refusals",
@@ -1086,7 +1086,7 @@ pub(super) fn init_on(conn: &Connection) -> Result<()> {
 /// Each event says by itself if it is still to be done, and no mark says that all
 /// were: a release put back for a while writes more of them.
 /// This is only for as long as an older release can still write here: it is
-/// retired with the old engine.
+/// retired with the Gateway.
 fn complete(conn: &Connection) -> Result<()> {
     let mut short: BTreeMap<String, Vec<(i64, String, String)>> = BTreeMap::new();
     let mut rows = conn.prepare(
@@ -1223,7 +1223,6 @@ mod tests {
     use super::*;
     use crate::interaction::{RequestRelation, ReturnRoute, SourceInput};
     use crate::models::{SessionKey, TurnRequest};
-    use crate::store::ConversationInputEvent as E;
 
     fn defaults() -> SessionDefaults {
         super::super::tests::defaults()
@@ -1268,10 +1267,7 @@ mod tests {
                     session_key: session.key,
                     from_user_id: 100,
                     prompt: "Gateway-composed prompt".into(),
-                    runtime_instructions: None,
-                    attachments: vec![],
                     review_mode: None,
-                    override_search_mode: None,
                 },
             )
             .unwrap();
@@ -1332,11 +1328,8 @@ mod tests {
         let download = crate::models::LocalAttachment {
             path: shot,
             file_name: "shot.jpg".into(),
-            mime_type: Some("image/jpeg".into()),
-            kind: crate::models::AttachmentKind::Image,
-            transcript: None,
         };
-        let kept = crate::files::retain_downloads(&path, &[download]).unwrap();
+        let kept = crate::files::kept(&path, &[download]).unwrap();
         let (sha, bytes) = (kept[0].sha256.clone(), kept[0].size);
         let kept = json!(kept);
         for (id, files) in [
@@ -1778,279 +1771,6 @@ mod tests {
     }
 
     #[test]
-    fn every_ingress_and_reply_path_records_in_capture_order() {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let store = open(file.path());
-        let entry_key = SessionKey::new(100, Some(1));
-        store.ensure_session(entry_key, 100, &defaults()).unwrap();
-        store
-            .set_session_codex_thread(entry_key, "entry-native")
-            .unwrap();
-        let entry = store.get_session(entry_key).unwrap().unwrap();
-        let binding = store
-            .interaction_presentation_list(100, entry_key, 0, 0)
-            .unwrap()["binding"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        let work = topic(&store, 7, "native-7");
-        let claude = topic(&store, 8, "claude-8");
-
-        // 1. A Telegram topic original, routed to its topic.
-        let mut telegram = source("telegram:9", "501", work.id, "Telegram original");
-        telegram.update_id = Some(501);
-        let (instruction, _) = store
-            .interaction_admit(&telegram, work.key, RequestRelation::New)
-            .unwrap();
-        // 2. A web Conversation original in the integrating conversation.
-        let web = Uuid::now_v7().to_string();
-        store
-            .conversation_input_capture(100, entry_key, &binding, &web, "Web original")
-            .unwrap();
-        // 3. A web voice original: capture, then its committed transcript.
-        let clip = Uuid::now_v7().to_string();
-        store
-            .conversation_voice_capture(
-                100,
-                entry_key,
-                &binding,
-                &clip,
-                crate::store::ConversationVoice {
-                    transcription_profile: None,
-                    avatar_interrupt: None,
-                    late: None,
-                    preserve_original: None,
-                    audio_sha256: "a".repeat(64),
-                    mime: "audio/wav".into(),
-                    capture_stop: None,
-                    transcription: None,
-                },
-                true,
-            )
-            .unwrap();
-        store.conversation_voice_validate(100, &clip).unwrap();
-        store
-            .conversation_voice_commit(
-                100,
-                &clip,
-                "Spoken original",
-                crate::voice::TranscriptSource {
-                    audio_sha256: "a".repeat(64),
-                    telegram_file_id: None,
-                    capture_id: Some(clip.clone()),
-                    capture_stop: None,
-                    configured_transcriber: "synthetic/asr".into(),
-                    actual_transcriber: None,
-                    committed_at: now_string(),
-                    audio_millis: 100,
-                    preparation_millis: 1,
-                    transcription_millis: 1,
-                    interpretation: "machine".into(),
-                },
-            )
-            .unwrap();
-        // A phase change of the web original is a status event.
-        store.conversation_input_event(100, &web, E::Queue).unwrap();
-        // 4. A native final result in the topic and its recorded result.
-        let local = turn(&store, &work, "native-7");
-        store
-            .record_native_message(
-                local,
-                "native-7",
-                "nt-1",
-                "item-c",
-                Some("commentary"),
-                "Working",
-            )
-            .unwrap();
-        store
-            .record_native_message(
-                local,
-                "native-7",
-                "nt-1",
-                "item-f",
-                Some("final_answer"),
-                "Topic reply",
-            )
-            .unwrap();
-        store
-            .record_turn_finished(local, "completed", Some("Topic reply"))
-            .unwrap();
-        // 5. A console reply in a Claude topic.
-        let console_turn = turn(&store, &claude, "claude-8");
-        store
-            .conn
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE turns SET execution_harness='claude',execution_generation=
-                  (SELECT generation FROM conversation_entry_generations WHERE session_id=turns.session_id) WHERE id=?1",
-                [console_turn],
-            )
-            .unwrap();
-        assert!(
-            store
-                .topic_console_output(claude.key, 100, "agent-1", "Console reply")
-                .unwrap()
-                .retained()
-        );
-        // 6. A session result returned to its caller.
-        let result = source(
-            "local-session-result",
-            "result-1",
-            work.id,
-            "Session result",
-        );
-        store
-            .interaction_admit(&result, work.key, RequestRelation::New)
-            .unwrap();
-        // 7. A goal and its continuation round.
-        store
-            .gateway_goal_set(work.key, 100, "Ship it", &instruction.id)
-            .unwrap();
-        let round = source(
-            crate::store::gateway_goals::GOAL_CHANNEL,
-            "goal-round-1",
-            work.id,
-            "[Gateway goal, round 1] Continue",
-        );
-        store
-            .interaction_admit(&round, work.key, RequestRelation::New)
-            .unwrap();
-        store
-            .gateway_goal_status(work.key, 100, "paused", None)
-            .unwrap();
-        // 8. A completed turn without native items keeps its assistant text.
-        let plain = turn(&store, &work, "native-7");
-        store
-            .record_turn_finished(plain, "completed", Some("Plain reply"))
-            .unwrap();
-
-        let all = rows(&store);
-        assert!(all.iter().all(|row| row.human == 100));
-        let telegram_row = find(
-            &all,
-            "original",
-            "interaction_sources",
-            &instruction.input_id,
-        );
-        assert_eq!(telegram_row.session, Some(work.id));
-        assert_eq!(telegram_row.text.as_deref(), Some("Telegram original"));
-        assert_eq!(telegram_row.doc["role"], "human");
-        assert_eq!(telegram_row.doc["channel"], "telegram:9");
-        let routed = find(
-            &all,
-            "status",
-            "interaction_instructions",
-            &format!("{}:queued", instruction.id),
-        );
-        assert_eq!(routed.session, Some(work.id));
-        assert_eq!(routed.doc["input_id"], instruction.input_id.as_str());
-        let web_row = find(&all, "original", "conversation_inputs", &web);
-        assert_eq!(web_row.session, Some(entry.id));
-        assert_eq!(web_row.text.as_deref(), Some("Web original"));
-        assert_eq!(web_row.doc["role"], "human");
-        let queued = find(
-            &all,
-            "status",
-            "conversation_inputs",
-            &format!("{web}:queued"),
-        );
-        assert_eq!(queued.doc["previous"], "retained");
-        assert!(queued.text.is_none());
-        let voice = find(&all, "original", "conversation_inputs", &clip);
-        assert_eq!(voice.doc["voice"], true);
-        let transcript = find(
-            &all,
-            "status",
-            "conversation_inputs",
-            &format!("{clip}:retained"),
-        );
-        assert_eq!(transcript.text.as_deref(), Some("Spoken original"));
-        assert!(voice.seq < transcript.seq);
-        let reply = find(
-            &all,
-            "reply",
-            "interaction_native_messages",
-            "native-7:nt-1:item-f",
-        );
-        assert_eq!(reply.session, Some(work.id));
-        assert_eq!(reply.text.as_deref(), Some("Topic reply"));
-        assert_eq!(reply.doc["local_turn"], local);
-        assert!(
-            !all.iter().any(|row| row.key == "native-7:nt-1:item-c"),
-            "progress stays per topic"
-        );
-        assert!(!all.iter().any(|row| row.kind == "reply"
-            && row.source == "turns"
-            && row.key == local.to_string()));
-        find(&all, "status", "turns", &format!("{local}:running"));
-        let done = find(&all, "status", "turns", &format!("{local}:completed"));
-        assert!(reply.seq < done.seq);
-        let console = all
-            .iter()
-            .find(|row| {
-                row.source == "topic_publications" && row.doc["source"] == "console:agent-1"
-            })
-            .unwrap();
-        assert_eq!(
-            (console.kind.as_str(), console.session),
-            ("reply", Some(claude.id))
-        );
-        assert_eq!(console.doc["console"], true);
-        assert_eq!(console.text.as_deref(), Some("Console reply"));
-        let session_result = all
-            .iter()
-            .find(|row| row.kind == "original" && row.doc["channel"] == "local-session-result")
-            .unwrap();
-        assert_eq!(session_result.doc["role"], "authored");
-        assert_eq!(session_result.session, Some(work.id));
-        let goal = all
-            .iter()
-            .filter(|row| row.source == "gateway_goals")
-            .map(|row| row.doc["status"].as_str().unwrap().to_owned())
-            .collect::<Vec<_>>();
-        assert_eq!(goal, ["active", "paused"]);
-        let continuation = all
-            .iter()
-            .find(|row| {
-                row.kind == "original"
-                    && row.doc["channel"] == crate::store::gateway_goals::GOAL_CHANNEL
-            })
-            .unwrap();
-        assert_eq!(continuation.doc["role"], "authored");
-        let plain_reply = find(&all, "reply", "turns", &plain.to_string());
-        assert_eq!(plain_reply.text.as_deref(), Some("Plain reply"));
-        // Capture order: each path's first event follows the previous path's.
-        let order = [
-            telegram_row.seq,
-            web_row.seq,
-            voice.seq,
-            queued.seq,
-            reply.seq,
-            console.seq,
-            session_result.seq,
-            continuation.seq,
-            plain_reply.seq,
-        ];
-        assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
-        // The owner's page reads the same events in order, and nobody else's.
-        let page = store.integrator_stream_page(100, 0, 3).unwrap();
-        assert_eq!(page["items"].as_array().unwrap().len(), 3);
-        assert_eq!(page["more"], true);
-        let next = store
-            .integrator_stream_page(100, page["after"].as_i64().unwrap(), PAGE_BOUND)
-            .unwrap();
-        assert_eq!(3 + next["items"].as_array().unwrap().len(), all.len());
-        assert!(
-            store.integrator_stream_page(101, 0, 10).unwrap()["items"]
-                .as_array()
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    #[test]
     fn telegram_voice_original_and_results_join_their_reply() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let store = open(file.path());
@@ -2136,116 +1856,5 @@ mod tests {
         );
         assert_eq!(correction.doc["correction"], true);
         assert_eq!(correction.text.as_deref(), Some("Corrected"));
-    }
-
-    #[test]
-    fn backfill_of_a_store_from_before_the_stream_yields_its_originals_replies_and_statuses() {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let live;
-        {
-            let store = open(file.path());
-            let work = topic(&store, 7, "native-7");
-            let mut telegram = source("telegram:9", "701", work.id, "Before the stream");
-            telegram.update_id = Some(701);
-            store
-                .interaction_admit(&telegram, work.key, RequestRelation::New)
-                .unwrap();
-            let local = turn(&store, &work, "native-7");
-            store
-                .record_native_message(
-                    local,
-                    "native-7",
-                    "nt",
-                    "f",
-                    Some("final_answer"),
-                    "Old reply",
-                )
-                .unwrap();
-            store
-                .record_turn_finished(local, "completed", Some("Old reply"))
-                .unwrap();
-            let plain = turn(&store, &work, "native-7");
-            store.record_turn_finished(plain, "failed", None).unwrap();
-            let result = source("local-session-result", "r-1", work.id, "Old session result");
-            store
-                .interaction_admit(&result, work.key, RequestRelation::New)
-                .unwrap();
-            store
-                .topic_publication_notice(local, "Collector notice")
-                .unwrap();
-            store
-                .gateway_goal_set(work.key, 100, "Old goal", "parent")
-                .unwrap();
-            live = rows(&store);
-            // Remove the stream as if this store predated it.
-            let conn = store.conn.lock().unwrap();
-            for event in EVENTS {
-                conn.execute_batch(&format!("DROP TRIGGER {};", event.trigger))
-                    .unwrap();
-            }
-            conn.execute_batch(
-                "DROP TABLE integrator_stream; DROP TABLE integrator_stream_backfills;",
-            )
-            .unwrap();
-        }
-        let store = open(file.path());
-        let backfilled = rows(&store);
-        let strip = |rows: &[Row]| -> Vec<Row> {
-            rows.iter()
-                .map(|row| Row {
-                    seq: 0,
-                    ..row.clone()
-                })
-                .collect()
-        };
-        let (live, backfilled) = (strip(&live), strip(&backfilled));
-        // Every original and reply is backfilled exactly as it was recorded live.
-        for row in live.iter().filter(|row| row.kind != "status") {
-            assert!(backfilled.contains(row), "not backfilled: {row:#?}");
-        }
-        assert_eq!(
-            live.iter().filter(|row| row.kind != "status").count(),
-            backfilled.iter().filter(|row| row.kind != "status").count()
-        );
-        // Each status source keeps its current status (a restart may advance
-        // it); earlier transitions were never retained by the source tables.
-        let entity = |row: &Row| {
-            (
-                row.source.clone(),
-                row.key.split(':').next().unwrap().to_owned(),
-            )
-        };
-        for row in backfilled.iter().filter(|row| row.kind == "status") {
-            assert!(
-                live.iter().any(|seen| entity(seen) == entity(row)),
-                "backfill invented {row:#?}"
-            );
-        }
-        for row in live.iter().filter(|row| row.kind == "status") {
-            assert!(
-                backfilled.iter().any(|kept| entity(kept) == entity(row)),
-                "status source lost {row:#?}"
-            );
-        }
-        assert!(
-            backfilled
-                .iter()
-                .any(|row| row.source == "turns" && row.key.ends_with(":failed"))
-        );
-        // Historical order: the original precedes its reply.
-        let all = rows(&store);
-        let original = all
-            .iter()
-            .position(|row| row.text.as_deref() == Some("Before the stream"))
-            .unwrap();
-        let reply = all
-            .iter()
-            .position(|row| row.text.as_deref() == Some("Old reply"))
-            .unwrap();
-        assert!(original < reply);
-        // The backfill runs once; a restart neither repeats nor loses events.
-        drop(store);
-        let store = open(file.path());
-        assert_eq!(rows(&store), all);
     }
 }

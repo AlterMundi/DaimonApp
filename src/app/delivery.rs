@@ -1,5 +1,5 @@
 //! `delivery.*` of `daimon.gateway-client/v1` on the owner socket (#1787): a
-//! client takes what the conversations of the new engine owe the person, and
+//! client takes what the conversations of the new core owe the person, and
 //! says what became of each thing.
 //!
 //! What an item may touch is decided here, as it is given: the place of its

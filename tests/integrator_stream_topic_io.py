@@ -26,7 +26,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tests'))
-from conversation_requests_http_io import Requests
+from gateway_journey import Gateway
 from dashboard.gateway_local import LocalClient
 from dashboard.provider import Provider
 from dashboard.session_view import read_portable
@@ -113,7 +113,7 @@ def journal(db, session):
 
 
 def qualify(binary):
-    j = Requests(str(Path(binary).resolve()))
+    j = Gateway(str(Path(binary).resolve()))
     provider = None
     try:
         # The binary creates the journal with its stream triggers.

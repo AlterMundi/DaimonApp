@@ -1,4 +1,4 @@
-//! What the old Gateway keeps of the new core's work, as the backend of its
+//! What the Gateway keeps of the new core's work, as the backend of its
 //! conversations (#1785): the answers it shows in DaimonApp and the app
 //! originals it journaled for the new core.
 use super::*;
@@ -14,8 +14,8 @@ impl Store {
     /// the receipt (`native:ROWID`). A conversation with no native thread to
     /// read it on gets a visible original notice instead (`notice:ID`), which
     /// names the answer's `file` as a message of the new core does: its bytes
-    /// are in the flag store. Only an answer of a thread needs a store of the
-    /// app for it (`keeps`), and says so where there is none.
+    /// are in the flag store. So does an answer with a file where the app has
+    /// no store of its own for it (`keeps`).
     ///
     /// A delivery is named by the producing conversation and its id (each
     /// entry numbers its own). The same name with other text is refused: an
@@ -37,13 +37,14 @@ impl Store {
             "A new-core answer needs its delivery id"
         );
         let item = format!("newcore:{conversation}:{delivery}");
-        let on_thread = match file {
-            Some(file) if !keeps => format!(
+        // An earlier release showed one with a file that it did not keep so.
+        let before = file.map(|file| {
+            format!(
                 "{text}\n[file {}: this Gateway keeps no files for the app; it is not shown here]",
                 file.name
-            ),
-            _ => text.to_owned(),
-        };
+            )
+        });
+        let same = |shown: &str| shown == text || before.as_deref() == Some(shown);
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
         let shown: Option<(i64, String)> = tx
@@ -55,7 +56,7 @@ impl Store {
             .optional()?;
         if let Some((rowid, shown)) = shown {
             anyhow::ensure!(
-                shown == on_thread,
+                same(&shown),
                 "New-core delivery {delivery} of {conversation} was shown with other text"
             );
             return Ok(format!("native:{rowid}"));
@@ -70,15 +71,14 @@ impl Store {
             )
             .optional()?;
         if let Some((id, shown)) = noticed {
-            // An earlier release kept the longer text of one with a file.
             anyhow::ensure!(
-                shown == text || shown == on_thread,
+                same(&shown),
                 "New-core delivery {delivery} of {conversation} was shown with other text"
             );
             return Ok(format!("notice:{id}"));
         }
         let (session, native) = super::presentation::entry_on(&tx, human, entry)?;
-        if native.is_empty() {
+        if native.is_empty() || (file.is_some() && !keeps) {
             // The delivery ends here, with its file, and never waits for a
             // thread that may come later (SabioAstra r4 #1797-4).
             let mut details = json!({
@@ -109,7 +109,7 @@ impl Store {
                 session,
                 human,
                 format!("[answer of the new core's {conversation}]"),
-                on_thread,
+                text,
                 now,
                 native,
                 asked_by.map(ToString::to_string)
@@ -123,7 +123,7 @@ impl Store {
             &format!("newcore-turn:{conversation}:{delivery}"),
             &item,
             Some("final_answer"),
-            &on_thread,
+            text,
         )?;
         let rowid: i64 = tx.query_row(
             "SELECT rowid FROM interaction_native_messages WHERE item_id=?1",
@@ -172,7 +172,7 @@ impl Store {
 
     /// An app original (a voice capture, once transcribed) now waits in the
     /// flag journal for the new core, which answers it: its phase says so and
-    /// no native route of this engine takes it.
+    /// no native route of this Gateway takes it.
     pub(crate) fn conversation_input_journaled(&self, human: i64, id: &str) -> Result<()> {
         self.conn.lock().expect("store mutex poisoned").execute(
             "UPDATE conversation_inputs SET phase='journaled' WHERE id=?1 AND human_id=?2
@@ -180,30 +180,6 @@ impl Store {
             params![id, human],
         )?;
         Ok(())
-    }
-
-    /// The same original, when the journal gives it back to this engine: it is
-    /// retained here again, to go on. One that went on already is as it is.
-    /// `None`: no row of it.
-    pub(crate) fn conversation_input_back(
-        &self,
-        human: i64,
-        id: &str,
-    ) -> Result<Option<super::ConversationInput>> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        conn.execute(
-            "UPDATE conversation_inputs SET phase='retained', instance_id=?3
-             WHERE id=?1 AND human_id=?2 AND phase='journaled'",
-            params![id, human, self.instance_id],
-        )?;
-        let known: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM conversation_inputs WHERE id=?1 AND human_id=?2)",
-            params![id, human],
-            |r| r.get(0),
-        )?;
-        known
-            .then(|| super::conversation_inputs::read_on(&conn, id, human))
-            .transpose()
     }
 }
 
@@ -377,24 +353,12 @@ mod tests {
         assert_eq!(docs[0].1["kind"], "original_notice");
         assert!(docs[1].1.get("files").is_none(), "{docs:?}");
         assert_eq!(docs[1].1["origin"]["thread_id"], 1);
-        // On a thread, the app opens it from its own store: with none, it says so.
+        // On a thread too, where the app has no store of its own for the file.
         s.set_session_codex_thread(entry, "entry-native").unwrap();
-        let on_thread = show("d3", Some(&plot), false);
-        assert_eq!(show("d3", Some(&plot), false), on_thread);
-        let said: String = s
-            .conn
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT text FROM interaction_native_messages WHERE item_id='newcore:100:1:d3'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert!(
-            said.contains("plot.png: this Gateway keeps no files"),
-            "{said}"
-        );
+        assert!(show("d3", Some(&plot), false).starts_with("notice:"));
+        let on_thread = show("d4", Some(&plot), true);
+        assert!(on_thread.starts_with("native:"), "{on_thread}");
+        assert_eq!(show("d4", Some(&plot), false), on_thread);
     }
 
     /// An answer that is not the person's says whose it is wherever the app

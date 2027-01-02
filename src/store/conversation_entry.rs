@@ -7,14 +7,22 @@ const MAX_VOICE_INITIALIZATION_RECEIPTS: usize = 64;
 const MAX_VOICE_INITIALIZATION_BYTES: usize = 64 * 1024;
 
 // The marker is inserted and sealed by the owning transaction. Ordinary
-// replacements, explicit clears and owner revocation retain their fences.
+// replacements, explicit clears and owner revocation retain their fences. What
+// stood for the thread of a general that had none (`GENERAL_ANCHOR_PREFIX`) is
+// not replaced by its first one: it is the same conversation.
 pub(super) const CODEX_PROJECT_CONTINUATION: &str = "
     OLD.creator_user_id=NEW.creator_user_id
     AND OLD.force_fresh_thread=0 AND NEW.force_fresh_thread=0
-    AND EXISTS(SELECT 1 FROM codex_project_lineage p
+    AND (EXISTS(SELECT 1 FROM codex_project_lineage p
       JOIN conversation_entry_generations g ON g.session_id=p.session_id AND g.generation=p.generation
       WHERE p.session_id=OLD.id AND p.previous_native=OLD.codex_thread_id
-        AND p.successor_native=NEW.codex_thread_id AND p.sealed=0)";
+        AND p.successor_native=NEW.codex_thread_id AND p.sealed=0)
+      OR OLD.codex_thread_id LIKE 'claude-general:%' AND NEW.codex_thread_id IS NOT NULL)";
+
+/// Whether this is no native thread: there is none, or only what stands for it.
+pub(crate) fn no_thread(native: &str) -> bool {
+    native.is_empty() || native.starts_with(super::general_deliveries::GENERAL_ANCHOR_PREFIX)
+}
 
 impl Store {
     pub(super) fn init_conversation_entry(&self) -> Result<()> {
@@ -48,21 +56,6 @@ impl Store {
         Ok(())
     }
 
-    pub fn conversation_initial_binding(
-        &self,
-        human: i64,
-        entry: SessionKey,
-    ) -> Result<Option<String>> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        let (session, native) = super::presentation::entry_on(&conn, human, entry)?;
-        if !native.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(super::presentation::entry_binding(
-            &conn, human, entry, session,
-        )?))
-    }
-
     /// Reserve at most one metadata creation for this logical entry. A lost
     /// response stays retained across restart; another request cannot recreate it.
     pub fn conversation_voice_initialize_claim(
@@ -80,7 +73,7 @@ impl Store {
             [session],
             |r| r.get(0),
         )?;
-        if !native.is_empty()
+        if !no_thread(&native)
             || busy
             || super::presentation::entry_binding(&tx, human, entry, session)? != expected
             || super::stopping::fenced_on(&tx, entry)?
@@ -179,7 +172,7 @@ impl Store {
         doc["phase"] = json!("observed_unbound");
         let eligible = super::presentation::entry_on(&tx, human, entry)
             .ok()
-            .is_some_and(|(id, current)| id == session && current.is_empty())
+            .is_some_and(|(id, current)| id == session && no_thread(&current))
             && super::presentation::entry_binding(&tx, human, entry, session)? == doc["binding"]
             && !super::stopping::fenced_on(&tx, entry)?
             && !super::maintenance_writer_held_on(&tx, entry)?
@@ -198,44 +191,6 @@ impl Store {
         tx.commit()?;
         Ok(eligible)
     }
-
-    /// Only the existing writer's first native-context event establishes this
-    /// binding. No prompt is invented and no native operation occurs here.
-    pub fn conversation_bind_initial(
-        &self,
-        human: i64,
-        entry: SessionKey,
-        local_turn: i64,
-        expected: &str,
-        native: &str,
-    ) -> Result<bool> {
-        if native.is_empty() {
-            bail!("Native context identity is missing");
-        }
-        let mut conn = self.conn.lock().expect("store mutex poisoned");
-        let tx = conn.transaction()?;
-        let (session, current) = super::presentation::entry_on(&tx, human, entry)?;
-        if super::presentation::entry_binding(&tx, human, entry, session)? != expected
-            || super::stopping::fenced_on(&tx, entry)?
-            || super::maintenance_writer_held_on(&tx, entry)?
-        {
-            bail!("Initial conversation generation retired");
-        }
-        let owned:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM turns WHERE id=?1 AND session_id=?2 AND from_user_id=?3 AND status='running' AND (native_thread_id IS NULL OR native_thread_id=?4))",params![local_turn,session,human,native],|r|r.get(0))?;
-        if !owned {
-            bail!("Initial native context does not belong to this writer");
-        }
-        if !current.is_empty() {
-            if current != native {
-                bail!("Another native context already owns this entry");
-            }
-            return Ok(false);
-        }
-        let epoch = super::stopping::admission_epoch_on(&tx, entry)?;
-        bind_initial_context_on(&tx, session, human, native, &epoch, &self.instance_id)?;
-        tx.commit()?;
-        Ok(true)
-    }
 }
 
 fn bind_initial_context_on(
@@ -246,6 +201,31 @@ fn bind_initial_context_on(
     epoch: &str,
     instance_id: &str,
 ) -> Result<()> {
+    // What is under the anchor of a general is of its first thread from here on.
+    let anchor: Option<String> = conn.query_row(
+        "SELECT codex_thread_id FROM sessions WHERE id=?1",
+        [session],
+        |r| r.get(0),
+    )?;
+    if let Some(anchor) = anchor {
+        for (table, thread) in [
+            ("turns", "native_thread_id"),
+            ("interaction_native_messages", "native_thread"),
+            ("conversation_inputs", "native_thread"),
+            ("interaction_voice_inputs", "native"),
+            ("conversation_returns", "native_thread"),
+        ] {
+            conn.execute(
+                &format!("UPDATE {table} SET {thread}=?1 WHERE {thread}=?2"),
+                [native, &anchor],
+            )?;
+        }
+        conn.execute(
+            "UPDATE conversation_inputs SET doc=json_set(doc,'$.native',?1)
+             WHERE session_id=?2 AND json_extract(doc,'$.native')=?3",
+            params![native, session, anchor],
+        )?;
+    }
     // Carry derived context references before the native-binding retirement
     // triggers run. Phase and process ownership stay unchanged: old listeners
     // cannot replay their work, while retained history stays readable.
@@ -269,21 +249,7 @@ fn bind_initial_context_on(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{ConversationInputEvent as E, ConversationVoice};
-    fn setup() -> (tempfile::NamedTempFile, Store, SessionKey, String) {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
-        let key = SessionKey::new(100, Some(1));
-        store
-            .ensure_session(key, 100, &super::super::tests::defaults())
-            .unwrap();
-        store.clear_session_conversation(key).unwrap();
-        let binding = store.conversation_request_binding(100, key).unwrap()["binding"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        (file, store, key, binding)
-    }
+    use crate::store::ConversationInputEvent as E;
     fn fresh_voice_entry() -> (tempfile::NamedTempFile, Store, SessionKey, String) {
         let file = tempfile::NamedTempFile::new().unwrap();
         let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
@@ -342,6 +308,51 @@ mod tests {
                 0
             );
         }
+    }
+
+    /// A general that began on the new core has an anchor for a thread, and its
+    /// answers under it: the first voice opens its thread all the same, and they
+    /// and the page of the app go on with it.
+    #[test]
+    fn the_first_voice_of_a_general_with_an_anchor_opens_its_thread() {
+        let (_file, store, key, _) = fresh_voice_entry();
+        let anchor = store.general_binding_anchor(key).unwrap();
+        assert!(no_thread(&anchor) && !no_thread("native-first-voice"));
+        let id = store.get_session(key).unwrap().unwrap().id;
+        let shown = store
+            .new_core_answer_show(100, key, "one", "100:1", "Hello", None, None, true)
+            .unwrap();
+        let of = |at: &str| -> (String, String) {
+            let conn = store.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT m.native_thread,t.native_thread_id FROM interaction_native_messages m
+                 JOIN turns t ON t.id=m.local_turn WHERE m.rowid=?1",
+                [at.strip_prefix("native:").unwrap()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(of(&shown), (anchor.clone(), anchor));
+        let binding = || store.conversation_request_binding(100, key).unwrap()["binding"].clone();
+        let page = binding();
+        let expected = page.as_str().unwrap();
+        store
+            .conversation_voice_initialize_claim(100, key, expected, "one-attempt")
+            .unwrap();
+        let first = "native-first-voice";
+        assert!(
+            store
+                .conversation_voice_initialize_observe(100, key, id, "one-attempt", first)
+                .unwrap()
+        );
+        assert_eq!(of(&shown), (first.into(), first.into()));
+        assert_eq!(binding(), page);
+        // Another thread in its place is another one, as ever.
+        assert!(
+            store
+                .conversation_voice_initialize_claim(100, key, expected, "second-attempt")
+                .is_err()
+        );
     }
 
     #[test]
@@ -710,184 +721,5 @@ mod tests {
                 .conversation_voice_initialize_claim(100, key, &binding, "stopped-attempt")
                 .is_err()
         );
-    }
-
-    fn turn(store: &Store, key: SessionKey) -> i64 {
-        let session = store.get_session(key).unwrap().unwrap();
-        store
-            .record_turn_started(
-                session.id,
-                &crate::models::TurnRequest {
-                    session_key: key,
-                    from_user_id: 100,
-                    prompt: "The actual original human text".into(),
-                    runtime_instructions: None,
-                    attachments: vec![],
-                    review_mode: None,
-                    override_search_mode: None,
-                },
-            )
-            .unwrap()
-    }
-    #[test]
-    fn cold_read_and_first_real_turn_preserve_binding_pending_voice_and_original_identity() {
-        let (_file, store, key, binding) = setup();
-        assert!(
-            store.interaction_presentation_list(100, key, 0, 0).unwrap()["items"]
-                .as_array()
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
-            store
-                .get_session(key)
-                .unwrap()
-                .unwrap()
-                .codex_thread_id
-                .is_none()
-        );
-        let id = Uuid::now_v7().to_string();
-        store
-            .conversation_input_capture(100, key, &binding, &id, "The actual original human text")
-            .unwrap();
-        let clip = Uuid::now_v7().to_string();
-        store
-            .conversation_voice_capture(
-                100,
-                key,
-                &binding,
-                &clip,
-                ConversationVoice {
-                    transcription_profile: None,
-                    avatar_interrupt: None,
-                    late: None,
-                    preserve_original: None,
-                    audio_sha256: "a".repeat(64),
-                    mime: "audio/wav".into(),
-                    capture_stop: None,
-                    transcription: None,
-                },
-                true,
-            )
-            .unwrap();
-        store.conversation_input_event(100, &id, E::Queue).unwrap();
-        assert_eq!(
-            store
-                .conn
-                .lock()
-                .unwrap()
-                .query_row("SELECT count(*) FROM conversation_returns", [], |r| r
-                    .get::<_, i64>(0))
-                .unwrap(),
-            0
-        );
-        let local = turn(&store, key);
-        assert!(
-            store
-                .conversation_bind_initial(100, key, local, &binding, "first-native")
-                .unwrap()
-        );
-        store
-            .record_turn_native_thread(local, "first-native")
-            .unwrap();
-        let observed = store.conversation_input_read(100, key, &id).unwrap();
-        assert_eq!(observed.native, "first-native");
-        assert!(!observed.retired);
-        assert_eq!(observed.text, "The actual original human text");
-        let pending = store.conversation_input_read(100, key, &clip).unwrap();
-        assert_eq!(pending.phase, "preparing");
-        assert_eq!(pending.native, "first-native");
-        store.conversation_voice_validate(100, &clip).unwrap();
-        assert_eq!(
-            store.conversation_request_binding(100, key).unwrap()["binding"],
-            binding
-        );
-        assert!(
-            !store
-                .conversation_input_capture(100, key, &binding, &id, &observed.text)
-                .unwrap()
-                .1
-        );
-        store
-            .conversation_input_event(
-                100,
-                &id,
-                E::Begin {
-                    local_turn: local,
-                    steer: false,
-                },
-            )
-            .unwrap();
-        store
-            .conversation_input_event(100, &id, E::Accepted { local_turn: local })
-            .unwrap();
-        assert!(store.conversation_turn_return(local).unwrap());
-        assert!(
-            !store
-                .conversation_bind_initial(100, key, local, &binding, "first-native")
-                .unwrap()
-        );
-    }
-    #[test]
-    fn empty_entry_clear_and_grant_aba_retire_the_captured_initial_generation() {
-        for change in ["clear", "grant"] {
-            let (_file, store, key, binding) = setup();
-            let id = Uuid::now_v7().to_string();
-            store
-                .conversation_input_capture(100, key, &binding, &id, "An earlier original")
-                .unwrap();
-            let local = turn(&store, key);
-            if change == "clear" {
-                store.clear_session_conversation(key).unwrap();
-            } else {
-                store.conn.lock().unwrap().execute_batch("UPDATE users SET allowed=0 WHERE tg_user_id=100;UPDATE users SET allowed=1 WHERE tg_user_id=100;").unwrap();
-            }
-            assert!(
-                store
-                    .conversation_input_read(100, key, &id)
-                    .unwrap()
-                    .retired
-            );
-            assert_ne!(
-                store.conversation_request_binding(100, key).unwrap()["binding"],
-                binding
-            );
-            assert!(
-                store
-                    .conversation_bind_initial(100, key, local, &binding, "late-native")
-                    .is_err()
-            );
-            assert!(
-                store
-                    .get_session(key)
-                    .unwrap()
-                    .unwrap()
-                    .codex_thread_id
-                    .is_none()
-            );
-        }
-    }
-    #[test]
-    fn restart_preserves_logical_binding_and_unsent_history_without_replay() {
-        let (file, store, key, binding) = setup();
-        let id = Uuid::now_v7().to_string();
-        store
-            .conversation_input_capture(100, key, &binding, &id, "Retained before restart")
-            .unwrap();
-        drop(store);
-        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
-        assert_eq!(
-            store.conversation_request_binding(100, key).unwrap()["binding"],
-            binding
-        );
-        let local = turn(&store, key);
-        store
-            .conversation_bind_initial(100, key, local, &binding, "fresh-native")
-            .unwrap();
-        let retained = store.conversation_input_read(100, key, &id).unwrap();
-        assert_eq!(retained.phase, "retained_unsent");
-        assert_eq!(retained.native, "fresh-native");
-        assert!(!retained.retired);
-        assert!(store.conversation_input_event(100, &id, E::Queue).is_err());
     }
 }

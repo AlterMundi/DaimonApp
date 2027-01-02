@@ -1,41 +1,23 @@
-//! The single-writer fence of the old engine's heartbeat (#1823, design
-//! §9.4 step 1, P6a).
+//! When the Gateway's heartbeat may produce (#1823, design §9.4 step 1).
 //!
 //! Every heartbeat pass (the scheduled tick with its mailbox observation and
 //! admission, lane recovery, delivery recovery and terminal recovery) and
 //! every owner action that mutates producer state (rebind-inbox) runs only
-//! while this engine owns the entry, and each of its writes is checked
-//! against the ownership epoch **at commit**: the engine flag's owner
-//! revision, which every committed flip increments, read when the pass began
-//! and read again under a direct admission that is held through the write.
-//! A slow read that began under one ownership is therefore rejected when it
-//! finishes under another, even across old → new → old (the revision moved
-//! twice). The direct admission holds a handover's rest while the write
-//! runs, so no flip lands in between.
+//! while the conversation has an entry, which takes its batches from the
+//! journal (`new_core::journal_heartbeat`), and while no migration hold is set.
 //!
-//! The migration hold is a separate owner record: it stops every pass
-//! without touching the owner's global and lane pauses, which are restored
-//! exactly when it is released.
+//! The migration hold is a separate owner record: it stops every pass without
+//! touching the owner's global and lane pauses, which are restored exactly when
+//! it is released. The producer moves to the core's attention module only
+//! through it: the hold stops the Gateway before the module produces for that
+//! conversation. So each write of a pass is checked against the hold at commit,
+//! and work that goes on past a write holds a reservation in the flag store:
+//! the hold says that it is stopped once none is left.
 //!
-//! With no engine flag for the entry (not opted in, never moved) the fence
-//! is inert and says so in status (`fence.engaged = false`): the runbook
-//! activates the binding before a migration.
-//!
-//! **The #1797 bridge.** While the new core owns the conversation and no
-//! handover of it is in progress, this engine is still the heartbeat's only
-//! producer: a pass begins in bridge mode and its batch is journaled for
-//! the new core (`new_core::journal_heartbeat`) instead of a native turn.
-//! The same epoch and hold checks apply to each write, under a bridge
-//! reservation in the flag store (granted only while the new core owns the
-//! entry at the pass's revision and no handover is in progress), which
-//! holds rest as a direct admission does, through the journal placement
-//! and the local outcome.
-//! The producer moves to the new core only through the migration hold
-//! (design §9.4): the hold stops the bridge before the core's attention
-//! module produces for that conversation.
+//! With no engine flag there is no entry to ask about, and only the hold counts.
 
 use super::*;
-use crate::engine_flag::{ConfirmGuard, EngineFlag, Route};
+use crate::engine_flag::{ConfirmGuard, EngineFlag};
 
 /// Why a pass or a write was fenced.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,50 +27,28 @@ pub(crate) enum Fenced {
     /// The migration hold was set (and perhaps released) since the pass
     /// began: its work is discarded.
     HoldChanged,
-    /// Another engine is taking or has taken the entry and this engine is
-    /// not its producer (a handover of it is in progress).
-    OwnedElsewhere,
-    /// The ownership changed since the pass began.
-    EpochChanged { began: u64, now: u64 },
+    /// No entry has the conversation: nobody would take the batch.
+    NotServed,
 }
 
 impl std::fmt::Display for Fenced {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::MigrationHold => f.write_str("Heartbeat migration hold is set"),
-            Self::HoldChanged => f.write_str(
-                "The heartbeat migration hold changed during the pass; its result is discarded",
-            ),
-            Self::OwnedElsewhere => {
-                f.write_str("Another engine owns this entry; the heartbeat is fenced")
+        f.write_str(match self {
+            Self::MigrationHold => "Heartbeat migration hold is set",
+            Self::HoldChanged => {
+                "The heartbeat migration hold changed during the pass; its result is discarded"
             }
-            Self::EpochChanged { began, now } => write!(
-                f,
-                "Ownership epoch moved from {began} to {now} during the heartbeat pass; its result is discarded"
-            ),
-        }
+            Self::NotServed => "Nobody serves this conversation; its heartbeat does nothing",
+        })
     }
 }
 
 impl std::error::Error for Fenced {}
 
-impl Fenced {
-    /// Whether the entry is (or is becoming) another engine's: its state
-    /// here is no longer this engine's to correct.
-    pub(crate) fn ownership_moved(&self) -> bool {
-        matches!(self, Self::OwnedElsewhere | Self::EpochChanged { .. })
-    }
-}
-
-/// What a pass began under: the entry's ownership epoch (the engine flag's
-/// owner revision; `None` with no flag for it) and the migration hold's
-/// generation, which every set and release increments.
+/// What a pass began under: the migration hold's generation, which every set
+/// and release increments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Epoch {
-    owner: Option<u64>,
-    /// The new core owned the conversation when the pass began: the #1797
-    /// bridge (the batch is journaled for it).
-    bridge: bool,
+pub(crate) struct Pass {
     hold: u64,
     human: i64,
     entry: SessionKey,
@@ -96,17 +56,8 @@ pub(crate) struct Epoch {
 
 /// Serializes every fenced check-and-write with every migration hold
 /// change in this process (#1823 review): a hold set while a pass runs is
-/// seen by the pass's next write, never raced by it, with or without an
-/// engine flag.
+/// seen by the pass's next write, never raced by it.
 static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-impl Epoch {
-    /// Whether the pass began as the #1797 bridge (the new core owns the
-    /// conversation; this engine journals its batches for it).
-    pub(crate) fn bridge(&self) -> bool {
-        self.bridge
-    }
-}
 
 fn writes() -> std::sync::MutexGuard<'static, ()> {
     WRITES
@@ -114,237 +65,77 @@ fn writes() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The ownership a pass may begin under: `Err` when held or while a
-/// handover of the entry is in progress (the pass does nothing, consumes no
-/// check, moves no cursor).
+/// Whether an entry has the conversation; with no flag nobody can tell.
+fn served(flag: &EngineFlag, entry: SessionKey) -> Result<bool> {
+    Ok(!flag.enabled() || flag.foreign(entry)?)
+}
+
+/// What a pass may begin under: `Err` when held or not served (the pass does
+/// nothing, consumes no check, moves no cursor).
 pub(crate) fn begin(
     flag: &EngineFlag,
     store: &crate::store::Store,
     human: i64,
     entry: SessionKey,
-) -> Result<Epoch> {
+) -> Result<Pass> {
     let _writes = writes();
     if store.heartbeat_migration_hold(human, entry)?.is_some() {
         return Err(Fenced::MigrationHold.into());
     }
+    if !served(flag, entry)? {
+        return Err(Fenced::NotServed.into());
+    }
     let hold = store.heartbeat_migration_hold_generation(human, entry)?;
-    let (owner, bridge) = match flag.ownership(entry)? {
-        None => (None, false),
-        Some((ours, epoch)) => {
-            if flag.handover_in_progress(entry)? {
-                return Err(Fenced::OwnedElsewhere.into());
-            }
-            (Some(epoch), !ours)
-        }
-    };
-    Ok(Epoch {
-        owner,
-        bridge,
-        hold,
-        human,
-        entry,
-    })
+    Ok(Pass { hold, human, entry })
 }
 
-/// Under [`WRITES`]: a direct admission (none in bridge mode: no handover
-/// in progress instead), the same ownership epoch and the same hold
+/// Under [`WRITES`]: a reservation of the conversation, and the same hold
 /// generation (no hold set) as when the pass began.
 fn check<'a>(
     flag: &'a EngineFlag,
     store: &crate::store::Store,
-    epoch: Epoch,
-) -> Result<ConfirmGuard<'a>> {
-    let admitted = if epoch.bridge {
-        // A real reservation in the flag store (review r3): granted only
-        // while the new core owns the entry at the pass's revision and no
-        // handover is in progress, and it holds rest while it lives.
-        let route = flag.bridge_reserve(epoch.entry, epoch.owner.unwrap_or(0))?;
-        if route == Route::Journaled {
-            return Err(if flag.handover_in_progress(epoch.entry)? {
-                Fenced::OwnedElsewhere
-            } else {
-                Fenced::EpochChanged {
-                    began: epoch.owner.unwrap_or(0),
-                    now: flag.ownership(epoch.entry)?.map_or(0, |(_, e)| e),
-                }
-            }
-            .into());
-        }
-        flag.confirm_on_drop(route)
-    } else {
-        let route = flag.try_direct(epoch.entry)?;
-        if route == Route::Journaled {
-            return Err(Fenced::OwnedElsewhere.into());
-        }
-        flag.confirm_on_drop(route)
-    };
-    let now = match flag.ownership(epoch.entry)? {
-        None => None,
-        Some((ours, now)) if ours != epoch.bridge => Some(now),
-        Some((_, now)) => {
-            return Err(Fenced::EpochChanged {
-                began: epoch.owner.unwrap_or(0),
-                now,
-            }
-            .into());
-        }
-    };
-    if epoch.owner != now {
-        return Err(Fenced::EpochChanged {
-            began: epoch.owner.unwrap_or(0),
-            now: now.unwrap_or(0),
-        }
-        .into());
+    pass: Pass,
+) -> Result<Option<ConfirmGuard<'a>>> {
+    let admitted = flag.reserve(pass.entry)?;
+    if admitted.is_none() && flag.enabled() {
+        return Err(Fenced::NotServed.into());
     }
     if store
-        .heartbeat_migration_hold(epoch.human, epoch.entry)?
+        .heartbeat_migration_hold(pass.human, pass.entry)?
         .is_some()
     {
         return Err(Fenced::MigrationHold.into());
     }
-    if store.heartbeat_migration_hold_generation(epoch.human, epoch.entry)? != epoch.hold {
+    if store.heartbeat_migration_hold_generation(pass.human, pass.entry)? != pass.hold {
         return Err(Fenced::HoldChanged.into());
     }
     Ok(admitted)
 }
 
-/// Runs one write of a pass that began at `epoch`, under a direct admission
-/// held through it, only if the ownership and the hold are still as the
-/// pass began.
+/// Runs one write of a pass, under a reservation held through it, only if the
+/// hold is still as the pass began.
 pub(crate) fn commit<T>(
     flag: &EngineFlag,
     store: &crate::store::Store,
-    epoch: Epoch,
+    pass: Pass,
     write: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
     let _writes = writes();
-    let _admitted = check(flag, store, epoch)?;
+    let _admitted = check(flag, store, pass)?;
     write()
 }
 
-/// The direct admission of work that continues past this call (a send and
-/// its outcome, a queued delivery's submission, a collector claim), taken
-/// only under the pass's epoch and hold generation. While the returned
-/// guard lives no handover reaches rest, so the ownership cannot move; a
-/// hold set meanwhile stops the next pass, and work already started drains
-/// with its actual outcome.
+/// The reservation of work that continues past this call (a send and its
+/// outcome, a batch's way to the journal), taken only under the pass's hold
+/// generation; `None` with no engine flag. A hold set meanwhile stops the next
+/// pass, and work already started drains with its actual outcome.
 pub(crate) fn admit<'a>(
     flag: &'a EngineFlag,
     store: &crate::store::Store,
-    epoch: Epoch,
-) -> Result<ConfirmGuard<'a>> {
+    pass: Pass,
+) -> Result<Option<ConfirmGuard<'a>>> {
     let _writes = writes();
-    check(flag, store, epoch)
-}
-
-/// How the worker may treat a queued heartbeat return (#1823 review r2).
-pub(crate) enum WorkerAdmission<'a> {
-    /// Still under its pass: submit it, holding this admission through the
-    /// turn and its final accounting.
-    Admitted { _held: ConfirmGuard<'a> },
-    /// Refused by the migration hold while the entry is still this engine's
-    /// at the pass's owner revision: record it known-unsent under this
-    /// admission, then release it.
-    HeldUnsent { _held: ConfirmGuard<'a> },
-    /// The ownership moved (or cannot be held): write nothing; the row is
-    /// transferred as it is.
-    Moved,
-}
-
-/// The worker's admission of a queued heartbeat return, taken before its
-/// first possible inventory write (supersession included) and held by the
-/// caller through the turn and its final accounting, so no handover reaches
-/// rest between them.
-pub(crate) fn admit_worker<'a>(
-    flag: &'a EngineFlag,
-    store: &crate::store::Store,
-    epoch: Epoch,
-) -> Result<WorkerAdmission<'a>> {
-    let _writes = writes();
-    let refused = match check(flag, store, epoch) {
-        Ok(admitted) => return Ok(WorkerAdmission::Admitted { _held: admitted }),
-        Err(error) => match error.downcast_ref::<Fenced>() {
-            Some(fenced) if fenced.ownership_moved() => return Ok(WorkerAdmission::Moved),
-            Some(_) => error,
-            None => return Err(error),
-        },
-    };
-    // Held, not moved: the correction is this owner's only under a direct
-    // admission at the same owner revision.
-    match owner_only(flag, epoch) {
-        Ok(admitted) => Ok(WorkerAdmission::HeldUnsent { _held: admitted }),
-        Err(error) if is_fenced(&error) => {
-            tracing::info!("Heartbeat return fenced ({refused:#}); ownership moved: {error:#}");
-            Ok(WorkerAdmission::Moved)
-        }
-        Err(error) => Err(error),
-    }
-}
-
-/// The final accounting of a queued heartbeat return, written by the worker
-/// while it still holds `admission` (`None`: the turn carried no pass).
-/// `None` returned: write nothing (not this engine's to correct).
-pub(crate) fn worker_return_phase(
-    admission: Option<&Result<WorkerAdmission<'_>>>,
-    result: &Result<()>,
-) -> Option<&'static str> {
-    match admission {
-        None | Some(Ok(WorkerAdmission::Admitted { .. })) => {}
-        // Refused by the hold before any write, still ours at the pass's
-        // owner revision: known unsent, recorded under that admission.
-        Some(Ok(WorkerAdmission::HeldUnsent { .. })) => return Some("retained_unsent"),
-        // Never submitted, and not ours to correct: the row stays as it is
-        // for the owning engine.
-        Some(Ok(WorkerAdmission::Moved) | Err(_)) => return None,
-    }
-    // A completed turn's own outcome is already recorded; this "uncertain"
-    // changes nothing recorded (the store keeps an acknowledged terminal).
-    let Err(error) = result else {
-        return Some("uncertain");
-    };
-    match error.downcast_ref::<Fenced>() {
-        Some(fenced) if fenced.ownership_moved() => None,
-        // Refused by a hold under the worker's admission.
-        Some(_) => Some("retained_unsent"),
-        None if error.is::<crate::codex::NativeInputNotSubmitted>()
-            || error.is::<crate::store::WorkflowReturnSuperseded>() =>
-        {
-            Some("retained_unsent")
-        }
-        None => Some("uncertain"),
-    }
-}
-
-/// A direct admission at the pass's owner revision, whatever the hold.
-fn owner_only(flag: &EngineFlag, epoch: Epoch) -> Result<ConfirmGuard<'_>> {
-    if epoch.bridge {
-        // Nothing of a bridge pass is queued to a worker here.
-        return Err(Fenced::OwnedElsewhere.into());
-    }
-    let route = flag.try_direct(epoch.entry)?;
-    if route == Route::Journaled {
-        return Err(Fenced::OwnedElsewhere.into());
-    }
-    let admitted = flag.confirm_on_drop(route);
-    let now = match flag.ownership(epoch.entry)? {
-        None => None,
-        Some((true, now)) => Some(now),
-        Some((false, now)) => {
-            return Err(Fenced::EpochChanged {
-                began: epoch.owner.unwrap_or(0),
-                now,
-            }
-            .into());
-        }
-    };
-    if now != epoch.owner {
-        return Err(Fenced::EpochChanged {
-            began: epoch.owner.unwrap_or(0),
-            now: now.unwrap_or(0),
-        }
-        .into());
-    }
-    Ok(admitted)
+    check(flag, store, pass)
 }
 
 /// Sets or releases the migration hold, serialized with fenced writes.
@@ -364,9 +155,7 @@ pub(crate) fn is_fenced(error: &anyhow::Error) -> bool {
     error.downcast_ref::<Fenced>().is_some()
 }
 
-/// The fence as status shows it: which engine produces for the entry (this
-/// one, also as the #1797 bridge of a conversation the new core owns). A
-/// handover in progress fences production too.
+/// The fence as status shows it.
 pub(crate) fn status(
     flag: &EngineFlag,
     store: &crate::store::Store,
@@ -374,26 +163,16 @@ pub(crate) fn status(
     entry: SessionKey,
 ) -> Result<Value> {
     let hold = store.heartbeat_migration_hold(human, entry)?;
-    let ownership = flag.ownership(entry)?;
-    let handover = flag.handover_in_progress(entry)?;
     let in_flight = flag.admissions_held(entry)?;
-    let owner = match ownership {
-        Some((false, _)) => "new",
-        _ => "old",
-    };
+    let served = flag.enabled() && served(flag, entry)?;
     Ok(serde_json::json!({
-        "producer_engine": "old",
-        "conversation_owner": owner,
         "fence": {
-            "engaged": ownership.is_some(),
-            "bridge": owner == "new",
-            "epoch": ownership.map(|(_, epoch)| epoch),
-            "handover_in_progress": handover,
+            "served": served,
             "hold_generation": store.heartbeat_migration_hold_generation(human, entry)?,
             "in_flight": in_flight,
-            "producing": hold.is_none() && !handover,
-            // Stopped only once held and drained (review r3): no admission
-            // or bridge reservation of this engine is left on the entry.
+            "producing": served && hold.is_none(),
+            // Stopped only once held and drained (review r3): no reservation
+            // of this Gateway is left on the entry.
             "stopped": hold.is_some() && in_flight == 0,
         },
         "migration_hold": hold,
@@ -404,25 +183,31 @@ pub(crate) fn status(
 mod tests {
     use super::*;
     use crate::engine_flag::EngineFlagConfig;
-    use daimon_engine_flag::{Engine, FlagStore, WriterEvidence};
+    use daimon_engine_flag::{Engine, FlagStore};
 
     const K: SessionKey = SessionKey {
         chat_id: -1001,
         thread_id: 1,
     };
 
-    fn flag(path: &std::path::Path) -> EngineFlag {
-        EngineFlag::open(Some(&EngineFlagConfig {
-            store: path.to_path_buf(),
-            topics: vec![crate::engine_flag::key(K).as_str().to_string()],
+    /// A flag whose entry has the conversation, or has not yet.
+    fn flag(dir: &std::path::Path, served: bool) -> EngineFlag {
+        let store = dir.join("flag.sqlite");
+        let flag = EngineFlag::open(Some(&EngineFlagConfig {
+            store: store.clone(),
             cross_engine: false,
             doors: Default::default(),
-            old_engine_off: false,
             global_stop: None,
             goes_on: Default::default(),
             new_topic_door: None,
         }))
-        .unwrap()
+        .unwrap();
+        if served {
+            let (key, now) = (crate::engine_flag::key(K), crate::engine_flag::now());
+            let mut driver = FlagStore::open(&store).unwrap();
+            driver.assign(&key, Engine::New, now).unwrap();
+        }
+        flag
     }
 
     fn store() -> (tempfile::NamedTempFile, crate::store::Store) {
@@ -433,161 +218,33 @@ mod tests {
         (file, store)
     }
 
-    /// Moves the entry to `to` through a whole handover (the flip
-    /// increments the owner revision).
-    fn flip(path: &std::path::Path, to: Engine) {
-        let mut driver = FlagStore::open(path).unwrap();
-        let now = crate::engine_flag::now();
-        let key = crate::engine_flag::key(K);
-        let h = driver.begin(&key, to, now, 60_000).unwrap();
-        driver.at_rest(&h.id, now).unwrap();
-        driver
-            .writer_yielded(&h.id, Some(WriterEvidence::NotDeclared), now)
-            .unwrap();
-        driver.exported(&h.id, "sha256:bundle", now).unwrap();
-        driver.positioned(&h.id, now).unwrap();
-        driver.imported(&h.id, now).unwrap();
-        driver.verified(&h.id, true, now).unwrap();
-        driver.flip(&h.id, || now).unwrap();
-        driver.release(&h.id, now).unwrap();
+    fn why(error: &anyhow::Error) -> Option<&Fenced> {
+        error.downcast_ref()
     }
 
-    fn fence_hold(s: &crate::store::Store) {
-        set_hold(s, 100, K, Some("cutover"), 1).unwrap();
-    }
-
-    /// A pass in bridge mode is refused when a handover of the entry begins
-    /// (no export may race a journaled batch) and when the hold is set.
+    /// Nobody would take a batch of a conversation that no entry has: no pass
+    /// begins, and status says so. Once one has it, it produces.
     #[test]
-    fn a_bridge_pass_is_fenced_by_a_handover_and_by_the_hold() {
+    fn a_pass_begins_only_where_an_entry_has_the_conversation() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("flag.sqlite");
-        let f = flag(&path);
         let (_file, s) = store();
-        flip(&path, Engine::New);
-        let bridge = begin(&f, &s, 100, K).unwrap();
-        assert!(bridge.bridge());
-        let mut driver = FlagStore::open(&path).unwrap();
-        let h = driver
-            .begin(
-                &crate::engine_flag::key(K),
-                Engine::Old,
-                crate::engine_flag::now(),
-                60_000,
-            )
-            .unwrap();
-        assert!(matches!(
-            commit(&f, &s, bridge, || Ok(()))
-                .unwrap_err()
-                .downcast_ref::<Fenced>(),
-            Some(Fenced::OwnedElsewhere)
-        ));
-        assert!(begin(&f, &s, 100, K).is_err_and(|e| is_fenced(&e)));
-        driver
-            .abort(&h.id, "test", crate::engine_flag::now())
-            .unwrap();
-        let bridge = begin(&f, &s, 100, K).unwrap();
-        assert!(commit(&f, &s, bridge, || Ok(())).is_ok());
-        fence_hold(&s);
-        assert!(matches!(
-            commit(&f, &s, bridge, || Ok(()))
-                .unwrap_err()
-                .downcast_ref::<Fenced>(),
-            Some(Fenced::MigrationHold)
-        ));
-    }
-
-    #[test]
-    fn a_write_runs_only_under_the_epoch_its_pass_began_with() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("flag.sqlite");
-        let f = flag(&path);
-        let (_file, s) = store();
-        let epoch = begin(&f, &s, 100, K).unwrap();
-        assert_eq!(commit(&f, &s, epoch, || Ok(7)).unwrap(), 7);
-        // A slow read began under the old epoch; the entry moves to the new
-        // engine and back before it finishes: its write is rejected.
-        flip(&path, Engine::New);
-        let moved = commit(&f, &s, epoch, || Ok(()));
-        assert!(moved.as_ref().is_err_and(is_fenced), "{moved:?}");
-        // A pass that begins now is the #1797 bridge; the old engine's
-        // native pass is still refused.
-        let bridge = begin(&f, &s, 100, K).unwrap();
-        assert!(bridge.bridge());
-        assert!(commit(&f, &s, bridge, || Ok(())).is_ok());
-        flip(&path, Engine::Old);
-        // The bridge pass is fenced once the conversation came back.
-        let returned = commit(&f, &s, bridge, || Ok(()));
-        assert!(
-            matches!(
-                returned.as_ref().unwrap_err().downcast_ref::<Fenced>(),
-                Some(Fenced::EpochChanged { .. })
-            ),
-            "{returned:?}"
-        );
-        let back = commit(&f, &s, epoch, || Ok(()));
-        assert!(
-            matches!(
-                back.as_ref().unwrap_err().downcast_ref::<Fenced>(),
-                Some(Fenced::EpochChanged { .. })
-            ),
-            "{back:?}"
-        );
-        // A new pass begins under the current epoch.
-        let current = begin(&f, &s, 100, K).unwrap();
-        assert!(commit(&f, &s, current, || Ok(())).is_ok());
-    }
-
-    #[test]
-    fn a_handover_in_progress_fences_the_write() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("flag.sqlite");
-        let f = flag(&path);
-        let (_file, s) = store();
-        let epoch = begin(&f, &s, 100, K).unwrap();
-        let mut driver = FlagStore::open(&path).unwrap();
-        driver
-            .begin(
-                &crate::engine_flag::key(K),
-                Engine::New,
-                crate::engine_flag::now(),
-                60_000,
-            )
-            .unwrap();
-        let fenced = commit(&f, &s, epoch, || Ok(()));
-        assert!(fenced.is_err_and(|e| is_fenced(&e)));
-    }
-
-    #[test]
-    fn status_reports_the_producing_engine_and_the_hold() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("flag.sqlite");
-        let f = flag(&path);
-        let (_file, s) = store();
+        let f = flag(dir.path(), false);
+        let none = begin(&f, &s, 100, K).unwrap_err();
+        assert_eq!(why(&none), Some(&Fenced::NotServed));
         let v = status(&f, &s, 100, K).unwrap();
-        assert_eq!(v["producer_engine"], "old");
-        assert_eq!(v["fence"]["engaged"], true);
-        assert_eq!(v["fence"]["producing"], true);
-        assert_eq!(v["conversation_owner"], "old");
-        assert_eq!(v["fence"]["bridge"], false);
-        // The new core owns the conversation: this engine still produces, as
-        // the #1797 bridge, until the migration hold moves the producer.
-        flip(&path, Engine::New);
+        assert_eq!(v["fence"]["served"], false);
+        assert_eq!(v["fence"]["producing"], false);
+
+        let f = flag(dir.path(), true);
+        let pass = begin(&f, &s, 100, K).unwrap();
+        assert_eq!(commit(&f, &s, pass, || Ok(7)).unwrap(), 7);
         let v = status(&f, &s, 100, K).unwrap();
-        assert_eq!(v["producer_engine"], "old");
-        assert_eq!(v["conversation_owner"], "new");
-        assert_eq!(v["fence"]["bridge"], true);
         assert_eq!(v["fence"]["producing"], true);
-        fence_hold(&s);
+        set_hold(&s, 100, K, Some("cutover"), 1).unwrap();
         let v = status(&f, &s, 100, K).unwrap();
         assert_eq!(v["fence"]["producing"], false);
-        assert!(begin(&f, &s, 100, K).is_err_and(|e| is_fenced(&e)));
-        set_hold(&s, 100, K, None, 2).unwrap();
-        // Without a flag the fence is inert, and says so.
-        let inert = status(&EngineFlag::disabled(), &s, 100, K).unwrap();
-        assert_eq!(inert["fence"]["engaged"], false);
-        assert_eq!(inert["producer_engine"], "old");
-        assert!(begin(&EngineFlag::disabled(), &s, 100, K).is_ok());
+        let held = begin(&f, &s, 100, K).unwrap_err();
+        assert_eq!(why(&held), Some(&Fenced::MigrationHold));
     }
 
     #[test]
@@ -625,17 +282,16 @@ mod tests {
         );
     }
 
-    /// Every flag configuration of a hold test: none, and an engaged one.
+    /// Every flag configuration of a hold test: none, and one with an entry.
     fn flags(dir: &std::path::Path) -> Vec<(&'static str, EngineFlag)> {
         vec![
             ("disabled", EngineFlag::disabled()),
-            ("engaged", flag(&dir.join("flag.sqlite"))),
+            ("served", flag(dir, true)),
         ]
     }
 
-    /// SabioAstra, P6a item 1: a pass began at epoch N, its inbox read is
-    /// slow; the hold is set meanwhile; the read's finish is refused (the
-    /// owner revision did not move). The other interleaving: hold set and
+    /// SabioAstra, P6a item 1: a pass began, its inbox read is
+    /// slow; the hold is set meanwhile; the read's finish is refused. The other interleaving: hold set and
     /// released during the read: still refused, the hold's generation
     /// moved. With and without an engine flag.
     #[test]
@@ -706,221 +362,26 @@ mod tests {
         assert!(s.heartbeat_migration_hold(100, K).unwrap().is_some());
     }
 
-    /// SabioAstra, P6a items 2 and 4: a delivery selected by a pass, then an
-    /// old -> new -> old round trip before its actual admission: refused,
-    /// and the refusal says the entry moved (nothing is corrected here). A
-    /// hold set after the enqueue: refused, still ours (retained unsent).
+    /// A delivery selected by a pass is not admitted once the hold is set, and
+    /// one admitted before drains: stopped is said only after it.
     #[test]
-    fn a_queued_delivery_is_admitted_only_under_its_selecting_pass() {
+    fn work_admitted_before_the_hold_drains_before_it_is_stopped() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("flag.sqlite");
-        let f = flag(&path);
-        let (_file, s) = store();
-        let selected = begin(&f, &s, 100, K).unwrap();
-        flip(&path, Engine::New);
-        flip(&path, Engine::Old);
-        let moved = admit(&f, &s, selected).map(|_| ()).unwrap_err();
-        let fenced = moved.downcast_ref::<Fenced>().unwrap();
-        assert!(matches!(fenced, Fenced::EpochChanged { .. }), "{fenced:?}");
-        assert!(fenced.ownership_moved());
-
-        let selected = begin(&f, &s, 100, K).unwrap();
-        set_hold(&s, 100, K, Some("migrating"), 1).unwrap();
-        let held = admit(&f, &s, selected).map(|_| ()).unwrap_err();
-        let fenced = held.downcast_ref::<Fenced>().unwrap();
-        assert_eq!(fenced, &Fenced::MigrationHold);
-        assert!(!fenced.ownership_moved(), "still ours: retained unsent");
-    }
-
-    /// SabioAstra, P6a item 2: a handover begins before the reservation.
-    /// Ownership is still old, but no direct admission is granted: the
-    /// reservation is fenced (nothing spent), and the refusal says the entry
-    /// is moving, so no correction is written either.
-    #[test]
-    fn a_reservation_after_a_handover_began_is_fenced() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("flag.sqlite");
-        let f = flag(&path);
-        let (_file, s) = store();
-        let pass = begin(&f, &s, 100, K).unwrap();
-        let mut driver = FlagStore::open(&path).unwrap();
-        driver
-            .begin(
-                &crate::engine_flag::key(K),
-                Engine::New,
-                crate::engine_flag::now(),
-                60_000,
-            )
-            .unwrap();
-        assert_eq!(f.ownership(K).unwrap(), Some((true, 0)), "still old");
-        let mut reserved = false;
-        let refused = commit(&f, &s, pass, || {
-            reserved = true;
-            Ok(())
-        })
-        .unwrap_err();
-        assert!(!reserved, "the reservation did not run");
-        assert!(refused.downcast_ref::<Fenced>().unwrap().ownership_moved());
-    }
-
-    /// SabioAstra, P6a item 3: a send holds its admission from preparation
-    /// to its recorded outcome. A handover cannot reach rest meanwhile, so
-    /// a late outcome is recorded under the same ownership; once the send
-    /// is done, the handover proceeds.
-    #[test]
-    fn a_send_in_progress_holds_a_handover_until_its_outcome_is_recorded() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("flag.sqlite");
-        let f = flag(&path);
+        let f = flag(dir.path(), true);
         let (_file, s) = store();
         let pass = begin(&f, &s, 100, K).unwrap();
         let sending = admit(&f, &s, pass).unwrap();
-        let mut driver = FlagStore::open(&path).unwrap();
-        let now = crate::engine_flag::now();
-        let h = driver
-            .begin(&crate::engine_flag::key(K), Engine::New, now, 60_000)
-            .unwrap();
-        assert!(
-            driver.at_rest(&h.id, now).is_err(),
-            "no rest while the send is in progress"
-        );
-        // A hold set during the send does not stop its outcome: it drains.
+        assert!(sending.is_some());
         set_hold(&s, 100, K, Some("migrating"), 1).unwrap();
-        drop(sending);
-        driver.at_rest(&h.id, now).unwrap();
-    }
-
-    /// A handover in progress is reported as fencing production.
-    #[test]
-    fn status_reports_a_handover_in_progress_as_not_producing() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("flag.sqlite");
-        let f = flag(&path);
-        let (_file, s) = store();
-        let mut driver = FlagStore::open(&path).unwrap();
-        driver
-            .begin(
-                &crate::engine_flag::key(K),
-                Engine::New,
-                crate::engine_flag::now(),
-                60_000,
-            )
-            .unwrap();
+        let held = admit(&f, &s, pass).map(|_| ()).unwrap_err();
+        assert_eq!(why(&held), Some(&Fenced::MigrationHold));
         let v = status(&f, &s, 100, K).unwrap();
-        assert_eq!(v["producer_engine"], "old");
-        assert_eq!(v["fence"]["handover_in_progress"], true);
-        assert_eq!(v["fence"]["producing"], false);
-    }
-
-    /// SabioAstra r2 #1842-2: the worker's admission is held through its
-    /// final accounting, so a handover cannot reach rest before the outcome
-    /// is recorded; a hold refusal is recorded known-unsent only under a
-    /// direct admission at the pass's owner revision.
-    #[test]
-    fn a_worker_admission_holds_rest_through_its_final_accounting() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("flag.sqlite");
-        let f = flag(&path);
-        let (_file, s) = store();
-        let pass = begin(&f, &s, 100, K).unwrap();
-        let admitted = admit_worker(&f, &s, pass).unwrap();
-        assert!(matches!(admitted, WorkerAdmission::Admitted { .. }));
-        let mut driver = FlagStore::open(&path).unwrap();
-        let now = crate::engine_flag::now();
-        let h = driver
-            .begin(&crate::engine_flag::key(K), Engine::New, now, 60_000)
-            .unwrap();
-        // The barrier: until the worker has written its outcome and dropped
-        // the admission, rest waits.
-        assert!(driver.at_rest(&h.id, now).is_err());
-        let accounted = Ok(admitted);
         assert_eq!(
-            worker_return_phase(Some(&accounted), &Ok(())),
-            Some("uncertain")
+            (&v["fence"]["in_flight"], &v["fence"]["stopped"]),
+            (&1.into(), &false.into())
         );
-        assert!(driver.at_rest(&h.id, now).is_err());
-        drop(accounted);
-        driver.at_rest(&h.id, now).unwrap();
-        // A stale worker after the handover began writes nothing.
-        let stale = admit_worker(&f, &s, pass).unwrap();
-        assert!(matches!(stale, WorkerAdmission::Moved));
-        assert_eq!(
-            worker_return_phase(Some(&Ok(stale)), &Err(Fenced::OwnedElsewhere.into())),
-            None
-        );
-    }
-
-    #[test]
-    fn a_held_worker_records_unsent_only_while_the_entry_is_still_ours() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("flag.sqlite");
-        let f = flag(&path);
-        let (_file, s) = store();
-        let pass = begin(&f, &s, 100, K).unwrap();
-        fence_hold(&s);
-        let held = admit_worker(&f, &s, pass).unwrap();
-        assert!(matches!(held, WorkerAdmission::HeldUnsent { .. }));
-        // The known-unsent correction is written under that admission:
-        // no handover reaches rest meanwhile.
-        let mut driver = FlagStore::open(&path).unwrap();
-        let now = crate::engine_flag::now();
-        let h = driver
-            .begin(&crate::engine_flag::key(K), Engine::New, now, 60_000)
-            .unwrap();
-        assert!(driver.at_rest(&h.id, now).is_err());
-        let held = Ok(held);
-        assert_eq!(
-            worker_return_phase(Some(&held), &Err(Fenced::MigrationHold.into())),
-            Some("retained_unsent")
-        );
-        drop(held);
-        driver.abort(&h.id, "test", now).unwrap();
-        set_hold(&s, 100, K, None, 2).unwrap();
-        // Old -> new -> old under a stale pass: nothing is corrected.
-        flip(&path, Engine::New);
-        flip(&path, Engine::Old);
-        let moved = admit_worker(&f, &s, pass).unwrap();
-        assert!(matches!(moved, WorkerAdmission::Moved));
-        assert_eq!(
-            worker_return_phase(
-                Some(&Ok(moved)),
-                &Err(anyhow::Error::new(crate::store::WorkflowReturnSuperseded))
-            ),
-            None
-        );
-        // Held and moved: still nothing.
-        fence_hold(&s);
-        flip(&path, Engine::New);
-        flip(&path, Engine::Old);
-        assert!(matches!(
-            admit_worker(&f, &s, pass).unwrap(),
-            WorkerAdmission::Moved
-        ));
-    }
-
-    #[test]
-    fn the_final_accounting_of_an_admitted_worker_keeps_the_old_rules() {
-        let none = None;
-        let superseded = Err(anyhow::Error::new(crate::store::WorkflowReturnSuperseded));
-        assert_eq!(
-            worker_return_phase(none, &superseded),
-            Some("retained_unsent")
-        );
-        assert_eq!(
-            worker_return_phase(None, &Err(anyhow::anyhow!("lost"))),
-            Some("uncertain")
-        );
-        assert_eq!(
-            worker_return_phase(None, &Err(Fenced::HoldChanged.into())),
-            Some("retained_unsent")
-        );
-        assert_eq!(
-            worker_return_phase(None, &Err(Fenced::EpochChanged { began: 1, now: 2 }.into())),
-            None
-        );
-        assert_eq!(
-            worker_return_phase(Some(&Err(anyhow::anyhow!("flag unreadable"))), &Ok(())),
-            None
-        );
+        drop(sending);
+        let v = status(&f, &s, 100, K).unwrap();
+        assert_eq!(v["fence"]["stopped"], true);
     }
 }

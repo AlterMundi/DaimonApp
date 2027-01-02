@@ -1284,6 +1284,46 @@ impl FlagStore {
         Ok(rows)
     }
 
+    /// The conversations the new core owns, with the name each was registered
+    /// under.
+    pub fn owned_here(&self) -> Result<Vec<(ConversationKey, String)>, FlagError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT c.id, c.name FROM conversations c JOIN owners o ON o.conversation = c.id
+             WHERE o.engine = 'new' ORDER BY c.id",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((ConversationKey::new(r.get::<_, String>(0)?), r.get(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// The conversations that are not of the new core and where something
+    /// came that nobody took.
+    pub fn untaken(&self) -> Result<Vec<String>, FlagError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT conversation FROM journal j WHERE applied = 0 AND taken_by IS NULL
+               AND NOT EXISTS(SELECT 1 FROM owners o
+                              WHERE o.conversation = j.conversation AND o.engine = 'new')",
+        )?;
+        let found = stmt.query_map([], |r| r.get(0))?;
+        Ok(found.collect::<Result<_, _>>()?)
+    }
+
+    /// Whether the Gateway served the conversation before the new core, and no
+    /// entry has it: nobody answers there.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::old_history`].
+    pub fn left_behind(&self, key: &ConversationKey) -> Result<bool, String> {
+        match self.owner(key).map_err(|e| e.to_string())?.engine {
+            Some(engine) => Ok(engine != Engine::New),
+            None => Ok(self.old_history(key)? > 0),
+        }
+    }
+
     /// What each conversation is called now, of those that an entry registered.
     pub fn names(&self) -> Result<Vec<(ConversationKey, String)>, FlagError> {
         let mut all = self.conn.prepare("SELECT id, name FROM conversations")?;

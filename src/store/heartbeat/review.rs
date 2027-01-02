@@ -87,18 +87,6 @@ pub(super) fn due(conn: &Connection, p: &producer::Parent) -> Result<bool> {
                     || r.tasks.iter().any(|task| task.change_source.is_some()))
         }))
 }
-pub(super) fn reserve_on(conn: &rusqlite::Transaction<'_>, p: &producer::Parent) -> Result<Value> {
-    anyhow::ensure!(
-        live(conn, p)?,
-        "Finite review expired, retired or exhausted; no standing refill"
-    );
-    let mut allowance = resources::reserve_finite_on(conn, p.session, p.human)?;
-    if let Some(expiry) = p.review.as_ref().unwrap().contract.expires_at_unix_ms {
-        allowance["deadline_unix_ms"] =
-            json!(allowance["deadline_unix_ms"].as_i64().unwrap().min(expiry));
-    }
-    Ok(allowance)
-}
 
 impl Store {
     /// Owner-only source selection; never renews resources or resumes a lane.

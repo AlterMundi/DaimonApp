@@ -61,10 +61,8 @@ pub(super) async fn owner(
     let config = cfg
         .matrix_foreground(engine)
         .context("Selected native foreground route is unavailable")?;
-    if let Some(conversation) = super::commission::runs_in(app, config)? {
-        return super::commission::start(app, cfg, engine, selected, None, conversation).await;
-    }
-    super::old_turn::run_selected(app, cfg, engine, selected, None).await
+    let conversation = super::commission::runs_in(app, config)?;
+    super::commission::start(app, cfg, engine, selected, None, conversation).await
 }
 
 pub(in crate::app) async fn authenticate_foreground_body(

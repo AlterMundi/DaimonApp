@@ -83,15 +83,13 @@ fn tell(
     }
     let kept = super::conversation_inputs::voice_original(app, &clip.id).is_file();
     let text = text(app, clip, at, began, kept, again);
-    let route = flag.admit(
+    flag.admit(
         to,
         EntryPoint::Alert,
         IngressKind::Return,
         &dedup,
         || json!({"module": "alerts", "kind": "voice_failure", "dedup": dedup, "text": text}),
     )?;
-    // Not journaled: it just moved, and a later pass looks again.
-    drop(flag.confirm_on_drop(route));
     Ok(())
 }
 

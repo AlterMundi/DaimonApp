@@ -5,9 +5,7 @@ pub use lanes::HeartbeatLane;
 mod bridge;
 mod delegation;
 mod executions;
-pub(in crate::store) use delegation::{
-    AttentionOwner, claim_delegate_on, owner_current_on, owner_for_turn_on,
-};
+pub(in crate::store) use delegation::{AttentionOwner, owner_current_on, owner_for_turn_on};
 pub(in crate::store) mod producer;
 pub use producer::{HeartbeatInboxSource, HeartbeatProducerContract, HeartbeatPurpose};
 #[cfg(target_os = "linux")]
@@ -16,7 +14,7 @@ mod reports;
 pub use reports::HeartbeatReportSource;
 mod resources;
 pub(in crate::store) mod review;
-pub(super) use executions::{claim_on as execution_claim_on, recover_departed_collection_on};
+pub(super) use executions::recover_departed_collection_on;
 pub use resources::HeartbeatResources;
 #[cfg(test)]
 pub(in crate::store) use resources::test_contract;
@@ -103,7 +101,7 @@ impl Store {
     }
     /// Whether the new core owns the conversation, asked of the engine flag
     /// each time (the store keeps no record of it). It has another native
-    /// session there: an execution or a delivery that this engine left
+    /// session there: an execution or a delivery that this Gateway left
     /// unresolved says nothing about it. Unknown is not moved.
     pub(in crate::store) fn moved(&self, entry: SessionKey) -> bool {
         self.engine_flag
@@ -169,9 +167,7 @@ impl Store {
             !executions::unresolved_on(&tx, human, entry)?,
             "Heartbeat execution unresolved"
         );
-        let status = producer::status_on(&tx, human, session, self.moved(entry), &|k, a, b| {
-            self.stood(k, a, b)
-        })?;
+        let status = producer::status_on(&tx, human, session, &|k, a, b| self.stood(k, a, b))?;
         anyhow::ensure!(
             matches!(
                 status["state"].as_str(),
@@ -340,7 +336,6 @@ impl Store {
         entry: SessionKey,
         command: HeartbeatCommand,
     ) -> Result<Value> {
-        let moved = self.moved(entry);
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
         let (session, native) = super::presentation::entry_on(&tx, human, entry)?;
@@ -540,9 +535,8 @@ impl Store {
         // A damaged resource record must never roll back the pause fence.
         let resources = resources::status_on(&conn, session, human)
             .unwrap_or_else(|_| json!({"state":"unavailable"}));
-        let producer =
-            producer::status_on(&conn, human, session, moved, &|k, a, b| self.stood(k, a, b))
-                .unwrap_or_else(|_| json!({"state":"unavailable"}));
+        let producer = producer::status_on(&conn, human, session, &|k, a, b| self.stood(k, a, b))
+            .unwrap_or_else(|_| json!({"state":"unavailable"}));
         let renewal: Option<String> = conn
             .query_row(
                 "SELECT value FROM bot_state WHERE key=?1",
@@ -559,7 +553,7 @@ impl Store {
             "controls":{"schema":"telecodex.heartbeat-controls/v1","conditional_global":true,"conditional_lane":true,"actions":["set_paused","set_lane_paused"],"configuration_activates":false},
             "attention_engine":if producer["state"]=="not_configured" {"not_configured"} else {"finite_canonical_offer_producer"},"producer":producer,"owned_execution_control":"not_implemented","resources":resources,"window_renewal":renewal,"scope":"heartbeat_attention_only","maintenance_shutdown":false,"funding_changed":false,"goals_changed":false});
         if let Some(lane) = resumed {
-            value["resume"] = json!({"ended":ended,"cursor_enlarged":granted,"still_held":producer::held_on(&conn, human, session, lane)?,"unsettled_delivery":producer::unsettled_on(&conn, session, moved)?});
+            value["resume"] = json!({"ended":ended,"cursor_enlarged":granted,"still_held":producer::held_on(&conn, human, session, lane)?});
         }
         Ok(value)
     }

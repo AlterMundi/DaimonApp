@@ -182,8 +182,7 @@ impl Store {
         //
         // While that delivery runs, its return is still `submitting` with no
         // native turn: the delivery settles both only at its terminal, after
-        // the turn that reviews the batch has ended. As `heartbeat_reported`
-        // reviews a batch inside its delivery turn, the claim accepts the
+        // the turn that reviews the batch has ended. The claim accepts the
         // return carried by this running delivery; the execution check below
         // still requires `claude-delivery:<local>` as its physical turn.
         let delivery = format!("claude-delivery:{local_turn}");
@@ -196,7 +195,7 @@ impl Store {
         } else {
             physical
         };
-        // A batch the new core holds has no execution of this engine: its
+        // A batch the new core holds has no execution of this Gateway: its
         // physical turn is the flag journal. The caller has read there that the
         // conversation took it and has not settled it (`journal_deadline`), which
         // stands for the running execution; every other check still applies.

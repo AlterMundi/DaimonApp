@@ -496,7 +496,7 @@ async fn change(
     Ok(String::new())
 }
 
-/// The reaction for a stage: the old engine's vocabulary
+/// The reaction for a stage: the Gateway's vocabulary
 /// (`src/app/acceptance_reactions.rs`). `None` takes the reaction away.
 fn emoji(stage: Stage) -> Option<&'static str> {
     match stage {

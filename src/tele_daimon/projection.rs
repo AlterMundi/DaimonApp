@@ -3,7 +3,7 @@ use super::{Delivery, Projection, file_field};
 use crate::{
     control_client,
     render::render_markdown_to_html,
-    telegram::{Message, SendMessage, TelegramError},
+    telegram::{SendMessage, TelegramError},
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -19,9 +19,6 @@ use tokio::{
     sync::Semaphore,
     time::timeout,
 };
-
-mod download;
-pub(crate) use download::Download;
 
 const MAX_METADATA: u32 = 131_072;
 const MAX_JSON_RESULT: u32 = 4 * 1024 * 1024;
@@ -51,15 +48,6 @@ pub(super) enum Payload<'a> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         background: Option<bool>,
     },
-    Download {
-        #[serde(borrow)]
-        file_id: Cow<'a, str>,
-        max_bytes: Option<u64>,
-    },
-    Upload {
-        #[serde(borrow)]
-        file: Upload<'a>,
-    },
     Text {
         #[serde(borrow)]
         markdown: Cow<'a, str>,
@@ -75,19 +63,7 @@ pub(super) enum Payload<'a> {
     },
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Upload<'a> {
-    pub field: UploadKind,
-    pub size: u64,
-    #[serde(borrow)]
-    pub name: Cow<'a, str>,
-    #[serde(borrow)]
-    pub mime: Option<Cow<'a, str>>,
-}
-
-#[derive(Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy)]
 pub(crate) enum UploadKind {
     Photo,
     Audio,
@@ -96,16 +72,6 @@ pub(crate) enum UploadKind {
 }
 
 impl UploadKind {
-    pub(crate) fn from_field(field: &str) -> Result<Self> {
-        match field {
-            "photo" => Ok(Self::Photo),
-            "audio" => Ok(Self::Audio),
-            "video" => Ok(Self::Video),
-            "document" => Ok(Self::Document),
-            _ => anyhow::bail!("Unsupported Telegram upload"),
-        }
-    }
-
     pub(crate) fn field(self) -> &'static str {
         match self {
             Self::Photo => "photo",
@@ -128,34 +94,22 @@ impl UploadKind {
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub(crate) enum JsonMethod {
     SendMessage,
-    SendChatAction,
     EditMessageText,
     DeleteMessage,
     AnswerCallbackQuery,
-    CreateForumTopic,
-    CloseForumTopic,
-    DeleteForumTopic,
     EditForumTopic,
-    GetForumTopicIconStickers,
-    SendMessageDraft,
     GetChatMenuButton,
     SetChatMenuButton,
     SetMessageReaction,
 }
 
 impl JsonMethod {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 8] = [
         Self::SendMessage,
-        Self::SendChatAction,
         Self::EditMessageText,
         Self::DeleteMessage,
         Self::AnswerCallbackQuery,
-        Self::CreateForumTopic,
-        Self::CloseForumTopic,
-        Self::DeleteForumTopic,
         Self::EditForumTopic,
-        Self::GetForumTopicIconStickers,
-        Self::SendMessageDraft,
         Self::GetChatMenuButton,
         Self::SetChatMenuButton,
         Self::SetMessageReaction,
@@ -170,16 +124,10 @@ impl JsonMethod {
     fn api(self) -> &'static str {
         match self {
             Self::SendMessage => "sendMessage",
-            Self::SendChatAction => "sendChatAction",
             Self::EditMessageText => "editMessageText",
             Self::DeleteMessage => "deleteMessage",
             Self::AnswerCallbackQuery => "answerCallbackQuery",
-            Self::CreateForumTopic => "createForumTopic",
-            Self::CloseForumTopic => "closeForumTopic",
-            Self::DeleteForumTopic => "deleteForumTopic",
             Self::EditForumTopic => "editForumTopic",
-            Self::GetForumTopicIconStickers => "getForumTopicIconStickers",
-            Self::SendMessageDraft => "sendMessageDraft",
             Self::GetChatMenuButton => "getChatMenuButton",
             Self::SetChatMenuButton => "setChatMenuButton",
             Self::SetMessageReaction => "setMessageReaction",
@@ -328,57 +276,6 @@ async fn read_result(input: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn upload(
-    owner: &Path,
-    bot: i64,
-    chat: i64,
-    topic: Option<i64>,
-    upload: Upload<'_>,
-    file: tokio::fs::File,
-    authorize: impl FnOnce() -> Result<()>,
-) -> Result<Message> {
-    let size = upload.size;
-    let mut stream = open_offer(
-        owner,
-        &Offer {
-            bot,
-            chat,
-            topic,
-            payload: Payload::Upload { file: upload },
-        },
-        &[],
-    )
-    .await?;
-    ensure!(
-        timeout(WAIT, stream.read_u8()).await?? == 1,
-        "TeleDaimon did not prepare the upload"
-    );
-    authorize()?;
-    timeout(RECEIPT, async {
-        stream.write_u8(1).await?;
-        let (mut input, mut output) = stream.into_split();
-        let transfer = async {
-            let copied = tokio::io::copy(&mut file.take(size), &mut output).await;
-            let shutdown = output.shutdown().await;
-            let count = copied?;
-            shutdown?;
-            ensure!(
-                count == size,
-                "Telegram upload source ended before its declared size"
-            );
-            Ok::<_, anyhow::Error>(())
-        };
-        let (transfer, receipt) = tokio::join!(transfer, read_result(&mut input));
-        let receipt = receipt?;
-        transfer?;
-        serde_json::from_value(receipt)
-            .map_err(|_| anyhow::anyhow!("Malformed Telegram upload receipt"))
-    })
-    .await
-    .context("Telegram upload outcome unconfirmed")?
-}
-
 pub(super) async fn send(
     owner: &Path,
     projection: &Projection<'_>,
@@ -400,10 +297,7 @@ pub(super) async fn send(
             "TeleDaimon did not prepare the projection"
         );
         // Preserve the original cross-operation Bot API limiter during migration.
-        projection
-            .client
-            .wait_projection_in(projection.chat, projection.topic)
-            .await?;
+        projection.client.wait_projection(projection.chat).await?;
         Ok::<_, anyhow::Error>(())
     })
     .await
@@ -444,7 +338,6 @@ pub(super) async fn serve(
     let uid = unsafe { libc::geteuid() };
     let connections = Arc::new(Semaphore::new(16));
     let files = Arc::new(Semaphore::new(2));
-    let downloads = Arc::new(Semaphore::new(2));
     loop {
         let permit = connections.clone().acquire_owned().await?;
         let (stream, _) = listener.accept().await?;
@@ -453,10 +346,9 @@ pub(super) async fn serve(
         }
         let client = client.clone();
         let files = files.clone();
-        let downloads = downloads.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let _ = receive(stream, &client, bot, &files, &downloads).await;
+            let _ = receive(stream, &client, bot, &files).await;
         });
     }
 }
@@ -466,7 +358,6 @@ async fn receive(
     client: &crate::telegram::TelegramClient,
     bot: i64,
     files: &Semaphore,
-    downloads: &Semaphore,
 ) -> Result<()> {
     let metadata = timeout(OPEN, async {
         let size = stream.read_u32().await?;
@@ -504,28 +395,6 @@ async fn receive(
         )
         .await;
     }
-    if let Payload::Download { file_id, max_bytes } = offer.payload {
-        return download::receive(stream, client, &file_id, max_bytes, downloads).await;
-    }
-    if let Payload::Upload { file } = offer.payload {
-        let _permit = timeout(WAIT, files.acquire()).await??;
-        timeout(WAIT, async {
-            client.wait_projection(offer.chat).await?;
-            stream.write_u8(1).await?;
-            ensure!(
-                stream.read_u8().await? == 1,
-                "Telegram upload was not authorized"
-            );
-            Ok::<_, anyhow::Error>(())
-        })
-        .await??;
-        let (input, mut output) = stream.into_split();
-        let result = client
-            .upload_stream(offer.chat, offer.topic, file, input)
-            .await
-            .and_then(|message| Ok(client.redact_relay_value(serde_json::to_value(message)?)));
-        return write_result(&mut output, result).await;
-    }
     let mut file_permit = None;
     let mut bytes = Vec::new();
     if let Payload::File { size, .. } = offer.payload {
@@ -547,7 +416,7 @@ async fn receive(
     .await??;
 
     let result = match offer.payload {
-        Payload::Json { .. } | Payload::Upload { .. } | Payload::Download { .. } => {
+        Payload::Json { .. } => {
             unreachable!("Direct operations use a typed result")
         }
         Payload::Text { markdown } => {
@@ -660,23 +529,22 @@ async fn write_result(
 }
 
 #[cfg(test)]
-fn private_test_socket_dir() -> tempfile::TempDir {
-    use std::os::unix::fs::PermissionsExt;
-    tempfile::Builder::new()
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .unwrap()
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::telegram::{PublicationRetired, TelegramClient, tests::serve_api};
+    use crate::telegram::{TelegramClient, tests::serve_api};
     use serde_json::json;
 
+    fn private_socket_dir() -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt;
+        tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap()
+    }
+
     #[tokio::test]
-    async fn direct_relay_checks_gateway_permission_and_preserves_a_known_provider_refusal() {
-        let root = private_test_socket_dir();
+    async fn direct_relay_preserves_a_known_provider_refusal() {
+        let root = private_socket_dir();
         let socket = root.path().join("control.sock");
         let (api, observed) = serve_api(vec![(
             429,
@@ -690,13 +558,6 @@ mod tests {
             101,
         ));
         let gateway = TelegramClient::new_relay(socket, 101);
-        let retired = gateway.clone().with_publication_guard(|| Ok(false));
-        let error = retired
-            .send_message(SendMessage::html(100, Some(2), "Retired".into()))
-            .await
-            .unwrap_err();
-        assert!(error.is::<PublicationRetired>());
-
         let error = gateway
             .send_message(SendMessage::html(101, Some(3), "Authorized".into()))
             .await
@@ -714,54 +575,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn truncated_file_cannot_be_confirmed_even_if_a_receipt_arrives() {
-        let root = private_test_socket_dir();
+    async fn a_truncated_file_is_never_sent() {
+        let root = private_socket_dir();
         let socket = root.path().join("control.sock");
+        // Nobody accepts here: a call to Telegram would show as one.
+        let telegram = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        telegram.set_nonblocking(true).unwrap();
+        let api = format!("http://{}", telegram.local_addr().unwrap());
         let listener = bind(&socket).await.unwrap();
-        let transfer = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let size = stream.read_u32().await.unwrap();
-            let mut metadata = vec![0; size as usize];
-            stream.read_exact(&mut metadata).await.unwrap();
-            let offer: Offer<'_> = serde_json::from_slice(&metadata).unwrap();
-            assert!(matches!(offer.payload, Payload::Upload { file } if file.size == 8));
-            stream.write_u8(1).await.unwrap();
-            assert_eq!(stream.read_u8().await.unwrap(), 1);
-            let mut received = Vec::new();
-            stream.read_to_end(&mut received).await.unwrap();
-            assert_eq!(received, b"short");
-            write_result(
-                &mut stream,
-                Ok(json!({
-                    "message_id": 123, "chat": {"id": 100, "type": "private"},
-                    "message_thread_id": 2
-                })),
-            )
-            .await
-            .unwrap();
-        });
-        let file = root.path().join("truncated.txt");
-        tokio::fs::write(&file, b"short").await.unwrap();
-        let result = timeout(
-            OPEN,
-            upload(
-                &socket,
-                101,
-                100,
-                Some(2),
-                Upload {
-                    field: UploadKind::Document,
-                    size: 8,
-                    name: "truncated.txt".into(),
-                    mime: None,
-                },
-                tokio::fs::File::open(file).await.unwrap(),
-                || Ok(()),
-            ),
-        )
-        .await
-        .unwrap();
-        assert!(result.unwrap_err().to_string().contains("declared size"));
-        transfer.await.unwrap();
+        let server = tokio::spawn(serve(
+            listener,
+            TelegramClient::new("adapter-token".into(), api),
+            101,
+        ));
+        let offer = Offer {
+            bot: 101,
+            chat: 100,
+            topic: Some(2),
+            payload: Payload::File {
+                name: "truncated.txt".into(),
+                size: 8,
+                mime: None,
+                caption: "".into(),
+            },
+        };
+        let mut stream = open_offer(&socket, &offer, b"short").await.unwrap();
+        stream.shutdown().await.unwrap();
+        // It is not prepared, so whoever sends it never authorizes it.
+        let prepared = timeout(OPEN, stream.read_u8()).await.unwrap();
+        assert!(prepared.is_err());
+        assert_eq!(
+            telegram.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        server.abort();
     }
 }

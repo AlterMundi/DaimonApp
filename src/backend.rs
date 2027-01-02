@@ -16,10 +16,8 @@ pub(crate) enum Ownership {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Recovery {
     OptionalProjection,
-    NativeOutput,
     CanonicalAttention,
     KnownUnsentReturns,
-    HandoffReady,
     Artifacts,
 }
 
@@ -39,7 +37,6 @@ pub(crate) async fn tick(owner: &impl Maintenance, shutdown: &CancellationToken)
     }
     for phase in [
         Recovery::OptionalProjection,
-        Recovery::NativeOutput,
         Recovery::CanonicalAttention,
         Recovery::KnownUnsentReturns,
         Recovery::Artifacts,
@@ -64,7 +61,6 @@ pub(crate) async fn run(
     owner: &impl Maintenance,
     shutdown: &CancellationToken,
     interval: Duration,
-    handoff_ready: &tokio::sync::Notify,
 ) {
     assert!(
         !interval.is_zero(),
@@ -77,7 +73,6 @@ pub(crate) async fn run(
             biased;
             _ = shutdown.cancelled() => return,
             _ = scheduled.tick() => tick(owner, shutdown).await,
-            _ = handoff_ready.notified() => owner.recover(Recovery::HandoffReady).await,
         }
     }
 }
@@ -120,11 +115,7 @@ mod tests {
         tick(&owner, &CancellationToken::new()).await;
         assert_eq!(
             *owner.seen.lock().unwrap(),
-            vec![
-                Recovery::NativeOutput,
-                Recovery::KnownUnsentReturns,
-                Recovery::Artifacts
-            ]
+            vec![Recovery::KnownUnsentReturns, Recovery::Artifacts]
         );
     }
 
@@ -141,12 +132,12 @@ mod tests {
     async fn cancellation_between_operations_preserves_completed_work() {
         let stop = CancellationToken::new();
         let mut owner = owner(Ownership::Held);
-        owner.stop_after = Some((Recovery::NativeOutput, stop.clone()));
+        owner.stop_after = Some((Recovery::CanonicalAttention, stop.clone()));
         tick(&owner, &stop).await;
         tick(&owner, &stop).await;
         assert_eq!(
             *owner.seen.lock().unwrap(),
-            vec![Recovery::OptionalProjection, Recovery::NativeOutput]
+            vec![Recovery::OptionalProjection, Recovery::CanonicalAttention]
         );
     }
 
@@ -154,8 +145,7 @@ mod tests {
     async fn idle_wait_is_cancellable_without_starting_a_tick() {
         let owner = owner(Ownership::Held);
         let stop = CancellationToken::new();
-        let handoff_ready = tokio::sync::Notify::new();
-        let task = run(&owner, &stop, Duration::from_secs(30), &handoff_ready);
+        let task = run(&owner, &stop, Duration::from_secs(30));
         tokio::pin!(task);
         tokio::select! {
             biased;

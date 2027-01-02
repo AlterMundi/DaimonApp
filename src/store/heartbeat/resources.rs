@@ -333,104 +333,6 @@ pub(super) fn finite_available_on(conn: &Connection, session: i64, human: i64) -
             .saturating_sub(a.reserved_provider_attempts)
             >= a.contract.provider_attempts_per_execution)
 }
-pub(super) fn reserve_finite_on(
-    conn: &rusqlite::Transaction<'_>,
-    session: i64,
-    human: i64,
-) -> Result<Value> {
-    anyhow::ensure!(
-        finite_available_on(conn, session, human)?,
-        "Finite review requires original pilot capacity; standing allowance cannot refill it"
-    );
-    anyhow::ensure!(
-        load(conn, session, human)?
-            .unwrap()
-            .finite_review_executions
-            .is_some(),
-        "Select finite review before reservation"
-    );
-    let production = load(conn, session, human)?.is_some_and(|a| a.production_review == Some(true));
-    let allowance = reserve_with_policy_on(conn, session, human, production)?;
-    let mut account = load(conn, session, human)?.unwrap();
-    let count = account
-        .finite_review_executions
-        .context("Select the finite review resource fence first")?;
-    account.finite_review_executions = Some(count.saturating_add(1));
-    save(conn, session, human, &account)?;
-    Ok(allowance)
-}
-/// Must share the transaction that claims the fresh native execution. Charge
-/// the complete possible execution before any provider packet; uncertainty is
-/// retained as reserved, never reconstructed from prunable history or time.
-pub(super) fn reserve_on(
-    conn: &rusqlite::Transaction<'_>,
-    session: i64,
-    human: i64,
-) -> Result<Value> {
-    reserve_with_policy_on(conn, session, human, true)
-}
-fn reserve_with_policy_on(
-    conn: &rusqlite::Transaction<'_>,
-    session: i64,
-    human: i64,
-    production: bool,
-) -> Result<Value> {
-    let mut account =
-        load(conn, session, human)?.context("Heartbeat resources are not configured")?;
-    let (attempts, seconds) = execution_limits(&account, production);
-    let now = chrono::Utc::now().timestamp_millis();
-    if let Some(c) = &mut account.continuous {
-        let usage = c.usage(now);
-        let next = usage
-            .checked_add(attempts)
-            .context("Heartbeat hourly allocation overflow")?;
-        anyhow::ensure!(
-            next <= c.max_provider_attempts_per_hour,
-            "Heartbeat hourly allocation exhausted"
-        );
-        if now >= c.window_started_at_unix_ms.saturating_add(3_600_000) {
-            c.window_started_at_unix_ms = now;
-        }
-        c.reserved_in_window = next;
-        c.reserved_provider_attempts = c
-            .reserved_provider_attempts
-            .checked_add(u64::from(attempts))
-            .context("Heartbeat lifetime allocation overflow")?;
-        // Consume the existing finite allocation first. Its remaining capacity
-        // can still constrain a separately authorized finite review purpose;
-        // continuous messaging never makes that pilot balance reappear.
-        account.reserved_provider_attempts += account
-            .contract
-            .max_provider_attempts
-            .saturating_sub(account.reserved_provider_attempts)
-            .min(attempts);
-        let reservation = json!({"contract_id":account.contract.contract_id,
-            "max_provider_attempts":attempts,
-            "max_request_bytes":account.contract.max_request_bytes,
-            "deadline_unix_ms":now.checked_add(i64::from(seconds)*1000)
-                .context("Heartbeat execution deadline overflow")?});
-        save(conn, session, human, &account)?;
-        return Ok(reservation);
-    }
-    validate(&account.contract, now)?;
-    let reserved = account
-        .reserved_provider_attempts
-        .checked_add(account.contract.provider_attempts_per_execution)
-        .context("Heartbeat provider allocation overflow")?;
-    anyhow::ensure!(
-        reserved <= account.contract.max_provider_attempts,
-        "Heartbeat provider allocation exhausted"
-    );
-    account.reserved_provider_attempts = reserved;
-    let deadline = now
-        .checked_add(i64::from(account.contract.execution_seconds) * 1000)
-        .context("Heartbeat deadline overflow")?
-        .min(account.contract.expires_at_unix_ms);
-    let reservation = json!({"contract_id":account.contract.contract_id,"max_provider_attempts":account.contract.provider_attempts_per_execution,
-        "max_request_bytes":account.contract.max_request_bytes,"deadline_unix_ms":deadline});
-    save(conn, session, human, &account)?;
-    Ok(reservation)
-}
 
 #[cfg(test)]
 pub(in crate::store) fn test_contract() -> HeartbeatResources {
@@ -448,204 +350,6 @@ pub(in crate::store) fn test_contract() -> HeartbeatResources {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn production_defaults_preserve_history_and_fund_selected_review_after_pilot() {
-        let (_file, store, entry) = setup();
-        let mut c = test_contract();
-        c.max_provider_attempts = 48;
-        c.provider_attempts_per_execution = 12;
-        let mut conn = store.conn.lock().unwrap();
-        let tx = conn.transaction().unwrap();
-        configure_on(&tx, entry.id, 100, c).unwrap();
-        enable_continuous_on(&tx, entry.id, 100, 48).unwrap();
-        for _ in 0..4 {
-            reserve_on(&tx, entry.id, 100).unwrap();
-        }
-        let before = load(&tx, entry.id, 100).unwrap().unwrap();
-        assert_eq!(
-            status_on(&tx, entry.id, 100).unwrap()["state"],
-            "rate_limited"
-        );
-        production_defaults_on(&tx, entry.id, 100, "actual owner production direction").unwrap();
-        let after = load(&tx, entry.id, 100).unwrap().unwrap();
-        assert_eq!(
-            after.reserved_provider_attempts,
-            before.reserved_provider_attempts
-        );
-        assert_eq!(after.contract.provider_attempts_per_execution, 12);
-        assert_eq!(
-            after.contract.execution_seconds,
-            before.contract.execution_seconds
-        );
-        assert_eq!(execution_limits(&after, true), (64, 600));
-        let old = before.continuous.unwrap();
-        let new = after.continuous.unwrap();
-        assert_eq!(new.window_started_at_unix_ms, old.window_started_at_unix_ms);
-        assert_eq!(new.reserved_in_window, old.reserved_in_window);
-        assert_eq!(
-            new.reserved_provider_attempts,
-            old.reserved_provider_attempts
-        );
-        assert_eq!(new.max_provider_attempts_per_hour, 3072);
-        assert_eq!(
-            status_on(&tx, entry.id, 100).unwrap()["remaining_execution_envelopes"],
-            47
-        );
-        let selected = serde_json::to_value(load(&tx, entry.id, 100).unwrap().unwrap()).unwrap();
-        production_defaults_on(&tx, entry.id, 100, "actual owner production direction").unwrap();
-        assert_eq!(
-            serde_json::to_value(load(&tx, entry.id, 100).unwrap().unwrap()).unwrap(),
-            selected
-        );
-        assert!(production_defaults_on(&tx, entry.id, 100, "changed source").is_err());
-        select_production_review_on(&tx, entry.id, 100).unwrap();
-        for _ in 0..5 {
-            reserve_finite_on(&tx, entry.id, 100).unwrap();
-        }
-        assert_eq!(
-            load(&tx, entry.id, 100)
-                .unwrap()
-                .unwrap()
-                .reserved_provider_attempts,
-            48
-        );
-        assert_eq!(
-            load(&tx, entry.id, 100)
-                .unwrap()
-                .unwrap()
-                .finite_review_executions,
-            Some(5)
-        );
-        for _ in 0..42 {
-            reserve_on(&tx, entry.id, 100).unwrap();
-        }
-        assert!(reserve_on(&tx, entry.id, 100).is_err());
-        assert!(reserve_finite_on(&tx, entry.id, 100).is_err());
-        assert_eq!(
-            status_on(&tx, entry.id, 100).unwrap()["remaining_execution_envelopes"],
-            0
-        );
-        tx.commit().unwrap();
-    }
-    #[test]
-    fn finite_review_shares_pilot_and_cannot_borrow_a_new_continuous_hour() {
-        let (_file, store, entry) = setup();
-        let mut contract = test_contract();
-        contract.max_provider_attempts = 48;
-        contract.provider_attempts_per_execution = 12;
-        let mut conn = store.conn.lock().unwrap();
-        let tx = conn.transaction().unwrap();
-        configure_on(&tx, entry.id, 100, contract).unwrap();
-        enable_continuous_on(&tx, entry.id, 100, 48).unwrap();
-        select_finite_on(&tx, entry.id, 100).unwrap();
-        reserve_on(&tx, entry.id, 100).unwrap(); // Messaging consumes the same original balance.
-        for _ in 0..3 {
-            reserve_finite_on(&tx, entry.id, 100).unwrap();
-        }
-        assert!(!finite_available_on(&tx, entry.id, 100).unwrap());
-        let before = serde_json::to_value(load(&tx, entry.id, 100).unwrap().unwrap()).unwrap();
-        assert!(reserve_finite_on(&tx, entry.id, 100).is_err());
-        assert_eq!(
-            serde_json::to_value(load(&tx, entry.id, 100).unwrap().unwrap()).unwrap(),
-            before
-        );
-        let mut a = load(&tx, entry.id, 100).unwrap().unwrap();
-        a.continuous.as_mut().unwrap().window_started_at_unix_ms -= 3_600_001;
-        save(&tx, entry.id, 100, &a).unwrap();
-        assert!(reserve_finite_on(&tx, entry.id, 100).is_err());
-        reserve_on(&tx, entry.id, 100).unwrap(); // Standing messaging may use its new hour.
-        let a = load(&tx, entry.id, 100).unwrap().unwrap();
-        assert_eq!(a.reserved_provider_attempts, 48);
-        assert_eq!(a.finite_review_executions, Some(3));
-        tx.commit().unwrap();
-    }
-    #[test]
-    fn finite_review_has_four_execution_ceiling_even_with_larger_pilot() {
-        let (_file, store, entry) = setup();
-        let mut conn = store.conn.lock().unwrap();
-        let tx = conn.transaction().unwrap();
-        configure_on(&tx, entry.id, 100, test_contract()).unwrap();
-        select_finite_on(&tx, entry.id, 100).unwrap();
-        for _ in 0..4 {
-            reserve_finite_on(&tx, entry.id, 100).unwrap();
-        }
-        assert!(reserve_finite_on(&tx, entry.id, 100).is_err());
-        reserve_on(&tx, entry.id, 100).unwrap();
-        assert_eq!(
-            load(&tx, entry.id, 100)
-                .unwrap()
-                .unwrap()
-                .finite_review_executions,
-            Some(4)
-        );
-        tx.commit().unwrap();
-    }
-    #[test]
-    fn continuous_rate_survives_expiry_restart_and_adoption_without_resetting_history() {
-        let (file, store, entry) = setup();
-        let mut contract = test_contract();
-        contract.max_provider_attempts = 6;
-        store
-            .heartbeat_control(
-                100,
-                entry.key,
-                HeartbeatCommand::ConfigureResources {
-                    generation: 1,
-                    contract,
-                },
-            )
-            .unwrap();
-        {
-            let mut conn = store.conn.lock().unwrap();
-            let tx = conn.transaction().unwrap();
-            reserve_on(&tx, entry.id, 100).unwrap();
-            let mut a = load(&tx, entry.id, 100).unwrap().unwrap();
-            a.contract.expires_at_unix_ms = chrono::Utc::now().timestamp_millis() - 1;
-            save(&tx, entry.id, 100, &a).unwrap();
-            enable_continuous_on(&tx, entry.id, 100, 6).unwrap();
-            for _ in 0..2 {
-                let allowance = reserve_on(&tx, entry.id, 100).unwrap();
-                assert!(
-                    allowance["deadline_unix_ms"].as_i64().unwrap() > a.contract.expires_at_unix_ms
-                );
-                assert_eq!(allowance["max_provider_attempts"], 3);
-            }
-            assert!(reserve_on(&tx, entry.id, 100).is_err());
-            let before = status_on(&tx, entry.id, 100).unwrap();
-            enable_continuous_on(&tx, entry.id, 100, 6).unwrap();
-            assert_eq!(status_on(&tx, entry.id, 100).unwrap(), before);
-            assert!(enable_continuous_on(&tx, entry.id, 100, 12).is_err());
-            assert_eq!(before["state"], "rate_limited");
-            assert_eq!(before["reserved_provider_attempts"], 6);
-            assert_eq!(before["pilot_remaining_provider_attempts"], 0);
-            assert_eq!(before["lifetime_reserved_provider_attempts"], 9);
-            tx.commit().unwrap();
-        }
-        drop(store);
-        let reopened = Store::open(file.path(), &[100], &crate::store::tests::defaults()).unwrap();
-        let mut conn = reopened.conn.lock().unwrap();
-        let tx = conn.transaction().unwrap();
-        assert_eq!(
-            status_on(&tx, entry.id, 100).unwrap()["state"],
-            "rate_limited"
-        );
-        let mut a = load(&tx, entry.id, 100).unwrap().unwrap();
-        let c = a.continuous.as_mut().unwrap();
-        assert_eq!(c.usage(c.window_started_at_unix_ms - 1000), 6);
-        c.window_started_at_unix_ms -= 3_600_000;
-        save(&tx, entry.id, 100, &a).unwrap();
-        reserve_on(&tx, entry.id, 100).unwrap();
-        let after = status_on(&tx, entry.id, 100).unwrap();
-        assert_eq!(after["remaining_provider_attempts"], 3);
-        assert_eq!(after["reserved_provider_attempts"], 6);
-        assert_eq!(after["continuous"]["reserved_provider_attempts"], 9);
-        assert_eq!(after["lifetime_reserved_provider_attempts"], 12);
-        assert!(
-            after["contract"]["expires_at_unix_ms"].as_i64().unwrap()
-                < chrono::Utc::now().timestamp_millis()
-        );
-        tx.commit().unwrap();
-    }
     fn setup() -> (tempfile::NamedTempFile, Store, SessionRecord) {
         let file = tempfile::NamedTempFile::new().unwrap();
         let store = Store::open(file.path(), &[100], &crate::store::tests::defaults()).unwrap();
@@ -658,114 +362,6 @@ mod tests {
             .unwrap();
         let session = store.get_session(entry).unwrap().unwrap();
         (file, store, session)
-    }
-    #[test]
-    fn account_survives_pause_resume_restart_and_detail_retirement_without_refill() {
-        let (file, store, entry) = setup();
-        let mut contract = test_contract();
-        contract.max_provider_attempts = 6;
-        store
-            .heartbeat_control(
-                100,
-                entry.key,
-                HeartbeatCommand::ConfigureResources {
-                    generation: 1,
-                    contract,
-                },
-            )
-            .unwrap();
-        for _ in 0..2 {
-            let mut conn = store.conn.lock().unwrap();
-            let tx = conn.transaction().unwrap();
-            let allowance = reserve_on(&tx, entry.id, 100).unwrap();
-            assert_eq!(allowance["max_provider_attempts"], 3);
-            tx.commit().unwrap();
-        }
-        store
-            .heartbeat_control(100, entry.key, HeartbeatCommand::Resume { generation: 1 })
-            .unwrap();
-        store
-            .heartbeat_control(100, entry.key, HeartbeatCommand::Pause)
-            .unwrap();
-        let before = store
-            .heartbeat_control(100, entry.key, HeartbeatCommand::Status)
-            .unwrap();
-        assert_eq!(before["resources"]["state"], "exhausted");
-        assert_eq!(before["resources"]["reserved_provider_attempts"], 6);
-        // Detail history is not the resource ledger. Real pruning targets this
-        // separate key family; losing it cannot recreate any allocation.
-        store
-            .conn
-            .lock()
-            .unwrap()
-            .execute(
-                "DELETE FROM bot_state WHERE key LIKE 'heartbeat_execution:%'",
-                [],
-            )
-            .unwrap();
-        drop(store);
-        let store = Store::open(file.path(), &[100], &crate::store::tests::defaults()).unwrap();
-        let after = store
-            .heartbeat_control(100, entry.key, HeartbeatCommand::Status)
-            .unwrap();
-        assert_eq!(before["resources"], after["resources"]);
-        let mut replacement = test_contract();
-        replacement.contract_id =
-            uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, b"replacement-does-not-refill")
-                .to_string();
-        assert!(
-            store
-                .heartbeat_control(
-                    100,
-                    entry.key,
-                    HeartbeatCommand::ConfigureResources {
-                        generation: 3,
-                        contract: replacement
-                    }
-                )
-                .is_err()
-        );
-        let mut conn = store.conn.lock().unwrap();
-        let tx = conn.transaction().unwrap();
-        assert!(reserve_on(&tx, entry.id, 100).is_err());
-    }
-    #[test]
-    fn failed_execution_transaction_does_not_spend_and_expiry_caps_deadline() {
-        let (_file, store, entry) = setup();
-        let mut contract = test_contract();
-        contract.expires_at_unix_ms = chrono::Utc::now().timestamp_millis() + 30_000;
-        let expiry = contract.expires_at_unix_ms;
-        store
-            .heartbeat_control(
-                100,
-                entry.key,
-                HeartbeatCommand::ConfigureResources {
-                    generation: 1,
-                    contract,
-                },
-            )
-            .unwrap();
-        {
-            let mut conn = store.conn.lock().unwrap();
-            let tx = conn.transaction().unwrap();
-            assert_eq!(
-                reserve_on(&tx, entry.id, 100).unwrap()["deadline_unix_ms"],
-                expiry
-            );
-            // Simulate a later ownership/link failure in the SAME transaction.
-        }
-        let status = store
-            .heartbeat_control(100, entry.key, HeartbeatCommand::Status)
-            .unwrap();
-        assert_eq!(status["resources"]["reserved_provider_attempts"], 0);
-        let mut conn = store.conn.lock().unwrap();
-        let tx = conn.transaction().unwrap();
-        let mut account = load(&tx, entry.id, 100).unwrap().unwrap();
-        account.contract.expires_at_unix_ms = chrono::Utc::now().timestamp_millis() - 1;
-        save(&tx, entry.id, 100, &account).unwrap();
-        tx.commit().unwrap();
-        let tx = conn.transaction().unwrap();
-        assert!(reserve_on(&tx, entry.id, 100).is_err());
     }
     #[test]
     fn resource_configuration_is_scoped_and_never_unpauses_attention() {
@@ -844,5 +440,169 @@ mod tests {
         assert_eq!(paused["resources"]["state"], "unavailable");
         let conn = store.conn.lock().unwrap();
         assert!(!generation_current_on(&conn, 100, entry.key, 2).unwrap());
+    }
+
+    /// What the executions of before charged to the recurring allowance.
+    fn spent_in_window(conn: &Connection, session: i64, attempts: u32) {
+        let mut a = load(conn, session, 100).unwrap().unwrap();
+        let c = a.continuous.as_mut().unwrap();
+        c.reserved_in_window += attempts;
+        c.reserved_provider_attempts += u64::from(attempts);
+        save(conn, session, 100, &a).unwrap();
+    }
+
+    /// What they charged to the pilot, with the finite reviews among them.
+    fn spent_of_pilot(conn: &Connection, session: i64, attempts: u32, reviews: Option<u32>) {
+        let mut a = load(conn, session, 100).unwrap().unwrap();
+        a.reserved_provider_attempts += attempts;
+        a.finite_review_executions = reviews.or(a.finite_review_executions);
+        save(conn, session, 100, &a).unwrap();
+    }
+
+    #[test]
+    fn production_defaults_preserve_history_and_fund_selected_review_after_pilot() {
+        let (_file, store, entry) = setup();
+        let mut c = test_contract();
+        c.max_provider_attempts = 48;
+        c.provider_attempts_per_execution = 12;
+        let mut conn = store.conn.lock().unwrap();
+        let tx = conn.transaction().unwrap();
+        configure_on(&tx, entry.id, 100, c).unwrap();
+        enable_continuous_on(&tx, entry.id, 100, 48).unwrap();
+        spent_in_window(&tx, entry.id, 48);
+        let before = load(&tx, entry.id, 100).unwrap().unwrap();
+        assert_eq!(
+            status_on(&tx, entry.id, 100).unwrap()["state"],
+            "rate_limited"
+        );
+        production_defaults_on(&tx, entry.id, 100, "actual owner production direction").unwrap();
+        let after = load(&tx, entry.id, 100).unwrap().unwrap();
+        assert_eq!(
+            after.reserved_provider_attempts,
+            before.reserved_provider_attempts
+        );
+        assert_eq!(after.contract.provider_attempts_per_execution, 12);
+        assert_eq!(
+            after.contract.execution_seconds,
+            before.contract.execution_seconds
+        );
+        assert_eq!(execution_limits(&after, true), (64, 600));
+        let old = before.continuous.unwrap();
+        let new = after.continuous.unwrap();
+        assert_eq!(new.window_started_at_unix_ms, old.window_started_at_unix_ms);
+        assert_eq!(new.reserved_in_window, old.reserved_in_window);
+        assert_eq!(
+            new.reserved_provider_attempts,
+            old.reserved_provider_attempts
+        );
+        assert_eq!(new.max_provider_attempts_per_hour, 3072);
+        assert_eq!(
+            status_on(&tx, entry.id, 100).unwrap()["remaining_execution_envelopes"],
+            47
+        );
+        let selected = serde_json::to_value(load(&tx, entry.id, 100).unwrap().unwrap()).unwrap();
+        production_defaults_on(&tx, entry.id, 100, "actual owner production direction").unwrap();
+        assert_eq!(
+            serde_json::to_value(load(&tx, entry.id, 100).unwrap().unwrap()).unwrap(),
+            selected
+        );
+        assert!(production_defaults_on(&tx, entry.id, 100, "changed source").is_err());
+        select_production_review_on(&tx, entry.id, 100).unwrap();
+        assert!(finite_available_on(&tx, entry.id, 100).unwrap());
+        spent_in_window(&tx, entry.id, 47 * 64);
+        assert!(!finite_available_on(&tx, entry.id, 100).unwrap());
+        assert_eq!(
+            status_on(&tx, entry.id, 100).unwrap()["remaining_execution_envelopes"],
+            0
+        );
+        tx.commit().unwrap();
+    }
+
+    #[test]
+    fn finite_review_shares_pilot_and_cannot_borrow_a_new_continuous_hour() {
+        let (_file, store, entry) = setup();
+        let mut contract = test_contract();
+        contract.max_provider_attempts = 48;
+        contract.provider_attempts_per_execution = 12;
+        let mut conn = store.conn.lock().unwrap();
+        let tx = conn.transaction().unwrap();
+        configure_on(&tx, entry.id, 100, contract).unwrap();
+        enable_continuous_on(&tx, entry.id, 100, 48).unwrap();
+        select_finite_on(&tx, entry.id, 100).unwrap();
+        assert!(select_finite_on(&tx, entry.id, 100).is_err());
+        // Messaging consumed the same original balance as the three reviews.
+        spent_in_window(&tx, entry.id, 48);
+        spent_of_pilot(&tx, entry.id, 36, Some(2));
+        assert!(finite_available_on(&tx, entry.id, 100).unwrap());
+        spent_of_pilot(&tx, entry.id, 12, Some(3));
+        assert!(!finite_available_on(&tx, entry.id, 100).unwrap());
+        let state = || status_on(&tx, entry.id, 100).unwrap()["state"].clone();
+        assert_eq!(state(), "rate_limited");
+        let mut a = load(&tx, entry.id, 100).unwrap().unwrap();
+        a.continuous.as_mut().unwrap().window_started_at_unix_ms -= 3_600_001;
+        save(&tx, entry.id, 100, &a).unwrap();
+        // Standing messaging may use its new hour; a review may not.
+        assert_eq!(state(), "available");
+        assert!(!finite_available_on(&tx, entry.id, 100).unwrap());
+    }
+
+    #[test]
+    fn continuous_rate_survives_expiry_restart_and_adoption_without_resetting_history() {
+        let (file, store, entry) = setup();
+        let mut contract = test_contract();
+        contract.max_provider_attempts = 6;
+        store
+            .heartbeat_control(
+                100,
+                entry.key,
+                HeartbeatCommand::ConfigureResources {
+                    generation: 1,
+                    contract,
+                },
+            )
+            .unwrap();
+        {
+            let mut conn = store.conn.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            spent_of_pilot(&tx, entry.id, 3, None);
+            let mut a = load(&tx, entry.id, 100).unwrap().unwrap();
+            a.contract.expires_at_unix_ms = chrono::Utc::now().timestamp_millis() - 1;
+            save(&tx, entry.id, 100, &a).unwrap();
+            enable_continuous_on(&tx, entry.id, 100, 6).unwrap();
+            spent_in_window(&tx, entry.id, 6);
+            let before = status_on(&tx, entry.id, 100).unwrap();
+            enable_continuous_on(&tx, entry.id, 100, 6).unwrap();
+            assert_eq!(status_on(&tx, entry.id, 100).unwrap(), before);
+            assert!(enable_continuous_on(&tx, entry.id, 100, 12).is_err());
+            assert_eq!(before["state"], "rate_limited");
+            assert_eq!(before["reserved_provider_attempts"], 3);
+            assert_eq!(before["pilot_remaining_provider_attempts"], 3);
+            assert_eq!(before["lifetime_reserved_provider_attempts"], 9);
+            tx.commit().unwrap();
+        }
+        drop(store);
+        let reopened = Store::open(file.path(), &[100], &crate::store::tests::defaults()).unwrap();
+        let mut conn = reopened.conn.lock().unwrap();
+        let tx = conn.transaction().unwrap();
+        assert_eq!(
+            status_on(&tx, entry.id, 100).unwrap()["state"],
+            "rate_limited"
+        );
+        let mut a = load(&tx, entry.id, 100).unwrap().unwrap();
+        let c = a.continuous.as_mut().unwrap();
+        assert_eq!(c.usage(c.window_started_at_unix_ms - 1000), 6);
+        c.window_started_at_unix_ms -= 3_600_000;
+        save(&tx, entry.id, 100, &a).unwrap();
+        let after = status_on(&tx, entry.id, 100).unwrap();
+        assert_eq!(after["state"], "available");
+        assert_eq!(after["remaining_provider_attempts"], 6);
+        assert_eq!(after["reserved_provider_attempts"], 3);
+        assert_eq!(after["continuous"]["reserved_provider_attempts"], 6);
+        assert_eq!(after["lifetime_reserved_provider_attempts"], 9);
+        assert!(
+            after["contract"]["expires_at_unix_ms"].as_i64().unwrap()
+                < chrono::Utc::now().timestamp_millis()
+        );
+        tx.commit().unwrap();
     }
 }

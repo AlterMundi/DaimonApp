@@ -427,11 +427,11 @@ if(require.main===module)(async()=>{
   }
 
   // The integrating conversation keeps its own timeline: it is told the latest
-  // messages that the new core wrote there, and nothing of the old engine.
+  // messages that the new core wrote there, and nothing of the Gateway.
   {
     const c=journal(),told=[];
     const core=(topic,kind,source,key,text,doc)=>c.add(topic,kind,source,key,text,doc);
-    c.original('entry','old','To the old engine',{update:3});c.reply('entry',5,'From the old engine');
+    c.original('entry','old','To the Gateway',{update:3});c.reply('entry',5,'From the Gateway');
     core('entry','original','core_originals','o-1','Question in Telegram',{channel:'telegram:1:1',role:'human',input_id:'o-1',update_id:4});
     core('b','reply','core_deliveries','d-9','Of another topic',{delivery:'d-9',kind:'answer',local_turn:'t-9'});
     const seen=()=>[...told.at(-1)].map(item=>[item.role,item.text,item.input_id,item.receipt]);

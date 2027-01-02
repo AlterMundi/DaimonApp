@@ -15,7 +15,6 @@ pub(super) struct ReturnContext {
     pub human: i64,
     pub entry: SessionKey,
     pub native: String,
-    pub epoch: String,
     pub native_returns: Vec<WorkflowReturn>,
     pub parent: ReturnParent,
 }
@@ -40,7 +39,6 @@ impl ReturnContext {
             human: parent.human,
             entry: parent.entry,
             native: parent.native.clone(),
-            epoch: parent.epoch.clone(),
             native_returns: parent.native_returns.clone(),
             parent: ReturnParent::Heartbeat(Box::new(parent)),
         }
@@ -51,7 +49,6 @@ impl ReturnContext {
             human: parent.human,
             entry: parent.entry,
             native: parent.native.clone(),
-            epoch: parent.epoch.clone(),
             native_returns: parent.native_returns.clone(),
             parent: ReturnParent::Foreground(Box::new(parent)),
         }
@@ -61,7 +58,6 @@ impl ReturnContext {
             human: w.human,
             entry: w.entry,
             native: w.native.clone(),
-            epoch: w.epoch.clone(),
             native_returns: w.native_returns.clone(),
             parent: ReturnParent::Workflow(Box::new(w)),
         }
@@ -71,7 +67,6 @@ impl ReturnContext {
             human: parent.human,
             entry: parent.entry,
             native: parent.native.clone(),
-            epoch: parent.epoch.clone(),
             native_returns: parent.returns.clone(),
             parent: ReturnParent::Routed(Box::new(parent)),
         }

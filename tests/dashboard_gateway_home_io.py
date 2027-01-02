@@ -244,13 +244,9 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
 
     def test_registered_worker_tool_reaches_only_its_topic(self):
         """The per-topic registration a harness adds, served over loopback HTTP."""
-        import shutil
         import socket
         import subprocess
         import uvicorn
-        node = shutil.which('node')
-        if node is None:
-            self.skipTest('node is required for the harness registration')
         listener = socket.socket()
         listener.bind(('127.0.0.1', 0))
         base = 'http://127.0.0.1:' + str(listener.getsockname()[1])
@@ -260,31 +256,16 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
         self.addCleanup(serving.join, 4)
         self.addCleanup(setattr, server, 'should_exit', True)
         grants = self.root / 'topic-grants'
-        selection = {'command': [sys.executable, '-I', str(ROOT / 'adapters/home/home_publisher_mcp.py')],
-                     'base': base, 'grants': str(grants)}
-
-        def registration(topic='7'):
-            script = ("import { homePublisherRegistration } from " + json.dumps(str(ROOT / 'adapters/home/registration.mjs'))
-                      + "; const [selection, topic, home] = process.argv.slice(-3);"
-                      + " console.log(JSON.stringify(await homePublisherRegistration(JSON.parse(selection), topic, home) ?? null));")
-            done = subprocess.run([node, '--input-type=module', '-e', script, json.dumps(selection), topic, str(self.root)],
-                                  capture_output=True, text=True, timeout=20, check=True)
-            return json.loads(done.stdout)
-
-        self.assertIsNone(registration())  # No grant: no tool.
         grant = self.publisher.enroll(self.worker, grants / '7.json', 3600)
-        registered = registration()
-        self.assertIsNone(registration('1'))  # The entry topic on the same host has no grant.
-        server_args = registered['server']['args']
-        self.assertEqual(registered['server']['command'], '/usr/bin/env')
-        self.assertEqual(server_args[:3], ['-i', 'PATH=/usr/bin:/bin', 'HOME=' + str(self.root)])
-        self.assertEqual(server_args[-4:], ['--base', base, '--credential', str(grants / '7.json')])
+        # As the entry registers it (adapters/kit/src/custody.rs, HomePublisher).
+        command = ['/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', 'HOME=' + str(self.root), sys.executable, '-I',
+                   str(ROOT / 'adapters/home/home_publisher_mcp.py'), '--base', base, '--credential', str(grants / '7.json')]
         stored = json.loads((grants / '7.json').read_text())
         for secret in (self.tokens['Muse'], stored['authorization'].split()[1]):
-            self.assertNotIn(secret, json.dumps(registered))
+            self.assertNotIn(secret, json.dumps(command))
         while not server.started:
             time.sleep(.02)
-        worker = subprocess.Popen([registered['server']['command'], *server_args], stdin=subprocess.PIPE,
+        worker = subprocess.Popen(command, stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, text=True)
         self.addCleanup(worker.wait, 5)
         self.addCleanup(worker.stdout.close)
@@ -336,8 +317,6 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
         self.bind('Muse')
         self.publisher.revoke(grant['grant_id'])
         refused('publisher_credential_unavailable', 'revoked')
-        (grants / '7.json').unlink()
-        self.assertIsNone(registration())
         titles = [e['title'] for e in self.home_get('/resources/pair-home', 'Ada')['data']['publications']]
         self.assertEqual(titles, ['Registered note'])
 

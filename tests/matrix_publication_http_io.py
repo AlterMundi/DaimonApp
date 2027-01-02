@@ -19,7 +19,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from fastapi.testclient import TestClient
 from dashboard.app import create_app
 from dashboard.provider import Provider
-from conversation_input_control_io import Inputs
+from gateway_journey import Gateway
 from daimon_matrix import mandatory_echo as echo
 
 
@@ -28,7 +28,7 @@ def canonical(v):
 
 
 def qualify(binary):
-    j=Inputs(str(Path(binary).resolve()));client=None;native=None
+    j=Gateway(str(Path(binary).resolve()));client=None;native=None
     fixture=json.loads((Path(__file__).parent/'fixtures/matrix-publication-v1.json').read_text())
     request=fixture['request'];publication=fixture['policy']['publication']
     try:
@@ -38,14 +38,14 @@ def qualify(binary):
         config+='\n[interaction.matrix_publication]\nsurface_ref='+json.dumps(publication['surface_ref'])+'\naudience='+json.dumps(publication['audience'])+'\nsigning_key_file='+json.dumps(str(key))+'\n'
         j.config.write_text(config);(j.root/'bot.token').unlink()
         j.start();j.wait_control_socket(j.socket)
-        assert j.row('SELECT codex_thread_id FROM sessions WHERE thread_id=1')==[(None,)]
+        assert j.row("SELECT count(*) FROM turns t JOIN sessions s ON s.id=t.session_id WHERE s.thread_id=1")==[(0,)]
         turns=j.row('SELECT count(*) FROM turns')
         def commit(value,ok=True):
             result=subprocess.run([j.binary,'--control',str(j.config),'matrix','publication','commit'],
                 input=canonical(value),capture_output=True,timeout=15)
             assert (result.returncode==0)==ok,result.stderr.decode()
             return json.loads(result.stdout)
-        assert j.read('matrix','publication','status')['result']==publication
+        assert j.control('matrix','publication','status')['result']==publication
         # Real native journal -> actual existing App owner socket -> durable
         # signed receipt -> native commit -> exact acknowledgment for retirement.
         publisher=echo.ConversationJournalTransport(j.socket)
@@ -78,8 +78,8 @@ def qualify(binary):
         Ed25519PublicKey.from_public_bytes(base64.urlsafe_b64decode(publication['receipt_key']+'=')).verify(
             base64.urlsafe_b64decode(first['signature']+'=='),canonical(body))
         assert commit(request)['result']==first
-        assert j.read('matrix','publication','confirm',request['publication_id'],first['request_sha256'])['result']['publication_acknowledged'] is True
-        assert j.read('matrix','publication','retire')['result']['retired']==0
+        assert j.control('matrix','publication','confirm',request['publication_id'],first['request_sha256'])['result']['publication_acknowledged'] is True
+        assert j.control('matrix','publication','retire')['result']['retired']==0
         assert j.row('SELECT count(*) FROM conversation_matrix_publications')==[(1,)]
         wrong={**request,'text':'Changed under the same publication ID'}
         assert commit(wrong,ok=False)['ok'] is False
@@ -174,7 +174,7 @@ def qualify(binary):
         after=journal._load('partial-publication',partial_digest)
         assert before['binding']==after['binding']
         assert all(len(part['attempts'])==1 for part in after['parts'])
-        assert j.read('matrix','publication','inspect',first_request['publication_id'])['result']['committed_at_ms']<deadline
+        assert j.control('matrix','publication','inspect',first_request['publication_id'])['result']['committed_at_ms']<deadline
         assert j.row('SELECT count(*) FROM conversation_matrix_publications WHERE completion_json IS NOT NULL')==[(initial['part_count']-1,)]
         assert j.row('SELECT count(*) FROM conversation_matrix_publications WHERE completion_json IS NOT NULL AND not_after_ms<>?',(deadline,))==[(0,)]
         # The CLI stdin path reads the exact committed proof, not another post.
@@ -184,10 +184,10 @@ def qualify(binary):
         assert result.returncode==0,result.stderr.decode()
         assert j.row('SELECT count(*) FROM conversation_matrix_publications WHERE confirmed_at_ms IS NULL')==[(1,)]
         j.stop();j.start();j.wait_control_socket(j.socket)
-        assert j.read('matrix','publication','inspect',request['publication_id'])['result']==first
+        assert j.control('matrix','publication','inspect',request['publication_id'])['result']==first
         assert j.row('SELECT count(*) FROM turns')==turns
         assert j.row('SELECT count(*) FROM incoming_updates')==[(0,)]
-        assert not j.telegram_methods and not j.messages and not j.packets
+        assert not j.telegram_methods and not j.messages
         assert not (j.root/'bot.token').exists()
         print('PASS actual native journal -> App owner publication -> committed native proof acknowledgment; no-browser authenticated HTTP/foreign denial, restart/exact recovery, bounded lost-result proof inspection, late multipart completion with original identities/CLI exact retry, and no duplicate publication; zero inference, Telegram or peer transmissions')
     finally:

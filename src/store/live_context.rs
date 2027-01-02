@@ -25,7 +25,7 @@ const MAX_CONTINUATION_REQUESTS: u32 = 32;
 #[derive(Debug)]
 enum LiveContextRejection {
     InvalidCommand,
-    SelectedRange { dialogue: String, full: bool },
+    SelectedRange,
 }
 impl std::fmt::Display for LiveContextRejection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -35,20 +35,6 @@ impl std::fmt::Display for LiveContextRejection {
 impl std::error::Error for LiveContextRejection {}
 pub(crate) fn invalid_native_command() -> anyhow::Error {
     LiveContextRejection::InvalidCommand.into()
-}
-pub(crate) fn rejection(error: &anyhow::Error) -> Option<Value> {
-    let (code, recovery) = match error.downcast_ref::<LiveContextRejection>()? {
-        LiveContextRejection::InvalidCommand => (
-            "live_context_invalid_command",
-            json!({"instruction":"Copy operation and arguments from the supplied template. after_incorporation is a template field, not an action; its arguments.action is incorporate. Supported native actions: read, part, incorporate, checkpoint, guide, guide_status. Never invent an ACK or checkpoint."}),
-        ),
-        LiveContextRejection::SelectedRange { dialogue, full } => (
-            "live_context_selected_range_pending",
-            json!({"instruction":"Finish the existing frozen range before switching read mode. Read it with this template, follow every part until complete, then copy its after_incorporation template exactly. This refusal did not acknowledge any content.",
-                "reader":{"operation":"live_context","arguments":{"action":"read","dialogue":dialogue,"full":full}}}),
-        ),
-    };
-    Some(json!({"kind":"live_context_rejected","code":code,"mutated":false,"recovery":recovery}))
 }
 
 #[derive(Debug, Deserialize)]
@@ -834,12 +820,8 @@ fn human_context_missing(conn: &Connection, p: &Projection) -> Result<bool> {
         params![p.human,p.session,p.native,p.dialogue,serde_json::to_string(&p.sources)?],|r|r.get(0))?)
 }
 fn freeze(p: &mut Projection, full: bool) -> Result<Value> {
-    if let Some(r) = p.range.as_ref().filter(|r| r.full != full) {
-        return Err(LiveContextRejection::SelectedRange {
-            dialogue: p.dialogue.clone(),
-            full: r.full,
-        }
-        .into());
+    if p.range.as_ref().is_some_and(|r| r.full != full) {
+        return Err(LiveContextRejection::SelectedRange.into());
     }
     if p.range.is_none() {
         let from = if full {
@@ -2108,63 +2090,6 @@ mod tests {
         assert_eq!(f.read(false)["closed"], true);
     }
 
-    #[test]
-    fn protocol_refusal_preserves_frozen_pages_and_does_not_disclose_retired_binding() {
-        let f = Fixture::new();
-        for _ in 0..2 {
-            f.append(
-                &Uuid::now_v7().to_string(),
-                &"bounded original ".repeat(600),
-            )
-            .unwrap();
-        }
-        let initial = f.read(false);
-        let doc = || {
-            f.store
-                .conn
-                .lock()
-                .unwrap()
-                .query_row(
-                    "SELECT doc FROM live_context WHERE dialogue=?1",
-                    [&f.dialogue],
-                    |r| r.get::<_, String>(0),
-                )
-                .unwrap()
-        };
-        let before = doc();
-        let error = f
-            .call(json!({"action":"read","dialogue":f.dialogue,"full":true}))
-            .unwrap_err();
-        let diagnostic = rejection(&error).unwrap();
-        assert_eq!(diagnostic["code"], "live_context_selected_range_pending");
-        assert_eq!(diagnostic["mutated"], false);
-        assert_eq!(doc(), before);
-        let recovered = f
-            .call(diagnostic["recovery"]["reader"]["arguments"].clone())
-            .unwrap();
-        assert_eq!(recovered["range"]["revision"], initial["range"]["revision"]);
-        assert_eq!(doc(), before);
-        assert!(
-            f.ack(&recovered).is_err(),
-            "Recovery cannot acknowledge unread pages"
-        );
-        let complete = f.read_all(false);
-        assert_eq!(complete["range"]["revision"], initial["range"]["revision"]);
-        f.ack(&complete).unwrap();
-        assert_eq!(f.read(true)["range"]["full"], true);
-        f.store
-            .set_session_codex_thread(f.entry, "replacement-native")
-            .unwrap();
-        let error = f
-            .call(json!({"action":"read","dialogue":f.dialogue,"full":false}))
-            .unwrap_err();
-        assert!(
-            rejection(&error).is_none(),
-            "Binding failures retain the generic refusal"
-        );
-        assert!(rejection(&anyhow::anyhow!("raw private SQL or provider failure")).is_none());
-    }
-
     fn transcript(f: &Fixture, speaker: &str, text: &str) -> Value {
         json!({"action":"sync","dialogue":f.dialogue,"generation":f.generation,
             "assistant":[{"source":Uuid::now_v7().to_string(),"text":text,"interrupted":true,
@@ -3161,64 +3086,6 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_pressure_is_once_per_generation_and_not_acknowledged_by_an_older_range() {
-        let f = Fixture::new();
-        f.append(
-            &Uuid::now_v7().to_string(),
-            "Exact language before pressure",
-        )
-        .unwrap();
-        let old = f.read(false);
-        let request = json!({"action":"checkpoint_needed","dialogue":f.dialogue,
-            "generation":f.generation,"reason":"tokens","tokens":105000,"usage_kind":"observed"});
-        let pressure = f.call(request.clone()).unwrap();
-        let changes = f.store.conn.lock().unwrap().total_changes();
-        assert_eq!(f.call(request).unwrap(), pressure);
-        assert_eq!(f.store.conn.lock().unwrap().total_changes(), changes);
-        assert_eq!(
-            f.ack(&old).unwrap()["checkpoint_request"]["acknowledged"],
-            false
-        );
-        let r = f
-            .store
-            .native_foreground_reserve(100, f.entry, &f.dialogue)
-            .unwrap()
-            .unwrap();
-        let output: Value = serde_json::from_str(&r.output).unwrap();
-        assert_eq!(output["checkpoint_request"]["generation"], f.generation);
-        assert_eq!(output["checkpoint_basis"]["through"], 1);
-        let l = local(&f, "");
-        linked(&f, &r, l);
-        assert!(!f.store.workflow_native_visible(l).unwrap());
-        f.call(output["after_incorporation"]["arguments"].clone())
-            .unwrap();
-        assert!(
-            f.store
-                .native_foreground_reserve(100, f.entry, &f.dialogue)
-                .unwrap()
-                .is_none()
-        );
-        let full = f.read(true);
-        assert_eq!(
-            full["range"]["content"]["events"][0]["text"],
-            "Exact language before pressure"
-        );
-        let ack = f.ack(&full).unwrap();
-        f.checkpoint(&ack, 1);
-        let basis = f
-            .call(json!({"action":"rollover_read","dialogue":f.dialogue,"generation":f.generation}))
-            .unwrap();
-        let next = Uuid::now_v7().to_string();
-        let new = f
-            .call(
-                json!({"action":"rollover_commit","dialogue":f.dialogue,"generation":f.generation,
-            "next_generation":next,"revision":basis["rollover_basis"]["revision"]}),
-            )
-            .unwrap();
-        assert!(new["checkpoint_request"].is_null());
-    }
-
-    #[test]
     fn empty_dialogue_requires_an_explicit_semantic_checkpoint_before_handover() {
         let f = Fixture::new();
         let read =
@@ -3741,465 +3608,6 @@ mod tests {
         assert_eq!(full["range"]["content"]["events"][0]["source"], source);
     }
 
-    fn local(f: &Fixture, prompt: &str) -> i64 {
-        f.store
-            .record_turn_started(
-                f.store.get_session(f.entry).unwrap().unwrap().id,
-                &crate::models::TurnRequest {
-                    session_key: f.entry,
-                    from_user_id: 100,
-                    prompt: prompt.into(),
-                    runtime_instructions: None,
-                    attachments: vec![],
-                    review_mode: None,
-                    override_search_mode: None,
-                },
-            )
-            .unwrap()
-    }
-    fn linked(f: &Fixture, r: &super::super::ReturnDispatch, local: i64) {
-        f.store.workflow_native_link(&r.id, local).unwrap();
-        f.store.workflow_native_submitting(&r.id).unwrap();
-        f.store
-            .workflow_native_outcome(&r.id, "accepted", Some("physical-context-turn"))
-            .unwrap();
-    }
-    fn stale_checkpoint_reader(f: &Fixture) -> (super::super::ReturnDispatch, i64, Value) {
-        for _ in 0..2 {
-            f.append(
-                &Uuid::now_v7().to_string(),
-                &"Exact attributed context. ".repeat(500),
-            )
-            .unwrap();
-        }
-        let first = f
-            .store
-            .native_foreground_reserve(100, f.entry, &f.dialogue)
-            .unwrap()
-            .unwrap();
-        let l = local(f, "");
-        linked(f, &first, l);
-        f.store
-            .record_turn_native_thread(l, "entry-native")
-            .unwrap();
-        f.store
-            .native_collection_started(l, "physical-context-turn")
-            .unwrap();
-        f.ack(&f.read_all(false)).unwrap();
-        f.call(json!({"action":"close","dialogue":f.dialogue,"generation":f.generation}))
-            .unwrap();
-        let request = || {
-            json!({"action":"checkpoint_needed","dialogue":f.dialogue,
-            "generation":f.generation,"reason":"reconnect","tokens":null,
-            "usage_kind":"unknown","request_id":Uuid::now_v7().to_string()})
-        };
-        f.call(request()).unwrap();
-        f.ack(&f.read_all(true)).unwrap();
-        let frozen = f.read(true);
-        assert_eq!(frozen["range"]["complete"], false);
-        f.call(json!({"action":"part","dialogue":f.dialogue,
-            "revision":frozen["range"]["revision"],"offset":0}))
-            .unwrap();
-        f.call(request()).unwrap();
-        (first, l, frozen)
-    }
-
-    #[test]
-    fn fresh_checkpoint_dispatch_preserves_stale_full_reader_after_confirmed_terminal() {
-        let mut f = Fixture::new();
-        let (_, l, frozen) = stale_checkpoint_reader(&f);
-        f.store.record_turn_finished(l, "completed", None).unwrap();
-        let before = {
-            let conn = f.store.conn.lock().unwrap();
-            serde_json::to_value(load(&conn, &f.dialogue, 100, f.entry).unwrap().range).unwrap()
-        };
-        let recovery = f
-            .store
-            .native_foreground_reserve(100, f.entry, &f.dialogue)
-            .unwrap()
-            .expect("A fresh reconnect request must reach the native checkpoint writer");
-        let output: Value = serde_json::from_str(&recovery.output).unwrap();
-        assert_eq!(output["evidence"]["revision"], frozen["range"]["revision"]);
-        assert_ne!(
-            output["checkpoint_request"]["revision"],
-            frozen["range"]["checkpoint_request_revision"]
-        );
-        assert_eq!(output["checkpoint_request"]["reason"], "reconnect");
-        f.store.workflow_native_validate(&recovery.id).unwrap();
-        let conn = f.store.conn.lock().unwrap();
-        let after =
-            serde_json::to_value(load(&conn, &f.dialogue, 100, f.entry).unwrap().range).unwrap();
-        assert_eq!(
-            before, after,
-            "Recovery cannot replace the reader or advance its supplied pages"
-        );
-        drop(conn);
-        assert!(
-            f.store
-                .native_foreground_reserve(100, f.entry, &f.dialogue)
-                .unwrap()
-                .is_none()
-        );
-        // Restart keeps the distinct reservation; it is not permission to submit twice.
-        drop(f.store);
-        f.store = Store::open(f.file.path(), &[100], &super::super::tests::defaults()).unwrap();
-        assert!(
-            f.store
-                .native_foreground_reserve(100, f.entry, &f.dialogue)
-                .unwrap()
-                .is_none()
-        );
-        let old_ack = f.ack(&f.read_all(true)).unwrap();
-        assert_eq!(old_ack["checkpoint_request"]["acknowledged"], false);
-        let full = f.read_all(true);
-        assert_eq!(full["range"]["content"], Value::Null); // paginated exact body
-        let ack = f.ack(&full).unwrap();
-        assert_eq!(ack["checkpoint_request"]["acknowledged"], true);
-        let saved = f.checkpoint(&ack, 2);
-        assert_eq!(saved["checkpointed"], 2);
-    }
-
-    #[test]
-    fn stale_full_checkpoint_recovery_refuses_active_or_uncertain_native_lifetimes() {
-        for state in [
-            "running",
-            "failed",
-            "busy",
-            "uncertain",
-            "uncollected",
-            "wrong_physical",
-        ] {
-            let f = Fixture::new();
-            let (first, l, _) = stale_checkpoint_reader(&f);
-            if state != "running" {
-                f.store
-                    .record_turn_finished(
-                        l,
-                        if state == "failed" {
-                            "failed"
-                        } else {
-                            "completed"
-                        },
-                        None,
-                    )
-                    .unwrap();
-            }
-            match state {
-                "busy" => f.store.set_session_busy(f.entry, true).unwrap(),
-                "uncertain" | "uncollected" => {
-                    let conn = f.store.conn.lock().unwrap();
-                    let mut p = load(&conn, &f.dialogue, 100, f.entry).unwrap();
-                    let r = p
-                        .native_returns
-                        .iter_mut()
-                        .find(|r| r.id == first.id)
-                        .unwrap();
-                    r.phase = if state == "uncertain" {
-                        "uncertain"
-                    } else {
-                        "accepted_uncollected"
-                    }
-                    .into();
-                    save(&conn, &p).unwrap();
-                }
-                "wrong_physical" => {
-                    let conn = f.store.conn.lock().unwrap();
-                    conn.execute("UPDATE native_collections SET first_turn='another-physical-turn' WHERE local_turn=?1", [l]).unwrap();
-                }
-                _ => {}
-            }
-            assert!(
-                f.store
-                    .native_foreground_reserve(100, f.entry, &f.dialogue)
-                    .unwrap()
-                    .is_none(),
-                "{state}"
-            );
-        }
-    }
-
-    #[test]
-    fn checkpoint_recovery_dispatch_cannot_cross_a_changed_native_binding() {
-        let f = Fixture::new();
-        let (_, l, _) = stale_checkpoint_reader(&f);
-        f.store.record_turn_finished(l, "completed", None).unwrap();
-        let recovery = f
-            .store
-            .native_foreground_reserve(100, f.entry, &f.dialogue)
-            .unwrap()
-            .unwrap();
-        f.store.workflow_native_validate(&recovery.id).unwrap();
-        f.store
-            .set_session_codex_thread(f.entry, "changed-native")
-            .unwrap();
-        assert!(f.store.workflow_native_validate(&recovery.id).is_err());
-        assert!(
-            f.store
-                .native_foreground_reserve(100, f.entry, &f.dialogue)
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn foreground_attachment_requires_owned_unincorporated_ack_not_another_input() {
-        let f = Fixture::new();
-        f.append(&Uuid::now_v7().to_string(), "Pending context language")
-            .unwrap();
-        let packet = f
-            .store
-            .native_foreground_reserve(100, f.entry, &f.dialogue)
-            .unwrap()
-            .unwrap();
-        let old = local(&f, "Earlier collector");
-        f.store
-            .native_collection_started(old, "old-context-turn")
-            .unwrap();
-        f.store.workflow_native_link(&packet.id, old).unwrap();
-        f.store.workflow_native_submitting(&packet.id).unwrap();
-        assert!(
-            f.store
-                .native_foreground_attachment(100, f.entry)
-                .unwrap()
-                .is_none()
-        );
-        f.store
-            .workflow_native_outcome(&packet.id, "accepted_uncollected", Some("new-context-turn"))
-            .unwrap();
-        let native = f
-            .store
-            .get_session(f.entry)
-            .unwrap()
-            .unwrap()
-            .codex_thread_id
-            .unwrap();
-        assert_eq!(
-            f.store.native_foreground_attachment(100, f.entry).unwrap(),
-            Some((native, "new-context-turn".into()))
-        );
-        assert!(
-            f.store
-                .native_foreground_attachment(101, f.entry)
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            f.store
-                .native_foreground_attachment(100, SessionKey::new(100, Some(999)))
-                .unwrap()
-                .is_none()
-        );
-        let page = f.read(false);
-        f.ack(&page).unwrap();
-        assert!(
-            f.store
-                .native_foreground_attachment(100, f.entry)
-                .unwrap()
-                .is_none(),
-            "Incorporated context does not request another collector"
-        );
-    }
-
-    #[test]
-    fn native_context_coalesces_and_never_contributes_chat_publication() {
-        let f = Fixture::new();
-        f.append(
-            &Uuid::now_v7().to_string(),
-            "Assistant context, not a work result.",
-        )
-        .unwrap();
-        let r = f
-            .store
-            .native_foreground_reserve(100, f.entry, &f.dialogue)
-            .unwrap()
-            .unwrap();
-        let output: Value = serde_json::from_str(&r.output).unwrap();
-        assert_eq!(r.name, "foreground_context");
-        assert_eq!(output["evidence"]["complete"], true);
-        let l = local(&f, "");
-        linked(&f, &r, l);
-        assert!(!f.store.workflow_native_visible(l).unwrap());
-        f.append(
-            &Uuid::now_v7().to_string(),
-            "A later semantic turn while Sol incorporates.",
-        )
-        .unwrap();
-        assert!(
-            f.store
-                .native_foreground_reserve(100, f.entry, &f.dialogue)
-                .unwrap()
-                .is_none()
-        );
-        f.call(output["after_incorporation"]["arguments"].clone())
-            .unwrap();
-        assert!(!f.store.workflow_native_visible(l).unwrap());
-        let next = f
-            .store
-            .native_foreground_reserve(100, f.entry, &f.dialogue)
-            .unwrap()
-            .unwrap();
-        let next: Value = serde_json::from_str(&next.output).unwrap();
-        assert_eq!(next["evidence"]["from"], 2);
-        assert_eq!(next["evidence"]["through"], 2);
-        // The coalesced transport released its duplicate text, not the exact
-        // post-checkpoint projection needed by an explicit full-context reader.
-        let conn = f.store.conn.lock().unwrap();
-        let p = load(&conn, &f.dialogue, 100, f.entry).unwrap();
-        assert_eq!(p.events.len(), 2);
-        assert!(p.native_returns[0].envelope.get("content").is_none());
-    }
-    #[test]
-    fn native_context_does_not_suppress_real_human_lifetime_or_exhaust_32_batches() {
-        let f = Fixture::new();
-        let internal = local(&f, "");
-        for n in 0..40 {
-            f.append(&Uuid::now_v7().to_string(), &format!("Context turn {n}."))
-                .unwrap();
-            let r = f
-                .store
-                .native_foreground_reserve(100, f.entry, &f.dialogue)
-                .unwrap()
-                .unwrap();
-            let output: Value = serde_json::from_str(&r.output).unwrap();
-            linked(&f, &r, internal);
-            f.call(output["after_incorporation"]["arguments"].clone())
-                .unwrap();
-            assert!(!f.store.workflow_native_visible(internal).unwrap());
-        }
-        let human = local(&f, "An actual independent human question.");
-        f.append(
-            &Uuid::now_v7().to_string(),
-            "Context arriving during the real question.",
-        )
-        .unwrap();
-        let r = f
-            .store
-            .native_foreground_reserve(100, f.entry, &f.dialogue)
-            .unwrap()
-            .unwrap();
-        linked(&f, &r, human);
-        assert!(f.store.workflow_native_visible(human).unwrap());
-        let conn = f.store.conn.lock().unwrap();
-        let raw: String = conn
-            .query_row(
-                "SELECT value FROM bot_state WHERE key=?1",
-                [format!("workflow_return_local:{internal}")],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(serde_json::from_str::<Vec<String>>(&raw).unwrap().len(), 1);
-        let p = load(&conn, &f.dialogue, 100, f.entry).unwrap();
-        assert_eq!(
-            p.native_returns.len(),
-            2,
-            "Only the currently bound return in each physical lifetime remains; incorporated unbound transport is retired"
-        );
-        // Even after transport-binding consolidation, a pure internal lifetime
-        // remains internal. Retiring IDs never silently widens publication.
-        conn.execute(
-            "DELETE FROM bot_state WHERE key=?1",
-            [format!("workflow_return_local:{internal}")],
-        )
-        .unwrap();
-        assert!(!super::super::workflows::native_visible_on(&conn, internal).unwrap());
-    }
-    #[test]
-    fn incorporated_language_does_not_retire_unknown_native_submission() {
-        let f = Fixture::new();
-        f.append(
-            &Uuid::now_v7().to_string(),
-            "Context whose native ACK is lost",
-        )
-        .unwrap();
-        let first = f
-            .store
-            .native_foreground_reserve(100, f.entry, &f.dialogue)
-            .unwrap()
-            .unwrap();
-        let l = local(&f, "");
-        f.store.workflow_native_link(&first.id, l).unwrap();
-        f.store.workflow_native_submitting(&first.id).unwrap();
-        // Sol incorporated it, but the submission ACK remains unobserved.
-        let packet: Value = serde_json::from_str(&first.output).unwrap();
-        f.call(packet["after_incorporation"]["arguments"].clone())
-            .unwrap();
-        f.store
-            .workflow_native_outcome(&first.id, "uncertain", None)
-            .unwrap();
-        f.append(&Uuid::now_v7().to_string(), "Later context")
-            .unwrap();
-        let next = f
-            .store
-            .native_foreground_reserve(100, f.entry, &f.dialogue)
-            .unwrap()
-            .unwrap();
-        linked(&f, &next, l);
-        let packet: Value = serde_json::from_str(&next.output).unwrap();
-        f.call(packet["after_incorporation"]["arguments"].clone())
-            .unwrap();
-        let ack = f.ack(&f.read(true)).unwrap();
-        f.checkpoint(&ack, 2);
-        let conn = f.store.conn.lock().unwrap();
-        let p = load(&conn, &f.dialogue, 100, f.entry).unwrap();
-        assert!(
-            p.native_returns
-                .iter()
-                .any(|r| r.id == first.id && r.phase == "uncertain")
-        );
-        assert!(!super::super::workflows::native_visible_on(&conn, l).unwrap());
-    }
-    #[test]
-    fn restart_distinguishes_unsent_from_uncertain_and_never_reauthors_a_range() {
-        let mut f = Fixture::new();
-        f.append(
-            &Uuid::now_v7().to_string(),
-            "Retained before native boundary.",
-        )
-        .unwrap();
-        let r = f
-            .store
-            .native_foreground_reserve(100, f.entry, &f.dialogue)
-            .unwrap()
-            .unwrap();
-        drop(f.store);
-        f.store = Store::open(f.file.path(), &[100], &super::super::tests::defaults()).unwrap();
-        {
-            let conn = f.store.conn.lock().unwrap();
-            let mut p = load(&conn, &f.dialogue, 100, f.entry).unwrap();
-            assert_eq!(p.native_returns[0].id, r.id);
-            assert_eq!(p.native_returns[0].phase, "retained_unsent");
-            p.native_returns[0].retry_after = Some(0);
-            save(&conn, &p).unwrap();
-        }
-        let retry = f
-            .store
-            .native_returns_recover_unsent(100, f.entry, false, false)
-            .unwrap();
-        assert_eq!(retry.len(), 1);
-        assert_eq!(retry[0].id, r.id);
-        assert_eq!(retry[0].attempts, 2);
-        let l = local(&f, "");
-        f.store.workflow_native_link(&r.id, l).unwrap();
-        f.store.workflow_native_submitting(&r.id).unwrap();
-        drop(f.store);
-        f.store = Store::open(f.file.path(), &[100], &super::super::tests::defaults()).unwrap();
-        assert!(
-            f.store
-                .native_returns_recover_unsent(100, f.entry, false, false)
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
-            f.store
-                .native_foreground_reserve(100, f.entry, &f.dialogue)
-                .unwrap()
-                .is_none()
-        );
-        let conn = f.store.conn.lock().unwrap();
-        let p = load(&conn, &f.dialogue, 100, f.entry).unwrap();
-        assert_eq!(p.native_returns[0].phase, "uncertain");
-        assert_eq!(p.native_returns.len(), 1);
-    }
-
     fn guide(f: &Fixture, id: &str, basis: u64) -> Value {
         json!({"action":"guide","dialogue":f.dialogue,"generation":f.generation,
             "id":id,"basis":basis,"mode":"context_only","text":"Use the confirmed shared memory; do not invent a saved note."})
@@ -4405,5 +3813,164 @@ mod tests {
                 .unwrap()["guidance"],
             Value::Null
         );
+    }
+
+    /// The journal of the conversation took the range whole, as `deliver` says.
+    fn journaled(f: &Fixture, r: &super::super::ReturnDispatch) {
+        f.store
+            .workflow_native_outcome_attempt(&r.id, r.attempts, "accepted", Some("flag-journal"))
+            .unwrap();
+    }
+
+    #[test]
+    fn checkpoint_pressure_is_once_per_generation_and_not_acknowledged_by_an_older_range() {
+        let f = Fixture::new();
+        f.append(
+            &Uuid::now_v7().to_string(),
+            "Exact language before pressure",
+        )
+        .unwrap();
+        let old = f.read(false);
+        let request = json!({"action":"checkpoint_needed","dialogue":f.dialogue,
+            "generation":f.generation,"reason":"tokens","tokens":105000,"usage_kind":"observed"});
+        let pressure = f.call(request.clone()).unwrap();
+        let changes = f.store.conn.lock().unwrap().total_changes();
+        assert_eq!(f.call(request).unwrap(), pressure);
+        assert_eq!(f.store.conn.lock().unwrap().total_changes(), changes);
+        assert_eq!(
+            f.ack(&old).unwrap()["checkpoint_request"]["acknowledged"],
+            false
+        );
+        let r = f
+            .store
+            .native_foreground_reserve(100, f.entry, &f.dialogue)
+            .unwrap()
+            .unwrap();
+        let output: Value = serde_json::from_str(&r.output).unwrap();
+        assert_eq!(output["checkpoint_request"]["generation"], f.generation);
+        assert_eq!(output["checkpoint_basis"]["through"], 1);
+        journaled(&f, &r);
+        f.call(output["after_incorporation"]["arguments"].clone())
+            .unwrap();
+        assert!(
+            f.store
+                .native_foreground_reserve(100, f.entry, &f.dialogue)
+                .unwrap()
+                .is_none()
+        );
+        let full = f.read(true);
+        assert_eq!(
+            full["range"]["content"]["events"][0]["text"],
+            "Exact language before pressure"
+        );
+        let ack = f.ack(&full).unwrap();
+        f.checkpoint(&ack, 1);
+        let basis = f
+            .call(json!({"action":"rollover_read","dialogue":f.dialogue,"generation":f.generation}))
+            .unwrap();
+        let next = Uuid::now_v7().to_string();
+        let new = f
+            .call(
+                json!({"action":"rollover_commit","dialogue":f.dialogue,"generation":f.generation,
+            "next_generation":next,"revision":basis["rollover_basis"]["revision"]}),
+            )
+            .unwrap();
+        assert!(new["checkpoint_request"].is_null());
+    }
+
+    #[test]
+    fn native_context_coalesces_and_never_contributes_chat_publication() {
+        let f = Fixture::new();
+        f.append(
+            &Uuid::now_v7().to_string(),
+            "Assistant context, not a work result.",
+        )
+        .unwrap();
+        let r = f
+            .store
+            .native_foreground_reserve(100, f.entry, &f.dialogue)
+            .unwrap()
+            .unwrap();
+        let output: Value = serde_json::from_str(&r.output).unwrap();
+        assert_eq!(r.name, "foreground_context");
+        assert_eq!(output["evidence"]["complete"], true);
+        journaled(&f, &r);
+        f.append(
+            &Uuid::now_v7().to_string(),
+            "A later semantic turn while Sol incorporates.",
+        )
+        .unwrap();
+        assert!(
+            f.store
+                .native_foreground_reserve(100, f.entry, &f.dialogue)
+                .unwrap()
+                .is_none()
+        );
+        f.call(output["after_incorporation"]["arguments"].clone())
+            .unwrap();
+        let next = f
+            .store
+            .native_foreground_reserve(100, f.entry, &f.dialogue)
+            .unwrap()
+            .unwrap();
+        let next: Value = serde_json::from_str(&next.output).unwrap();
+        assert_eq!(next["evidence"]["from"], 2);
+        assert_eq!(next["evidence"]["through"], 2);
+        // The coalesced transport released its duplicate text, not the exact
+        // post-checkpoint projection needed by an explicit full-context reader.
+        let conn = f.store.conn.lock().unwrap();
+        let p = load(&conn, &f.dialogue, 100, f.entry).unwrap();
+        assert_eq!(p.events.len(), 2);
+        assert!(p.native_returns[0].envelope.get("content").is_none());
+    }
+
+    #[test]
+    fn a_range_that_was_not_handed_over_is_handed_once_after_a_restart() {
+        let mut f = Fixture::new();
+        f.append(
+            &Uuid::now_v7().to_string(),
+            "Retained before native boundary.",
+        )
+        .unwrap();
+        let r = f
+            .store
+            .native_foreground_reserve(100, f.entry, &f.dialogue)
+            .unwrap()
+            .unwrap();
+        drop(f.store);
+        f.store = Store::open(f.file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        {
+            let conn = f.store.conn.lock().unwrap();
+            let mut p = load(&conn, &f.dialogue, 100, f.entry).unwrap();
+            assert_eq!(p.native_returns[0].id, r.id);
+            assert_eq!(p.native_returns[0].phase, "retained_unsent");
+            p.native_returns[0].retry_after = Some(0);
+            save(&conn, &p).unwrap();
+        }
+        let retry = f
+            .store
+            .native_returns_recover_unsent(100, f.entry, false, false)
+            .unwrap();
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].id, r.id);
+        assert_eq!(retry[0].attempts, 2);
+        journaled(&f, &retry[0]);
+        drop(f.store);
+        f.store = Store::open(f.file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        assert!(
+            f.store
+                .native_returns_recover_unsent(100, f.entry, false, false)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            f.store
+                .native_foreground_reserve(100, f.entry, &f.dialogue)
+                .unwrap()
+                .is_none()
+        );
+        let conn = f.store.conn.lock().unwrap();
+        let p = load(&conn, &f.dialogue, 100, f.entry).unwrap();
+        assert_eq!(p.native_returns.len(), 1);
     }
 }

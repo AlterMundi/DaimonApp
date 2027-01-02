@@ -79,30 +79,6 @@ impl Store {
         rows.sort();
         Ok(rows)
     }
-
-    /// Telegram accepted the answer of the Codex turn `local`: its completed
-    /// originals may now show done.
-    pub(crate) fn record_turn_answer_sent(&self, local: i64) -> Result<()> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        conn.execute(
-            "INSERT OR IGNORE INTO telegram_turn_answers(local_turn,observed_at)
-             VALUES(?1,strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
-            [local],
-        )?;
-        Ok(())
-    }
-
-    /// Remember the Telegram update of a Claude-served general's original,
-    /// before it is captured, so its native acceptance can react to it.
-    pub(crate) fn general_telegram_origin(&self, input: &str, update: i64) -> Result<()> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        conn.execute(
-            "INSERT OR IGNORE INTO general_telegram_originals(input_id,update_id,created_at)
-             VALUES(?1,?2,strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
-            params![input, update],
-        )?;
-        Ok(())
-    }
 }
 
 const ACCEPTANCE_REACTIONS_SCHEMA: &str = "

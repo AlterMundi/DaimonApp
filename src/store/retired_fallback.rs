@@ -1,7 +1,7 @@
 //! Close-out of the retired automatic provider fallback.
 //!
-//! Gateway no longer moves a topic to another provider
-//! (docs/provider-quota.md). A fallback that was still active when this
+//! Gateway no longer moves a topic to another provider.
+//! A fallback that was still active when this
 //! release started is ended here exactly as the old return at the reset
 //! ended it: at a turn boundary, the previous Codex binding is restored, the
 //! native harness receives a seed of the exchanges made on the stand-in, and
@@ -232,48 +232,6 @@ impl Store {
         tx.commit()?;
         Ok(closed)
     }
-
-    /// The return seed of a retired fallback that the next Codex turn of this
-    /// session carries, until a Codex turn that carried it completes.
-    pub(crate) fn provider_fallback_codex_seed(
-        &self,
-        session: i64,
-        local: i64,
-    ) -> Result<Option<Value>> {
-        let mut conn = self.conn.lock().expect("store mutex poisoned");
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let row: Option<(String, String, Option<i64>)> = tx
-            .query_row(
-                "SELECT id,codex_seed,codex_seed_turn FROM provider_fallbacks
-                 WHERE session_id=?1 AND codex_seed IS NOT NULL
-                   AND state='returned' AND native='codex'
-                 ORDER BY started_at DESC LIMIT 1",
-                [session],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
-        let Some((id, seed, carried)) = row else {
-            return Ok(None);
-        };
-        if let Some(turn) = carried {
-            let completed: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM turns WHERE id=?1 AND status='completed')",
-                [turn],
-                |r| r.get(0),
-            )?;
-            if completed {
-                return Ok(None);
-            }
-        }
-        tx.execute(
-            "UPDATE provider_fallbacks SET codex_seed_turn=?2 WHERE id=?1",
-            params![id, local],
-        )?;
-        tx.commit()?;
-        Ok(Some(
-            json!({"fallback":id,"returning":true,"nativeHarness":"codex","seed":seed}),
-        ))
-    }
 }
 
 #[cfg(test)]
@@ -307,63 +265,6 @@ mod tests {
              VALUES(?1,?2,100,?3,100,?4,?5,'fixture',0,1,'active','prior-codex',0,'2026-01-01T00:00:00Z')",
             params![id, session, thread, native, fallback],
         )?;
-        Ok(())
-    }
-
-    /// A fallback still active when the mechanism was retired returns to its
-    /// native harness exactly once, at a boundary, with its binding restored
-    /// and a seed staged for the native harness.
-    #[test]
-    fn active_fallbacks_from_before_the_retirement_are_closed_out_once() -> Result<()> {
-        let (_file, store, claude, codex) = fixture()?;
-        // A Claude topic Codex was answering on a fresh Codex thread.
-        active(&store, "claude-to-codex", claude, 7, "claude", "codex")?;
-        store.conn.lock().unwrap().execute(
-            "UPDATE sessions SET codex_thread_id='fallback-codex',force_fresh_thread=1 WHERE id=?1",
-            [claude],
-        )?;
-        // A Codex topic Claude was answering; it is busy for now.
-        active(&store, "codex-to-claude", codex, 8, "codex", "claude")?;
-        store
-            .conn
-            .lock()
-            .unwrap()
-            .execute("UPDATE sessions SET busy=1 WHERE id=?1", [codex])?;
-        assert_eq!(store.close_out_provider_fallbacks()?, ["claude-to-codex"]);
-        let conn = store.conn.lock().unwrap();
-        let (thread, fresh): (Option<String>, i64) = conn.query_row(
-            "SELECT codex_thread_id,force_fresh_thread FROM sessions WHERE id=?1",
-            [claude],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        assert_eq!((thread.as_deref(), fresh), (Some("prior-codex"), 0));
-        let staged: i64 = conn.query_row(
-            "SELECT count(*) FROM claude_continuity_seeds WHERE session_id=?1 AND state='pending'
-               AND text LIKE 'Provider fallback ended.%'",
-            [claude],
-            |r| r.get(0),
-        )?;
-        assert_eq!(staged, 1);
-        conn.execute("UPDATE sessions SET busy=0 WHERE id=?1", [codex])?;
-        drop(conn);
-        assert_eq!(store.close_out_provider_fallbacks()?, ["codex-to-claude"]);
-        assert!(
-            store.close_out_provider_fallbacks()?.is_empty(),
-            "closed once"
-        );
-        let seed = store.provider_fallback_codex_seed(codex, 1)?.unwrap();
-        assert!(
-            seed["seed"]
-                .as_str()
-                .unwrap()
-                .starts_with("Provider fallback ended.")
-        );
-        let active: i64 = store.conn.lock().unwrap().query_row(
-            "SELECT count(*) FROM provider_fallbacks WHERE state='active'",
-            [],
-            |r| r.get(0),
-        )?;
-        assert_eq!(active, 0);
         Ok(())
     }
 

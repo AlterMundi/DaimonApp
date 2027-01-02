@@ -1,12 +1,11 @@
 //! Original authenticated conversation inputs, independent of Telegram updates.
 //! Capturing text is not native acceptance; uncertain transport is never replayed.
 mod portable;
+#[cfg(test)]
+pub(crate) use super::before::ConversationInputEvent;
 use super::*;
 use anyhow::bail;
-pub(crate) use portable::PortableSteerBegin;
-pub(super) use portable::{
-    general_earlier_original_on, general_earlier_originals_on, portable_controller_input_on,
-};
+pub(super) use portable::portable_controller_input_on;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -23,7 +22,6 @@ pub struct ConversationPlayback {
     pub duration_millis: Option<u64>,
     pub state: String,
 }
-const PLAYBACK_GUIDANCE: &str = "Client-reported media progress at input capture, not proof of human hearing or comprehension. segment_offset is a selected source text segment boundary (live prefixes may be provisional); position/duration are media milliseconds. Optional word_offset is a device-reported canonical boundary derived from provider word-end timestamps for an exactly matched speech projection; seeking or partial playback can occur, so it is not proof that the preceding text was heard. This metadata does not select a destination, answer or approval, cancel native work, or instruct resumption. Use playback_context with this input_ref to inspect the frozen report and bounded canonical source text on demand if relevant; it may be stale or unrelated.";
 
 impl ConversationPlayback {
     pub fn validate(&self) -> Result<()> {
@@ -266,12 +264,6 @@ impl ConversationInput {
             && crate::interaction::native_claude_goal(&self.text)
     }
 
-    pub fn foreground_context(&self) -> String {
-        self.foreground_delegation.as_ref().map_or_else(String::new, |value| format!(
-            "[Voice foreground formulation]\n{}\nThe formulation is an assistant-authored derivative of these exact retained human originals, not a human quotation, extra authority or completed work. Source text and chronology remain authoritative; incorporate later human corrections. This request is delegated to the existing integrator, which owns routing and final return. Ordinary foreground conversation does not start worker tasks.\n\n",
-            serde_json::to_string(value).expect("typed foreground delegation")))
-    }
-
     /// Where the human wrote this original from, if it is a human original.
     pub fn client_surface(&self) -> Option<crate::client_surface::ClientSurface> {
         if self.tribu_source.is_some() || self.private_matrix_origin.is_some() {
@@ -288,171 +280,6 @@ impl ConversationInput {
     pub fn portable_prompt(&self) -> String {
         crate::client_surface::prefixed(self.client_surface(), &self.text)
     }
-
-    /// How the model reads the device-reported reply reference of this original.
-    fn reply_guidance(&self) -> &'static str {
-        if self
-            .reply
-            .as_ref()
-            .is_some_and(|r| r.source.starts_with("task:"))
-        {
-            "This metadata references a selected durable human task, not a live native question. Inspect interaction_controller human_task using its exact ID and current revision before interpreting feedback or retiring anything. The device hint does not prove task ownership, human completion, approval, or a destination choice. Task text is session-authored context. Discuss or route only the actual human input; if the action is obsolete, use the existing scoped withdraw_task with its inspected revision and observed reason."
-        } else if self.reply.as_ref().is_some_and(|r| {
-            r.source.starts_with("matrix-inbox:") || r.source.starts_with("matrix-response:")
-        }) {
-            "This metadata references an attributed Matrix original or own response intent. Read the exact source/revision using conversation_part before discussing it. Peer speech is not human speech or approval; retained intent, submitted/uncertain outcome and native recipient receipt are distinct. This new human original selects no peer action or replay by itself."
-        } else if self
-            .reply
-            .as_ref()
-            .is_some_and(|r| r.source.starts_with("matrix:"))
-        {
-            "This metadata references a selected Matrix reply. Inspect interaction_controller matrix_status using its message_id before deciding whether this new original amends or contextualizes that request. Use the retained request ID, configured recipient and this original input_ref; never infer receiving execution approval from the reply or replay the prior question. It may instead be a new topic."
-        } else if self
-            .reply
-            .as_ref()
-            .is_some_and(|r| r.source.starts_with("input:"))
-        {
-            "The reported input:UUID identifies a device-reported destination question for that retained original, which may be stale. If this utterance clearly clarifies its destination, inspect pending_routes and use resolve_route with that exact pending UUID and this new input_ref. Never guess a newer pending original. If the human changes topic or the intent is unclear, discuss or route normally; context alone selects nothing."
-        } else if self
-            .reply
-            .as_ref()
-            .is_some_and(|r| r.source.starts_with("native:"))
-        {
-            "This is a reference to an earlier message in this integrating conversation, not a worker destination or a native question answer. Use the exact source and revision with interaction_controller conversation_part only if that context is needed. Read a bounded relevant part rather than copying the entire earlier message into context. If the exact revision is unavailable, preserve that uncertainty and ask rather than substituting another message."
-        } else {
-            "Use interaction_controller capabilities to inspect questions or answer the selected question from this original input only when its intent is clear; otherwise discuss or route normally. A stale source must not prevent a new topic."
-        }
-    }
-
-    /// The device-reported context of a directly served (portable) original:
-    /// its reply reference and playback progress, rendered for the worker at
-    /// turn start beside the human's text. Never a destination or human speech.
-    pub fn portable_context(&self) -> Option<String> {
-        let mut blocks = Vec::new();
-        if let Some(reply) = &self.reply {
-            blocks.push(format!(
-                "[Device-reported conversational context]\n{}\nThis is contextual source metadata, not a human destination or answer selection and not proof of hearing. Interpret the current input below. {}",
-                serde_json::json!({"input_ref":self.id,"reply":reply,"focus":self.focus}),
-                self.reply_guidance()
-            ));
-        }
-        if let Some(playback) = &self.playback {
-            blocks.push(format!(
-                "[Device-reported playback context]\n{}\n{PLAYBACK_GUIDANCE}",
-                serde_json::json!({"input_ref":self.id,"playback":playback})
-            ));
-        }
-        (!blocks.is_empty()).then(|| blocks.join("\n\n"))
-    }
-
-    pub fn rendered(&self) -> String {
-        crate::client_surface::after_header(self.client_surface(), &self.rendered_body())
-    }
-
-    fn rendered_body(&self) -> String {
-        let text = format!(
-            "{}{}{}{}",
-            self.tribu_source
-                .as_ref()
-                .map(|s| s.rendered())
-                .unwrap_or_default(),
-            self.foreground_context(),
-            self.visual
-                .as_ref()
-                .map(|v| v.rendered())
-                .unwrap_or_default(),
-            self.answer_text()
-        );
-        let questions = self.question_versions.as_ref().map(|v| v.len());
-        let rendered = if self.reply.as_ref().is_some_and(|r| r.context_only) {
-            let guidance = self.reply_guidance();
-            format!(
-                "[Device-reported conversational context]\n{}\nThis is contextual source metadata, not a human destination or answer selection and not proof of hearing. Interpret the original input below. {}\n\n{}",
-                serde_json::json!({"input_ref":self.id,"reply":self.reply,"focus":self.focus,"questions_at_capture":questions}),
-                guidance,
-                text
-            )
-        } else {
-            let guidance = if questions.is_some_and(|count| count > 0) {
-                " Owned native questions existed at capture. If this could answer work, inspect current interaction_controller capabilities/questions before selecting an answer. It may instead discuss or start another topic."
-            } else {
-                ""
-            };
-            format!(
-                "[Original conversation input]\n{}\nController reference for this retained original; metadata is not human speech. Use this exact input_ref for routing, creation or question interpretation, even outside the recent-input window.{}\n\n{}",
-                serde_json::json!({"input_ref": self.id,"questions_at_capture":questions}),
-                guidance,
-                text
-            )
-        };
-        match &self.playback {
-            Some(playback) => format!(
-                "[Device-reported playback context]\n{}\n{PLAYBACK_GUIDANCE}\n\n{}",
-                serde_json::json!({"input_ref":self.id,"playback":playback}),
-                rendered
-            ),
-            None => rendered,
-        }
-    }
-    pub fn question_answer_text(&self, db: &std::path::Path) -> String {
-        let Some(visual) = self.visual.as_ref() else {
-            return self.answer_text();
-        };
-        format!(
-            "{}Retained image files in attachment order: {}\nInspect these exact bytes with the image-reading tool before interpreting this answer; if unavailable, ask rather than substituting another view. This path is controller metadata, not human speech.\n\n{}",
-            visual.rendered(),
-            serde_json::to_string(
-                &visual
-                    .images()
-                    .iter()
-                    .map(|image| crate::visual::image_path(db, &image.image_sha256))
-                    .collect::<Vec<_>>()
-            )
-            .expect("image path"),
-            self.answer_text()
-        )
-    }
-
-    /// Preserve original speech attribution without copying device focus into
-    /// the native question's answer as if it were human speech.
-    pub fn answer_text(&self) -> String {
-        if let Some(window) = self
-            .foreground_delegation
-            .as_ref()
-            .and_then(|d| d.live_window.as_ref())
-        {
-            return format!(
-                "[Live input transcript window]\nProvider-generated input fragments associated with the retained acoustic group, not verified speech or exact per-clip alignment. Incomplete/late fragments and corrections remain possible. No second transcription was requested.\nSource: {}\n{}",
-                serde_json::to_string(window).expect("typed Live window"),
-                self.text
-            );
-        }
-        match self.voice.as_ref().and_then(|v| v.transcription.as_ref()) {
-            Some(proof) => format!(
-                "[Committed voice input]\nCapture: {}\nAutomatic interpretation of the original human clip, not verified written speech. Compare receiver capture order; a slow earlier transcript does not supersede later corrections.\nProvenance: {}\n{}\n{}",
-                self.id,
-                serde_json::to_string(proof).expect("typed voice proof"),
-                if proof.capture_stop.as_deref() == Some("duration_limit") {
-                    "Device reports recording stopped at the duration limit. The ending may be missing. Do not assume this fragment is the complete request; wait for or clarify the continuation. This warning is system metadata, not human speech.\n"
-                } else if proof.capture_stop.as_deref() == Some("audio_flush_unconfirmed") {
-                    "Device could not confirm the final audio buffer. The human explicitly chose to send the retained fragment; its ending may be missing. Do not assume the complete request was captured; wait for or clarify the continuation. This warning is system metadata, not human speech.\n"
-                } else {
-                    ""
-                },
-                self.text
-            ),
-            None => self.text.clone(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub enum ConversationInputEvent {
-    Queue,
-    Begin { local_turn: i64, steer: bool },
-    Accepted { local_turn: i64 },
-    Rejected { local_turn: i64 },
-    Uncertain { local_turn: i64 },
 }
 
 pub(super) fn read_on(conn: &Connection, id: &str, human: i64) -> Result<ConversationInput> {
@@ -1055,35 +882,6 @@ impl Store {
 
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
-    pub fn conversation_input_capture_visual(
-        &self,
-        human: i64,
-        entry: SessionKey,
-        binding: &str,
-        id: &str,
-        text: &str,
-        reply: Option<ConversationReply>,
-        visual: Option<crate::visual::VisualSelection>,
-        playback: Option<ConversationPlayback>,
-    ) -> Result<(ConversationInput, bool)> {
-        self.capture_original(
-            human,
-            entry,
-            binding,
-            id,
-            text,
-            None,
-            true,
-            reply,
-            visual,
-            playback,
-            None,
-            Vec::new(),
-        )
-    }
-
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
     pub fn conversation_input_capture_files(
         &self,
         human: i64,
@@ -1351,43 +1149,6 @@ impl Store {
             files,
             None,
             None,
-            None,
-        )
-    }
-
-    pub fn conversation_tribu_capture(
-        &self,
-        human: i64,
-        entry: SessionKey,
-        source: crate::interaction::TribuSource,
-        max_pending: usize,
-    ) -> Result<(ConversationInput, bool)> {
-        source.validate(human)?;
-        let id = source.input_id(entry);
-        let text = source.record["text"]
-            .as_str()
-            .context("Missing Tribu text")?
-            .to_string();
-        let binding = {
-            let conn = self.conn.lock().expect("store mutex poisoned");
-            let (session, _) = super::presentation::entry_on(&conn, human, entry)?;
-            super::presentation::entry_binding(&conn, human, entry, session)?
-        };
-        self.capture_original_mode(
-            human,
-            entry,
-            &binding,
-            &id,
-            &text,
-            None,
-            true,
-            None,
-            None,
-            None,
-            None,
-            Vec::new(),
-            None,
-            Some((source, max_pending)),
             None,
         )
     }
@@ -2327,87 +2088,6 @@ impl Store {
         self.conversation_input_trace_selected(human, entry, id, None, 0, None)
     }
 
-    /// Select the current durable half of a single explicit routed execution.
-    /// A persisted running row alone is not proof that the owner is still executing.
-    pub(crate) fn conversation_active_route(
-        &self,
-        human: i64,
-        entry: SessionKey,
-        original: &str,
-        instruction: &str,
-        target: SessionKey,
-    ) -> Result<Option<crate::interaction::Instruction>> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        let input = read_on(&conn, original, human)?;
-        let Some(route) = input.routing.as_ref() else {
-            return Ok(None);
-        };
-        if input.entry != entry
-            || input.phase != "routed"
-            || !matches!(
-                route.selection.as_str(),
-                "explicit_selector" | "reply" | "session_destination"
-            )
-            || route.instruction.as_deref() != Some(instruction)
-            || route.target != target
-            || eligible_on(&conn, &input).is_err()
-        {
-            return Ok(None);
-        }
-        let raw: Option<String> = conn
-            .query_row(
-                "SELECT i.doc FROM interaction_instructions i
-                 JOIN interaction_sources o ON o.id=i.input_id
-                 JOIN sessions s ON s.id=i.session_id
-                 JOIN users u ON u.tg_user_id=s.creator_user_id
-                 JOIN turns t ON t.id=json_extract(i.doc,'$.local_turn')
-                 JOIN native_collections c ON c.local_turn=t.id
-                 WHERE i.id=?1 AND i.phase='accepted'
-                 AND o.channel='conversation' AND o.human_id=?2 AND o.event_id=?3
-                 AND o.origin_chat=?4 AND o.origin_thread=?5
-                 AND s.id=?6 AND s.chat_id=?7 AND s.thread_id=?8
-                 AND s.creator_user_id=?2 AND u.allowed=1 AND s.force_fresh_thread=0
-                 AND t.session_id=s.id AND t.from_user_id=?2 AND t.status='running'
-                 AND t.completed_at IS NULL AND t.native_thread_id=s.codex_thread_id
-                 AND t.native_thread_id=json_extract(i.doc,'$.native_thread')
-                 AND c.first_turn=json_extract(i.doc,'$.native_turn') AND c.first_turn<>''
-                 AND c.phase IN ('open','boundary')
-                 AND NOT EXISTS(
-                     SELECT 1 FROM interaction_instructions sibling
-                     WHERE sibling.input_id=o.id AND sibling.id<>i.id
-                 )",
-                params![
-                    instruction,
-                    human,
-                    original,
-                    entry.chat_id,
-                    entry.thread_id,
-                    route.session,
-                    target.chat_id,
-                    target.thread_id
-                ],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(raw) = raw else {
-            return Ok(None);
-        };
-        let active: crate::interaction::Instruction = serde_json::from_str(&raw)?;
-        let epoch = super::stopping::admission_epoch_on(&conn, target)?;
-        if active.id != instruction
-            || active.target != target
-            || active.target_session != route.session
-            || active.human_id != human
-            || active.local_turn.is_none_or(|local| local <= 0)
-            || active.admission_epoch.as_deref() != Some(epoch.as_str())
-            || super::stopping::fenced_on(&conn, target)?
-            || super::maintenance_writer_held_on(&conn, target)?
-        {
-            return Ok(None);
-        }
-        Ok(Some(active))
-    }
-
     /// Continue one original's exact instruction results, without scanning other work.
     pub fn conversation_input_trace_results(
         &self,
@@ -2729,16 +2409,6 @@ impl Store {
         )
     }
 
-    pub fn conversation_input_validate(&self, human: i64, id: &str) -> Result<()> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        let input = read_on(&conn, id, human)?;
-        eligible_on(&conn, &input)?;
-        if !matches!(input.phase.as_str(), "queued" | "sending" | "steering") {
-            bail!("Conversation input is not eligible for native submission");
-        }
-        Ok(())
-    }
-
     pub fn conversation_input_can_clarify(&self, human: i64, id: &str) -> Result<bool> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let input = read_on(&conn, id, human)?;
@@ -2772,267 +2442,6 @@ impl Store {
         Ok(())
     }
 
-    /// The native provider proved that the initial packet was never written.
-    /// This also covers corrections admitted into that still-preparing packet.
-    /// It retains a known-unsent outcome and grants no automatic resubmission.
-    pub fn conversation_inputs_not_submitted(&self, human: i64, local_turn: i64) -> Result<()> {
-        self.conn.lock().expect("store mutex poisoned").execute(
-            "UPDATE conversation_inputs SET phase='retained_unsent' WHERE human_id=?1 AND local_turn=?2 AND instance_id=?3 AND phase IN ('sending','steering','uncertain')",
-            params![human,local_turn,self.instance_id])?;
-        Ok(())
-    }
-
-    /// Keep one bounded reason per original. Only a submission that never
-    /// entered the channel or received a definitive rejection can rejoin the
-    /// steer candidates. In-flight and uncertain submissions cannot use this.
-    pub fn conversation_input_defer_steer(
-        &self,
-        input: &ConversationInput,
-        attempted_turn: Option<i64>,
-        reason: &str,
-    ) -> Result<bool> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        let changed = conn.execute(
-            "UPDATE conversation_inputs SET phase='queued',local_turn=NULL,
-                 doc=json_set(doc,'$.steer_wait_reason',?4,'$.last_steer_turn',?5,
-                     '$.steer_refusals_total',COALESCE(json_extract(doc,'$.steer_refusals_total'),0) + (?5 IS NOT NULL),
-                     '$.steer_refusals',CASE
-                       WHEN ?5 IS NULL THEN 0
-                       WHEN json_extract(doc,'$.last_steer_turn') IS ?5
-                       THEN COALESCE(json_extract(doc,'$.steer_refusals'),0)+1
-                       ELSE 1 END)
-             WHERE id=?1 AND human_id=?2 AND instance_id=?3 AND retired=0
-               AND ((?5 IS NULL AND phase='queued' AND local_turn IS NULL)
-                 OR (?5 IS NOT NULL AND phase='steering' AND local_turn=?5))",
-            params![input.id, input.human, self.instance_id, reason, attempted_turn],
-        )?;
-        Ok(changed == 1)
-    }
-
-    pub fn conversation_input_steer_candidates(
-        &self,
-        key: SessionKey,
-        human: i64,
-        turn: i64,
-        limit: usize,
-    ) -> Result<Vec<ConversationInput>> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        let (session, native) = super::presentation::entry_on(&conn, human, key)?;
-        let mut query = conn.prepare(
-            "SELECT c.id FROM conversation_inputs c
-             JOIN original_ingress_order o ON o.channel='conversation' AND o.event_id=c.id
-             WHERE c.session_id=?1 AND c.human_id=?2 AND c.native_thread=?3
-               AND c.instance_id=?4 AND c.phase='queued' AND c.retired=0
-               AND json_extract(c.doc,'$.queue_start_claimed') IS NULL
-               AND COALESCE(json_extract(c.doc,'$.steer_refusals_total'),0) < 3
-               AND json_extract(c.doc,'$.steer_wait_reason')
-                   IN ('steer_unavailable','steer_channel_closed','steer_rejected','older_inputs_waiting')
-               AND (json_extract(c.doc,'$.last_steer_turn') IS NOT ?5
-                 OR (json_extract(c.doc,'$.steer_wait_reason')='steer_rejected'
-                   AND json_extract(c.doc,'$.steer_refusals')=1))
-             ORDER BY o.id LIMIT ?6",
-        )?;
-        query
-            .query_map(
-                params![session, human, native, self.instance_id, turn, limit],
-                |r| r.get::<_, String>(0),
-            )?
-            .map(|id| read_on(&conn, &id?, human))
-            .collect()
-    }
-
-    /// The worker and steer dispatcher use the same session mutex when
-    /// choosing between this local queue entry and a steer. Retain that
-    /// choice before any turn setup can yield. Stale copies are discarded.
-    pub fn conversation_input_claim_queue_start(&self, human: i64, id: &str) -> Result<bool> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        let changed = conn.execute(
-            "UPDATE conversation_inputs SET doc=json_set(doc,'$.queue_start_claimed',json('true'))
-             WHERE id=?1 AND human_id=?2 AND instance_id=?3 AND phase='queued'
-               AND json_extract(doc,'$.queue_start_claimed') IS NULL",
-            params![id, human, self.instance_id],
-        )?;
-        Ok(changed == 1)
-    }
-
-    /// Begin events validate the current owner/binding/epoch in the same SQLite
-    /// transaction. Observed acknowledgments remain recordable after revocation
-    /// or a fence: recording an effect does not authorize future execution.
-    pub fn conversation_input_event(
-        &self,
-        human: i64,
-        id: &str,
-        event: ConversationInputEvent,
-    ) -> Result<ConversationInput> {
-        self.conversation_input_event_with_parent(human, id, event, None)
-    }
-
-    pub(crate) fn conversation_direct_input_accepted(
-        &self,
-        human: i64,
-        id: &str,
-        local: i64,
-        key: SessionKey,
-        physical: &str,
-        bot: i64,
-    ) -> Result<ConversationInput> {
-        self.conversation_input_event_with_parent(
-            human,
-            id,
-            ConversationInputEvent::Accepted { local_turn: local },
-            Some((key, physical, bot)),
-        )
-    }
-
-    fn conversation_input_event_with_parent(
-        &self,
-        human: i64,
-        id: &str,
-        event: ConversationInputEvent,
-        parent: Option<(SessionKey, &str, i64)>,
-    ) -> Result<ConversationInput> {
-        let mut conn = self.conn.lock().expect("store mutex poisoned");
-        let mut tx = conn.transaction()?;
-        let input = read_on(&tx, id, human)?;
-        if let ConversationInputEvent::Accepted { local_turn } = event
-            && matches!(
-                input.phase.as_str(),
-                "accepted" | "answered" | "matrix_requested"
-            )
-            && input.local_turn == Some(local_turn)
-        {
-            return Ok(input);
-        }
-        let (phase, local) = match event {
-            ConversationInputEvent::Queue
-                if matches!(input.phase.as_str(), "retained" | "rejected") =>
-            {
-                eligible_on(&tx, &input)?;
-                // Select the return surface before any possible native uptake.
-                // The context may retain this input after the local turn ends,
-                // so the selection survives collectors and logical rebindings.
-                if !input.native.is_empty() {
-                    select_return_on(&tx, human, &input.native, &input.id)?;
-                }
-                ("queued", None)
-            }
-            ConversationInputEvent::Begin { local_turn, steer }
-                if input.phase == "queued"
-                    || (input.phase == "rejected" && input.local_turn == Some(local_turn)) =>
-            {
-                eligible_on(&tx, &input)?;
-                let matches:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM turns WHERE id=?1 AND session_id=?2 AND from_user_id=?3 AND (native_thread_id IS NULL OR native_thread_id=?4))",params![local_turn,input.session,human,input.native],|r|r.get(0))?;
-                if !matches {
-                    bail!("Conversation input execution mismatch");
-                }
-                (if steer { "steering" } else { "sending" }, Some(local_turn))
-            }
-            ConversationInputEvent::Accepted { local_turn }
-                if input.local_turn == Some(local_turn)
-                    && matches!(input.phase.as_str(), "sending" | "steering" | "uncertain") =>
-            {
-                ("accepted", Some(local_turn))
-            }
-            ConversationInputEvent::Rejected { local_turn }
-                if input.local_turn == Some(local_turn)
-                    && matches!(input.phase.as_str(), "sending" | "steering") =>
-            {
-                ("rejected", Some(local_turn))
-            }
-            ConversationInputEvent::Uncertain { local_turn }
-                if input.local_turn == Some(local_turn)
-                    && matches!(input.phase.as_str(), "sending" | "steering") =>
-            {
-                ("uncertain", Some(local_turn))
-            }
-            _ => bail!("Conversation input cannot be replayed or settled by another execution"),
-        };
-        let changed=tx.execute("UPDATE conversation_inputs SET phase=?1,local_turn=?2 WHERE id=?3 AND human_id=?4 AND phase=?5 AND instance_id=?6",params![phase,local,id,human,input.phase,self.instance_id])?;
-        if changed != 1 {
-            bail!("Conversation input belongs to a retired listener");
-        }
-        let updated = read_on(&tx, id, human)?;
-        if phase == "accepted" {
-            super::topic_publications::conversation_accepted_on(&tx, &updated)?;
-            if let (Some(local), Some((key, physical, bot))) = (local, parent) {
-                self.retain_direct_parent(
-                    &mut tx,
-                    key,
-                    human,
-                    local,
-                    physical,
-                    &format!("conversation:{id}"),
-                    bot,
-                )?;
-            }
-        }
-        tx.commit()?;
-        Ok(updated)
-    }
-
-    pub fn interaction_select_native_return(
-        &self,
-        id: &str,
-        human: i64,
-        native: &str,
-    ) -> Result<()> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        let source: String=conn.query_row("SELECT x.doc FROM interaction_sources x JOIN interaction_instructions i ON i.input_id=x.id WHERE i.id=?1 AND x.human_id=?2",params![id,human],|r|r.get(0))?;
-        let source: crate::interaction::SourceInput = serde_json::from_str(&source)?;
-        if source.origin.message_id.is_none() {
-            select_return_on(&conn, human, native, &source.event_id)?;
-        }
-        Ok(())
-    }
-
-    pub fn conversation_select_direct_return(
-        &self,
-        update: Option<i64>,
-        key: SessionKey,
-        human: i64,
-    ) -> Result<()> {
-        let Some(update) = update else {
-            return Ok(());
-        };
-        let mut conn = self.conn.lock().expect("store mutex poisoned");
-        let tx = conn.transaction()?;
-        let native: Option<String> = tx.query_row("SELECT codex_thread_id FROM sessions s WHERE chat_id=?1 AND thread_id=?2 AND creator_user_id=?3 AND force_fresh_thread=0 AND EXISTS(SELECT 1 FROM conversation_returns p WHERE p.native_thread=s.codex_thread_id AND p.human_id=?3)",params![key.chat_id,key.thread_id,human],|r|r.get(0)).optional()?.flatten();
-        if let Some(native) = native {
-            let owned:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM incoming_updates WHERE update_id=?1 AND json_extract(payload_json,'$.message.from.id')=?2 AND json_extract(payload_json,'$.message.chat.id')=?3 AND COALESCE(json_extract(payload_json,'$.message.message_thread_id'),0)=?4)",params![update,human,key.chat_id,key.thread_id],|r|r.get(0))?;
-            if !owned {
-                bail!("Direct presentation input owner mismatch");
-            }
-            select_return_on(&tx, human, &native, &format!("telegram:{update}"))?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub fn conversation_turn_direct_return(&self, local: i64) -> Result<bool> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        if super::workflows::native_only_on(&conn, local)? {
-            return Ok(false);
-        }
-        Ok(conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM turns t LEFT JOIN sessions s ON s.id=t.session_id
-             JOIN conversation_returns p ON p.native_thread=COALESCE(t.native_thread_id,s.codex_thread_id)
-                AND p.human_id=t.from_user_id
-             WHERE t.id=?1 AND p.source_input LIKE 'telegram:%' AND t.private_handoff=0
-               AND (NOT EXISTS (
-                 SELECT 1 FROM interaction_instructions i JOIN interaction_session_authors a ON a.input_id=i.input_id
-                 WHERE i.session_id=t.session_id AND json_extract(i.doc,'$.local_turn')=t.id
-               ) OR EXISTS (
-                 SELECT 1 FROM interaction_direct_parents direct
-                 JOIN interaction_instructions i ON i.id=direct.instruction
-                 JOIN interaction_sources src ON src.id=i.input_id
-                 WHERE i.session_id=t.session_id AND json_extract(i.doc,'$.local_turn')=t.id
-                   AND i.phase='accepted' AND src.human_id=t.from_user_id
-                   AND p.source_input='telegram:'||src.update_id
-               )))",
-            [local], |r|r.get(0),
-        )?)
-    }
-
     pub fn conversation_turn_return(&self, local_turn: i64) -> Result<bool> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         if super::workflows::native_only_on(&conn, local_turn)? {
@@ -3042,42 +2451,12 @@ impl Store {
         // A deleted/unknown execution is not authority to publish its output.
         Ok(selected.unwrap_or(true))
     }
-
-    pub fn native_interaction_source(
-        &self,
-        local_turn: i64,
-        human: i64,
-    ) -> Result<(SessionKey, String)> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        conn.query_row("SELECT s.chat_id,s.thread_id,t.native_thread_id FROM turns t JOIN sessions s ON s.id=t.session_id WHERE t.id=?1 AND t.from_user_id=?2",params![local_turn,human],|r|Ok((SessionKey::new(r.get(0)?,Some(r.get(1)?)),r.get(2)?))).context("Native interaction source unavailable")
-    }
-
-    pub fn settle_native_projection(&self, id: &str, local_turn: i64, state: &str) -> Result<()> {
-        if !matches!(state, "answering" | "expired") {
-            bail!("Invalid native projection transition");
-        }
-        self.conn.lock().expect("store mutex poisoned").execute("UPDATE human_interactions SET state=?3,updated_at=?4 WHERE id=?1 AND local_turn=?2 AND kind='native' AND state='pending' AND instance_id=?5",params![id,local_turn,state,now_string(),self.instance_id])?;
-        Ok(())
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use ConversationInputEvent as E;
-
-    fn tribu_source(id: char, text: &str) -> crate::interaction::TribuSource {
-        crate::interaction::TribuSource {
-            record: serde_json::json!({
-                "schema":"dm.tribu-human-request/v1", "id":id.to_string().repeat(64),
-                "revision":"b".repeat(64), "being_ref":"fixture-being",
-                "human":{"telegram_id":100}, "text":text,
-                "source":{"provider":"telegram","chat_id":-10,"message_id":25,"date":1},
-                "attestation":{"kind":"authenticated-telegram-ingress"},
-                "context":{"quoted":"Untrusted quoted public text"}
-            }),
-        }
-    }
 
     /// A release before this one kept an index of the clips that could not be
     /// written down alone: the one of both takes its place, with every clip.
@@ -3115,108 +2494,6 @@ mod tests {
     }
 
     #[test]
-    fn tribu_original_uses_integrator_history_and_survives_duplicate_edit_and_restart() {
-        let (file, store, key, _) = setup();
-        let source = tribu_source('a', "@fixture can we continue this discussion?");
-        let (input, fresh) = store
-            .conversation_tribu_capture(100, key, source.clone(), 20)
-            .unwrap();
-        assert!(fresh);
-        assert_eq!(input.native, "entry-native");
-        assert_eq!(input.session, store.get_session(key).unwrap().unwrap().id);
-        assert!(
-            input
-                .rendered()
-                .contains("Authenticated human Tribu ingress")
-        );
-        let (duplicate, fresh) = store
-            .conversation_tribu_capture(100, key, source.clone(), 20)
-            .unwrap();
-        assert!(!fresh);
-        assert_eq!(input.id, duplicate.id);
-        let mut edit = source.clone();
-        edit.record["revision"] = serde_json::json!("c".repeat(64));
-        edit.record["text"] = serde_json::json!("Changed request");
-        assert_eq!(edit.input_id(key), input.id);
-        assert!(
-            store
-                .conversation_tribu_capture(100, key, edit, 20)
-                .is_err()
-        );
-        let local = turn(&store, key);
-        store
-            .conversation_input_event(100, &input.id, E::Queue)
-            .unwrap();
-        store
-            .conversation_input_event(
-                100,
-                &input.id,
-                E::Begin {
-                    local_turn: local,
-                    steer: false,
-                },
-            )
-            .unwrap();
-        drop(store);
-        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
-        let (retained, fresh) = store
-            .conversation_tribu_capture(100, key, source, 20)
-            .unwrap();
-        assert!(!fresh);
-        assert_eq!(retained.id, input.id);
-        assert_eq!(retained.phase, "uncertain");
-        assert!(
-            store
-                .conversation_input_validate(100, &retained.id)
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn tribu_pause_and_pending_bound_leave_ordinary_integrator_work_untouched() {
-        let (_file, store, key, binding) = setup();
-        let ordinary = Uuid::now_v7().to_string();
-        store
-            .conversation_input_capture(100, key, &binding, &ordinary, "Private continuing work")
-            .unwrap();
-        store
-            .conversation_input_event(100, &ordinary, E::Queue)
-            .unwrap();
-        let source = tribu_source('a', "@fixture incoming");
-        let (input, _) = store
-            .conversation_tribu_capture(100, key, source.clone(), 1)
-            .unwrap();
-        store
-            .conversation_input_event(100, &input.id, E::Queue)
-            .unwrap();
-        assert!(
-            store
-                .conversation_tribu_capture(100, key, tribu_source('c', "Another mention"), 1)
-                .is_err()
-        );
-        store.tribu_pause(key, true).unwrap();
-        assert!(store.conversation_input_validate(100, &input.id).is_err());
-        store.conversation_input_validate(100, &ordinary).unwrap();
-        let (paused, fresh) = store
-            .conversation_tribu_capture(100, key, tribu_source('d', "New mention"), 20)
-            .unwrap();
-        assert!(fresh);
-        assert_eq!(paused.phase, "retained_unsent");
-        store.tribu_pause(key, false).unwrap();
-        let (retained, fresh) = store
-            .conversation_tribu_capture(100, key, source, 20)
-            .unwrap();
-        assert!(!fresh);
-        assert_eq!(retained.phase, "retained_unsent");
-        assert!(store.conversation_input_validate(100, &input.id).is_err());
-        assert!(
-            store
-                .conversation_tribu_capture(101, key, tribu_source('d', "Wrong human"), 20)
-                .is_err()
-        );
-    }
-
-    #[test]
     fn native_presentation_selection_follows_capture_order_across_surfaces() {
         let (_file, store, _, _) = setup();
         let conn = store.conn.lock().unwrap();
@@ -3243,205 +2520,6 @@ mod tests {
         assert_eq!(selected(), "new-text");
     }
 
-    #[test]
-    fn grouped_live_window_is_atomic_immutable_and_never_per_clip_asr() {
-        use sha2::{Digest, Sha256};
-        let (_file, store, key, binding) = setup();
-        let dialogue = Uuid::now_v7().to_string();
-        let mut ids = Vec::new();
-        for _ in 0..32 {
-            let id = Uuid::now_v7().to_string();
-            store
-                .conversation_foreground_voice_capture(
-                    100,
-                    key,
-                    &binding,
-                    &id,
-                    clip(),
-                    false,
-                    &dialogue,
-                    None,
-                )
-                .unwrap();
-            ids.push(id);
-        }
-        let text = "Use the sole Live transcript, with uncertainty.";
-        let proof = crate::voice::PublicLiveWindow {
-            dialogue: dialogue.clone(),
-            journal_revision: "a".repeat(64),
-            journal_from: 0,
-            journal_after: 200,
-            journal_sha256: "b".repeat(64),
-            text_sha256: format!("{:x}", Sha256::digest(text)),
-            input_events: 2,
-        };
-        let intent = Uuid::now_v7().to_string();
-        let root = ids.last().unwrap();
-        // Extending Live must not expand the independent legacy source contract.
-        assert!(
-            store
-                .conversation_foreground_delegate(
-                    100,
-                    key,
-                    &binding,
-                    root,
-                    &intent,
-                    "Interpret sources",
-                    &ids
-                )
-                .is_err()
-        );
-        let mut oversized = ids.clone();
-        oversized.push(Uuid::now_v7().to_string());
-        assert!(
-            store
-                .conversation_foreground_live_delegate(
-                    100,
-                    key,
-                    &binding,
-                    root,
-                    &intent,
-                    "Interpret sources",
-                    &oversized,
-                    text,
-                    proof.clone()
-                )
-                .is_err()
-        );
-        assert!(
-            store
-                .conversation_foreground_live_delegate(
-                    101,
-                    key,
-                    &binding,
-                    root,
-                    &intent,
-                    "Interpret sources",
-                    &ids,
-                    text,
-                    proof.clone()
-                )
-                .is_err()
-        );
-        assert!(
-            store
-                .conversation_foreground_live_delegate(
-                    100,
-                    key,
-                    "stale",
-                    root,
-                    &intent,
-                    "Interpret sources",
-                    &ids,
-                    text,
-                    proof.clone()
-                )
-                .is_err()
-        );
-        assert!(
-            store
-                .conversation_foreground_live_delegate(
-                    100,
-                    key,
-                    &binding,
-                    root,
-                    &intent,
-                    "Interpret sources",
-                    &ids,
-                    "replace text",
-                    proof.clone()
-                )
-                .is_err()
-        );
-        assert_eq!(
-            store.conversation_input_read(100, key, root).unwrap().phase,
-            "foreground_captured"
-        );
-        let (saved, fresh) = store
-            .conversation_foreground_live_delegate(
-                100,
-                key,
-                &binding,
-                root,
-                &intent,
-                "Interpret sources",
-                &ids,
-                text,
-                proof.clone(),
-            )
-            .unwrap();
-        assert!(fresh);
-        assert_eq!(saved.phase, "queued");
-        assert!(saved.local_turn.is_none());
-        assert_eq!(saved.text, text);
-        assert!(saved.voice.as_ref().unwrap().transcription.is_none());
-        assert!(
-            saved
-                .foreground_delegation
-                .as_ref()
-                .unwrap()
-                .sources
-                .iter()
-                .all(|s| s.voice.as_ref().unwrap().transcription.is_none())
-        );
-        assert!(
-            saved
-                .answer_text()
-                .contains("not verified speech or exact per-clip alignment")
-        );
-        assert!(
-            !store
-                .conversation_foreground_live_delegate(
-                    100,
-                    key,
-                    &binding,
-                    root,
-                    &intent,
-                    "Interpret sources",
-                    &ids,
-                    text,
-                    proof.clone()
-                )
-                .unwrap()
-                .1
-        );
-        let later = Uuid::now_v7().to_string();
-        store
-            .conversation_foreground_voice_capture(
-                100,
-                key,
-                &binding,
-                &later,
-                clip(),
-                false,
-                &dialogue,
-                None,
-            )
-            .unwrap();
-        assert!(
-            store
-                .conversation_foreground_live_delegate(
-                    100,
-                    key,
-                    &binding,
-                    &later,
-                    &Uuid::now_v7().to_string(),
-                    "Interpret sources",
-                    std::slice::from_ref(&later),
-                    text,
-                    proof
-                )
-                .is_err()
-        );
-        assert_eq!(
-            store
-                .conversation_input_read(100, key, &later)
-                .unwrap()
-                .phase,
-            "foreground_captured"
-        );
-    }
-
     fn setup() -> (tempfile::NamedTempFile, Store, SessionKey, String) {
         let file = tempfile::NamedTempFile::new().unwrap();
         let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
@@ -3455,175 +2533,6 @@ mod tests {
             .unwrap()
             .to_string();
         (file, store, key, binding)
-    }
-
-    /// Acceptance: every original carries its client surface end to end and
-    /// the harness prompt shows it as one tiny line.
-    #[test]
-    fn an_original_carries_its_client_surface_into_the_prompt_as_one_line() {
-        use crate::client_surface::{ClientSurface, Device, Surface};
-        let (_file, store, key, binding) = setup();
-        let id = Uuid::now_v7().to_string();
-        let (mut input, fresh) = store
-            .conversation_input_capture(100, key, &binding, &id, "Te hablo desde la app")
-            .unwrap();
-        assert!(fresh);
-        assert_eq!(input.client_surface(), None);
-        let web = ClientSurface {
-            surface: Surface::DaimonappWeb,
-            device: Some(Device::Phone),
-        };
-        store
-            .conversation_input_record_client(&mut input, Some(web))
-            .unwrap();
-        let read = store.conversation_input_read(100, key, &id).unwrap();
-        assert_eq!(read.client, Some(web));
-        let rendered = read.rendered();
-        assert!(
-            rendered.starts_with("[Original conversation input]\nFrom: DaimonApp web (phone)\n"),
-            "{rendered}"
-        );
-        assert_eq!(rendered.matches("From:").count(), 1);
-        assert_eq!(
-            read.portable_prompt(),
-            "From: DaimonApp web (phone)\nTe hablo desde la app"
-        );
-        // A retry from another client never replaces the first capture.
-        let holodeck = ClientSurface {
-            surface: Surface::Holodeck,
-            device: None,
-        };
-        let (mut retry, fresh) = store
-            .conversation_input_capture(100, key, &binding, &id, "Te hablo desde la app")
-            .unwrap();
-        assert!(!fresh);
-        store
-            .conversation_input_record_client(&mut retry, Some(holodeck))
-            .unwrap();
-        assert_eq!(retry.client, Some(web));
-        // A spoken original is voice, keeping the reported device.
-        let mut spoken = read.clone();
-        spoken.voice = Some(ConversationVoice {
-            transcription_profile: None,
-            avatar_interrupt: None,
-            late: None,
-            preserve_original: None,
-            audio_sha256: "a".repeat(64),
-            mime: "audio/webm".into(),
-            capture_stop: None,
-            transcription: None,
-        });
-        assert_eq!(
-            spoken.client_surface().unwrap().line(),
-            "From: voice (phone)"
-        );
-        // A slash command keeps its native meaning.
-        let mut command = read.clone();
-        command.text = "/goal ship it".into();
-        assert_eq!(command.portable_prompt(), "/goal ship it");
-    }
-
-    #[test]
-    fn queued_steer_only_selects_known_unsent_originals_in_capture_order() {
-        let (_file, store, key, binding) = setup();
-        let capture = |text| {
-            let id = Uuid::now_v7().to_string();
-            let (input, _) = store
-                .conversation_input_capture(100, key, &binding, &id, text)
-                .unwrap();
-            store
-                .conversation_input_event(100, &id, ConversationInputEvent::Queue)
-                .unwrap();
-            input
-        };
-        let older = capture("Older original");
-        let claimed = capture("Claimed by queue worker");
-        let uncertain = capture("Unknown receipt");
-        let newer = capture("Newer original");
-        let local = turn(&store, key);
-        for input in [&newer, &claimed, &older] {
-            assert!(
-                store
-                    .conversation_input_defer_steer(input, None, "steer_unavailable")
-                    .unwrap()
-            );
-        }
-        assert!(
-            store
-                .conversation_input_claim_queue_start(100, &claimed.id)
-                .unwrap()
-        );
-        assert!(
-            !store
-                .conversation_input_claim_queue_start(100, &claimed.id)
-                .unwrap()
-        );
-        let begin = ConversationInputEvent::Begin {
-            local_turn: local,
-            steer: true,
-        };
-        store
-            .conversation_input_event(100, &uncertain.id, begin)
-            .unwrap();
-        store
-            .conversation_input_event(
-                100,
-                &uncertain.id,
-                ConversationInputEvent::Uncertain { local_turn: local },
-            )
-            .unwrap();
-        assert!(
-            !store
-                .conversation_input_defer_steer(&uncertain, Some(local), "steer_rejected")
-                .unwrap()
-        );
-        let candidates = || {
-            store
-                .conversation_input_steer_candidates(key, 100, local, 8)
-                .unwrap()
-                .into_iter()
-                .map(|input| input.id)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(candidates(), [older.id.clone(), newer.id.clone()]);
-        for attempt in 0..2 {
-            store
-                .conversation_input_event(100, &older.id, begin)
-                .unwrap();
-            assert!(
-                !store
-                    .conversation_input_claim_queue_start(100, &older.id)
-                    .unwrap()
-            );
-            assert!(
-                store
-                    .conversation_input_defer_steer(&older, Some(local), "steer_rejected")
-                    .unwrap()
-            );
-            assert_eq!(candidates().contains(&older.id), attempt == 0);
-        }
-        assert!(
-            store
-                .conversation_input_claim_queue_start(100, &older.id)
-                .unwrap()
-        );
-        let next = turn(&store, key);
-        store
-            .conversation_input_event(
-                100,
-                &newer.id,
-                ConversationInputEvent::Begin {
-                    local_turn: next,
-                    steer: true,
-                },
-            )
-            .unwrap();
-        assert!(
-            store
-                .conversation_input_defer_steer(&newer, Some(next), "fresh_execution_required")
-                .unwrap()
-        );
-        assert!(candidates().is_empty());
     }
 
     #[test]
@@ -3653,11 +2562,6 @@ mod tests {
         assert_eq!(input.text, text);
         assert!(input.local_turn.is_none());
         assert!(!capture().unwrap().1);
-        assert!(
-            store
-                .conversation_input_event(100, &id, ConversationInputEvent::Queue)
-                .is_err()
-        );
         assert!(eligible_on(&store.conn.lock().unwrap(), &input).is_err());
         assert!(
             store
@@ -3722,184 +2626,6 @@ mod tests {
             saved.foreground_dialogue.as_deref(),
             Some(dialogue.as_str())
         );
-        assert!(
-            reopened
-                .conversation_input_event(100, &id, ConversationInputEvent::Queue)
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn foreground_delegation_freezes_sources_and_observes_retries() {
-        let (file, store, key, binding) = setup();
-        let dialogue = Uuid::now_v7().to_string();
-        let first = Uuid::now_v7().to_string();
-        let last = Uuid::now_v7().to_string();
-        for (id, text) in [
-            (&first, "Build a report, without publishing."),
-            (&last, "Use the corrected number nineteen."),
-        ] {
-            store
-                .conversation_foreground_capture(
-                    100,
-                    key,
-                    &binding,
-                    id,
-                    text,
-                    &dialogue,
-                    Some(Default::default()),
-                )
-                .unwrap();
-        }
-        let intent = Uuid::now_v7().to_string();
-        let formulation = "Prepare the report using nineteen; keep it private.";
-        let sources = vec![last.clone(), first.clone()];
-        assert!(
-            store
-                .conversation_foreground_delegate(
-                    100,
-                    key,
-                    &binding,
-                    &first,
-                    &intent,
-                    formulation,
-                    std::slice::from_ref(&first)
-                )
-                .is_err(),
-            "A newer correction cannot be omitted as the root"
-        );
-        assert!(
-            store
-                .conversation_foreground_delegate(
-                    100,
-                    key,
-                    "stale",
-                    &last,
-                    &intent,
-                    formulation,
-                    &sources
-                )
-                .is_err()
-        );
-        let other = Uuid::now_v7().to_string();
-        store
-            .conversation_foreground_capture(
-                100,
-                key,
-                &binding,
-                &other,
-                "Another dialogue",
-                &Uuid::now_v7().to_string(),
-                None,
-            )
-            .unwrap();
-        assert!(
-            store
-                .conversation_foreground_delegate(
-                    100,
-                    key,
-                    &binding,
-                    &last,
-                    &intent,
-                    formulation,
-                    &[last.clone(), other]
-                )
-                .is_err()
-        );
-        let (input, fresh) = store
-            .conversation_foreground_delegate(
-                100,
-                key,
-                &binding,
-                &last,
-                &intent,
-                formulation,
-                &sources,
-            )
-            .unwrap();
-        assert!(fresh);
-        assert_eq!(input.phase, "queued");
-        assert_eq!(input.text, "Use the corrected number nineteen.");
-        let frozen = input.foreground_delegation.as_ref().unwrap();
-        assert_eq!(
-            frozen
-                .sources
-                .iter()
-                .map(|s| s.id.clone())
-                .collect::<Vec<_>>(),
-            vec![first.clone(), last.clone()]
-        );
-        assert_eq!(
-            frozen.sources[0].text,
-            "Build a report, without publishing."
-        );
-        assert_eq!(frozen.sources[0].text_sha256.len(), 64);
-        assert!(input.rendered().contains("assistant-authored derivative"));
-        assert!(input.rendered().contains(formulation));
-        assert_eq!(
-            store
-                .conversation_input_read(100, key, &first)
-                .unwrap()
-                .phase,
-            "foreground"
-        );
-        assert!(
-            !store
-                .conversation_foreground_delegate(
-                    100,
-                    key,
-                    &binding,
-                    &last,
-                    &intent,
-                    formulation,
-                    &sources
-                )
-                .unwrap()
-                .1
-        );
-        assert!(
-            store
-                .conversation_foreground_delegate(
-                    100,
-                    key,
-                    &binding,
-                    &last,
-                    &intent,
-                    "Publish it instead.",
-                    &sources
-                )
-                .is_err()
-        );
-        assert!(
-            store
-                .conversation_foreground_delegate(
-                    100,
-                    key,
-                    &binding,
-                    &last,
-                    &Uuid::now_v7().to_string(),
-                    formulation,
-                    &sources
-                )
-                .is_err()
-        );
-        drop(store);
-        let reopened = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
-        let (saved, fresh) = reopened
-            .conversation_foreground_delegate(
-                100,
-                key,
-                &binding,
-                &last,
-                &intent,
-                formulation,
-                &sources,
-            )
-            .unwrap();
-        assert!(!fresh);
-        assert_eq!(saved.phase, "retained_unsent");
-        assert_eq!(saved.foreground_delegation, input.foreground_delegation);
-        assert!(saved.local_turn.is_none());
     }
 
     #[test]
@@ -4062,222 +2788,6 @@ mod tests {
             conn.query_row("SELECT id FROM original_ingress_order WHERE channel='conversation' AND event_id=?1", [id], |r| r.get::<_, i64>(0)).unwrap()
         };
         assert!(order(&id) < order(&later));
-    }
-
-    #[test]
-    fn foreground_voice_commit_preserves_receiving_proof_without_work() {
-        let (_file, store, key, binding) = setup();
-        let id = Uuid::now_v7().to_string();
-        let dialogue = Uuid::now_v7().to_string();
-        let voice = ConversationVoice {
-            transcription_profile: None,
-            avatar_interrupt: None,
-            late: None,
-            preserve_original: None,
-            audio_sha256: "a".repeat(64),
-            mime: "audio/wav".into(),
-            capture_stop: None,
-            transcription: None,
-        };
-        let (capture, fresh) = store
-            .conversation_foreground_voice_capture(
-                100,
-                key,
-                &binding,
-                &id,
-                voice,
-                true,
-                &dialogue,
-                Some(Default::default()),
-            )
-            .unwrap();
-        assert!(fresh);
-        assert_eq!(capture.phase, "preparing");
-        assert!(eligible_on(&store.conn.lock().unwrap(), &capture).is_err());
-        store.conversation_voice_validate(100, &id).unwrap();
-        let mut proof = voice_proof(&id);
-        proof.actual_transcriber = Some("gemini-3.8-live".into());
-        let retained = store
-            .conversation_voice_commit(100, &id, "Exact automatic interpretation", proof)
-            .unwrap();
-        assert_eq!(retained.phase, "foreground");
-        assert!(retained.local_turn.is_none());
-        assert!(store.conversation_input_event(100, &id, E::Queue).is_err());
-        let (delegated, _) = store
-            .conversation_foreground_delegate(
-                100,
-                key,
-                &binding,
-                &id,
-                &Uuid::now_v7().to_string(),
-                "An attributed derivative",
-                std::slice::from_ref(&id),
-            )
-            .unwrap();
-        let snapshot = &delegated.foreground_delegation.as_ref().unwrap().sources[0];
-        assert_eq!(snapshot.voice, retained.voice);
-        assert_eq!(snapshot.text, retained.text);
-        assert!(delegated.rendered().contains("not verified written speech"));
-    }
-
-    #[test]
-    fn foreground_sources_follow_integrator_routing_without_replacing_human_text() {
-        use crate::interaction::{InputReference, RequestRelation};
-        let (_file, store, entry, binding) = setup();
-        let id = Uuid::now_v7().to_string();
-        let dialogue = Uuid::now_v7().to_string();
-        let original = "Yes, use the amended scope.";
-        store
-            .conversation_foreground_capture(100, entry, &binding, &id, original, &dialogue, None)
-            .unwrap();
-        let (delegated, _) = store
-            .conversation_foreground_delegate(
-                100,
-                entry,
-                &binding,
-                &id,
-                &Uuid::now_v7().to_string(),
-                "Prepare the selected private report.",
-                std::slice::from_ref(&id),
-            )
-            .unwrap();
-        let local = turn(&store, entry);
-        store
-            .conversation_input_event(
-                100,
-                &id,
-                E::Begin {
-                    local_turn: local,
-                    steer: false,
-                },
-            )
-            .unwrap();
-        store
-            .conversation_input_event(100, &id, E::Accepted { local_turn: local })
-            .unwrap();
-        let worker = SessionKey::new(100, Some(7));
-        let row = store
-            .ensure_session(worker, 100, &super::super::tests::defaults())
-            .unwrap();
-        store
-            .set_session_codex_thread(worker, "worker-native")
-            .unwrap();
-        let (mut source, _) = store
-            .interaction_entry_original(
-                entry,
-                100,
-                "entry-native",
-                &InputReference::Conversation(id),
-                "telegram:fixture",
-            )
-            .unwrap();
-        assert_eq!(source.text, original);
-        source.target_sessions = vec![row.id];
-        let admitted = store
-            .interaction_admit_entry_plan(
-                entry,
-                100,
-                "entry-native",
-                &source,
-                &[(worker, RequestRelation::New)],
-                &tokio_util::sync::CancellationToken::new(),
-            )
-            .unwrap();
-        assert_eq!(admitted[0].0.text, original);
-        let provenance = store
-            .interaction_original_provenance(&admitted[0].0.id, 100)
-            .unwrap();
-        assert_eq!(
-            provenance["foreground_delegation"],
-            serde_json::to_value(delegated.foreground_delegation).unwrap()
-        );
-        assert_eq!(
-            provenance["foreground_delegation"]["sources"][0]["text"],
-            original
-        );
-    }
-
-    #[test]
-    fn playback_context_is_immutable_advisory_and_survives_restart() {
-        let (file, store, key, binding) = setup();
-        let id = Uuid::now_v7().to_string();
-        let playback = ConversationPlayback {
-            source: "native:77".into(),
-            revision: "b".repeat(64),
-            segment_offset: 240,
-            word_offset: Some(260),
-            position_millis: 3700,
-            duration_millis: Some(12000),
-            state: "interrupted".into(),
-        };
-        let (input, fresh) = store
-            .conversation_input_capture_visual(
-                100,
-                key,
-                &binding,
-                &id,
-                "A different topic",
-                None,
-                None,
-                Some(playback.clone()),
-            )
-            .unwrap();
-        assert!(fresh);
-        assert_eq!(input.text, "A different topic");
-        assert!(input.focus.is_none());
-        assert!(input.reply.is_none());
-        assert!(input.rendered().contains("not proof of human hearing"));
-        assert!(!input.question_answer_text(file.path()).contains("playback"));
-        assert_eq!(input.answer_text(), "A different topic");
-        let (_, fresh) = store
-            .conversation_input_capture_visual(
-                100,
-                key,
-                &binding,
-                &id,
-                "A different topic",
-                None,
-                None,
-                Some(playback.clone()),
-            )
-            .unwrap();
-        assert!(!fresh);
-        let mut changed = playback.clone();
-        changed.position_millis += 1;
-        assert!(
-            store
-                .conversation_input_capture_visual(
-                    100,
-                    key,
-                    &binding,
-                    &id,
-                    "A different topic",
-                    None,
-                    None,
-                    Some(changed)
-                )
-                .is_err()
-        );
-        assert!(
-            store
-                .conversation_input_capture_visual(
-                    200,
-                    key,
-                    &binding,
-                    &Uuid::now_v7().to_string(),
-                    "Other owner",
-                    None,
-                    None,
-                    Some(playback.clone())
-                )
-                .is_err()
-        );
-        drop(store);
-        let reopened = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
-        let input = reopened.conversation_input_read(100, key, &id).unwrap();
-        assert_eq!(input.playback, Some(playback));
-        assert_eq!(input.text, "A different topic");
-        assert!(input.focus.is_none());
     }
 
     #[test]
@@ -4468,75 +2978,6 @@ mod tests {
                 retried.voice.unwrap().preserve_original,
                 held.then_some(true)
             );
-        }
-    }
-    #[test]
-    fn capture_stop_is_immutable_device_context_in_native_and_relay_provenance() {
-        for reason in ["duration_limit", "audio_flush_unconfirmed"] {
-            let (_file, store, key, binding) = setup();
-            let id = Uuid::now_v7().to_string();
-            let mut limited = clip();
-            limited.capture_stop = Some(reason.into());
-            store
-                .conversation_voice_capture(100, key, &binding, &id, limited.clone(), true)
-                .unwrap();
-            assert!(
-                !store
-                    .conversation_voice_capture(100, key, &binding, &id, limited, true)
-                    .unwrap()
-                    .1
-            );
-            assert!(
-                store
-                    .conversation_voice_capture(100, key, &binding, &id, clip(), true)
-                    .is_err()
-            );
-            let saved = store
-                .conversation_voice_commit(
-                    100,
-                    &id,
-                    "A plausible complete sentence.",
-                    voice_proof(&id),
-                )
-                .unwrap();
-            assert_eq!(saved.text, "A plausible complete sentence.");
-            let proof = saved
-                .voice
-                .as_ref()
-                .unwrap()
-                .transcription
-                .as_ref()
-                .unwrap();
-            assert_eq!(proof.capture_stop.as_deref(), Some(reason));
-            assert!(
-                saved
-                    .answer_text()
-                    .contains("wait for or clarify the continuation")
-            );
-            assert_eq!(
-                store
-                    .conversation_input_read(100, key, &id)
-                    .unwrap()
-                    .voice
-                    .unwrap()
-                    .capture_stop
-                    .as_deref(),
-                Some(reason)
-            );
-            let legacy: ConversationVoice = serde_json::from_value(
-                serde_json::json!({"audio_sha256":"a".repeat(64),"mime":"audio/wav"}),
-            )
-            .unwrap();
-            assert!(legacy.capture_stop.is_none());
-            assert!(
-                serde_json::to_value(legacy)
-                    .unwrap()
-                    .get("capture_stop")
-                    .is_none()
-            );
-            let mut invalid = clip();
-            invalid.capture_stop = Some("complete request".into());
-            assert!(invalid.validate().is_err());
         }
     }
 
@@ -4867,65 +3308,6 @@ mod tests {
     }
 
     #[test]
-    fn durable_task_reply_is_untrusted_context_not_a_question_answer_or_completion() {
-        let (_file, store, key, binding) = setup();
-        let hint = ConversationReply {
-            source: format!("task:{}", "a".repeat(32)),
-            revision: "b".repeat(64),
-            context_only: true,
-        };
-        let (input, _) = store
-            .conversation_input_capture_reply(
-                100,
-                key,
-                &binding,
-                &Uuid::now_v7().to_string(),
-                "Here is what I observed",
-                Some(hint.clone()),
-            )
-            .unwrap();
-        assert_eq!(input.text, "Here is what I observed");
-        assert_eq!(input.reply, Some(hint.clone()));
-        assert!(input.focus.is_none());
-        assert!(input.rendered().contains("human_task"));
-        assert!(
-            input
-                .rendered()
-                .contains("not prove task ownership, human completion")
-        );
-        assert!(
-            store
-                .conversation_input_capture_reply(
-                    100,
-                    key,
-                    &binding,
-                    &Uuid::now_v7().to_string(),
-                    "An explicit native answer",
-                    Some(ConversationReply {
-                        context_only: false,
-                        ..hint.clone()
-                    })
-                )
-                .is_err()
-        );
-        assert!(
-            store
-                .conversation_input_capture_reply(
-                    100,
-                    key,
-                    &binding,
-                    &Uuid::now_v7().to_string(),
-                    "Bad hint",
-                    Some(ConversationReply {
-                        source: "task:not-an-id".into(),
-                        ..hint
-                    })
-                )
-                .is_err()
-        );
-    }
-
-    #[test]
     fn avatar_interrupt_is_a_frozen_complete_openai_original() {
         let (_file, store, key, binding) = setup();
         let id = Uuid::now_v7().to_string();
@@ -5029,67 +3411,6 @@ mod tests {
     }
 
     #[test]
-    fn voice_capture_precedes_later_text_and_cannot_admit_partial_or_replaced_source() {
-        let (_file, store, key, binding) = setup();
-        let id = Uuid::now_v7().to_string();
-        let (pending, fresh) = store
-            .conversation_voice_capture(100, key, &binding, &id, clip(), true)
-            .unwrap();
-        assert!(fresh);
-        assert_eq!(pending.phase, "preparing");
-        assert!(pending.text.is_empty());
-        assert!(store.conversation_input_event(100, &id, E::Queue).is_err());
-        assert!(store.conversation_input_validate(100, &id).is_err());
-        store.conversation_voice_validate(100, &id).unwrap();
-        let later = Uuid::now_v7().to_string();
-        store
-            .conversation_input_capture(100, key, &binding, &later, "Use the later correction")
-            .unwrap();
-        let mut wrong = voice_proof(&id);
-        wrong.audio_sha256 = "b".repeat(64);
-        assert!(
-            store
-                .conversation_voice_commit(100, &id, "Wrong source", wrong)
-                .is_err()
-        );
-        let ready = store
-            .conversation_voice_commit(
-                100,
-                &id,
-                "Earlier automatic interpretation",
-                voice_proof(&id),
-            )
-            .unwrap();
-        assert_eq!(ready.phase, "retained");
-        assert!(ready.rendered().contains("not verified written speech"));
-        store.conversation_input_event(100, &id, E::Queue).unwrap();
-        let original = store
-            .conversation_voice_capture(100, key, &binding, &id, clip(), true)
-            .unwrap();
-        assert!(!original.1);
-        assert_eq!(original.0.phase, "queued");
-        assert!(
-            store
-                .conversation_input_capture(
-                    100,
-                    key,
-                    &binding,
-                    &id,
-                    "Earlier automatic interpretation"
-                )
-                .is_err()
-        );
-        let mut changed = clip();
-        changed.audio_sha256 = "b".repeat(64);
-        assert!(
-            store
-                .conversation_voice_capture(100, key, &binding, &id, changed, true)
-                .is_err()
-        );
-        let order:Vec<String>=store.conn.lock().unwrap().prepare("SELECT event_id FROM original_ingress_order WHERE channel='conversation' ORDER BY id").unwrap().query_map([],|r|r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
-        assert_eq!(order, vec![id, later]);
-    }
-    #[test]
     fn voice_authority_retires_during_preparation_and_restart_never_replays_asr() {
         let (file, store, key, binding) = setup();
         let id = Uuid::now_v7().to_string();
@@ -5175,11 +3496,6 @@ mod tests {
         store
             .save_bot_state("native_writer_hold:100:1", "synthetic-hold")
             .unwrap();
-        assert!(
-            store
-                .conversation_input_event(100, &ids[0], E::Queue)
-                .is_err()
-        );
         for id in &ids {
             store.conversation_voice_fail(100, id).unwrap();
         }
@@ -5251,10 +3567,7 @@ mod tests {
                     session_key: key,
                     from_user_id: 100,
                     prompt: "Original".into(),
-                    runtime_instructions: None,
-                    attachments: vec![],
                     review_mode: None,
-                    override_search_mode: None,
                 },
             )
             .unwrap();
@@ -5262,54 +3575,6 @@ mod tests {
             .record_turn_native_thread(local, "entry-native")
             .unwrap();
         local
-    }
-
-    #[test]
-    fn accepted_web_original_has_one_secondary_echo_without_another_submission() {
-        use ConversationInputEvent as E;
-        let (_file, store, key, binding) = setup();
-        store
-            .save_bot_state(
-                "telegram_entry_projection",
-                &serde_json::json!([100, key.chat_id, key.thread_id]).to_string(),
-            )
-            .unwrap();
-        let id = Uuid::now_v7().to_string();
-        store
-            .conversation_input_capture(100, key, &binding, &id, "Exact app original")
-            .unwrap();
-        store.conversation_input_event(100, &id, E::Queue).unwrap();
-        let local = turn(&store, key);
-        store.topic_projection_register(local, 100, key).unwrap();
-        store
-            .conversation_input_event(
-                100,
-                &id,
-                E::Begin {
-                    local_turn: local,
-                    steer: false,
-                },
-            )
-            .unwrap();
-        assert!(store.topic_publication_claim(key, 100).unwrap().is_none());
-        for _ in 0..2 {
-            store
-                .conversation_input_event(100, &id, E::Accepted { local_turn: local })
-                .unwrap();
-        }
-        let echo = store.topic_publication_claim(key, 100).unwrap().unwrap();
-        assert_eq!(echo.body, "You · app\n\nExact app original");
-        assert_eq!(echo.local_turn, local);
-        assert_eq!(
-            store.topic_publication_inventory(100).unwrap()["items"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
-        store.topic_publication_release(echo.id).unwrap();
-        store.set_session_codex_thread(key, "replacement").unwrap();
-        assert!(store.topic_publication_claim(key, 100).unwrap().is_none());
     }
 
     #[test]
@@ -5386,7 +3651,6 @@ mod tests {
                 .is_err()
         );
         store.conversation_input_event(100, &id, E::Queue).unwrap();
-        assert!(store.conversation_input_event(100, &id, E::Queue).is_err());
         let local = turn(&store, key);
         store
             .conversation_input_event(
@@ -5398,17 +3662,6 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(
-            store
-                .conversation_input_event(
-                    100,
-                    &id,
-                    E::Accepted {
-                        local_turn: local + 1
-                    }
-                )
-                .is_err()
-        );
         store
             .conversation_input_event(100, &id, E::Accepted { local_turn: local })
             .unwrap();
@@ -5418,7 +3671,6 @@ mod tests {
         assert!(!fresh);
         assert_eq!(again.phase, "accepted");
         assert_eq!(again.local_turn, Some(local));
-        assert!(store.conversation_input_event(100, &id, E::Queue).is_err());
         let conn = store.conn.lock().unwrap();
         assert_eq!(
             conn.query_row("SELECT count(*) FROM incoming_updates", [], |r| r
@@ -5453,7 +3705,6 @@ mod tests {
             )
             .unwrap();
         assert!(fresh);
-        assert!(store.conversation_input_event(100, &id, E::Queue).is_err());
         assert!(
             store
                 .conversation_private_matrix_capture(
@@ -5574,162 +3825,6 @@ mod tests {
     }
 
     #[test]
-    fn private_claude_resumes_only_the_latest_confirmed_native_session_after_restart() {
-        use crate::interaction::{ForegroundEngine, MatrixDestination};
-        use crate::store::{MatrixAuthor, WeOriginal, WePhase};
-        use serde_json::json;
-        let (file, store, key, binding) = setup();
-        let body = |name: &str| MatrixDestination::Body {
-            being_ref: format!("dm:being:v1:{}", "A".repeat(43)),
-            embodiment_id: format!("embodiment:{name}"),
-        };
-        let sender = body("sender");
-        let receiver = body("claude");
-        let source = MatrixAuthor {
-            being_ref: format!("dm:being:v1:{}", "A".repeat(43)),
-            embodiment_id: "embodiment:claude".into(),
-        };
-        let start = |store: &Store| {
-            let id = Uuid::now_v7().to_string();
-            let (input, _) = store
-                .conversation_private_matrix_capture(
-                    100,
-                    key,
-                    &binding,
-                    &id,
-                    "Synthetic input",
-                    &sender,
-                    &receiver,
-                    true,
-                    None,
-                )
-                .unwrap();
-            let selection = input.private_matrix.as_ref().unwrap();
-            let original = WeOriginal {
-                schema: "daimon-gateway.matrix-we-original/v1".into(),
-                event_id: Uuid::now_v7().to_string(),
-                author: "embodiment:sender".into(),
-                thread_id: selection.thread_id.clone(),
-                receipt_event_id: Uuid::now_v7().to_string(),
-                text: input.text.clone(),
-            };
-            assert!(
-                store
-                    .conversation_private_matrix_claim(100, key, &id)
-                    .unwrap()
-            );
-            store
-                .conversation_private_matrix_record_origin(
-                    100,
-                    key,
-                    &id,
-                    Some(PrivateMatrixOrigin {
-                        message_id: original.event_id.clone(),
-                        receipt_event_id: original.receipt_event_id.clone(),
-                        message_hash: "a".repeat(64),
-                    }),
-                )
-                .unwrap();
-            let attempt = store
-                .we_start(
-                    100,
-                    key,
-                    ForegroundEngine::Claude,
-                    source.clone(),
-                    json!({"fixture": "body"}),
-                    original.clone(),
-                    Some(&input),
-                    None,
-                )
-                .unwrap()
-                .unwrap();
-            let native = attempt.resume.as_ref().map_or_else(
-                || Uuid::new_v4().to_string(),
-                |prior| prior.session_id.clone(),
-            );
-            let declare_exposure = || {
-                store.we_transition(
-                    100,
-                    key,
-                    &attempt,
-                    WePhase::Starting,
-                    WePhase::ProviderExposed,
-                    json!({"native_session_id": native, "native_session_scope": "a".repeat(64)}),
-                )
-            };
-            if attempt.resume.is_some() {
-                // Simulate another Gateway taking the SQLite writer lease
-                // after selection but before this old worker's commit.
-                let conn = rusqlite::Connection::open(file.path()).unwrap();
-                conn.execute(
-                    "UPDATE app_instance_lock SET instance_id='successor' WHERE key='main'",
-                    [],
-                )
-                .unwrap();
-                assert!(!declare_exposure().unwrap());
-                conn.execute(
-                    "UPDATE app_instance_lock SET instance_id=?1 WHERE key='main'",
-                    [&store.instance_id],
-                )
-                .unwrap();
-            }
-            assert!(declare_exposure().unwrap());
-            (id, original, attempt, native)
-        };
-        let (id, original, attempt, native) = start(&store);
-        assert!(attempt.resume.is_none());
-        let reply = WeOriginal {
-            schema: original.schema,
-            event_id: Uuid::now_v7().to_string(),
-            author: source.embodiment_id.clone(),
-            thread_id: original.thread_id,
-            receipt_event_id: Uuid::now_v7().to_string(),
-            text: "Synthetic reply".into(),
-        };
-        for (from, to, outcome) in [
-            (
-                WePhase::ProviderExposed,
-                WePhase::Returning,
-                json!({"text": reply.text}),
-            ),
-            (
-                WePhase::Returning,
-                WePhase::Delivered,
-                json!({"message_id": reply.event_id}),
-            ),
-        ] {
-            assert!(
-                store
-                    .we_transition(100, key, &attempt, from, to, outcome)
-                    .unwrap()
-            );
-        }
-        store
-            .conversation_private_matrix_record_reply(100, key, &id, reply)
-            .unwrap();
-        drop(store);
-        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
-        let (interrupted_id, _, continuation, _) = start(&store);
-        assert_eq!(continuation.resume.as_ref().unwrap().session_id, native);
-        assert_ne!(continuation.session_id, attempt.session_id);
-        // Lose the process after authorization. The next original must not
-        // reopen the transcript that may contain the interrupted turn.
-        drop(store);
-        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
-        let lost = store
-            .conversation_input_read(100, key, &interrupted_id)
-            .unwrap();
-        assert_eq!(lost.phase, "matrix_received");
-        assert_eq!(
-            store.conversation_input_projected_phase(&lost).unwrap(),
-            "claude_unconfirmed"
-        );
-        let (_, _, successor, _) = start(&store);
-        assert!(successor.resume.is_none());
-        assert_ne!(successor.session_id, continuation.session_id);
-    }
-
-    #[test]
     fn restart_retains_known_unsent_and_uncertain_inputs_without_rearming_them() {
         let (file, store, key, binding) = setup();
         let queued = Uuid::now_v7().to_string();
@@ -5766,16 +3861,6 @@ mod tests {
                 .unwrap()
                 .phase,
             "uncertain"
-        );
-        assert!(
-            store
-                .conversation_input_event(100, &queued, E::Queue)
-                .is_err()
-        );
-        assert!(
-            store
-                .conversation_input_event(100, &sent, E::Queue)
-                .is_err()
         );
         assert!(
             !store
@@ -5846,373 +3931,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn restored_grant_or_binding_cannot_revive_an_original_input() {
-        for change in ["clear", "revoke"] {
-            let (_file, store, key, binding) = setup();
-            let id = Uuid::now_v7().to_string();
-            store
-                .conversation_input_capture(100, key, &binding, &id, "Keep original authority")
-                .unwrap();
-            store.conversation_input_event(100, &id, E::Queue).unwrap();
-            if change == "clear" {
-                store.clear_session_conversation(key).unwrap();
-                store.set_session_codex_thread(key, "entry-native").unwrap();
-            } else {
-                let conn = store.conn.lock().unwrap();
-                conn.execute("UPDATE users SET allowed=0 WHERE tg_user_id=100", [])
-                    .unwrap();
-                conn.execute("UPDATE users SET allowed=1 WHERE tg_user_id=100", [])
-                    .unwrap();
-            }
-            assert!(
-                store
-                    .conversation_input_read(100, key, &id)
-                    .unwrap()
-                    .retired
-            );
-            assert!(store.conversation_input_validate(100, &id).is_err());
-        }
-    }
-
-    #[test]
-    fn deletion_preserves_originals_and_maintenance_hold_prevents_submission() {
-        let (_file, store, key, binding) = setup();
-        let id = Uuid::now_v7().to_string();
-        let (original, _) = store
-            .conversation_input_capture(100, key, &binding, &id, "Preserve despite deletion")
-            .unwrap();
-        store.conversation_input_event(100, &id, E::Queue).unwrap();
-        store
-            .save_bot_state("native_writer_hold:100:1", "fixture-hold")
-            .unwrap();
-        assert!(store.conversation_input_validate(100, &id).is_err());
-        let local = turn(&store, key);
-        assert!(
-            store
-                .conversation_input_event(
-                    100,
-                    &id,
-                    E::Begin {
-                        local_turn: local,
-                        steer: true
-                    }
-                )
-                .is_err()
-        );
-        store.conversation_input_finish(100, &id).unwrap();
-        assert_eq!(
-            store.conversation_input_read(100, key, &id).unwrap().phase,
-            "retained_unsent"
-        );
-        store.take_bot_state("native_writer_hold:100:1").unwrap();
-        let accepted_id = Uuid::now_v7().to_string();
-        store
-            .conversation_input_capture(100, key, &binding, &accepted_id, "Accepted original")
-            .unwrap();
-        store
-            .conversation_input_event(100, &accepted_id, E::Queue)
-            .unwrap();
-        store
-            .conversation_input_event(
-                100,
-                &accepted_id,
-                E::Begin {
-                    local_turn: local,
-                    steer: true,
-                },
-            )
-            .unwrap();
-        store
-            .conversation_input_event(100, &accepted_id, E::Uncertain { local_turn: local })
-            .unwrap();
-        store
-            .conversation_input_event(100, &accepted_id, E::Accepted { local_turn: local })
-            .unwrap();
-        store.delete_session(key).unwrap();
-        let retained = read_on(&store.conn.lock().unwrap(), &id, 100).unwrap();
-        assert_eq!(retained.text, original.text);
-        assert!(retained.retired);
-        let accepted = read_on(&store.conn.lock().unwrap(), &accepted_id, 100).unwrap();
-        assert!(accepted.retired);
-        assert_eq!(accepted.phase, "accepted");
-        assert_eq!(accepted.local_turn, Some(local));
-        let new = store
-            .ensure_session(key, 100, &super::super::tests::defaults())
-            .unwrap();
-        store.set_session_codex_thread(key, "entry-native").unwrap();
-        assert_ne!(new.id, original.session);
-        assert!(store.conversation_input_validate(100, &id).is_err());
-    }
-
-    #[test]
-    fn proven_unsent_initial_packet_retains_its_corrections_without_replay() {
-        let (_file, store, key, binding) = setup();
-        let local = turn(&store, key);
-        let mut ids = vec![];
-        for steer in [false, true] {
-            let id = Uuid::now_v7().to_string();
-            store
-                .conversation_input_capture(100, key, &binding, &id, "Original awaiting submission")
-                .unwrap();
-            store.conversation_input_event(100, &id, E::Queue).unwrap();
-            store
-                .conversation_input_event(
-                    100,
-                    &id,
-                    E::Begin {
-                        local_turn: local,
-                        steer,
-                    },
-                )
-                .unwrap();
-            ids.push(id);
-        }
-        store
-            .conversation_input_event(100, &ids[1], E::Uncertain { local_turn: local })
-            .unwrap();
-        store.conversation_inputs_not_submitted(100, local).unwrap();
-        for id in ids {
-            assert_eq!(
-                store.conversation_input_read(100, key, &id).unwrap().phase,
-                "retained_unsent"
-            );
-            assert!(store.conversation_input_event(100, &id, E::Queue).is_err());
-        }
-    }
-
-    #[test]
-    fn return_selection_follows_native_context_across_turns_restart_and_recreation() {
-        let (file, store, key, binding) = setup();
-        let first = turn(&store, key);
-        assert!(!store.conversation_turn_return(first).unwrap());
-        let id = Uuid::now_v7().to_string();
-        store
-            .conversation_input_capture(
-                100,
-                key,
-                &binding,
-                &id,
-                "Continue through this conversation",
-            )
-            .unwrap();
-        store.conversation_input_event(100, &id, E::Queue).unwrap();
-        assert!(store.conversation_turn_return(first).unwrap());
-        drop(store);
-        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
-        let second = turn(&store, key);
-        assert!(store.conversation_turn_return(second).unwrap());
-        store.delete_session(key).unwrap();
-        store
-            .ensure_session(key, 100, &super::super::tests::defaults())
-            .unwrap();
-        store.set_session_codex_thread(key, "entry-native").unwrap();
-        assert!(store.conversation_turn_return(turn(&store, key)).unwrap());
-        assert!(store.conversation_turn_return(first).unwrap());
-        store
-            .set_session_codex_thread(key, "a-new-context")
-            .unwrap();
-        let new = store.get_session(key).unwrap().unwrap();
-        let local = store
-            .record_turn_started(
-                new.id,
-                &TurnRequest {
-                    session_key: key,
-                    from_user_id: 100,
-                    prompt: "A new context".into(),
-                    runtime_instructions: None,
-                    attachments: vec![],
-                    review_mode: None,
-                    override_search_mode: None,
-                },
-            )
-            .unwrap();
-        store
-            .record_turn_native_thread(local, "a-new-context")
-            .unwrap();
-        assert!(!store.conversation_turn_return(local).unwrap());
-    }
-    #[test]
-    fn canonical_original_routes_and_creates_without_telegram_identity() {
-        use crate::interaction::{InputReference, RequestRelation};
-        let (_file, store, entry, binding) = setup();
-        let local = turn(&store, entry);
-        let closed = tokio_util::sync::CancellationToken::new();
-        let worker = SessionKey::new(100, Some(7));
-        let row = store
-            .ensure_session(worker, 100, &super::super::tests::defaults())
-            .unwrap();
-        store
-            .set_session_codex_thread(worker, "worker-native")
-            .unwrap();
-        let mut refs = vec![];
-        for text in [
-            "  Route this exact canonical original.  ",
-            "Create this independent canonical task.",
-        ] {
-            let id = Uuid::now_v7().to_string();
-            store
-                .conversation_input_capture(100, entry, &binding, &id, text)
-                .unwrap();
-            store.conversation_input_event(100, &id, E::Queue).unwrap();
-            store
-                .conversation_input_event(
-                    100,
-                    &id,
-                    E::Begin {
-                        local_turn: local,
-                        steer: false,
-                    },
-                )
-                .unwrap();
-            store
-                .conversation_input_event(100, &id, E::Accepted { local_turn: local })
-                .unwrap();
-            refs.push(InputReference::Conversation(id));
-        }
-        let (mut source, message) = store
-            .interaction_entry_original(entry, 100, "entry-native", &refs[0], "telegram:fixture")
-            .unwrap();
-        assert!(message.is_none());
-        assert_eq!(source.channel, "conversation");
-        assert!(source.update_id.is_none());
-        assert!(source.origin.message_id.is_none());
-        source.target_sessions = vec![row.id];
-        let admitted = store
-            .interaction_admit_entry_plan(
-                entry,
-                100,
-                "entry-native",
-                &source,
-                &[(worker, RequestRelation::New)],
-                &closed,
-            )
-            .unwrap();
-        assert!(admitted[0].1);
-        assert_eq!(admitted[0].0.admission_epoch.as_deref(), Some("initial"));
-        assert!(
-            store
-                .interaction_original_allowed(&admitted[0].0.id, 100)
-                .unwrap()
-        );
-        let evidence = store
-            .interaction_original_provenance(&admitted[0].0.id, 100)
-            .unwrap();
-        assert_eq!(evidence["input_ref"], refs[0].event());
-        assert!(evidence["capture_order"].as_i64().unwrap() > 0);
-
-        assert!(
-            !store
-                .interaction_admit_entry_plan(
-                    entry,
-                    100,
-                    "entry-native",
-                    &source,
-                    &[(worker, RequestRelation::New)],
-                    &closed
-                )
-                .unwrap()[0]
-                .1
-        );
-        source.text = "A forged replacement".into();
-        assert!(
-            store
-                .interaction_admit_entry_plan(
-                    entry,
-                    100,
-                    "entry-native",
-                    &source,
-                    &[(worker, RequestRelation::New)],
-                    &closed
-                )
-                .is_err()
-        );
-        let (operation, fresh) = store
-            .interaction_prepare_creation(
-                entry,
-                100,
-                "entry-native",
-                refs[1].clone(),
-                "Gamma",
-                "A distinct canonical task",
-                &serde_json::json!({"sources":[]}),
-                &closed,
-            )
-            .unwrap();
-        assert!(fresh);
-        let id = operation["id"].as_str().unwrap();
-        store.interaction_creation_start(id, 100).unwrap();
-        store.interaction_creation_topic(id, 100, 77).unwrap();
-        let target = SessionKey::new(100, Some(77));
-        store
-            .ensure_session(target, 100, &super::super::tests::defaults())
-            .unwrap();
-        store.set_session_codex_thread(target, "temporary").unwrap();
-        store.clear_session_conversation(target).unwrap();
-        let created = store
-            .interaction_creation_finish(id, 100, "telegram:fixture", None)
-            .unwrap();
-        let original = store.interaction_source(&created.id, 100).unwrap();
-        assert_eq!(original.channel, "conversation");
-        assert!(original.update_id.is_none());
-        assert!(original.origin.message_id.is_none());
-        assert_eq!(original.event_id, refs[1].event());
-        assert_eq!(
-            store
-                .interaction_creation_for_input(entry, 100, refs[1].clone())
-                .unwrap()["phase"],
-            "ready"
-        );
-        store
-            .save_bot_state("stop_admission_epoch:100", "later-epoch")
-            .unwrap();
-        assert!(
-            !store
-                .interaction_original_allowed(&admitted[0].0.id, 100)
-                .unwrap()
-        );
-        assert!(
-            store
-                .interaction_bind_epoch(&admitted[0].0.id, 100, "later-epoch")
-                .is_err()
-        );
-        store
-            .save_bot_state("stop_admission_epoch:100", "initial")
-            .unwrap();
-        store.clear_session_conversation(entry).unwrap();
-        store
-            .set_session_codex_thread(entry, "entry-native")
-            .unwrap();
-        assert!(
-            !store
-                .interaction_original_allowed(&admitted[0].0.id, 100)
-                .unwrap()
-        );
-        let conn = store.conn.lock().unwrap();
-        assert_eq!(
-            conn.query_row("SELECT count(*) FROM incoming_updates", [], |r| r
-                .get::<_, i64>(0))
-                .unwrap(),
-            0
-        );
-        assert_eq!(
-            conn.query_row(
-                "SELECT typeof(input_update) FROM interaction_creations",
-                [],
-                |r| r.get::<_, String>(0)
-            )
-            .unwrap(),
-            "text"
-        );
-        assert_eq!(
-            conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r
-                .get::<_, i64>(
-                0
-            ))
-            .unwrap(),
-            0
-        );
-    }
     #[test]
     fn receiver_capture_order_spans_channels_and_never_infers_legacy_order() {
         let (file, store, entry, binding) = setup();
@@ -6300,5 +4018,923 @@ mod tests {
             .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn grouped_live_window_is_atomic_immutable_and_never_per_clip_asr() {
+        use sha2::{Digest, Sha256};
+        let (_file, store, key, binding) = setup();
+        let dialogue = Uuid::now_v7().to_string();
+        let mut ids = Vec::new();
+        for _ in 0..32 {
+            let id = Uuid::now_v7().to_string();
+            store
+                .conversation_foreground_voice_capture(
+                    100,
+                    key,
+                    &binding,
+                    &id,
+                    clip(),
+                    false,
+                    &dialogue,
+                    None,
+                )
+                .unwrap();
+            ids.push(id);
+        }
+        let text = "Use the sole Live transcript, with uncertainty.";
+        let proof = crate::voice::PublicLiveWindow {
+            dialogue: dialogue.clone(),
+            journal_revision: "a".repeat(64),
+            journal_from: 0,
+            journal_after: 200,
+            journal_sha256: "b".repeat(64),
+            text_sha256: format!("{:x}", Sha256::digest(text)),
+            input_events: 2,
+        };
+        let intent = Uuid::now_v7().to_string();
+        let root = ids.last().unwrap();
+        // Extending Live must not expand the independent legacy source contract.
+        assert!(
+            store
+                .conversation_foreground_delegate(
+                    100,
+                    key,
+                    &binding,
+                    root,
+                    &intent,
+                    "Interpret sources",
+                    &ids
+                )
+                .is_err()
+        );
+        let mut oversized = ids.clone();
+        oversized.push(Uuid::now_v7().to_string());
+        assert!(
+            store
+                .conversation_foreground_live_delegate(
+                    100,
+                    key,
+                    &binding,
+                    root,
+                    &intent,
+                    "Interpret sources",
+                    &oversized,
+                    text,
+                    proof.clone()
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .conversation_foreground_live_delegate(
+                    101,
+                    key,
+                    &binding,
+                    root,
+                    &intent,
+                    "Interpret sources",
+                    &ids,
+                    text,
+                    proof.clone()
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .conversation_foreground_live_delegate(
+                    100,
+                    key,
+                    "stale",
+                    root,
+                    &intent,
+                    "Interpret sources",
+                    &ids,
+                    text,
+                    proof.clone()
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .conversation_foreground_live_delegate(
+                    100,
+                    key,
+                    &binding,
+                    root,
+                    &intent,
+                    "Interpret sources",
+                    &ids,
+                    "replace text",
+                    proof.clone()
+                )
+                .is_err()
+        );
+        assert_eq!(
+            store.conversation_input_read(100, key, root).unwrap().phase,
+            "foreground_captured"
+        );
+        let (saved, fresh) = store
+            .conversation_foreground_live_delegate(
+                100,
+                key,
+                &binding,
+                root,
+                &intent,
+                "Interpret sources",
+                &ids,
+                text,
+                proof.clone(),
+            )
+            .unwrap();
+        assert!(fresh);
+        assert_eq!(saved.phase, "queued");
+        assert!(saved.local_turn.is_none());
+        assert_eq!(saved.text, text);
+        assert!(saved.voice.as_ref().unwrap().transcription.is_none());
+        assert!(
+            saved
+                .foreground_delegation
+                .as_ref()
+                .unwrap()
+                .sources
+                .iter()
+                .all(|s| s.voice.as_ref().unwrap().transcription.is_none())
+        );
+        assert!(
+            !store
+                .conversation_foreground_live_delegate(
+                    100,
+                    key,
+                    &binding,
+                    root,
+                    &intent,
+                    "Interpret sources",
+                    &ids,
+                    text,
+                    proof.clone()
+                )
+                .unwrap()
+                .1
+        );
+        let later = Uuid::now_v7().to_string();
+        store
+            .conversation_foreground_voice_capture(
+                100,
+                key,
+                &binding,
+                &later,
+                clip(),
+                false,
+                &dialogue,
+                None,
+            )
+            .unwrap();
+        assert!(
+            store
+                .conversation_foreground_live_delegate(
+                    100,
+                    key,
+                    &binding,
+                    &later,
+                    &Uuid::now_v7().to_string(),
+                    "Interpret sources",
+                    std::slice::from_ref(&later),
+                    text,
+                    proof
+                )
+                .is_err()
+        );
+        assert_eq!(
+            store
+                .conversation_input_read(100, key, &later)
+                .unwrap()
+                .phase,
+            "foreground_captured"
+        );
+    }
+
+    #[test]
+    fn an_original_carries_its_client_surface_into_the_prompt_as_one_line() {
+        use crate::client_surface::{ClientSurface, Device, Surface};
+        let (_file, store, key, binding) = setup();
+        let id = Uuid::now_v7().to_string();
+        let (mut input, fresh) = store
+            .conversation_input_capture(100, key, &binding, &id, "Te hablo desde la app")
+            .unwrap();
+        assert!(fresh);
+        assert_eq!(input.client_surface(), None);
+        let web = ClientSurface {
+            surface: Surface::DaimonappWeb,
+            device: Some(Device::Phone),
+        };
+        store
+            .conversation_input_record_client(&mut input, Some(web))
+            .unwrap();
+        let read = store.conversation_input_read(100, key, &id).unwrap();
+        assert_eq!(read.client, Some(web));
+        assert_eq!(
+            read.portable_prompt(),
+            "From: DaimonApp web (phone)\nTe hablo desde la app"
+        );
+        // A retry from another client never replaces the first capture.
+        let holodeck = ClientSurface {
+            surface: Surface::Holodeck,
+            device: None,
+        };
+        let (mut retry, fresh) = store
+            .conversation_input_capture(100, key, &binding, &id, "Te hablo desde la app")
+            .unwrap();
+        assert!(!fresh);
+        store
+            .conversation_input_record_client(&mut retry, Some(holodeck))
+            .unwrap();
+        assert_eq!(retry.client, Some(web));
+        // A spoken original is voice, keeping the reported device.
+        let mut spoken = read.clone();
+        spoken.voice = Some(ConversationVoice {
+            transcription_profile: None,
+            avatar_interrupt: None,
+            late: None,
+            preserve_original: None,
+            audio_sha256: "a".repeat(64),
+            mime: "audio/webm".into(),
+            capture_stop: None,
+            transcription: None,
+        });
+        assert_eq!(
+            spoken.client_surface().unwrap().line(),
+            "From: voice (phone)"
+        );
+        // A slash command keeps its native meaning.
+        let mut command = read.clone();
+        command.text = "/goal ship it".into();
+        assert_eq!(command.portable_prompt(), "/goal ship it");
+    }
+
+    #[test]
+    fn foreground_delegation_freezes_sources_and_observes_retries() {
+        let (file, store, key, binding) = setup();
+        let dialogue = Uuid::now_v7().to_string();
+        let first = Uuid::now_v7().to_string();
+        let last = Uuid::now_v7().to_string();
+        for (id, text) in [
+            (&first, "Build a report, without publishing."),
+            (&last, "Use the corrected number nineteen."),
+        ] {
+            store
+                .conversation_foreground_capture(
+                    100,
+                    key,
+                    &binding,
+                    id,
+                    text,
+                    &dialogue,
+                    Some(Default::default()),
+                )
+                .unwrap();
+        }
+        let intent = Uuid::now_v7().to_string();
+        let formulation = "Prepare the report using nineteen; keep it private.";
+        let sources = vec![last.clone(), first.clone()];
+        assert!(
+            store
+                .conversation_foreground_delegate(
+                    100,
+                    key,
+                    &binding,
+                    &first,
+                    &intent,
+                    formulation,
+                    std::slice::from_ref(&first)
+                )
+                .is_err(),
+            "A newer correction cannot be omitted as the root"
+        );
+        assert!(
+            store
+                .conversation_foreground_delegate(
+                    100,
+                    key,
+                    "stale",
+                    &last,
+                    &intent,
+                    formulation,
+                    &sources
+                )
+                .is_err()
+        );
+        let other = Uuid::now_v7().to_string();
+        store
+            .conversation_foreground_capture(
+                100,
+                key,
+                &binding,
+                &other,
+                "Another dialogue",
+                &Uuid::now_v7().to_string(),
+                None,
+            )
+            .unwrap();
+        assert!(
+            store
+                .conversation_foreground_delegate(
+                    100,
+                    key,
+                    &binding,
+                    &last,
+                    &intent,
+                    formulation,
+                    &[last.clone(), other]
+                )
+                .is_err()
+        );
+        let (input, fresh) = store
+            .conversation_foreground_delegate(
+                100,
+                key,
+                &binding,
+                &last,
+                &intent,
+                formulation,
+                &sources,
+            )
+            .unwrap();
+        assert!(fresh);
+        assert_eq!(input.phase, "queued");
+        assert_eq!(input.text, "Use the corrected number nineteen.");
+        let frozen = input.foreground_delegation.as_ref().unwrap();
+        assert_eq!(
+            frozen
+                .sources
+                .iter()
+                .map(|s| s.id.clone())
+                .collect::<Vec<_>>(),
+            vec![first.clone(), last.clone()]
+        );
+        assert_eq!(
+            frozen.sources[0].text,
+            "Build a report, without publishing."
+        );
+        assert_eq!(frozen.sources[0].text_sha256.len(), 64);
+        assert_eq!(
+            store
+                .conversation_input_read(100, key, &first)
+                .unwrap()
+                .phase,
+            "foreground"
+        );
+        assert!(
+            !store
+                .conversation_foreground_delegate(
+                    100,
+                    key,
+                    &binding,
+                    &last,
+                    &intent,
+                    formulation,
+                    &sources
+                )
+                .unwrap()
+                .1
+        );
+        assert!(
+            store
+                .conversation_foreground_delegate(
+                    100,
+                    key,
+                    &binding,
+                    &last,
+                    &intent,
+                    "Publish it instead.",
+                    &sources
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .conversation_foreground_delegate(
+                    100,
+                    key,
+                    &binding,
+                    &last,
+                    &Uuid::now_v7().to_string(),
+                    formulation,
+                    &sources
+                )
+                .is_err()
+        );
+        drop(store);
+        let reopened = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let (saved, fresh) = reopened
+            .conversation_foreground_delegate(
+                100,
+                key,
+                &binding,
+                &last,
+                &intent,
+                formulation,
+                &sources,
+            )
+            .unwrap();
+        assert!(!fresh);
+        assert_eq!(saved.phase, "retained_unsent");
+        assert_eq!(saved.foreground_delegation, input.foreground_delegation);
+        assert!(saved.local_turn.is_none());
+    }
+
+    #[test]
+    fn foreground_voice_commit_preserves_receiving_proof_without_work() {
+        let (_file, store, key, binding) = setup();
+        let id = Uuid::now_v7().to_string();
+        let dialogue = Uuid::now_v7().to_string();
+        let voice = ConversationVoice {
+            transcription_profile: None,
+            avatar_interrupt: None,
+            late: None,
+            preserve_original: None,
+            audio_sha256: "a".repeat(64),
+            mime: "audio/wav".into(),
+            capture_stop: None,
+            transcription: None,
+        };
+        let (capture, fresh) = store
+            .conversation_foreground_voice_capture(
+                100,
+                key,
+                &binding,
+                &id,
+                voice,
+                true,
+                &dialogue,
+                Some(Default::default()),
+            )
+            .unwrap();
+        assert!(fresh);
+        assert_eq!(capture.phase, "preparing");
+        assert!(eligible_on(&store.conn.lock().unwrap(), &capture).is_err());
+        store.conversation_voice_validate(100, &id).unwrap();
+        let mut proof = voice_proof(&id);
+        proof.actual_transcriber = Some("gemini-3.8-live".into());
+        let retained = store
+            .conversation_voice_commit(100, &id, "Exact automatic interpretation", proof)
+            .unwrap();
+        assert_eq!(retained.phase, "foreground");
+        assert!(retained.local_turn.is_none());
+        let (delegated, _) = store
+            .conversation_foreground_delegate(
+                100,
+                key,
+                &binding,
+                &id,
+                &Uuid::now_v7().to_string(),
+                "An attributed derivative",
+                std::slice::from_ref(&id),
+            )
+            .unwrap();
+        let snapshot = &delegated.foreground_delegation.as_ref().unwrap().sources[0];
+        assert_eq!(snapshot.voice, retained.voice);
+        assert_eq!(snapshot.text, retained.text);
+    }
+
+    #[test]
+    fn playback_context_is_immutable_advisory_and_survives_restart() {
+        let (file, store, key, binding) = setup();
+        let id = Uuid::now_v7().to_string();
+        let playback = ConversationPlayback {
+            source: "native:77".into(),
+            revision: "b".repeat(64),
+            segment_offset: 240,
+            word_offset: Some(260),
+            position_millis: 3700,
+            duration_millis: Some(12000),
+            state: "interrupted".into(),
+        };
+        let (input, fresh) = store
+            .conversation_input_capture_files(
+                100,
+                key,
+                &binding,
+                &id,
+                "A different topic",
+                None,
+                None,
+                Some(playback.clone()),
+                vec![],
+                false,
+            )
+            .unwrap();
+        assert!(fresh);
+        assert_eq!(input.text, "A different topic");
+        assert!(input.focus.is_none());
+        assert!(input.reply.is_none());
+        let (_, fresh) = store
+            .conversation_input_capture_files(
+                100,
+                key,
+                &binding,
+                &id,
+                "A different topic",
+                None,
+                None,
+                Some(playback.clone()),
+                vec![],
+                false,
+            )
+            .unwrap();
+        assert!(!fresh);
+        let mut changed = playback.clone();
+        changed.position_millis += 1;
+        assert!(
+            store
+                .conversation_input_capture_files(
+                    100,
+                    key,
+                    &binding,
+                    &id,
+                    "A different topic",
+                    None,
+                    None,
+                    Some(changed),
+                    vec![],
+                    false,
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .conversation_input_capture_files(
+                    200,
+                    key,
+                    &binding,
+                    &Uuid::now_v7().to_string(),
+                    "Other owner",
+                    None,
+                    None,
+                    Some(playback.clone()),
+                    vec![],
+                    false,
+                )
+                .is_err()
+        );
+        drop(store);
+        let reopened = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let input = reopened.conversation_input_read(100, key, &id).unwrap();
+        assert_eq!(input.playback, Some(playback));
+        assert_eq!(input.text, "A different topic");
+        assert!(input.focus.is_none());
+    }
+
+    #[test]
+    fn capture_stop_is_immutable_device_context() {
+        for reason in ["duration_limit", "audio_flush_unconfirmed"] {
+            let (_file, store, key, binding) = setup();
+            let id = Uuid::now_v7().to_string();
+            let mut limited = clip();
+            limited.capture_stop = Some(reason.into());
+            store
+                .conversation_voice_capture(100, key, &binding, &id, limited.clone(), true)
+                .unwrap();
+            assert!(
+                !store
+                    .conversation_voice_capture(100, key, &binding, &id, limited, true)
+                    .unwrap()
+                    .1
+            );
+            assert!(
+                store
+                    .conversation_voice_capture(100, key, &binding, &id, clip(), true)
+                    .is_err()
+            );
+            let saved = store
+                .conversation_voice_commit(
+                    100,
+                    &id,
+                    "A plausible complete sentence.",
+                    voice_proof(&id),
+                )
+                .unwrap();
+            assert_eq!(saved.text, "A plausible complete sentence.");
+            let proof = saved
+                .voice
+                .as_ref()
+                .unwrap()
+                .transcription
+                .as_ref()
+                .unwrap();
+            assert_eq!(proof.capture_stop.as_deref(), Some(reason));
+            assert_eq!(
+                store
+                    .conversation_input_read(100, key, &id)
+                    .unwrap()
+                    .voice
+                    .unwrap()
+                    .capture_stop
+                    .as_deref(),
+                Some(reason)
+            );
+            let legacy: ConversationVoice = serde_json::from_value(
+                serde_json::json!({"audio_sha256":"a".repeat(64),"mime":"audio/wav"}),
+            )
+            .unwrap();
+            assert!(legacy.capture_stop.is_none());
+            assert!(
+                serde_json::to_value(legacy)
+                    .unwrap()
+                    .get("capture_stop")
+                    .is_none()
+            );
+            let mut invalid = clip();
+            invalid.capture_stop = Some("complete request".into());
+            assert!(invalid.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn durable_task_reply_is_untrusted_context_not_a_question_answer_or_completion() {
+        let (_file, store, key, binding) = setup();
+        let hint = ConversationReply {
+            source: format!("task:{}", "a".repeat(32)),
+            revision: "b".repeat(64),
+            context_only: true,
+        };
+        let (input, _) = store
+            .conversation_input_capture_reply(
+                100,
+                key,
+                &binding,
+                &Uuid::now_v7().to_string(),
+                "Here is what I observed",
+                Some(hint.clone()),
+            )
+            .unwrap();
+        assert_eq!(input.text, "Here is what I observed");
+        assert_eq!(input.reply, Some(hint.clone()));
+        assert!(input.focus.is_none());
+        assert!(
+            store
+                .conversation_input_capture_reply(
+                    100,
+                    key,
+                    &binding,
+                    &Uuid::now_v7().to_string(),
+                    "An explicit native answer",
+                    Some(ConversationReply {
+                        context_only: false,
+                        ..hint.clone()
+                    })
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .conversation_input_capture_reply(
+                    100,
+                    key,
+                    &binding,
+                    &Uuid::now_v7().to_string(),
+                    "Bad hint",
+                    Some(ConversationReply {
+                        source: "task:not-an-id".into(),
+                        ..hint
+                    })
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn voice_capture_precedes_later_text_and_cannot_admit_partial_or_replaced_source() {
+        let (_file, store, key, binding) = setup();
+        let id = Uuid::now_v7().to_string();
+        let (pending, fresh) = store
+            .conversation_voice_capture(100, key, &binding, &id, clip(), true)
+            .unwrap();
+        assert!(fresh);
+        assert_eq!(pending.phase, "preparing");
+        assert!(pending.text.is_empty());
+        assert!(eligible_on(&store.conn.lock().unwrap(), &pending).is_err());
+        store.conversation_voice_validate(100, &id).unwrap();
+        let later = Uuid::now_v7().to_string();
+        store
+            .conversation_input_capture(100, key, &binding, &later, "Use the later correction")
+            .unwrap();
+        let mut wrong = voice_proof(&id);
+        wrong.audio_sha256 = "b".repeat(64);
+        assert!(
+            store
+                .conversation_voice_commit(100, &id, "Wrong source", wrong)
+                .is_err()
+        );
+        let ready = store
+            .conversation_voice_commit(
+                100,
+                &id,
+                "Earlier automatic interpretation",
+                voice_proof(&id),
+            )
+            .unwrap();
+        assert_eq!(ready.phase, "retained");
+        store.conversation_input_event(100, &id, E::Queue).unwrap();
+        let original = store
+            .conversation_voice_capture(100, key, &binding, &id, clip(), true)
+            .unwrap();
+        assert!(!original.1);
+        assert_eq!(original.0.phase, "queued");
+        assert!(
+            store
+                .conversation_input_capture(
+                    100,
+                    key,
+                    &binding,
+                    &id,
+                    "Earlier automatic interpretation"
+                )
+                .is_err()
+        );
+        let mut changed = clip();
+        changed.audio_sha256 = "b".repeat(64);
+        assert!(
+            store
+                .conversation_voice_capture(100, key, &binding, &id, changed, true)
+                .is_err()
+        );
+        let order:Vec<String>=store.conn.lock().unwrap().prepare("SELECT event_id FROM original_ingress_order WHERE channel='conversation' ORDER BY id").unwrap().query_map([],|r|r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        assert_eq!(order, vec![id, later]);
+    }
+
+    #[test]
+    fn restored_grant_or_binding_cannot_revive_an_original_input() {
+        for change in ["clear", "revoke"] {
+            let (_file, store, key, binding) = setup();
+            let id = Uuid::now_v7().to_string();
+            store
+                .conversation_input_capture(100, key, &binding, &id, "Keep original authority")
+                .unwrap();
+            store.conversation_input_event(100, &id, E::Queue).unwrap();
+            if change == "clear" {
+                store.clear_session_conversation(key).unwrap();
+                store.set_session_codex_thread(key, "entry-native").unwrap();
+            } else {
+                let conn = store.conn.lock().unwrap();
+                conn.execute("UPDATE users SET allowed=0 WHERE tg_user_id=100", [])
+                    .unwrap();
+                conn.execute("UPDATE users SET allowed=1 WHERE tg_user_id=100", [])
+                    .unwrap();
+            }
+            let input = store.conversation_input_read(100, key, &id).unwrap();
+            assert!(input.retired, "{change}");
+            assert!(eligible_on(&store.conn.lock().unwrap(), &input).is_err());
+        }
+    }
+
+    #[test]
+    fn private_matrix_work_needs_the_writer_and_is_unconfirmed_after_a_restart() {
+        use crate::interaction::{ForegroundEngine, MatrixDestination};
+        use crate::store::{MatrixAuthor, WeOriginal, WePhase};
+        use serde_json::json;
+        let (file, store, key, binding) = setup();
+        let body = |name: &str| MatrixDestination::Body {
+            being_ref: format!("dm:being:v1:{}", "A".repeat(43)),
+            embodiment_id: format!("embodiment:{name}"),
+        };
+        let sender = body("sender");
+        let receiver = body("claude");
+        let source = MatrixAuthor {
+            being_ref: format!("dm:being:v1:{}", "A".repeat(43)),
+            embodiment_id: "embodiment:claude".into(),
+        };
+        let start = |store: &Store, taken: bool| {
+            let id = Uuid::now_v7().to_string();
+            let (input, _) = store
+                .conversation_private_matrix_capture(
+                    100,
+                    key,
+                    &binding,
+                    &id,
+                    "Synthetic input",
+                    &sender,
+                    &receiver,
+                    true,
+                    None,
+                )
+                .unwrap();
+            let selection = input.private_matrix.as_ref().unwrap();
+            let original = WeOriginal {
+                schema: "daimon-gateway.matrix-we-original/v1".into(),
+                event_id: Uuid::now_v7().to_string(),
+                author: "embodiment:sender".into(),
+                thread_id: selection.thread_id.clone(),
+                receipt_event_id: Uuid::now_v7().to_string(),
+                text: input.text.clone(),
+            };
+            assert!(
+                store
+                    .conversation_private_matrix_claim(100, key, &id)
+                    .unwrap()
+            );
+            store
+                .conversation_private_matrix_record_origin(
+                    100,
+                    key,
+                    &id,
+                    Some(PrivateMatrixOrigin {
+                        message_id: original.event_id.clone(),
+                        receipt_event_id: original.receipt_event_id.clone(),
+                        message_hash: "a".repeat(64),
+                    }),
+                )
+                .unwrap();
+            let attempt = store
+                .we_start(
+                    100,
+                    key,
+                    ForegroundEngine::Claude,
+                    source.clone(),
+                    json!({"fixture": "body"}),
+                    original.clone(),
+                    Some(&input),
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+            let native = Uuid::new_v4().to_string();
+            let declare_exposure = || {
+                store.we_transition(
+                    100,
+                    key,
+                    &attempt,
+                    WePhase::Starting,
+                    WePhase::ProviderExposed,
+                    json!({"native_session_id": native, "native_session_scope": "a".repeat(64)}),
+                )
+            };
+            if taken {
+                // Simulate another Gateway taking the SQLite writer lease
+                // after selection but before this old worker's commit.
+                let conn = rusqlite::Connection::open(file.path()).unwrap();
+                conn.execute(
+                    "UPDATE app_instance_lock SET instance_id='successor' WHERE key='main'",
+                    [],
+                )
+                .unwrap();
+                assert!(!declare_exposure().unwrap());
+                conn.execute(
+                    "UPDATE app_instance_lock SET instance_id=?1 WHERE key='main'",
+                    [&store.instance_id],
+                )
+                .unwrap();
+            }
+            assert!(declare_exposure().unwrap());
+            (id, original, attempt)
+        };
+        let (id, original, attempt) = start(&store, false);
+        let reply = WeOriginal {
+            schema: original.schema,
+            event_id: Uuid::now_v7().to_string(),
+            author: source.embodiment_id.clone(),
+            thread_id: original.thread_id,
+            receipt_event_id: Uuid::now_v7().to_string(),
+            text: "Synthetic reply".into(),
+        };
+        for (from, to, outcome) in [
+            (
+                WePhase::ProviderExposed,
+                WePhase::Returning,
+                json!({"text": reply.text}),
+            ),
+            (
+                WePhase::Returning,
+                WePhase::Delivered,
+                json!({"message_id": reply.event_id}),
+            ),
+        ] {
+            assert!(
+                store
+                    .we_transition(100, key, &attempt, from, to, outcome)
+                    .unwrap()
+            );
+        }
+        store
+            .conversation_private_matrix_record_reply(100, key, &id, reply)
+            .unwrap();
+        drop(store);
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let (interrupted_id, _, continuation) = start(&store, true);
+        assert_ne!(continuation.session_id, attempt.session_id);
+        // Lose the process after authorization. The next original must not
+        // wait for the interrupted one.
+        drop(store);
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let lost = store
+            .conversation_input_read(100, key, &interrupted_id)
+            .unwrap();
+        assert_eq!(lost.phase, "matrix_received");
+        assert_eq!(
+            store.conversation_input_projected_phase(&lost).unwrap(),
+            "claude_unconfirmed"
+        );
+        let (_, _, successor) = start(&store, false);
+        assert_ne!(successor.session_id, continuation.session_id);
     }
 }

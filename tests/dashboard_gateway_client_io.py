@@ -3,7 +3,7 @@
 
 A synthetic journal stands in for the receiving control socket; the real
 owner socket, SQLite journal and idempotency are qualified in
-tests/conversation_http_io.py. No model, native process or Telegram is used.
+tests/gateway_client_conformance_io.py. No model, native process or Telegram is used.
 """
 from contextlib import closing
 import hashlib
@@ -755,7 +755,6 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
             flag.executescript('''CREATE TABLE owners(conversation TEXT PRIMARY KEY, engine TEXT NOT NULL);
                 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE journal(seq INTEGER PRIMARY KEY AUTOINCREMENT, conversation TEXT NOT NULL, applied INTEGER DEFAULT 0);''')
-            flag.execute("INSERT INTO meta VALUES('old_engine_off', 'true')")
             flag.executemany("INSERT INTO owners VALUES(?, 'new')", [('100:7',), ('100:9',)])
         now = time.time()
         recent_ms = int((now - 20) * 1000)
@@ -810,7 +809,7 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
         self.provider.receiver['engine_flag'] = {'store': str(flag_path)}
         self.config['activity_state_dir'] = str(activity_dir)
         self.config['core_state_root'] = str(state_root)
-        # Old Gateway portable_status falsely says 100:7 is queued with goal_state unknown.
+        # The Gateway's portable_status falsely says 100:7 is queued with goal_state unknown.
         def ws_presentation(command):
             if command.startswith('input topic-projects '):
                 raise ProviderUnavailable('No topic projects')
@@ -847,10 +846,10 @@ socket_path={json.dumps(str(self.root / 'no-socket'))}
         self.assertEqual((by_key['100:9']['execution'], by_key['100:9']['goal_state'], by_key['100:9']['fresh']),
                          ('unknown', 'unknown', False))
         self.assertIsNone(by_key['100:9']['runtime'])
-        # 100:10 sleeping in old engine with kept original.
+        # 100:10 sleeping in Gateway with kept original.
         self.assertTrue(by_key['100:10']['sleeping'])
         self.assertEqual(by_key['100:10']['waiting_count'], 1)
-        # When old Gateway state read times out (12 s limit), session_workspace AND session_view history still load!
+        # When the Gateway's state read times out (12 s limit), session_workspace AND session_view history still load!
         native = self.root / 'native'
         (native / 'sessions').mkdir(parents=True)
         rollout = native / 'sessions' / 'old-10.jsonl'

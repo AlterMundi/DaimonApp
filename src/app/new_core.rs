@@ -1,15 +1,15 @@
-//! The old Gateway as the receiver and backend of conversations the new core
+//! The Gateway as the receiver and backend of conversations the new core
 //! owns (#1785). The Gateway keeps receiving Telegram, producing the
 //! heartbeat and serving DaimonApp; for a conversation the flag names the new
 //! core's, these bridges hand that work over through the flag journal instead
-//! of a native turn of this engine, and bring the new core's app answers back:
+//! of a native turn of this Gateway, and bring the new core's app answers back:
 //!
 //! - **Heartbeat.** A non-empty batch (Messaging lane, Reports review, any
 //!   lane) is journaled once as a self-contained item; the batch is recorded
 //!   as reviewed once the new core's entry applied it (see
 //!   `store::heartbeat::bridge`).
 //! - **Tribe and voice.** The paired human's Tribu request and a transcribed
-//!   voice capture are journaled instead of taking this engine's route.
+//!   voice capture are journaled instead of taking this Gateway's route.
 //! - **DaimonApp.** A web or voice submission, or the human's message routed
 //!   from the app to a topic of the new core, is journaled with its return
 //!   address (surface `web`, the app conversation and input). The new core
@@ -17,7 +17,7 @@
 //!   the app conversation, where the audio client speaks it, and records its
 //!   receipt.
 use super::*;
-use crate::engine_flag::{EntryPoint, IngressKind, Route};
+use crate::engine_flag::{EntryPoint, IngressKind};
 use crate::store::ReturnDispatch;
 use serde_json::{Value, json};
 
@@ -50,59 +50,34 @@ pub(super) fn owned_by_new(app: &App, k: SessionKey) -> bool {
     app.shared.engine_flag.foreign(k).unwrap_or(false)
 }
 
-/// The owner of the conversation cannot be asked now whether it takes work:
-/// it is moving between engines, or its engine has no door here.
-pub(super) fn cannot_ask(app: &App, k: SessionKey) -> Option<&'static str> {
-    let flag = &app.shared.engine_flag;
-    let asked = || {
-        Ok::<_, anyhow::Error>(if flag.handover_in_progress(k)? {
-            Some("moving")
-        } else if flag.foreign(k)? && flag.door(k)?.is_none() {
-            Some(OWNER_UNREADABLE)
-        } else {
-            None
-        })
-    };
-    asked().unwrap_or(Some(OWNER_UNREADABLE))
-}
-
 const OWNER_UNREADABLE: &str = "owner_unreadable";
 
-/// Why the engine that has the conversation now takes no work, its Stop
-/// included; `None`: it does. Asked before something that may be charged.
+/// The door of the conversation's entry; why it cannot be asked now, if it has
+/// none here.
+fn asked_at(app: &App, k: SessionKey) -> Result<std::path::PathBuf, &'static str> {
+    let door = app.shared.engine_flag.door(k);
+    door.ok().flatten().ok_or(OWNER_UNREADABLE)
+}
+
+/// The entry of the conversation cannot be asked now whether it takes work.
+pub(super) fn cannot_ask(app: &App, k: SessionKey) -> Option<&'static str> {
+    asked_at(app, k).err()
+}
+
+/// Why the conversation's entry takes no work now, its Stop included; `None`:
+/// it does. Asked before something that may be charged.
 pub(super) async fn takes_no_work(app: &App, k: SessionKey) -> Option<&'static str> {
-    if let Some(why) = cannot_ask(app, k) {
-        return Some(why);
-    }
-    let flag = &app.shared.engine_flag;
-    let door = match flag.foreign(k).and_then(|foreign| {
-        Ok(match foreign {
-            true => Some(flag.door(k)?.context("The conversation has no door")?),
-            false => None,
-        })
-    }) {
+    let door = match asked_at(app, k) {
         Ok(door) => door,
-        Err(_) => return Some(OWNER_UNREADABLE),
+        Err(why) => return Some(why),
     };
-    let takes = match door {
-        Some(door) => crate::engine_door::takes_work(&door, crate::engine_flag::key(k).as_str())
-            .await
-            .map_err(|error| {
-                tracing::warn!("The new engine did not say if it takes work: {error:#}")
-            }),
-        // This engine's own Stop is its store's fence, read with the claim.
-        None => flag
-            .try_direct(k)
-            .map(|route| {
-                let _confirm = flag.confirm_on_drop(route);
-                route != Route::Journaled
-            })
-            .map_err(|error| tracing::warn!("The conversation's owner cannot be read: {error:#}")),
-    };
-    match takes {
+    match crate::engine_door::takes_work(&door, crate::engine_flag::key(k).as_str()).await {
         Ok(true) => None,
         Ok(false) => Some("held"),
-        Err(()) => Some(OWNER_UNREADABLE),
+        Err(error) => {
+            tracing::warn!("The new core did not say if it takes work: {error:#}");
+            Some(OWNER_UNREADABLE)
+        }
     }
 }
 
@@ -152,7 +127,7 @@ pub(super) async fn journal_heartbeat(app: &App, selected: ReturnDispatch) -> Re
         |profile| super::private_projection::journaled_hints(&profile, &batch),
     );
     let text = batch_text(&batch) + &hints;
-    let route = flag.admit(
+    flag.admit(
         entry,
         EntryPoint::Heartbeat,
         IngressKind::Return,
@@ -162,11 +137,6 @@ pub(super) async fn journal_heartbeat(app: &App, selected: ReturnDispatch) -> Re
                    "dedup": dedup, "text": text})
         },
     )?;
-    let _confirm = flag.confirm_on_drop(route);
-    anyhow::ensure!(
-        route == Route::Journaled,
-        "The heartbeat conversation is this engine's again; the batch stays known-unsent"
-    );
     store.heartbeat_journaled(&id, attempt)
 }
 
@@ -217,28 +187,6 @@ pub(super) fn settle_heartbeat(app: &App, human: i64, entry: SessionKey) -> Resu
     Ok(())
 }
 
-/// This engine took a journaled batch back, as a retained return of its own
-/// that reaches the conversation once: nobody else will say what became of the
-/// batch, so it ends here, unreviewed. If that fails it stays held, which is an
-/// incident of its lane once its bound passes.
-pub(super) fn heartbeat_taken_back(app: &App, payload: &Value) {
-    let store = &app.shared.store;
-    let batch = &payload["heartbeat"];
-    let (Some(id), Some(revision)) = (batch["return_id"].as_str(), batch["revision"].as_str())
-    else {
-        return;
-    };
-    let settled = store.heartbeat_return_revision(id).and_then(|known| {
-        if known.is_some() {
-            store.heartbeat_journal_unreviewed(id, revision)?;
-        }
-        Ok(())
-    });
-    if let Err(error) = settled {
-        tracing::warn!(batch = %id, "Heartbeat batch taken back but not settled: {error:#}");
-    }
-}
-
 /// What the new core receives for the paired human's Tribu request.
 pub(super) fn tribe_text(record: &Value) -> String {
     let request = record["text"].as_str().unwrap_or_default();
@@ -261,18 +209,13 @@ pub(super) fn journal_tribe(
     record: &Value,
 ) -> Result<Value> {
     let dedup = format!("tribu:{source_id}");
-    let route = app.shared.engine_flag.admit(
+    app.shared.engine_flag.admit(
         k,
         EntryPoint::Matrix,
         IngressKind::Human,
         &dedup,
         || json!({"tribe": record, "dedup": dedup, "text": tribe_text(record)}),
     )?;
-    let _confirm = app.shared.engine_flag.confirm_on_drop(route);
-    anyhow::ensure!(
-        route == Route::Journaled,
-        "The Tribu conversation is this engine's again; retry the admission"
-    );
     Ok(json!({"id": dedup, "state": "journaled", "duplicate": false}))
 }
 
@@ -335,59 +278,22 @@ pub(super) fn staged_files(
     Ok(staged)
 }
 
-/// The files that go with an app original, ready before it is admitted. Whoever
-/// has the conversation then is only known by its admission, and without them
-/// what came with a file would be read as words alone, which may be an order
-/// (SabioAstra on #1788): so also while it is this engine's, whenever the flag
-/// may journal it. What nobody takes goes with the sweep of the staged ones.
-pub(super) fn files_to_hand(
-    app: &App,
-    entry: SessionKey,
-    files: &[crate::files::FileReference],
-    visual: Option<&crate::visual::VisualSelection>,
-) -> Result<Vec<Value>> {
-    if !app.shared.engine_flag.engaged(entry)? {
-        return Ok(Vec::new());
-    }
-    staged_files(app, files, visual)
-}
-
 /// Admits an app original that is not a typed request (a transcribed voice
 /// capture, or a message whose selection named no other session) as the typed
-/// one is: in the order of the conversation's journal, which it may begin the
-/// move of. `Journaled`: with its files, for the engine that has it, or will.
-/// Else it is this engine's, under the admission returned.
-pub(super) fn admit_input(app: &App, input: &crate::store::ConversationInput) -> Result<Route> {
-    super::telegram_ingress::moves_from_app(app, input.entry, input.human)?;
-    hand_input(app, input)
-}
-
-fn hand_input(app: &App, input: &crate::store::ConversationInput) -> Result<Route> {
+/// one is: in the order of the conversation's journal, with its files.
+pub(super) fn admit_input(app: &App, input: &crate::store::ConversationInput) -> Result<()> {
     let (human, entry, id) = (input.human, input.entry, input.id.as_str());
     let flag = &app.shared.engine_flag;
-    let files = files_to_hand(app, entry, &input.files, input.visual.as_ref())?;
+    let files = staged_files(app, &input.files, input.visual.as_ref())?;
     let dedup = format!("web:{id}");
-    let route = flag.admit(entry, EntryPoint::Web, IngressKind::Human, &dedup, || {
+    flag.admit(entry, EntryPoint::Web, IngressKind::Human, &dedup, || {
         json!({"text": input.text, "client_id": id, "author": human,
                "voice": input.voice.is_some(), "files": files,
                "client": input.client_surface(),
                "return": web_return(entry, id)})
     })?;
-    if route == Route::Journaled {
-        app.shared.store.conversation_input_journaled(human, id)?;
-        say_asleep(app, entry, id, None);
-    }
-    Ok(route)
-}
-
-/// The same, of one that is only for the new core.
-pub(super) fn journal_input(app: &App, input: &crate::store::ConversationInput) -> Result<()> {
-    let route = hand_input(app, input)?;
-    let _confirm = app.shared.engine_flag.confirm_on_drop(route);
-    anyhow::ensure!(
-        route == Route::Journaled,
-        "The conversation is this engine's again; the original stays retained"
-    );
+    app.shared.store.conversation_input_journaled(human, id)?;
+    say_asleep(app, entry, id, None);
     Ok(())
 }
 
@@ -396,26 +302,20 @@ pub(super) fn journal_input(app: &App, input: &crate::store::ConversationInput) 
 /// (`asked_at`, ms) is interrupted, that turn alone, and the request is
 /// journaled after it, so it is the next turn (SabioAstra r6 #1797-2). No
 /// Stop or Resume of the conversation: nothing is paused, and a Stop the
-/// person gives, before or after, stays theirs. In the conversation's order, as
-/// every message: `Journaled` also while it moves; else it is this engine's,
-/// under the admission returned.
+/// person gives, before or after, stays theirs.
 pub(super) fn admit_interruption(
     app: &App,
     input: &crate::store::ConversationInput,
     asked_at: u64,
-) -> Result<Route> {
-    let flag = &app.shared.engine_flag;
-    let route = flag.admit(
+) -> Result<()> {
+    app.shared.engine_flag.admit(
         input.entry,
         EntryPoint::Web,
         IngressKind::Control,
         &format!("web:{}:interrupt", input.id),
         || json!({"op": "interrupt", "asked_at": asked_at, "client_id": input.id, "author": input.human}),
     )?;
-    if route == Route::Journaled {
-        journal_input(app, input)?;
-    }
-    Ok(route)
+    admit_input(app, input)
 }
 
 /// Queues a command typed in the app for the conversation of the new core it
@@ -428,19 +328,16 @@ pub(super) fn queue_command(app: &App, k: SessionKey, dedup: &str, item: &Value)
     match app.shared.engine_flag.admit_command(k, dedup, item)? {
         Some(A::Queued { .. }) => Ok(()),
         Some(A::NotTaken) => anyhow::bail!(
-            "{name} is not available from the app in this conversation yet: the release that serves it does not take it. Nothing was changed"
+            "{name} is not available from the app in this conversation yet: it was not opened yet, and what you write to it opens it, or the release that serves it does not take commands. Nothing was changed"
         ),
-        Some(A::Moving) => anyhow::bail!(
-            "The conversation is moving between engines now: {name} was not taken and nothing was changed. Send it again in a moment"
-        ),
-        Some(A::OldEngine) | None => anyhow::bail!(
+        Some(A::OldEngine | A::Moving) | None => anyhow::bail!(
             "The conversation has just changed engine: {name} was not taken and nothing was changed. Send it again"
         ),
     }
 }
 
 /// Answers in the app the commands no entry takes any more (an earlier
-/// release serves the conversation, the old engine has it back, or nobody
+/// release serves the conversation, the Gateway has it back, or nobody
 /// took it in time), each once.
 pub(super) fn answer_closed_commands(app: &App) {
     let closed = match app.shared.engine_flag.closed_commands() {
@@ -488,7 +385,7 @@ pub(super) fn answer_closed(app: &App, closed: &[daimon_engine_flag::ClosedComma
 }
 
 /// Takes the names persons gave conversations of the new core: the app lists
-/// and selects a Topic by the name this engine's store has.
+/// and selects a Topic by the name this Gateway's store has.
 pub(super) fn take_renames(app: &App) {
     let taken = app.shared.engine_flag.renames().and_then(|renames| {
         for (conversation, name) in renames {
@@ -532,35 +429,27 @@ pub(super) fn answer_in_app(
 /// topic is being opened.
 const OPENING_SAID_MS: u64 = 10 * 60 * 1_000;
 
-/// What a person reads in a conversation that stays with the old engine: that
-/// nobody answers there, what becomes of what they sent, and to go on in another
-/// of their conversations. It names none. `engine`: the old engine serves, and
-/// could not go on here.
-pub(super) fn stays_text(shared: &AppShared, stop: bool, engine: bool) -> &'static str {
-    match (super::support::spanish(shared), stop, engine) {
-        (true, _, true) => {
-            "Tu mensaje quedó guardado, pero esta conversación no pudo seguir: su sesión anterior no está disponible. No es seguro que se pueda recuperar. Lo que se habló acá se puede seguir leyendo. Para seguir ahora, escribí en otra de tus conversaciones."
-        }
-        (false, _, true) => {
-            "Your message is kept, but this conversation could not go on: its earlier session is not available. It is not certain that it can be recovered. What was said here can still be read. To go on now, write in another of your conversations."
-        }
-        (true, true, _) => {
+/// What a person reads in a conversation where nobody answers any more: that,
+/// what becomes of what they sent, and to go on in another of their
+/// conversations. It names none.
+pub(super) fn stays_text(shared: &AppShared, stop: bool) -> &'static str {
+    match (super::support::spanish(shared), stop) {
+        (true, true) => {
             "Acá no hay nada en marcha, y en esta conversación ya no contesta nadie. Lo que se habló acá se puede seguir leyendo."
         }
-        (false, true, _) => {
+        (false, true) => {
             "Nothing is running here, and nobody answers in this conversation any more. What was said here can still be read."
         }
-        (true, false, _) => {
+        (true, false) => {
             "En esta conversación ya no contesta nadie. Tu mensaje queda guardado, pero no se va a contestar. Lo que se habló acá se puede seguir leyendo. Para seguir, escribí en otra de tus conversaciones."
         }
-        (false, false, _) => {
+        (false, false) => {
             "Nobody answers in this conversation any more. Your message is kept, but it will not be answered. What was said here can still be read. To go on, write in another of your conversations."
         }
     }
 }
 
-/// One thing that a person sent to a conversation that stays with this engine
-/// switched off, and what they are to be told of it.
+/// One thing that a person sent to a conversation where nobody answers, and what they are to be told of it.
 pub(super) struct Untold {
     pub(super) text: &'static str,
     /// The answer's id: of this message, whoever tells it and whenever.
@@ -591,7 +480,7 @@ pub(super) fn untold(
     let one = |e: daimon_engine_flag::JournalEntry| {
         let field = |v: &Value| v.as_str().map(str::to_owned);
         Untold {
-            text: stays_text(shared, e.is_stop(), false),
+            text: stays_text(shared, e.is_stop()),
             id: format!("stays-{}", e.seq),
             address: e.address(),
             client: field(&e.payload["return"]["message"])
@@ -615,11 +504,9 @@ pub(super) fn tell_in_app(app: &App, k: SessionKey, human: i64, of: &Untold) -> 
     app.shared.engine_flag.close_told(k, human, of.seq, &shown)
 }
 
-/// What a person is told of a message to a conversation of the switched-off
-/// old engine (`old_engine_off`): kept, not running, and when it will. Where
-/// its topics open by themselves on the new one, that this one is being opened,
-/// once for the messages that come together. Of a new topic that nobody ever
-/// served and that nobody opens, once, that it could not be opened yet.
+/// What a person is told of a message to a conversation that no entry has yet:
+/// kept, and not answered until it opens. Of a new topic that waits for the new
+/// core, once for the messages that come while nobody opens it.
 pub(super) fn asleep_text(
     app: &App,
     k: SessionKey,
@@ -635,9 +522,7 @@ pub(super) fn asleep_text(
             .interaction
             .as_ref()
             .is_some_and(|cfg| cfg.human_id == human && cfg.chat_id == k.chat_id);
-    let opens = theirs && flag.opens_asleep().unwrap_or(false);
-    let unborn = theirs && !opens && super::unopened::unborn(shared, k).unwrap_or(false);
-    if opens || unborn {
+    if theirs && super::unopened::unborn(shared, k).unwrap_or(false) {
         if stop {
             return Some(if spanish {
                 "Listo: no abro este Topic. Lo que escribiste queda guardado. Para seguir, mandá /resume y lo abro."
@@ -649,8 +534,7 @@ pub(super) fn asleep_text(
         let held = flag.held(human).unwrap_or_default();
         if let Some(held) = held.iter().find(|h| h.conversation == id) {
             // One that nobody opens was told so with the first that came since.
-            let nobody = (flag.nobody_opens_since().ok().flatten()).filter(|_| unborn);
-            let told = |before| match nobody {
+            let told = |before| match flag.nobody_opens_since().ok().flatten() {
                 Some(since) => before >= since,
                 None => held.at.saturating_sub(before) < OPENING_SAID_MS,
             };
@@ -664,24 +548,17 @@ pub(super) fn asleep_text(
                     "This Topic is stopped. Your message is kept and is not answered until you send /resume. You need not send it again."
                 });
             }
-            if unborn {
-                return Some(if spanish {
-                    "Todavía no pude abrir este Topic nuevo, así que nadie lo atiende por ahora. Tu mensaje está guardado y se contesta acá, en orden, cuando se abra. No hace falta reenviarlo."
-                } else {
-                    "I could not open this new Topic yet, so nothing is working on it yet. Your message is kept and is answered here, in order, when it opens. You need not send it again."
-                });
-            }
             return Some(if spanish {
-                "Este Topic estaba dormido y lo estoy abriendo en el motor nuevo. Tu mensaje está guardado y te contesto acá cuando abra; puede tardar unos minutos. No hace falta reenviarlo."
+                "Todavía no pude abrir este Topic nuevo, así que nadie lo atiende por ahora. Tu mensaje está guardado y se contesta acá, en orden, cuando se abra. No hace falta reenviarlo."
             } else {
-                "This Topic was asleep and I am opening it on the new engine. Your message is kept and I answer you here when it opens; it can take some minutes. You need not send it again."
+                "I could not open this new Topic yet, so nothing is working on it yet. Your message is kept and is answered here, in order, when it opens. You need not send it again."
             });
         }
     }
     Some(if spanish {
-        "Tu mensaje quedó guardado, pero todavía no lo atiende nadie: el motor que atendía esta conversación está apagado. Se atenderá, en orden, cuando la conversación pase al motor nuevo. No hace falta reenviarlo."
+        "Tu mensaje quedó guardado, pero todavía no lo atiende nadie: esta conversación no está abierta. Se atenderá, en orden, cuando se abra. No hace falta reenviarlo."
     } else {
-        "Your message is saved, but nothing is working on it yet: the engine that served this conversation is switched off. It will be handled, in order, when the conversation moves to the new engine. You need not send it again."
+        "Your message is saved, but nothing is working on it yet: this conversation is not open. It will be handled, in order, when it opens. You need not send it again."
     })
 }
 
@@ -716,7 +593,7 @@ pub(super) fn say_asleep(app: &App, k: SessionKey, client: &str, at: Option<Sess
         text,
     );
     if let Err(error) = said {
-        tracing::warn!("Could not say that the old engine is off: {error:#}");
+        tracing::warn!("Could not say that what they wrote waits: {error:#}");
     }
 }
 
@@ -945,7 +822,7 @@ fn give_up_or_wait(app: &App, d: &daimon_engine_flag::GatewayDelivery, error: &a
         return;
     }
     let mut receipt = format!("unshown:{failure}");
-    // `str::floor_char_boundary` is newer than the old engine's MSRV (1.85).
+    // `str::floor_char_boundary` is newer than the Gateway's MSRV (1.85).
     let mut end = receipt.len().min(512);
     while !receipt.is_char_boundary(end) {
         end -= 1;

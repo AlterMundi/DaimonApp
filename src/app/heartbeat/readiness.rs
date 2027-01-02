@@ -92,25 +92,7 @@ fn loop_alive(app: &App) -> bool {
             .is_ok_and(|task| task.as_ref().is_some_and(|t| !t.is_finished()))
 }
 
-/// The session of this engine that would take a batch, proven idle.
-async fn native_idle(app: &App, entry: SessionKey) -> Result<crate::models::SessionRecord> {
-    let session = app
-        .shared
-        .store
-        .get_session(entry)?
-        .context("native_binding_unavailable")?;
-    anyhow::ensure!(!session.busy, "native_busy");
-    let reason = app
-        .shared
-        .codex
-        .bounded_idle_readiness(&session)
-        .await
-        .map_err(|_| anyhow::anyhow!("native_observation_unavailable"))?;
-    anyhow::ensure!(reason == "ready", reason);
-    Ok(session)
-}
-
-pub(in crate::app) async fn annotate(app: &App, human: i64, entry: SessionKey, value: &mut Value) {
+pub(in crate::app) async fn annotate(app: &App, value: &mut Value) {
     let start = app
         .shared
         .heartbeat_loop_started_at
@@ -121,43 +103,8 @@ pub(in crate::app) async fn annotate(app: &App, human: i64, entry: SessionKey, v
         // What the fence says of this entry, read just before (`execute`).
         let fence = &value["fence"];
         anyhow::ensure!(value["migration_hold"].is_null(), "migration_hold");
-        anyhow::ensure!(fence["producing"] == true, "native_admission_unavailable");
-        // The new core takes a batch in its journal whatever it does now: its
-        // general has no session of this engine to look at.
-        if fence["bridge"] == true {
-            return Ok(());
-        }
-        anyhow::ensure!(
-            !app.shared.engine_flag.old_engine_off(),
-            "native_support_unavailable"
-        );
-        let session = native_idle(app, entry).await?;
-        let fresh = app
-            .shared
-            .store
-            .heartbeat_control(human, entry, HeartbeatCommand::Status)?;
-        anyhow::ensure!(
-            fresh["generation"] == value["generation"]
-                && fresh["lanes"]["messaging"]["generation"]
-                    == value["lanes"]["messaging"]["generation"],
-            "controls_changed"
-        );
-        eligible(&fresh, Utc::now().timestamp_millis(), start).map_err(anyhow::Error::msg)?;
-        let current = app
-            .shared
-            .store
-            .get_session(entry)?
-            .context("native_binding_unavailable")?;
-        anyhow::ensure!(!current.busy, "native_busy");
-        anyhow::ensure!(
-            current.id == session.id
-                && current.codex_thread_id == session.codex_thread_id
-                && current.model == session.model
-                && current.reasoning_effort == session.reasoning_effort
-                && !current.force_fresh_thread
-                && loop_alive(app),
-            "native_binding_changed"
-        );
+        // An entry takes a batch in its journal whatever it does now.
+        anyhow::ensure!(fence["producing"] == true, "native_support_unavailable");
         Ok::<_, anyhow::Error>(())
     }
     .await;

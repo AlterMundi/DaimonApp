@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Receipt-only reactions through real HTTP, SQLite and listener restarts.
 
-All identities, tokens and payloads are synthetic. The native question probe
-uses a fake App Server, not a live model. Private Telegram delivery is unproven.
+All identities, tokens and payloads are synthetic. No harness runs. Private Telegram delivery is unproven.
 """
 import collections
 import http.server
@@ -187,42 +186,6 @@ import_desktop_history=false
             server.server_close()
 
 
-def armed_question_probe(binary):
-    from questions_io import Journey
-
-    journey = Journey(binary, 'reactions')
-    try:
-        raw = journey.config.read_text().replace('[telegram]\n',
-                                                 '[telegram]\ncapture_message_reactions=true\n')
-        journey.config.write_text(raw)
-        journey.start()
-        journey.admit('/plan ask a question')
-        journey.wait(lambda: journey.controls(1))
-        journey.admit(callback=journey.button(journey.controls(1), ':0'))
-        journey.wait(lambda: journey.controls(2))
-        journey.admit(callback=journey.button(journey.controls(2), ':text'))
-        journey.wait(lambda: any('Send your answer as text' in item[1]['text'] for item in journey.messages))
-        binding = journey.row('SELECT codex_thread_id FROM sessions')
-        with journey.lock:
-            journey.sequence += 1
-            identifier = journey.sequence
-            journey.updates.append(reaction(identifier, [], [dict(type='emoji', emoji='👍')]))
-        journey.wait(lambda: journey.row('SELECT status,turn_id FROM incoming_updates WHERE update_id=?',
-                                         (identifier,)) == [('handled', None)])
-        assert not journey.answers, 'reaction answered an armed native question'
-        assert not any(item.get('method') == 'turn/steer' for item in journey.rpc)
-        assert journey.row('SELECT codex_thread_id FROM sessions') == binding
-        journey.admit('Exact free text')
-        journey.wait(lambda: len(journey.answers) == 1)
-        assert journey.answers[0]['result']['answers']['notes']['answers'] == ['Exact free text']
-        journey.wait(lambda: journey.row('SELECT busy FROM sessions') == [(0,)])
-        assert sum(item.get('method') == 'turn/start' for item in journey.rpc) == 1
-        print('PASS: reaction capture preserves native binding and armed question; subsequent text answers normally')
-    finally:
-        journey.close()
-
-
 if __name__ == '__main__':
     candidate = str(pathlib.Path(sys.argv[1]).resolve())
     main(candidate)
-    armed_question_probe(candidate)

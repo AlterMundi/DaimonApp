@@ -1,12 +1,11 @@
-//! With the old engine switched off, whoever opens its topics on the new core
-//! is also the one that says why one does not open. When that one stops, the
-//! Gateway says it: once in each topic where a person waits, and one alert.
-//! Whoever commissioned something to one reads it as the state of its request
-//! (`session_requests::answer_new_engine`).
+//! Whoever opens the topics on the new core is also the one that says why one
+//! does not open. When that one stops, the Gateway says it: once in each topic
+//! where a person waits, and one alert. Whoever commissioned something to one
+//! reads it as the state of its request (`session_requests::answer_new_engine`).
 //!
 //! A topic that its person opened while the new core took none waits the same
-//! way. Where nobody moves topics, the Gateway gives it to the core itself once
-//! that takes new ones again, with all that waits in it.
+//! way. The Gateway gives it to the core itself once that takes new ones again,
+//! with all that waits in it.
 //!
 //! Nor is one of the new core that closed for want of use opened again while
 //! that one is stopped: what its person writes there is told of too.
@@ -36,6 +35,7 @@ pub(super) fn unborn(shared: &AppShared, key: SessionKey) -> Result<bool> {
     Ok(may_be_born(cfg, key)
         && shared.engine_flag.waits_for_new_topics()
         && shared.engine_flag.asleep(key)?
+        && !shared.engine_flag.nobody_answers(key)?
         && shared.store.never_served(key, cfg.human_id)?)
 }
 
@@ -76,13 +76,13 @@ pub(super) async fn run(
     let shared = &app.shared;
     let alerts = alerts.filter(|settings| settings.human_id == human);
     let now = Utc::now().timestamp();
+    if let Err(error) = born_late(shared, human, &shared.engine_flag.held(human)?) {
+        tracing::warn!("The topics that the new core did not take wait: {error:#}");
+    }
     let Some(since) = shared.engine_flag.nobody_opens_since()? else {
         *seen = None;
         return shared.store.unopened_observe(None, alerts, now);
     };
-    if let Err(error) = born_late(shared, human, &shared.engine_flag.held(human)?) {
-        tracing::warn!("The topics that the new core did not take wait: {error:#}");
-    }
     // Since when nobody opens each one that waits, whether its person is to be
     // told, and what waits. What a Stop holds waits for its person, not for the
     // new core.
@@ -101,7 +101,7 @@ pub(super) async fn run(
     };
     let held = waits()?;
     let first = *seen.get_or_insert_with(tokio::time::Instant::now);
-    // Where nobody ever moved topics, or once nothing waited any more, it
+    // Where the core takes none, or once nothing waited any more, it
     // began with what waits.
     let began = held.iter().map(|(since, _, held)| held.since.max(*since));
     let Some(began) = began.min() else {
@@ -131,9 +131,9 @@ pub(super) async fn run(
             continue;
         }
         let text = if super::support::spanish(shared) {
-            "Todavía no pude abrir este Topic: lo que lo abre en el motor nuevo dejó de funcionar. Tu mensaje está guardado y se atiende cuando vuelva. No hace falta reenviarlo."
+            "Todavía no pude abrir este Topic: lo que lo abre dejó de funcionar. Tu mensaje está guardado y se atiende cuando vuelva. No hace falta reenviarlo."
         } else {
-            "I could not open this Topic yet: what opens it on the new engine stopped working. Your message is kept and is handled when that works again. You need not send it again."
+            "I could not open this Topic yet: what opens it stopped working. Your message is kept and is handled when that works again. You need not send it again."
         };
         if let Err(error) = super::new_core::say_where_they_are(app, key, &said, text).await {
             if !in_app {

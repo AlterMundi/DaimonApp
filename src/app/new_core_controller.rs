@@ -1,9 +1,9 @@
 //! The Gateway's general duties for a conversation the new core owns (#1785,
 //! #1778).
 //!
-//! On the old engine the integrating (general) conversation reaches the
+//! On the Gateway the integrating (general) conversation reaches the
 //! Gateway's duties through `interaction_controller`, granted per live turn
-//! of this engine. A conversation the new core owns has no turn here, so it
+//! of this Gateway. A conversation the new core owns has no turn here, so it
 //! reaches the same handlers through the owner socket instead:
 //! `new-core controller {"conversation","operation","arguments"}`, which the
 //! `daimon-gateway --new-core-mcp` server sends for the harness's
@@ -16,9 +16,9 @@
 //! Gateway's configured general (`cfg.entry()`), the flag names the new core
 //! its owner, and the general's retained binding still holds. The operations
 //! are those of the general's catalog that are model-free and need no human
-//! original of this engine; the handlers are the ones the old engine's
+//! original of this Gateway; the handlers are the ones the Gateway's
 //! controller calls, with the general's own identity
-//! (`Store::general_identity`; it needs no native session of this engine) and
+//! (`Store::general_identity`; it needs no native session of this Gateway) and
 //! the flag journal as the physical turn of the batches it holds.
 use super::*;
 use serde::Deserialize;
@@ -143,7 +143,7 @@ fn conversation(raw: &str) -> Result<SessionKey> {
 
 /// The one message the paired human wrote to this conversation that is `words`
 /// or has them, as the flag journal keeps it: a conversation of the new core
-/// has no turn of this engine to find an original by. What they forwarded, said
+/// has no turn of this Gateway to find an original by. What they forwarded, said
 /// by voice or sent with a file is not their written words alone, and is not
 /// sent on.
 fn written(
@@ -250,12 +250,8 @@ pub(super) async fn command(app: &App, human: i64, raw: &str) -> Result<Value> {
     // that is their physical turn (`store::heartbeat::bridge`).
     let bound = crate::execution::ToolInvocation {
         local_turn: 0,
-        harness: crate::execution::Harness::Codex,
         native_session: native.clone(),
         native_turn: super::new_core::JOURNAL_TURN.into(),
-        tool: "interaction_controller".into(),
-        namespace: None,
-        arguments: Value::Null,
     };
     let closed = app.shared.shutdown.child_token();
     match operation {
@@ -325,13 +321,8 @@ mod tests {
         ] {
             assert!(operations.contains_key(wanted), "{wanted}");
         }
-        // The old engine's own creation and routing stay with the core.
-        for refused in [
-            "dispatch",
-            "create",
-            "session_request",
-            "heartbeat_reported",
-        ] {
+        // The Gateway's own creation and routing stay with the core.
+        for refused in ["dispatch", "create", "session_request"] {
             assert!(!operations.contains_key(refused), "{refused}");
         }
     }

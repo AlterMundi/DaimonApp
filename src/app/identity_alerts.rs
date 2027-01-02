@@ -22,18 +22,13 @@ pub(super) async fn run(
     let alerts = alerts.filter(|settings| settings.human_id == human);
     let pending = store.identity_alerts_observe(fault.as_ref(), alerts, Utc::now().timestamp())?;
     let cfg = super::routing::profile(&app.shared)?;
-    if cfg.human_id != human || super::general::claude(&app.shared, cfg.entry()).is_none() {
+    if cfg.human_id != human {
         return Ok(());
     }
     for alert in pending {
         let source = format!("{}:{}", alert.incident, alert.stage.name());
-        match super::general::deliver_alert(app, human, cfg.entry(), KIND, &source, &body(&alert))
-            .await
-        {
-            Ok(true) => store.identity_alert_done(&alert.incident, alert.stage)?,
-            Ok(false) => {}
-            Err(_) => tracing::warn!("A standing identity alert to the general remains pending"),
-        }
+        super::general::deliver_alert(app, cfg.entry(), KIND, &source, &body(&alert))?;
+        store.identity_alert_done(&alert.incident, alert.stage)?;
     }
     Ok(())
 }

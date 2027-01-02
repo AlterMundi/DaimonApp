@@ -1,4 +1,4 @@
-//! The sender's side of the new engine's local door (#1694,
+//! The sender's side of the new core's local door (#1694,
 //! docs/core-rewrite-entry.md): one request, one answer, over the owner-only
 //! socket of the entry that serves the conversation. Idempotent by the
 //! request's instruction, so an unanswered one is simply sent again.

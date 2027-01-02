@@ -85,7 +85,7 @@ impl Projection<'_> {
         let mut reserved = false;
         let result = self
             .client
-            .send_message_checked(self.chat, self.topic, || {
+            .send_message_checked(self.chat, || {
                 reserved = reserve()?;
                 Ok(reserved.then(|| {
                     (
@@ -186,9 +186,10 @@ fn file_field(name: &str) -> &'static str {
 }
 
 pub(crate) fn client(config: &TelegramConfig) -> Result<TelegramClient> {
-    TelegramClient::new(config.resolve_token()?, config.api_base.clone())
-        .with_reaction_capture(config.capture_message_reactions)
-        .with_local_file_root(config.local_file_root.clone())
+    Ok(
+        TelegramClient::new(config.resolve_token()?, config.api_base.clone())
+            .with_reaction_capture(config.capture_message_reactions),
+    )
 }
 
 pub(crate) async fn identify(

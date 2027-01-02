@@ -62,25 +62,6 @@ class VoiceStorageFull(ProviderUnavailable, RetentionUnavailable):
     pass
 
 
-def background_work(value):
-    """A resident console's running background work from the observer, bounded, or None."""
-    if not isinstance(value,dict) or type(value.get('count')) is not int or not 0<value['count']<=100000:
-        return None
-    items=value.get('items')
-    if not isinstance(items,list) or not 0<len(items)<=10:
-        return None
-    selected=[]
-    for item in items:
-        description=item.get('description') if isinstance(item,dict) else None
-        if (item.get('kind') if isinstance(item,dict) else None) not in ('agent','shell') or not isinstance(description,str) \
-                or not 0<len(description)<=80 or any(not c.isprintable() for c in description):
-            return None
-        started=item.get('started_at')
-        selected.append({'kind':item['kind'],'description':description,
-                         'started_at':started if type(started) in (int,float) and math.isfinite(started) else None})
-    return {'count':max(value['count'],len(selected)),'items':selected}
-
-
 def receiving_authority(receiver, *, legacy_native_helpers=False):
     """Only dependencies that select this dashboard's actor/data/control scope."""
     telegram = receiver.get('telegram', {})
@@ -409,7 +390,6 @@ class Provider:
         return read_core_states(
             ef.get('store'),
             core_state_root=self.config.get('core_state_root'),
-            old_engine_off=ef.get('old_engine_off'),
         )
 
     def session_workspace(self):
@@ -542,7 +522,7 @@ class Provider:
                     waiting_count=row.get('waiting_count') if is_core else None
                 items.append({'id':ident,'topic_ref':self.logical_topic_ref(self.human,row['session'],chat,topic),
                     'runtime':runtime,'audio_key':row['key'],'title':row['title_summary'] or 'Untitled session',
-                    # Two sources until no topic of this being runs on the old engine:
+                    # Two sources until no topic of this being runs on the Gateway:
                     # then the observed one goes away and the stream's stays.
                     'last_activity_at':max((at for at in (row['last_observed_conversation_at'],told.get(row['session'])) if at),default=None),'observed_at':row['observed_at'],
                     **{k:row[k] for k in ('fresh','execution','goal_state','waiting_for_human','tools_running','error','marker')},
@@ -554,7 +534,6 @@ class Provider:
                     'view_available':portable_view or row['session'] in told,
                     'result_revision':result_revision(latest_result[0]) if latest_result else None,
                     'latest_reply':(entry_latest if is_entry else latest_replies.get(row['key'])) if is_old else None,
-                    'background':background_work(row.get('background')),
                     'is_entry':is_entry})
         items.sort(key=lambda v:(-(v['last_activity_at'] or 0),v['id']))
         self.assert_binding()
@@ -1418,7 +1397,8 @@ class Provider:
         if (value.get('binding')!=binding or value.get('voice_available') is not True
                 or not isinstance(entry,list) or len(entry)!=4 or entry[0]!=self.human):
             raise ProviderUnavailable('Configured voice entry unavailable or changed')
-        if entry[3] not in (None,''):return
+        # A general that began on the new core has what stands for a thread; the Gateway knows which it is.
+        if entry[3] and not entry[3].startswith('claude-general:'):return
         self.presentation('input voice native initialize '+json.dumps({'binding':binding}))
 
     def public_live_binding(self, binding):
