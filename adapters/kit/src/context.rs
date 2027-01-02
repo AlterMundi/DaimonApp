@@ -644,6 +644,20 @@ pub const APPENDICES: &[Appendix] = &[
         [0, 177, 4],
         Some("gpt-6.3-astra")
     ),
+    // 0.180.0 has the same base prompts as 0.177.4, byte for byte (`same_in`
+    // of their sources), so the same files are its own.
+    appendix!(
+        "codex",
+        "codex-0.177.4-gpt-6.2-sol",
+        [0, 180, 0],
+        Some("gpt-6.2-sol")
+    ),
+    appendix!(
+        "codex",
+        "codex-0.177.4-gpt-6.3-astra",
+        [0, 180, 0],
+        Some("gpt-6.3-astra")
+    ),
 ];
 
 /// The first `X.Y.Z` in what a harness says its version is
