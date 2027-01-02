@@ -463,7 +463,7 @@ class Receiver:
 
     def reconcile(self):
         with self.database() as db:
-            rows = db.execute("SELECT * FROM attempts WHERE receipt IS NOT NULL AND state NOT IN ('receipted','refused') ORDER BY updated LIMIT 10").fetchall()
+            rows = db.execute("SELECT * FROM attempts WHERE receipt IS NOT NULL AND state NOT IN ('receipted','refused','closed') ORDER BY updated LIMIT 10").fetchall()
         for row in rows:
             self.authorized()
             self.gives(row['delivery_id'], json.loads(row['receipt']))

@@ -816,6 +816,27 @@ print(json.dumps(dict(state=one['state'] if one else 'none')))
                 receiver.tick()
                 self.assertEqual((self.attempt(receiver, name)['state'], self.asked('notice')), (state, []))
 
+    def test_those_that_are_closed_take_no_turn_of_the_receipts_to_give(self):
+        receiver, call = self.core(), self.client.call
+        with receiver.database() as db:
+            for n in range(10):
+                db.execute("INSERT INTO attempts VALUES(?,?,'closed',?,?)",
+                           (f'{n:064x}', f'{n:032x}', json.dumps({'request_id': f'{n:032x}', 'outcome': 'failed'}), int(time.time()) - 100))
+        def ended(method, route, *rest):
+            # What the service says of those: each ended there by another request.
+            if route.startswith('/v1/deliveries/' + '0' * 60):
+                if route.endswith('/receipt'):
+                    raise AlertsUnavailable('claim_conflict')
+                return {'dispatch_allowed': False, 'state': 'failed'}
+            return call(method, route, *rest)
+        self.client.call = ended
+        receiver.tick()
+        self.stands('delivered')
+        with patch.object(receiver, 'receipt', side_effect=AlertsUnavailable('service_unavailable')):
+            receiver.tick()
+        receiver.tick()
+        self.assertEqual((self.incident()['deliveries'][0]['state'], len(self.asked('notice'))), ('delivered', 1))
+
     def test_one_that_the_service_does_not_have_is_asked_once(self):
         receiver = self.core()
         self.cut(receiver, 'answer')
