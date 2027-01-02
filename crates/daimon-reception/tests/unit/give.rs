@@ -28,6 +28,7 @@ fn phone() -> Device {
 /// A device whose person may, or may not, see the conversations.
 fn phone_that(topics: bool) -> Device {
     Device {
+        label: "A phone".into(),
         id: "g".repeat(64),
         person: "p".into(),
         kind: "phone".into(),
@@ -516,5 +517,43 @@ fn each_order_is_told_as_one_and_what_is_not_done_here_is_refused() {
             };
             assert!(why.contains("Nothing was withdrawn"), "{why}");
         }
+    }
+}
+
+/// The entry is told which file is what they said, where one that does not know of it
+/// does not look; of two it is not known which.
+#[test]
+fn a_recording_among_the_files_is_named_to_the_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(&dir, &[("1:1", Path::new("/a"))]);
+    let file = |bytes: &[u8], mime: &str, spoken: bool| {
+        let sha256 = stage_gateway_file(&store, bytes).unwrap();
+        json!({"file_id": ID, "sha256": sha256, "name": "voice", "mime": mime, "size": bytes.len(), "spoken": spoken})
+    };
+    let all = [known("1:1")];
+    let (note, other) = (
+        file(b"one", "audio/mp4", true),
+        file(b"two", "audio/mp4", true),
+    );
+    let (picture, text) = (
+        file(b"png", "image/png", false),
+        file(b"txt", "text/plain", true),
+    );
+    for (files, its) in [
+        (json!([picture, note]), note["sha256"].clone()),
+        (json!([note, other]), Value::Null),
+        (json!([text]), Value::Null),
+        (json!([picture]), Value::Null),
+    ] {
+        let says = goes(&store, &all, json!({"files": files})).unwrap().says;
+        let says = &says["submit"];
+        assert_eq!(says["client"]["spoken"], its, "{files}");
+        assert_eq!(
+            says["files"].as_array().unwrap().len(),
+            files.as_array().unwrap().len()
+        );
+        assert!(says["files"][0]["spoken"].is_null() && says["recording"].is_null());
+        let kept = said_beside(&store, &original(json!({"files": files})));
+        assert_eq!(kept.is_some(), its.is_string());
     }
 }

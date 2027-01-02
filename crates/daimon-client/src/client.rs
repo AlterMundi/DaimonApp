@@ -436,6 +436,46 @@ impl Client {
         Ok(Spoken { audio, next, voice })
     }
 
+    /// `voice.list`: the voices that can read, and which one does.
+    pub async fn voices(&self) -> Result<v1::Voices, Error> {
+        self.read("/speech/voices", &[]).await
+    }
+
+    /// `voice.choose`: this one reads from now on, on each device of the person.
+    pub async fn choose_voice(&self, name: &str) -> Result<v1::Voices, Error> {
+        let request = self.act("/speech/voice").json(&json!({ "voice": name }));
+        answered(request).await.map_err(unread)
+    }
+
+    /// `voice.sample`: how one of them sounds. A WAV.
+    pub async fn voice_sample(&self, name: &str) -> Result<Vec<u8>, Error> {
+        let lost = |e: reqwest::Error| Error::Unavailable(e.without_url().to_string());
+        let request = self.act("/speech/voices/sample").timeout(SPEECH_DEADLINE);
+        let response = request
+            .json(&json!({ "voice": name }))
+            .send()
+            .await
+            .map_err(lost)?;
+        let status = response.status();
+        let body = response.bytes().await.map_err(lost)?;
+        if !status.is_success() {
+            return Err(failure(
+                status,
+                serde_json::from_slice(&body).unwrap_or_default(),
+            ));
+        }
+        Ok(body.to_vec())
+    }
+
+    /// `live.write`: says what is so now. Nobody waits for it: one that does not
+    /// arrive is not said again, and the next one says all.
+    pub async fn live(&self, what: &crate::live::Write) -> Result<(), Error> {
+        let _: Value = answered(self.act("/live").json(what))
+            .await
+            .map_err(unread)?;
+        Ok(())
+    }
+
     /// `original.receipt`: where one original stands. It is [`Error::NotKnown`] only when
     /// the home says so in its code: no other refusal is proof that it never arrived.
     pub async fn receipt(&self, id: &v1::OriginalId) -> Result<v1::OriginalReceipt, Error> {

@@ -43,6 +43,8 @@ pub struct Device {
     pub id: String,
     /// The person, as an app tells one from another.
     pub person: String,
+    /// What it is called, as the person accepted it.
+    pub(crate) label: String,
     /// What it is (`phone`), as the person accepted it.
     pub kind: String,
     /// What its person may do now, and so it.
@@ -86,6 +88,7 @@ impl Grants {
         let text = |name: &str| grant.get(name).and_then(Value::as_str);
         Ok(Device {
             id,
+            label: text("label").unwrap_or_default().to_owned(),
             kind: text("device").unwrap_or_default().to_owned(),
             token: text("csrf").unwrap_or_default().to_owned(),
             person: sha256(format!("daimonapp-person:{}", authority.digest())),

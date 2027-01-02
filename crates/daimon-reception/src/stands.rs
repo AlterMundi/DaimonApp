@@ -30,6 +30,9 @@ pub(crate) enum Stands {
     NotKnown,
 }
 
+/// No engine has it yet.
+const JOURNALED: &str = "journaled";
+
 /// What is known of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Here {
@@ -37,6 +40,8 @@ pub(crate) struct Here {
     conversation: String,
     /// None: it is here, and its words are not kept any more.
     text: Option<String>,
+    /// What they said aloud in it, once its conversation has it.
+    said: Option<String>,
     phase: String,
     turn: Option<(String, &'static str)>,
 }
@@ -90,7 +95,8 @@ pub(crate) fn stands(
         topic: of.and_then(|c| c.topic.clone()),
         conversation: given.conversation,
         text: text.map(str::to_owned),
-        phase: "journaled".into(),
+        said: None,
+        phase: JOURNALED.into(),
         turn: None,
     })))
 }
@@ -118,6 +124,7 @@ fn here(
         topic: of.topic.clone(),
         conversation: of.id.clone(),
         text: words::of_original(original, None),
+        said: Some(words::said(original).trim().to_owned()),
         phase: phase.unwrap_or_default(),
         turn,
     })))
@@ -138,6 +145,12 @@ fn state(turn: &Turn) -> &'static str {
 }
 
 impl Here {
+    /// The words of its recording, and not what was written beside it: None while they are
+    /// not known, and none of them once its conversation has it without.
+    pub(crate) fn words(&self) -> Option<&str> {
+        self.said.as_deref()
+    }
+
     /// As the contract says it. Its turn is of the new core, whose name is no
     /// number: it goes in `turn`.
     pub(crate) fn receipt(self, config: &Config, id: OriginalId) -> OriginalReceipt {

@@ -211,6 +211,12 @@ pub(crate) fn message(
     if text.trim().is_empty() && files.is_empty() && recording.is_none() {
         return Err(Not::Asked("A message has words or a file"));
     }
+    // The entry takes it in what it is told of the client: one of an earlier release
+    // does not look there, and has it as a file.
+    let mut client = json!({"surface": "daimonapp", "device": device.kind});
+    if let Some(its) = spoken(&files) {
+        client["spoken"] = its.sha256.as_str().into();
+    }
     let named: Vec<_> = (files.iter())
         .map(|f| json!({"name": f.name, "media_type": f.mime, "sha256": f.sha256}))
         .collect();
@@ -267,7 +273,7 @@ pub(crate) fn message(
     let mut says = json!({
         "to": it.to.id, "id": id.0, "person": config.person, "text": it.text, "is": it.is, "files": named,
         "chosen": named_one,
-        "client": {"surface": "daimonapp", "device": device.kind}, "grant": device.id,
+        "client": client, "grant": device.id,
     });
     if it.text != text {
         says["typed"] = text.as_str().into();
@@ -433,6 +439,22 @@ fn attached(named: &Value) -> Result<Vec<OriginalFile>, Not> {
         return Err(WRONG);
     }
     Ok(files)
+}
+
+/// The one that is a recording of what they said, to be written down. Of more than one
+/// it is not known which.
+fn spoken(files: &[OriginalFile]) -> Option<&OriginalFile> {
+    let mut all = files.iter().filter(|f| f.spoken);
+    let one = all.next().filter(|f| f.mime.starts_with("audio/"))?;
+    all.next().is_none().then_some(one)
+}
+
+/// The recording that came among the files of a message, and its type.
+pub(crate) fn said_beside(store: &Path, original: &OriginalSubmit) -> Option<(String, Vec<u8>)> {
+    let files = attached(original.more.get("files")?).ok()?;
+    let its = spoken(&files)?;
+    let bytes = read_gateway_file(store, &its.sha256, FILE).ok()?;
+    Some((its.mime.clone(), bytes))
 }
 
 /// Whether each of them is still kept, for the entry to read it.

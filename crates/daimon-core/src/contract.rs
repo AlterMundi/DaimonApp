@@ -255,6 +255,25 @@ pub struct BaseContext {
     /// never identity or authority.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub labels: std::collections::BTreeMap<String, BodyLabel>,
+    /// The voice that reads the daimon aloud to its person, where the door of
+    /// their apps wrote it down. Absent: it is not known, and nothing is said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<SpokenVoice>,
+}
+
+/// The voice that reads a daimon aloud, and who chose it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SpokenVoice {
+    /// How a person calls it. Absent: it is none of those they can choose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub called: Option<String>,
+    /// The device with which the person chose it. Absent: who set it is not
+    /// known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    /// When it was chosen, or first seen where who set it is not known.
+    pub at: Timestamp,
 }
 
 /// A body's embodiment label and the DMK binding it was derived from.

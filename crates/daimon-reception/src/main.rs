@@ -8,6 +8,7 @@
 //! - `daimon-reception files CONFIG [let-go]`: how many of the files are kept that
 //!   rows name, and how much they take, as JSON. With `let-go`, those that no row
 //!   names any more go.
+//! - `daimon-reception voice CONFIG`: the voice that reads aloud, and who chose it.
 //! - `daimon-reception asks CONFIG`: the apps that wait to be accepted, one on each
 //!   line.
 //! - `daimon-reception accept CONFIG [CODE] --operator WHO [--authorization WORDS]`:
@@ -30,13 +31,14 @@ fn main() -> ExitCode {
         ["check", config] => read(config).and_then(|config| checks(&config)),
         ["ask", config] => read(config).and_then(|config| ask(&config)),
         ["devices", config] => read(config).and_then(|config| devices(&config)),
+        ["voice", config] => read(config).and_then(|c| lines(&[daimon_reception::voice(&c)?])),
         ["files", config] => read(config).and_then(|config| told(&config, false)),
         ["files", config, "let-go"] => read(config).and_then(|config| told(&config, true)),
         ["asks", config] => read(config).and_then(|config| asks(&config)),
         ["accept", config, ref rest @ ..] => read(config).and_then(|c| accept(&c, rest)),
         _ => {
             eprintln!(
-                "usage: daimon-reception serve|check|ask|devices|asks CONFIG, or files CONFIG [let-go]"
+                "usage: daimon-reception serve|check|ask|devices|voice|asks CONFIG, or files CONFIG [let-go]"
             );
             eprintln!(
                 "       daimon-reception accept CONFIG [CODE] --operator WHO [--authorization WORDS]"

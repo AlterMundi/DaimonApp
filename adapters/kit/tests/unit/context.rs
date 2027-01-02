@@ -143,6 +143,16 @@ fn the_block_is_only_what_is_known() {
     assert!(!block.contains("DMK wrapper"));
     assert!(block.contains("- Conversation: 160773344:492442."));
     assert!(block.contains("DMK for durable memory"));
+    assert!(!block.contains("read aloud to your person"));
+    // The voice that reads it, where the door wrote it down.
+    b.voice = Some(daimon_core::contract::SpokenVoice {
+        called: Some("Coral".into()),
+        by: Some("The tablet".into()),
+        at: daimon_core::ids::Timestamp(1_798_850_400_000),
+    });
+    let block = super::block(&b, &facts("codex", "app-server", "1.0.0", None));
+    let line = "is \"Coral\", chosen by your person with \"The tablet\" on 2027-01-02 ";
+    assert!(block.contains(line), "{block}");
     // A fact cannot run long or break the block's lines.
     let mut long = base(Some("/x"));
     long.conversation_name = Some(format!("A\nname {}", "é".repeat(400)));

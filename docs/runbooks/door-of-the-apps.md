@@ -64,6 +64,31 @@ out of the settings until then.
 
    There is nobody to write recordings down here: the conversation that takes one does, as
    it does with a voice message of Telegram (`voice` in its `entry.json`).
+   **Which voice reads.** `reads.voices` are all that there are, each one a name and the file
+   that says how it is made, or `{"made": FILE, "label": "Coral"}` if a person calls it in
+   another way; `reads.voice` is the one of the beginning, and `reads.sample` what each one says
+   to be heard (in the language of the home). With more than one the person hears them in the app
+   and chooses; it is of the home, kept in `voice.json` of `state`, and reads on all their
+   devices. `daimon-reception voice CONFIG` says which one it is and who chose it.
+   **While the web of that home reads too**, `reads.route` is the file that it reads with
+   (`[speech] binding` of its settings): that file is then the choice, for both. Who changes it
+   by hand changes it for the apps, and the person in the app for the web. Choosing puts there
+   what the file of that voice says, so after a voice is made in another way it is chosen again.
+   It goes away with the web.
+   **The daimon knows how it sounds**: in the folder of its general conversation (the `dir` of
+   its `entry.json`), `ln -s STATE/voice.json voice.json`. Its entry tells it when a session
+   opens, and once with the next thing that it reads if it changed: which voice, with which
+   device the person chose it and when. A change by hand is seen at the next reading, and who
+   made it is not known. Without the link nothing is said; an earlier release does not read it.
+   Nobody else keeps a copy: another program that reads aloud in that
+   home asks the door, or the choice goes to the home with that change. How each one sounds is
+   made once and kept by the program that reads, until its file or `reads.sample` changes.
+   **What the microphones of the house do not take twice.** While the person speaks to an app
+   it says so here (`live.write`), and the module of the microphones reads it in
+   `STATE/live.sock`, as the same user: it writes `{"read": ["dictating"]}` and gets a line
+   with all that is so, at once and at each change. It is only in the memory of the door, ends
+   by itself in 15 s unless it is said again, and a minute after the recording ended. Without
+   it, or without the module, everything goes as before.
 3. **Who may give here what the person writes.** Beside the `entry.json` of each
    conversation (its `dir`), `reception.json`: `{"unit": "daimon-reception.service"}`, and
    in the general one `{"unit": "daimon-reception.service", "general": true}`. It is read at

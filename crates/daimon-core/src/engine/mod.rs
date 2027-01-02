@@ -43,6 +43,7 @@ mod topic_goal;
 pub use topic_goal::GIVEN_AGAIN;
 mod topics;
 mod turns;
+mod voice;
 mod wait;
 mod words;
 
@@ -601,6 +602,9 @@ impl Indexes {
 pub(crate) struct Link {
     pub descriptor: Option<Descriptor>,
     pub open_sent: bool,
+    /// The voice that its model was told (voice.rs), and with what it was told
+    /// after it opened.
+    pub voice: voice::Told,
     pub opened: bool,
     /// When it opened.
     pub since: Option<Timestamp>,
