@@ -181,8 +181,12 @@ fn an_appendix_is_chosen_by_version_and_model() {
         Ok(("claude-code-2.1.331", false))
     );
     assert_eq!(
+        name(choose("claude", "2.1.354 (Claude Code)", Some("opus"))),
+        Ok(("claude-code-2.1.354", true))
+    );
+    assert_eq!(
         name(choose("claude", "2.0.1", None)),
-        Ok(("claude-code-2.1.331", false))
+        Ok(("claude-code-2.1.354", false))
     );
     let astra = Some("gpt-6.3-astra");
     assert_eq!(

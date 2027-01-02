@@ -615,6 +615,7 @@ macro_rules! appendix {
 /// `scripts/harness_identity_appendix.py`).
 pub const APPENDICES: &[Appendix] = &[
     appendix!("claude", "claude-code-2.1.331", [2, 1, 331], None),
+    appendix!("claude", "claude-code-2.1.354", [2, 1, 354], None),
     appendix!(
         "codex",
         "codex-0.167.0-gpt-6.1-sol",
