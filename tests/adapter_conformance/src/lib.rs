@@ -519,8 +519,20 @@ pub fn run_profile(
     Ok(results)
 }
 
-/// Finds an executable next to the running one's build directory.
+/// Finds an executable of this build: in `CARGO_TARGET_DIR` when it is set, for the test itself may
+/// have been built in another tree, or else next to the running one's build directory.
 pub fn sibling_executable(name: &str) -> Option<PathBuf> {
+    let profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    let finished = std::env::var_os("CARGO_TARGET_DIR")
+        .map(|target| Path::new(&target).join(profile).join(name))
+        .filter(|program| program.is_file());
+    if finished.is_some() {
+        return finished;
+    }
     let exe = std::env::current_exe().ok()?;
     let mut dir: &Path = exe.parent()?;
     for _ in 0..3 {
