@@ -964,10 +964,10 @@ episodes are:
   says why and what lifts it, as the notice in the topic does.
   `core.automatic_limit` is computed when it is not written, from what each
   adapter says of its account at the start (`account_pool` of its
-  `--check-config`): 50 on one with an `account-pool` or a
+  `--check-config`): 200 on one with an `account-pool` or a
   `seat-proxy`, or on a Claude one without them (its account may be of the pool
   all the same), and 500 on any
-  other. An adapter that says nothing has 50. It follows
+  other. An adapter that says nothing has 200. It follows
   the harness when the topic changes it. A written value wins for all;
   `/v1/health.automatic_limit` says the value in force, whether it is
   `computed` or `written in entry.json`, and why.

@@ -2134,10 +2134,10 @@ mod tests {
         let launcher = EntryLauncher::of(&c, &Arc::default()).unwrap_or_else(|e| panic!("{e}"));
         let limits = launcher.limits(&c);
         for (harness, value, why) in [
-            ("h", 50, "is of the pool"),
+            ("h", 200, "is of the pool"),
             ("outside", 500, "is not of the pool"),
-            ("unsure", 50, "cannot be told"),
-            ("silent", 50, "did not say"),
+            ("unsure", 200, "cannot be told"),
+            ("silent", 200, "did not say"),
         ] {
             let health = automatic_limit_health(&c, &limits, harness);
             assert_eq!(
