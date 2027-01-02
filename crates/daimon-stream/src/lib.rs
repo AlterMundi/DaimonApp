@@ -416,8 +416,8 @@ impl Index {
         if seq != l.seq || at != l.at || shown != l.shown {
             return Ok(Some(There::Other));
         }
-        // What was brought of before has words of its own, and says who wrote them by
-        // all that is known of it: both stay.
+        // What was brought of before has words of its own, and says of whoever wrote
+        // them only what was recorded: both stay.
         if moved && core.is_some() {
             return Ok(Some(There::Same));
         }

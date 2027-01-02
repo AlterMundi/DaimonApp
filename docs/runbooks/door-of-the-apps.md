@@ -92,33 +92,33 @@ recorded: what was not recorded is not said.
   before in a conversation of a group is seen in the app by them and by nobody else: the others
   have it where they had it. `plan` counts, by conversation, what the old web showed to another
   person, and where there is any `apply` writes nothing until it is decided.
-- **Where its words are.** Every row with words or files has a document of its own. None is said to
-  be one that the core had, not even with the same id, author and words: those stay as they were.
-  Where the core had the same words, the app shows the row once and the being finds them twice in
-  its own record (`seen twice`). A row that an entry wrote in the index stays as it wrote it.
-- **Who wrote it** is said only by proof, whoever it is: the source's own table of the row has to have it,
-  with its words, and say so. Of the person: the row and its source name one same channel by which a
-  person writes, the identifiers are theirs and nothing says another. Of the daimon: an answer of a
-  turn, its console or its file. Of the Gateway: a notice of its own, also one that shows what others said.
-  Of another conversation or a part of the Gateway: what the source names. Of a core, its document has to
-  have the very words of the row. Everything else has its words and `author unknown`, in the record of
-  the being and in what the door gives: never the person, and never the daimon for want of another.
-  The comparison at the end asks the source again in another way. What the pass prints says how many
-  are of whom (`authors`), and of the unknown ones whose they were said to be and what the proof lacks (`unknown`).
+- **Before the door of a house is opened, `left to their entries` is zero.** What an entry wrote, or puts
+  in the index as it starts, is its own, and the pass leaves it out. Where an entry did not start
+  on this release yet, its rows are not in the index, and the door would not show them. So: that entry
+  has started on this release, and then `seed_being_index.py check STORE` says `"left to their entries": {}`.
+- **Where its words are.** Every row that the pass writes with words or files has a document of its
+  own. None is said to be one that the core had: where the core had the same words, the being finds
+  them twice in its own record (`seen twice`). A row that an entry wrote stays as it wrote it; only where it does
+  not say where the words are of what went over Matrix, the pass says it (`its place filled`).
+- **Who wrote it** is not said of any row that the pass writes: `author unknown`, for an app and in the
+  record of the being. What the old record said is beside it as data, in `recorded`
+  ([the contract](../gateway-client-api-v1.md)). Nothing is inferred.
+- **What is there twice.** An answer that the old engine published again in the general is left out where
+  the row of its very turn is in the same conversation with the same words (`published again`).
+  Nothing else is joined: what the record has twice, as a notice that was repeated, is there twice.
 - **Where it lives.** A row that is of another conversation now goes there, and what the pass had
   written of it in the earlier one is taken away once the index says so. Where that core is open,
   `apply` says how many stay and ends with 3: another run does the rest.
 - **Files that only the source's table names** (`only in their table`) are counted apart: their rows
   do not link them, so the app cannot open them and nothing keeps them: a staged one goes after its
   30 days.
-- **How much it is.** Measured on a copy of one house (02/01/2027), in 133 to 206 s: 157,568 rows, of which
-  150,863 are in the index and 6,705 are text. Of those in the index, 49,459 have a document of their own
-  (39,220 of them with words that the core had too: `seen twice`), 13,094 are as an entry wrote them, and 88,310
-  have nothing to read. Of those with something to read that the pass wrote, 11,049 are of the person, 30,937 of the
-  daimon, 5,750 of the Gateway, 4,860 of another, and 338 are not known: none of them was said to be of the person, and 144
-  of the daimon (143 went over Matrix before the cores kept what they send). The rows name 71 files, 82 MB. Another
-  405 rows have files in their source's table only: of those files, 366 are there yet and 62 are not. The old web had
-  shown nothing to another person.
+- **How much it is.** Measured on a copy of one house (02/01/2027), in about 130 s: 158,238 rows, of which 6,705
+  are text and 142,568 in the index. Of these, 28,701 are as an entry wrote them (of 146 the pass says where
+  the words are), 44,370 have a document of their own (`seen twice`: 34,121) and 69,497 have nothing to
+  read. Left out: 7,813 that two entries put as they start on this release, and 1,152 published again.
+  Of those that the pass wrote, also as text, the record said `human` of 10,920, `authored` of
+  4,860 and `peer` of 11; of 32,288 with something to read it said nothing. The rows name 73 files, 89 MB. Another 341 rows have files in their source's
+  table only, all of them there yet. The old web had shown nothing to another person.
 - **The block for the machine** that an answer ended with is not in its words, as it was not in what
   was published; where the links did not have it as `claim` they have it as `block`.
 

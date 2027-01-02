@@ -8,8 +8,8 @@ S2. another entry serves meanwhile, and writes the same store, its core and the 
     the entry wrote is lost or changed, and when it is closed another run does the rest.
 S4. a file that the person sends and one that the entry sends are named by their rows: they are kept for as long as those, and once the core has let go of them and
     the entry has swept what is staged, the door of the apps gives both. The person sends the same file again then: who serves the web has it too, as any new one.
-S6. the pass comes before the entry tells the index of its own rows, one of which is not of the person whatever it says: the entry finds them there as it starts,
-    complains of none and changes none.
+S6. the pass comes before the entry tells the index of its own rows: it leaves them to it and says how many, and the door does not have them until the entry starts.
+    Then nothing is left, and each is as its entry wrote it, with who wrote it.
 S3. (only with the earlier release's programs) the earlier entry, with its own adapter, opens a core with every kind of document that the pass moves: it begins
     no turn, sends nothing by it, sees none of it and serves. This release goes on after it, and each of those documents is as the pass wrote it.
 S5. (the same) the file of a row comes again to the earlier entry, which sweeps it 30 days later: the row still has it, by the door, and the pass agrees.
@@ -80,10 +80,6 @@ class Being:
         """What the old engine had of a conversation."""
         key = f'{CHAT}:{THREAD + session - 1}'
         with closing(sqlite3.connect(self.old, timeout=30)) as db, db:
-            for table, its in (('turns', {'id': session, 'session_id': session, 'from_user_id': HUMAN, 'status': 'completed', 'assistant_text': f'an old answer {session}'}),
-                               ('conversation_inputs', {'id': f'h{session}', 'session_id': session, 'human_id': HUMAN, 'doc': '{}'})):
-                must = {column: '' for _, column, _, must, default, of_key in db.execute(f'PRAGMA table_info({table})') if must and default is None and not of_key} | its
-                db.execute(f"INSERT INTO {table}({','.join(must)}) VALUES({','.join('?' * len(must))})", tuple(must.values()))
             for n, (kind, source, name, text, doc) in enumerate([
                     ('original', 'conversation_inputs', f'h{session}', f'an old ask {session}', {'role': 'human', 'channel': 'conversation'}), ('status', 'turns', f'{session}:completed', None, {}),
                     ('reply', 'turns', f'{session}', f'an old answer {session}', {}), ('reply', 'core_deliveries', f'{HUMAN}/{key}/matrix:{session}{SENT[1:]}', f'an old echo {session}',
@@ -126,7 +122,7 @@ class Beside(Rig):
 
 
 def echo(session):
-    """What the pass calls what the being had sent over Matrix there: nobody has the document that would prove whose it is."""
+    """What the pass calls what the being had sent over Matrix there: its entry left no place, for its core has no document of it."""
     return f'o-moved-core_deliveries-{HUMAN}/{CHAT}:{THREAD + session - 1}/matrix:{session}{SENT[1:]}-reply'
 
 
@@ -149,7 +145,7 @@ def answers(x, n):
 def past(x):
     """What the pass put in its core."""
     with closing(sqlite3.connect(x.root / 'entry/core.sqlite')) as db:
-        return dict(db.execute("SELECT id, body FROM docs WHERE kind IN ('past_original', 'past_delivery')"))
+        return dict(db.execute("SELECT id, body FROM docs WHERE kind = 'past_original'"))
 
 
 def whole(b):
@@ -177,12 +173,12 @@ def opens_with_it():
         b.x.start()
         now = record(b.x)
         assert now == seen, ('to the core all is as it was', [(was.get(id), its.get(id)) for was, its in zip(seen, now) for id in {*was, *its} if was.get(id) != its.get(id)])
-        assert set(past(b.x)) == {echo(1), 'd-moved-turns-1-reply', 'o-moved-conversation_inputs-h1-original'}, past(b.x).keys()
+        assert set(past(b.x)) == {echo(1), 'o-moved-turns-1-reply', 'o-moved-conversation_inputs-h1-original'}, past(b.x).keys()
         answers(b.x, 2)
         assert [m.get('text') for m in b.x.bot.sent[n:]] == [b.x.texts('Answer 2')[-1]], b.x.bot.sent[n:]
         turns = b.x.observe()['turns']
         assert len(turns) == 2, turns
-        wait('the index has what came later', lambda: b.whole() and len(b.whole()) > len(before))
+        wait('the index has what came later', lambda: len(b.whole() or ()) > len(before))
         whole(b)
         # The same pass again, with the entry closed and with it open, has nothing to do.
         stops(b.x)
@@ -268,21 +264,26 @@ def the_pass_before_its_entry():
         stops(b.y)
         for path in b.at.glob('being-stream.sqlite3*'):
             path.unlink()
-        with closing(sqlite3.connect(b.x.root / 'entry/core.sqlite')) as db, db:  # as in a group: somebody else wrote it
-            db.execute("UPDATE docs SET body = json_set(body, '$.author.id', '999') WHERE kind = 'original'")
+        b.history(1)
         code, said = b.ended(b.seeds())
-        assert (code, said['ways'].get('by its entry', 0), said['ways']['own document']) == (0, 0, 2), said
+        left = said['left to their entries']
+        assert (code, left['core_originals original'], left['core_deliveries reply'], said['ways']['own document']) == (0, 1, 1, 3), said
 
         def index():
             with closing(sqlite3.connect(b.index)) as db:
                 return db.execute('SELECT seq, core, doc, id, links, moved FROM stream ORDER BY seq').fetchall()
         before = index()
-        assert ['peer'] == [json.loads(links)['role'] for _, _, doc, _, links, _ in before if doc == 'original'], before
+        assert len(before) == 4 and said['compared']['its entry puts it'] == sum(left.values()) == len(b.rows()[0]) - 4, (before, said)
         b.x.start()
+        wait('its entry puts them', b.whole)
         answers(b.x, 2)
         wait('the index has what came later', lambda: b.whole() and len(index()) > len(before))
-        assert index()[:len(before)] == before, (before, index())
+        assert [row for row in index() if row[5]] == before, (before, index())
+        assert ['human'] * 2 == [json.loads(links)['role'] for _, _, doc, _, links, moved in index() if doc == 'original' and not moved], index()
         assert 'something else is there' not in (b.x.root / 'entry.log').read_text()
+        stops(b.x)
+        code, said = b.ended(b.seeds())
+        assert (code, said['left to their entries'], said['total']['moved'], said['total']['sown']) == (0, {}, 0, 0), said
         whole(b)
 
 
@@ -392,4 +393,4 @@ if __name__ == '__main__':
         ('S1 an entry opens a core with what the pass moved, and goes on as before', opens_with_it),
         ('S2 another entry serves and writes meanwhile: its core is left for another run', while_another_serves),
         ('S4 a file that a row names is kept with its row and the door gives it', files_stay),
-        ('S6 the rows that the pass brought before their entry told of them stay as they are', the_pass_before_its_entry)])
+        ('S6 the rows that an entry did not put yet are left to it, and it puts them as it starts', the_pass_before_its_entry)])

@@ -413,9 +413,16 @@ readers are not switched yet.
   The door of the apps (`daimon-reception`) gives role `human` only where the
   document of the row is of the paired person: where it is of another, or there
   is none, the role is `peer` and `author` says whose it is or `author unknown`.
-  A `reply` of the old history that is not proven to be of the daimon says it in the
-  same way: role `peer` and `author unknown`, or role `gateway` where the Gateway itself wrote it. A client shows neither as the
-  daimon's. A row that an entry wrote stays as it wrote it.
+  What was brought of before, once, from the old Gateway has `recorded`, always, whatever its
+  `kind`: it says that the event is of that record, and nobody is said to have written it. Its
+  `role` is always `peer` and its `author` always `author unknown`, and `recorded` has what the
+  old record said, as data and never as the author: `{"role": "human" | "peer" | "authored",
+  "name": "..."}`, each only where the record had it, so `{}` where it said nothing (no `reply` and no
+  `status` of it says anything). `authored` is what came from a session or a part of the Gateway.
+  The `kind` and the links beside it are those that it had. A client that does not know the field shows an
+  author that is not known; one that does can say "by the earlier record: the person", and never
+  shows such a `reply` as the daimon's by its `kind` alone. An event without `recorded` is as an entry
+  wrote it.
   Who wrote over Matrix has `name` too, when the owner's labels registry names
   that being.
   What a microphone heard that calls the daimon is an `original` of

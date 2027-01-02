@@ -177,3 +177,68 @@ fn a_conversation_finds_the_past_in_its_record_and_sees_it_nowhere_else() {
     let kept: Value = serde_json::from_str(&kept).unwrap();
     assert_eq!(kept.as_array().unwrap().len(), 2);
 }
+
+/// Who each thing of the past is said to be of, as the daimon reads it.
+#[test]
+fn the_past_is_of_nobody_whatever_its_record_said() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let sid = before(&path, |_, _| ());
+    old(&path, PAST);
+    let store = Connection::open(&path).unwrap();
+    let all = [
+        ("x", json!({"role": "human"}), "says: role human;"),
+        (
+            "y",
+            json!({"role": "peer", "name": "Ann"}),
+            "says: role peer, name Ann;",
+        ),
+        ("z", json!({}), "does not say"),
+    ];
+    for (id, recorded, _) in &all {
+        // Also if the document itself had the person as its author.
+        let sql = "INSERT INTO docs(kind, id, body) SELECT kind, ?1, json_set(body, '$.id', ?1, '$.text', ?2,
+                   '$.recorded', json(?3)) FROM docs WHERE kind = 'past_original' AND id = 'o-moved-a-original'";
+        let of = [
+            &format!("o-moved-{id}"),
+            &format!("Lantern {id}"),
+            &recorded.to_string(),
+        ];
+        assert_eq!(store.execute(sql, of).unwrap(), 1);
+    }
+    let sql = "DELETE FROM docs WHERE id IN ('o-moved-a-original', 'd-moved-b-reply')";
+    store.execute(sql, []).unwrap();
+    let mut s = again(&path, &sid);
+    let ask = HistoryAsk {
+        query: Some("lantern".into()),
+        ..HistoryAsk::default()
+    };
+    let (call, op) = (RequestId::new("h"), ControllerOp::History(ask));
+    s.event(
+        &sid,
+        AdapterEvent::ControllerCall {
+            call,
+            turn: None,
+            op,
+        },
+    );
+    let given = s.take_request(&sid, |r| matches!(r, Request::Controller { .. }));
+    let Some(Request::Controller {
+        reply: ControllerReply::History { read: true, text },
+        ..
+    }) = given
+    else {
+        panic!("no record: {given:?}")
+    };
+    for (id, _, says) in all {
+        let words = text.find(&format!("Lantern {id}")).unwrap();
+        let head = text[..words].rfind("\n- ").unwrap();
+        let head = &text[head..words];
+        assert!(head.contains("author unknown (the old record"), "{head}");
+        assert!(
+            head.contains(says) && head.contains("nobody's request"),
+            "{head}"
+        );
+        assert!(!head.contains("paired human"), "{head}");
+    }
+}
