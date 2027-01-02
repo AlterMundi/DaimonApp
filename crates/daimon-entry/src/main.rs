@@ -845,6 +845,8 @@ impl Reports {
             ("skills", "skills.json", false),
             // Only one whose harness says it: its version and the qualified one.
             ("harness", "harness.json", false),
+            // Only one that places the identity before a text of ours.
+            ("identity_placement", "identity-placement.json", false),
             // Only of what chooses at the socket between ways to pay: the
             // seat of an account pool is told by `/status` alone.
             ("seat", "seat.json", false),

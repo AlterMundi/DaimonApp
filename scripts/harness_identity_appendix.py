@@ -9,6 +9,9 @@ A kept block may also carry `appendix`: the reviewed trim of that block (for
 example without a line that tells the being how to sound or hands people local
 paths). The appendix uses the trim; captures are still compared with the
 block's captured `text`, so a harness upgrade is detected the same way.
+A later version whose captured prompt is the same, byte for byte, is listed in
+the source's `same_in`, with no copy of the files, and beside the appendix in
+`adapters/kit/src/context.rs`.
 
   static            every appendix equals the kept blocks of its source
   claude --binary   capture Claude Code's default system prompt inertly and
@@ -128,6 +131,12 @@ def load_source(harness, name):
     return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
 
 
+def codex_source(version, model):
+    """The source captured in this version, or in one whose prompt is the same."""
+    found = [json.loads(path.read_text(encoding="utf-8")) for harness, path in sources() if harness == "codex"]
+    return next((s for s in found if s["model"] == model and version in (s["version"], *s.get("same_in", []))), None)
+
+
 def check_claude(binary):
     version = version_of(binary)
     bodies = captured_requests(
@@ -166,7 +175,7 @@ def check_codex(binary, model):
     developer = [m for m in body.get("input", []) if m.get("role") == "developer" and m.get("type") == "message"]
     captured = "\n".join(c.get("text", "") for c in developer[0]["content"]) if developer else ""
     actual_model = body.get("model")
-    source = load_source("codex", f"codex-{version}-{actual_model}")
+    source = codex_source(version, actual_model)
     if source is None:
         return {"harness": "codex", "version": version, "model": actual_model, "appendix": "missing"}, False
     result = compare(source, captured)

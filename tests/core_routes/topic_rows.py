@@ -1158,6 +1158,10 @@ def another_version():
         assert '9.9.9' in opened['summary'] and qualified in opened['summary'] and 'claude_tasks_real.py' in opened['action'], opened
         assert x.health()['harness']['version'] == '9.9.9', x.health()['harness']
         assert f'Harness version: 9.9.9, not the qualified one ({qualified})' in status(x), status(x)
+        # No operating text is reviewed for this fixture's own version: said where the operator looks.
+        place = x.health()['identity_placement']
+        assert place['placement'] == 'append' and place['why'], place
+        assert f"Identity: after the harness's own text, not before it. Reason: {place['why']}" in status(x), status(x)
         x.restart()
         x.say('Work three')
         wait('the answer', lambda: settled(x, 'Work three'))
