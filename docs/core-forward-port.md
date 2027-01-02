@@ -227,3 +227,5 @@ engine path).
 | `a13d6bf9` | #1596 | Heartbeat does not say that it is ready while the migration hold is set or its conversation is being moved | n/a | It is about the producer of the Gateway; the attention module of the core says its own state | |
 | `556a87ca` | #1596 | `continuity next`, `goals` and `prepare-r2` read an installed file that still has a retired setting, as the start does (`Config::read`) | n/a | The configuration of the Gateway | |
 | `8aa435f3` | #1596 | That nobody opens a topic is told only of a message that waited 90 seconds, not of one that came just now while nobody looks (`src/app/unopened.rs`) | n/a | The Gateway says it when no entry runs | |
+| `ff9ddabb` | #2209 | The role of a topic says that a commission that is blocked is told to whoever asked, and to the person only when it needs something of them (`adapters/roles/topic.md`) | n/a | The text is of the new core, which is the only one that gives it | |
+| `99f1a9d4` | #2210 | Codex 0.180.0 has the operating text of 0.177.4, whose base prompt is the same (`same_in` of the sources) | n/a | The files are read by the adapters of the core (`adapters/kit/src/context.rs`) | |
