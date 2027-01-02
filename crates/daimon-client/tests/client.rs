@@ -241,6 +241,30 @@ async fn a_receipt_of_another_original_is_not_taken() {
 }
 
 #[tokio::test]
+async fn only_the_word_of_the_home_says_that_it_does_not_know_an_original() {
+    let id = v1::OriginalId("87654321-1234-4234-8234-123456789012".into());
+    let said = |code: &str| json!({"detail": "Why", "code": code}).to_string();
+    let read = async |status: &str, body: String| {
+        let (client, _asked) = served(http(status, &body)).await;
+        client.receipt(&id).await.unwrap_err()
+    };
+    let error = read("409 Conflict", said("original_not_known")).await;
+    assert!(matches!(error, Error::NotKnown(_)), "{error}");
+    for (status, body) in [
+        ("409 Conflict", said("original_foreign")),
+        ("409 Conflict", r#"{"detail":"Why"}"#.into()),
+        ("404 Not Found", said("original_not_known")),
+        ("404 Not Found", "<html>".into()),
+        ("400 Bad Request", r#"{"detail":"Why"}"#.into()),
+    ] {
+        let error = read(status, body.clone()).await;
+        assert!(matches!(error, Error::Refused(_)), "{status} {body}: {error}");
+    }
+    let error = read("503 Service Unavailable", said("original_not_known")).await;
+    assert!(matches!(error, Error::Unavailable(_)), "{error}");
+}
+
+#[tokio::test]
 async fn a_read_tells_an_ended_access_from_the_rest() {
     let body = r#"{"detail":"Why"}"#;
     let read = async |status: &str| {
@@ -301,7 +325,6 @@ async fn a_client_says_what_it_understands_and_knows_who_does_not_serve_it() {
         ("200 OK", "<html>".into()),
         ("200 OK", "{}".into()),
         ("404 Not Found", "nothing".into()),
-        ("403 Forbidden", "{}".into()),
         ("426 Upgrade Required", "{}".into()),
     ] {
         let (client, _asked) = served(http(status, &body)).await;
@@ -312,6 +335,9 @@ async fn a_client_says_what_it_understands_and_knows_who_does_not_serve_it() {
         "502 Bad Gateway",
         "503 Service Unavailable",
         "401 Unauthorized",
+        "403 Forbidden",
+        "400 Bad Request",
+        "409 Conflict",
     ] {
         let (client, _asked) = served(http(status, "{}")).await;
         assert!(client.is_served().await.is_err(), "{status}");

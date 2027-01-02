@@ -104,6 +104,10 @@ pub enum Error {
     /// earlier one with the same identity.
     #[error("refused: {0}")]
     Refused(String),
+    /// The home was asked for an original and says that it does not know of it. Only its
+    /// receipt gives this, and it is of that moment: one that leaves later may arrive.
+    #[error("not known: {0}")]
+    NotKnown(String),
     /// Nothing is known now; the same read may be asked again.
     #[error("unavailable: {0}")]
     Unavailable(String),
@@ -151,9 +155,10 @@ impl Client {
         self.read("", &[]).await
     }
 
-    /// Whether what is at this address serves this client. An answer that says no,
-    /// and one that is not understood, are the same: it does not. An error is that
-    /// nobody knows: there was no answer, or the access ended.
+    /// Whether what is at this address serves this client. It does not when there is
+    /// nothing there (404), when it says that this client is not one that it serves
+    /// (426), and when it answers something else than what it is. An error is that
+    /// nobody knows: any other answer, or none.
     pub async fn is_served(&self) -> Result<bool, Error> {
         let lost = |e: reqwest::Error| Error::Unavailable(e.without_url().to_string());
         let response = self.request(Method::GET, "").send().await.map_err(lost)?;
@@ -163,9 +168,9 @@ impl Client {
             return Ok(serde_json::from_slice::<v1::Descriptor>(&body)
                 .is_ok_and(|said| said.schema == v1::API && said.api == 1));
         }
-        match failure(status, v1::Failure::default()) {
-            Error::Refused(_) | Error::Denied(_) => Ok(false),
-            error => Err(error),
+        match status {
+            StatusCode::NOT_FOUND | StatusCode::UPGRADE_REQUIRED => Ok(false),
+            _ => Err(failure(status, v1::Failure::default())),
         }
     }
 
@@ -431,9 +436,18 @@ impl Client {
         Ok(Spoken { audio, next, voice })
     }
 
-    /// `original.receipt`: where one original stands.
+    /// `original.receipt`: where one original stands. It is [`Error::NotKnown`] only when
+    /// the home says so in its code: no other refusal is proof that it never arrived.
     pub async fn receipt(&self, id: &v1::OriginalId) -> Result<v1::OriginalReceipt, Error> {
-        let receipt: v1::OriginalReceipt = self.read(&format!("/originals/{}", id.0), &[]).await?;
+        let request = self.request(Method::GET, &format!("/originals/{}", id.0));
+        let receipt: v1::OriginalReceipt = answered(request).await.map_err(|answer| {
+            let not_known = matches!(&answer, Answer::Failed(StatusCode::CONFLICT, body)
+                if body.code.as_deref() == Some(v1::NOT_KNOWN));
+            match unread(answer) {
+                Error::Refused(detail) if not_known => Error::NotKnown(detail),
+                error => error,
+            }
+        })?;
         of(id, &receipt.id)?;
         Ok(receipt)
     }

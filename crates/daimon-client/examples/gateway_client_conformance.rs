@@ -37,6 +37,7 @@ fn told<T: serde::Serialize>(answer: Result<T, Error>) -> Value {
         Error::Unconfirmed(_) => "unconfirmed",
         Error::Unsent(_) => "unsent",
         Error::Refused(_) => "refused",
+        Error::NotKnown(_) => "not_known",
         Error::Unavailable(_) => "unavailable",
         Error::NoVoice { .. } => "no_voice",
     };
