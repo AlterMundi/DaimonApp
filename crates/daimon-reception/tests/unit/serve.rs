@@ -979,6 +979,13 @@ fn paths(binding: &str, chosen: &Value) -> Vec<(Act, &'static str, String, Optio
             "/speech/voice".into(),
             Some(json!({"voice": "local"})),
         ),
+        (
+            Act::Write,
+            "/live",
+            "/live".into(),
+            Some(json!({"id": id(7), "boot": "b", "revision": 1,
+                "state": {"kind": "dictating", "opened_ago_ms": 5}})),
+        ),
         (Act::SeeAlerts, "/alerts", "/alerts".into(), None),
         (Act::See, "/changes", "/changes".into(), None),
     ]
@@ -1094,7 +1101,8 @@ async fn each_path_does_what_the_person_may_now_and_no_more() {
                 assert!(!kept.exists(), "{act:?} {path} left something");
                 assert!(taken.lock().unwrap().is_empty(), "{act:?} {path}");
             }
-            if matches!(act, Act::Write | Act::WriteTo) {
+            // what is so now is given to no conversation
+            if matches!(act, Act::Write | Act::WriteTo) && path != "/live" {
                 assert_eq!(
                     taken.lock().unwrap().len(),
                     usize::from(may),

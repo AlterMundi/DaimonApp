@@ -61,6 +61,7 @@ takes effect at once.
 | `speech.read` | `POST /api/gateway/v1/speech` | a part of an answer read aloud (`/api/interaction/audio`) |
 | `voice.list` | `GET /api/gateway/v1/speech/voices` | the voices that can read, and which one does, only in `daimon-reception` |
 | `voice.sample` | `POST /api/gateway/v1/speech/voices/sample` | how one sounds: `{"voice": name}`, only there |
+| `live.write` | `POST /api/gateway/v1/live` | what is so now, for some seconds: that the microphone of the app is open (`crates/daimon-client/src/live.rs`), only there |
 | `voice.choose` | `POST /api/gateway/v1/speech/voice` | the person chooses which one reads from then on, on each of their devices: `{"voice": name}`, only there |
 | `request.list`, `request.read`, `request.receipt` | `GET /api/gateway/v1/requests[/{request}[/receipt]]` | what conversations ask of the person (`/api/interaction/requests`) |
 | `request.decide` | `POST /api/gateway/v1/requests/{request}` | their decision |

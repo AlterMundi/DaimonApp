@@ -70,6 +70,12 @@ Nothing of this needs root but the address, which is in the proxy.
    Nobody else keeps a copy: another program that reads aloud in that
    home asks the door, or the choice goes to the home with that change. How each one sounds is
    made once and kept by the program that reads, until its file or `reads.sample` changes.
+   **What the microphones of the house do not take twice.** While the person speaks to an app
+   it says so here (`live.write`), and the module of the microphones reads it in
+   `STATE/live.sock`, as the same user: it writes `{"read": ["dictating"]}` and gets a line
+   with all that is so, at once and at each change. It is only in the memory of the door, ends
+   by itself in 15 s unless it is said again, and a minute after the recording ended. Without
+   it, or without the module, everything goes as before.
 3. **Who may give here what the person writes.** Beside the `entry.json` of each
    conversation (its `dir`), `reception.json`: `{"unit": "daimon-reception.service"}`, and
    in the general one `{"unit": "daimon-reception.service", "general": true}`. It is read at

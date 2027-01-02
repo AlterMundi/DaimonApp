@@ -491,6 +491,7 @@
               "voice.list",
               "voice.sample",
               "voice.choose",
+              "live.write",
               "request.list",
               "request.read",
               "request.receipt",
@@ -514,6 +515,58 @@
         "home_publisher"
       ],
       "type": "object"
+    },
+    "dictation_ended": {
+      "additionalProperties": false,
+      "description": "How a recording ended.",
+      "properties": {
+        "closed_ago_ms": {
+          "description": "How long ago, in milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "how": {
+          "$ref": "#/$defs/dictation_how",
+          "description": "What came of it."
+        },
+        "original": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/original"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The message that it went as, where it went alone: the door finds its words\nthere. Without it there are none to compare."
+        }
+      },
+      "required": [
+        "how",
+        "closed_ago_ms"
+      ],
+      "type": "object"
+    },
+    "dictation_how": {
+      "description": "What came of a recording.",
+      "oneOf": [
+        {
+          "const": "sent",
+          "description": "The person sent it.",
+          "type": "string"
+        },
+        {
+          "const": "kept",
+          "description": "It stays with what they write.",
+          "type": "string"
+        },
+        {
+          "const": "discarded",
+          "description": "They threw it away.",
+          "type": "string"
+        }
+      ]
     },
     "eventText": {
       "additionalProperties": false,
@@ -801,6 +854,196 @@
         "type": "object"
       },
       "description": "Where instructions stand now, by identity. The phase of an event or of a\nroute is history: it may be past, and it is read only for an instruction\nthat is not named here.",
+      "type": "object"
+    },
+    "live": {
+      "description": "What it is told: a line with all that is so, at once and each time that it\nchanges.",
+      "properties": {
+        "live": {
+          "description": "All that is so. One that is not here any more ended by itself.",
+          "items": {
+            "$ref": "#/$defs/live_item"
+          },
+          "type": "array"
+        },
+        "now": {
+          "description": "The hour of the door, in milliseconds since 1970, as all those here.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "now",
+        "live"
+      ],
+      "type": "object"
+    },
+    "live_ended": {
+      "description": "How it ended.",
+      "properties": {
+        "closed_at": {
+          "description": "When.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "how": {
+          "$ref": "#/$defs/dictation_how",
+          "description": "What came of it."
+        },
+        "text": {
+          "description": "The words of a recording that was sent, only to compare them; empty when it is\nknown that there are none. Null while they are not known, and for one that was\nnot sent, of which there are never any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "how",
+        "closed_at",
+        "text"
+      ],
+      "type": "object"
+    },
+    "live_item": {
+      "description": "One that is so.",
+      "properties": {
+        "boot": {
+          "description": "Which run of who says it.",
+          "type": "string"
+        },
+        "device": {
+          "description": "`phone` or `computer`.",
+          "type": "string"
+        },
+        "ended": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/live_ended"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How it ended; null while it is open."
+        },
+        "id": {
+          "description": "Which one it is, among those of its source.",
+          "type": "string"
+        },
+        "kind": {
+          "description": "Its kind.",
+          "type": "string"
+        },
+        "opened_at": {
+          "description": "When it was opened.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "revision": {
+          "description": "It grows with each change.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "scope": {
+          "description": "Of what it is: `being`.",
+          "type": "string"
+        },
+        "source": {
+          "description": "Who says it, as the door knows it.",
+          "type": "string"
+        },
+        "until": {
+          "description": "Until when it is so, unless it is said again.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "source",
+        "scope",
+        "boot",
+        "revision",
+        "until",
+        "device",
+        "opened_at",
+        "ended"
+      ],
+      "type": "object"
+    },
+    "live_state": {
+      "description": "What is so, by its kind.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "The microphone of the app is open.",
+          "properties": {
+            "ended": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/dictation_ended"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "How it ended. Without it, it is open."
+            },
+            "kind": {
+              "const": "dictating",
+              "type": "string"
+            },
+            "opened_ago_ms": {
+              "description": "How long ago it was opened, in milliseconds.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "opened_ago_ms"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "live_write": {
+      "additionalProperties": false,
+      "description": "What an app says. Of the same one, with a greater `revision` each time.",
+      "properties": {
+        "boot": {
+          "description": "Which run of the app says it: another one begins again.",
+          "type": "string"
+        },
+        "id": {
+          "description": "Which one it is, among those of this app.",
+          "type": "string"
+        },
+        "revision": {
+          "description": "It only grows: an older one that arrives late is refused.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "state": {
+          "$ref": "#/$defs/live_state",
+          "description": "What is so."
+        }
+      },
+      "required": [
+        "id",
+        "boot",
+        "revision",
+        "state"
+      ],
       "type": "object"
     },
     "operation": {

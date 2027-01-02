@@ -30,6 +30,9 @@ pub(crate) enum Stands {
     NotKnown,
 }
 
+/// No engine has it yet.
+const JOURNALED: &str = "journaled";
+
 /// What is known of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Here {
@@ -90,7 +93,7 @@ pub(crate) fn stands(
         topic: of.and_then(|c| c.topic.clone()),
         conversation: given.conversation,
         text: text.map(str::to_owned),
-        phase: "journaled".into(),
+        phase: JOURNALED.into(),
         turn: None,
     })))
 }
@@ -138,6 +141,13 @@ fn state(turn: &Turn) -> &'static str {
 }
 
 impl Here {
+    /// The words of a recording: None while it is not known, and none of them once its
+    /// conversation has it without.
+    pub(crate) fn words(&self) -> Option<&str> {
+        let said = self.text.as_deref().unwrap_or_default().trim();
+        (!said.is_empty() || self.phase != JOURNALED).then_some(said)
+    }
+
     /// As the contract says it. Its turn is of the new core, whose name is no
     /// number: it goes in `turn`.
     pub(crate) fn receipt(self, config: &Config, id: OriginalId) -> OriginalReceipt {

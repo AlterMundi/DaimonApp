@@ -24,6 +24,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use crate::accept::{self, Asks, Who};
 use crate::give::{self, Not};
 use crate::grants::sha256;
+use crate::live::{self, Lives, Source};
 use crate::seen::Seen;
 use crate::stands::Stands;
 use crate::voice::{Chosen, Sound};
@@ -63,6 +64,8 @@ struct Shared {
     reading: Semaphore,
     asks: Asks,
     works: Works,
+    /// What is so now.
+    lives: Lives,
 }
 
 type Serves = Arc<Shared>;
@@ -154,6 +157,13 @@ pub(crate) fn app(config: Config) -> Result<(Router, tokio::task::JoinHandle<()>
     let works = Works::default();
     let seen = config.state.as_deref().map(Seen::new);
     let asks = Asks::new(config.state.as_deref());
+    let lives = Lives::new();
+    if let Some(folder) = &config.state
+        && let Err(e) = lives.serve(folder)
+    {
+        // without it the house hears as it always did
+        eprintln!("daimon-reception: no module can read what is so now: {e}");
+    }
     let shared = Arc::new(Shared {
         config,
         person,
@@ -166,6 +176,7 @@ pub(crate) fn app(config: Config) -> Result<(Router, tokio::task::JoinHandle<()>
         reading: Semaphore::new(READS),
         asks,
         works: works.clone(),
+        lives,
     });
     let app = Router::new()
         .route("/v1/health", get(health))
@@ -184,6 +195,7 @@ pub(crate) fn app(config: Config) -> Result<(Router, tokio::task::JoinHandle<()>
         .route("/api/gateway/v1/speech/voices", get(voices))
         .route("/api/gateway/v1/speech/voices/sample", post(voice_sample))
         .route("/api/gateway/v1/speech/voice", post(voice_choose))
+        .route("/api/gateway/v1/live", post(live))
         .route("/api/gateway/v1/alerts", get(alerts))
         .merge(pages())
         .with_state(shared);
@@ -460,6 +472,7 @@ fn operations(config: &Config, authority: &Authority) -> BTreeMap<&'static str, 
             "/api/gateway/v1/originals/{original}",
         ),
         (operation::FILE_UPLOAD, "POST", "/api/gateway/v1/files"),
+        (operation::LIVE_WRITE, "POST", "/api/gateway/v1/live"),
         (
             operation::TOPIC_ARCHIVE,
             "POST",
@@ -940,6 +953,61 @@ async fn makes(
     // The sound goes only to who can still ask for it.
     allowed(of, headers, Act::Listen).await?;
     Ok(sound)
+}
+
+/// How long the words of a recording are waited for, and how often they are looked for. It is
+/// less than what the end of one lasts ([`daimon_client::live::ENDED_MS`]): who waits is
+/// told that there are none.
+const WORDS: (Duration, Duration) = (Duration::from_secs(55), Duration::from_secs(1));
+
+/// An app says what is so now.
+async fn live(State(of): State<Serves>, headers: HeaderMap, body: Body) -> Result<Response, No> {
+    const WRONG: No = No::Told(StatusCode::BAD_REQUEST, "This cannot be said");
+    let device = allowed(&of, &headers, Act::Write).await?;
+    let body = to_bytes(body, 4096).await.map_err(|_| WRONG)?;
+    let what: daimon_client::live::Write = serde_json::from_slice(&body).map_err(|_| WRONG)?;
+    let (id, boot) = (what.id.clone(), what.boot.clone());
+    // not the name of its grant, which is only of this door
+    let source = sha256(&device.id)[..16].to_owned();
+    let who = Source {
+        id: &source,
+        device: &device.kind,
+    };
+    let went = of
+        .lives
+        .say(who, what, live::now())
+        .map_err(|no| match no {
+            live::Not::Wrong => WRONG,
+            live::Not::Old => No::Told(StatusCode::CONFLICT, "Something newer was said"),
+            live::Not::Much => No::Told(StatusCode::TOO_MANY_REQUESTS, "It is said too often"),
+        })?;
+    if let Some(original) = went {
+        tokio::spawn(words_of(of, (source, id, boot), original));
+    }
+    Ok(private(Json(json!({ "ok": true }))))
+}
+
+/// Looks for the words of a recording that an app gave, until they are written down or it is
+/// known that they are not.
+async fn words_of(of: Serves, (source, id, boot): (String, String, String), original: OriginalId) {
+    let began = Instant::now();
+    while began.elapsed() < WORDS.0 {
+        tokio::time::sleep(WORDS.1).await;
+        let (its, original) = (of.clone(), original.clone());
+        let words = tokio::task::spawn_blocking(move || {
+            let store = its.config.files.clone()?;
+            let mut door = Door::open(&its.config).ok()?;
+            match door.stands(&its.config, &store, &original).ok()? {
+                Stands::Here(here) => here.words().map(str::to_owned),
+                _ => None,
+            }
+        });
+        if let Ok(Some(words)) = words.await {
+            return of.lives.has_words(&source, &id, &boot, words, live::now());
+        }
+    }
+    let none = String::new();
+    of.lives.has_words(&source, &id, &boot, none, live::now());
 }
 
 /// The voice that the person chose, if they did.
