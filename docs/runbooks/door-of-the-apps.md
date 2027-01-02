@@ -133,26 +133,29 @@ for them, with no step of theirs: the app that is waiting comes in by itself.
         --operator human:telegram:160773344 --authorization "Nicolás, run by CompAII"
 
 - **Where**: on the machine where the door of that home is, as the user that it runs as. There
-  is no way to do it over the network: who may run it could already write the devices. Of a home
-  on another machine, CompAII starts it from Ítaca by the way that it already uses to take care of
-  that home: `home-sign-in approve NAME` finds the home of that name and runs this one there.
+  is no way to do it over the network: who may run it could already write the devices.
+  `home-sign-in approve NAME`, which lets a browser in at a home by the name of its person, does
+  not come here yet: it is of the homes of the cluster, and is to find the home of that name and
+  run there `accept CONFIG [CODE] --operator WHO [--authorization WORDS]`. Until it does, this one
+  is run by hand on that machine.
 - **What it says**: one line of JSON, and it ends well only with the first.
   `{"state": "accepted", "device": …}`: that one is in. `{"state": "choose", "waiting": […]}`:
   more than one waits and none was accepted; show the `label` and the hour (`asked`, in seconds)
   of each one, and say the `code` of the right one after the configuration. `{"state": "nobody"}`:
   nobody waits, or not with this code; the app has to ask again.
-- **Who did it** is kept: the `operator` that `home-sign-in` names, the same as for the sign-in;
-  the user of the machine that ran it; and the words of `--authorization`, only as what was said.
-- **The home sees it**: its person on the page of their devices, where they take one back, and its
-  daimon with `devices CONFIG`, in `approved`.
+- **Who did it** is kept in the grant that it made, with the hour: the `operator`, who is named as
+  for the sign-in (`human:telegram:…`); the user of the machine that ran it; and the words of
+  `--authorization`, only as what was said. One that its person accepts on the page has none of it.
+- **The home sees it**: its person on the page of their devices, with the operator, the day and the
+  hour, where they take one back, and its daimon with `devices CONFIG`, in `approved`.
 - **For whom**: always for the paired person of that home, and only while they are let in.
 - **Asking needs no credential**, so the only one that waits may be of somebody else. Look at the
   `label`, the `code` and the hour of the one that was accepted, and say them to who asked for it.
   The `label` is what the app says of itself: it decides nothing. The person takes a device back
   on the page of their devices.
 - `bin/daimon-reception asks CONFIG` only shows those that wait, 16 at most. They are kept in
-  `asks`, in the folder of the door, and how each one came in, in `approved`. Whether it is in is
-  said only by its grant, in the folder of the devices.
+  `asks`, in the folder of the door. Whether it is in, and who let it in, is said only by its
+  grant, in the folder of the devices. One that is taken back does not wait again: its app asks anew.
 
 It works for the apps that ask at the door. One that asks at the web waits in the web, and this
 command does not see it.

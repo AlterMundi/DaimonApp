@@ -434,3 +434,68 @@ fn of_two_that_wait_none_is_chosen() {
     let no = home.asks.approve(&home.grants, 100, None, &nobody);
     assert_eq!(no, Err(Not::Asked));
 }
+
+/// Who let it in is who ended it: one that was cut before it did leaves nothing,
+/// and its person who accepts it then is its person.
+#[test]
+fn who_did_not_end_it_did_not_do_it() {
+    let home = Kept::of("https://h.example");
+    let code = home.ask("a", "A phone");
+    let may = |mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&home.grants.folder, mode).unwrap();
+    };
+    may(0o500);
+    let cut = home.asks.approve(&home.grants, 100, Some(&code), &BY);
+    assert!(matches!(cut, Err(Not::Now(_))), "{cut:?}");
+    may(0o700);
+    let name = sha256("a");
+    (home.asks.decide(&home.grants, 100, &name, true)).unwrap();
+    let all = home.grants.list(100).unwrap();
+    assert_eq!((all.len(), &all[0]["approved"]), (1, &Value::Null));
+    // Nor does one that somebody let in, was taken back, and its person accepted.
+    home.ask("b", "Another");
+    assert!(matches!(home.approve(None), Chosen::Accepted(_)));
+    let other = sha256("b");
+    home.asks.remove(&home.grants, 100, &other).unwrap();
+    assert_eq!(home.claim("b").unwrap(), "refused");
+    home.ask("b", "Another");
+    (home.asks.decide(&home.grants, 100, &other, true)).unwrap();
+    let all = home.grants.list(100).unwrap();
+    assert!(all.iter().all(|one| one["approved"].is_null()), "{all:?}");
+}
+
+/// Taken back before the app learned that it was in: it is out, and nobody is
+/// asked about it again. Also where the one that let it in ended before it wrote
+/// that it was decided, and where the dashboard took it back.
+#[test]
+fn one_that_is_taken_back_does_not_wait_again() {
+    for (by_the_web, cut) in [(false, false), (false, true), (true, false)] {
+        let home = Kept::of("https://h.example");
+        let code = home.ask("a", "A phone");
+        let name = sha256("a");
+        let asked = home.dir.path().join(format!("asks/{name}.json"));
+        let before = std::fs::read(&asked).unwrap();
+        assert!(matches!(home.approve(None), Chosen::Accepted(_)));
+        if cut {
+            std::fs::write(&asked, before).unwrap();
+        }
+        if by_the_web {
+            home.grants.remove(100, &name).unwrap();
+        } else {
+            home.asks.remove(&home.grants, 100, &name).unwrap();
+        }
+        assert!(home.asks.all(&home.grants, 100).unwrap().is_empty());
+        assert_eq!(home.approve(Some(&code)), Chosen::Nobody);
+        let page = home.asks.waiting(&home.grants, 100, &name);
+        assert_eq!(page, Err(NOBODY));
+        assert!(home.grants.list(100).unwrap().is_empty());
+        assert_eq!(home.claim("a").unwrap(), "refused");
+    }
+    // What is no device of theirs is not taken back, and one that waits goes on.
+    let home = Kept::of("https://h.example");
+    home.ask("a", "A phone");
+    let no = home.asks.remove(&home.grants, 100, &sha256("a"));
+    assert!(matches!(no, Err(Not::Nobody(_))));
+    assert_eq!(home.claim("a").unwrap(), "waiting");
+}

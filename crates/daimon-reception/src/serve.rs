@@ -1183,7 +1183,7 @@ async fn claims(State(of): State<Serves>, body: Body) -> Result<Response, No> {
 
 async fn devices(State(of): State<Serves>, headers: HeaderMap) -> Result<Response, No> {
     person(&of, &headers).await?;
-    let all = kept(&of, |of| Ok(of.asks.list(&of.grants, of.person)?)).await?;
+    let all = kept(&of, |of| Ok(of.grants.list(of.person)?)).await?;
     Ok(private(Json(json!({ "devices": all }))))
 }
 
@@ -1226,7 +1226,7 @@ async fn removes(
     if !accept::is_name(&name) {
         return Err(accept::Not::Nobody("No such device").into());
     }
-    kept(&of, move |of| Ok(of.grants.remove(of.person, &name)?)).await?;
+    kept(&of, move |of| of.asks.remove(&of.grants, of.person, &name)).await?;
     Ok(private(Json(json!({}))))
 }
 

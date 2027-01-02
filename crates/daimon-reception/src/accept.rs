@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::Unknown;
-use crate::grants::{DEVICES, Grants, LIFE, lock, now, read, sha256, write};
+use crate::grants::{DEVICES, Grants, lock, now, read, sha256, write};
 use crate::permits::Authority;
 
 /// How many may wait at once, and for how long, in seconds.
@@ -76,8 +76,10 @@ struct Waits {
     /// Of whom and for which Home it was asked.
     authority: String,
     asked: i64,
+    /// That it was accepted, or not, and no more: it has access only while its
+    /// grant is there. So one that is taken back does not wait again.
     #[serde(default)]
-    refused: bool,
+    decided: Option<bool>,
 }
 
 /// Who lets one in for its person.
@@ -89,9 +91,9 @@ pub struct Operator<'a> {
     pub said: Option<&'a str>,
 }
 
-/// Who let an app in from outside its page, and when.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Who let an app in from outside its page, and when. It is in the grant that they
+/// made, and nowhere else: one that somebody else makes does not have it.
+#[derive(Debug, Serialize)]
 struct Approved {
     /// Who answers for it, as the command that started this one names them.
     operator: String,
@@ -100,8 +102,6 @@ struct Approved {
     /// What was said of it, and no more than that.
     said: Option<String>,
     at: i64,
-    label: String,
-    device: String,
 }
 
 /// What came of accepting one from here.
@@ -159,6 +159,12 @@ impl Asks {
             if one.asked > now || one.asked + WAIT <= now {
                 std::fs::remove_file(&path).map_err(Unknown::from)?;
             } else if one.authority == authority.digest() {
+                // Whoever accepted it may have ended before it wrote it here.
+                let mut one = one;
+                if one.decided.is_none() && grants.has(&name) {
+                    one.decided = Some(true);
+                    write(&path, &object(&one))?;
+                }
                 all.insert(name, one);
             }
         }
@@ -202,7 +208,7 @@ impl Asks {
                 device,
                 authority: open.authority.digest(),
                 asked: now(),
-                refused: false,
+                decided: None,
             };
             open.keep(&challenge, one)?
         };
@@ -233,9 +239,9 @@ impl Asks {
         let mut open = self.open(grants, person)?;
         let mut one = open.waits(challenge).ok_or(NOBODY)?.clone();
         if accept {
-            grants.accept(&open.authority, challenge, &one.label, &one.device)?;
+            open.accept(challenge, one, None)?;
         } else {
-            one.refused = true;
+            one.decided = Some(false);
             open.keep(challenge, one)?;
         }
         Ok(json!({ "state": if accept { "accepted" } else { "refused" } }))
@@ -260,7 +266,7 @@ impl Asks {
         if !of(by.operator) || !by.said.is_none_or(of) {
             return Err(Not::Asked);
         }
-        let open = self.open(grants, person)?;
+        let mut open = self.open(grants, person)?;
         let mut which = (open.all.keys())
             .filter(|name| open.waits(name).is_some() && with.is_none_or(|w| code(name) == w));
         let (Some(name), None) = (which.next(), which.next()) else {
@@ -271,53 +277,25 @@ impl Asks {
                 Chosen::Choose(all)
             });
         };
-        let one = open.waits(name).ok_or(NOBODY)?;
+        let name = name.clone();
+        let one = open.waits(&name).ok_or(NOBODY)?.clone();
         let approved = Approved {
             operator: by.operator.to_owned(),
             user: me().map_err(Unknown::from)?,
             said: by.said.map(str::to_owned),
             at: now(),
-            label: one.label.clone(),
-            device: one.device.clone(),
         };
-        // Who did it is written before it is done: no device is in without it.
-        self.write_who(grants, name, &approved)?;
-        grants.accept(&open.authority, name, &one.label, &one.device)?;
-        Ok(Chosen::Accepted(open.show(name, one)))
+        let shown = open.show(&name, &one);
+        open.accept(&name, one, Some(&json!(approved)))?;
+        Ok(Chosen::Accepted(shown))
     }
 
-    fn write_who(&self, grants: &Grants, name: &str, who: &Approved) -> Result<(), Not> {
-        let state = self.0.as_ref().ok_or_else(|| Not::Now(NO_FOLDER.into()))?;
-        let folder = state.join("approved");
-        own_folder(&folder)?;
-        // Those of devices that are gone long ago.
-        for old in std::fs::read_dir(&folder).map_err(Unknown::from)?.flatten() {
-            let path = old.path();
-            let gone = named(&path).is_some_and(|name| !grants.has(&name))
-                && approved(&path).is_some_and(|one| one.at + LIFE < who.at);
-            if gone {
-                let _ = std::fs::remove_file(&path);
-            }
-        }
-        write(&folder.join(format!("{name}.json")), &object(who))?;
-        Ok(())
-    }
-
-    /// Who let this device in, if it was not its person on the page.
-    pub(crate) fn who(&self, name: &str) -> Option<Value> {
-        let path = self.0.as_ref()?.join(format!("approved/{name}.json"));
-        let one = approved(&path)?;
-        Some(json!({"operator": one.operator, "user": one.user, "said": one.said, "at": one.at}))
-    }
-
-    /// The devices that have access now, and how each one that its person did not
-    /// accept came in.
-    pub(crate) fn list(&self, grants: &Grants, person: i64) -> Result<Vec<Value>, Unknown> {
-        let mut all = grants.list(person)?;
-        for one in &mut all {
-            one["approved"] = self.who(one["id"].as_str().unwrap_or_default()).into();
-        }
-        Ok(all)
+    /// The person takes a device back. One that was not told yet that it was
+    /// accepted does not wait again.
+    pub(crate) fn remove(&self, grants: &Grants, person: i64, name: &str) -> Result<(), Not> {
+        // What was accepted is written there as such, if it was not yet.
+        let _open = self.open(grants, person)?;
+        Ok(grants.remove(person, name)?)
     }
 
     /// The app learns, once, what was decided. Who asks shows the secret.
@@ -334,7 +312,8 @@ impl Asks {
         if open.waits(&challenge).is_some() {
             return Ok(json!({"state": "waiting"}));
         }
-        let said = if one.refused {
+        // One that was taken back before it asked has no access either.
+        let said = if one.decided != Some(true) || !grants.has(&challenge) {
             json!({"state": "refused"})
         } else {
             json!({"state": "accepted", "origin": open.authority.origin,
@@ -359,11 +338,18 @@ impl Open<'_> {
         Ok(asked)
     }
 
-    /// One that nobody decided on. That it was accepted is its grant, and is
-    /// written nowhere else.
+    /// It is a device now, by who says `approved`, or by its person. Its grant is
+    /// what gives it access; that nobody decides on it again is written after it.
+    fn accept(&mut self, name: &str, one: Waits, approved: Option<&Value>) -> Result<(), Not> {
+        (self.grants).accept(&self.authority, name, &one.label, &one.device, approved)?;
+        let decided = Some(true);
+        self.keep(name, Waits { decided, ..one })?;
+        Ok(())
+    }
+
+    /// One that nobody decided on.
     fn waits(&self, name: &str) -> Option<&Waits> {
-        let one = self.all.get(name)?;
-        (!one.refused && !self.grants.has(name)).then_some(one)
+        self.all.get(name).filter(|one| one.decided.is_none())
     }
 
     fn show(&self, name: &str, one: &Waits) -> Value {
@@ -410,10 +396,6 @@ fn me() -> std::io::Result<u32> {
 fn named(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_str()?.strip_suffix(".json")?;
     is_name(name).then(|| name.to_owned())
-}
-
-fn approved(path: &Path) -> Option<Approved> {
-    serde_json::from_value(read(path).ok()?.into()).ok()
 }
 
 fn object(of: &impl Serialize) -> Map<String, Value> {

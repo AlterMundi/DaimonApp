@@ -128,14 +128,15 @@ impl Grants {
         std::fs::symlink_metadata(self.of(name)).is_ok()
     }
 
-    /// The person accepts a device. It keeps no permission: whose it is, and
-    /// for which Home.
+    /// The person accepts a device. It keeps no permission: whose it is, for which
+    /// Home, and who let it in for them if it was not themselves.
     pub(crate) fn accept(
         &self,
         authority: &Authority,
         name: &str,
         label: &str,
         device: &str,
+        approved: Option<&Value>,
     ) -> Result<(), Unknown> {
         let lock = self.lock()?;
         lock.lock()?;
@@ -144,7 +145,10 @@ impl Grants {
             "label": label, "device": device, "human": authority.person, "authority": authority.digest(),
             "made": now(), "expires": now() + LIFE, "csrf": token(name),
         });
-        let grant = grant.as_object().cloned().unwrap_or_default();
+        let mut grant = grant.as_object().cloned().unwrap_or_default();
+        if let Some(approved) = approved {
+            grant.insert("approved".into(), approved.clone());
+        }
         write(&self.of(name), &grant)
     }
 
@@ -153,7 +157,8 @@ impl Grants {
         Ok(expires(&read(&self.of(name))?))
     }
 
-    /// The devices that have access now, the last used first.
+    /// The devices that have access now, the last used first, and how each one that
+    /// its person did not accept came in.
     pub(crate) fn list(&self, human: i64) -> Result<Vec<Value>, Unknown> {
         let (authority, mut all) = (self.now(human)?, Vec::new());
         for one in std::fs::read_dir(&self.folder)? {
@@ -171,7 +176,8 @@ impl Grants {
             all.push((
                 last,
                 json!({"id": name, "label": grant["label"], "device": grant["device"],
-                    "made": grant["made"], "used": last - LIFE, "expires": last}),
+                    "made": grant["made"], "used": last - LIFE, "expires": last,
+                    "approved": grant.get("approved")}),
             ));
         }
         all.sort_by_key(|(last, _)| -last);
