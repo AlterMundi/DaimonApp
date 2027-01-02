@@ -7,10 +7,10 @@ Clients keep their draft and presentation state.
 
 Status: the first slice below is implemented in the receiving dashboard and
 fixture-qualified (`tests/dashboard_gateway_home_io.py`, `tests/dashboard_sonic.py`).
-The per-topic publisher registration is implemented for Claude and Codex
-(`adapters/claude/home-publisher.test.mjs`, `src/home_publisher.rs`, and the
-registered worker tool in `tests/dashboard_gateway_home_io.py`). Antigravity
-and Muse cannot register it yet; see [Harness registration](#harness-registration).
+The per-topic publisher registration is implemented for every harness of the
+new core (`adapters/kit/src/custody.rs`, `tests/dashboard_gateway_home_io.py`) and
+for the Gateway's own Codex sessions (`src/home_publisher.rs`); see
+[Harness registration](#harness-registration).
 The original operations (`original.list`, `original.trace`, `original.updates`)
 and the owner-local binding are fixture-qualified in
 `tests/dashboard_gateway_client_io.py` and against the real owner socket in
@@ -212,8 +212,8 @@ fields and words it does not know, and sends whole a submission that has fields
 it does not describe (`target`, `files`, `reply`, `visual`, `playback`). It has
 no method for topic history, topic events or trace yet.
 
-`original.submit` has two answers. A conversation of the old engine gives the
-original's receipt. One that the new core owns gives `id`, `binding`,
+`original.submit` has two answers. One that the Gateway keeps
+itself gives its receipt. One for a conversation with an entry gives `id`, `binding`,
 `phase: "journaled"` and, when it can be read, `entry_binding`: the original is
 in the journal, and the same one sent again gets the same answer.
 The web does not find it by `original.receipt` (503); its status and answers come
@@ -744,14 +744,9 @@ The registered server is `home_publisher` with the tools `read`, `publish`
 and `set-visibility`, launched as
 `/usr/bin/env -i PATH=/usr/bin:/bin HOME=<home> <command> --base <base> --credential <file>`.
 
-- **Claude** (`adapters/claude/gateway-worker.mjs`): owner profile field
-  `homePublisher: { "command": [...], "base": "...", "grants": "/abs/dir" }`.
-  Only paired host-access turns with a selected topic register it. The
-  registration is outside the native session scope, so adding, revoking or
-  removing it resumes the same session; a field added to that scope once
-  broke resumption of existing sessions. The worker checks the `home_publisher` catalog
-  before exposure and requires the same grant bytes before releasing input or
-  accepting steering; a grant removed in between sends nothing.
+- **A topic of the new core**, on any harness: an `mcp_servers` entry of its
+  `entry.json` whose custody is `home_publisher`
+  ([MCP servers of the owner](core-rewrite-entry.md#mcp-servers-of-the-owner-1630)).
 - **Codex** (`src/home_publisher.rs`): Gateway profile
   `[codex.home_publisher]` with `chat_id` (the forum chat whose topics may
   hold grants), `command`, `base` and `grants`. A granted topic's
@@ -761,15 +756,6 @@ and `set-visibility`, launched as
   shared App Server keeps its MCP set until it is next loaded. Codex CLI
   0.167.0 was observed to connect the per-thread server and run its tools
   through `mcpServer/tool/call`.
-- **Antigravity** cannot register it yet. Its start frame carries no topic,
-  and the worker admits only fixed no-argument observation callbacks behind
-  an exact provider catalog gate, each callable once. Registering the
-  publisher needs a topic in the Gateway's Antigravity start frame and an
-  argument-carrying callback in that gate.
-- **Muse** cannot register it yet. Muse Code 1.4.25 refuses
-  `session/start.config.admitSessionMcpServers` with
-  `session_mcp_admission_unserved`, and a host-wide MCP entry would reach
-  every topic rather than the granted one.
 
 Qualification per adapter covers no grant (no tool, same scope), the granted
 topic's real registration, a resumed session, another topic on the same host,
@@ -782,11 +768,6 @@ Home bearer nor the publisher token appears in the registration or results.
 
 ## Next slices
 
-- Register the publisher for Antigravity and Muse when their topic paths can
-  carry a per-topic MCP server (above).
-- Qualify the Claude console and Code Mode workers. Console topic profiles are
-  already per topic and accept owner `mcpServers`; this slice covers only the
-  SDK worker.
 - Move Holodeck's topic-room reads to `topic.history` and `topic.events`.
   Voice, upload preparation and administrative controls stay on their existing
   routes for now.

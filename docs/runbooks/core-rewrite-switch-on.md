@@ -1,9 +1,10 @@
 # Runbook: switch on #Rewrite on the new core
 
+> A record of its time: how the first conversation came to the new core. The Gateway's `creation` commands that it uses are gone: a topic opens by itself now ([core-rewrite-entry.md](../core-rewrite-entry.md#a-topic-that-opens-by-itself-1778)).
+
 Design: [core-rewrite-entry](../core-rewrite-entry.md). Record cg-361995bc.
 Run by CompAII after SabioAstra's review of the PR and the seed. Nothing in
-this runbook touches any other topic; every other conversation stays on the
-old engine.
+this runbook touches any other topic.
 
 Placeholders: `CHAT=160773344`, `THREAD` (from the creation result),
 `KEY=$CHAT:$THREAD`, `PKG` (the release package), `ST=~/.local/state/daimon-rewrite`.
@@ -85,14 +86,14 @@ $PKG/bin/daimon-engine-flag "$FLAG" owner $KEY           # new, revision 0
 
 (The state path is the Gateway's `[store]`; read it from `$R/gateway.toml`
 if it differs.) `assign` refuses a key with anything journaled. If the old
-store shows a turn for the topic, stop: the old engine served it; create a new
-topic instead (no return).
+store shows a turn for the topic, stop: an earlier release served it; create a new
+topic instead.
 
 ## 4. Configuration and services
 
 `TOKEN_FILE` is TeleDaimon's bot token file
 (`sed -nE 's/^bot_token_file *= *"?([^"]*)"?/\1/p' $R/teledaimon.toml`).
-`POOL` is the old engine's own pool file, and `BROKER` the code that serves it.
+`POOL` is the pool file of the host, and `BROKER` the code that serves it.
 Both engines must use the same two (see
 [the account pool](../core-rewrite-entry.md#the-claude-account-pool-1628)):
 
@@ -148,7 +149,7 @@ systemctl --user daemon-reload && systemctl --user enable --now daimon-rewrite-r
 curl -s http://127.0.0.1:18798/v1/health                  # {"ok":true}
 ```
 
-For voice messages add `"voice"`, with the command of `[voice]` in the old engine's
+For voice messages add `"voice"`, with the command of `[voice]` in the Gateway's
 configuration (docs/core-rewrite-entry.md, "Pictures and voice of a message"), and
 start the entry with a `PATH` that has `ffmpeg`. Pictures need nothing, but the
 relay must be of the same release as the entry (`downloadFile`, uploads) and have
@@ -225,7 +226,7 @@ cannot tell for certain, is sent to nobody: look for it in
 `conversations[].kept_texts` of `GET /v1/observe`. The first one of a
 conversation gives its human one notice, left out where it could reveal one
 human's private work to another. A report held by a Stop is a
-pending delivery there, and a handover waits until it was published (Resume).
+pending delivery there.
 
 ### 4a. From one fixed seat to the pool
 
@@ -245,7 +246,7 @@ To go back, stop the entry when no turn runs, remove the two options and set
 `CLAUDE_CONFIG_DIR` to the seat the session is on **now**: the others hold an
 older copy of its history.
 
-### 4b. The local door: work from old-engine conversations (#1694)
+### 4b. The local door (#1694)
 
 Both sides need a build that includes #1694. Entry first, Gateway second; in
 between, requests to #Rewrite are refused as before.
@@ -274,17 +275,17 @@ package that has #1721, remove `remote` from `entry.json`. An earlier package
 starts without it too.
 
 From that start a new consultation is refused, whatever the store allowed
-before. One that was already open (only with `cross_engine` on) is not closed:
+before. One that was already open is not closed:
 from its deadline (`consultation_deadline_ms`) on, the conversation is told that
-it is still open, and it can close it (`report`). An answer the old engine
-still gives is its result.
+it is still open, and it can close it (`report`). An answer that still
+comes is its result.
 
 ### 4d. Its memory: the harvest from its first day (#1828)
 
 A topic that moved enters the daimon's memory harvest on the day it moves, once
 its entry has answered: one question per sleep, collected by the next sleep,
 written in the memory by hand (DMK's `consolidate --apply`). What was lived
-before the move is not harvested now: it stays in the old engine's store. It
+before the move is not harvested now: it stays in the Gateway's store. It
 needs the DMK release whose changelog says that a moved Topic is asked only about
 what it lived in the new core; with an earlier one the question goes back
 to before the move and a memory can be written twice.
@@ -383,14 +384,14 @@ back: the being has no bot, and its person would read nothing.
 
 ## 6. Disable the entry for #Rewrite (rollback of the switch-on only)
 
-There is no way back to the old engine (Nicolás, 2026-12-13). To take
+To take
 #Rewrite out of service without touching any other topic:
 
 ```sh
 systemctl --user stop daimon-rewrite daimon-rewrite-relay
 ```
 
-The owner record stays `new`: the old engine keeps journaling #Rewrite's
+The owner record stays `new`: the Gateway keeps journaling #Rewrite's
 items and serves nothing there (one writer, nothing lost). Starting the units
 again applies what was held, once. If #Rewrite must be abandoned, say so in
 the topic and create a new one; never `assign` it to `old`.

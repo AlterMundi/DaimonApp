@@ -129,69 +129,10 @@ to it in a pause stays here until the pause ends, and then crosses by itself
 
 ## An operation an earlier release left
 
-The old engine stopped all of a person's conversations with an operation that had
-to be resumed. Nothing begins one any more. `/stop status ID`, `/stop resume ID`
-and `/stop release ID` still serve one that is retained, and the rest of this page
-describes it.
-
-Stop first persists an owner-scoped admission fence and target snapshots.
-Journal admission captures a durable ownership epoch before attachment downloads
-or command preparation. Stop retires earlier epochs; queued/native-submission
-paths respect the fence. Releasing it never revives an earlier input. New messages remain
-journaled without native submission; uncertain already-transmitted input is not
-replayed. Known held messages remain retained for an explicit human decision;
-Resume does not secretly replay commands, expired question replies or input.
-
-The finite coordinator runs outside model turns. Its subscribed-worker control
-captures the actual before/after goal state, disables staged activation and
-pauses only active goals. It requests physical interruption and observes native
-inactivity and non-active goals. Native descendants are enumerated using the
-installed protocol's ancestor filter, with complete bounded pagination and a
-validated parent chain; foreign or incomplete ancestry prevents confirmation.
-Descendant turns and active goals receive Stop controls too. Parent idle alone
-never establishes child inactivity. These receipts certify selected native
-sessions/descendants, not arbitrary detached host processes. Other maintenance
-requires the relevant resource's own quiescence checks.
-
-Resume verifies the unchanged authorized native binding and paused goal
-definition. Only formerly active or already-staged goal intent resumes; already
-paused/blocked/terminal goals retain their meaning. Ordinary interrupted work
-gets a new explicit continuation using retained history, rather than replay of
-its initiating prompt. The parent receives recorded child IDs and previous goal
-states for recovery through native agent tools. Parent admission does not prove
-child recovery; report child receipts separately.
-
-Resume keeps the fence until every intended continuation has a native acceptance
-or terminal receipt, or is explicitly unchanged. Queueing alone is not called
-resumed. Partial/unconfirmed legs keep their state and are not retransmitted.
-Restart retains the fence and marks interrupted coordination unconfirmed; it
-never recreates native effects. A new Stop can supersede a previous resume,
-invalidating its unadmitted packets. Independent maintenance holds are preserved.
-`/stop release [ID]` explicitly removes this operation's fence without issuing
-continuation or restoring goals; in-flight unknown effects remain unknown.
-
-Coordinated interrupted work retains attachments and partial artifacts for
-recovery. `/retry` refuses its old initiating prompt; use the operation's explicit
-continuation. Removing retained files is a separately justified cleanup, never a
-way to manufacture idle status.
-
-## Maintenance restart and automatic continuation
-
-After Stop reports `stopped`, `/stop restart [ID]` explicitly authorizes one
-continuation after the service restarts. It does not restart the service or host;
-the maintenance operator still performs and verifies that operation. Only
-conversations with a previously active turn or active/staged goal receive the
-restart and service-return notices. Previously idle conversations remain quiet.
-Notices record attempted/delivered/unconfirmed status; an uncertain Telegram
-send is not automatically repeated.
-
-The receiving provider claims this persisted request once, on a later instance,
-before effects. It validates the same bindings, holds and paused definitions as
-manual Resume. Formerly active goals and ordinary interrupted turns continue;
-previously paused/blocked/terminal goals remain unchanged. A second restart
-never retransmits a continuation. A crash or validation failure keeps uncertainty
-visible in Stop status, rather than manufacturing a successful resumption.
-Startup without this explicit request never resumes sessions by inference.
+An earlier release stopped all of a person's conversations with an operation that had
+to be resumed. Nothing begins one any more. One that is retained still holds the
+originals that the Gateway keeps for its conversations: `/stop status ID` shows it and
+`/stop release ID` (or `/stop resume ID`) lets go of it. Neither sends anything again.
 
 ## Owner-local invocation from any conversation
 
@@ -214,7 +155,6 @@ The connect-only client uses the same receiving provider as Telegram:
 ```text
 telecodex --control RECEIVING_CONFIG stop status OPERATION_ID
 telecodex --control RECEIVING_CONFIG stop resume OPERATION_ID
-telecodex --control RECEIVING_CONFIG stop restart OPERATION_ID
 ```
 
 No command here stops everything. `all` and `stop all`, in any spelling, are refused

@@ -5,9 +5,6 @@ This is the only supported way to admit an adapter to the new core
 through the core before it passes the suite for the profile it declares, and
 it runs the suite again whenever its harness version changes (F16).
 
-The core, the adapters and the suite live beside the old engine and are not
-wired into production (M2, M3).
-
 ## What the suite checks
 
 [`tests/adapter_conformance`](../../tests/adapter_conformance) runs black-box

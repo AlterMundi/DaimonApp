@@ -28,7 +28,7 @@ Document exact deployment reference/hash, feature set, local prerequisites, heal
 Update the owning issue when the diagnosis, blocker, acceptance or rollout
 changes. Update the maintained project status view in the same increment
 when that change affects what is usable or what work remains. For harness
-support, use [the Gateway capability inventory](adapters/acp/gateway-coverage.md)
+support, use [the capability catalog](docs/ecosystem-capability-catalog.md)
 as the status view. Separate implemented, fixture-qualified, served and
 live-observed behavior. Link the evidence and the next unresolved check
 instead of maintaining a second copy of the work log.

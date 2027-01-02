@@ -1,6 +1,6 @@
 # Claude credential pool
 
-Gateway can run Claude topics on several Claude subscription plans, called
+Conversations on Claude run on several Claude subscription plans, called
 **pool slots**. One broker on the receiving host (ITACA) owns the choice of
 slot. This document describes the design, the operations and how a human
 adds a plan. It never names accounts. Refer to a plan only by its slot name,
@@ -14,21 +14,20 @@ for example `ai003`.
   directory or artifact. A body on another host does not use these slots.
   Serving it would need remote execution on ITACA, which this pool does not
   provide. Such a body uses this same pool through a seat proxy on this host,
-  under qualification: see [fleet-body-claude-pool.md](fleet-body-claude-pool.md).
+  under qualification: see the pool of each body.
 - **Broker.** `adapters/claude/account-pool.py` with the private pool file
-  and `rotation.sqlite3` in its `stateDirectory`. Every Claude worker on the
-  host calls it and serializes on one immediate SQLite transaction.
-  Operations: `select`, `handoff`, `decide`, `begin-transfer`, `transfers`,
-  `capacity`, `observe`, `limit`, `report`, `prepare-slot`, `enroll`,
-  `sync-profile`, `release`, `loop-verdict`, `breaker-alerts` and
-  `breaker-drain`. The [pool breaker](#pool-breaker) never moves a session
-  the loop guard judged stuck to another seat (a valid loop rotates) and holds
-  only on sustained request velocity.
+  and `rotation.sqlite3` in its `stateDirectory`. The Claude adapter of the
+  core (`adapters/claude-contract`), `pool-call` and the seat proxy load it and
+  serialize on one immediate SQLite transaction. Commands for the owner:
+  `report`, `prepare-slot`, `enroll`, `sync-profile`, `limit-waste`,
+  `refresh-idle`, `remove-copies`, `journal`, `release`, `breaker-alerts` and
+  `breaker-drain`. The [pool breaker](#pool-breaker) holds a session only on
+  sustained request velocity.
 - **One profile for every slot.** Which account serves a session must not
   change its skills, plugins or MCP servers. See
   [Canonical slot profile](#canonical-slot-profile).
-- **Assignment.** A native Claude session is pinned to one slot. Topic turns
-  of the SDK worker select through the broker. Native subagents run inside
+- **Assignment.** A native Claude session is pinned to one slot. The
+  adapter selects through the broker at each turn boundary. Native subagents run inside
   their parent session's process and use its slot.
 - **Balancing.** A fresh session takes the verified slot with the most
   headroom: one minus the highest utilization among its observed windows
@@ -40,39 +39,19 @@ for example `ai003`.
   slot that is being spent fast. Every slot floats above a 20% floor; see
   [Floating above the floor](#floating-above-the-floor).
 - **Moves of seat-proxied sessions happen per request.** The seat proxy holds
-  the credential, so a proxied session (a body's console, or a pool-host
-  console moved onto the proxy) changes seats between two model requests,
+  the credential, so a proxied session (a body's) changes seats between two model requests,
   also in the middle of a turn and while its subagents work. Nothing
   restarts and nothing is copied. See
   [Floating above the floor](#floating-above-the-floor).
-- **Moves of consoles on a slot directory happen at the limit.** A session
-  moves when its slot is limited,
-  expired, logged out or draining. Early (headroom) moves restart the console
-  and stop its running subagents, so they are off unless the pool file sets
-  `"proactiveMoves": true`. Even then, a session never moves early while its
-  subagents work: the offer, the commit and the console's last check before
-  stopping all refuse it. With early moves on, at the next turn boundary an
-  active subscription can move if another verified slot has at least 15
-  percentage points more headroom. The threshold is the larger of 15% and the
-  slot's projected use until the following boundary (its burn per minute from
-  two consecutive observations, times 20 minutes). A session does not move
-  early again within 15 minutes. An older release refuses a pool file with
-  `proactiveMoves`: remove the key before selecting one. The floor is the
-  pool's 20% (`FLOAT_FLOOR`). Because the move needs an idle console, a busy
-  console (a long turn, running subagents) cannot take it: on the pool host
-  every quota transfer of 2026-12-09 06:18–07:54 was refused as
-  `console_not_idle` and the session ran into the limit. Move such consoles
-  onto the seat proxy ([Pool-host consoles through the seat
-  proxy](#pool-host-consoles-through-the-seat-proxy)).
-- **Arbiter seats.** A topic whose `topicModels` entry (owner profile) or
-  console profile sets `"separateSeat": true` never shares a slot with
-  another session active in the last five hours, when a free slot exists:
-  - a fresh session takes the least used free slot;
-  - a resumed SDK session whose slot gained another active session is offered a
-    `separate` move (no console to restart, at most every 15 minutes).
-
-  This spreads the 5-hour use of an arbiter and its caller over different
-  seats.
+- **Moves of sessions on a slot directory happen at a turn boundary.** A
+  session moves when its slot is limited, expired, logged out or draining.
+  Early (headroom) moves are off unless the pool file sets
+  `"proactiveMoves": true`. With them on, at a turn boundary a session can move
+  if another verified slot has at least 15 percentage points more headroom. The
+  threshold is the larger of 15% and the slot's projected use until the
+  following boundary (its burn per minute from two consecutive observations,
+  times 20 minutes), over the pool's 20% floor (`FLOAT_FLOOR`). A session does
+  not move early again within 15 minutes.
 - **Limit costs.** `account-pool.py limit-waste POOL [--day YYYY-MM-DD]
   [--threshold 0.05]` counts, from records only and with no model call:
   - limit hits per slot and window;
@@ -87,35 +66,17 @@ for example `ai003`.
   - It then runs one minimal haiku request in that slot, with no hooks, no
     tools and no MCP servers, and Claude Code refreshes its own login first.
   - The cost is one tiny request per idle slot per token lifetime (hours).
-    Slots that consoles use are refreshed by their own work and are skipped.
+    Slots in use are refreshed by their own work and are skipped.
   - Only the expiry time is read. A slot with no readable login is reported
     as `no_login` and left alone.
   - The proxy skips a token only in its last minute.
   - Exit 1 means a due slot stayed unrefreshed.
-- **Usage observations.** The SDK worker forwards each provider
-  `rate_limit_event`: window, status, utilization and reset. A resident
-  console's status line reports the same windows on every refresh; with a
-  pool, the status-line command records them for the slot whose
-  configuration directory the console runs in, also between Gateway turns.
-  The console forwarder records every typed refusal (`rate_limit_info` with
-  `status: rejected` and a reset) in the console transcript for that slot,
-  including refusals while a native goal continues without a Gateway turn.
-  A rejection with a known reset excludes the slot until that reset.
-- **Usage-limit menu.** Claude Code's menu changes its options with the plan,
-  account role and an armed auto-resume (`Stop`, `Stop and wait for limit to
-  reset`, `Wait here, then continue automatically …`, `Don’t continue
-  automatically`, `Ask your admin for more usage`, usage-credit and upgrade
-  options). The adapter recognizes it by its header, any known option and
-  its `Enter to confirm · Esc to cancel` footer. A new original is then kept
-  `not_submitted` (`console_quota_menu`); any other selection dialog is
-  `not_submitted` too, never uncertain. Before a move the adapter selects
-  the menu's stop option, so no auto-resume stays armed, and requires an
-  empty composer. A refusal text with a date (`resets Dec 7, 1am (UTC)`)
-  resolves to that date.
+- **Usage observations.** The adapter hands on each reading of the provider
+  (window, status, utilization and reset), and the seat proxy the headers of
+  each answer. A rejection with a known reset excludes the slot until that reset.
 - **Failover.** Off by default. With `"failover": true`, a resumed session
   whose slot is limited, expired or logged out is offered the slot chosen by
-  the broker's [quota decision](#quota-decision). The worker checks that Gateway's retained scope belongs to
-  the pinned slot. The broker then copies the transcript
+  the broker's [quota decision](#quota-decision). The broker then copies the transcript
   `projects/<workspace>/<session>.jsonl` and the session directory
   (subagents) into the target slot, verifies the copy, moves the pin and
   records a transition. The same native session resumes with `--resume` on
@@ -125,33 +86,10 @@ for example `ai003`.
   nothing wrote it for 10 minutes: a copy left by a process cut mid-line) is
   set aside as `<session>.jsonl.diverged-<UTC stamp>`, never deleted, and the
   move goes on. A diverged copy that may still have a writer, a missing
-  transcript or a raced pin leave everything unchanged and retain the input
-  as `not_submitted`.
-- **Console restart after a pool move.** The broker records Gateway's previous
-  scope in the transaction that advances the session pin after verifying the
-  transcript copy. The receipt follows consecutive moves and matches only
-  the latest transition, exact worker profile and current slot. Legacy moves can
-  still be proved by the same native session's latest transition and an exact
-  transcript prefix, while the slot it left keeps its copy
-  ([below](#copies-left-by-moves)).
-- **Console quota countdown.** When the pool offers another verified slot,
-  the adapter can cancel the retry countdown on the exact owned console.
-  It requires an empty composer, the quota-only footer, and no reported
-  foreground or background work. It confirms the countdown ended before
-  stopping the old console. A busy or ambiguous console keeps the original
-  queued until it can move safely.
-- **Input safety.** The pool decides only where the next admitted input runs.
-  Gateway's existing quota boundary and resume rules decide whether to
-  continue. An input with an uncertain effect is never replayed. No goal is
-  paused, resumed or cleared by the pool, and the pool never issues a global
-  Stop.
-- **Recovering a retired quota turn.** Gateway records a terminal quota
-  receipt for the selected Claude session when the original and every
-  submitted correction have native acceptance receipts. It can then admit a
-  different retained original without replaying the old turn. An operator
-  can reconcile an existing terminal broker journal through
-  `input reconcile-claude-sdk-quota INSTRUCTION` or
-  `input reconcile-claude-console-quota INSTRUCTION`.
+  transcript or a raced pin leave everything unchanged: the input waits.
+- **Input safety.** The pool decides only where the next turn runs. An input
+  with an uncertain effect is never replayed. No goal is paused, resumed or
+  cleared by the pool, and the pool never issues a global Stop.
 
 ## Floating above the floor
 
@@ -164,13 +102,13 @@ room for the turns and subagents already running.
 
 **Projection.** A slot's projected headroom is its current headroom minus
 what its observed burn would use ahead: five minutes for a proxied session
-(it can move again at its next request), twenty for a console (it moves at
-turn boundaries). The burn is the slot's fastest window's rate from
+(it can move again at its next request), twenty for one on a slot directory (it
+moves at turn boundaries). The burn is the slot's fastest window's rate from
 consecutive observations at least a minute apart; the slot's burn already
 contains every session and subagent on it. Each subagent of the session being
 placed adds a tenth of that burn (`SUBAGENT_SCALE`): the proxy counts the
 distinct `x-claude-code-agent-id` values the session sent in the last ten
-minutes, the console worker counts its active subagents. Burn samples are
+minutes. Burn samples are
 kept one per minute per window (the latest reading in the minute updates
 it), so the proxy's per-request readings never crowd out the rate.
 
@@ -188,11 +126,8 @@ it), so the proxy's per-request readings never crowd out the rate.
 4. When no slot is above the floor (the reserve), a session moves
    (`reserve`) only to a slot with at least 5 more points, so two slots near
    the floor never trade a session back and forth.
-5. A session the loop guard judged stuck or repeating (the
-   [pool breaker](#pool-breaker)) keeps its seat below the floor and is not
-   moved: that is how a runaway session would burn the pool seat by seat. A
-   valid loop floats like any session. A human message, a progress verdict
-   or the owner's release lets a stuck session float again.
+5. A session that the [pool breaker](#pool-breaker) keeps on its seat
+   (`"loopAware": false` only) is not moved below the floor either.
 
 The request that triggers a move is the one sent to the new seat, so the
 running turn continues there. Its earlier requests were complete answers;
@@ -203,9 +138,9 @@ cache (measured above in [Stickiness and prompt
 cache](#stickiness-and-prompt-cache)); a move to the seat of another
 organization rewrites the conversation suffix into the cache once.
 
-**Consoles on slot directories.** A fresh session takes the slot with the
+**Sessions on slot directories.** A fresh session takes the slot with the
 most projected headroom. Their early move (`proactiveMoves`) uses the same
-20% floor but still restarts the console and so waits for an idle console.
+20% floor.
 
 **Journal.** `rotation.sqlite3` keeps a `journal` table
 (`claude-pool-journal/v1`, 30 days) with slot names, session keys and
@@ -218,7 +153,6 @@ numbers only:
 | `limit` | a proxied session moved because its slot refused (429, 401) or ran out |
 | `reserve_entered` | every usable slot is at or below the floor (current headroom) |
 | `reserve_left` | a slot is above the floor again |
-| `adopted_by_proxy` | a pinned session's history was copied into a proxied body directory |
 
 Moves carry `originHeadroom`, `targetHeadroom`, `agents` and `floor`;
 reserve changes carry each slot's headroom. Each move is also a
@@ -244,8 +178,8 @@ without traffic).
 
 The broker owns the binding between a native session and a slot. When the
 pinned slot cannot serve a session, the broker records one versioned decision
-(`claude-pool-decision/v1`) in `rotation.sqlite3`. Gateway's failover probe,
-the resident console worker and the SDK worker all consume that decision.
+(`claude-pool-decision/v1`) in `rotation.sqlite3`. The adapter
+consumes that decision.
 
 - **Fields.** `revision` (per session, increasing), `pinned` and
   `pinnedState` (`limited`, `expired`, `invalid_login`, `unknown_slot`),
@@ -261,49 +195,32 @@ the resident console worker and the SDK worker all consume that decision.
 - **Unknown readings.** A slot with no recent reading counts as unknown, not
   free. It is chosen only when no verified slot is usable, and the decision
   then says `verify: true`.
-- **Gateway verification.** Gateway's probe (`--observe-failover`) reads
-  `/usage` on each chosen slot and records the reading for that slot. A slot
-  without room in both windows is excluded, and the next decision chooses
-  again. This repeats for at most seven slots within the probe's bound.
-  Gateway claims the continuation only for a `transfer` decision whose target
-  is the slot it verified.
 - **Conditional commit.** A move commits only while its decision is the
   latest one for the session and points at the same target. Otherwise the
-  input stays `not_submitted` (`claude_pool_decision_changed`) and the next
-  turn decides again.
+  input waits (`claude_pool_decision_changed`) and the next turn decides again.
 - **Wait.** When every other slot is limited or expired, the decision waits for
-  the earliest known reset. Gateway's ordinary reset continuation applies.
+  the earliest known reset.
 
 ## Transfer journal
 
-Every decided move is recorded in the `transfers` table before the writer
-retires. The row then advances through these steps:
+Every decided move is recorded in the `transfers` table before the history is
+copied. The row then advances through these steps:
 
 | Step | Meaning |
 |---|---|
-| `decided` | Recorded before the console's usage menu, countdown or process is touched. |
-| `writer_retired` | The resident console was stopped. |
+| `decided` | Recorded before the history is copied. |
+| `writer_retired` | Only in rows of earlier releases. |
 | `committed` | The transcript was copied and verified, and the pin moved, in one host transaction. A `transitions` row is written in the same transaction. |
 | `resumed` | The session was selected again on its new slot. |
-| `refused` | The move did not commit, with the reason. Examples: `console_writer_busy`, `claude_continuation_history_unverified`. |
-| `interrupted` | A crash left the row at `decided` or `writer_retired`, the step kept in `detail`. |
+| `refused` | The move did not commit, with the reason. Example: `claude_continuation_history_unverified`. |
+| `interrupted` | A crash left the row at `decided`, the step kept in `detail`. |
 
 The pin and `committed` change together, so a crash before that point leaves
 the origin slot as the session's history. The next decision closes the stale
-row as `interrupted` and starts the move again. A crash after the commit is
-recovered by the existing console-handoff proof. The next turn restarts on the
-new slot without a second transition.
+row as `interrupted` and starts the move again. After a crash behind the
+commit the next turn runs on the new slot without a second transition.
 
-`report` lists `recentTransfers` by slot name. The acceptance rehearsal
-(`adapters/claude/account-switch-rehearsal-test.py`) covers these cases:
-
-- five-hour and weekly limits;
-- the newest usage menu and an armed countdown;
-- an invalid candidate and an unknown reading;
-- the last free slot, then a wait;
-- a crash at each step;
-- a stale decision;
-- a pre-work refusal against an already accepted effect.
+`report` lists `recentTransfers` by slot name.
 
 ## Copies left by moves
 
@@ -345,58 +262,21 @@ busy for ten seconds ends the run with `"stopped": "busy"`, and the next one
 does the rest; an error in writing the pool ends it too, with exit 1. Each session
 with a removal has one `copies_removed` entry in the pool journal.
 
-**Who else reads these files.** The seat choice, the workers, the new core and
-a daimon's tools read the pinned slot. The memory harvest and the capture of
-the paired conversation (DMK), the move of a Topic and `limit-waste` look for
-the session's id in every slot and take the newest or the longest copy, or all.
-Only two read the copy in a slot that was left: the proof of a legacy move
-above, and the first start of a console through the seat proxy, which adopts
-the transcript the console last ran. Old-engine moves leave a receipt, so the
-first matters only to a session that the new core moved and that goes back to an
-old-engine console: its next move is refused. The second keeps the input
-`not_submitted` (`claude_continuation_history_unverified`).
-Neither way back is in use; for one, copy the pinned slot's files there first.
+**Who else reads these files.** The seat choice, the core and a daimon's tools
+read the pinned slot. The memory harvest and the capture of the paired
+conversation (DMK) and `limit-waste` look for the session's id in every slot and
+take the newest or the longest copy, or all.
 
 [`deploy/claude-pool/`](../deploy/claude-pool/) has an example service and daily
 timer. Nothing installs them. Start with `--dry-run`.
 
-## Account owner
-
-Claude Code 2.1.346 records which login started a session: a
-`session-owner` record (`accountUuid`, `organizationUuid`) in its
-transcript. An interactive console that resumes the session under another
-login stops at a dialog ("This session belongs to another account": Exit,
-Change login, Copy to … and continue). The pool never sends a console there.
-
-Before any rule chooses a slot for a resumed console session, the broker
-reads the transcript's latest `session-owner` record and the login each slot's
-profile names (`.claude.json` `oauthAccount.accountUuid`, never a credential
-file):
-
-| Owner | Selection |
-|---|---|
-| No record, the transcript read to its end (or no transcript) | Unchanged. |
-| A slot's login | The session runs on that slot. When it is pinned elsewhere, the offer is an `owner` move by the ordinary verified transfer (`hand_off`, `export_session`: the current copy is exported, a divergent copy on the owner's slot is set aside). |
-| A slot's login, slot limited, expired or logged out | `claude_owner_subscription_unavailable` with `resetsAt`: an ordinary quota wait. It never goes to another slot. |
-| Unknown: the transcript cannot be read, a `session-owner` record is damaged, or no slot matched and a slot's login cannot be read | The pin is kept and nothing moves (journal `owner_unknown`, at most hourly). Unknown is not absent. |
-| A login in no slot | `console_account_owner_dialog` at once (journal `owner_outside_pool`). The exit is `/new`, or adding that login to the pool. |
-
-This holds for every rule that picks a slot: the pin, quota decisions and
-early (headroom) moves. When the owner is known but the move to
-its slot is not allowed now (`failover` off, or a turn that cannot move a
-console), the original is held with `claude_owner_move_unavailable`
-(journal `owner_move_held`); it never runs on another slot. Agent SDK
-sessions (`sdk`) are not affected by the owner rule: they show no dialog.
+## What the provider says
 
 A refusal that Claude reported without a reset time (`usage` `rejected`, no
 `resetsAt`) counts for `UNDATED_REJECTION_SECONDS` (one hour) after it was
-observed; the owner's wait names that time as `recheckAt`: a next check,
-not a promised recovery. Held originals are
-redelivered on their own schedule and select again without any model call,
-so the wait ends by itself; a slot still refusing is observed again by its
-next turn.
+observed.
 
-**What the provider says.** The Agent SDK worker, the core's adapter,
+The core's adapter,
 `pool-call` and the seat proxy hand the broker each reading as it came
 (Claude's whole `rate_limit_info`, or the status and headers of an answer), and
 `observe` alone decides what it means (`provider_reading`): the plan's windows,
@@ -408,106 +288,45 @@ it had for its own sessions: `isUsingOverage` takes the seat out.
 answer of the model, no tokens counted, and a result that came) and the plan
 refused it or the slot is logged out.
 
-### One gate for every move
+## One gate for every move
 
-Every move commits only through `move_gate`, in `hand_off`. It checks all of:
+Every move commits only through `move_gate`, in `hand_off`. It checks that the
+target is usable (not expired or draining, not limited, with headroom, its login
+valid: `claude_pinned_subscription_unavailable`) and that the transcript on the
+pinned slot is present (`claude_continuation_history_unverified`). The adapter
+ends its Claude before it asks for the copy. The kinds of move are `quota`,
+`expired`, `auth` and `headroom`. Ordinary selection never chooses an unusable
+target either. A live pin on a draining slot keeps running until it expires.
 
-- **target usable**: not expired or draining, not limited, with headroom,
-  its login valid (`claude_pinned_subscription_unavailable`);
-- **history proven**: the transcript on the pinned slot is present (missing is
-  not proven; `claude_continuation_history_unverified`, held);
-- **owner** (console sessions): the latest `session-owner` of the transcript
-  the session runs on is the target slot's login or absent, read by the same `session_owner` the selection
-  uses (`console_account_owner_dialog`);
-- **writer gone** (console sessions): the worker observed the console's
-  process end before anything is exported (`observed_stop`, shared by slot
-  moves and seat proxy adoption; workspace moves ask the same evidence in
-  `relocate_history`, below). Only positive evidence
-  counts: tmux does not answer, systemd answers that the unit is inactive,
-  failed or not loaded and its cgroup holds no process (`unit_ended`), and
-  `pgrep` finds no process of this user running Claude on the session (which
-  also covers a console outside its unit). No answer from systemd, an active
-  or deactivating unit or any live process is `console_stop_unconfirmed`:
-  held, nothing moves, the pin stays, and every automatic redelivery of the
-  original tries again.
-
-The kinds of move are `quota`, `expired`, `auth`, `headroom`, `separate` and
-`owner`. Ordinary selection never chooses an unusable target either: a new
-session, a quota move or an owner move skips a slot that is expired, past
-its `drainingAt`, limited, or refused without a reset time (for an hour),
-console and Agent SDK alike. A live pin on a draining slot keeps running
-until it expires, as before.
-
-Owner continuations (`continuations` in the pool file) are retired: nothing
-chooses by them. An entry still in a pool file does not invalidate it; it is
-ignored and journaled once as `pool_configuration_leftover`. Remove it.
-
-### One guard before moving history
-
-A console worker moves a session's history to another directory only through
-`relocate_history`: a settled workspace move and a turn that carries one both
-go through it. It adds one check to the directory move and changes nothing
-else in it: before the first file of the batch is touched, whenever there is
-a previous console (one not recorded as started in the new directory), that
-console's end must be observed with `writer_ended`, the same positive
-evidence as above. tmux not answering is not proof. Not proven: nothing is
-touched, the settle refuses (`effects: false` by construction) and a turn is
-held, both with `console_stop_unconfirmed`. The message stays held and
-visible with its reason, and every automatic redelivery checks again. If the
-previous console never ends, the notice says so and names the human exits:
-an operator stops it, or /new starts a fresh conversation. After the check,
-`relocate_everywhere` runs unchanged to its end. A console already started
-in the new directory is no previous console, so a copy kept from an earlier
-finished move holds no turn.
-
-The directory move itself (`relocate_transcript`, `relocate_everywhere`,
-their conflict rules and the settle's `effects`) is the one the installed
-Gateway runs. Its remaining windows (a writer appearing between two files of
-one batch, two session directories with different subagent histories, a
-partial move, an abort that hides a subagent directory only the new
-directory holds) are tracked in #1909.
-
-The console worker recognises the dialog only by its literal text, as the
-last thing on screen in two consecutive captures with no live prompt below
-it. It then fails the turn at once with `console_account_owner_dialog`, the
-screen kept in `last-screen.txt`, and never presses a key in it. The Topic
-failure alert names the exits.
-
-When a move ends on the slot Gateway last saw (a
-move Gateway never received), the worker reports no transition: from = to
-is not a move.
+Owner continuations (`continuations` in the pool file) are retired: an entry
+still in a pool file is ignored and journaled once as
+`pool_configuration_leftover`. Remove it.
 
 ## Pool breaker
 
 A runaway session must never burn the whole pool seat by seat. The breaker
 is part of the broker (`account-pool.py`) and the seat proxy. It does not
-depend on the model, a Stop event or any console hook. It counts per native
+depend on the model, or a Stop event. It counts per native
 session (the seat proxy's key is `<body>:<native session>`) from what the
 pool itself sees. Big tasks are legitimate: volume and spend only raise
 alerts. Two rules act on a session:
 
-1. **No seat move for a stuck loop.** Long automatic work is legitimate: a
-   session in a valid loop (an active goal that progresses, tool results that
-   do not repeat) rotates like any session, so every seat stays above the
-   floor. Only a session the console's loop guard judged stuck or repeating
-   since its last human message keeps its seat (see
-   [Loop verdicts](#loop-verdicts)). With `"loopAware": false` in the
-   `breaker` object the older rule applies instead: a session is automatic
+1. **No seat move for a runaway, where the owner chose it.** By default
+   automatic work rotates like any session, so every seat stays above the
+   floor. With `"loopAware": false` in the `breaker` object a session is automatic
    after `continuations` (3) consecutive automatic continuations or `turns`
    (8) turns since the last human message. Its current seat keeps serving
    every request. It is never moved to another seat: a limit move, a broker
-   `handoff`, an early (headroom or separate) move and a proxy `moved`
+   `handoff`, an early (headroom) move and a proxy `moved`
    lease are all refused. When a move is refused, a `failover` alert opens
    and the session waits for its own seat:
    - the broker's `select` returns `claude_pinned_subscription_unavailable`
-     with the seat's `resetsAt` and `failoverRefused`, so Gateway's
-     ordinary reset wait applies;
+     with the seat's `resetsAt` and `failoverRefused`;
    - the seat proxy answers `429` with `claude_pool_failover_refused` and
      the seat's reset. It names no window of the plan, so Claude Code asks
      again for some minutes and then shows those words.
 
-   A fresh human message in the session, a later progress verdict, or the
-   owner's release allows the move again. An optional early move is simply
+   A fresh human message in the session or the owner's release allows the move again. An optional early move is simply
    skipped.
 2. **Velocity hold.** More than `perMinute` (60) model requests in a minute
    holds the session. This also catches loops inside one turn, where no Stop
@@ -516,34 +335,13 @@ alerts. Two rules act on a session:
    fresh human message or the owner's release ends the hold. This is the only
    rule that refuses requests on the current seat.
 
-### Loop verdicts
-
-The loop guard (`human-waiting-hook.py`, `console-hook.py`) tells the pool
-what it judged about a session; the latest verdict counts until the next
-human message or the owner's release:
-
-- **stuck**: a goal paused for repeating near-identical replies
-  (`goal_repeating`), a decider's loop verdict (`goal_loop`,
-  `tool_loop_stop`), the same tool failure coming back three times in a row
-  (`tool_loop_feedback`, before any stop), or the repetition guard's velocity
-  breaker (`velocity`);
-- **valid**: the decider saw progress (`decider_progress`).
-
-A pooled console's hook writes its pool directly (`account-pool.py
-loop-verdict POOL KEY stuck|valid [DECISION]` does the same by hand). A
-seat-proxied console sends `POST /daimon/loop-verdict` (`session`,
-`verdict`, `decision`; nothing else) over its body channel, and the proxy
-keys it `<body>:<session>`. A session nobody judged stuck rotates; the
-velocity hold stays the backstop for loops the guard never judged. `report`
-lists `stuckSessions`.
-
 ### Alerts
 
 | Tier | Severity | Opens when | Resolves |
 |---|---|---|---|
 | `spend` | warning | `alertRequests` (60) requests or `alertTokens` (5,000,000) weighted tokens in the `alertWindow` (600 s), counted from the end of the `humanGrace` (900 s) after the last human message; never within that grace | by itself when the window falls below half of both (`fell_back`) or while the last human message is within the grace (`human_recent`), or on a human message |
 | `volume` | error | `requests` (300) requests or `tokens` (25,000,000) weighted tokens since the last human message | human message or owner release |
-| `failover` | error | a seat move of a stuck session was refused | human message or owner release |
+| `failover` | error | a seat move of a runaway session was refused | human message or owner release |
 | `hold` | error | the velocity hold | human message or owner release |
 
 The `humanGrace` keeps the turn a human just asked for, subagents included,
@@ -617,8 +415,8 @@ It is computed once per incident.
 
 ### Human and automatic turns
 
-**Broker.** Workers pass Gateway's explicit `humanOriginal` marker to
-`select`. `true` clears the session. `false` counts an automatic turn and
+**Broker.** The adapter says in `humanOriginal` whether a person wrote what is
+answered. `true` clears the session. `false` counts an automatic turn and
 reads the native transcript on the pool host for continuations, requests and
 tokens since the last reset. A caller that passes no marker leaves the
 breaker out of the selection.
@@ -633,11 +431,9 @@ keeps only a kind, hashes and counts:
   continuations) and `[Gateway goal, round N]` are continuations;
   `<task-notification>` or an empty prompt is automatic;
 - any other typed text is a candidate human turn. It counts as human only
-  when its body declared it human. The console worker sends Gateway's
-  `humanOriginal` for every original and correction it pastes, as
-  `POST /daimon/turn-origin` `{session, textSha256, origin}` over the
-  body's own proxy channel. Peer messages and session requests are declared
-  `automatic`. An undeclared typed turn counts as automatic. A body whose
+  when its body declared it human. A body declares it with
+  `POST /daimon/turn-origin` `{session, textSha256, origin}` over its own proxy
+  channel. An undeclared typed turn counts as automatic. A body whose
   proxy entry sets `"humanSignal": "heuristic"` explicitly falls back to
   the text: a typed turn without an `automatic` declaration counts as human.
   The proxy matches the declared hash against the whole last message and
@@ -665,9 +461,8 @@ it itself, for example a reader of recovered memory:
   the proxy's own `claude_pool_failover_refused: never_moved`: 429 with the
   reset, or 529 where none is known (its login, for example). It opens no alert.
 
-**Rollout.** Update the bodies' console workers before the proxy, or set
-`"humanSignal": "heuristic"` for a body until its worker declares turns.
-Otherwise a body that declares nothing never has a human turn: its sessions
+**Rollout.** Set `"humanSignal": "heuristic"` for a body that does not declare
+its turns. Otherwise a body that declares nothing never has a human turn: its sessions
 cannot change seats and only the owner can release a velocity hold.
 
 **Limits.**
@@ -675,12 +470,9 @@ cannot change seats and only the owner can release a velocity hold.
 - The declaration matches the hash of the pasted text, with
   `<system-reminder>` blocks and outer whitespace removed. A text that Claude
   Code changes before sending would count as automatic.
-- A human typing directly into an attached console is not declared, so it
-  counts as automatic for a declaring body.
 - Requests without a session header are not guarded.
-- Pool-host consoles that do not use the proxy are checked at their next
-  Gateway turn, not per request: there is no per-request velocity hold for
-  them.
+- Sessions on a slot directory are checked at their next turn, not per request:
+  there is no per-request velocity hold for them.
 
 ## Pool file
 
@@ -704,8 +496,8 @@ It stays in this private file. An unnamed account is reported as
 `slot-<position>`. A leftover `continuations` entry (retired owner-selected
 moves) is ignored and journaled once; it no longer moves anything.
 
-The SDK owner profile selects the pool with `"accountPoolFile": "<path>"`
-next to its `subscriptionEmail`.
+The adapter of a conversation selects the pool with `--option
+account-pool=<path>` ([core-rewrite-entry.md](core-rewrite-entry.md#the-claude-account-pool-1628)).
 
 ## Per-slot report
 
@@ -757,11 +549,6 @@ Account-local sources listed above are moved to `.profile-quarantine/` in the
 slot, not deleted. It prints slot and item names only. `prepare-slot` and
 `enroll` apply the profile to the new slot themselves.
 
-The resident console also passes the canonical `enabledPlugins` in its own
-`--settings`, with any other plugin a slot enables switched off, so a drifted
-slot cannot add a plugin before the next sync. SDK turns already load no
-account settings (`settingSources: []`).
-
 ## Adding a plan
 
 A human with the new plan's login does this once. The credential is created
@@ -804,7 +591,7 @@ directly in the new slot directory on ITACA and never travels.
    directory that is already enrolled.
 
 4. Confirm with `report --verify`. New fresh sessions start using the slot
-   at once. Workers need no restart.
+   at once. Nothing needs a restart.
 
 To retire a plan, set `drainingAt` (no new sessions) and later `expiresAt`
 (no further turns) on its entry. With failover on, its pinned sessions then
@@ -854,8 +641,7 @@ what the person does ([Login renewal](#login-renewal)).
 **What a conversation sees when its slot's login ends.** The last access
 token still works for up to eight hours. After that:
 
-- A seat-proxied session (bodies outside the pool host, pool-host consoles
-  through the proxy) moves to another slot at its next request: the proxy
+- A seat-proxied session (bodies outside the pool host) moves to another slot at its next request: the proxy
   skips a slot whose access token expires within a minute, and a provider 401
   sends the same request once to the next slot. The conversation goes on.
 - A Claude Code process running directly in the slot's directory fails its
@@ -912,10 +698,7 @@ CLAUDE_CODE_OAUTH_TOKEN=seat-proxy-placeholder-not-a-credential CLAUDE_CODE_SUBS
 it, Claude Code 2.1.325 refuses every request as a connection error.
 
 Claude Code 2.1.332 strips the OAuth and subscription variables from hook
-processes but keeps the route. The loop guard's decider
-(`human-waiting-hook.py`) therefore supplies the placeholder itself when it
-sees exactly this route (the socket and `http://localhost`) with no token;
-it never copies or replaces any other token.
+processes but keeps the route.
 
 For each request, the proxy:
 
@@ -925,10 +708,8 @@ For each request, the proxy:
 3. replaces the bearer and forwards the request;
 4. records the unified rate-limit headers for the slot in `rotation.sqlite3`.
 
-On the body side, the owner profile and the console profile carry
-`seatProxy: {socket, subscriptionType}` and the body's own
-`configurationDirectory`. They have no `subscriptionEmail` and no
-`accountPoolFile`.
+On the body side, the adapter of each conversation has the option
+`seat-proxy` and the body's own configuration directory, and no pool.
 
 ### Stickiness and prompt cache
 
@@ -952,8 +733,7 @@ reset is known, no window is named and Claude Code asks again.
 A body that used up its `dailyRequests` met a limit of the proxy and not of the
 plan. That 429 names no window, has the reset (00:00 UTC) and
 `x-should-retry: false`, so Claude Code ends the turn at once and shows its words
-as they are, after "(not your usage limit)". A console then does not arm its
-own continuation at the reset, as it does for the plan's limit.
+as they are, after "(not your usage limit)".
 
 The prompt cache is scoped to the provider organization. Measured on a
 disposable VM (one native session, Sonnet):
@@ -1046,84 +826,6 @@ passes through it.
 - `seat-route.py CONFIG ask` says which one took the last request, and since
   when; it fails if that is not known. It is no proof of payment.
 
-## Pool-host consoles through the seat proxy
-
-A console that runs in a slot directory holds that slot's credential, so it
-can change seats only by stopping, copying its transcript and resuming in
-another slot, which needs an idle console. Through the seat proxy the same
-console changes seats per request and never stops for it. The clean path is
-to run the pool host's own consoles like any other body: in one body
-directory with no credential, through a local proxy socket.
-
-**Feasibility, as measured.**
-
-- Claude Code keeps no account binding in the session: its transcript and
-  session directory are local, and each request carries the whole
-  conversation. A forced seat switch kept the native session (disposable VMs,
-  [Isolation between bodies](#isolation-between-bodies)).
-- The prompt cache is per organization: switching between the team slots
-  costs nothing; a switch to the slot of another organization rewrites the
-  suffix once.
-- `/usage`, account and remote-session endpoints are refused through the
-  proxy. Usage windows come from the proxy's rate-limit headers instead of
-  the console's status line.
-- Subagents run inside the console's process and send their requests through
-  the same route, so they follow the session's seat.
-
-**Steps** (pool host owner; one console at a time is fine):
-
-1. **Proxy body.** Add one body to the seat proxy configuration for the pool
-   host itself, with a private socket and no `peerUid` (the console runs as
-   the proxy's own user):
-   `"<host body>": {"socket": "<runtime dir>/seat-proxy/<host body>.sock", "dailyRequests": N}`.
-   The proxy reads its configuration at start, so this needs one proxy
-   restart. A restart cuts the streams in flight for every proxied body, and
-   Claude Code retries those requests; do it when no proxied body is in a
-   long answer.
-2. **Body directory.** `account-pool.py prepare-slot POOL <host body>` creates
-   a private `config` directory beside the pool file with the canonical
-   profile, which `sync-profile` keeps in sync. Never log it in and never
-   enroll it: it is the body's own directory, like a remote body's.
-3. **Console profiles.** In each console profile replace `accountPoolFile`
-   and `subscriptionEmail` with `"seatProxy": {"socket": "<that socket>",
-   "subscriptionType": "team"}` and set `configurationDirectory` to the body
-   directory.
-4. **Automatic adoption.** At the console's next turn the worker finds the
-   session's history in its former slot (`transcript-path` of the resident
-   console):
-   - while the console is in use (a turn, a dialog, a draft, an attached
-     client, background work or subagents), that turn keeps the former
-     route, exactly as before the change. Nothing is stopped;
-   - at the first turn that finds it idle, the worker stops the console once,
-     copies the transcript and session directory into the body directory
-     (only onto an earlier prefix of the same transcript; a diverged copy
-     keeps the input `not_submitted` as
-     `claude_continuation_history_unverified`), points the forwarder's cursor
-     at the copy and resumes the same native session through the proxy.
-
-   `account-pool.py adopt-proxy POOL --body-config DIR --workspace WS --native
-   ID` does the same copy by hand, for a session whose console is stopped.
-   The slot keeps its copy and the broker's pin is not changed.
-5. **Check.** `report` shows the proxied sessions as leases on their slots
-   (`activeSessions`), `journal` shows their seat moves, and the console's
-   `claude auth status` reports the `oauth_token` route.
-
-**Code Mode does not cross the proxy.** Claude Code (2.1.325 to 2.1.333,
-observed 2026-12-10/11 on ITACA) refuses Code Mode through any proxy route:
-with `ANTHROPIC_UNIX_SOCKET` a Code Mode session "can't be resumed here"
-(reason `entrypoint`), and a fresh session on a loopback
-`ANTHROPIC_BASE_URL` starts with ordinary tools ("isn't offered yet through a
-gateway or proxy"). This is the product's own gate, not a proxy defect. A
-console goes through the proxy only with `"codeMode": false` and a native
-session that started with ordinary tools: a session started in Code Mode
-keeps it (`session_code_mode`), so it stays on its slot route until its next
-fresh native session.
-
-Rollback is the previous profile: the slot still holds the transcript up to
-the move, and the body directory holds the rest. Copy the body's transcript
-back into the pinned slot (`export_session` semantics: an earlier prefix
-only) before selecting the old profile.
-
 ## Session-free calls (pool-call)
 
 `adapters/claude/pool-call.py` lets owner components that are not
@@ -1188,20 +890,9 @@ pool.
 
 ## Current limits
 
-- Both Claude workers use the broker: the SDK topic worker and the resident
-  console worker (since #1282). The console selects a slot for fresh
-  sessions, records a provider rejection with its reset, and, with failover
-  on, moves a resumed session whose pinned slot is unavailable. It stops the
-  resident console before the copy and restarts it on the new slot with
-  `--resume`. Its usage windows come from its status line (see Usage
-  observations).
-- For consoles on slot directories, a provider rejection in the middle of a
-  turn does not move that turn. The
-  slot is excluded until its reset, and the next admitted input (or the quota
-  continuation) moves the session. A seat-proxied session moves at the
-  refused request itself, and before it, at the floor. A console turn settles a mid-turn
-  rejection only once the console is idle. Running background agents can keep
-  it busy until they end or the turn is interrupted.
+- A provider rejection in the middle of a turn excludes the slot until its
+  reset; the adapter moves the session at the next boundary. A seat-proxied
+  session moves at the refused request itself, and before it, at the floor.
 - Gateway's `/status` does not show the per-slot report yet. Use the
   `report` command.
 - Failover copies local history only. Server-side state tied to the old

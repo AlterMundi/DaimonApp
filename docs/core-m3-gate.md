@@ -1,5 +1,7 @@
 # Core rewrite M3: adapters in use
 
+> A record of its time. The suites of `tests/` and the runbooks that it names and that are no longer here went with the turns the Gateway ran itself: read them at `94cb9864a`.
+
 Status: **M3 gate green locally on ITACA and in CI at `55ea03dd` (run
 48789424122; job `core` green on the first attempt, the old-engine flake in
 `semantic_routing_io.py` green on rerun), 2026-12-11; awaiting adversarial

@@ -1,5 +1,7 @@
 # Daimon fleet rewrite, starting with the Gateway core: a plan built on continuity
 
+> A record of its time. The suites of `tests/` and the runbooks that it names and that are no longer here went with the turns the Gateway ran itself: read them at `94cb9864a`.
+
 Status: **plan; isolated work may start.** Documentation only. Revised
 2026-12-10 with that day's failure classes (A.2.1) and a concrete parity gate
 per step (§2.1). Revised 2026-12-11 with the adversarial review of the merged
@@ -185,7 +187,7 @@ wired into production.
 
 | Step | Gate |
 |---|---|
-| **M0** | Baseline: J1-J15 run against the old engine at the M0 commit, and the result of each is recorded (*passes* or *known failure, class*). This is the parity reference, so nothing can fail here. Recorded in [core-m0-inventory.md §4](core-m0-inventory.md#4-parity-baseline-j1-j15): at `eba543c6` all fifteen pass. Several class cases of rule 5 are not exercised yet. |
+| **M0** | Baseline: J1-J15 run against the old engine at the M0 commit, and the result of each is recorded (*passes* or *known failure, class*). This is the parity reference, so nothing can fail here. Recorded in core-m0-inventory.md §4: at `eba543c6` all fifteen pass. Several class cases of rule 5 are not exercised yet. |
 | **M1** | J1-J4 and J7 are ported to engine-neutral assertions (rule 3) with the class cases of rule 5 and the review cases (J1 lost part acknowledgement, J3 lost steer acknowledgement, J4 consultation in both directions, J5/J7 combined sequence, J12 quota after acceptance), and every journey gives the same result on the old engine as at the M0 baseline (passes, or known failure of its class). At the end of every journey run, `gateway continuity export` of its state verifies clean against the same engine (a round trip), and an isolated restore matches the expected result built from the test's originals (§2). The journeys' stores become the first export/verify fixtures. |
 | **M2** | The conformance suite (A.4) passes on the reference adapter under every profile. The core property tests pass. One core-level regression exists per class F1-F16. J1, J2 (`worker_crash`, `gateway_restart`, `quota_refusal` and a new soak fault, `lost_outcome`, added in M2), J3, J4, J5, J7 and J16 pass against the new core through the test entry with the fixture backend. |
 | **M3** | Per adapter: the suite passes for its declared profile, and J10 and J15 pass for it; J4's consultation case passes Claude → Codex and Codex → Claude on the real adapters (this also proves the Claude integrator's parity on real work). The parity soak passes on the new engine with that adapter's route (`claude-sdk`, `claude-console`, `acp-qwen`, `codex`, Goose canary): zero invariant violations, every fault held, and added first-text p95 no higher than the old engine's baseline plus the soak's 250 ms budget. |
@@ -225,7 +227,7 @@ it, the inventory names who and what replaces it for them.
 **M0 result (measured 2026-12-11).** Every body's journal was read without
 writing: ITACA, Emma, Oliva, Eko, Pixin, Calipso, C-137 and Noodles. The
 inventory, the evidence per mechanism, the gaps and the open questions for the
-adversarial review are in [core-m0-inventory.md](core-m0-inventory.md). Its
+adversarial review are in core-m0-inventory.md. Its
 verdicts, as corrected by the adversarial review of 2026-12-11 (inventory §7),
 supersede the first reading below. In summary:
 

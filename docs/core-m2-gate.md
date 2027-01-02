@@ -1,5 +1,7 @@
 # Core rewrite M2: core, reference adapter, conformance suite
 
+> A record of its time. The suites of `tests/` and the runbooks that it names and that are no longer here went with the turns the Gateway ran itself: read them at `94cb9864a`.
+
 Status: **M2 gate green after the M2 review (SabioAstra, 2026-12-11):
 locally on the integrated branch (M1 round 2 and master merged); CI
 recorded on PR #1533. Awaiting re-review.** Milestone M2 of [core-spec](core-spec.md) §5. Built on M1 (PR #1530)

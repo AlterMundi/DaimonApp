@@ -1,6 +1,10 @@
 # ADR 0001: The core is its own crate beside the old engine
 
-Status: accepted (M2, 2026-12-11)
+Status: accepted (M2, 2026-12-11). Amended on 2027-01-01 by the cut: every
+conversation is on the core and the old engine is gone. The root crate is the
+Gateway (reception, app, Matrix, attention), and it depends on
+`daimon-engine-flag` and the small crates it shares with the entry, never on the
+core itself.
 
 ## Context
 

@@ -1,5 +1,7 @@
 # Daimon Interaction: qualification and next roadmap
 
+> A record of its time. The suites of `tests/` and the runbooks that it names and that are no longer here went with the turns the Gateway ran itself: read them at `94cb9864a`.
+
 Status: qualification is in progress against the reviewed [v0.2 executable plan](interaction-v02.md). Selected native journeys and the standalone UI have receiving evidence; full product acceptance remains open. This protocol does not authorize new capture, publication or background attention. Owner: [Daimon Interaction](https://github.com/AlterMundi/daimon-matrix/issues/313).
 Design: [integrating conversation](interaction.md).
 
@@ -890,7 +892,7 @@ and retention; routine audio follows the existing deletion/cache policy.
 Human requirements added 2026-10-19; receiving qualification remains required.
 A habitual integrating conversation should also make session lifecycle understandable in Telegram,
 without requiring the dashboard or CLI.
-The [harness control study and delivery plan](integrator-controls.md) records the
+The harness control study and delivery plan records the
 installed capability inventory, supported external controls, recovery choices
 and exact distinction between human-directed commands and delegated autonomy.
 

@@ -233,31 +233,6 @@ do not silently bypass or pretend it had atomic admission exclusion. Once the
 reader is selected, ordinary later updates must use the shared fence. Publication
 or source tests alone do not establish receiving/device acceptance.
 
-## Collector verification after a listener replacement
-
-A failed `attach-active` command must retain its actual stdout/stderr. It is not
-proof that the native turn stopped or that attachment should be repeated. Read
-the current physical turn and the retained collector/admission records first.
-Startup recovery can already own a replacement collector. Later accepted routed
-input can also own the same physical turn through an ordinary worker rather
-than an explicit attachment. Preserve that input and its publication authority;
-do not create another attachment or repeat the input to repair the verifier.
-
-For the selected physical turn, verify a fresh collector observation or a
-running worker with an accepted source correlated to that exact native turn
-after replacement. An existing collection can span several native turns. Its
-original `first_turn` and local row ID may predate selection, while its current
-anchor names the physical turn being verified. Use that anchor with fresh
-reconciliation or retained output for the same turn. A running local row or an
-owner-command ACK alone is insufficient.
-
-If the native turn has finished, check the retained terminal result and the
-delivery receipt for the selected surface separately. If the turn is active and
-unowned, use exact `attach-active CHAT TOPIC NATIVE_THREAD NATIVE_TURN` only
-when no previous attachment has an unresolved effect. Keep the failed operator
-receipt and record the later verification separately. Continue inspecting those
-exact identities after an ambiguous acknowledgment.
-
 ## Matrix profile changes and same-scope web companions
 
 A running web PID is not proof that its receiving authority still matches a

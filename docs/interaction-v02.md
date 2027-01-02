@@ -1,5 +1,7 @@
 # Daimon Interaction v0.2 — coherent single-chat experience
 
+> A record of its time. The suites of `tests/` and the runbooks that it names and that are no longer here went with the turns the Gateway ran itself: read them at `94cb9864a`.
+
 Full horizon and next selected delivery: [maintained roadmap](interaction-roadmap.md).
 This document owns the remaining v0.2 obligations; continuous voice is milestone9.
 
@@ -314,8 +316,7 @@ that conversation is no more, nobody is told and the log says so. What is owed i
 read again in each pass of the alert loop from the clips captured in the 24 hours
 before it, so the first pass of a new version also tells those that failed under
 the earlier one in that time; older ones are never told. None is given for a clip
-with no sound, of the Avatar or of the deploy canary, nor to a conversation of
-the old engine.
+with no sound, of the Avatar or of the deploy canary.
 
 A clip that found every preparation place taken, or its conversation held, is
 kept as `retained_unsent` and is never transcribed, by itself or by request

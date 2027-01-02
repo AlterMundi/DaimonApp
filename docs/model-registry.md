@@ -9,7 +9,7 @@ A **model family** is written `provider:family`: `openai:sol`, `openai:astra`, `
 - [`deploy/models/registry.toml`](../deploy/models/registry.toml) ships with every release. It is compiled into the Gateway as the fallback.
 - The host registry at `~/.config/daimon-models/registry.toml` (or `$DAIMON_MODEL_REGISTRY`) overrides it family by family. The daily routine keeps it current, and the Gateway re-reads it whenever the file changes.
 
-Consumers reference a family and set their own effort: the Codex default (`[codex] default_model`), the observer (`observer_model`), session-table rows, and native model profiles such as `~/.codex/sabio-astra.config.toml` (`model` and `[agents] default_subagent_model`). The arbiter topics use their profile. The Gateway resolves the concrete model at turn start (`src/model_registry.rs`):
+Consumers reference a family and set their own effort: the Codex default (`[codex] default_model`), session-table rows, and native model profiles such as `~/.codex/sabio-astra.config.toml` (`model` and `[agents] default_subagent_model`). The arbiter topics use their profile. The Gateway resolves the concrete model at turn start (`src/model_registry.rs`):
 
 | Value | Resolves to |
 |---|---|
@@ -46,8 +46,6 @@ The run receipt is saved in `~/.local/state/daimon-models/state.json`. Use `--dr
 ## One-time migration to families
 
 Once the serving release resolves families (it ships `deploy/models/registry.toml`), `model_registry.py migrate --config … --apply` rewrites existing pins to their family, for example `gpt-6.2-astra` → `openai:astra` and `gpt-6.2-sol` → `openai:sol`. It covers the gateway template, the native Codex profiles and idle journal rows; busy rows are retried on a later run. It refuses to run on an older release. Before rolling back to a release that cannot resolve families, run `migrate --revert --apply`, which writes the current concrete models back.
-
-`scripts/model_migration.py` takes its old→new mapping from the registry. It no longer carries a fixed table.
 
 ## Tests
 

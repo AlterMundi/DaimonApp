@@ -1,5 +1,7 @@
 # Passive control notices
 
+> A record of its time: the command `topics notices` that it describes is gone with the turns the Gateway ran itself. Read its code at `94cb9864a`.
+
 Implementation for #241. Receiving adoption and client qualification must be
 recorded separately from source publication. A notice is an attributed observation
 of an action, never human input, worker admission or a reason to repeat the action.

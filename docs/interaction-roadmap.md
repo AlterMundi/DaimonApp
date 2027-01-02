@@ -1,5 +1,7 @@
 # DaimonApp — full roadmap and continuous-voice delivery plan
 
+> A record of its time. The suites of `tests/` and the runbooks that it names and that are no longer here went with the turns the Gateway ran itself: read them at `94cb9864a`.
+
 This is the maintained product roadmap, not a claim that the later stages are
 implemented. Human selection, 2026-10-26: move from the accepted single-chat base
 to genuinely continuous voice, responsive foreground dialogue and the necessary
@@ -1478,7 +1480,7 @@ are not receiving activation, peer uptake or human audio acceptance.
 
 ## Integradora on Claude Code Mode (2026-12-05)
 
-The plan is in [general-conversation-cutover.md](general-conversation-cutover.md); nothing has been cut over. The integrator layer is in #1288 and #1289; #1290 adds the fresh-Integradora preparation.
+The plan is in general-conversation-cutover.md; nothing has been cut over. The integrator layer is in #1288 and #1289; #1290 adds the fresh-Integradora preparation.
 
 | Acceptance | Result |
 |---|---|

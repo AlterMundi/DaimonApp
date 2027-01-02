@@ -5,6 +5,11 @@ Status: accepted (M4, 2026-12-11). Number 0007 is M2's (the consulted obligation
 (the old engine may depend on one new crate, `daimon-engine-flag`) and
 [ADR 0002](0002-adapter-contract-v1.md) (contract 1.1, an addition).
 
+Amended on 2027-01-01 by the cut: there is no second engine, so nothing is handed
+over and no owner changes. What stays is the store: who has each conversation,
+the journal of what comes to it, and the ledger of what conversations ask each
+other.
+
 ## Context
 
 M4 (core-spec §5) routes every entry point of both engines by one

@@ -332,8 +332,8 @@ policies retain their prior behavior.
 Use `matrix_response` action `no_reply` with the exact original/revision and a
 bounded reason only when neither a response nor further work is needed. It sends
 nothing, creates no response intent, and cannot replace a submitted/uncertain
-intent. Keep real pending work explicitly deferred. `heartbeat_reported` remains
-review acknowledgment and must not be used as proof that peer work is completed.
+intent. Keep real pending work explicitly deferred. A batch counts as reviewed
+once the turn that carried it took it, which is no proof that peer work is completed.
 Rollback to a finite-only reader stops continuous attention; do not restore an old
 journal or pretend that its expired pilot became a current allowance.
 
@@ -643,7 +643,7 @@ admission attempt. No second scheduler, fake human queue or busy-turn steering
 is introduced. An unavailable report is a failed source observation with explicit
 `selected_report_unavailable`, rather than a successful empty check.
 
-A proved completed physical attention turn without `heartbeat_reported` retains
+A proved completed physical attention turn without a recorded review retains
 `accepted_terminal_unreviewed`, not a semantic review/task/delivery claim. Its
 exact attempted source revisions are fenced from automatic replay, while new
 originals may proceed. The same rule applies to transferred ownership only when
@@ -818,67 +818,17 @@ left `reserved` by a hand-off that failed ends with the same order; proven unsen
 originals are offered again.
 
 **The conversation itself is apart from the lanes.** All lanes share one native session.
-While an execution of it is unresolved, or a delivery to a Claude-served general is
-`uncertain`, it would refuse any batch: none is offered nor tried, and none loses an
-attempt. That holds no lane, and `resume-lane` ends the execution with its batch. It does
-not settle the delivery: only the owner does, with what was observed of it (`general
-settle-uncertain DELIVERY_ID EVIDENCE`), whichever comes first. The answer of a resume
-names such a delivery (`resume.unsettled_delivery`). After thirty minutes it is an
-incident of each lane that nothing else explains (`general_delivery_uncertain`), and any
-incident opened while there is one gives both orders. The next check goes on from where each batch
-was.
+While an execution of it is unresolved it would refuse any batch: none is offered nor
+tried, and none loses an attempt. That holds no lane, and `resume-lane` ends the
+execution with its batch. The next check goes on from where each batch was.
 
-A delivery holds the conversation only while it may still be the end of its native
-session. Once a later turn of that session, in the same generation of the conversation,
-has completed, the session went on past it: it holds nothing, is no incident and asks for
-no order. It stays `uncertain`, since nobody knows what became of it.
-
-All of this is of the old engine's native session, so it applies only while the old engine
-owns the conversation. In one that the new core owns, an execution or a delivery that the
-old engine left unresolved stops no check and no offer, opens no incident and is not named
-by a resume; if the conversation comes back to the old engine, it does again. The owner is
-asked of the engine flag each time. A batch that was open before the move is of its lane
-and keeps the rules above: past its bound, `resume-lane` ends it.
-
-A batch that a restart cut after its delivery had been recorded as not sent is proven
-unsent by that record. The first check after the restart writes it so, and it is tried
-again. A batch labeled `retained_unsent` without the proof is not tried again, and
-`resume-lane` ends it as any other that may have been delivered.
-
-The answer has `resume.ended` (each with `may_have_been_delivered`) and
-`resume.still_held`: each batch that the resume leaves held, and why. The incident names
-the exact order. `lane_health.LANE.ended_by_resume` keeps the receipt, and what arrives
-later about that batch (its delivery, the end of its turn, its review, the outcome of the
-new core) is recorded once in `arrived_later`, without opening the batch again. A resume
-also ends the wait before the lane's next offer.
-
-The receipts show the last eight. The outcome of the new core is looked for apart from
-them, for up to 32 ended batches (`awaiting_outcome`); one more gives up the oldest, whose
-originals stay fenced (`outcomes_given_up`). Only `not_run` releases originals: the entry
-says it when every attempt to give the batch to a harness is proven not sent. `dropped`
-says that a Stop interrupted its turn, maybe after some work, so its originals stay fenced
-and unreviewed. Both are the same whether the outcome comes before a resume or after it. An original that a later batch took is not released either.
-`sources_offered_again` is true only if one was released (`sources_released` says how many).
-
-### The places of the cursor
-
-The cursor keeps each attempted original at its exact revision, in 256 places that all the
-lanes share. An original takes its place when it is offered, counting those of every batch
-with no outcome yet; one that finds none stays to be offered later. So every batch that was
-admitted can settle, in any order, also in a store that was over its places already.
-
-From 192 on, the cursor lets go what can never be offered again: mail that is gone, answered
-replies, workflows that ended or expired, reports no longer configured, and progress older
-than the newest 64 attempted, behind the first one not attempted yet. If it is still full,
-the checks stop with `cursor_capacity`, which is an incident with its exact order. A
 `resume` or `resume-lane` then keeps everything fenced and gives 256 more places
 (`resume.cursor_enlarged`); they go back when the cursor empties.
 
 A batch journaled for a conversation of the new core may offer the task of
 `private_projection` or `alerts_repair`. Its text then says how to run that action
 (`interaction_controller`, once, before the batch is answered). The batch being held,
-taken from the journal and not settled there, stands for the running execution of the
-old engine; the exact batch and task revisions, digests, current lane and purpose, the
+taken from the journal and not settled there, stands for the running execution; the exact batch and task revisions, digests, current lane and purpose, the
 single retained invocation and the configured time limit are the same. The journal does
 not say which turn runs, so another turn of that conversation can name the batch
 meanwhile; it reaches the same fixed action, once.
@@ -1042,8 +992,7 @@ holds taken mail with no offer for 30 minutes, or for the lane's limit where tha
 (`input_taken_without_offer`); a lane's source failing for its limit (`source_failing`); a batch
 undispatched or without an outcome past its bound (above); no check of the lane for its limit
 (`checks_stalled`); a
-delivery to the general `uncertain` for 30 minutes (`general_delivery_uncertain`, only
-while the old engine owns the conversation).
+delivery to the general `uncertain` for 30 minutes (`general_delivery_uncertain`).
 
 A lane's limit (`lane_health.LANE.late_after_ms`) is the pace at which it really is checked and
 ten minutes more: the producer's interval once for each lane that takes turns and, for Reports
@@ -1082,31 +1031,17 @@ the listed message ids from automatic offers (already answered by hand).
 Counters, the previous owner's cursor, returns and resources are kept; resume
 is separate. An exact repeat observes the retained `inbox_rebind` receipt.
 
-## Single-writer fence and migration hold (#1823, P6a)
+## The fence and the migration hold (#1823, P6a)
 
-When the new core takes over an entry's attention, this engine stops producing for it. It never writes alongside the core.
+The Gateway produces a conversation's heartbeat while an entry has that conversation and no migration hold is set. Otherwise a pass does nothing: it consumes no check, moves no cursor and spends nothing.
 
-- **Activation.** Before a migration, the runbook engages the engine flag for the entry (`[engine_flag] topics`, or an owner record). Until then the fence is inert, and status reports `fence.engaged = false`.
-- **What is fenced.** Each of these passes begins only while this engine owns the entry and no migration hold is set:
-  - the scheduled tick, with its mailbox observation and admission, lane recovery and source check;
-  - delivery recovery (its epoch is taken before the slow readiness read, and the reservation that spends an attempt is itself fenced) and terminal recovery;
-  - the model's manual inbox read (`inbox_next`) and every Matrix reply (prepare, send, outcome);
-  - `rebind-inbox`, and an owner resume (global or lane), which also edits the inventory. Pause and configuration stay available under a hold or another engine's ownership.
-
-  Otherwise the pass does nothing: it consumes no check, moves no cursor and spends nothing.
-- **Checked at commit.** Every write of a pass is checked against the ownership epoch (the engine flag's owner revision) that the pass began under:
-  - The check runs under a direct admission that is held through the write, so no flip can land between the check and the write.
-  - A slow source read that began under one ownership is rejected when it finishes under another, even across old → new → old, because the revision moves on each flip.
-  - The receipt projection of a heartbeat reply is fenced the same way.
-  - The epoch includes the migration hold's generation, which every set and release increments, and hold changes are serialized with fenced writes in the process. A hold set (or set and released) while a pass runs discards the pass's later writes, with or without an engine flag.
-- **Work that continues past a write holds the admission.** A pass holds a direct admission from a return's reservation through its hand-off to the worker, a Matrix reply holds one from preparation to its recorded outcome, and the collector claim before a goal attach holds one through the claim. While it is held no handover reaches rest, so a send already started drains here with its actual receipt or its uncertainty. It is never resent to resolve an unknown outcome.
-- **Delivery carries its pass.** A queued heartbeat return carries the epoch of the pass that selected it, and the worker checks it again at its actual admission, for Codex and Claude alike. A flip after the selection refuses it and writes nothing here: it was never submitted, and the row is transferred as it is. A hold set after the enqueue also refuses it, and it is retained unsent here.
-- **The #1797 bridge stays the same producer.** While the new core owns the conversation (and no handover of it is in progress), this engine is still the heartbeat's only producer: a pass begins in bridge mode and its batch is journaled for the new core (`new_core::journal_heartbeat`, reviewed once applied) instead of a native turn. The same epoch and hold checks apply to every write; each runs under a bridge reservation in the flag store, granted only while the new core owns the conversation at the pass's revision and no handover is in progress, which holds rest like a direct admission through the journal placement and the local outcome. A pass that began native and finds the new core owning (or the reverse) is fenced, and the return stays retained here. Any other heartbeat return is never journaled to another engine.
-- **The producer moves only through the hold.** The producer moves to the new core's attention module only after `heartbeat migration-hold` stops this engine for that conversation (design §9.4): one producer at every instant.
+- **What is fenced.** The scheduled tick with its mailbox observation and admission, lane recovery and source check; delivery recovery and terminal recovery; the model's manual inbox read (`inbox_next`) and every Matrix reply (prepare, send, outcome); `rebind-inbox`, and an owner resume (global or lane), which also edits the inventory. Pause and configuration stay available under a hold.
+- **Checked at commit.** Every write of a pass is checked against the hold's generation that the pass began under, which every set and release increments; hold changes are serialized with fenced writes in the process. A hold set (or set and released) while a pass runs discards the pass's later writes.
+- **Work that continues past a write holds a reservation** in the flag store: a pass through its hand-off to the journal, a Matrix reply from preparation to its recorded outcome. A send already started drains with its actual receipt or its uncertainty. It is never resent to resolve an unknown outcome.
+- **The batch is journaled for the conversation's entry** (`new_core::journal_heartbeat`, reviewed once applied).
+- **The producer moves only through the hold.** It moves to the core's attention module only after `heartbeat migration-hold` stops the Gateway for that conversation (design §9.4): one producer at every instant.
 - **Migration hold.** `heartbeat migration-hold REASON` and `heartbeat migration-release` hold every pass, apart from the owner's global and lane pauses. The hold never reads or writes those pauses, so releasing it restores exactly what the owner had chosen.
 - **Status:**
-  - `producer_engine` (`old`: this engine is the producer until its hold moves it), and `conversation_owner` (`old` or `new`);
-  - `fence` (`engaged`, `bridge`, `epoch`, `handover_in_progress`, `hold_generation`, `producing`; a handover in progress is not producing);
+  - `fence` (`served`, `producing`, `hold_generation`, `in_flight`, and `stopped`: held and drained, nothing of it in flight);
   - `migration_hold`;
-  - `fence.in_flight` (direct admissions and bridge reservations this engine holds on the entry) and `fence.stopped` (held and drained: nothing of it in flight);
-  - `heartbeat_health.state` reads `migration_hold` (stopped), `migration_hold_draining` or `handover_in_progress` while this engine does not produce.
+  - `heartbeat_health.state` reads `migration_hold` (stopped), `migration_hold_draining` or `not_served` (no entry has the conversation) while the Gateway does not produce.
