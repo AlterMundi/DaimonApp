@@ -296,7 +296,7 @@ fn the_order_of_the_being_follows_the_table() {
     let state = row("status", "o-e0000000001:accepted:-", 11);
 
     gateways("web-1"); // a hole: it is not of this entry
-    let mut w = writer().followed(&home("-1001:8"), "B", "/c/core.sqlite".into(), STATUS);
+    let mut w = writer().followed(&home("-1001:8"), "/c/core.sqlite".into(), STATUS);
     ok(w.write(&[mail.clone(), state]));
     let its = "-1001:8|original|o-e0000000001|m1";
     assert_eq!(in_order(&path), [(2, Some(its.into())), (3, None)]);
@@ -349,7 +349,7 @@ fn the_order_of_the_being_follows_the_table() {
     gateways("web-2");
     ok(writer().write(&[row("original", "o-e0000000002", 13)]));
     assert_eq!(orders(&path).0.len(), 4);
-    let w = writer().followed(&home("-1001:8"), "B", "/c/core.sqlite".into(), STATUS);
+    let w = writer().followed(&home("-1001:8"), "/c/core.sqlite".into(), STATUS);
     let place = "-1001:8|original|o-e0000000002|";
     assert_eq!(in_order(&path)[4..], [(7, Some(place.into()))]);
     drop(w);
@@ -359,7 +359,7 @@ fn the_order_of_the_being_follows_the_table() {
     for end in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{end}", index.display()));
     }
-    let mut w = writer().followed(&home("-1001:8"), "B", "/c/core.sqlite".into(), STATUS);
+    let mut w = writer().followed(&home("-1001:8"), "/c/core.sqlite".into(), STATUS);
     ok(w.write(&[mail]));
     assert_eq!(in_order(&path).len(), 5);
 }
@@ -378,13 +378,16 @@ fn called(title: Option<&str>, given: Option<&str>, door: Option<&str>) -> Strin
     if let Some(door) = door {
         ok(std::fs::write(dir.path().join("reception.json"), door));
     }
+    // what the being is called changes, and the key of its body and memory does not
+    let config: crate::Config = ok(serde_json::from_value(json!({
+        "dir": dir.path(), "app_stream": {"store": path},
+        "adapter": {"program": "a", "profile": "p"},
+        "conversation": {"id": "-1001:8", "name": "L", "harness": "h"},
+        "flag_store": "/f", "telegram": "http://127.0.0.1:1/bot", "status": STATUS,
+        "ready_file": "/r", "human": "100", "being": "C-137", "embodiment": "e"
+    })));
     let core = dir.path().join("core.sqlite");
-    let _w = ok(Writer::new(&path, "100", "-1001:8")).followed(
-        &home("-1001:8"),
-        "Calipso",
-        core,
-        STATUS,
-    );
+    let _w = ok(crate::app_writer(&config)).followed(&config.conversation, core, STATUS);
     let index = path.with_file_name(daimon_stream::FILE);
     let end = std::time::Instant::now() + Duration::from_secs(10);
     loop {
@@ -401,16 +404,13 @@ const GENERAL: Option<&str> = Some(r#"{"unit": "door.service", "general": true}"
 
 #[test]
 fn the_general_one_without_a_name_has_the_one_of_the_being() {
-    assert_eq!(called(None, None, GENERAL), "Calipso");
-    assert_eq!(called(Some(""), None, GENERAL), "Calipso");
+    assert_eq!(called(None, None, GENERAL), "L");
+    assert_eq!(called(Some(""), None, GENERAL), "L");
 }
 
 #[test]
 fn a_title_taken_from_what_was_said_is_no_name_of_the_general_one() {
-    assert_eq!(
-        called(Some("Hola, me ayudas con…"), None, GENERAL),
-        "Calipso"
-    );
+    assert_eq!(called(Some("Hola, me ayudas con…"), None, GENERAL), "L");
 }
 
 #[test]
@@ -424,7 +424,7 @@ fn another_conversation_is_called_as_it_was() {
     let other = Some(r#"{"unit": "door.service"}"#);
     for door in [None, other] {
         assert_eq!(called(Some("Hola…"), None, door), "Hola…");
-        assert_eq!(called(None, None, door), home("-1001:8").name);
+        assert_eq!(called(None, None, door), "L");
     }
 }
 
@@ -445,13 +445,13 @@ fn the_order_of_the_being_has_a_long_conversation_whole() {
     ok(conn.execute(sql, []));
     let mut other = ok(Writer::new(&path, "100", "-1001:80"));
     ok(other.write(&all[..3]));
-    let w = w.followed(&home("-1001:8"), "B", "/c/core.sqlite".into(), STATUS);
+    let w = w.followed(&home("-1001:8"), "/c/core.sqlite".into(), STATUS);
     let end = std::time::Instant::now() + Duration::from_secs(30);
     while !made(&path) || orders(&path).0.len() < 1203 {
         assert!(std::time::Instant::now() < end);
         std::thread::sleep(Duration::from_millis(50));
     }
-    let _other = other.followed(&home("-1001:80"), "B", "/c/core.sqlite".into(), STATUS);
+    let _other = other.followed(&home("-1001:80"), "/c/core.sqlite".into(), STATUS);
     assert_eq!(in_order(&path).len(), 1206);
     drop(w);
 }
@@ -471,7 +471,6 @@ fn the_order_of_the_being_leaves_no_message_of_matrix_out() {
         .collect();
     let mut w = ok(Writer::new(&path, "100", "-1001:8")).followed(
         &home("-1001:8"),
-        "B",
         "/c/core.sqlite".into(),
         STATUS,
     );
