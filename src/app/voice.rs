@@ -102,7 +102,7 @@ pub(super) async fn handle(
             let reservation=tokio::task::spawn_blocking(move || crate::voice::reserve_telegram_download(&database)).await??;
             let attachment=app.download_attachment_bounded(&source.file_id,Some("voice.ogg"),source.mime_type.as_deref(),AttachmentKind::Voice,&reservation.directory,Some(crate::voice::MAX_BYTES as u64)).await?;
             drop(reservation);
-            let(text,proof)=crate::voice::transcribe(&config,&attachment.path,&source.file_id).await?;
+            let(text,proof)=write_down(&app,&config.select_profile(config.default_transcription_profile.as_deref())?,&attachment.path,Some(&source.file_id),None,None).await?;
             if app.maintenance_writer_held(&message,human,Some(&text)).await? {bail!("Voice source held during preparation");}
             app.shared.store.voice_commit(update,human,&text,&proof)?;
             // A Claude destination also receives the original clip, retained
@@ -156,13 +156,93 @@ pub(super) async fn handle(
         if let Err(error) = &result {
             tracing::warn!(update, error = %format!("{error:#}"), "Voice preparation or admission unconfirmed");
             let _ = app.shared.store.voice_fail(update);
-            routing::notice(app.shared.clone(),origin(&message),"Voice preparation or admission is unconfirmed. The original input and any committed transcript remain recorded; no automatic retry was made. Text controls remain available.".into());
+            let cannot = crate::voice::VoiceFailureCause::from_error(error)
+                .is_some_and(|cause| cause.failed().not_started);
+            routing::notice(app.shared.clone(),origin(&message),if cannot {"The program that transcribes voice cannot run on this host right now: this clip was not transcribed, and the next ones will not be until it is repaired. The original input remains recorded. Text controls remain available."} else {"Voice preparation or admission is unconfirmed. The original input and any committed transcript remain recorded; no automatic retry was made. Text controls remain available."}.into());
         } else {
             let _ = app.shared.store.voice_finish_dispatch(update);
         }
     });
     Ok(true)
 }
+
+/// Has a clip written down by the configured command. One that could not begin,
+/// with no provider called, is tried again a few times, each later than the
+/// last (#2199); any other failure is told as it is, and only a person asks again.
+pub(super) async fn write_down(
+    app: &App,
+    config: &crate::voice::VoiceConfig,
+    path: &std::path::Path,
+    telegram_file_id: Option<&str>,
+    capture_id: Option<&str>,
+    expected_sha256: Option<&str>,
+) -> Result<(String, crate::voice::TranscriptSource)> {
+    use crate::voice::VoiceFailureCause as Cause;
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let written = crate::voice::transcribe_committed(
+            config,
+            path,
+            telegram_file_id,
+            capture_id,
+            expected_sha256,
+        )
+        .await;
+        let error = match written {
+            Ok(written) => {
+                if !config.only_reads {
+                    transcriber_works(app, true);
+                }
+                return Ok(written);
+            }
+            Err(error) => error,
+        };
+        let Some(cause) = Cause::from_error(&error) else {
+            return Err(error);
+        };
+        if cause.failed().not_started {
+            transcriber_works(app, false);
+        }
+        let Some(wait) = cause.failed().again_after(tries) else {
+            if tries == 1 {
+                return Err(error);
+            }
+            let tries = Some(tries);
+            return Err(error.context(Cause { tries, ..cause }));
+        };
+        tracing::warn!(class=?cause.class, exit_status=?cause.exit_status, tries, wait_seconds=wait.as_secs(),
+            "The transcription command could not begin and no provider was called; it is tried again");
+        tokio::time::sleep(wait / if cfg!(test) { 1000 } else { 1 }).await;
+    }
+}
+
+/// Whether the command can begin on this host, for the one alert of all its
+/// failures: in the flag store, where the entries of the core say it too, or
+/// straight into the alerts where there is none.
+fn transcriber_works(app: &App, works: bool) {
+    let shared = &app.shared;
+    let said = shared
+        .engine_flag
+        .transcriber_works(works)
+        .and_then(
+            |said| match shared.config.alert_service().filter(|_| !said) {
+                Some(service) => {
+                    let now = Utc::now();
+                    let since = (!works).then(|| now.timestamp_millis().unsigned_abs());
+                    (shared.store).transcriber_alert(since, service, now.timestamp())
+                }
+                None => Ok(()),
+            },
+        );
+    if let Err(error) = said {
+        tracing::warn!("Whether voice can be written down here is not noted: {error:#}");
+    }
+    if !works {
+        shared.alerts_wakeup.notify_one();
+    }
+}
+
 fn claude_destination(app: &App, key: SessionKey, portable_topic: bool) -> bool {
     if portable_topic {
         routing::portable_topic(&app.shared, key)

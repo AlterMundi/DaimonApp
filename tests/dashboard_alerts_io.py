@@ -1536,7 +1536,7 @@ class Receiving(unittest.TestCase):
     def test_a_topics_incident_names_what_is_wrong_and_not_the_service_it_comes_from(self):
         said = {}
         for phase in ('matrix_body', 'topic_turns', 'session_start', 'session_held', 'entry_ends', 'release_refused', 'loop_brake',
-                      'goal_recovery', 'topic_repetition', 'harness_version', 'release_behind', 'identity', 'standing_identity', 'relay_down'):
+                      'goal_recovery', 'topic_repetition', 'harness_version', 'release_behind', 'identity', 'standing_identity', 'relay_down', 'voice_transcription'):
             value = self.lane_incident(f'core-{phase}-100_8-1', phase=phase)
             for language, telegram in (('es', 'Telegram'), ('en', 'Telegram')):
                 notices = load_notices(language)

@@ -833,6 +833,18 @@ impl EngineFlag {
         Ok((now() >= until).then_some(until))
     }
 
+    /// Says whether the command that writes voice down can begin on this host.
+    /// `false`: there is no flag store to say it in.
+    pub(crate) fn transcriber_works(&self, works: bool) -> Result<bool> {
+        Ok(self.with(|s| s.transcriber_works(works, now()))?.is_some())
+    }
+
+    /// Since when it cannot, if it is this Gateway that tells it. The outer
+    /// `None`: there is no flag store.
+    pub(crate) fn transcriber_broken(&self) -> Result<Option<Option<u64>>> {
+        self.with(|s| s.transcriber_told_by("gateway"))
+    }
+
     /// Queues a command of the app for the conversation's entry, when that
     /// entry takes commands. `None`: no flag, this engine serves everything.
     pub(crate) fn admit_command(

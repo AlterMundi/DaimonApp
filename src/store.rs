@@ -389,6 +389,7 @@ mod session_archive;
 mod topic_failure_alerts;
 pub(crate) mod topic_publications;
 mod topics;
+mod transcriber_alert;
 mod tribu;
 mod turn_failure_guard;
 mod uncertain_notices;

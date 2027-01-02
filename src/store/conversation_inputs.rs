@@ -4729,8 +4729,8 @@ mod tests {
                         completed_only: false,
                     },
                     Some(&F {
-                        class,
                         exit_status: Some(1),
+                        ..F::of(class)
                     }),
                 )
                 .unwrap();
@@ -4838,8 +4838,8 @@ mod tests {
                     },
                     class
                         .map(|class| crate::voice::VoiceFailureCause {
-                            class,
                             exit_status: Some(1),
+                            ..crate::voice::VoiceFailureCause::of(class)
                         })
                         .as_ref(),
                 )
