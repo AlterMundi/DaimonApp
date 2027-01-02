@@ -666,7 +666,9 @@ fn no_release_comes_to_serve_while_something_heard_is_taken() {
     }
     writes.execute_batch("COMMIT").unwrap();
     assert_eq!(hearing.join().unwrap(), Ok(()));
-    using.try_lock().unwrap();
+    // It is let go of. A program that another test starts just now has it too
+    // until it runs, so this waits.
+    using.lock().unwrap();
 }
 
 /// Nor while a program that does not say so serves any conversation, whoever is

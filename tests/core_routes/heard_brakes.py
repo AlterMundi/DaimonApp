@@ -157,10 +157,13 @@ def given(node):
 
 def has(node, flag, *wanted):
     """Each of these once, and nothing that waits."""
-    def there():
+    def lacks():
         every = [text for _, text in given(node)]
-        return all(any(w in text for text in every) for w in wanted)
-    wait(f'{node.name} has all of it', lambda: there() and not rows(flag, 'SELECT 1 FROM journal WHERE applied = 0'), 40)
+        return [w for w in wanted if not any(w in text for text in every)], rows(flag, 'SELECT payload FROM journal WHERE applied = 0')
+    try:
+        wait(f'{node.name} has all of it', lambda: lacks() == ([], []), 40)
+    except AssertionError:
+        raise AssertionError('{} lacks {}, and in the journal wait {}'.format(node.name, *lacks())) from None
     for w in wanted:
         assert len([text for _, text in given(node) if w in text]) == 1, (w, given(node))
 
@@ -191,8 +194,8 @@ def gone_back_meanwhile(first):
             down(beta)
             for _ in range(2):
                 assert hears(flag, refusal, 'And now? [fixture:reply=Here I am]', alpha) is None
-                alert(flag, alpha, refusal, 'the disk is fuller')
-                has(alpha, flag, 'Turn off the lights', 'the disk is full', 'Not asked', 'And now?', 'the disk is fuller')
+                alert(flag, alpha, refusal, 'the fan is loud')
+                has(alpha, flag, 'Turn off the lights', 'the disk is full', 'Not asked', 'And now?', 'the fan is loud')
             done = subprocess.run([str(BIN / 'daimon-engine-flag'), str(flag), 'heard-answer', alpha.key, refusal, '0', '30000'], capture_output=True, text=True, timeout=60)
             assert json.loads(done.stdout).get('text') == 'Here I am', done
         return refusal
