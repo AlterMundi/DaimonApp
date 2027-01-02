@@ -277,7 +277,13 @@ def retire(release):
 
 
 def keep_reader(program, kept):
-    """A copy of this `daimon-entry` alone, whole or not at all."""
+    """A copy of this `daimon-entry` alone, whole and one that runs, or not at all. One that is kept already and runs is not taken away: it is the same,
+    or nobody knows which of the two reads what the release left."""
+    reader = kept / 'bin/daimon-entry'
+    if releases.there(reader) and os.access(reader, os.X_OK):
+        if not filecmp.cmp(program, reader, shallow=False):
+            sys.exit(f'{program} is not the one that is kept in {reader}, which stays. Put the one of this release back first. Nothing changed')
+        return
     new = kept.with_name(f'.{kept.name}')
     if new.exists():  # one that was cut
         shutil.rmtree(new)
@@ -285,6 +291,9 @@ def keep_reader(program, kept):
     shutil.copy2(program, new / 'bin/daimon-entry')
     if not filecmp.cmp(program, new / 'bin/daimon-entry', shallow=False):
         raise OSError(f'the copy of {program} is not the same')
+    if not os.access(new / 'bin/daimon-entry', os.X_OK):
+        shutil.rmtree(new)
+        sys.exit(f'{program}, which says what {kept.name} left, does not run. Put it back first. Nothing changed')
     if kept.exists():
         shutil.rmtree(kept)
     new.rename(kept)

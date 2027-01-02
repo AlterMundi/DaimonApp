@@ -85,10 +85,14 @@ def topics():
 
 
 def record(at):
+    """What a Topic keeps of its releases, nothing where it has none yet. An error where there is one that does not say it: also an empty one."""
     try:
-        return json.loads((at / 'release.json').read_text())
-    except FileNotFoundError:
+        kept = json.loads((at / 'release.json').read_text())
+    except (FileNotFoundError, NotADirectoryError):
         return {}
+    if type(kept) is not dict or any(type(kept.get(what) or '') is not str for what in ('ran', 'opened')):
+        raise ValueError(f'{at / "release.json"} is no record of a Topic')
+    return kept
 
 
 def keep(at, value):
@@ -194,9 +198,9 @@ IN_APP = 'this being has no Telegram, and {} cannot serve a being without it'
 
 
 def read(path):
-    """What a file says, or None where there is none. An error where that could not be looked at."""
+    """What a file says, or None where there is none. An error where that could not be looked at, or is not all text: a name in it could be another."""
     try:
-        return path.read_text(errors='replace')
+        return path.read_text()
     except (FileNotFoundError, NotADirectoryError):
         return None
 
@@ -242,7 +246,7 @@ def inventory():
             continue
         if (config := read(at / 'entry.json')) is not None:
             texts += [(str(p), read(p) or '') for p in (at / 'entry.json', *lists(json.loads(config)))]
-        kept = json.loads(read(at / 'release.json') or '{}')
+        kept = record(at)
         for release in {kept[what] for what in ('ran', 'opened') if kept.get(what)}:
             last.setdefault(release, []).append(folder.removeprefix('daimon-'))
     for name in listed(UNITS):

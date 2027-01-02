@@ -786,6 +786,59 @@ class Answers(unittest.TestCase):
                 self.assertEqual((third.exists(), kept.exists()), (True, True))
                 self.assertEqual(releases.takes('core-new', self.at, 'core-old'), (None, None))
 
+    def test_a_record_that_does_not_say_its_releases_is_not_one_that_names_none(self):
+        """The finding: with an empty one, or a byte of a name that was lost, the only reader of a Topic that sleeps was deleted."""
+        third, kept, path = self.root / 'core-third', self.root / 'retired/core-old/bin/daimon-entry', self.at / 'release.json'
+        third.mkdir()
+        releases.keep(self.at, {'opened': 'core-old', 'ran': 'core-old'})
+        whole = path.read_bytes()
+        hurt = (b'', b'{', b'[]', b'null', whole.replace(b'core', b'c\xffre'), b'{"opened": ["core-old"], "ran": "core-old"}', b'{"ran": 5}')
+        for name, there in (('core-old', False), ('core-third', True)):
+            if there:
+                self.assertIn('is kept to say what it left', self.retire('core-old'))
+            for what in hurt:
+                with self.subTest(retired=name, what=what):
+                    path.write_bytes(what)
+                    self.assertRegex(self.retire(name), 'is not known: .*Nothing changed')
+                    path.write_bytes(whole)
+                    self.assertEqual(((self.root / name).exists(), kept.exists()), (True, there))
+                    self.assertEqual(releases.takes('core-new', self.at, 'core-old'), (None, None))
+        # A file that is not all text may name another release than it seems.
+        entry = self.at / 'entry.json'
+        entry.write_bytes(entry.read_bytes() + b'\xff')
+        self.assertRegex(self.retire('core-third'), 'is not known: UnicodeDecodeError.*Nothing changed')
+
+    def test_the_reader_that_is_kept_is_not_changed_for_one_that_is_not_it(self):
+        """The finding: a package that came back without its program took the place of the reader, and only then was retiring it refused."""
+        releases.keep(self.at, {'opened': 'core-old', 'ran': 'core-old'})
+        program, reader = self.root / 'core-old/bin/daimon-entry', self.root / 'retired/core-old/bin/daimon-entry'
+        program.write_bytes(was := b'what reads it')
+        self.assertIn('is kept to say what it left', self.retire('core-old'))
+        for what, mode in ((was + b'\n', 0o755), (was + b'\n', 0o644), (b'', 0o644)):
+            with self.subTest(size=len(what), mode=mode):
+                program.parent.mkdir(parents=True, exist_ok=True)
+                program.write_bytes(what)
+                program.chmod(mode)
+                self.assertRegex(self.retire('core-old'), 'is not the one that is kept in .*Nothing changed')
+                self.assertEqual((program.read_bytes(), reader.read_bytes(), os.access(reader, os.X_OK)), (what, was, True))
+        # The same one again, also where it lost that it runs: what is kept serves.
+        for mode in (0o644, 0o755):
+            program.parent.mkdir(parents=True, exist_ok=True)
+            program.write_bytes(was)
+            program.chmod(mode)
+            self.assertIn('is kept to say what it left', self.retire('core-old'))
+            self.assertEqual((program.exists(), reader.read_bytes(), os.access(reader, os.X_OK)), (False, was, True))
+        # One that is kept and does not run is none: it is put right.
+        reader.chmod(0o644)
+        program.parent.mkdir(parents=True)
+        program.write_bytes(was)
+        program.chmod(0o644)
+        self.assertRegex(self.retire('core-old'), 'does not run. Put it back first. Nothing changed')
+        self.assertEqual((program.exists(), sorted(p.name for p in (self.root / 'retired').iterdir())), (True, ['core-old']))
+        program.chmod(0o755)
+        self.assertIn('is kept to say what it left', self.retire('core-old'))
+        self.assertTrue(os.access(reader, os.X_OK))
+
     def test_one_that_a_topic_needs_is_not_retired_where_its_program_is_nowhere(self):
         releases.keep(self.at, {'opened': 'core-old', 'ran': 'core-old'})
         (self.root / 'core-old/bin/daimon-entry').unlink()
