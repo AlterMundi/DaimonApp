@@ -59,6 +59,9 @@ takes effect at once.
 | `file.upload` | `POST /api/gateway/v1/files` | one file that an original will name (`/api/interaction/files`) |
 | `voice.submit` | `POST /api/gateway/v1/voice` | a recording as an original, with the voice service in use (`/api/interaction/voice/...`) |
 | `speech.read` | `POST /api/gateway/v1/speech` | a part of an answer read aloud (`/api/interaction/audio`) |
+| `voice.list` | `GET /api/gateway/v1/speech/voices` | the voices that can read, and which one does, only in `daimon-reception` |
+| `voice.sample` | `POST /api/gateway/v1/speech/voices/sample` | how one sounds: `{"voice": name}`, only there |
+| `voice.choose` | `POST /api/gateway/v1/speech/voice` | the person chooses which one reads from then on, on each of their devices: `{"voice": name}`, only there |
 | `request.list`, `request.read`, `request.receipt` | `GET /api/gateway/v1/requests[/{request}[/receipt]]` | what conversations ask of the person (`/api/interaction/requests`) |
 | `request.decide` | `POST /api/gateway/v1/requests/{request}` | their decision |
 | `alert.list` | `GET /api/gateway/v1/alerts?language=TAG` | what is wrong now that [concerns the person](#what-is-wrong) |

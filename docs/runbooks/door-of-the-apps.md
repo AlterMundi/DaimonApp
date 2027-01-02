@@ -51,6 +51,19 @@ Nothing of this needs root but the address, which is in the proxy.
 
    There is nobody to write recordings down here: the conversation that takes one does, as
    it does with a voice message of Telegram (`voice` in its `entry.json`).
+   **Which voice reads.** `reads.voices` are all that there are, each one a name and the file
+   that says how it is made, or `{"made": FILE, "label": "Coral"}` if a person calls it in
+   another way; `reads.voice` is the one of the beginning, and `reads.sample` what each one says
+   to be heard (in the language of the home). With more than one the person hears them in the app
+   and chooses; it is of the home, kept in `voice.json` of `state`, and reads on all their
+   devices. `daimon-reception voice CONFIG` says which one it is and who chose it.
+   **While the web of that home reads too**, `reads.route` is the file that it reads with
+   (`[speech] binding` of its settings): that file is then the choice, for both. Who changes it
+   by hand changes it for the apps, and the person in the app for the web. Choosing puts there
+   what the file of that voice says, so after a voice is made in another way it is chosen again.
+   It goes away with the web. Nobody else keeps a copy: another program that reads aloud in that
+   home asks the door, or the choice goes to the home with that change. How each one sounds is
+   made once and kept by the program that reads, until its file or `reads.sample` changes.
 3. **Who may give here what the person writes.** Beside the `entry.json` of each
    conversation (its `dir`), `reception.json`: `{"unit": "daimon-reception.service"}`, and
    in the general one `{"unit": "daimon-reception.service", "general": true}`. It is read at

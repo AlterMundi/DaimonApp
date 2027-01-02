@@ -28,6 +28,7 @@ fn phone() -> Device {
 /// A device whose person may, or may not, see the conversations.
 fn phone_that(topics: bool) -> Device {
     Device {
+        label: "A phone".into(),
         id: "g".repeat(64),
         person: "p".into(),
         kind: "phone".into(),

@@ -64,6 +64,12 @@ pub mod operation {
     pub const VOICE_SUBMIT: &str = "voice.submit";
     /// Reads a part of an answer aloud.
     pub const SPEECH_READ: &str = "speech.read";
+    /// The voices that can read, and which one does.
+    pub const VOICE_LIST: &str = "voice.list";
+    /// A short sound of one of them.
+    pub const VOICE_SAMPLE: &str = "voice.sample";
+    /// The person chooses which one reads from now on.
+    pub const VOICE_CHOOSE: &str = "voice.choose";
     /// What the conversations ask of the person.
     pub const REQUEST_LIST: &str = "request.list";
     /// One of them, whole.
@@ -132,7 +138,7 @@ pub struct Descriptor {
         operation::TOPIC_HISTORY, operation::TOPIC_EVENTS, operation::ORIGINAL_LIST,
         operation::ORIGINAL_SUBMIT, operation::ORIGINAL_RECEIPT, operation::ORIGINAL_TRACE,
         operation::ORIGINAL_UPDATES, operation::STREAM_EVENTS, operation::EVENT_TEXT,
-        operation::FILE_READ, operation::TOPIC_LIST, operation::TOPIC_ARCHIVE, operation::TOPIC_COMMANDS, operation::CHANGES, operation::FILE_UPLOAD, operation::VOICE_SUBMIT, operation::SPEECH_READ, operation::REQUEST_LIST, operation::REQUEST_READ, operation::REQUEST_RECEIPT, operation::REQUEST_DECIDE, operation::ALERT_LIST]}))]
+        operation::FILE_READ, operation::TOPIC_LIST, operation::TOPIC_ARCHIVE, operation::TOPIC_COMMANDS, operation::CHANGES, operation::FILE_UPLOAD, operation::VOICE_SUBMIT, operation::SPEECH_READ, operation::VOICE_LIST, operation::VOICE_SAMPLE, operation::VOICE_CHOOSE, operation::REQUEST_LIST, operation::REQUEST_READ, operation::REQUEST_RECEIPT, operation::REQUEST_DECIDE, operation::ALERT_LIST]}))]
     pub operations: BTreeMap<String, Operation>,
     /// The routes of a topic's own being, which no client credential reaches.
     pub home_publisher: HomePublisher,
@@ -419,6 +425,31 @@ pub struct StreamPage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Topic")]
     pub topic: Option<Topic>,
+}
+
+/// The voices that can read what the daimon says, and which one does.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "voices", deny_unknown_fields)]
+pub struct Voices {
+    /// The version of this document.
+    #[schemars(extend("const" = "daimon.gateway-voices/v1"))]
+    pub schema: String,
+    /// All that there are.
+    pub voices: Vec<Voice>,
+    /// The name of the one that reads, on each device of the person.
+    pub voice: String,
+    /// When the person chose it, in seconds since 1970; null when it is the one that the home came with.
+    pub chosen_at: Option<i64>,
+}
+
+/// One of them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "voice", deny_unknown_fields)]
+pub struct Voice {
+    /// Which one it is. It is chosen by it.
+    pub name: String,
+    /// How a person calls it.
+    pub label: String,
 }
 
 /// What is wrong now that concerns the person, in plain words.

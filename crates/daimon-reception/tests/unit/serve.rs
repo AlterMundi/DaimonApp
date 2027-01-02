@@ -6,7 +6,7 @@ use rusqlite::Connection;
 
 use super::*;
 use crate::permits::tests::{ACTS, ALL, authority, says, takes as needs};
-use crate::voice::Reads;
+use crate::voice::{Reads, Voice as Made};
 
 const SECRET: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
@@ -577,12 +577,14 @@ async fn an_app_of_today_hears_what_was_said_to_its_person() {
              '{{\"audio_path\":\"%s\",\"audio_sha256\":\"%s\",\"provider\":\"own\",\"next_offset\":4}}' \"$3\" $d",
             dir.display()
         );
-        let voices = ["local", "openai"].map(|v| (v.to_owned(), dir.join(v)));
+        let voices = ["local", "openai"].map(|v| (v.to_owned(), Made::Made(dir.join(v))));
         std::fs::write(dir.join("openai"), "sound").unwrap();
         let reads = Reads {
             command: sh(&script),
             voices: voices.into_iter().collect(),
             voice: "local".into(),
+            route: None,
+            sample: "Hello".into(),
             timeout_seconds: 20,
         };
         Some(reads)
@@ -621,6 +623,113 @@ async fn an_app_of_today_hears_what_was_said_to_its_person() {
         assert!(
             no.is_err() && !matches!(no, Err(Error::NoVoice { .. })),
             "{seq} {no:?}"
+        );
+    }
+}
+
+/// The person hears them, chooses one, and it reads from then on, also after the
+/// door began again. Where there is one alone, nothing is offered.
+#[tokio::test]
+async fn the_person_chooses_the_voice_and_it_reads_from_then_on() {
+    use daimon_client::Error;
+    let offers = [
+        operation::VOICE_LIST,
+        operation::VOICE_SAMPLE,
+        operation::VOICE_CHOOSE,
+    ];
+    for alone in [false, true] {
+        let (dir, mut index, mut config) = one(&[], false, |dir| {
+            // it says with what voice it read what
+            let script = format!(
+                "cat > {0}/asked; d=$(sha256sum \"$3\" | cut -c1-64) && printf \
+                 '{{\"audio_path\":\"%s\",\"audio_sha256\":\"%s\",\"provider\":\"own\",\"next_offset\":null}}' \"$3\" $d",
+                dir.display()
+            );
+            let all = if alone {
+                &["cedar"][..]
+            } else {
+                &["cedar", "coral"]
+            };
+            let voices = all.iter().map(|v| {
+                let (made, label) = (dir.join(v), format!("The {v}"));
+                std::fs::write(&made, v).unwrap();
+                ((*v).to_owned(), Made::Called { made, label })
+            });
+            Some(Reads {
+                command: sh(&script),
+                voices: voices.collect(),
+                voice: "cedar".into(),
+                route: None,
+                sample: "Así sueno".into(),
+                timeout_seconds: 20,
+            })
+        });
+        config.state = Some(dir.path().join("state"));
+        std::fs::create_dir(dir.path().join("state")).unwrap();
+        index.knows(&general()).unwrap();
+        let begins = || async {
+            let (app, follows, _) = app(config.clone()).unwrap();
+            let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let at = format!("http://{}", listen.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listen, app).await });
+            (at, follows)
+        };
+        let (at, follows) = begins().await;
+        let mut served = Served {
+            dir,
+            index,
+            at,
+            follows,
+        };
+        served.says(1, "answer", "¿Qué tal?");
+        let client = served.client();
+        let about = client.descriptor().await.unwrap();
+        for offer in offers {
+            assert_eq!(about.operations.contains_key(offer), !alone, "{offer}");
+        }
+        if alone {
+            continue;
+        }
+        let all = client.voices().await.unwrap();
+        assert_eq!((all.voice.as_str(), all.chosen_at), ("cedar", None));
+        let names: Vec<_> = (all
+            .voices
+            .iter()
+            .map(|v| (v.name.as_str(), v.label.as_str())))
+        .collect();
+        assert_eq!(names, [("cedar", "The cedar"), ("coral", "The coral")]);
+        // to hear one chooses nothing
+        assert_eq!(client.voice_sample("coral").await.unwrap(), b"coral");
+        let asked = std::fs::read(served.dir.path().join("asked")).unwrap();
+        let asked: Value = serde_json::from_slice(&asked).unwrap();
+        assert_eq!(
+            asked,
+            json!({"scope": "voice:sample", "text": "Así sueno", "offset": 0})
+        );
+        let heard = client.listen(1, "¿Qué tal?", 0, None).await.unwrap();
+        assert_eq!(heard.audio, b"cedar");
+        let now = client.choose_voice("coral").await.unwrap();
+        assert!(now.voice == "coral" && now.chosen_at.is_some(), "{now:?}");
+        for no in [
+            client.choose_voice("gone").await.err(),
+            client.voice_sample("gone").await.err(),
+        ] {
+            assert!(
+                matches!(no, Some(Error::Refused(_) | Error::AttemptRefused(_))),
+                "{no:?}"
+            );
+        }
+        // it is of the home: the door that begins again has it
+        let (at, _) = begins().await;
+        served.at = at;
+        let client = served.client();
+        assert_eq!(client.voices().await.unwrap(), now);
+        let heard = client.listen(1, "¿Qué tal?", 0, None).await.unwrap();
+        assert_eq!(heard.audio, b"coral");
+        let said = crate::voice(&config).unwrap();
+        assert_eq!(
+            (&said["voice"], &said["chosen"]["by"]),
+            (&"coral".into(), &"A phone".into())
         );
     }
 }
@@ -857,6 +966,19 @@ fn paths(binding: &str, chosen: &Value) -> Vec<(Act, &'static str, String, Optio
             Some(json!({"says": {"x-file-reference": file.to_string().replace('"', "%22")}})),
         ),
         (Act::Listen, "/speech", "/speech".into(), Some(aloud)),
+        (Act::See, "/speech/voices", "/speech/voices".into(), None),
+        (
+            Act::Listen,
+            "/speech/voices/sample",
+            "/speech/voices/sample".into(),
+            Some(json!({"voice": "local"})),
+        ),
+        (
+            Act::Listen,
+            "/speech/voice",
+            "/speech/voice".into(),
+            Some(json!({"voice": "local"})),
+        ),
         (Act::SeeAlerts, "/alerts", "/alerts".into(), None),
         (Act::See, "/changes", "/changes".into(), None),
     ]
@@ -891,8 +1013,10 @@ async fn each_path_does_what_the_person_may_now_and_no_more() {
              '{\"audio_path\":\"%s\",\"audio_sha256\":\"%s\",\"provider\":\"own\",\"next_offset\":null}' \"$3\" $d";
         Some(Reads {
             command: sh(script),
-            voices: [("local".to_owned(), dir.join("local"))].into(),
+            voices: [("local".to_owned(), Made::Made(dir.join("local")))].into(),
             voice: "local".into(),
+            route: None,
+            sample: "Hello".into(),
             timeout_seconds: 20,
         })
     });
@@ -1024,8 +1148,10 @@ async fn what_is_read_aloud_is_not_handed_over_once_it_may_not_be() {
         );
         Some(Reads {
             command: sh(&script),
-            voices: [("local".to_owned(), dir.join("local"))].into(),
+            voices: [("local".to_owned(), Made::Made(dir.join("local")))].into(),
             voice: "local".into(),
+            route: None,
+            sample: "Hello".into(),
             timeout_seconds: 60,
         })
     })
@@ -1119,8 +1245,10 @@ async fn a_door_that_ends_ends_what_it_took() {
         );
         Some(Reads {
             command: sh(&script),
-            voices: [("local".to_owned(), dir.join("local"))].into(),
+            voices: [("local".to_owned(), Made::Made(dir.join("local")))].into(),
             voice: "local".into(),
+            route: None,
+            sample: "Hello".into(),
             timeout_seconds: 60,
         })
     })
