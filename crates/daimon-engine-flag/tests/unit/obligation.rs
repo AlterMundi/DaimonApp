@@ -1,6 +1,6 @@
 use super::{
-    EVENTS_OF, IN_STATE, NOT_RECEIVED, OF_STATE, ONE_REQUEST, REQUESTS, REVOKED, UNANSWERED,
-    UNDELIVERED, events_sql, obligations_sql,
+    EVENTS_OF, IN_STATE, NOT_RECEIVED, OF_STATE, ONE_REQUEST, OPEN_OF, REQUESTS, REVOKED,
+    UNANSWERED, UNDELIVERED, events_sql, obligations_sql,
 };
 use crate::store::unapplied_sql;
 use crate::{FlagError, FlagStore};
