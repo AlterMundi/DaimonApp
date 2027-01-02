@@ -255,6 +255,17 @@ fn a_commission_of_the_new_core_opens_one_that_sleeps() {
     assert_eq!(told[0].body["report"]["state"], "blocked");
     assert_eq!(s.held(1).unwrap()[1].asked.len(), 2);
 
+    // Stopped by its person: a change of its goal is refused at once, and
+    // nobody is told that it is kept until their /resume.
+    let goal = json!({"kind": "session_request", "consultation": "c-3", "goal": "resume"});
+    ask(&mut s, "goal", &asker, &a, goal, 11);
+    assert_eq!(s.tell_stopped(&a, "kept", 11).unwrap(), 2);
+    let told = s.pending_events(Engine::New).unwrap();
+    let kept = told.iter().filter(|e| e.body["text"] == "kept");
+    let kept: Vec<_> = kept.map(|e| e.obligation.id.as_str()).collect();
+    assert_eq!(kept, ["one", "two"]);
+    s.withdraw(&asker, Some("goal"), 11).unwrap();
+
     // Answered or withdrawn before it opens: it opens nothing.
     s.withdraw(&asker, Some("one"), 12).unwrap();
     assert_eq!(s.held(1).unwrap()[1].asked.len(), 1);

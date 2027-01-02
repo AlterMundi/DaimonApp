@@ -87,6 +87,10 @@ pub struct Asked {
     pub instruction: String,
     /// When it was taken.
     pub at: u64,
+    /// It asks for a change of the executor's goal, which its core settles at
+    /// once, also while its person has it stopped.
+    #[serde(skip)]
+    pub goal: bool,
 }
 
 /// One event of an obligation (the versioned envelope both engines read).
@@ -196,7 +200,8 @@ const REVOKED: &str = "SELECT CASE WHEN r.state IN ('refused', 'closed') THEN 'r
 // A commission has the number its asker's core gave it (`consultation`), and its
 // asker is a conversation of the new engine in this store. One that was asked
 // before its asker moved has none; what comes over Matrix has no owner here.
-const ASKED: &str = "SELECT o.id, o.requester, c.name, o.executor, o.instruction, o.created_at
+const ASKED: &str = "SELECT o.id, o.requester, c.name, o.executor, o.instruction, o.created_at,
+            json_extract(o.author, '$.goal') IS NOT NULL
      FROM obligations o JOIN owners w ON w.conversation = o.requester AND w.engine = 'new'
      LEFT JOIN conversations c ON c.id = o.requester
      WHERE o.state = 'open' AND (?1 IS NULL OR o.executor = ?1) AND o.executor <> o.requester
@@ -607,12 +612,38 @@ impl FlagStore {
 
     /// Tells whoever commissioned something to this conversation, and waits
     /// for its first word, what holds it: once for each `name` and commission.
-    /// `blocked`: it does not open, or its person stopped it, and the
-    /// commission is blocked with that; it stays, and is done if that ends.
+    /// `blocked`: it does not open, and the commission is blocked with that;
+    /// it stays, and is done if that ends.
     /// Otherwise it goes on waiting. Returns how many were told now.
     pub fn tell_asked(
         &mut self,
         executor: &ConversationKey,
+        name: &str,
+        blocked: bool,
+        text: &str,
+        now: u64,
+    ) -> Result<usize, FlagError> {
+        let waiting = self.asked(Some(executor))?;
+        self.tell_waiting(waiting, name, blocked, text, now)
+    }
+
+    /// The same, blocked, of a conversation that runs and that its person
+    /// stopped. Not of a change of its goal: that one does not wait for their
+    /// `/resume`, its core says at once whether it was made.
+    pub fn tell_stopped(
+        &mut self,
+        executor: &ConversationKey,
+        text: &str,
+        now: u64,
+    ) -> Result<usize, FlagError> {
+        let mut waiting = self.asked(Some(executor))?;
+        waiting.retain(|one| !one.goal);
+        self.tell_waiting(waiting, "stopped", true, text, now)
+    }
+
+    fn tell_waiting(
+        &mut self,
+        waiting: Vec<Asked>,
         name: &str,
         blocked: bool,
         text: &str,
@@ -626,20 +657,20 @@ impl FlagStore {
         // Asked again all the time a conversation is stopped: nothing is
         // written, nor its writer held, for those that were told.
         let written = "SELECT EXISTS(SELECT 1 FROM obligation_events WHERE event_id = ?1)";
-        let mut waiting = Vec::new();
-        for one in self.asked(Some(executor))? {
+        let mut fresh = Vec::new();
+        for one in waiting {
             let event = format!("{}{OPENER}{name}", one.id);
             let told: bool = self.conn.query_row(written, [event], |r| r.get(0))?;
             if !told {
-                waiting.push(one);
+                fresh.push(one);
             }
         }
-        if waiting.is_empty() {
+        if fresh.is_empty() {
             return Ok(0);
         }
         let tx = self.tx()?;
         let mut told = 0;
-        for one in waiting {
+        for one in fresh {
             let event = format!("{}{OPENER}{name}", one.id);
             let due: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM obligations WHERE id = ?1 AND state = 'open')
@@ -1226,6 +1257,7 @@ pub(crate) fn asked_in(
                 executor: ConversationKey::new(r.get::<_, String>(3)?),
                 instruction: r.get(4)?,
                 at: crate::store::u(r.get(5)?),
+                goal: r.get(6)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
