@@ -4,10 +4,9 @@
 Releases are built only from tags on the default branch into
 RELEASES/<tag>/ (never edited after the build), with RELEASES/current and
 RELEASES/previous naming the serving and rollback releases. A deploy takes the
-component+host lock, drains (bounded wait for a quiet Gateway, then a recorded
-cut with snapshot and recovery), selects through the supported selector,
-checks serving, watches, rolls back automatically, rehearses the Claude account
-switch read-only and removes every release other than current and previous.
+component+host lock, selects through the supported selector, checks serving,
+watches, rolls back automatically, rehearses the Claude account switch read-only
+and removes every release other than current and previous.
 
 Host configuration (never in the repository): ~/.config/daimon-deploy/daimon-deploy.toml
 See docs/daimon-deploy.md. Standard library only.
@@ -24,7 +23,6 @@ import json
 import os
 import re
 import shutil
-import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -39,9 +37,6 @@ TAG_RE = re.compile(r"^gateway-(\d{4})\.(\d{2})\.(\d{2})\.(\d+)$")
 PLACEHOLDER = "@RELEASE@"
 RELEASE_TREES = ("adapters", "scripts", "dashboard", "deploy")
 EVIDENCE_SUFFIXES = (".json", ".log", ".md", ".txt", "source-head")
-# The admission pause spans the drain plus the selection; the Gateway bounds it too.
-PAUSE_SELECT_SECONDS = 300
-PAUSE_MAX_SECONDS = 1800
 
 # Exit codes (kept from the 2026-12-05 coordinator so existing readers keep working).
 EXIT_OK, EXIT_PRECONDITION = 0, 2
@@ -50,7 +45,6 @@ EXIT_SELECTION_FAILED = 70      # selector failed and restored the predecessor i
 EXIT_ROLLED_BACK = 71           # a probe failed after selection; previous is serving
 EXIT_ROLLBACK_FAILED = 72       # rollback selection failed: inspect
 EXIT_LOCKED = 73                # another deploy holds the component lock
-EXIT_LIVE_CHANGED = 74          # serving binary changed while draining
 # A rollback selection is retried: the selector restores its predecessor on failure.
 ROLLBACK_SELECT_ATTEMPTS = 3
 ROLLBACK_RETRY_SECONDS = 20.0
@@ -491,66 +485,9 @@ def referenced_paths(root, proc="/proc", unit_properties=loaded_unit_properties)
     return refs.names
 
 
-def console_adapter_links(consoles):
-    """Each Claude console's adapter link (CONSOLES/<topic>/adapter) and its target."""
-    root = Path(consoles).expanduser() if consoles else None
-    if root is None or not root.is_dir():
-        return []
-    found = []
-    for entry in sorted(root.iterdir()):
-        link = entry / "adapter"
-        if entry.name.isdigit() and link.is_symlink():
-            try:
-                found.append((link, os.readlink(link)))
-            except OSError:
-                continue
-    return found
-
-
-def release_of(releases, target):
-    """The release directory name a path lies in, or None outside RELEASES."""
-    roots = {os.path.realpath(releases), str(Path(releases))}
-    for root in roots:
-        prefix = root.rstrip("/") + "/"
-        if target.startswith(prefix):
-            return target[len(prefix):].split("/", 1)[0] or None
-    return None
-
-
-def repoint_console_adapters(consoles, releases, release):
-    """Point every console adapter link that names a release at RELEASE.
-
-    A console's settings and MCP config name its stable adapter link, and the
-    console worker repoints it at the serving release on each Gateway turn. A
-    console with no Gateway turn since an earlier rollout kept that release's
-    hooks: Eko consoles 73 and 105 still ran 2026.12.09.6's loop-guard hook
-    after 12.10.17 served, and its decider failed with seat_refused (fixed in
-    #1506). Retiring such a release would leave the hooks missing; a missing
-    PreToolUse script exits 2, which blocks every tool call. Links outside
-    RELEASES are left alone."""
-    target = Path(releases) / Path(release).name / "adapters" / "claude"
-    if not target.is_dir():
-        return []
-    moved = []
-    for link, current in console_adapter_links(consoles):
-        name = release_of(releases, current)
-        if name is None or name == Path(release).name:
-            continue
-        staged = link.parent / f".adapter.deploy.{os.getpid()}"
-        with contextlib.suppress(FileNotFoundError):
-            staged.unlink()
-        os.symlink(str(target), staged)
-        os.replace(staged, link)
-        moved.append({"console": link.parent.name, "from": name})
-    return moved
-
-
-def gc_plan(releases, keep_extra=(), consoles=None):
+def gc_plan(releases, keep_extra=()):
     keep = {p.name for p in (link_target(releases, "current"), link_target(releases, "previous")) if p}
     keep |= set(keep_extra) | referenced_paths(releases)
-    # A console adapter link still naming a release keeps it: its hooks run from there.
-    keep |= {name for _, target in console_adapter_links(consoles)
-             if (name := release_of(releases, target))}
     return [p for p in release_dirs(releases) if p.name not in keep], sorted(keep)
 
 
@@ -567,82 +504,17 @@ def retire(release, retired):
     return archive
 
 
-def gc(releases, apply, keep_extra=(), consoles=None):
-    doomed, keep = gc_plan(releases, keep_extra, consoles)
+def gc(releases, apply, keep_extra=()):
+    doomed, keep = gc_plan(releases, keep_extra)
     if apply:
         for release in doomed:
             retire(release, Path(releases) / "retired")
     return {"kept": keep, "removed" if apply else "would_remove": [p.name for p in doomed]}
 
 
-# ---------------------------------------------------------------- drain
-
-QUIET_CHECKS = {
-    "unresident_turns": """SELECT group_concat(t.id) FROM turns t
-        WHERE t.status='running' AND coalesce(t.execution_harness,'codex')!='codex'
-          AND t.resident_attempt IS NULL AND t.session_id NOT IN (SELECT value FROM json_each(?1))""",
-    "codex_turns_without_native_turn": """SELECT group_concat(t.id) FROM turns t
-        WHERE t.status='running' AND coalesce(t.execution_harness,'codex')='codex'
-          AND NOT EXISTS(SELECT 1 FROM native_collections c WHERE c.local_turn=t.id AND c.first_turn IS NOT NULL)
-          AND NOT EXISTS(SELECT 1 FROM interaction_instructions i WHERE json_extract(i.doc,'$.local_turn')=t.id
-                         AND json_extract(i.doc,'$.native_turn') IS NOT NULL)
-          AND NOT EXISTS(SELECT 1 FROM incoming_updates u JOIN native_input_receipts r ON r.update_id=u.update_id
-                         WHERE u.turn_id=t.id AND r.native_turn IS NOT NULL)""",
-    "goal_dispatch": "SELECT nullif(count(*),0) FROM gateway_goals WHERE pending_dispatch!=0",
-    "queued_telegram": """SELECT group_concat(substr(i.id,1,8)) FROM interaction_instructions i
-        JOIN interaction_sources s ON s.id=i.input_id WHERE i.phase='queued' AND s.channel LIKE 'telegram:%'""",
-}
-
-
-def paused_count(journal):
-    """Originals the Gateway deferred under the rollout fence (count only)."""
-    try:
-        with contextlib.closing(sqlite3.connect(f"file:{journal}?mode=ro", uri=True, timeout=4)) as db:
-            return db.execute("SELECT count(*) FROM bot_state WHERE key GLOB 'portable_rollout_deferred:*'").fetchone()[0]
-    except sqlite3.Error:
-        return None
-
-
-def console_sessions(root):
-    root = Path(root)
-    if not root.is_dir():
-        return []
-    return sorted(int(p.name) for p in root.iterdir()
-                  if p.is_dir() and p.name.isdigit() and (p / "turn-active").exists())
-
-
-def quiet_sample(journal, consoles):
-    held = json.dumps(console_sessions(consoles))
-    with contextlib.closing(sqlite3.connect(f"file:{journal}?mode=ro", uri=True, timeout=4)) as db:
-        return {name: db.execute(sql, (held,) if "?1" in sql else ()).fetchone()[0]
-                for name, sql in QUIET_CHECKS.items()}
-
-
-def drain(sample, minutes, settle=5.0, interval=20.0, clock=time.monotonic, sleep=time.sleep):
-    """Bounded wait for a quiet Gateway. Returns ("quiet"|"cut", last sample).
-
-    After 'minutes' with work still running the deploy goes ahead as a cut: the
-    snapshot and recovery keep every interrupted turn recoverable (Nicolás,
-    2026-12-05: deploy promptly, with a cut and recovery when needed)."""
-    deadline = clock() + 60 * minutes
-    last = {}
-    while True:
-        last = sample()
-        if not any(last.values()):
-            sleep(settle)
-            last = sample()
-            if not any(last.values()):
-                return "quiet", last
-        if clock() >= deadline:
-            return "cut", last
-        log("draining; busy:", {k: v for k, v in last.items() if v})
-        sleep(interval)
-
-
 # ---------------------------------------------------------------- probes
 
-FAILURE_LINES = ("Resident worker exited without a native outcome", "console_start_failed",
-                 "console_unit_start_failed", "panicked")
+FAILURE_LINES = ("panicked",)
 
 
 OWNER_CONTROL_ATTEMPTS = 3
@@ -717,16 +589,13 @@ def canary(binary, profile, cfg, clock=time.monotonic, sleep=time.sleep):
     """Send ONE synthetic original through the serving Gateway and wait for its visible reply.
 
     cfg is the host's [gateway.canary] table: 'target' names an owner-configured
-    Interaction target whose worker costs no model quota (for example the
-    release's deploy/daimon-deploy/canary_worker.py, which echoes the nonce).
+    Interaction target that the new core serves.
     The original enters through owner control ('input submit' with the explicit
     '#target' selector, so no integrating model turn is needed) and is verified
-    by the Gateway's own delivery status ('input delivery') plus the reply
-    item in the conversation presentation. Without a target the result is
-    'not_configured', never a success. A target the new core owns is verified
-    by its production entry's answer, shown in the same presentation: it needs
-    no turn of the old engine. PID, socket and login checks stay
-    diagnostics; this is the end-to-end proof."""
+    by the answer of the target's production entry, in the conversation that a
+    person sees. Without a target the result is 'not_configured', never a
+    success. PID, socket and login checks stay diagnostics; this is the
+    end-to-end proof."""
     receipt = {"schema": CANARY_SCHEMA, "at": now_iso()}
     target = (cfg or {}).get("target")
     if not target:
@@ -734,10 +603,9 @@ def canary(binary, profile, cfg, clock=time.monotonic, sleep=time.sleep):
     if not isinstance(target, str) or not CANARY_TARGET_RE.match(target):
         return {**receipt, "state": "failed", "reason": "invalid canary target name"}
     timeout = float(cfg.get("timeout_seconds", 120))
-    require_publication = bool(cfg.get("require_publication", False))
     nonce = "canary-" + uuid.uuid4().hex
     original = str(uuid.uuid4())
-    receipt.update(target=target, original=original, nonce=nonce, require_publication=require_publication)
+    receipt.update(target=target, original=original, nonce=nonce)
     started = clock()
 
     def control(*args):
@@ -762,7 +630,6 @@ def canary(binary, profile, cfg, clock=time.monotonic, sleep=time.sleep):
                 continue
             raise Refused(f"owner control {' '.join(args[:2])} refused: {detail}")
 
-    last = {}
     try:
         # Marks the synthetic original: recorded, never echoed to Telegram.
         client = {"surface": "deploy-canary"}
@@ -800,7 +667,6 @@ def canary(binary, profile, cfg, clock=time.monotonic, sleep=time.sleep):
                     "reason": f"the original was not routed to the canary target {target}"}
         receipt["instruction"] = instruction
         while True:
-            delivery = control("input", "delivery", instruction)
             # The newest page of the conversation presentation (the human-visible conversation surface).
             items = control("presentation", "before", NEWEST, NEWEST).get("items") or []
             replies = {item.get("kind") for item in items if nonce in (item.get("preview") or "")}
@@ -814,25 +680,15 @@ def canary(binary, profile, cfg, clock=time.monotonic, sleep=time.sleep):
                 shown = page["after"]
                 if not page["more"]:
                     break
-            if ("integrator_answer" in replies or noticed) and not require_publication:
-                # The new core owns the target: the Gateway journaled the original for its entry
-                # and shows the entry's answer here. The old engine's delivery never settles it.
-                return {**receipt, "state": "verified", "served_by": "new_core", "reply_visible": True,
-                        "seconds": round(clock() - started, 2)}
-            visible = "worker_result" in replies
-            last = {"incorporation": (delivery.get("incorporation") or {}).get("state"),
-                    "publication": (delivery.get("publication") or {}).get("state"),
-                    "next_action": delivery.get("next_action"), "reply_visible": visible}
-            if last["incorporation"] == "verified" and visible and \
-                    (last["publication"] == "published" or not require_publication):
-                return {**receipt, **last, "state": "verified", "seconds": round(clock() - started, 2)}
+            if "integrator_answer" in replies or noticed:
+                return {**receipt, "state": "verified", "reply_visible": True, "seconds": round(clock() - started, 2)}
             if clock() - started >= timeout:
                 break
             sleep(2.0)
     except (Refused, KeyError, TypeError, subprocess.SubprocessError) as error:
-        return {**receipt, **last, "state": "failed", "reason": str(error)[:300],
+        return {**receipt, "state": "failed", "reason": str(error)[:300],
                 "seconds": round(clock() - started, 2)}
-    return {**receipt, **last, "state": "failed", "seconds": round(clock() - started, 2),
+    return {**receipt, "state": "failed", "seconds": round(clock() - started, 2),
             "reason": f"no verified original with a visible reply within {timeout:g}s"}
 
 
@@ -1096,48 +952,6 @@ class Gateway:
     def preflight(self, release):
         run([release / "daimon-gateway", "--preflight", release / "gateway.toml"], timeout=30)
 
-    def rollout(self, binary, profile, *operation, sleep=time.sleep):
-        """One rollout operation, asked again while the control socket is busy.
-
-        Repeating is safe: each names its own fence, and a 'begin' or 'cancel'
-        whose answer was lost is the same operation again."""
-        for attempt in range(CANARY_CONTROL_ATTEMPTS):
-            result = run([binary, "--control", profile, "rollout", *operation], check=False, timeout=12)
-            try:
-                reply = json.loads(result.stdout or "{}")
-            except ValueError:
-                reply = {}
-            reply = reply if isinstance(reply, dict) else {}
-            said = str(reply.get("error") or result.stderr or "")
-            if not result.returncode or attempt + 1 == CANARY_CONTROL_ATTEMPTS or not CANARY_CONTROL_BUSY.search(said):
-                return result, reply
-            sleep(1.0)
-
-    # -- admission pause: new turns wait (deferred, never rejected) while the roll drains
-    def admission_pause(self, binary, profile, seconds):
-        """Arm the Gateway rollout fence for the drain and the selection.
-
-        New work is deferred by the Gateway and admitted again by the successor
-        (or by the same Gateway when the fence is cancelled or expires). A binary
-        without the timed fence refuses the request; the deploy then drains
-        without a pause, as before."""
-        fence = str(uuid.uuid4())
-        seconds = int(max(60, min(PAUSE_MAX_SECONDS, seconds)))
-        result, reply = self.rollout(binary, profile, "begin", fence, str(seconds))
-        accepted = reply.get("result") if isinstance(reply, dict) else None
-        if result.returncode or reply.get("ok") is not True or not isinstance(accepted, dict) \
-                or accepted.get("armed") is not True or accepted.get("rollout") != fence:
-            log("admission pause unavailable on the serving Gateway; draining without it")
-            return None
-        log(f"admission paused for at most {seconds}s (fence {fence[:8]})")
-        return fence
-
-    def admission_resume(self, binary, profile, fence):
-        """Cancel our own fence on the same Gateway; deferred work is admitted again."""
-        result, _ = self.rollout(binary, profile, "cancel", fence)
-        log("admission resumed" if result.returncode == 0 else
-            "admission pause already ended (restart or expiry); the Gateway admits deferred work itself")
-
     # -- select through the supported selector
     def select_rollback(self, release, sha, attempts=ROLLBACK_SELECT_ATTEMPTS, pause=ROLLBACK_RETRY_SECONDS,
                         sleep=time.sleep):
@@ -1170,14 +984,14 @@ class Gateway:
             set_link(self.releases, "current", release)
         return serving
 
-    def select(self, release, sha, fence=None):
+    def select(self, release, sha):
         receipt = Path(release) / "rolling-selection-receipt.json"
         if receipt.exists():  # the selector refuses a dir that already has a receipt
             stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
             archive = Path(release) / "receipts" if (Path(release) / "receipts").is_dir() else Path(release)
             os.replace(receipt, archive / f"{stamp}-rolling-selection-receipt.json")
         result = run([sys.executable, "-B", self.selector, "--roll", Path(release) / "daimon-gateway",
-                      Path(release) / "gateway.toml", sha, *(["--fence", fence] if fence else [])],
+                      Path(release) / "gateway.toml", sha],
                      env={"PYTHONPATH": str(release)}, timeout=600, check=False, capture=False)
         return result.returncode == 0
 
@@ -1209,7 +1023,7 @@ class Gateway:
                 "operator": read_json(self.releases / "operator.json")}
 
     # -- deploy
-    def deploy(self, tag, drain_minutes, watch_minutes, dry_run=False, previous=None):
+    def deploy(self, tag, watch_minutes, dry_run=False, previous=None):
         refuse_inside(self.unit)
         meta = self.build(tag)
         release = self.releases / tag
@@ -1225,43 +1039,21 @@ class Gateway:
         rb_sha = sha256(rb_bin)
         self.preflight(release)
         run([rb_bin, "--preflight", rb_prof], timeout=30)
-        readiness = run([sys.executable, "-B", self.selector, "--resident-readiness"],
-                        env={"PYTHONPATH": str(release)}, timeout=60, check=False)
-        log("resident readiness:", readiness.stdout.strip() or readiness.stderr.strip()[-300:])
         if dry_run:
             return {"dry_run": True, "release": str(release), "sha256": meta["sha256"],
                     "rollback": str(rollback), "rollback_sha256": rb_sha,
-                    "quiet_now": quiet_sample(self.cfg["journal_db"], self.cfg["consoles"]),
                     "canary": "configured" if (self.cfg.get("canary") or {}).get("target") else "not_configured"}
         receipts = release / "receipts"
         with component_lock(self.releases, self.name, f"deploy {tag}", self.cfg.get("legacy_locks", [])):
-            fence = self.admission_pause(live["binary"], live["profile"], 60 * drain_minutes + PAUSE_SELECT_SECONDS)
-            selected = False
-            try:
-                mode, busy = drain(lambda: quiet_sample(self.cfg["journal_db"], self.cfg["consoles"]), drain_minutes)
-                held = paused_count(self.cfg["journal_db"]) if fence else 0
-                log("drain:", mode, busy, f"; new work held by the pause: {held}")
-                now = self.live()
-                if now["exe"] != live["exe"] or now["profile"] != live["profile"]:
-                    raise Refused("serving binary changed while draining; nothing selected", EXIT_LIVE_CHANGED)
-                cut = [sys.executable, "-B", HERE / "cut_recovery.py"]
-                cut_env = {"DAIMON_DEPLOY_JOURNAL": self.cfg["journal_db"]}
-                run([*cut, "snapshot", receipts / "cut-snapshot.json"], env=cut_env, timeout=60)
-                entry = {"component": self.name, "tag": tag, "commit": meta["commit"], "sha256": meta["sha256"],
-                         "from": live["exe"], "drain": mode, "admission_pause": bool(fence), "held": held}
-                if not self.select(release, meta["sha256"], fence):
-                    history(self.releases, {**entry, "outcome": "selection_failed"})
-                    raise Refused("selector failed and restored the predecessor; see rolling-selection-receipt.json",
-                                  EXIT_SELECTION_FAILED)
-                selected = True
-            finally:
-                if fence and not selected:
-                    self.admission_resume(live["binary"], live["profile"], fence)
+            entry = {"component": self.name, "tag": tag, "commit": meta["commit"], "sha256": meta["sha256"],
+                     "from": live["exe"]}
+            if not self.select(release, meta["sha256"]):
+                history(self.releases, {**entry, "outcome": "selection_failed"})
+                raise Refused("selector failed and restored the predecessor; see rolling-selection-receipt.json",
+                              EXIT_SELECTION_FAILED)
             if proc_exe(main_pid(self.unit)) != os.path.realpath(release / "daimon-gateway"):
                 raise Refused("selector reported success but another binary serves", EXIT_SELECTION_FAILED)
-            log("serving", tag, "; recovering cut work")
-            run([*cut, "recover", receipts / "cut-snapshot.json", release / "daimon-gateway",
-                 release / "gateway.toml", receipts / "cut-recovery.json"], env=cut_env, timeout=600, check=False)
+            log("serving", tag)
             others = {u: main_pid(u) for u in self.cfg.get("protected_units", [])}
             reason, canary_state = self.verify_serving(release, receipts, others, watch_minutes)
             entry["canary"] = canary_state
@@ -1270,8 +1062,6 @@ class Gateway:
                 attempt = self.select_rollback(rollback, rb_sha)
                 if attempt:
                     entry["rollback_attempts"] = attempt
-                    run([*cut, "recover", receipts / "cut-snapshot.json", rb_bin, rb_prof,
-                         receipts / "cut-recovery-after-rollback.json"], env=cut_env, timeout=600, check=False)
                     # Recorded for the operator; the rollback itself is already decided.
                     canary_probe(rb_bin, rb_prof, self.cfg.get("canary"), receipts, "after_rollback")
                     history(self.releases, {**entry, "outcome": "rolled_back", "reason": reason})
@@ -1284,21 +1074,14 @@ class Gateway:
                               "and inspect the selector receipt", EXIT_ROLLBACK_FAILED)
             set_link(self.releases, "previous", rollback)
             set_link(self.releases, "current", release)
-            adapters = repoint_console_adapters(self.cfg.get("consoles"), self.releases, release)
-            log("console adapters repointed:", adapters)
             rehearsal = account_switch_rehearsal(release)
             write_json(receipts / "account-switch-rehearsal.json", rehearsal)
             log("account switch rehearsal:", rehearsal.get("state"), rehearsal.get("switch_targets"))
-            collected = gc(self.releases, apply=True, consoles=self.cfg.get("consoles"))
+            collected = gc(self.releases, apply=True)
             history(self.releases, {**entry, "outcome": "serving", "rollback": str(rollback),
-                                    "account_switch": rehearsal.get("state"), "gc": collected,
-                                    "console_adapters": adapters})
-            subprocess.Popen([sys.executable, "-B", HERE / "cut_recovery.py", "verify", receipts / "cut-snapshot.json",
-                              receipts / "cut-recovery.json", receipts / "cut-verify.json", "120"],
-                             env=dict(os.environ, **cut_env), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                             start_new_session=True)
+                                    "account_switch": rehearsal.get("state"), "gc": collected})
             return {"serving": tag, "commit": meta["commit"], "sha256": meta["sha256"], "previous": str(rollback),
-                    "drain": mode, "canary": canary_state, "account_switch": rehearsal.get("state"), "gc": collected}
+                    "canary": canary_state, "account_switch": rehearsal.get("state"), "gc": collected}
 
     def verify_serving(self, release, receipts, others, watch_minutes):
         """After selection: the canary, the watch, then the canary again at the end of the watch.
@@ -1337,10 +1120,8 @@ class Gateway:
             reason, canary_state = self.verify_serving(previous, previous / "receipts", others, watch_minutes)
             set_link(self.releases, "current", previous)
             set_link(self.releases, "previous", current)
-            adapters = repoint_console_adapters(self.cfg.get("consoles"), self.releases, previous)
             history(self.releases, {"component": self.name, "outcome": "manual_rollback", "to": str(previous),
-                                    "watch": reason or "ok", "canary": canary_state,
-                                    "console_adapters": adapters})
+                                    "watch": reason or "ok", "canary": canary_state})
             return {"serving": str(previous), "watch": reason or "ok", "canary": canary_state}
 
 
@@ -1584,7 +1365,7 @@ def trigger_fleet(cfg, out):
 OPTIONS = {
     ("status", "status"): (),
     ("gateway", "status"): (), ("gateway", "tag"): ("push",), ("gateway", "adopt"): ("rebase_from", "apply"),
-    ("gateway", "build"): ("tag",), ("gateway", "deploy"): ("tag", "drain_minutes", "watch_minutes", "dry_run", "launch"),
+    ("gateway", "build"): ("tag",), ("gateway", "deploy"): ("tag", "watch_minutes", "dry_run", "launch"),
     ("gateway", "rollback"): ("watch_minutes", "force", "launch"), ("gateway", "gc"): ("apply",),
     ("gateway", "tidy"): ("apply",), ("gateway", "rehearse"): (), ("gateway", "canary"): (),
     ("teledaimon", "status"): (), ("teledaimon", "deploy"): ("tag", "watch_minutes", "dry_run", "launch"),
@@ -1619,7 +1400,6 @@ def main(argv=None):
     parser.add_argument("--push", action="store_true", help="tag: push the new tag to origin")
     parser.add_argument("--apply", action="store_true", help="adopt/gc/tidy: change files (default: plan only)")
     parser.add_argument("--rebase-from", action="append", default=[], metavar="DIR")
-    parser.add_argument("--drain-minutes", type=float)
     parser.add_argument("--watch-minutes", type=float)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--launch", action="store_true", help="deploy/rollback as a transient user unit")
@@ -1642,14 +1422,13 @@ def main(argv=None):
         elif args.launch and args.action in ("deploy", "rollback"):
             out = launch(argv, f"daimon-deploy-{args.component}-{args.action}-{int(time.time())}")
         elif args.component == "gateway":
-            drain_m = args.drain_minutes if args.drain_minutes is not None else cfg["gateway"].get("drain_minutes", 10)
             watch_m = args.watch_minutes if args.watch_minutes is not None else cfg["gateway"].get("watch_minutes", 10)
             out = {"status": gateway.status, "tag": lambda: gateway.tag(args.push),
                    "adopt": lambda: gateway.adopt(args.rebase_from, args.apply),
                    "build": lambda: locked_build(gateway, args.tag),
-                   "deploy": lambda: trigger_fleet(cfg, gateway.deploy(args.tag, drain_m, watch_m, args.dry_run)),
+                   "deploy": lambda: trigger_fleet(cfg, gateway.deploy(args.tag, watch_m, args.dry_run)),
                    "rollback": lambda: gateway.rollback(watch_m, args.force),
-                   "gc": lambda: gc(gateway.releases, args.apply, consoles=gateway.cfg.get("consoles")),
+                   "gc": lambda: gc(gateway.releases, args.apply),
                    "tidy": lambda: tidy(gateway.unit, args.apply),
                    "rehearse": lambda: account_switch_rehearsal(link_target(gateway.releases, "current")
                                                                 or Path(gateway.live()["binary"]).parent),

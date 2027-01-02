@@ -7,7 +7,7 @@ command line or in the core's configuration) and forwards only the writes the
 entry makes (messages, drafts and "typing"), only to the one test
 conversation, the creation of a topic in its chat (#1778) and a new name for
 the conversation's own topic, or a new icon (`editForumTopic`, #1825; the icons there are, `getForumTopicIconStickers`). A reaction (#1776) goes only on a message of --human in this
-conversation that the engine flag's journal holds for the new engine, and only
+conversation that the engine flag's journal holds for the new core, and only
 with one of the stage emojis (or none, to take it away). A text is edited, or
 deleted, only in a message this relay sent to this conversation (#1931): it
 knows them from the answers of Telegram, and after a restart from --log. A file goes as multipart/form-data, with the same filter.
@@ -15,7 +15,7 @@ knows them from the answers of Telegram, and after a restart from --log. A file 
 download in one; only the bytes come back), only to who sends the secret of
 --secret-file (a file of 0600 that the entry reads too), and only of one that a
 message in this conversation (of anyone) brings while it waits in the engine
-flag's journal for the new engine. Without these three no file is given, and what
+flag's journal for the new core. Without these three no file is given, and what
 is refused is not looked up. Files are downloaded from --download-api (default:
 --api, the cloud Bot API, which gives no file over 20 MB): a local Bot API server
 (`telegram-bot-api --local`, the host's http://127.0.0.1:8081) answers getFile
@@ -28,7 +28,7 @@ in memory:
                     [--download-api http://127.0.0.1:8081] [--max-download BYTES]
 
 The entry's Bot API base is then http://127.0.0.1:PORT/bot (no token).
-getUpdates is refused: the old engine's TeleDaimon stays the only poller.
+getUpdates is refused: the Gateway's TeleDaimon stays the only poller.
 """
 import argparse
 import contextlib
@@ -185,7 +185,7 @@ def waits(journal, conversation, human, file_id):
 def reacts(journal, conversation, chat, thread, human, payload):
     """Whether a reaction may go on this message: one stage emoji or none, on
     a message of this person in this chat and thread that the journal holds
-    for the new engine, settled or not."""
+    for the new core, settled or not."""
     message_id, reaction = payload.get('message_id'), payload.get('reaction')
     if not journal or human is None or payload.get('chat_id') != chat:
         return False

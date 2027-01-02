@@ -5,28 +5,40 @@
 #
 # trace: what a line of it looks like; in: where; lines: how many there are.
 # needed_by: who cannot do without it. ends: the release in which it goes. What
-# has no end is not listed: it gets a name of its own.
+# has no end is not listed: it gets a name of its own. out_of: the entry that it
+# came out of, whose lines it has.
 #
 # "the release of the tables" is the one after the cut: it drops the tables that
 # nobody reads and takes the settings below out of the installed files. Until it
 # is installed, the release before the cut starts with the same stores and files.
 
-names = 'old[ _-]engine|engine::old|engine viejo|motor viejo'
+names = 'old[ _-]engine|engine viejo|motor viejo'
 code = ["src", "crates", "adapters", "modules", "scripts", "deploy", "dashboard", "tests", ".github"]
 
 [[left]]
-name = "the old engine"
-trace = 'old[ _-]engine|engine::old|engine viejo|motor viejo'
-in = ["src", "crates", "adapters", "modules", "scripts", "deploy", "dashboard", "tests", ".github"]
-lines = 1440
-needed_by = "nobody: every being is on the new core since 2027-01-01"
-ends = "the cut (feat/the-old-engine-goes), which takes this entry out"
+name = "this list and its check"
+trace = 'old[ _-]engine|engine viejo|motor viejo'
+in = ["scripts/core_boundaries.py", "scripts/core_boundaries_test.py"]
+lines = 14
+out_of = "the old engine"
+needed_by = "whoever takes the rest out"
+ends = "with the last other entry"
 
 [[left]]
-name = "the settings of an installed file that nobody reads (RETIRED)"
-trace = '^    "[a-z_.]+",$'
-in = ["src/config.rs"]
-lines = 4
+name = "the gate that carried each change of the old engine to the new core"
+trace = 'old[ _-]engine|core_forward_port'
+in = [".github/workflows/core-forward-port.yml", "scripts/core_forward_port.py", "scripts/test_core_forward_port.py"]
+lines = 28
+out_of = "the old engine"
+needed_by = "nobody: the ruleset of the repository requires its job `ledger` by name"
+ends = "once the ruleset no longer names that job, which the owner of the repository changes"
+
+[[left]]
+name = "the settings that an installed file still has and nobody reads (RETIRED)"
+trace = '^    "[a-z_.]+",$|old_engine_off = true'
+in = ["src/config.rs", "tests/core_routes/gateway_rollback.py"]
+lines = 50
+out_of = "the old engine"
 needed_by = "the installed gateway.toml of the seven beings: the release before reads the same file and needs them"
 ends = "the release of the tables, which takes them out of the installed files"
 
@@ -42,7 +54,7 @@ ends = "the release of the tables, which moves them to [alerts] in the installed
 name = "sessions.codex_thread_id"
 trace = 'codex_thread_id'
 in = ["src", "crates", "scripts", "dashboard"]
-lines = 483
+lines = 164
 needed_by = "the history of the conversations that stay as text, and the release before"
 ends = "the release of the tables, which writes each of those conversations once in plain text first"
 
@@ -50,7 +62,7 @@ ends = "the release of the tables, which writes each of those conversations once
 name = "the tables of functions that are gone"
 trace = 'retired_(tables|binding|input_target)'
 in = ["src"]
-lines = 14
+lines = 3
 needed_by = "the release before, which opens the same store"
 ends = "the release of the tables"
 
@@ -58,7 +70,7 @@ ends = "the release of the tables"
 name = "the runner of Codex in the Gateway"
 trace = 'CodexRunner'
 in = ["src"]
-lines = 41
+lines = 9
 needed_by = "native voice (`voice-codex`)"
 ends = "the release after Nicolás answers about `voice-codex`"
 
@@ -66,7 +78,7 @@ ends = "the release after Nicolás answers about `voice-codex`"
 name = "the key `handover` of an entry.json"
 trace = "\\.handover\\b|['\"]handover['\"]"
 in = ["crates/daimon-entry/src", "scripts/topic"]
-lines = 14
+lines = 5
 needed_by = "the installed entry.json of every Topic that moved: its conversation begins with the history that it names, also when it opens for the first time"
 ends = "the release of the tables, which takes it out of each entry.json once its Topic had a turn"
 
@@ -74,6 +86,87 @@ ends = "the release of the tables, which takes it out of each entry.json once it
 name = "the goals that a move took off and their person was not told of"
 trace = 'taken-off'
 in = ["crates/daimon-entry/src", "scripts/topic"]
-lines = 6
+lines = 2
 needed_by = "the Topics that a sweep moved asleep and nobody opened since: the first turn tells their person"
 ends = "the release of the tables: before it, who still sleeps is told in their Topic"
+
+[[left]]
+name = "the record of each move (move.json) and the settings of the harvest under `moves`"
+trace = "move\\.json|moves\\.(sueno|writes|transcripts|not_harvested|repairs)|['\\\"]moves['\\\"]"
+in = ["scripts/topic"]
+lines = 16
+out_of = "the old engine"
+needed_by = "the memory: a Topic that moved asleep is not asked about before its first turn here; and the installed configuration of open_topic.py, where the settings have that name"
+ends = "the release of the tables, which gives those settings a name of their own and keeps the moment of each one that still sleeps"
+
+[[left]]
+name = "the name `old` of the Gateway in the stores"
+trace = 'rename = "old"|\["old", "new"\]|"producer_engine": "old"|"conversation_owner"'
+in = ["crates/daimon-engine-flag/src", "src/app/heartbeat"]
+lines = 2
+out_of = "the old engine"
+needed_by = "the rows of every engine flag store, and the release before, which reads them"
+ends = "the release of the tables, which writes those rows again"
+
+[[left]]
+name = "the table of moves in the engine flag store"
+trace = '\bhandovers\b'
+in = ["crates/daimon-engine-flag/src", "src"]
+lines = 1
+out_of = "the old engine"
+needed_by = "the release before, which reads it at every start"
+ends = "the release of the tables"
+
+[[left]]
+name = "the mark of what a move closed in the store of the Gateway"
+trace = '\$\.moved\b|\bmoved: (None|Option<serde_json::Value>)'
+in = ["src"]
+lines = 3
+out_of = "the old engine"
+needed_by = "the rows that the moves closed: without it they read as open"
+ends = "the release of the tables, which drops those rows"
+
+[[left]]
+name = "the tables of the account pool that only the console had"
+trace = 'console_handoffs|session_scopes|breaker_loops|move_blocks'
+in = ["adapters/claude", "tests/core_routes"]
+lines = 8
+out_of = "the old engine"
+needed_by = "the release before, whose pool code opens the same store"
+ends = "the release of the tables"
+
+[[left]]
+name = "the path of the account pool in the profile of a worker"
+trace = 'claude-owner-profile'
+in = ["deploy"]
+lines = 9
+out_of = "the old engine"
+needed_by = "daimon-deploy's account switch rehearsal, which finds the pool there"
+ends = "a setting of its own in the configuration of daimon-deploy, with the release of the tables"
+
+[[left]]
+name = "the look at the DMK bindings before a way back"
+trace = 'bindings_in_the_way|WORKER_COMMANDS|serving_profiles'
+in = ["deploy/daimon-deploy/daimon_deploy.py"]
+lines = 7
+out_of = "the old engine"
+needed_by = "a way back to the release before, whose workers read those bindings"
+ends = "the release after the cut: none before it can be gone back to then"
+
+[[left]]
+name = "the pass that gives the cores the history of the old store"
+trace = 'old[ _-]engine'
+in = ["scripts/topic/seed_being_index.py", "scripts/topic/seed_being_index_test.py", "tests/core_journeys/j_seed_index.py"]
+lines = 14
+out_of = "the old engine"
+needed_by = "a being whose history was not given to its cores yet: it reads the tables of the store of the Gateway"
+ends = "the release of the tables, which is installed on a being once its pass has nothing left"
+
+[[left]]
+name = "who gave a conversation its name, and the titles"
+trace = 'session_title_owner'
+in = ["src", "crates"]
+lines = 6
+out_of = "the old engine"
+needed_by = "the main conversation shows the being's name unless a person named it, and `bot_state` is the only record that a person did (/rename)"
+ends = "the release of the tables, once the store of the new core has both the titles and that fact, read from there, and a scenario shows that a name given by a person stays"

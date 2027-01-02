@@ -27,9 +27,7 @@ In the export, in order:
 `export SOURCE OUT` writes OUT with mode 0600 (refusing a symlink) and prints
 the counts. `verify SOURCE OUT` checks, from both files, that the turn inputs
 and answers are as many in the export as in the source and that the first and
-last of each match the source word for word; exit 0 when they do. `last SOURCE`
-prints, as JSON, the last complete answers of a Claude Code transcript or of a Codex
-rollout, bounded: only messages that the source says ended a turn.
+last of each match the source word for word; exit 0 when they do.
 """
 import json
 import os
@@ -37,7 +35,6 @@ import pathlib
 import sys
 
 KEPT = {'USER_INPUT': 'Turn input', 'PLANNER_RESPONSE': 'Answer'}
-QUOTED, QUOTED_BYTES = 6, 12 * 1024  # of the last answers: how many, and together
 FENCE = '`````'
 
 
@@ -186,64 +183,12 @@ def verify(source, out):
     return report
 
 
-def is_answer(r):
-    """Whether a Claude Code row says of itself all that makes it a complete answer: of the conversation itself, by a model that it names, the end of
-    a turn, and with no mark of an error. The same yes or no as CompleteReplies (adapters/claude/console-worker.py), except that a row that names no
-    model is a no: move_topic_test.py runs the cases of that one through this one."""
-    message = r.get('message') or {}
-    model = message.get('model')
-    return (r.get('type') == 'assistant' and not any(r.get(k) for k in ('isSidechain', 'isMeta', 'isCompactSummary'))
-            and isinstance(model, str) and model.strip() not in ('', '<synthetic>')  # Claude Code signs what it writes itself with that
-            and message.get('stop_reason') == 'end_turn' and not r.get('error') and not r.get('isApiErrorMessage'))
-
-
-def finals(rows):
-    """[(when, text)] of the complete answers, in order: only what the source affirms. The rows of one message are one, joined as the harness joins its parts."""
-    if any('payload' in r for r in rows[:5]):
-        return [(r.get('timestamp'), ''.join(c.get('text') or '' for c in p.get('content') or [] if isinstance(c, dict)))
-                for r in rows if r.get('type') == 'response_item' and (p := r.get('payload') or {}).get('type') == 'message'
-                and p.get('role') == 'assistant' and p.get('phase') == 'final_answer']
-    said, seen = {}, set()
-    for i, r in enumerate(rows):
-        if not is_answer(r) or r.get('uuid', i) in seen:
-            continue
-        seen.add(r.get('uuid', i))
-        parts = r['message'].get('content') or []
-        text = parts if isinstance(parts, str) else ''.join(p.get('text') or '' for p in parts if isinstance(p, dict) and p.get('type') == 'text')
-        _, before = said.get(key := r['message'].get('id') or i, (None, ''))
-        said[key] = (r.get('timestamp'), before + text)
-    return list(said.values())
-
-
-def last(source):
-    """The last complete answers, the newest last: QUOTED at most and QUOTED_BYTES together, the newest always, with its middle left out if it is longer."""
-    said, room = [], QUOTED_BYTES
-    for at, text in reversed(finals(read(source))):
-        # A character that no text file of an entry may have, and half of a pair, are told as unknown ones.
-        whole = text.strip().replace('\0', '\ufffd').encode('utf-8', 'replace')
-        if not whole:
-            continue
-        if len(whole) > room:
-            if said:
-                break
-            whole = b'\n[... the middle is only in the file ...]\n'.join(part.decode(errors='ignore').encode() for part in (whole[:room // 2], whole[-(room // 2):]))
-        room -= len(whole)
-        said.insert(0, {'at': at, 'text': whole.decode()})
-        if len(said) == QUOTED or room <= 0:
-            break
-    return said
-
-
 def main(argv):
-    if len(argv) != 3 and argv[:1] != ['last'] or len(argv) < 2 or argv[0] not in ('export', 'verify', 'last'):
+    if len(argv) != 3 or argv[0] not in ('export', 'verify'):
         print(__doc__.split('\n\n')[0], file=sys.stderr)
-        print('usage: core_native_transcript.py export|verify SOURCE.jsonl OUT.md | last SOURCE.jsonl', file=sys.stderr)
+        print('usage: core_native_transcript.py export|verify SOURCE.jsonl OUT.md', file=sys.stderr)
         return 2
-    command, source, *out = argv
-    if command == 'last':
-        print(json.dumps(last(source)))
-        return 0
-    [out] = out
+    command, source, out = argv
     if command == 'export':
         print(json.dumps(export(source, out)))
         return 0

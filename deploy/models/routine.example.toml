@@ -52,5 +52,4 @@ journal = "~/.local/state/compaii-telegram/telegram.sqlite3"
 codex_profiles = ["~/.codex/sabio-astra.config.toml", "~/.codex/sol-http.config.toml"]
 templates = [
   {path = "~/.config/daimon-deploy/gateway/gateway.toml.in", table = "codex", key = "default_model"},
-  {path = "~/.config/daimon-deploy/gateway/gateway.toml.in", table = "interaction", key = "observer_model"},
 ]

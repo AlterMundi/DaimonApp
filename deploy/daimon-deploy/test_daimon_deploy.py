@@ -75,44 +75,6 @@ class OutsideCopies(unittest.TestCase):
             self.assertTrue(dd.outside_release_copies(text, release, release)[0]["equal"])
 
 
-class Drain(unittest.TestCase):
-    def fake_clock(self):
-        now = [0.0]
-        return (lambda: now[0]), (lambda seconds: now.__setitem__(0, now[0] + seconds))
-
-    def test_quiet_needs_two_quiet_samples(self):
-        clock, sleep = self.fake_clock()
-        samples = iter([{"turns": None}, {"turns": "7"}, {"turns": None}, {"turns": None}])
-        mode, _ = dd.drain(lambda: next(samples), 10, clock=clock, sleep=sleep)
-        self.assertEqual(mode, "quiet")
-
-    def test_busy_past_the_bound_becomes_a_cut(self):
-        clock, sleep = self.fake_clock()
-        mode, last = dd.drain(lambda: {"turns": "12"}, 1, clock=clock, sleep=sleep)
-        self.assertEqual((mode, last), ("cut", {"turns": "12"}))
-        self.assertGreaterEqual(clock(), 60)
-
-    def test_quiet_sample_reads_a_journal(self):
-        with tempfile.TemporaryDirectory() as root:
-            journal = Path(root) / "j.sqlite3"
-            with sqlite3.connect(journal) as db:
-                db.executescript("""
-                  CREATE TABLE turns(id INTEGER, status TEXT, execution_harness TEXT, resident_attempt TEXT, session_id INTEGER);
-                  CREATE TABLE native_collections(local_turn INTEGER, first_turn TEXT);
-                  CREATE TABLE interaction_instructions(id TEXT, doc TEXT, phase TEXT, input_id TEXT);
-                  CREATE TABLE incoming_updates(update_id INTEGER, turn_id INTEGER);
-                  CREATE TABLE native_input_receipts(update_id INTEGER, native_turn TEXT);
-                  CREATE TABLE gateway_goals(pending_dispatch INTEGER);
-                  CREATE TABLE interaction_sources(id TEXT, channel TEXT);
-                  INSERT INTO turns VALUES(5,'running','claude',NULL,63);
-                """)
-            consoles = Path(root) / "consoles"
-            self.assertEqual(dd.quiet_sample(journal, consoles)["unresident_turns"], "5")
-            (consoles / "63").mkdir(parents=True)
-            (consoles / "63" / "turn-active").write_text("")
-            self.assertFalse(any(dd.quiet_sample(journal, consoles).values()))
-
-
 class Releases(unittest.TestCase):
     def test_gc_keeps_current_and_previous_and_archives_evidence(self):
         with tempfile.TemporaryDirectory() as root:
@@ -138,37 +100,6 @@ class Releases(unittest.TestCase):
                 names = tar.getnames()
             self.assertIn("gateway-2026.12.06.1/receipts/cut-recovery.json", names)
             self.assertNotIn("gateway-2026.12.06.1/daimon-gateway", names)
-
-    def test_console_adapters_follow_the_serving_release_and_keep_theirs_until_then(self):
-        # Eko 2026-12-13: consoles 73 and 105 had no Gateway turn since
-        # 12.09.6 and kept its hooks while 12.10.17 served.
-        with tempfile.TemporaryDirectory() as tmp:
-            root, consoles = Path(tmp) / "releases", Path(tmp) / "consoles"
-            for n in range(1, 5):
-                (root / f"gateway-2026.12.06.{n}" / "adapters" / "claude").mkdir(parents=True)
-                (root / f"gateway-2026.12.06.{n}" / "daimon-gateway").write_bytes(b"\0")
-            (Path(tmp) / "elsewhere").mkdir()
-            links = {"73": root / "gateway-2026.12.06.1/adapters/claude",
-                     "105": root / "gateway-2026.12.06.3/adapters/claude",
-                     "14": root / "gateway-2026.12.06.4/adapters/claude",
-                     "9": Path(tmp) / "elsewhere"}
-            for topic, target in links.items():
-                (consoles / topic).mkdir(parents=True)
-                os.symlink(target, consoles / topic / "adapter")
-            dd.set_link(root, "current", root / "gateway-2026.12.06.4")
-            dd.set_link(root, "previous", root / "gateway-2026.12.06.2")
-            # Until repointed, a release a console still runs is kept.
-            self.assertEqual(dd.gc(root, apply=False, consoles=consoles)["would_remove"], [])
-            moved = dd.repoint_console_adapters(consoles, root, root / "gateway-2026.12.06.4")
-            self.assertEqual(sorted(m["console"] for m in moved), ["105", "73"])
-            for topic in ("73", "105", "14"):
-                self.assertEqual(os.readlink(consoles / topic / "adapter"),
-                                 str(root / "gateway-2026.12.06.4/adapters/claude"))
-            self.assertEqual(os.readlink(consoles / "9" / "adapter"), str(Path(tmp) / "elsewhere"))
-            self.assertEqual(dd.gc(root, apply=False, consoles=consoles)["would_remove"],
-                             ["gateway-2026.12.06.1", "gateway-2026.12.06.3"])
-            # A release without the adapter tree moves nothing.
-            self.assertEqual(dd.repoint_console_adapters(consoles, root, root / "missing"), [])
 
     def test_set_link_is_atomic_replace(self):
         with tempfile.TemporaryDirectory() as root:
@@ -378,16 +309,16 @@ class Drift(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             release = Path(root)
             (release / "adapters" / "claude").mkdir(parents=True)
-            worker = release / "adapters" / "claude" / "console-worker.py"
+            worker = release / "adapters" / "claude" / "account-pool.py"
             worker.write_text("print(1)\n")
-            tracked = {"adapters/claude/console-worker.py": dd.git_blob_sha(worker),
+            tracked = {"adapters/claude/account-pool.py": dd.git_blob_sha(worker),
                        "adapters/claude/gone.py": "0" * 40}
             self.assertEqual(dd.tree_drift(release, tracked)["changed"], [])
             worker.write_text("print(2)\n")
-            (release / "adapters" / "claude" / "console-worker.py.rollback-x").write_text("print(1)\n")
+            (release / "adapters" / "claude" / "account-pool.py.rollback-x").write_text("print(1)\n")
             drift = dd.tree_drift(release, tracked)
-            self.assertEqual(drift["changed"], ["adapters/claude/console-worker.py"])
-            self.assertEqual(drift["added"], ["adapters/claude/console-worker.py.rollback-x"])
+            self.assertEqual(drift["changed"], ["adapters/claude/account-pool.py"])
+            self.assertEqual(drift["added"], ["adapters/claude/account-pool.py.rollback-x"])
             self.assertEqual(drift["missing"], ["adapters/claude/gone.py"])
 
     def test_blob_sha_matches_git(self):
@@ -411,6 +342,11 @@ class Selector(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.sel = _load_selector()
+
+    def test_the_selector_ships_beside_the_tool(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(dd.Gateway({"releases": tmp, "repo": tmp}).selector, dd.HERE / "select.py")
+            self.assertTrue((dd.HERE / "select.py").is_file())
 
     def test_selection_names_only_binary_and_profile(self):
         text = self.sel.selection(Path("/r/g-1/daimon-gateway"), Path("/r/g-1/gateway.toml"))
@@ -436,144 +372,12 @@ class Selector(unittest.TestCase):
                 self.sel.replace(path, b"old", b"other")
             self.assertEqual(path.read_bytes(), b"new")
 
-    def test_profiles_must_share_journal_socket_and_resident_roots(self):
-        base = ('db_path = "/s/j.sqlite3"\n[codex]\nshared_app_server = true\n'
-                '[session_control]\nsocket_path = "/s/control.sock"\nhuman_id = 1\n'
-                '[interaction.qwen_foreground]\nworker_command = ["/n", "@W@"]\n'
-                '[interaction.qwen_foreground.resident_worker]\nstate_root = "/s/resident"\n')
-        import tomllib
-        with tempfile.TemporaryDirectory() as tmp:
-            a, b, c = (Path(tmp) / n for n in ("a.toml", "b.toml", "c.toml"))
-            a.write_text(base.replace("@W@", "/r/1/w.mjs"))
-            b.write_text(base.replace("@W@", "/r/2/w.mjs"))
-            c.write_text(base.replace("/s/resident", "/elsewhere"))
-            reference = tomllib.loads(a.read_text())
-            self.assertEqual(self.sel.receiving_roots(a, reference), self.sel.receiving_roots(b, reference))
-            self.assertNotEqual(self.sel.receiving_roots(a, reference), self.sel.receiving_roots(c, reference))
-            d = Path(tmp) / "d.toml"
-            d.write_text(base.replace("/s/j.sqlite3", "/other.sqlite3"))
-            with self.assertRaises(RuntimeError):
-                self.sel.receiving_roots(d, reference)
-
-    def test_arguments(self):
-        fence = "12345678-1234-1234-1234-123456789abc"
-        parsed = self.sel.parse(["--roll", "/b", "/p", "f" * 64, "--fence", fence, "--recover-resident", "7"])
-        self.assertEqual((parsed["fence"], parsed["recover"]), (fence, 7))
-        self.assertEqual(self.sel.parse(["--resident-readiness"]), {"action": "readiness"})
-        for bad in (["--roll", "/b"], ["--roll", "/b", "/p", "s", "--fence", "nope"], ["--apply"]):
-            with self.assertRaises((SystemExit, ValueError)):
-                self.sel.parse(bad)
-
-
 def _load_selector():
     import importlib.util
     spec = importlib.util.spec_from_file_location("daimon_deploy_select", Path(__file__).resolve().parent / "select.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
-
-
-class AdmissionPause(unittest.TestCase):
-    """The deploy pauses admission through the Gateway's timed rollout fence."""
-
-    def gateway(self, tmp, script):
-        binary = Path(tmp) / "daimon-gateway"
-        binary.write_text("#!/bin/sh\n" + script)
-        binary.chmod(0o700)
-        return dd.Gateway({"releases": tmp, "repo": tmp}), binary
-
-    def test_a_binary_without_the_timed_fence_drains_without_a_pause(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            gateway, binary = self.gateway(tmp, 'echo "Error: invalid UUID" >&2; exit 1\n')
-            self.assertIsNone(gateway.admission_pause(binary, Path(tmp) / "gateway.toml", 900))
-
-    def test_an_armed_fence_is_returned_with_a_bounded_window(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            calls = Path(tmp) / "calls"
-            gateway, binary = self.gateway(tmp, (
-                f'echo "$@" >> {calls}\n'
-                'printf \'{"ok":true,"result":{"rollout":"%s","armed":true,"ready":true}}\' "$5"\n'))
-            fence = gateway.admission_pause(binary, Path(tmp) / "gateway.toml", 99999)
-            self.assertIsNotNone(fence)
-            args = calls.read_text().split()
-            self.assertEqual(args[2:6], ["rollout", "begin", fence, str(dd.PAUSE_MAX_SECONDS)])
-            gateway.admission_resume(binary, Path(tmp) / "gateway.toml", fence)
-            self.assertIn(f"rollout cancel {fence}", calls.read_text())
-
-    # What each release says of a request over the socket's capacity (#1928).
-    BUSY = ('echo "Error: Broken pipe (os error 32)" >&2; exit 1',
-            'echo "Error: Connection reset by peer (os error 104)" >&2; exit 1',
-            'echo "Error: unexpected end of file" >&2; exit 1',
-            'echo "Error: Gateway control busy: nothing was done, ask again (Connection reset)" >&2; exit 1')
-
-    def busy_then(self, tmp, busy, times, answer):
-        """A Gateway that is busy for the first `times` calls."""
-        calls = Path(tmp) / "calls"
-        calls.unlink(missing_ok=True)
-        gateway, binary = self.gateway(tmp, (
-            f'echo "$4 $5" >> {calls}\nif [ $(wc -l < {calls}) -le {times} ]; then {busy}; fi\n{answer}\n'))
-        return gateway, binary, calls
-
-    ARMED = 'printf \'{"ok":true,"result":{"rollout":"%s","armed":true,"ready":true}}\' "$5"'
-
-    def test_a_busy_control_socket_is_asked_again(self):
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(dd.Gateway.rollout, "__kwdefaults__",
-                                                                     {"sleep": lambda _: None}):
-            for busy in self.BUSY:
-                gateway, binary, calls = self.busy_then(tmp, busy, 2, self.ARMED)
-                fence = gateway.admission_pause(binary, Path(tmp) / "gateway.toml", 600)
-                self.assertEqual(calls.read_text().split("\n")[:-1], [f"begin {fence}"] * 3, busy)
-                # Always busy: it gives up, bounded, and drains without a pause.
-                gateway, binary, calls = self.busy_then(tmp, busy, 99, "exit 1")
-                self.assertIsNone(gateway.admission_pause(binary, Path(tmp) / "gateway.toml", 600))
-                self.assertEqual(len(calls.read_text().splitlines()), dd.CANARY_CONTROL_ATTEMPTS)
-            # A verdict is not asked again.
-            gateway, binary, calls = self.busy_then(tmp, 'echo "Error: Another rollout is draining" >&2; exit 1', 9, "")
-            self.assertIsNone(gateway.admission_pause(binary, Path(tmp) / "gateway.toml", 600))
-            self.assertEqual(len(calls.read_text().splitlines()), 1)
-
-    def test_the_selector_asks_again_too(self):
-        sel, fence, quiet = _load_selector(), "12345678-1234-1234-1234-123456789abc", {"sleep": lambda _: None}
-        with tempfile.TemporaryDirectory() as tmp:
-            for busy in self.BUSY:
-                for verb in ("begin", "status", "cancel"):
-                    _, binary, calls = self.busy_then(tmp, busy, 2, self.ARMED)
-                    self.assertTrue(sel.rollout_control(binary, "p", verb, fence, **quiet)["armed"])
-                    self.assertEqual(calls.read_text().splitlines(), [f"{verb} {fence}"] * 3, busy)
-                _, binary, calls = self.busy_then(tmp, busy, 99, "")
-                with self.assertRaises(RuntimeError):
-                    sel.rollout_control(binary, "p", "status", fence, **quiet)
-                self.assertEqual(len(calls.read_text().splitlines()), sel.CONTROL_ATTEMPTS)
-            # The lost answer of a cancel that was done.
-            gone = 'echo \'{"ok":false,"error":"Rollout fence has changed or expired"}\'; exit 1'
-            _, binary, _ = self.busy_then(tmp, self.BUSY[0], 1, gone)
-            self.assertFalse(sel.rollout_control(binary, "p", "cancel", fence, **quiet)["armed"])
-            _, binary, calls = self.busy_then(tmp, self.BUSY[0], 0, gone)
-            with self.assertRaisesRegex(RuntimeError, "changed or expired"):
-                sel.rollout_control(binary, "p", "cancel", fence, **quiet)
-            self.assertEqual(len(calls.read_text().splitlines()), 1)
-
-    def test_a_reply_for_another_operation_is_not_a_pause(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            gateway, binary = self.gateway(tmp, 'echo \'{"ok":true,"result":{"rollout":"other","armed":true}}\'\n')
-            self.assertIsNone(gateway.admission_pause(binary, Path(tmp) / "gateway.toml", 600))
-
-    def test_the_selector_ships_beside_the_tool(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            self.assertEqual(dd.Gateway({"releases": tmp, "repo": tmp}).selector, dd.HERE / "select.py")
-            self.assertTrue((dd.HERE / "select.py").is_file())
-
-    def test_paused_count_reads_deferred_markers(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            journal = Path(tmp) / "j.sqlite3"
-            db = sqlite3.connect(journal)
-            with db:
-                db.execute("CREATE TABLE bot_state(key TEXT PRIMARY KEY, value TEXT)")
-                db.executemany("INSERT INTO bot_state VALUES (?,?)", [
-                    ("portable_rollout", "{}"), ("portable_rollout_deferred:a", "f"),
-                    ("portable_rollout_deferred:b", "f")])
-            db.close()
-            self.assertEqual(dd.paused_count(journal), 2)
 
 
 FAKE_CONTROL = r'''#!@PYTHON@
@@ -588,14 +392,12 @@ args = sys.argv[3:]
 result = None
 if args[:2] in (["presentation", "list"], ["presentation", "before"]):
     items = []
-    if data.get("nonce") and mode in ("visible", "published", "slow", "old", "busy", "settling") and args[1] == "before":
-        data["polls"] = data.get("polls", 0) + 1
-        if mode != "slow" or data["polls"] > 3:
-            items.append({"kind": "worker_result", "preview": "Canary reply " + data["nonce"]})
-    if data.get("nonce") and mode in ("new_core", "new_core_silent"):
+    if data.get("nonce"):
         # The person's own original is an item too: never a reply.
         items.append({"kind": "conversation", "preview": "#Canary " + data["nonce"]})
-        if mode == "new_core":
+    if data.get("nonce") and mode in ("visible", "slow", "old", "busy", "settling") and args[1] == "before":
+        data["polls"] = data.get("polls", 0) + 1
+        if mode != "slow" or data["polls"] > 3:
             items.append({"kind": "integrator_answer", "preview": "Canary reply " + data["nonce"]})
     result = {"binding": "b" * 64, "items": items}
 elif args[:2] == ["input", "submit"]:
@@ -636,9 +438,6 @@ elif args[:2] == ["input", "stream"]:
                  {"kind": "reply", "text": "Your message is saved.", "doc": {"notice": True}}] if args[2] == "7" else \
             [{"kind": "reply", "text": "Canary reply " + data["nonce"], "doc": {"notice": True}}]
     result = {"items": items, "after": 7 if args[2] == "newest" else 9, "more": args[2] == "7"}
-elif args[:2] == ["input", "delivery"]:
-    result = {"incorporation": {"state": "cancelled" if mode.startswith("new_core") else "verified"}, "next_action": "publish_pending_reply",
-              "publication": {"state": "published" if mode == "published" else "pending"}}
 state.write_text(json.dumps(data))
 print(json.dumps({"ok": True, "result": result}))
 '''
@@ -672,29 +471,15 @@ class Canary(unittest.TestCase):
             result = dd.canary(binary, profile, {"target": "Canary"}, clock=clock, sleep=sleep)
             self.assertEqual(result["state"], "verified", result)
             self.assertTrue(result["reply_visible"])
-            self.assertEqual((result["incorporation"], result["instruction"]), ("verified", "i-1"))
+            self.assertEqual(result["instruction"], "i-1")
             self.assertTrue(result["nonce"].startswith("canary-"))
-
-    def test_a_target_of_the_new_core_is_verified_by_its_entrys_answer(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            binary, profile = self.fake(tmp, "new_core")
-            clock, sleep = self.clock()
-            result = dd.canary(binary, profile, {"target": "Canary"}, clock=clock, sleep=sleep)
-            self.assertEqual((result["state"], result["served_by"]), ("verified", "new_core"), result)
-        for mode, more in (("new_core_silent", {}), ("new_core", {"require_publication": True})):
-            with tempfile.TemporaryDirectory() as tmp:
-                binary, profile = self.fake(tmp, mode)
-                clock, sleep = self.clock()
-                result = dd.canary(binary, profile, {"target": "Canary", "timeout_seconds": 6, **more},
-                                   clock=clock, sleep=sleep)
-                self.assertEqual(result["state"], "failed", result)
 
     def test_an_answer_that_a_general_born_on_the_new_core_shows_as_a_notice_is_read(self):
         with tempfile.TemporaryDirectory() as tmp:
             binary, profile = self.fake(tmp, "noticed")
             clock, sleep = self.clock()
             result = dd.canary(binary, profile, {"target": "Canary"}, clock=clock, sleep=sleep)
-            self.assertEqual((result["state"], result["served_by"]), ("verified", "new_core"), result)
+            self.assertEqual(result["state"], "verified", result)
             self.assertNotIn("control_retries", result)
 
     def test_the_original_is_marked_as_the_deploy_canary_and_an_older_release_still_verifies(self):
@@ -765,18 +550,8 @@ class Canary(unittest.TestCase):
             clock, sleep = self.clock()
             result = dd.canary(binary, profile, {"target": "Canary", "timeout_seconds": 10}, clock=clock, sleep=sleep)
             self.assertEqual(result["state"], "failed")
-            self.assertFalse(result["reply_visible"])
             self.assertIn("visible reply", result["reason"])
             self.assertLessEqual(clock(), 12)
-
-    def test_publication_can_be_required(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            clock, sleep = self.clock()
-            binary, profile = self.fake(tmp, "visible")
-            strict = {"target": "Canary", "timeout_seconds": 6, "require_publication": True}
-            self.assertEqual(dd.canary(binary, profile, strict, clock=clock, sleep=sleep)["state"], "failed")
-            (Path(tmp) / "mode").write_text("published")
-            self.assertEqual(dd.canary(binary, profile, strict, clock=clock, sleep=sleep)["state"], "verified")
 
     def test_an_original_not_routed_to_the_target_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -844,79 +619,6 @@ class Canary(unittest.TestCase):
             self.assertEqual(json.loads((release / "receipts" / "canary-after_selection.json").read_text())["state"],
                              "not_configured")
 
-    def test_the_canary_worker_echoes_the_nonce_without_a_model(self):
-        import subprocess
-        worker = dd.HERE / "canary_worker.py"
-        packet = {"schema": "s", "inputId": "i", "sessionId": "n", "text": "#Canary canary-" + "a" * 32,
-                  "workspace": "/w"}
-        process = subprocess.Popen([sys.executable, "-B", str(worker)], stdin=subprocess.PIPE,
-                                   stdout=subprocess.PIPE, text=True)
-        process.stdin.write(json.dumps(packet) + "\n")
-        process.stdin.flush()
-        prepared = json.loads(process.stdout.readline())
-        self.assertEqual((prepared["type"], prepared["nativeSessionId"], prepared["workspace"]),
-                         ("prepare_submission", "n", "/w"))
-        process.stdin.write(json.dumps({"committed": True, "observeAcceptance": True}) + "\n")
-        process.stdin.flush()
-        self.assertEqual(json.loads(process.stdout.readline())["type"], "input_accepted")
-        outcome = json.loads(process.stdout.readline())["outcome"]
-        self.assertEqual((outcome["phase"], outcome["text"]), ("completed", "Canary reply canary-" + "a" * 32))
-        self.assertEqual(process.wait(timeout=10), 0)
-        process.stdin.close()
-        process.stdout.close()
-
-    def test_the_canary_worker_explains_itself_to_a_person_in_their_language(self):
-        import importlib.util
-        import subprocess
-        spec = importlib.util.spec_from_file_location("canary_worker", dd.HERE / "canary_worker.py")
-        canary = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(canary)
-        with tempfile.TemporaryDirectory() as directory:
-            profile = Path(directory) / "gateway.toml"
-            profile.write_text('[telegram]\nhuman_request_language = "es"\n')
-            self.assertEqual(canary.human_language(profile), "es")
-            profile.write_text('[telegram]\nhuman_request_language = "xx"\n')
-            self.assertEqual(canary.human_language(profile), "en")
-            self.assertEqual(canary.human_language(Path(directory) / "missing.toml"), "en")
-        self.assertIn("topic de prueba", canary.EXPLANATION["es"])
-        worker = dd.HERE / "canary_worker.py"
-        packet = {"schema": "s", "inputId": "i", "sessionId": "n", "text": "PARÁ!"}
-        process = subprocess.Popen([sys.executable, "-B", str(worker)], stdin=subprocess.PIPE,
-                                   stdout=subprocess.PIPE, text=True)
-        process.stdin.write(json.dumps(packet) + "\n")
-        process.stdin.flush()
-        process.stdout.readline()
-        process.stdin.write(json.dumps({"committed": True}) + "\n")
-        process.stdin.flush()
-        outcome = json.loads(process.stdout.readline())["outcome"]
-        self.assertEqual(outcome["phase"], "completed")
-        self.assertIn(outcome["text"], canary.EXPLANATION.values())
-        self.assertNotIn("canary-", outcome["text"])
-        self.assertEqual(process.wait(timeout=10), 0)
-        process.stdin.close()
-        process.stdout.close()
-
-    def test_the_canary_worker_closes_a_declined_submission_with_an_outcome(self):
-        import subprocess
-        worker = dd.HERE / "canary_worker.py"
-        packet = {"schema": "s", "inputId": "i", "sessionId": "n", "text": "#Canary canary-" + "a" * 32}
-        process = subprocess.Popen([sys.executable, "-B", str(worker)], stdin=subprocess.PIPE,
-                                   stdout=subprocess.PIPE, text=True)
-        process.stdin.write(json.dumps(packet) + "\n")
-        process.stdin.flush()
-        self.assertEqual(json.loads(process.stdout.readline())["type"], "prepare_submission")
-        process.stdin.write(json.dumps({"committed": False}) + "\n")
-        process.stdin.flush()
-        frame = json.loads(process.stdout.readline())
-        self.assertEqual((frame["schema"], frame["inputId"], frame["sessionId"], frame["type"]),
-                         ("s", "i", "n", "outcome"))
-        self.assertEqual(frame["outcome"]["phase"], "not_submitted")
-        self.assertEqual(process.stdout.read(), "")
-        self.assertEqual(process.wait(timeout=10), 0)
-        process.stdin.close()
-        process.stdout.close()
-
-
 # ---------------------------------------------------------------- fleet propagation
 
 import io  # noqa: E402
@@ -930,11 +632,11 @@ def _release(root, tag, canary="verified"):
     release = releases / tag
     for tree in ("adapters/claude", "dashboard", "deploy/daimon-deploy", "scripts/__pycache__"):
         (release / tree).mkdir(parents=True, exist_ok=True)
-    (release / "adapters/claude/console-worker.py").write_text("print(1)\n")
+    (release / "adapters/claude/account-pool.py").write_text("print(1)\n")
     (release / "dashboard/app.py").write_text("app\n")
-    (release / "scripts/fleet_body_check.py").write_text("check\n")
+    (release / "scripts/topic_acceptance.py").write_text("check\n")
     (release / "scripts/__pycache__/x.cpython-313.pyc").write_bytes(b"\0")
-    (release / "adapters/claude/console-worker.py.before-hotfix").write_text("old\n")
+    (release / "adapters/claude/account-pool.py.before-hotfix").write_text("old\n")
     (release / "daimon-gateway").write_bytes(b"\x7fELF binary")
     (release / "daimon-gateway").chmod(0o700)
     (release / "teledaimon").symlink_to("daimon-gateway")
@@ -1014,7 +716,7 @@ class FleetPackage(unittest.TestCase):
             with tarfile.open(Path(tmp) / "pkg" / "rel.tgz") as archive:
                 names = set(archive.getnames())
                 self.assertTrue({"daimon-gateway", "teledaimon", "release.json", "source-head",
-                                 "adapters/claude/console-worker.py", "scripts/fleet_body_check.py"} <= names)
+                                 "adapters/claude/account-pool.py", "scripts/topic_acceptance.py"} <= names)
                 self.assertFalse({"gateway.toml", "receipts"} & names)
                 self.assertFalse(any("__pycache__" in n or ".before" in n for n in names))
                 self.assertTrue(all(m.uid == 0 and m.uname == "root" for m in archive.getmembers()))
@@ -1102,7 +804,7 @@ class FleetPropagation(unittest.TestCase):
             _release(tmp, "gateway-2026.12.13.4")
             fake = FakeFleet({"oliva": "gateway-2026.12.13.4"})
             fake.drift = {"oliva": {"release_owned_copies": {"/home/agent/x/matrix_operator.py": ["~/.config/g.toml"]},
-                                    "other_releases": {}, "stale_adapter_links": {}}}
+                                    "other_releases": {}}}
             published = []
             result = _fleet(tmp, fake, published).run()
             self.assertEqual(result["alerts"]["open"], ["oliva:drift"])
@@ -1115,7 +817,7 @@ class FleetPropagation(unittest.TestCase):
             self.assertEqual(published[-1]["processing_state"], "resolved")
             self.assertEqual(result["alerts"]["open"], [])
 
-    def test_body_drift_finds_other_releases_copies_and_stale_links(self):
+    def test_body_drift_finds_other_releases_and_copies(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             rel_root = root / "releases"
@@ -1123,17 +825,17 @@ class FleetPropagation(unittest.TestCase):
             (release / "scripts").mkdir(parents=True)
             (release / "scripts/matrix_operator.py").write_text("x")
             (release / "adapters/claude").mkdir(parents=True)
-            (release / "adapters/claude/console-hook.py").write_text("x")
+            (release / "adapters/claude/pool-call.py").write_text("x")
             home = root / "home"
             (home / ".config").mkdir(parents=True)
             (home / ".config/gateway.toml").write_text(
                 f'a = ["{home}/old/matrix_operator.py", "--binding", "{home}/b.json"]\n'
                 f'b = "{rel_root}/gateway-2026.12.10.8/adapters/claude/seat-proxy.py"\n'
                 f'c = "{release}/scripts/matrix_operator.py"\n')
-            (home / ".config/settings.json").write_text(f'{{"command": "python3 {home}/libexec/console-hook.py"}}')
+            (home / ".config/settings.json").write_text(f'{{"command": "python3 {home}/libexec/pool-call.py"}}')
             (home / ".config/gateway.toml.phaseA").write_text(f'x = "{rel_root}/gateway-2026.12.10.1/scripts/a.py"')
             (home / ".config/notes.txt").write_text("uses scripts/matrix_operator.py relative")
-            (home / ".config/.tts-candidate-20261122.toml").write_text(f'c = "{home}/old/console-hook.py"')
+            (home / ".config/.tts-candidate-20261122.toml").write_text(f'c = "{home}/old/pool-call.py"')
             units = home / ".config/system"
             (units / "a.service.d").mkdir(parents=True)
             (units / "a.service").write_text(f"ExecStart=/usr/bin/python3 {home}/libexec/matrix_operator.py\n")
@@ -1146,35 +848,20 @@ class FleetPropagation(unittest.TestCase):
             loose = [f"{cores}/{p}matrix_operator.py" for p in ("", "current/", "manual/")]
             (units / "open.service").write_text("".join(f"ExecStart={ref}\n" for ref in (
                 f"{cores}/current/scripts/matrix_operator.py", f"{cores}/core-1/scripts/matrix_operator.py", *loose)))
-            (units / "bridge.service").write_text(f"ExecStart={home}/bridge/console-hook.py\n")
-            state = home / "consoles"
-            (state / "53").mkdir(parents=True)
-            (state / "53/adapter").symlink_to(f"{rel_root}/gateway-2026.12.10.1/adapters/claude")
+            (units / "bridge.service").write_text(f"ExecStart={home}/bridge/pool-call.py\n")
             original = fleet_body.REL_ROOT
             fleet_body.REL_ROOT = rel_root
             fleet_body.RELEASE_REF = re.compile(re.escape(str(rel_root)) + r"/(gateway-[0-9.]+?)(?=/)")
             try:
                 found = fleet_body.drift({"home": str(home), "search": [str(home / ".config")],
-                                          "console_state": str(state), "drift_ignore": ["bridge.service"]},
+                                          "drift_ignore": ["bridge.service"]},
                                          "gateway-2026.12.13.4")
             finally:
                 fleet_body.REL_ROOT = original
                 fleet_body.RELEASE_REF = re.compile(re.escape(str(original)) + r"/(gateway-[0-9.]+?)(?=/)")
             self.assertEqual(sorted(found["release_owned_copies"]),
-                             sorted([f"{home}/libexec/console-hook.py", f"{home}/old/matrix_operator.py", *loose]))
+                             sorted([f"{home}/libexec/pool-call.py", f"{home}/old/matrix_operator.py", *loose]))
             self.assertEqual(list(found["other_releases"]), ["gateway-2026.12.10.8"])
-            self.assertEqual(list(found["stale_adapter_links"]), [str(state / "53/adapter")])
-
-    def test_a_busy_body_is_deferred_without_halting_the_others(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            _release(tmp, "gateway-2026.12.13.4")
-            fake = FakeFleet({"oliva": "gateway-2026.12.10.17", "eko": "gateway-2026.12.10.17"},
-                             outcomes={"oliva": "deferred_busy"})
-            _fleet(tmp, fake, []).run()
-            self.assertEqual(fake.updated, ["oliva", "eko"])
-            fake.outcomes = {}
-            _fleet(tmp, fake, []).run()  # retried on the next pass
-            self.assertEqual(fake.updated, ["oliva", "eko", "oliva"])
 
     def test_behind_alert_waits_for_the_grace_and_closes_on_catch_up(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1392,45 +1079,6 @@ class FleetBody(unittest.TestCase):
             self.assertEqual(config.stat().st_mode & 0o777, 0o600)
             self.assertEqual((config.stat().st_uid, config.stat().st_gid), (os.getuid(), os.getgid()))
 
-    def test_create_offers_claude_with_either_authentication(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            profile = Path(tmp) / "claude-owner-profile.json"
-            config = Path(tmp) / "gateway.toml"
-            config.write_text(f'[interaction.claude_foreground]\nworker_command = ["node", "w.mjs", "--profile", "{profile}"]\n')
-            for value, expected in (({"seatProxy": {"socket": "/s"}}, ["claude"]),
-                                    ({"subscriptionEmail": "a@b"}, ["claude"]),
-                                    ({}, []), ({"seatProxy": {}, "subscriptionEmail": "a@b"}, [])):
-                profile.write_text(json.dumps(value))
-                self.assertEqual(fleet_body.create_harnesses({"config": str(config)}), expected, value)
-
-    def test_console_check_retries_one_failed_verification_and_keeps_its_reason(self):
-        spec = {"config": "/c.toml", "consoles": ["default-46.json"], "console_profiles": "/p",
-                "service_user": "root", "owner_profile": "/absent"}
-        cases = (([0], True, 1, ""), ([1, 0], True, 2, ""),
-                 ([1, 1], False, 2, "check-profile: ValueError: Console subscription unverified"))
-        original = fleet_body.run
-        try:
-            for codes, ok, attempts, detail in cases:
-                answers = list(codes)
-                pauses = []
-
-                def fake(argv, **_):
-                    if "--check-profile" not in [str(a) for a in argv]:
-                        return subprocess.CompletedProcess(argv, 0, "", "")
-                    code = answers.pop(0)
-                    return subprocess.CompletedProcess(
-                        argv, code, "", "" if code == 0 else "check-profile: ValueError: Console subscription unverified")
-
-                fleet_body.run = fake
-                checks = fleet_body.candidate_checks(spec, Path("/rel"), sleep=pauses.append)
-                console = [c for c in checks if c["check"] == "console default-46.json"][0]
-                self.assertEqual((console["ok"], console["attempts"], console["detail"]), (ok, attempts, detail), codes)
-                self.assertEqual(pauses, [10] if attempts == 2 else [])
-                self.assertEqual(answers, [])
-        finally:
-            fleet_body.run = original
-
-
 # A Gateway stand-in: "deaf" ignores SIGTERM, as one whose store is held by a read.
 _STAND_IN = ("import signal,sys,time\n"
              "if sys.argv[1] == 'deaf': signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
@@ -1476,16 +1124,16 @@ class _Unit:
 
 
 class FailedStop(unittest.TestCase):
-    """A Gateway that failed is replaced soon, also when it ignores SIGTERM; workers stay."""
+    """A Gateway that failed is replaced soon, also when it ignores SIGTERM; nothing else is signalled."""
 
     def setUp(self):
         self.sel = _load_selector()
         self.sel.FAILED_STOP_SECONDS = 1
-        self.worker = subprocess.Popen([sys.executable, "-c", _STAND_IN, "worker"], stdout=subprocess.PIPE)
-        self.worker.stdout.readline()
-        self.addCleanup(self.worker.stdout.close)
-        self.addCleanup(self.worker.wait)
-        self.addCleanup(self.worker.kill)
+        self.other = subprocess.Popen([sys.executable, "-c", _STAND_IN, "other"], stdout=subprocess.PIPE)
+        self.other.stdout.readline()
+        self.addCleanup(self.other.stdout.close)
+        self.addCleanup(self.other.wait)
+        self.addCleanup(self.other.kill)
 
     def unit(self, first, then="polite"):
         unit = _Unit(first, then)
@@ -1496,7 +1144,7 @@ class FailedStop(unittest.TestCase):
     def test_the_stop_time_of_a_failed_gateway(self):
         self.assertEqual(_load_selector().FAILED_STOP_SECONDS, 15)
 
-    def test_a_deaf_candidate_is_replaced_and_its_worker_stays(self):
+    def test_a_deaf_candidate_is_replaced_and_nothing_else_is_signalled(self):
         unit = self.unit("deaf")
         deaf, start = unit.main, time.monotonic()
         self.assertTrue(self.sel.restart("gateway.service", deaf.pid))
@@ -1504,7 +1152,7 @@ class FailedStop(unittest.TestCase):
         self.assertEqual(deaf.returncode, -signal.SIGKILL)
         self.assertNotEqual(unit.main.pid, deaf.pid)
         self.assertIsNone(unit.main.poll())
-        self.assertIsNone(self.worker.poll())
+        self.assertIsNone(self.other.poll())
 
     def test_a_candidate_that_ends_by_itself_is_not_killed(self):
         unit = self.unit("polite")
@@ -1521,8 +1169,8 @@ class FailedStop(unittest.TestCase):
 
     def test_only_the_process_that_still_serves_is_killed(self):
         unit = self.unit("polite")
-        self.assertFalse(self.sel.end_main("gateway.service", self.worker.pid))
-        self.assertIsNone(self.worker.poll())
+        self.assertFalse(self.sel.end_main("gateway.service", self.other.pid))
+        self.assertIsNone(self.other.poll())
         self.assertIsNone(unit.main.poll())
 
     def roll(self, tmp, unit, hung=False):
@@ -1537,10 +1185,8 @@ class FailedStop(unittest.TestCase):
         before = sel.selection(old / "daimon-gateway", old / "gateway.toml")
         selector.write_bytes(before)
         host = mock.Mock(unit="gateway.service", listener="gateway.socket", selector=selector, activity_unit=None,
-                         socket=tmp / "s.sock", config={"codex": {"binary": "codex"}})
-        for name, value in {"protected_pids": {}, "owned_listener": 1, "resident_rows": {}, "reconcile_native": True,
-                            "verify_resident_adoptions": {}, "cgroup_of": "/gateway", "observe": {"turns": []},
-                            "db_state": {"owned": [], "max_turn_id": 0}, "carry_unconfirmed_collectors": []}.items():
+                         socket=tmp / "s.sock", config={})
+        for name, value in {"protected_pids": {}, "owned_listener": 1}.items():
             setattr(sel, name, mock.Mock(return_value=value))
         show = unit.service
         sel.service = lambda *a, **k: "active" if a[:2] == ("show", host.listener) else show(*a, **k)
@@ -1553,7 +1199,7 @@ class FailedStop(unittest.TestCase):
         live = (unit.main.pid, old / "daimon-gateway", old / "gateway.toml")
         chosen = (new / "daimon-gateway", new / "gateway.toml", "0" * 64)
         try:
-            sel.roll_preflighted(host, live, chosen, "fence", lambda: None, None, hung)
+            sel.roll_preflighted(host, live, chosen, hung)
         finally:
             self.receipt = json.loads((new / "rolling-selection-receipt.json").read_text())
             self.restored = selector.read_bytes() == before
@@ -1571,7 +1217,7 @@ class FailedStop(unittest.TestCase):
         self.assertFalse(self.receipt["predecessor_killed"])
         self.assertEqual(self.receipt["rollback_pid"], unit.main.pid)
         self.assertTrue(self.restored)
-        self.assertIsNone(self.worker.poll())
+        self.assertIsNone(self.other.poll())
         # The roll onto the candidate kept the time of the unit.
         self.assertIn((("restart", "gateway.service"), 90), unit.asked)
 
@@ -1581,7 +1227,7 @@ class FailedStop(unittest.TestCase):
             self.roll(tmp, unit, hung=True)
         self.assertEqual(self.receipt["phase"], "serving")
         self.assertTrue(self.receipt["predecessor_silent"] and self.receipt["predecessor_killed"])
-        self.assertIsNone(self.worker.poll())
+        self.assertIsNone(self.other.poll())
 
     def test_silence_is_no_answer_or_only_busy(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1592,24 +1238,26 @@ class FailedStop(unittest.TestCase):
                 binary.chmod(0o700)
                 self.assertEqual(self.sel.silent(binary, "g.toml", seconds=.3, ask=.5, sleep=lambda _s: None), silent, script)
 
-    def test_a_rollback_asks_no_fence_of_a_silent_gateway(self):
-        for fence, answers, fenced in ((None, True, False), (None, False, True), ("given", True, True)):
+    def test_a_roll_looks_whether_what_serves_is_silent_and_keeps_the_journal(self):
+        for answers, journal in ((True, "j"), (False, "j"), (False, "other")):
             sel = _load_selector()
             sel.silent = lambda *_a, answers=answers: answers
-            sel.collector_fence = mock.MagicMock()
-            sel.collector_fence.return_value.__enter__.return_value = ("rollout", mock.Mock())
             sel.roll_preflighted = mock.Mock()
-            sel.load_host = mock.Mock(return_value=mock.Mock(config={"db_path": "j"}))
+            sel.load_host = mock.Mock(return_value=mock.Mock(config={"db_path": journal, "session_control": {}}))
             sel.prop = lambda _unit, key: "active" if key == "ActiveState" else ""
-            sel.pid, sel.digest, sel.receiving_roots = (lambda _u: 7), (lambda _p: "sha"), (lambda *_a: {})
+            sel.pid, sel.digest = (lambda _u: 7), (lambda _p: "sha")
             sel.subprocess = mock.Mock()
             with tempfile.TemporaryDirectory() as tmp:
                 old, new = Path(tmp).resolve() / "old", Path(tmp).resolve() / "new"
-                old.write_text('db_path = "j"')
+                old.write_text('db_path = "j"\n[session_control]\n')
                 sel.argv = lambda _pid: ["/old-binary", str(old)]
-                sel.roll("/new-binary", new, "sha", fence)
-            self.assertEqual(sel.collector_fence.called, fenced)
-            self.assertEqual(sel.roll_preflighted.call_args.args[-1], not fenced)
+                if journal == "other":
+                    with self.assertRaises(RuntimeError):
+                        sel.roll("/new-binary", new, "sha")
+                    self.assertFalse(sel.roll_preflighted.called)
+                    continue
+                sel.roll("/new-binary", new, "sha")
+            self.assertEqual(sel.roll_preflighted.call_args.args[-1], answers)
 
 
 @unittest.skipUnless(shutil.which("systemd-run") and subprocess.run(
@@ -1823,37 +1471,6 @@ worker_command = ["/usr/bin/python3", "-B", "{previous}/canary.py"]
                 self.assertFalse(began)
                 self.assertIn(f"{at.bindings['acp']} of", text)
                 self.assertIn("Permission denied", text)
-
-
-class NativeObservation(unittest.TestCase):
-    """The selector's read of live native Codex turns."""
-
-    @classmethod
-    def setUpClass(cls):
-        cls.sel = _load_selector()
-
-    class Reader:
-        def __init__(self, pages):
-            self.pages, self.calls = pages, 0
-
-        def rpc(self, method, params):
-            self.calls += 1
-            return self.pages[self.calls - 1]
-
-    def test_the_newest_running_turn_is_found(self):
-        reader = self.Reader([{"data": [{"id": "t9", "status": "inProgress"}, {"id": "t8", "status": "completed"}],
-                               "nextCursor": "c"}])
-        self.assertEqual(self.sel.live_turns(reader, "thread"), ["t9"])
-        self.assertEqual(reader.calls, 1)
-
-    def test_a_thread_whose_newest_turn_finished_has_no_live_turn(self):
-        finished = {"data": [{"id": f"t{n}", "status": "completed"} for n in range(20)], "nextCursor": "c"}
-        reader = self.Reader([finished] * 6)
-        self.assertEqual(self.sel.live_turns(reader, "thread"), [])
-        self.assertEqual(reader.calls, 1, "older pages cannot hold a live turn")
-
-    def test_settled_thread_states_are_not_read(self):
-        self.assertEqual(set(self.sel.SETTLED_THREAD_STATES), {"idle", "notLoaded", "systemError"})
 
 
 if __name__ == "__main__":

@@ -24,8 +24,7 @@ alert; it never changes a body. 'fleet update' is the pass that changes them: it
 updates each body behind the serving tag in configuration order and verifies it,
 and with --dry-run it only says what it would do. A body whose update failed for a tag (rolled
 back, rollback failed, preparation failed) halts automatic updates of that tag
-for the rest of the fleet until an operator runs 'fleet update --body NAME';
-a busy body (non-terminal turns) is deferred to the next run.
+for the rest of the fleet until an operator runs 'fleet update --body NAME'.
 """
 from __future__ import annotations
 

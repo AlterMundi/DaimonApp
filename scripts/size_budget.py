@@ -17,27 +17,26 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 # (part, paths, budget or None for reported-only, kind)
 PARTS = [
     ('core (crates/daimon-core)', ['crates/daimon-core/src'], 10_000, 'core'),
-    # M4: the entry flag shared by both engines (A.5: added within budget).
+    # M4: the entry flag shared by the Gateway and the entry (A.5: added within budget).
     # Raised by 150 for the cross-check of 2026-12-13: the withdrawal intents
     # a stop writes before changing a second store (item 6),
     # the ordered log of first admission and withdrawal (item 5) and the
     # transactional schema migration (item 9); deleted with M6.
     # Over it since the checks of the local door (#1694, 75 lines in
-    # obligation.rs): a request is taken only as the old engine wrote it here.
+    # obligation.rs): a request is taken only as the Gateway wrote it here.
     # To meet it, they or the withdrawal intents (112) would have to go: a
     # request nobody can check, or a Stop in one store only after a crash.
     ('engine flag (crates/daimon-engine-flag)', ['crates/daimon-engine-flag/src'], 1_650, 'core'),
     ('engine flag tests', ['crates/daimon-engine-flag/tests'], None, 'test'),
     # M4: the translation between the engines' bundles (R2); it maps
     # every item the contract names, so it gets an adapter's budget.
-    ('continuity bridge (crates/daimon-continuity-bridge)', ['crates/daimon-continuity-bridge/src'], 1_600, 'core'),
     ('adapter: reference', ['adapters/reference/src'], 1_500, 'adapter'),
     # The kit is shared by the three production adapters instead of being
     # copied into each (§7.2); its budget was raised in M3 (docs/core-m3-gate.md,
     # "Sizes"). The driver and its journal alone are about 1,960 lines: the
     # contract loop, the two-phase submit, steers, recovery, the brakes and
     # background work, which every adapter needs. Since M3 the kit also has
-    # what the old engine gives each harness: the owner's MCP servers and
+    # what the Gateway gives each harness: the owner's MCP servers and
     # plugins with their checks and their start (#1630, about 1,150 lines),
     # child processes with an owner and a term (#1635, 470), files both ways
     # (190), words before work (#1687, 120). To meet 2,000 all of those would
@@ -61,8 +60,8 @@ PARTS = [
     # Telegram replies through the relay, the obligation ledger both ways.
     # Over it by the pictures and the voice of a message (#1554, media.rs, 560
     # lines), the local door (#1694, door.rs, 170) and the reverse door
-    # (#1728, ledger.rs: a consultation asked through the old Gateway);
-    # without them it is within. The door and the ledger go with the old engine (M6). To meet it
+    # (#1728, ledger.rs: a consultation asked through the Gateway);
+    # without them it is within. The door and the ledger go with the Gateway (M6). To meet it
     # before, a person's pictures and voice would not reach the being.
     ('production entry', ['crates/daimon-entry/src'], 1_500, 'entry'),
     ('test entry (test-only)', ['crates/daimon-test-entry/src'], None, 'test'),
@@ -75,7 +74,7 @@ PARTS = [
 
 # Today's engine, for comparison (A.5 "Today").
 TODAY = [
-    ('old engine src/ (Rust)', ['src']),
+    ('Gateway src/ (Rust)', ['src']),
     ('adapter today: claude', ['adapters/claude']),
     ('adapter today: acp family', ['adapters/acp']),
     ('adapter today: muse', ['adapters/muse']),

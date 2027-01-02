@@ -4,36 +4,30 @@
 daimon-deploy calls it to replace the serving Gateway with a release binary and
 profile without restarting anything else:
 
-  select.py --roll BINARY PROFILE SHA256 [--fence UUID] [--recover-resident LOCAL_TURN]
-  select.py --resident-readiness
+  select.py --roll BINARY PROFILE SHA256
 
-A roll arms (or, with --fence, adopts) the Gateway rollout fence, CAS-replaces
-the one selector drop-in, restarts only the Gateway unit (the owner socket stays
+A roll CAS-replaces the one selector drop-in, restarts only the Gateway unit (the owner socket stays
 held by systemd) and verifies the successor: the exact binary and profile, the
 owner socket, the TeleDaimon adapter identity, the coordination graph, Alerts,
-unchanged protected PIDs, adopted resident workers, Codex turn continuity and a
-fresh Activity readback. If verification fails it restores the predecessor's
+unchanged protected PIDs and a fresh Activity readback. If verification fails it restores the predecessor's
 selection and restarts onto it.
 
 Host specifics come from the [gateway] table of the daimon-deploy host
 configuration (see docs/daimon-deploy.md); nothing host-specific lives here.
 Standard library plus this release's own dashboard/ and scripts/ packages.
 """
-from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import signal
-import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 import tomllib
 import urllib.request
-import uuid
 
 HERE = Path(__file__).resolve().parent
 RELEASE_ROOT = HERE.parents[1]
@@ -43,7 +37,6 @@ for _path in (str(HERE), str(RELEASE_ROOT)):
 
 import daimon_deploy  # noqa: E402  (same directory)
 
-PORTABLE_HARNESSES = ('claude', 'antigravity', 'muse', 'qwen', 'minimax', 'goose')
 EXIT_SELECTION_FAILED = 70
 # A Gateway that failed its check, or that answers nothing, gets this long to end by itself.
 FAILED_STOP_SECONDS = 15
@@ -320,389 +313,11 @@ def verify_selected(host, binary, selected_profile):
     return live
 
 
-# ------------------------------------------------------------------ journal reads
+# ------------------------------------------------------------------ one that hangs
 
-def readonly(path):
-    return sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True, timeout=4)
-
-
-def resident_rows(host, ids=None):
-    query = """SELECT t.id, t.execution_harness, t.native_thread_id, t.resident_attempt,
-                      t.resident_output_cursor, t.status
-               FROM turns AS t"""
-    params = ()
-    if ids is None:
-        query += " WHERE t.status='running' AND coalesce(t.execution_harness,'')!='codex'"
-    elif ids:
-        query += " WHERE t.id IN (" + ",".join("?" for _ in ids) + ")"
-        params = list(ids)
-    else:
-        return {}
-    with readonly(host.state) as db:
-        return {row[0]: row[1:] for row in db.execute(query, params)}
-
-
-def broker_pid(attempt):
-    return pid(f'daimon-worker-{uuid.UUID(attempt).hex}.service')
-
-
-def cgroup_of(process):
-    if process <= 0:
-        raise RuntimeError('Expected an independently running process')
-    membership = Path(f'/proc/{process}/cgroup').read_text().strip()
-    if not membership:
-        raise RuntimeError('The selected process has no cgroup membership')
-    return membership
-
-
-def worker_process_identity(broker, scope):
-    """The child the resident broker owns, without process arguments."""
-    try:
-        children = Path(f'/proc/{broker}/task/{broker}/children').read_text().split()
-        if len(children) != 1:
-            return None
-        child = int(children[0])
-        stats = Path(f'/proc/{child}/stat').read_text().rsplit(')', 1)[1].split()
-        if int(stats[1]) != broker or stats[0] == 'Z' or cgroup_of(child) != scope:
-            return None
-        return {'pid': child, 'start_ticks': int(stats[19])}
-    except (FileNotFoundError, ProcessLookupError):
-        return None
-
-
-def receiving_roots(settings, reference):
-    """Both profiles share the journal, the owner socket and resident state roots."""
-    info = tomllib.loads(Path(settings).read_text())
-    if not info['codex'].get('shared_app_server'):
-        raise RuntimeError('The profile does not use the shared native server')
-    if info['db_path'] != reference['db_path'] or info['session_control'] != reference['session_control']:
-        raise RuntimeError('The profiles differ in journal or owner control')
-    paths = {name: value['resident_worker']['state_root']
-             for name, value in info['interaction'].items()
-             if name.endswith('foreground') and isinstance(value, dict) and 'worker_command' in value
-             and isinstance(value.get('resident_worker'), dict)}
-    if not paths:
-        raise RuntimeError('The profile configures no resident worker')
-    return paths
-
-
-def read_resident_completion(host, local, snapshot):
-    harness, thread, attempt, previous_cursor, _ = snapshot
-    report = {'local_turn': local, 'harness': harness, 'state': 'unconfirmed'}
-    if not thread or not attempt:
-        return report
-    current = resident_rows(host, [local]).get(local)
-    if not current or current[:3] != (harness, thread, attempt):
-        report['state'] = 'binding_changed'
-        return report
-    if current[-1] != 'completed':
-        report['state'] = current[-1]
-        if current[-1] == 'running':
-            with readonly(host.state) as store:
-                adopted = store.execute(
-                    """SELECT EXISTS(
-                       SELECT 1 FROM bot_state b JOIN interaction_instructions i
-                       ON i.id=json_extract(b.value,'$')
-                       JOIN app_instance_lock writer ON writer.key='main'
-                       WHERE b.key='execution_root:'||? AND i.phase='submitting'
-                         AND i.instance_id=writer.instance_id
-                         AND json_extract(i.doc,'$.local_turn')=?
-                         AND json_extract(i.doc,'$.native_thread')=?)""",
-                    (local, local, thread),
-                ).fetchone()[0]
-            report['collector'] = 'adopted' if adopted else 'unconfirmed'
-        return report
-    if not isinstance(current[3], int) or not isinstance(previous_cursor, int) or current[3] < previous_cursor:
-        report['state'] = 'cursor_regressed'
-        return report
-    settings = host.config['interaction'].get(f'{harness}_foreground')
-    if not settings or not settings.get('resident_worker'):
-        return report
-    journal = Path(settings['resident_worker']['state_root']) / uuid.UUID(attempt).hex / 'journal.sqlite'
-    if not journal.is_file():
-        return report
-    with readonly(journal) as worker:
-        starts = worker.execute(
-            "SELECT frame,status FROM input WHERE json_extract(frame,'$.type')='start'").fetchall()
-        commits = worker.execute(
-            "SELECT frame,status FROM input WHERE json_extract(frame,'$.type')='submission_decision'").fetchall()
-        outcomes = worker.execute(
-            "SELECT frame FROM output WHERE json_extract(frame,'$.type')='outcome'").fetchall()
-    if len(starts) != 1 or len(commits) != 1 or len(outcomes) != 1:
-        report['state'] = 'native_journal_disagrees'
-        return report
-    start, decision, outcome = (json.loads(item[0]) for item in (starts[0], commits[0], outcomes[0]))
-    input_id = start.get('inputId')
-    if not isinstance(input_id, str) or not input_id:
-        return report
-    if (starts[0][1] != 'written' or commits[0][1] != 'written' or decision.get('committed') is not True
-            or any(item.get('inputId') != input_id or item.get('sessionId') != start.get('sessionId')
-                   for item in (decision, outcome))
-            or outcome.get('outcome', {}).get('phase') != 'completed'):
-        report['state'] = 'native_journal_disagrees'
-        return report
-    with readonly(host.state) as store:
-        binding = store.execute(
-            "SELECT json_extract(doc,'$.local_turn'), json_extract(doc,'$.native_thread') "
-            "FROM interaction_instructions WHERE id=?", (input_id,)).fetchone()
-        finals = store.execute(
-            "SELECT COUNT(*) FROM interaction_results WHERE local_turn=? AND native_thread=? "
-            "AND native_turn=? AND item_id='final'", (local, thread, f'gateway:{harness}:{input_id}'),
-        ).fetchone()[0]
-    report['state'] = 'one_retained_result' if binding == (local, thread) and finals == 1 else 'result_unconfirmed'
-    return report
-
-
-def verify_resident_adoptions(host, previous, required, recovery=None, timeout=15):
-    """A live process alone does not confirm the successor adopted its output."""
-    deadline = time.monotonic() + timeout
-    while True:
-        evidence = {local: read_resident_completion(host, local, previous[local]) for local in previous}
-        pending = {local for local in required
-                   if evidence[local]['state'] == 'running' and evidence[local].get('collector') != 'adopted'}
-        broken = {local for local, report in evidence.items()
-                  if report['state'] in ('binding_changed', 'cursor_regressed')}
-        if broken:
-            raise RuntimeError(f'Resident bindings changed: {sorted(broken)}')
-        if recovery is not None and evidence[recovery]['state'] not in ('running', 'one_retained_result'):
-            raise RuntimeError(f'Requested resident recovery has no confirmed result: {recovery}')
-        if not pending:
-            return evidence
-        if time.monotonic() >= deadline:
-            raise RuntimeError(f'Live resident collectors not adopted: {sorted(pending)}')
-        time.sleep(0.2)
-
-
-# ------------------------------------------------------------------ native (Codex) continuity
-
-def db_state(host):
-    with readonly(host.state.resolve()) as conn:
-        conn.execute('PRAGMA query_only=ON')
-        max_turn_id = conn.execute('SELECT COALESCE(MAX(id),0) FROM turns').fetchone()[0]
-        human = host.config['session_control']['human_id']
-        owned = conn.execute(
-            'SELECT chat_id,thread_id,codex_thread_id FROM sessions WHERE creator_user_id=? '
-            'AND codex_thread_id IS NOT NULL ORDER BY chat_id,thread_id LIMIT 257', (human,)).fetchall()
-        if len(owned) > 256:
-            raise ValueError('Owned session inventory exceeds the observation bound')
-    return {'max_turn_id': max_turn_id, 'owned': [list(row) for row in owned]}
-
-
-def observer(binary):
-    from scripts.activity_indicator import Native
-
-    class Observer(Native):
-        def rpc(self, method, params):
-            if method not in ('thread/loaded/list', 'thread/turns/list'):
-                return super().rpc(method, params)
-            self.sequence += 1
-            request = self.sequence
-            self.send(dict(id=request, method=method, params=params))
-            deadline = time.monotonic() + 4
-            while time.monotonic() < deadline:
-                item = self.messages.get(timeout=max(.01, deadline - time.monotonic()))
-                if item.get('id') == request:
-                    if 'error' in item:
-                        raise RuntimeError('Native collector observation refused')
-                    return item['result']
-            raise TimeoutError('Native observation expired')
-
-    return Observer(binary)
-
-
-# Thread states that cannot hold a running turn. An 'active' or unreported state is read.
-SETTLED_THREAD_STATES = ('idle', 'notLoaded', 'systemError')
-
-
-def live_turns(reader, thread):
-    """The in-progress turns of one thread, read newest first.
-
-    A thread runs one turn at a time, so a live turn is the newest one: once a
-    page reaches a finished turn, older pages cannot hold a live one. Before
-    2026-12-08 a non-idle thread whose newest 100 turns were all finished
-    (for example a thread left in an error state) was reported as an
-    incomplete observation and refused every selection, including the
-    automatic rollback."""
-    cursor, live = None, []
-    for _ in range(5):
-        page = reader.rpc('thread/turns/list', dict(threadId=thread, cursor=cursor, limit=20,
-                                                    sortDirection='desc', itemsView='notLoaded'))
-        for row in page['data']:
-            if row['status'] != 'inProgress':
-                return live
-            live.append(row['id'])
-        cursor = page.get('nextCursor')
-        if cursor is None:
-            return live
-    raise RuntimeError('Native turn observation incomplete')
-
-
-def observe(app, owned):
-    """Live native Codex turns of the owner's sessions (read-only)."""
-    reader = observer(app)
-    turns = []
-    try:
-        loaded = reader.rpc('thread/loaded/list', {'limit': 256})
-        if loaded.get('nextCursor'):
-            raise RuntimeError('Incomplete loaded thread observation')
-        current = set(loaded['data'])
-        for chat, topic, thread in owned:
-            if thread not in current or reader.status(thread)['type'] in SETTLED_THREAD_STATES:
-                continue
-            turns.extend(dict(chat=chat, topic=topic, thread=thread, turn=turn)
-                         for turn in live_turns(reader, thread))
-    finally:
-        reader.close()
-    if len({(row['thread'], row['turn']) for row in turns}) != len(turns):
-        raise RuntimeError('A live native turn has multiple retained topic bindings')
-    return {'turns': turns}
-
-
-def terminal_native(app, target):
-    reader = observer(app)
-    try:
-        cursor = None
-        for _ in range(5):
-            page = reader.rpc('thread/turns/list', dict(threadId=target['thread'], cursor=cursor, limit=20,
-                                                        sortDirection='desc', itemsView='notLoaded'))
-            for item in page['data']:
-                if item['id'] == target['turn']:
-                    return item['status']
-            cursor = page.get('nextCursor')
-            if not cursor:
-                break
-        return 'unconfirmed'
-    finally:
-        reader.close()
-
-
-def collector_exists(host, target, before_count):
-    with readonly(host.state) as conn:
-        return conn.execute(
-            """SELECT 1 FROM turns t JOIN native_collections c ON c.local_turn=t.id
-               WHERE t.native_thread_id=? AND c.first_turn=? AND t.id>? AND t.status IN ('running','completed')
-               LIMIT 1""", (target['thread'], target['turn'], before_count)).fetchone() is not None
-
-
-def attach(host, binary, profile, target, before_count):
-    """Ask the successor to collect one live native turn the predecessor was collecting."""
-    app = host.config['codex']['binary']
-    after = observe(app, [(target['chat'], target['topic'], target['thread'])])
-    if not any(row['turn'] == target['turn'] for row in after['turns']):
-        terminal = terminal_native(app, target)
-        if terminal in ('completed', 'interrupted', 'failed'):
-            return 'same_turn_terminal_observed'
-        return 'native_turn_outcome_unconfirmed'
-    proc = subprocess.run([str(binary), '--control', str(profile), 'attach-active',
-                           *map(str, (target['chat'], target['topic'], target['thread'], target['turn']))],
-                          capture_output=True, text=True, timeout=12)
-    deadline = time.monotonic() + 7
-    while time.monotonic() < deadline:
-        if collector_exists(host, target, before_count):
-            return 'same_turn_collector_observed'
-        time.sleep(.18)
-    try:
-        receipt = json.loads(proc.stdout)
-    except (TypeError, ValueError):
-        receipt = None
-    result = receipt.get('result') if isinstance(receipt, dict) else None
-    acknowledged = (proc.returncode == 0 and isinstance(result, dict) and receipt.get('ok') is True
-                    and result.get('state') == 'attachment_queued'
-                    and result.get('native_thread') == target['thread']
-                    and result.get('native_turn') == target['turn'])
-    return 'attachment_ack_without_collector' if acknowledged else 'same_turn_attachment_unconfirmed'
-
-
-def reconcile_native(host, binary, profile, retained, outcome_path, before_count):
-    """Every live native Codex turn is collected by the successor, or its outcome is recorded."""
-    app = host.config['codex']['binary']
-    current = observe(app, db_state(host)['owned'])
-    turns = {(turn['thread'], turn['turn']): turn
-             for group in (retained['native_before'], retained['native_at_stop'], current)
-             for turn in group['turns']}
-    previous = {(row['thread'], row['turn']): row for row in retained['collectors']}
-    for identity, turn in turns.items():
-        existing = previous.get(identity)
-        if existing and existing['outcome'] in ('same_turn_collector_observed', 'same_turn_completed'):
-            continue
-        terminal = terminal_native(app, turn)
-        if terminal == 'completed':
-            outcome = 'same_turn_completed'
-        elif terminal in ('failed', 'interrupted'):
-            outcome = 'same_turn_' + terminal
-        elif terminal == 'inProgress' and collector_exists(host, turn, before_count):
-            outcome = 'same_turn_collector_observed'
-        elif existing:
-            continue  # Observation may settle an original attachment. Never submit it twice.
-        elif terminal != 'inProgress':
-            outcome = 'native_turn_outcome_unconfirmed'
-        else:
-            # Store intent before crossing the owner socket.
-            row = {**turn, 'outcome': 'same_turn_attachment_unconfirmed'}
-            retained['collectors'].append(row)
-            write_json(outcome_path, retained)
-            result = attach(host, binary, profile, turn, before_count)
-            if result == 'same_turn_terminal_observed':
-                result = 'same_turn_' + terminal_native(app, turn)
-            row['outcome'] = result
-            write_json(outcome_path, retained)
-            continue
-        if existing:
-            existing['outcome'] = outcome
-        else:
-            retained['collectors'].append({**turn, 'outcome': outcome})
-        write_json(outcome_path, retained)
-    return all(row['outcome'] in ('same_turn_collector_observed', 'same_turn_completed')
-               for row in retained['collectors'])
-
-
-def carry_unconfirmed_collectors(binary, live, native):
-    """Keep a prior uncertain attachment tied to its exact live native turn."""
-    receipt = Path(binary).parent / 'rolling-selection-receipt.json'
-    if not receipt.exists():
-        return []
-    previous = json.loads(receipt.read_text())
-    if previous.get('phase') != 'serving' or previous.get('pid') != live:
-        return []
-    if previous.get('sha256') != digest(binary):
-        raise RuntimeError('Prior collector receipt does not match the loaded binary')
-    active = {(turn['thread'], turn['turn']) for turn in native['turns']}
-    uncertain = {'same_turn_attachment_unconfirmed', 'attachment_ack_without_collector'}
-    return [row.copy() for row in previous.get('collectors', [])
-            if row['outcome'] in uncertain and (row['thread'], row['turn']) in active]
-
-
-# ------------------------------------------------------------------ rollout fence
-
-CONTROL_ATTEMPTS = 5
 # As CANARY_CONTROL_BUSY in daimon_deploy.py: capacity, not a verdict.
 CONTROL_BUSY = re.compile(r'Broken pipe|Connection reset|early eof|unexpected ?end of file|UnexpectedEof|control busy',
                           re.IGNORECASE)
-
-
-def rollout_control(binary, settings, verb, rollout_id, seconds=None, sleep=time.sleep):
-    """One operation on the rollout fence, asked again while the socket is busy.
-
-    Every operation names its own fence, so asking twice is the same operation."""
-    command = [str(binary), '--control', str(settings), 'rollout', verb, str(rollout_id)]
-    if seconds is not None:
-        command.append(str(int(seconds)))
-    for attempt in range(CONTROL_ATTEMPTS):
-        result = subprocess.run(command, capture_output=True, text=True, timeout=8)
-        if not result.returncode:
-            break
-        said = f'{result.stderr.strip()[-200:]} {result.stdout.strip()[-200:]}'.strip()
-        if attempt and verb == 'cancel' and 'changed or expired' in said:
-            # The attempt whose answer was lost had cancelled it, or it expired.
-            return {'rollout': str(rollout_id), 'armed': False}
-        if attempt + 1 == CONTROL_ATTEMPTS or not CONTROL_BUSY.search(said):
-            raise RuntimeError(f'Gateway rollout {verb} control failed: {said}')
-        sleep(1.0)
-    reply = json.loads(result.stdout)
-    accepted = reply.get('result')
-    if reply.get('ok') is not True or not isinstance(accepted, dict) or accepted.get('rollout') != str(rollout_id):
-        raise RuntimeError(f'Gateway rollout {verb} receipt did not match the operation')
-    return accepted
 
 
 def silent(binary, settings, seconds=SILENT_SECONDS, ask=8, sleep=time.sleep):
@@ -711,7 +326,7 @@ def silent(binary, settings, seconds=SILENT_SECONDS, ask=8, sleep=time.sleep):
     'Busy' counts as silence here: a Gateway whose places are all taken by requests
     that never end says so to the next ones. Any other reply, an error included,
     comes from a Gateway that works."""
-    command = [str(binary), '--control', str(settings), 'rollout', 'status', str(uuid.uuid4())]
+    command = [str(binary), '--control', str(settings), 'coordination', 'graph', '{"limit":1}']
     deadline = time.monotonic() + seconds
     while True:
         try:
@@ -725,53 +340,9 @@ def silent(binary, settings, seconds=SILENT_SECONDS, ask=8, sleep=time.sleep):
         sleep(1.0)
 
 
-@contextmanager
-def no_fence():
-    """For a silent Gateway: it admits nothing, and it cannot arm a fence."""
-    yield None, lambda: None
-
-
-@contextmanager
-def collector_fence(host, binary, settings, writer_pid, adopted=None):
-    """Fence only the current writer; no SQLite transaction crosses a restart.
-
-    With 'adopted' the fence (the deploy's admission pause) belongs to the caller:
-    it is checked, never armed or cancelled here."""
-    rollout_id = adopted or str(uuid.uuid4())
-
-    def ensure_ready():
-        status = rollout_control(binary, settings, 'status', rollout_id)
-        if (status.get('armed') is not True or status.get('ready') is not True
-                or (status.get('expires_at') or 0) <= time.time() + 10):
-            raise RuntimeError('Current Gateway rollout fence is not ready')
-
-    try:
-        if adopted:
-            status = rollout_control(binary, settings, 'status', rollout_id)
-            if status.get('armed') is not True:
-                raise RuntimeError('The adopted rollout fence is not armed')
-        else:
-            status = rollout_control(binary, settings, 'begin', rollout_id)
-        deadline = time.monotonic() + 12
-        while status.get('armed') is True and status.get('ready') is not True:
-            if time.monotonic() >= deadline:
-                raise RuntimeError('A portable turn still lacks its resident binding')
-            time.sleep(0.2)
-            status = rollout_control(binary, settings, 'status', rollout_id)
-        ensure_ready()
-        yield rollout_id, ensure_ready
-    finally:
-        if not adopted and pid(host.unit) == writer_pid:
-            # Acknowledgment can be lost. Inspect only this operation and
-            # cancel it once if the same predecessor still owns the slot.
-            status = rollout_control(binary, settings, 'status', rollout_id)
-            if status.get('armed') is True:
-                rollout_control(binary, settings, 'cancel', rollout_id)
-
-
 # ------------------------------------------------------------------ roll
 
-def roll(next_binary, next_profile, next_sha, fence=None, recover_resident=None):
+def roll(next_binary, next_profile, next_sha):
     """Use the already active owner socket; restart only the Gateway unit."""
     next_binary, next_profile = Path(next_binary).resolve(), Path(next_profile).resolve()
     host = load_host(next_profile)
@@ -784,24 +355,18 @@ def roll(next_binary, next_profile, next_sha, fence=None, recover_resident=None)
     if digest(next_binary) != next_sha:
         raise RuntimeError('The selected binary does not match its SHA-256')
     current_config = tomllib.loads(current_profile.read_text())
-    if receiving_roots(current_profile, host.config) != receiving_roots(next_profile, host.config):
-        raise RuntimeError('Resident state roots differ between the profiles')
-    if current_config['db_path'] != host.config['db_path']:
-        raise RuntimeError('The profiles name different journals')
+    if any(current_config[key] != host.config[key] for key in ('db_path', 'session_control')):
+        raise RuntimeError('The profiles differ in journal or owner control')
     if any(prop(host.unit, key) for key in ('Job', 'ExecStop', 'ExecStopPost')):
         raise RuntimeError('The Gateway unit has a pending job or stop hooks')
     for binary, settings in ((current_binary, current_profile), (next_binary, next_profile)):
         subprocess.run([str(binary), '--preflight', str(settings)], check=True, timeout=18)
-    # A deploy armed its fence before this, so its Gateway answered. A rollback
-    # has none, and may be here because the serving Gateway hangs.
-    hung = fence is None and silent(current_binary, current_profile)
-    fenced = no_fence() if hung else collector_fence(host, current_binary, current_profile, live, fence)
-    with fenced as (rollout_id, ensure_ready):
-        return roll_preflighted(host, (live, current_binary, current_profile), (next_binary, next_profile, next_sha),
-                                rollout_id, ensure_ready, recover_resident, hung)
+    # It may be here because the serving Gateway hangs.
+    return roll_preflighted(host, (live, current_binary, current_profile), (next_binary, next_profile, next_sha),
+                            silent(current_binary, current_profile))
 
 
-def roll_preflighted(host, previous, selected, rollout_id, ensure_ready, recover_resident, hung=False):
+def roll_preflighted(host, previous, selected, hung=False):
     live, current_binary, current_profile = previous
     next_binary, next_profile, next_sha = selected
     before = host.selector.read_bytes()
@@ -814,36 +379,9 @@ def roll_preflighted(host, previous, selected, rollout_id, ensure_ready, recover
     owner_inode = owned_listener(host)
     projection = host.socket.with_name(host.socket.name + '.projection')
     projection_inode = projection.stat().st_ino if projection.exists() else None
-    active = resident_rows(host)
-    previous_adoptions = verify_resident_adoptions(host, active, set())
-    previously_adopted = {local for local, evidence in previous_adoptions.items()
-                          if evidence.get('collector') == 'adopted'}
-    required_adoptions = set(previously_adopted)
-    if recover_resident is not None:
-        if recover_resident not in active:
-            raise RuntimeError('Requested resident recovery is no longer a live attempt')
-        required_adoptions.add(recover_resident)
-    gateway_cgroup = cgroup_of(live)
-    workers = {}
-    for local, (_, native, attempt, _, _) in active.items():
-        if not (native and attempt):
-            raise RuntimeError(f'Portable turn {local} has no retained resident binding')
-        worker = broker_pid(attempt)
-        worker_cgroup = cgroup_of(worker)
-        if worker_cgroup == gateway_cgroup:
-            raise RuntimeError(f'Portable turn {local} shares the Gateway cgroup')
-        workers[local] = (worker, worker_cgroup)
-    db_read = db_state(host)
-    initial_native = observe(host.config['codex']['binary'], db_read['owned'])
     retained = {'schema': 'daimon-deploy.rolling-selection/v1', 'phase': 'prepared', 'sha256': next_sha,
                 'previous_sha256': digest(current_binary), 'binary': str(next_binary), 'profile': str(next_profile),
-                'native_before': initial_native, 'native_at_stop': initial_native,
-                'stopped_max_id': db_read['max_turn_id'],
-                'collectors': carry_unconfirmed_collectors(current_binary, live, initial_native),
-                'resident_before': active, 'resident_adoption_before': previous_adoptions,
-                'portable_fence': rollout_id, 'predecessor_silent': hung, 'protected_pids': protected, 'activity_before': activity_before,
-                'independent_resident_pids': {local: worker[0] for local, worker in workers.items()},
-                'worker_process_before': {local: worker_process_identity(*worker) for local, worker in workers.items()}}
+                'predecessor_silent': hung, 'protected_pids': protected, 'activity_before': activity_before}
     outcome = next_binary.parent / 'rolling-selection-receipt.json'
     if outcome.exists():
         raise RuntimeError(f'{outcome} already exists; move it aside first')
@@ -852,7 +390,7 @@ def roll_preflighted(host, previous, selected, rollout_id, ensure_ready, recover
         retained['phase'] = phase
         write_json(outcome, retained)
 
-    def verify(binary, settings, required, restarted_at, recovery=None):
+    def verify(binary, settings, restarted_at):
         actual = verify_selected(host, binary, settings)
         if actual == live or owned_listener(host) != owner_inode:
             raise RuntimeError('The successor did not take over the held owner socket')
@@ -860,25 +398,6 @@ def roll_preflighted(host, previous, selected, rollout_id, ensure_ready, recover
             raise RuntimeError('A protected service changed during the roll')
         if projection_inode is not None and projection.stat().st_ino != projection_inode:
             raise RuntimeError('The owner projection socket changed')
-        after = resident_rows(host, active)
-        if set(after) != set(active):
-            raise RuntimeError('Resident turns changed during the roll')
-        successor_cgroup = cgroup_of(actual)
-        retained['worker_process_after'] = {}
-        for local, old in active.items():
-            new = after[local]
-            if new[:3] != old[:3] or new[3] < old[3]:
-                raise RuntimeError(f'Resident turn {local} binding changed')
-            if new[-1] == 'running':
-                worker = broker_pid(new[2])
-                scope = cgroup_of(worker)
-                if (worker, scope) != workers[local] or scope == successor_cgroup:
-                    raise RuntimeError(f'Resident worker of turn {local} changed')
-                retained['worker_process_after'][local] = worker_process_identity(worker, scope)
-        retained['resident_after'] = after
-        retained['resident_adoption_after'] = verify_resident_adoptions(host, active, required, recovery)
-        retained['codex_continuity_confirmed_at_roll'] = reconcile_native(
-            host, binary, settings, retained, outcome, retained['stopped_max_id'])
         if activity_pid:
             retained['activity_after'] = activity_health(host, activity_pid, restarted_at)
         retained['protected_pids_after'] = protected_pids(host)
@@ -892,11 +411,10 @@ def roll_preflighted(host, previous, selected, rollout_id, ensure_ready, recover
         service('daemon-reload')
         if pid(host.unit) != live or prop(host.listener, 'ActiveState') != 'active':
             raise RuntimeError('The Gateway changed before the restart')
-        ensure_ready()
         retained['predecessor_killed'] = restart(host.unit, live if hung else None)
         restarted_at = time.time()
         retained['restart_observed_at'] = restarted_at
-        retained['pid'] = verify(next_binary, next_profile, required_adoptions, restarted_at, recover_resident)
+        retained['pid'] = verify(next_binary, next_profile, restarted_at)
         save('serving')
         return retained
     except BaseException as error:
@@ -914,76 +432,24 @@ def roll_preflighted(host, previous, selected, rollout_id, ensure_ready, recover
             retained['candidate_killed'] = restart(host.unit, candidate)
             restarted_at = time.time()
             retained['restart_observed_at'] = restarted_at
-            retained['rollback_pid'] = verify(current_binary, current_profile, previously_adopted, restarted_at)
+            retained['rollback_pid'] = verify(current_binary, current_profile, restarted_at)
             save('compatible-rollback-observed')
         raise
 
 
-def resident_readiness():
-    """Count live cut candidates without printing conversation or custody data."""
-    host = load_host()
-    live = pid(host.unit)
-    gateway_scope = cgroup_of(live)
-    ready = {name: 0 for name in PORTABLE_HARNESSES}
-    unclear = {name: 0 for name in PORTABLE_HARNESSES}
-    for harness, thread, attempt, cursor, _ in resident_rows(host).values():
-        if harness not in ready:
-            continue
-        if thread and attempt and isinstance(cursor, int):
-            try:
-                worker = broker_pid(attempt)
-                if worker > 0:
-                    scope = cgroup_of(worker)
-                    if scope != gateway_scope and worker_process_identity(worker, scope) is not None:
-                        ready[harness] += 1
-                        continue
-            except (FileNotFoundError, ProcessLookupError):
-                pass  # A worker may finish during this read-only sample.
-        unclear[harness] += 1
-    ready['codex'] = len(observe(host.config['codex']['binary'], db_state(host)['owned'])['turns'])
-    if pid(host.unit) != live:
-        raise RuntimeError('Gateway changed during the readiness sample')
-    return {'continuity_candidates': ready, 'unconfirmed_portable_workers': unclear,
-            'missing_harnesses': sorted(name for name, count in ready.items() if count == 0)}
-
-
-USAGE = ('Use --roll BINARY PROFILE SHA256 [--fence UUID] [--recover-resident LOCAL_TURN] '
-         'or --resident-readiness')
-
-
-def parse(args):
-    if args == ['--resident-readiness']:
-        return {'action': 'readiness'}
-    if len(args) < 4 or args[0] != '--roll':
-        raise SystemExit(USAGE)
-    parsed = {'action': 'roll', 'binary': args[1], 'profile': args[2], 'sha': args[3],
-              'fence': None, 'recover': None}
-    rest = args[4:]
-    while rest:
-        if len(rest) < 2:
-            raise SystemExit(USAGE)
-        flag, value, rest = rest[0], rest[1], rest[2:]
-        if flag == '--fence':
-            parsed['fence'] = str(uuid.UUID(value))
-        elif flag == '--recover-resident' and value.isdecimal():
-            parsed['recover'] = int(value)
-        else:
-            raise SystemExit(USAGE)
-    return parsed
+USAGE = 'Use --roll BINARY PROFILE SHA256'
 
 
 def main(args):
     os.umask(0o077)
-    parsed = parse(args)
-    if parsed['action'] == 'readiness':
-        print(json.dumps(resident_readiness(), ensure_ascii=False))
-        return 0
+    if len(args) != 4 or args[0] != '--roll':
+        raise SystemExit(USAGE)
     try:
-        roll(parsed['binary'], parsed['profile'], parsed['sha'], parsed['fence'], parsed['recover'])
+        roll(*args[1:])
     except Exception as error:  # noqa: BLE001  the receipt holds the details
         print(f'selection failed: {type(error).__name__}: {error}', file=sys.stderr)
         return EXIT_SELECTION_FAILED
-    print(json.dumps({'serving': parsed['binary']}))
+    print(json.dumps({'serving': args[1]}))
     return 0
 
 

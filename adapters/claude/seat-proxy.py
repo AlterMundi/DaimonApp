@@ -44,10 +44,10 @@ Anthropic API. The response streams back unchanged.
   a native session is classified in memory (a fresh human prompt, an automatic
   continuation, or work inside the running turn) and counted with the tokens
   its answer used. Spend and volume without a human message raise alerts and
-  never stop a session. A session its body's loop guard judged stuck or
-  repeating (POST /daimon/loop-verdict) keeps its slot but is never moved:
-  when its slot runs out it gets a 429 that says so and waits. A valid loop
-  floats and moves like any session. A caller can ask the same for itself: with
+  never stop a session. Automatic work
+  floats and moves like any session, unless the pool file says
+  "loopAware": false: then, past the bounds, it keeps its slot and waits with a
+  429 that says so. A caller can ask that for itself: with
   the header `x-daimon-never-moved: 1` a request reaches one seat at most and its
   session stays on that seat. The provider's first 429 is returned as it is;
   while the seat is out the session gets a 429 with its reset, or a 529 where
@@ -132,8 +132,6 @@ LENGTH = re.compile(r"[0-9]{1,10}")
 ALLOWED = {("POST", "/v1/messages"), ("POST", "/v1/messages/count_tokens")}
 # The body's declaration of who started a typed turn (pool breaker); never forwarded.
 TURN_ORIGIN = ("POST", "/daimon/turn-origin")
-# The body's loop guard verdict on one session (pool breaker); never forwarded.
-LOOP_VERDICT = ("POST", "/daimon/loop-verdict")
 NEVER_MOVED = "x-daimon-never-moved"
 NEVER_MOVED_ASKED = ("GET", "/daimon/never-moved")
 MAX_BODY = 64 * 1024 * 1024
@@ -462,8 +460,6 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log, 
                 return self.refuse(413, "request_too_large", close=True)
             if (self.command, self.path.split("?")[0]) == TURN_ORIGIN:
                 return self.turn_origin(length)
-            if (self.command, self.path.split("?")[0]) == LOOP_VERDICT:
-                return self.loop_verdict(length)
             if (self.command, self.path.split("?")[0]) == NEVER_MOVED_ASKED:
                 self.send_response(204)
                 self.end_headers()
@@ -508,25 +504,6 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log, 
             self.send_header("Content-Length", "0")
             self.end_headers()
 
-        def loop_verdict(self, length):
-            """Record the body's loop guard verdict on one session: session and verdict only."""
-            if length > 4096:
-                return self.refuse(413, "request_too_large", close=True)
-            try:
-                value = json.loads(self.rfile.read(length) or b"{}")
-                session = value["session"]
-                if (not isinstance(session, str) or not SESSION.fullmatch(session)
-                        or not set(value) <= {"session", "verdict", "decision"}):
-                    raise ValueError
-                pooler.loop_verdict(pooler.load_pool(pool_path), key=body_name + ":" + session,
-                                    verdict=value["verdict"], decision=value.get("decision"))
-            except (ValueError, KeyError, TypeError):
-                return self.refuse(400, "invalid_loop_verdict")
-            log({"body": body_name, "event": "loop_verdict", "verdict": value["verdict"]})
-            self.send_response(204)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-
         def failover_refused(self, refusal):
             if refusal.get("refused") == pooler.NEVER_MOVED:
                 status = 429 if "resetsAt" in refusal else 529
@@ -536,10 +513,9 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log, 
                                    refusal.get("resetsAt"))
             log({"body": body_name, "event": "breaker_failover_refused", "reason": refusal.get("refused"),
                  "status": 429})
-            return self.refuse(429, f"{pooler.FAILOVER_REFUSED}: {refusal.get('refused')}. The loop guard "
-                               "judged this session's loop stuck or repeating, so the Claude pool does not move "
-                               "it to another seat. It waits for its own seat, a human message in this "
-                               "session, a progress verdict, or the owner's release.", refusal.get("resetsAt"))
+            return self.refuse(429, f"{pooler.FAILOVER_REFUSED}: {refusal.get('refused')}. Its automatic "
+                               "work passed the bound, so the Claude pool does not move it to another seat. It "
+                               "waits for its own seat, a human message in this session, or the owner's release.", refusal.get("resetsAt"))
 
         def held(self, refusal):
             log({"body": body_name, "event": "breaker_held", "reason": refusal.get("held"), "status": 403})

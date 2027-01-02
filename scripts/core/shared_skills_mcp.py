@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The daimon's shared skills as an MCP server over standard input and output,
 for harnesses that do not take Claude plugins (Antigravity, Codex). It gives
-what the old engine's worker gave agy (`adapters/acp/shared-skills.mjs`): the
+what the Gateway's worker gave agy (`adapters/acp/shared-skills.mjs`): the
 catalog of skills and the text of one, read-only, with the same bounds.
 
   shared_skills_mcp.py --skills /home/debian/.agents/skills

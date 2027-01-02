@@ -13,15 +13,13 @@ the procedure of the 2026-12-10 fleet updates (up17.sh) made release-agnostic:
 
 1. stage /opt/daimon-gateway/releases/TAG and /var/lib/daimon-app/TAG-conversation
    (immutable; manifests verified in the body);
-2. wait for zero non-terminal turns (bounded); busy is a deferral, nothing changed;
-3. back up every live file naming the serving release, the Gateway and console
-   configuration, the console adapter links and the journal (SQLite backup);
-4. rewrite the serving tag to TAG in those live files only and repoint the
-   console adapter links (profile and identity otherwise untouched), reload
-   systemd, run the candidate's --preflight, worker and console profile checks;
-   any failure restores the backup before anything restarts;
-5. one Gateway restart (gated again on zero non-terminal turns), the App follows;
-6. verify: the unit serves TAG's binary (sha256 = release.json), the App serves
+2. back up every live file naming the serving release, the Gateway configuration
+   and the journal (SQLite backup);
+3. rewrite the serving tag to TAG in those live files only, reload systemd and
+   run the candidate's --preflight; a failure restores the backup before
+   anything restarts;
+4. one Gateway restart, the App follows;
+5. verify: the unit serves TAG's binary (sha256 = release.json), the App serves
    TAG-conversation, health 200, owner control reads (heartbeat status, input
    workspace) and the per-body checks of body.json; the Gateway stays up for a
    short watch. A failure restores the backup and restarts the previous release.
@@ -49,22 +47,14 @@ SCHEMA = "daimon-deploy.fleet-body/v1"
 REL_ROOT = Path("/opt/daimon-gateway/releases")
 CONV_ROOT = Path("/var/lib/daimon-app")
 TAG_RE = re.compile(r"^gateway-\d{4}\.\d{2}\.\d{2}\.\d+$")
-TERMINAL = {"completed", "failed", "cancelled", "canceled", "interrupted", "aborted", "superseded", "rejected",
-            "expired", "abandoned", "not_submitted", "refused"}
 EXIT_OK, EXIT_RESTORED, EXIT_USAGE = 0, 1, 2
-EXIT_ROLLED_BACK, EXIT_ROLLBACK_FAILED, EXIT_BUSY = 71, 72, 75
+EXIT_ROLLED_BACK, EXIT_ROLLBACK_FAILED = 71, 72
 MAX_SCAN_BYTES = 4 << 20
 
-GATE_CODE = """
-import sqlite3,sys,json
-c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True,timeout=10)
-s=dict(c.execute('select status,count(*) from turns group by 1').fetchall())
-print(json.dumps({'status':s,'turns':sum(s.values())}))
-"""
 BACKUP_CODE = """
 import sqlite3,sys
 s=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True,timeout=30);d=sqlite3.connect(sys.argv[2]);s.backup(d)
-print(d.execute('select count(*) from turns').fetchone()[0],d.execute('pragma integrity_check').fetchone()[0])
+print(d.execute('pragma integrity_check').fetchone()[0])
 """
 
 
@@ -99,14 +89,9 @@ def load_spec(value):
     spec.setdefault("search", [ "/etc/systemd/system", str(home / ".config"), str(home / ".local/libexec"),
                                 str(home / ".local/state/daimon-conversation/dashboard.toml"),
                                 str(home / ".claude-body/settings.json")])
-    spec.setdefault("console_state", str(home / ".local/state/dm-claude-console"))
-    spec.setdefault("console_profiles", str(home / ".config/dm-claude-console"))
-    spec.setdefault("owner_profile", str(home / ".config/daimon-gateway/claude-owner-profile.json"))
     spec.setdefault("stop_units", [spec["gateway_unit"]])
     spec.setdefault("watch_units", [])
-    spec.setdefault("consoles", [])
     spec.setdefault("user_units", False)
-    spec.setdefault("gate_minutes", 15)
     spec.setdefault("watch_seconds", 60)
     spec.setdefault("min_free_gb", 2)
     spec.setdefault("verify", {})
@@ -161,24 +146,6 @@ def serving(spec):
     return out
 
 
-def gate(spec):
-    result = run(as_user(spec, ["python3", "-I", "-c", GATE_CODE, spec["journal_db"]]), timeout=60)
-    if result.returncode:
-        raise Failed(f"journal unreadable: {result.stderr.strip()[-300:]}")
-    value = json.loads(result.stdout)
-    value["nonterminal"] = sum(v for k, v in value["status"].items() if k not in TERMINAL)
-    return value
-
-
-def wait_quiet(spec, minutes, sleep=time.sleep, clock=time.monotonic):
-    deadline = clock() + 60 * minutes
-    while True:
-        observed = gate(spec)
-        if observed["nonterminal"] == 0 or clock() >= deadline:
-            return observed
-        sleep(20)
-
-
 # ---------------------------------------------------------------- files
 
 def live_files(spec, tag):
@@ -211,31 +178,6 @@ def live_files(spec, tag):
                 if not skip(name):
                     consider(Path(directory) / name)
     return sorted(found)
-
-
-def adapter_links(spec):
-    """Console adapter links naming any release (CONSOLE_STATE/<topic>/adapter)."""
-    root = Path(spec["console_state"])
-    links = {}
-    if root.is_dir():
-        for entry in sorted(root.iterdir()):
-            link = entry / "adapter"
-            if link.is_symlink():
-                target = os.readlink(link)
-                if target.startswith(str(REL_ROOT) + "/"):
-                    links[str(link)] = target
-    return links
-
-
-def set_link(path, target):
-    path = Path(path)
-    owner = path.lstat()
-    staged = path.with_name(f".adapter.fleet.{os.getpid()}")
-    if staged.is_symlink() or staged.exists():
-        staged.unlink()
-    staged.symlink_to(target)
-    os.lchown(staged, owner.st_uid, owner.st_gid)
-    os.replace(staged, path)
 
 
 def rewrite(files, old, new):
@@ -297,7 +239,7 @@ def free_gb(path="/"):
 
 # ---------------------------------------------------------------- backup / restore
 
-def backup(spec, files, new, links):
+def backup(spec, files, new):
     stamp = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     root = Path(spec["backups"]) / f"pre-{new}-{stamp}"
     owner = pwd.getpwnam(spec["service_user"])
@@ -309,16 +251,11 @@ def backup(spec, files, new, links):
         if result.returncode:
             raise Failed(f"backup tar: {result.stderr.strip()[-300:]}")
     (root / "files.json").write_text(json.dumps(files))
-    (root / "links.json").write_text(json.dumps(links))
     config_dir = Path(spec["config"]).parent
     # cp -a keeps owners: a root-owned copy restored over the profile locks the service user out
-    copies = [(config_dir, root / "config-daimon-gateway")]
-    if Path(spec["console_profiles"]).is_dir():
-        copies.append((Path(spec["console_profiles"]), root / "dm-claude-console"))
-    for source, target in copies:
-        result = run(["cp", "-a", source, target], timeout=300)
-        if result.returncode:
-            raise Failed(f"backup copy {source}: {result.stderr.strip()[-300:]}")
+    result = run(["cp", "-a", config_dir, root / "config-daimon-gateway"], timeout=300)
+    if result.returncode:
+        raise Failed(f"backup copy {config_dir}: {result.stderr.strip()[-300:]}")
     config_stat = Path(spec["config"]).stat()
     (root / "config-owner.json").write_text(json.dumps([config_stat.st_uid, config_stat.st_gid, config_stat.st_mode]))
     journal = root / "journal.sqlite3"
@@ -346,9 +283,6 @@ def restore_files(spec, root):
             pwd.getpwnam(spec["service_user"]).pw_uid, pwd.getpwnam(spec["service_user"]).pw_gid, 0o100600)
         os.chown(config, uid, gid)
         os.chmod(config, mode & 0o7777)
-    for link, target in json.loads((root / "links.json").read_text()).items():
-        if Path(link).is_symlink():
-            set_link(link, target)
 
 
 def daemon_reload(spec):
@@ -375,32 +309,11 @@ def control(spec, binary, *args, attempts=12, sleep=time.sleep):
     raise Failed(f"owner control {' '.join(args)}: {str(last)[-300:]}")
 
 
-def candidate_checks(spec, release, sleep=time.sleep):
-    """Preflight of the candidate with the rewritten profile, worker and console profile checks."""
-    checks = []
+def preflight(spec, release):
+    """Preflight of the candidate with the rewritten configuration."""
     result = run(as_user(spec, [release / "daimon-gateway", "--preflight", spec["config"]]), timeout=120)
-    checks.append({"check": "preflight", "ok": result.returncode == 0,
-                   "detail": (result.stdout + result.stderr).strip()[-300:]})
-    worker = release / "adapters/claude/gateway-worker.mjs"
-    if spec.get("node") and Path(spec["owner_profile"]).exists() and worker.exists():
-        result = run(as_user(spec, [spec["node"], worker, "--check-profile", spec["owner_profile"]]), timeout=120)
-        checks.append({"check": "worker_profile", "ok": result.returncode == 0,
-                       "detail": (result.stderr or result.stdout).strip()[-300:]})
-    for console in spec["consoles"]:
-        profile = Path(spec["console_profiles"]) / console
-        argv = as_user(spec, ["python3", release / "adapters/claude/console-worker.py", "--check-profile", profile])
-        result = run(argv, timeout=120)
-        attempts = 1
-        if result.returncode != 0:
-            # The check verifies the console's subscription live; one failed
-            # verification (Eko default-46, 2026-12-16) is retried once before
-            # it fails the whole update. A real profile fault fails twice.
-            sleep(10)
-            result = run(argv, timeout=120)
-            attempts = 2
-        checks.append({"check": f"console {console}", "ok": result.returncode == 0, "attempts": attempts,
-                       "detail": (result.stderr or result.stdout).strip()[-300:]})
-    return checks
+    if result.returncode:
+        raise Failed("candidate preflight: " + (result.stdout + result.stderr).strip()[-300:])
 
 
 def matrix_members(spec):
@@ -423,24 +336,6 @@ def matrix_members(spec):
         raise Failed(f"unsupported members answer: {str(page)[:200]}")
     own = source["being_ref"]
     return sorted(m["home"] for m in page.get("members", []) if m.get("being_ref") != own)
-
-
-def create_harnesses(spec):
-    """Config-equivalent of capabilities.create.empty_profile_harnesses for claude (creation.rs):
-    a configured claude_foreground worker whose --profile is readable JSON authenticated by
-    subscriptionEmail or seatProxy (as the worker accepts), with a topic workspace root."""
-    config = tomllib.loads(Path(spec["config"]).read_text())
-    interaction = config.get("interaction") or {}
-    found = []
-    worker = (interaction.get("claude_foreground") or {}).get("worker_command") or []
-    if "--profile" in worker:
-        try:
-            profile = json.loads(Path(worker[worker.index("--profile") + 1]).read_text())
-        except (OSError, ValueError, IndexError):
-            profile = None
-        if isinstance(profile, dict) and bool(profile.get("subscriptionEmail")) != (profile.get("seatProxy") is not None):
-            found.append("claude")
-    return found
 
 
 def http_ok(url, attempts=12, sleep=time.sleep):
@@ -505,19 +400,6 @@ def verify(spec, tag, sleep=time.sleep):
                 f"{len(members)} members: {', '.join(members)}")
         except (Failed, OSError, KeyError, subprocess.SubprocessError) as error:
             add("matrix_targets", False, str(error)[:300])
-    if spec["verify"].get("create_harness"):
-        harnesses = create_harnesses(spec)
-        add("create_offers", spec["verify"]["create_harness"] in harnesses, f"config-equivalent: {harnesses}")
-    check = release / "scripts/fleet_body_check.py"
-    if check.exists():
-        result = run(as_user(spec, ["python3", "-I", check, "--config", spec["config"], "--gateway-bin", binary,
-                                    "--expect-tag", tag, "--unit", spec["gateway_unit"], "--system",
-                                    "--only", "gateway_release,running_gateway"]), timeout=120)
-        try:
-            failing = [c["check"] for c in json.loads(result.stdout)["checks"] if not c["ok"]]
-        except (ValueError, KeyError):
-            failing = ["unreadable"]
-        add("fleet_body_check", not failing, f"failing {failing}" if failing else "gateway_release, running_gateway")
     pid = main_pid(spec["gateway_unit"])
     sleep(spec["watch_seconds"])
     add("watch", main_pid(spec["gateway_unit"]) == pid and show(spec["gateway_unit"], "ActiveState") == "active",
@@ -560,9 +442,8 @@ def core_file(spec, ref):
 
 
 def drift(spec, tag):
-    """What the fleet update does not carry: live configuration naming another release,
-    hand-installed copies of files the serving release ships, and stale console adapter
-    links. Read-only. These come from hand installs no update route touches (Oliva,
+    """What the fleet update does not carry: live configuration naming another release
+    and hand-installed copies of files the serving release ships. Read-only. These come from hand installs no update route touches (Oliva,
     2026-12-13: a Nov 11 matrix_operator.py copy and a Nov 3 SDK connection)."""
     if not tag:
         return {}
@@ -586,11 +467,8 @@ def drift(spec, tag):
             if ref.startswith(str(REL_ROOT) + "/") or Path(ref).name not in owned or core_file(spec, ref):
                 continue
             copies.setdefault(ref, set()).add(short)
-    links = {link: target for link, target in adapter_links(spec).items()
-             if not target.startswith(str(release) + "/")}
     return {"other_releases": {k: sorted(v) for k, v in sorted(other_releases.items())},
-            "release_owned_copies": {k: sorted(v) for k, v in sorted(copies.items())},
-            "stale_adapter_links": links}
+            "release_owned_copies": {k: sorted(v) for k, v in sorted(copies.items())}}
 
 
 def walk_files(root):
@@ -675,35 +553,19 @@ def update(kit):
         ok, checks = verify(spec, new)
         return finish("serving" if ok else "verify_failed", EXIT_OK if ok else EXIT_RESTORED, checks=checks,
                       note="already serving; verified only")
-    quiet = wait_quiet(spec, spec["gate_minutes"])
-    receipt["gate_before"] = quiet
-    if quiet["nonterminal"]:
-        return finish("deferred_busy", EXIT_BUSY, reason=f"{quiet['nonterminal']} non-terminal turns; nothing changed")
     files = live_files(spec, old)
-    links = adapter_links(spec)
-    root, journal = backup(spec, files, new, links)
-    receipt.update(backup=str(root), journal_backup=journal, files=len(files), links=len(links))
+    root, journal = backup(spec, files, new)
+    receipt.update(backup=str(root), journal_backup=journal, files=len(files))
     release = REL_ROOT / new
     try:
         rewrite(files, old, new)
-        for link in links:
-            set_link(link, str(release / "adapters/claude"))
         receipt["left_old"] = live_files(spec, old)
         receipt["daemon_reload"] = daemon_reload(spec)
-        checks = candidate_checks(spec, release)
-        receipt["candidate_checks"] = checks
-        if not all(c["ok"] for c in checks):
-            raise Failed("candidate checks failed: " + ", ".join(c["check"] for c in checks if not c["ok"]))
-        quiet = wait_quiet(spec, 5)
-        receipt["gate_restart"] = quiet
-        if quiet["nonterminal"]:
-            raise Failed(f"busy at restart: {quiet['nonterminal']} non-terminal turns")
+        preflight(spec, release)
     except (Failed, OSError, subprocess.SubprocessError) as error:
         restore_files(spec, root)
         daemon_reload(spec)
-        busy = str(error).startswith("busy")
-        return finish("deferred_busy" if busy else "prep_failed", EXIT_BUSY if busy else EXIT_RESTORED,
-                      reason=str(error)[:500], restored=True, serving=serving(spec))
+        return finish("prep_failed", EXIT_RESTORED, reason=str(error)[:500], restored=True, serving=serving(spec))
     receipt["restart_at"] = now_iso()
     run(["systemctl", "restart", spec["gateway_unit"]], timeout=300)
     time.sleep(8)

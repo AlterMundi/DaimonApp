@@ -36,6 +36,11 @@ class Case(unittest.TestCase):
         self.assertIn('grew from 1 to 2', grew)
         [new] = self.wrong(key, base="names = 'x'\nleft = []\n")
         self.assertIn('grew from 0 to 1', new)
+        # One taken out of another has the lines that this one had, and no more.
+        out_of = LIST.replace('lines = {lines}', 'lines = {lines}\nout_of = "all of it"').format(lines=2, ends='x')
+        for had, wrong in ((2, []), (1, ["old engine: 'a key' grew from 1 to 2 lines"])):
+            base = LIST.replace('a key', 'all of it').format(lines=had, ends='x')
+            self.assertEqual(left(out_of, {'src/a.rs': key * 2}.__getitem__, ['src/a.rs'], base), wrong)
 
 
 if __name__ == '__main__':

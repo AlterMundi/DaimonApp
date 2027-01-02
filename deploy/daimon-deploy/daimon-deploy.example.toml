@@ -11,10 +11,8 @@ toolchain_bin = "~/.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu/bin"   # o
 unit = "compaii-telegram.service"
 teledaimon_unit = "compaii-teledaimon.service"
 journal_db = "~/.local/state/compaii-telegram/telegram.sqlite3"
-consoles = "~/.local/state/dm-claude-console"
 # User units whose PIDs must not change during a roll (selector and watch).
 protected_units = ["compaii-teledaimon.service", "compaii-telegram-activity.service"]
-drain_minutes = 10
 watch_minutes = 10
 
 # Rolling selector (deploy/daimon-deploy/select.py, shipped in every release).
@@ -50,7 +48,5 @@ app_unit = "telecodex-interaction"
 journal_db = "/home/agent/.local/state/daimon-onboarding/telegram/telegram.sqlite3"
 backups = "/home/agent/.local/state/daimon-onboarding/telegram/backups"
 user_units = true
-node = "/usr/bin/node"
-consoles = ["default-1.json"]
 health = "http://127.0.0.1:8798/health"
 verify = {workspace_harness = "claude"}

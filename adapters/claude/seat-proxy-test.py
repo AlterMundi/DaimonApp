@@ -8,15 +8,11 @@ import os
 from pathlib import Path
 import socket
 import tempfile
-import sys
 import threading
 import time
 import unittest
 from unittest.mock import patch
 
-console_spec = importlib.util.spec_from_file_location("console_worker", Path(__file__).with_name("console-worker.py"))
-console = importlib.util.module_from_spec(console_spec)
-console_spec.loader.exec_module(console)
 spec = importlib.util.spec_from_file_location("seat_proxy", Path(__file__).with_name("seat-proxy.py"))
 proxy = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(proxy)
@@ -297,61 +293,6 @@ class SeatProxyTest(unittest.TestCase):
         connection.close()
         return response.status
 
-    def test_the_console_worker_declares_gateway_turn_origins_over_the_body_channel(self):
-        profile = {"seatProxy": {"socket": str(self.other), "subscriptionType": "team"}}
-        native = "55555555-2222-3333-4444-555555555555"
-        self.assertTrue(console.declare_turn_origin(profile, native, "[Gateway original x]\npeer text", False))
-        self.assertTrue(console.declare_turn_origin(profile, native, "human text", True))
-        pool = pooler.load_pool(str(self.pool))
-        key = "body-b:" + native
-        self.assertEqual(pooler.declared_origin(pool, key=key, digest=pooler.turn_digest(
-            "[Gateway original x]\npeer text")), "automatic")
-        self.assertEqual(pooler.declared_origin(pool, key=key, digest=pooler.turn_digest("human text")), "human")
-        # Not seat-proxied, or no proxy listening: nothing is declared and nothing fails.
-        self.assertFalse(console.declare_turn_origin({}, native, "x", True))
-        self.assertFalse(console.declare_turn_origin(
-            {"seatProxy": {"socket": str(self.root / "absent.sock"), "subscriptionType": "team"}}, native, "x", True))
-        self.assertEqual(Provider.seen, [])
-
-    def verdict(self, session, verdict, decision=None, socket_path=None):
-        connection = UnixHTTPConnection(str(socket_path or self.socket))
-        connection.request("POST", "/daimon/loop-verdict", body=json.dumps(
-            {"session": session, "verdict": verdict, **({"decision": decision} if decision else {})}).encode(),
-            headers={"Content-Type": "application/json"})
-        response = connection.getresponse()
-        response.read()
-        connection.close()
-        return response.status
-
-    def test_a_valid_loop_moves_and_only_a_session_judged_stuck_keeps_its_seat(self):
-        session = "22222222-2222-3333-4444-555555555555"
-        # body-a uses the text heuristic explicitly ("humanSignal": "heuristic").
-        self.assertEqual(self.send(session, body=self.turn(1, "please work on it"))[0], 200)
-        pinned = Provider.seen[-1]["auth"]
-        for count in (3, 5):
-            self.assertEqual(self.send(session, body=self.turn(count, "Stop hook feedback:\ngo on"))[0], 200)
-        self.assertEqual(Provider.seen[-1]["auth"], pinned)  # the current seat keeps serving it
-        # The body's loop guard judged the loop stuck: it keeps its seat and is never moved.
-        self.assertEqual(self.verdict(session, "stuck", "goal_repeating"), 204)
-        Provider.limited.add(pinned)
-        seen = len(Provider.seen)
-        status, body = self.send(session, body=self.turn(7, "result", tool=True))
-        self.assertEqual(status, 429)
-        self.assertIn(b"claude_pool_failover_refused", body)
-        self.assertIn(b"stuck or repeating", body)
-        # The refused seat answered once; the session never reached another seat.
-        self.assertEqual([s["auth"] for s in Provider.seen[seen:]], [pinned])
-        # The loop guard saw progress: a valid loop moves to the next seat, no human needed.
-        self.assertEqual(self.verdict(session, "valid", "decider_progress"), 204)
-        status, _ = self.send(session, body=self.turn(9, "result", tool=True))
-        self.assertEqual(status, 200)
-        self.assertNotEqual(Provider.seen[-1]["auth"], pinned)
-        # Verdicts are closed: anything else is refused and never forwarded.
-        served = len(Provider.seen)
-        for args in ((session, "loop"), ("not a session!", "stuck"), (session, "stuck", "Free text")):
-            self.assertEqual(self.verdict(*args), 400)
-        self.assertEqual(len(Provider.seen), served)
-
     def test_an_automatic_session_keeps_its_seat_when_the_owner_turns_loop_awareness_off(self):
         self.breaker(continuations=2, loopAware=False)
         session = "22222222-2222-3333-4444-555555555556"
@@ -366,28 +307,6 @@ class SeatProxyTest(unittest.TestCase):
         status, _ = self.send(session, body=self.turn(9, "what happened? continue please"))
         self.assertEqual(status, 200)
         self.assertNotEqual(Provider.seen[-1]["auth"], pinned)
-
-    def test_the_loop_guard_tells_the_proxy_its_verdict_over_the_body_channel(self):
-        spec = importlib.util.spec_from_file_location("human_waiting_hook", Path(__file__).with_name("human-waiting-hook.py"))
-        hook = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(hook)
-        native = "66666666-2222-3333-4444-555555555555"
-        route = {"ANTHROPIC_UNIX_SOCKET": str(self.other), "ANTHROPIC_BASE_URL": "http://localhost"}
-        key = "body-b:" + native
-        pool = pooler.load_pool(str(self.pool))
-        self.assertEqual(hook.pool_loop_verdict(str(self.root), native, "tool_loop_stop", route), "stuck")
-        with pooler.closing(pooler.database(pool)) as db:
-            self.assertEqual(pooler.loop_state(db, key), "stuck")
-        self.assertEqual(hook.pool_loop_verdict(str(self.root), native, "decider_progress", route), "valid")
-        with pooler.closing(pooler.database(pool)) as db:
-            self.assertEqual(pooler.loop_state(db, key), "valid")
-        # Not a loop judgment, no session, or no proxy listening: nothing is sent and nothing fails.
-        self.assertIsNone(hook.pool_loop_verdict(str(self.root), native, "goal_yield", route))
-        self.assertIsNone(hook.pool_loop_verdict(str(self.root), None, "goal_loop", route))
-        self.assertIsNone(hook.pool_loop_verdict(str(self.root), native, "goal_loop", {
-            "ANTHROPIC_UNIX_SOCKET": str(self.root / "absent.sock"), "ANTHROPIC_BASE_URL": "http://localhost"}))
-        self.assertEqual(Provider.seen, [])
-
 
     def test_a_running_turn_and_its_subagents_float_to_another_seat_between_requests(self):
         session = "33333333-2222-3333-4444-555555555555"
@@ -425,74 +344,6 @@ class SeatProxyTest(unittest.TestCase):
         self.assertEqual(len(moves), 1)
         self.assertEqual((moves[0]["key"], moves[0]["agents"], moves[0]["originHeadroom"]),
                          ("body-a:" + session, 2, 15.0))
-
-    def test_a_pool_host_console_moves_onto_the_proxy_once_and_only_when_idle(self):
-        native = "44444444-2222-3333-4444-555555555555"
-        workspace = str(self.root / "workspace")
-        slot = self.root / "slot-a" / "config"
-        body = self.root / "body" / "config"
-        body.mkdir(parents=True, mode=0o700)
-        os.chmod(body.parent, 0o700)
-        old = Path(console.cmw.workspace_transcript(str(slot), workspace, native))
-        old.parent.mkdir(parents=True, mode=0o700)
-        old.write_bytes(b'{"turn":1}\n')
-        os.chmod(old, 0o600)
-        state = self.root / "console-state"
-        state.mkdir(mode=0o700)
-        (state / "transcript-path").write_text(str(old))
-        (state / "forwarder-cursor").write_text(json.dumps({"path": str(old), "offset": 11}))
-
-        class FakeConsole:
-            def __init__(self, alive, working):
-                self.state, self.alive, self.busy, self.stopped = state, alive, working, False
-            name = "fixture-console-unit"
-            def server_alive(self):
-                return self.alive
-            def server_pid(self):
-                return 4242 if self.alive else None
-            def running_session(self):
-                return native if self.alive else None
-            def screen(self):
-                return "working" if self.busy else "> "
-            def working(self):
-                return self.busy
-            def stop(self):
-                self.stopped, self.alive = True, False
-
-        profile = {"seatProxy": {"socket": str(self.socket), "subscriptionType": "team"},
-                   "configurationDirectory": str(body), "workspace": workspace}
-        # Busy (a turn or subagents running): this turn keeps the former route; nothing stops.
-        busy = FakeConsole(alive=True, working=True)
-        route = dict(profile)
-        self.assertIsNone(console.adopt_proxy_route(busy, route, native))
-        self.assertEqual((busy.stopped, route["configurationDirectory"]), (False, str(slot)))
-        self.assertFalse(Path(console.cmw.workspace_transcript(str(body), workspace, native)).exists())
-        # Idle: stopped once, history adopted, the forwarder continues at its offset in the copy.
-        # systemd and the process table show it ended (the worker's observed_stop).
-        console.unit_ended = lambda name: True
-        console.native_processes = lambda session: False
-        old.write_bytes(b'{"turn":1}\n{"turn":2}\n')
-        idle = FakeConsole(alive=False, working=False)
-        route = dict(profile)
-        self.assertIsNone(console.adopt_proxy_route(idle, route, native))
-        adopted = Path(console.cmw.workspace_transcript(str(body), workspace, native))
-        self.assertEqual(adopted.read_bytes(), old.read_bytes())
-        self.assertEqual(route["configurationDirectory"], str(body))
-        self.assertEqual(json.loads((state / "forwarder-cursor").read_text()), {"path": str(adopted), "offset": 11})
-        self.assertEqual((state / "transcript-path").read_text(), str(adopted))
-        # Adopted: later turns find nothing to move.
-        self.assertIsNone(console.proxy_route_origin(idle, profile, native))
-        # A diverged body copy is never overwritten; the input stays not submitted.
-        (state / "transcript-path").write_text(str(old))
-        adopted.write_bytes(b'{"turn":"other"}\n{"turn":2}\n{"turn":3}\n')
-        self.assertEqual(console.adopt_proxy_route(idle, dict(profile), native),
-                         "claude_continuation_history_unverified")
-        # Its history is in neither place (a removed copy): held, never begun again as an empty session.
-        old.unlink()
-        self.assertIsNone(console.adopt_proxy_route(idle, dict(profile), native))
-        adopted.unlink()
-        self.assertEqual(console.adopt_proxy_route(idle, dict(profile), native),
-                         "claude_continuation_history_unverified")
 
     def test_only_a_declared_human_turn_counts_as_human_for_a_declaring_body(self):
         self.breaker(turns=2, loopAware=False)  # the counters decide here
@@ -800,23 +651,6 @@ class SeatProxyTest(unittest.TestCase):
         # (4) the proxy has no session storage to move: the only thing that changes on failover is the lease.
         self.assertFalse(any("projects" in p.parts for p in (self.root / "proxy-state").rglob("*")))
 
-    def test_console_profile_keeps_sessions_in_the_body_and_names_no_account(self):
-        path = self.root / "console.json"
-        profile = {"binary": "/bin/claude", "home": str(self.root), "workspace": str(self.root), "topicId": "7",
-                   "model": "opus", "body": {"beingRef": "b"}, "configurationDirectory": str(self.root / "body"),
-                   "seatProxy": {"socket": str(self.socket), "subscriptionType": "team"}}
-        path.write_text(json.dumps(profile))
-        os.chmod(path, 0o600)
-        loaded, _ = console.load_profile(str(path))
-        environment = console.seat_proxy_environment(loaded)
-        self.assertEqual(environment["ANTHROPIC_UNIX_SOCKET"], str(self.socket))
-        self.assertEqual(environment["CLAUDE_CODE_OAUTH_TOKEN"], console.SEAT_PROXY_PLACEHOLDER)
-        for extra in ({"subscriptionEmail": "seat@example.test"}, {"accountPoolFile": str(self.pool)},
-                      {"seatProxy": {"socket": "relative", "subscriptionType": "team"}}):
-            path.write_text(json.dumps({**profile, **extra}))
-            with self.assertRaises(ValueError):
-                console.load_profile(str(path))
-
     def test_peer_uid_socket_serves_only_its_account(self):
         config = json.loads(self.config.read_text())
         remote = self.root / "remote" / "body.sock"
@@ -854,98 +688,6 @@ class SeatProxyTest(unittest.TestCase):
             path.write_text(json.dumps(config))
             with self.assertRaises(ValueError):
                 proxy.load_config(str(path))
-
-    def fake_claude(self, auth):
-        path = self.root / "fake-claude"
-        path.write_text("#!/bin/sh\nprintf '%s' '" + json.dumps(auth) + "'\n")
-        path.chmod(0o755)
-        return str(path)
-
-    def test_restarted_resident_console_keeps_its_proxy_route(self):
-        """A console started again after a workspace change keeps the seat proxy route (#2052)."""
-        native = "11111111-2222-4333-8444-555555555555"
-
-        class Recorder:
-            def __init__(self, state):
-                self.state, self.env = state, None
-
-            def start(self, launch, workspace, env):
-                self.env = env
-
-            def ready(self, code_mode=False):
-                pass
-
-            def stop(self):
-                pass
-
-            def session_file(self):
-                return self.state / "session"
-
-        base = {"binary": "/bin/claude", "home": str(self.root), "workspace": str(self.root),
-                "topicId": "7", "configurationDirectory": str(self.root / "body")}
-        transcript = self.root / "transcript.jsonl"
-        transcript.write_text("")
-        proxied = {**base, "seatProxy": {"socket": str(self.socket), "subscriptionType": "team"}}
-        for profile, routed in ((proxied, True), (base, False)):
-            state = self.root / ("state-proxied" if routed else "state-plain")
-            state.mkdir()
-            recorder = Recorder(state)
-            with patch.object(console, "pinned_slot", return_value=(str(self.root / "body"), "/bin/claude")), \
-                    patch.object(console.cmw, "workspace_transcript", return_value=transcript), \
-                    patch.object(console, "session_code_mode", return_value=False), \
-                    patch.object(console, "trust_workspace"), \
-                    patch.object(console, "launch_command", return_value=["claude"]), \
-                    patch.object(console, "ensure_forwarder"):
-                console.restart_resident(profile, recorder, native, {})
-            self.assertEqual(recorder.env["HOME"], str(self.root))
-            if routed:
-                self.assertEqual({key: recorder.env.get(key) for key in console.seat_proxy_environment(proxied)},
-                                 console.seat_proxy_environment(proxied))
-                self.assertEqual(recorder.env["ANTHROPIC_UNIX_SOCKET"], str(self.socket))
-            else:
-                for key in ("ANTHROPIC_UNIX_SOCKET", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN",
-                            "CLAUDE_CODE_SUBSCRIPTION_TYPE"):
-                    self.assertNotIn(key, recorder.env)
-            self.assertEqual((state / "session").read_text(), native)
-
-    def test_console_verifies_a_seat_proxied_login_by_its_proxy_route(self):
-        cmw = console.cmw
-        oauth = {"loggedIn": True, "authMethod": "oauth_token", "apiProvider": "firstParty"}
-        claude_ai = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty",
-                     "email": "seat@example.test"}
-        profile = {"binary": self.fake_claude(oauth), "workspace": str(self.root), "home": str(self.root),
-                   "seatProxy": {"socket": str(self.socket), "subscriptionType": "team"}}
-        env = console.seat_proxy_environment(profile)
-        self.assertTrue(cmw.account_verified(profile, env))
-        for broken in ({**env, "ANTHROPIC_UNIX_SOCKET": "/elsewhere.sock"},
-                       {k: v for k, v in env.items() if k != "ANTHROPIC_UNIX_SOCKET"},
-                       {**env, "ANTHROPIC_BASE_URL": "https://api.anthropic.com"},
-                       {**env, "CLAUDE_CODE_OAUTH_TOKEN": "some-real-token"}):
-            self.assertFalse(cmw.account_verified(profile, broken))
-        self.assertFalse(cmw.account_verified({**profile, "binary": self.fake_claude({**oauth, "apiKeySource": "x"})}, env))
-        self.assertFalse(cmw.account_verified({**profile, "binary": self.fake_claude(claude_ai)}, env))
-        # An ordinary profile never accepts a token login.
-        ordinary = {"binary": self.fake_claude(oauth), "workspace": str(self.root), "subscriptionEmail": "seat@example.test"}
-        self.assertFalse(cmw.account_verified(ordinary, env))
-        self.assertTrue(cmw.account_verified({**ordinary, "binary": self.fake_claude(claude_ai)}, {}))
-
-    def test_console_check_profile_passes_the_proxy_route(self):
-        import subprocess
-        oauth = {"loggedIn": True, "authMethod": "oauth_token", "apiProvider": "firstParty"}
-        body = self.root / "body"
-        body.mkdir(mode=0o700)
-        profile = {"binary": self.fake_claude(oauth), "home": str(self.root), "workspace": str(self.root), "topicId": "7",
-                   "model": "opus", "body": {"beingRef": "b"}, "configurationDirectory": str(body),
-                   "seatProxy": {"socket": str(self.socket), "subscriptionType": "team"}}
-        path = self.root / "console.json"
-        worker = Path(console.__file__)
-        for auth, expected in ((oauth, 0), ({**oauth, "authMethod": "claude.ai"}, 1)):
-            profile["binary"] = self.fake_claude(auth)
-            path.write_text(json.dumps(profile))
-            os.chmod(path, 0o600)
-            result = subprocess.run([sys.executable, "-B", str(worker), "--check-profile", str(path)],
-                                    capture_output=True, text=True, timeout=30, env={"PATH": "/usr/bin:/bin"})
-            self.assertEqual(result.returncode, expected, result.stderr)
 
 if __name__ == "__main__":
     unittest.main()

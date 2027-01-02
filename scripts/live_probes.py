@@ -43,7 +43,7 @@ def control(cfg, *args):
 
 def canary_turn(cfg):
     """One synthetic original to the zero-quota canary target comes back
-    visible (daimon-deploy's canary, deploy/daimon-deploy/canary_worker.py).
+    visible (daimon-deploy's canary: the reference adapter).
     It shows that a reply carrying the nonce is there, not that there is only
     one: exactly once is shown by the journeys (J1, J16), not here."""
     path = HERE.parent / 'deploy' / 'daimon-deploy' / 'daimon_deploy.py'
