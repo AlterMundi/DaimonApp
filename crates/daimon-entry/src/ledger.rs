@@ -725,6 +725,17 @@ fn publish(core: &mut Core, now: Timestamp, view: &Observation, home: &str, flag
         };
         all &= match held {
             Some(Ok(held)) => admitted(core, now, home, c, &held),
+            // It was heard before the asked one went back (#2189): whoever
+            // asked is told, and it is not kept for later.
+            Some(Err(e @ FlagError::NotRead(..))) => {
+                let text = format!("Not asked: {e}.");
+                let told = internal(home, "session_request", text, format!("gone_back:{}", c.id));
+                let of = Some((&c.id, CommissionState::Declined));
+                let by = Provenance::of(Born::Word {
+                    about: c.project.as_ref(),
+                });
+                receive(core, now, (&by, told), of, None, None).is_ok()
+            }
             _ => false,
         };
     }
@@ -1397,8 +1408,7 @@ fn receive(
         incoming.conversation = c.from.clone();
     }
     // By key, never through the whole history: this runs for each event.
-    let key = incoming.dedup.as_deref();
-    if let Some(id) = key.and_then(|k| core.original_under(&incoming.conversation, k)) {
+    if let Some(id) = core.received_before(&incoming) {
         return Ok(id.0.clone());
     }
     if let Some(why) = suppressed {
@@ -3337,6 +3347,15 @@ mod tests {
                 view.originals.iter().filter(|o| o.text == told).count(),
             )
         };
+        // An alert may have any id, also the one that the refusal gets.
+        let alert = |s: &mut sim::Sim| {
+            let (id, t) = (format!("refused:{cid}"), s.t());
+            let alert = internal("100:8", "alerts", "the disk is full".into(), id);
+            let given = s.core.receive(t, alert).map(|r| r.duplicate);
+            s.drain();
+            given.unwrap_or_else(|e| panic!("{e}"))
+        };
+        assert!(!alert(&mut s));
         let (state, n) = refused(&mut s, &ledger);
         assert!(
             matches!(state, ConsultationState::Returned { .. }) && n == 1,
@@ -3351,6 +3370,7 @@ mod tests {
             matches!(state, ConsultationState::Returned { .. }) && n == 1,
             "{state:?} {n}"
         );
+        assert!(alert(&mut s) && !alert(&mut late) && alert(&mut late));
         // Delivered again (its closing was lost): the same receipt.
         let again = internal(
             "100:8",
@@ -3359,11 +3379,10 @@ mod tests {
             format!("refused:{cid}"),
         );
         let t = late.t();
-        let first = late
-            .obs()
-            .originals
-            .into_iter()
-            .find(|o| o.dedup == again.dedup);
+        let first = late.obs().originals.into_iter().find(|o| {
+            o.dedup == again.dedup
+                && !matches!(&o.author, Author::Module { name } if name == "alerts")
+        });
         let receipt = receive(
             &mut late.core,
             t,

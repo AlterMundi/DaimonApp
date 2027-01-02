@@ -1,0 +1,449 @@
+{
+ "_comment": "Multilingual steer lexicon. Data only: steer_intent.py is generic over it. Entries are matched case- and accent-insensitively on whole words (or as substrings in scripts written without spaces). Add a language or phrase here without code changes. stop: a message whose core is one of these phrases is a direct stop order. voice_stop: additional stop phrases for voice in 'reactive' mode. urgent: phrases that mark urgency anywhere in a message. negation / question: markers that keep a stop word from being an order. filler: words that may surround a stop phrase without changing it.",
+ "languages": {
+  "es": {
+   "stop": [
+    "pará",
+    "para",
+    "pare",
+    "paren",
+    "pará todo",
+    "detenete",
+    "detente",
+    "detené",
+    "deténgase",
+    "frená",
+    "frena",
+    "frene",
+    "basta",
+    "cortá",
+    "corta",
+    "cortala",
+    "cancelá",
+    "cancela",
+    "cancelalo",
+    "alto",
+    "no sigas",
+    "no sigan",
+    "no continúes"
+   ],
+   "voice_stop": [
+    "esperá",
+    "espera",
+    "espere",
+    "un momento",
+    "momento",
+    "pará un poco",
+    "para un poco",
+    "esperá un poco",
+    "espera un poco",
+    "para un segundo"
+   ],
+   "urgent": [
+    "urgente",
+    "no me escuchás",
+    "no me estás escuchando",
+    "escuchame",
+    "respondeme",
+    "contestame",
+    "prestá atención",
+    "ya mismo"
+   ],
+   "negation": [
+    "no",
+    "nunca",
+    "ni"
+   ],
+   "question": [
+    "por qué",
+    "para qué",
+    "qué",
+    "cómo",
+    "cuándo"
+   ],
+   "filler": [
+    "ya",
+    "eso",
+    "esto",
+    "todo",
+    "por favor",
+    "porfa",
+    "che",
+    "dale",
+    "ahí",
+    "mismo"
+   ]
+  },
+  "en": {
+   "stop": [
+    "stop",
+    "halt",
+    "abort",
+    "cancel",
+    "cancel it",
+    "cancel that",
+    "quit",
+    "enough",
+    "stop everything",
+    "cut it out"
+   ],
+   "voice_stop": [
+    "wait",
+    "hold on",
+    "wait a second",
+    "wait a moment",
+    "one moment"
+   ],
+   "urgent": [
+    "urgent",
+    "asap",
+    "right now",
+    "immediately",
+    "listen to me",
+    "you're not listening",
+    "you are not listening",
+    "answer me",
+    "pay attention",
+    "emergency"
+   ],
+   "negation": [
+    "don't",
+    "dont",
+    "do not",
+    "not",
+    "never",
+    "no"
+   ],
+   "question": [
+    "why",
+    "what",
+    "how",
+    "when",
+    "can you",
+    "could you"
+   ],
+   "filler": [
+    "please",
+    "now",
+    "it",
+    "that",
+    "this",
+    "all",
+    "just",
+    "ok",
+    "okay",
+    "right"
+   ]
+  },
+  "pt": {
+   "stop": [
+    "pare",
+    "para",
+    "chega",
+    "pare tudo",
+    "cancela",
+    "cancele",
+    "interrompe",
+    "basta"
+   ],
+   "voice_stop": [
+    "espera",
+    "espere",
+    "um momento",
+    "momento",
+    "peraí"
+   ],
+   "urgent": [
+    "urgente",
+    "me escuta",
+    "você não está me ouvindo",
+    "responde",
+    "presta atenção",
+    "agora mesmo"
+   ],
+   "negation": [
+    "não",
+    "nunca"
+   ],
+   "question": [
+    "por que",
+    "para que",
+    "o que",
+    "como"
+   ],
+   "filler": [
+    "agora",
+    "isso",
+    "tudo",
+    "por favor",
+    "já"
+   ]
+  },
+  "fr": {
+   "stop": [
+    "arrête",
+    "arrêtez",
+    "arrête tout",
+    "stop",
+    "halte",
+    "annule",
+    "assez",
+    "ça suffit"
+   ],
+   "voice_stop": [
+    "attends",
+    "attendez",
+    "un moment",
+    "une seconde"
+   ],
+   "urgent": [
+    "urgent",
+    "c'est urgent",
+    "écoute-moi",
+    "tu ne m'écoutes pas",
+    "réponds-moi",
+    "tout de suite"
+   ],
+   "negation": [
+    "ne",
+    "pas",
+    "n'",
+    "jamais"
+   ],
+   "question": [
+    "pourquoi",
+    "comment",
+    "quoi"
+   ],
+   "filler": [
+    "s'il te plaît",
+    "maintenant",
+    "ça",
+    "tout",
+    "vite"
+   ]
+  },
+  "de": {
+   "stop": [
+    "stopp",
+    "stop",
+    "halt",
+    "hör auf",
+    "aufhören",
+    "abbrechen",
+    "brich ab",
+    "genug",
+    "schluss"
+   ],
+   "voice_stop": [
+    "warte",
+    "warten sie",
+    "moment",
+    "einen moment",
+    "sekunde"
+   ],
+   "urgent": [
+    "dringend",
+    "hör mir zu",
+    "du hörst mir nicht zu",
+    "antworte",
+    "sofort",
+    "pass auf"
+   ],
+   "negation": [
+    "nicht",
+    "kein",
+    "keine",
+    "nie"
+   ],
+   "question": [
+    "warum",
+    "wieso",
+    "was",
+    "wie"
+   ],
+   "filler": [
+    "bitte",
+    "jetzt",
+    "sofort",
+    "das",
+    "alles"
+   ]
+  },
+  "it": {
+   "stop": [
+    "fermati",
+    "ferma",
+    "ferma tutto",
+    "basta",
+    "stop",
+    "annulla",
+    "smettila",
+    "alt",
+    "basta così"
+   ],
+   "voice_stop": [
+    "aspetta",
+    "aspettate",
+    "un momento",
+    "momento"
+   ],
+   "urgent": [
+    "urgente",
+    "è urgente",
+    "ascoltami",
+    "non mi stai ascoltando",
+    "rispondimi",
+    "subito"
+   ],
+   "negation": [
+    "non",
+    "mai"
+   ],
+   "question": [
+    "perché",
+    "come",
+    "cosa"
+   ],
+   "filler": [
+    "per favore",
+    "ora",
+    "adesso",
+    "tutto",
+    "subito"
+   ]
+  },
+  "ru": {
+   "stop": [
+    "стоп",
+    "стой",
+    "остановись",
+    "остановитесь",
+    "хватит",
+    "прекрати",
+    "отмена",
+    "отмени"
+   ],
+   "voice_stop": [
+    "подожди",
+    "погоди",
+    "минуту",
+    "секунду"
+   ],
+   "urgent": [
+    "срочно",
+    "это срочно",
+    "послушай",
+    "ты меня не слушаешь",
+    "ответь",
+    "немедленно"
+   ],
+   "negation": [
+    "не",
+    "нет",
+    "никогда"
+   ],
+   "question": [
+    "почему",
+    "зачем",
+    "что",
+    "как"
+   ],
+   "filler": [
+    "пожалуйста",
+    "сейчас",
+    "уже",
+    "всё",
+    "все",
+    "это"
+   ]
+  },
+  "ja": {
+   "stop": [
+    "やめて",
+    "止めて",
+    "とめて",
+    "ストップ",
+    "停止",
+    "中止",
+    "やめろ",
+    "止まって"
+   ],
+   "voice_stop": [
+    "待って",
+    "まって",
+    "ちょっと待って"
+   ],
+   "urgent": [
+    "急いで",
+    "至急",
+    "緊急",
+    "聞いて",
+    "聞いてください",
+    "答えて"
+   ],
+   "negation": [
+    "ないで",
+    "ません",
+    "ない"
+   ],
+   "question": [
+    "なぜ",
+    "どうして",
+    "か?",
+    "の?"
+   ],
+   "filler": [
+    "ください",
+    "今すぐ",
+    "すぐ",
+    "全部"
+   ]
+  },
+  "zh": {
+   "stop": [
+    "停",
+    "停下",
+    "停下来",
+    "停止",
+    "别做了",
+    "不要做了",
+    "够了",
+    "取消",
+    "住手"
+   ],
+   "voice_stop": [
+    "等一下",
+    "等等",
+    "稍等"
+   ],
+   "urgent": [
+    "紧急",
+    "急",
+    "马上",
+    "立刻",
+    "听我说",
+    "你没在听",
+    "回答我"
+   ],
+   "negation": [
+    "不要停",
+    "别停",
+    "不",
+    "没"
+   ],
+   "question": [
+    "为什么",
+    "怎么",
+    "吗"
+   ],
+   "filler": [
+    "请",
+    "吧",
+    "现在",
+    "马上",
+    "全部"
+   ]
+  }
+ }
+}

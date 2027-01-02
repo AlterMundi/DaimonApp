@@ -60,6 +60,15 @@ ident!(
     /// One published part to one destination.
     DeliveryId
 );
+
+impl DeliveryId {
+    /// The one of what the being sent over Matrix with its own hand:
+    /// `obligation` names that send (#1829).
+    #[must_use]
+    pub fn over_matrix(obligation: &str) -> Self {
+        Self(format!("m-{obligation}"))
+    }
+}
 ident!(
     /// A request from one conversation to another.
     ConsultationId

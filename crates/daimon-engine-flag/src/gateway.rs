@@ -15,6 +15,7 @@
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use rusqlite::{OptionalExtension, params};
@@ -99,6 +100,9 @@ fn hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+/// How many files this process began to stage.
+static CALLS: AtomicU64 = AtomicU64::new(0);
+
 /// Stages the bytes of a delivery's file beside `store`, named by their
 /// SHA-256 (returned). Idempotent: bytes already there are checked whole.
 pub fn stage_gateway_file(store: &Path, bytes: &[u8]) -> Result<String, FlagError> {
@@ -121,18 +125,32 @@ pub fn stage_gateway_file(store: &Path, bytes: &[u8]) -> Result<String, FlagErro
             Err(FlagError::File("a staged file changed".into()))
         };
     }
-    let tmp = dir.join(format!(".{sha}.{}", std::process::id()));
-    let _ = std::fs::remove_file(&tmp);
-    let mut out = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
-        .map_err(|e| file_error("the staged file cannot be written", e))?;
-    out.write_all(bytes)
-        .and_then(|()| out.sync_all())
-        .map_err(|e| file_error("the staged file cannot be written", e))?;
-    std::fs::rename(&tmp, &path).map_err(|e| file_error("the staged file cannot be kept", e))?;
+    // Of this call alone: the same bytes may come twice at once, also to one
+    // process, and each of the two is kept whole under the one name.
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{sha}.{}.{call}", std::process::id()));
+    let written = || {
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        out.write_all(bytes)?;
+        out.sync_all()?;
+        std::fs::rename(&tmp, &path)
+    };
+    // One that an earlier process with this number left is of nobody.
+    let done = written().or_else(|e| match e.kind() {
+        ErrorKind::AlreadyExists => {
+            std::fs::remove_file(&tmp)?;
+            written()
+        }
+        _ => Err(e),
+    });
+    done.map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        file_error("the staged file cannot be kept", e)
+    })?;
     Ok(sha)
 }
 
@@ -506,7 +524,10 @@ impl FlagStore {
         Ok(self
             .conn
             .query_row(
-                "SELECT applied FROM journal WHERE conversation = ?1 AND dedup = ?2",
+                &format!(
+                    "SELECT applied FROM journal WHERE conversation = ?1 AND dedup = ?2 AND NOT {}",
+                    crate::heard::ROW
+                ),
                 params![key.as_str(), dedup],
                 |r| r.get::<_, i64>(0),
             )

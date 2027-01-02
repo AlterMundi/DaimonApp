@@ -6,15 +6,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
-use crate::engine::Core;
+use crate::engine::{Core, Incoming};
 use crate::error::CoreError;
 use crate::events::EventKind;
 use crate::ids::{ConsultationId, ConversationId, OriginalId, SessionId, Timestamp, TurnId};
 use crate::model::{
-    Attempt, AttemptState, Author, Commission, Consultation, Delivery, DeliveryKind, DeliveryState,
-    EarlyStop, Goal, Hold, InputKind, KeptText, LoopPause, Obligation, Phase, Receipts,
-    Restoration, RestoreRoute, SessionState, Shown, Surface, TurnKind, TurnProject, TurnResult,
-    TurnState,
+    Attempt, AttemptState, Author, ClientSurface, Commission, Consultation, Delivery, DeliveryKind,
+    DeliveryState, EarlyStop, Goal, Hold, InputKind, KeptText, LoopPause, Obligation, Phase,
+    Producer, Receipts, Restoration, RestoreRoute, ReturnAddress, SessionState, Shown, Surface,
+    TurnKind, TurnProject, TurnResult, TurnState,
 };
 
 /// Everything observable about the core's state.
@@ -162,6 +162,11 @@ pub struct OriginalView {
     pub receipts: Receipts,
     /// Surface dedup key.
     pub dedup: Option<String>,
+    /// Where its answer goes.
+    pub answers_at: ReturnAddress,
+    /// What the client that it was written in said of itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<ClientSurface>,
     /// The commission of a request of another entry served here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commission: Option<Commission>,
@@ -433,7 +438,7 @@ impl Core {
         self.links.values().any(|l| l.opened)
     }
 
-    /// The originals whose surface dedup key starts with `prefix` and that no
+    /// The originals that a module brought, whose surface dedup key starts with `prefix` and that no
     /// automatic step changes any more (terminal, or covered by a result that
     /// had nothing for them): their conversation, dedup key, phase, and whether
     /// it may have reached a harness: false only when every attempt is proven
@@ -443,6 +448,7 @@ impl Core {
         self.state
             .originals
             .values()
+            .filter(|o| o.producer() == Producer::Module)
             .filter(|o| o.phase.is_terminal() || matches!(o.phase, Phase::Unanswered { .. }))
             .filter_map(|o| {
                 let dedup = o.dedup.as_ref().filter(|d| d.starts_with(prefix))?;
@@ -691,15 +697,13 @@ impl Core {
         self.state.consultations.get(id)
     }
 
-    /// The original a conversation has under this surface key, if any.
-    pub fn original_under(
-        &self,
-        conversation: &ConversationId,
-        dedup: &str,
-    ) -> Option<&OriginalId> {
+    /// The original that its conversation has of this one, given before by the
+    /// same producer under the same surface key, if any.
+    pub fn received_before(&self, incoming: &Incoming) -> Option<&OriginalId> {
+        let key = incoming.dedup.clone()?;
         self.state
             .dedup
-            .get(&(conversation.clone(), dedup.to_owned()))
+            .get(&(incoming.conversation.clone(), incoming.producer(), key))
     }
 
     /// The surface key of an original.
@@ -808,6 +812,8 @@ impl Core {
                     answers: answers.len(),
                     receipts: o.receipts.clone(),
                     dedup: o.dedup.clone(),
+                    answers_at: o.return_address.clone(),
+                    client: o.envelope.as_ref().and_then(|e| e.client.clone()),
                     commission: o.commission.clone(),
                     again: o.again.clone(),
                     project: o.project.clone(),

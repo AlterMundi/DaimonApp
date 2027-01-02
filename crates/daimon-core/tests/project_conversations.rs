@@ -1852,6 +1852,9 @@ impl daimon_core::Successor for Link {
             said => Some(said == 0),
         }
     }
+    fn knows_heard(&self) -> Option<bool> {
+        self.serves_projects()
+    }
 }
 
 fn rests(s: &mut Sim, sid: &SessionId, runs: Option<&str>) {

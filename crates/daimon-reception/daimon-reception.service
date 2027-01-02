@@ -1,0 +1,21 @@
+# ~/.config/systemd/user/daimon-reception.service, one for each being of this host (docs/runbooks/door-of-the-apps.md)
+[Unit]
+Description=The door of this being for the apps of its person
+ConditionPathExists=%h/.config/daimon-reception/door.json
+StartLimitIntervalSec=0
+
+[Service]
+Slice=work.slice
+UMask=0077
+NoNewPrivileges=yes
+ExecStart=/srv/development/debian/releases/daimon-core/current/bin/daimon-reception serve %h/.config/daimon-reception/door.json
+Restart=always
+RestartSec=2
+RestartSteps=5
+RestartMaxDelaySec=30
+# It ends what it took before it ends, and what it runs for that is not told to end.
+KillMode=mixed
+TimeoutStopSec=240
+
+[Install]
+WantedBy=default.target

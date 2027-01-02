@@ -11,6 +11,7 @@ import re
 import shutil
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -22,6 +23,9 @@ STATE = HOME / '.local/state'
 UNITS = HOME / '.config/systemd/user'
 # This file is RELEASES/REL/scripts/topic/releases.py, whatever link it was read by.
 RELEASES = pathlib.Path(os.environ.get('DAIMON_CORE_RELEASES') or pathlib.Path(__file__).resolve().parents[3])
+# Beside it: of each release that was retired and that the record of a Topic still names, `bin/daimon-entry` alone. It is asked what it left there
+# (`entry`), and nobody activates nor goes back to one of these.
+RETIRED = RELEASES.parent / f'{RELEASES.name}-retired'
 ANSWERS = 60  # seconds for an answer (docs/core-rewrite-entry.md, One pointer, has the measure)
 KEPT = 24 * 3600  # seconds that the copy of core/ stays, which a crossing takes, once the release it was taken for serves the Topic
 LOOKS = 3  # PROJECTS of crates/daimon-entry/src/rollback.rs: the first number whose `rollback-check` may write, and takes `--look`
@@ -81,10 +85,14 @@ def topics():
 
 
 def record(at):
+    """What a Topic keeps of its releases, nothing where it has none yet. An error where there is one that does not say it: also an empty one."""
     try:
-        return json.loads((at / 'release.json').read_text())
-    except FileNotFoundError:
+        kept = json.loads((at / 'release.json').read_text())
+    except (FileNotFoundError, NotADirectoryError):
         return {}
+    if type(kept) is not dict or any(type(kept.get(what, '')) is not str for what in ('ran', 'opened')):
+        raise ValueError(f'{at / "release.json"} is no record of a Topic')
+    return kept
 
 
 def keep(at, value):
@@ -162,9 +170,23 @@ def names(what, now):
     return bool(what) and (what['release'], what['since']) == now
 
 
+def there(path):
+    """Whether this file is there. That it cannot be looked at is an error, and not that it is missing."""
+    try:
+        return stat.S_ISREG(path.stat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def program(release):
+    """Its `daimon-entry`, to ask it something: of one that is retired, the one that is kept."""
+    here = RELEASES / release / 'bin/daimon-entry'
+    return here if there(here) else RETIRED / release / 'bin/daimon-entry'
+
+
 def entry(release, *args, tmp=None, seconds=300):
     env = {**os.environ, **({'TMPDIR': str(tmp)} if tmp else {})}
-    return subprocess.run([str(RELEASES / release / 'bin/daimon-entry'), *map(str, args)], capture_output=True, text=True, timeout=seconds, env=env)
+    return subprocess.run([str(program(release)), *map(str, args)], capture_output=True, text=True, timeout=seconds, env=env)
 
 
 class Silent(Exception):
@@ -173,6 +195,70 @@ class Silent(Exception):
 
 APP_HOME = 5  # APP_HOME of crates/daimon-entry/src/rollback.rs: the first number whose release serves a being with no Telegram
 IN_APP = 'this being has no Telegram, and {} cannot serve a being without it'
+
+
+def read(path):
+    """What a file says, or None where there is none. An error where that could not be looked at, or is not all text: a name in it could be another."""
+    try:
+        return path.read_text()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def listed(folder):
+    """The names in a folder, none where there is none. An error where it could not be looked at, which `glob` calls an empty one."""
+    try:
+        return sorted(os.listdir(folder))
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+
+
+def processes():
+    """(name, what it says of where it runs from) of every process but this one. What ended meanwhile is none. Where the program of one cannot be read,
+    its command line says it: that of another person, or of something that is not called as a program of a release. Of one that is, it is an error."""
+    programs = {name[:15] for release in listed(RELEASES) for name in listed(RELEASES / release / 'bin')}
+    for number in os.listdir('/proc'):
+        if not number.isdigit() or int(number) == os.getpid():
+            continue
+        at = pathlib.Path('/proc') / number
+        with contextlib.suppress(FileNotFoundError, ProcessLookupError):  # it ended, or is a zombie, which runs nothing
+            said, hidden = (at / 'cmdline').read_text(errors='replace'), None
+            for what in ('exe', 'cwd'):
+                try:
+                    said += f'\n{os.readlink(at / what)}/'
+                except PermissionError as e:
+                    hidden = e
+            if hidden:
+                whose = int(re.search(r'(?m)^Uid:\s+(\d+)', (at / 'status').read_text(errors='replace'))[1])
+                if whose == os.getuid() and (at / 'comm').read_text(errors='replace').strip() in programs:
+                    raise hidden
+            yield f'process {number}', said
+
+
+def inventory():
+    """({release: what needs it where it is}, {release: the Topics whose record names it as the one that ran there last or that opened there}): the one
+    place that says which releases are needed, for whoever deletes something of one. The first are the processes that run from it and the files, of the
+    Topics and of the units, that name it. It is whole or an error: where something could not be looked at nobody knows what is not needed."""
+    uses, last, texts = {}, {}, list(processes())
+    for folder in os.listdir(STATE):
+        at = STATE / folder
+        if not folder.startswith('daimon-'):
+            continue
+        if (config := read(at / 'entry.json')) is not None:
+            texts += [(str(p), read(p) or '') for p in (at / 'entry.json', *lists(json.loads(config)))]
+        kept = record(at)
+        for release in {kept[what] for what in ('ran', 'opened') if kept.get(what)}:
+            last.setdefault(release, []).append(folder.removeprefix('daimon-'))
+    for name in listed(UNITS):
+        if name.endswith(('.service', '.timer')):
+            texts.append((str(UNITS / name), read(UNITS / name) or ''))
+        elif name.endswith('.d'):
+            texts += [(str(p), read(p) or '') for p in (UNITS / name / conf for conf in listed(UNITS / name) if conf.endswith('.conf'))]
+    named = re.compile('(?:' + '|'.join(re.escape(str(at)) for at in {RELEASES, RELEASES.resolve()}) + r')/([^/\s"\0]+)/')
+    for what, text in texts:
+        for release in set(named.findall(text)):
+            uses.setdefault(release, []).append(what)
+    return {release: sorted(what) for release, what in uses.items()}, last
 
 
 def says(release, what, at, *args, tmp=None):
@@ -201,11 +287,35 @@ def says(release, what, at, *args, tmp=None):
     raise Silent(f'{release} does not answer whether this Topic can go to another release ({what}: {problem})')
 
 
+def gone(release, at, wrote=None):
+    """Why this Topic is not to go to `release`, nor back to it, whatever that one says of the Topic, or None: it is not installed any more, or it does not
+    say that it keeps where a microphone heard something (`heard` of its `takes-over`) while a request made on that is open on this host, which may reach
+    any Topic. `Silent` where that is not known."""
+    try:
+        if not there(RELEASES / release / 'bin/daimon-entry'):
+            return f'{release} is not installed'
+        store = pathlib.Path(json.loads((at / 'entry.json').read_text()).get('flag_store') or at / 'none')
+        if not store.exists():
+            return None
+        with contextlib.closing(sqlite3.connect(f'{store.as_uri()}?mode=ro', uri=True, timeout=5)) as db:
+            asked = db.execute("SELECT id FROM obligations WHERE state = 'open' AND json_extract(author, '$.on_heard') IS NOT NULL").fetchone()
+        # Of a configuration that is nowhere it says what it is, and no more.
+        if not asked or json.loads(entry(release, 'takes-over', '/dev/null/entry.json', seconds=ANSWERS).stdout).get('heard') is True:
+            return None
+    except (OSError, ValueError, AttributeError, sqlite3.Error, subprocess.SubprocessError) as e:
+        raise Silent(f'whether {release} can serve, by what a microphone heard, is not known: {type(e).__name__}') from e
+    return f'request {asked[0]}, made on what a microphone heard, is open, and {release} would lose where it was heard' + (
+        # As the entry has it (GOES_BACK_BY_ITSELF of crates/daimon-entry/src/rollback.rs): the one that serves waits for that.
+        '; it goes back by itself once nothing of that is open' if wrote else '')
+
+
 def takes(release, at, wrote=None, tmp=None):
     """(why `release` cannot serve this Topic as it is, or None; which of the two says so). It reads the Topic itself, and starts nothing. `wrote`,
     the release that served it until now, says besides whether it left what the other would read wrong without an error; that is asked with its entry
     stopped, or where only what stays there counts. `Silent` where one of them does not say. Where only time is in the way (`until`: the person paused
     everything), it is waited for: that is no reason to give up a release."""
+    if why := gone(release, at, wrote):
+        return why, release
     why, said = says(release, 'takes-over', at, tmp=tmp)
     if why:
         return why if why == IN_APP.format(release) else f'{release} does not read this Topic: {why}', release

@@ -1416,18 +1416,11 @@ impl InteractionConfig {
     }
 
     pub fn resolve(&self, selector: &str) -> Vec<SessionKey> {
-        if let Some(id) = selector
-            .strip_prefix('t')
-            .or_else(|| selector.strip_prefix('T'))
-            .and_then(|id| id.parse::<i64>().ok())
-        {
-            return self.target(id).into_iter().collect();
-        }
-        self.targets
-            .iter()
-            .filter(|t| t.name.to_lowercase() == selector.to_lowercase())
-            .map(|t| SessionKey::new(self.chat_id, Some(t.topic_id)))
-            .collect()
+        let all = self.targets.iter().map(|t| {
+            let key = SessionKey::new(self.chat_id, Some(t.topic_id));
+            (t.topic_id, t.name.as_str().into(), key)
+        });
+        daimon_engine_flag::called(selector, all)
     }
 }
 
@@ -1507,24 +1500,7 @@ pub(crate) fn claude_live_goal_condition(text: &str) -> Option<String> {
         .then_some(condition)
 }
 
-/// A selector is deliberate only at the beginning of the human's message.
-/// Quoted text, code blocks and incidental mentions remain ordinary content.
-pub fn explicit_selector(text: &str) -> Option<(&str, &str)> {
-    let text = text.trim_start();
-    let selected = text
-        .strip_prefix("/self#")
-        .or_else(|| text.strip_prefix('#'))?;
-    let end = selected.find(char::is_whitespace).unwrap_or(selected.len());
-    let selector = &selected[..end];
-    if selector.is_empty()
-        || selector
-            .chars()
-            .any(|c| matches!(c, '#' | '`' | '"' | '\'' | '<' | '>'))
-    {
-        return None;
-    }
-    Some((selector, selected[end..].trim_start()))
-}
+pub use daimon_engine_flag::explicit_selector;
 
 /// Original Telegram update or authenticated conversation UUID. The wire type
 /// preserves the source namespace; conversation IDs never become fake updates.

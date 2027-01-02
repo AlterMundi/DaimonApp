@@ -33,9 +33,9 @@ use crate::ids::{ConsultationId, ConversationId, OriginalId, Timestamp, TurnId};
 use crate::model::{
     Attachment, AttemptState, AttemptVia, Audience, Author, Commission, CommissionState,
     ConsultScope, Consultation, ConsultationState, Conversation, InputKind, Obligation,
-    ObligationState, Original, Phase, ProjectMark, Receipts, Report, ReportState, ResultPart,
-    ReturnAddress, Surface, SurfaceEnvelope, TakenOff, TaskEnd, Turn, TurnKind, TurnResult,
-    TurnState, Visibility, Wait, WaitBy, WakeClass, WakeOn, short_time,
+    ObligationState, Original, Phase, Producer, ProjectMark, Receipts, Report, ReportState,
+    ResultPart, ReturnAddress, Surface, SurfaceEnvelope, TakenOff, TaskEnd, Turn, TurnKind,
+    TurnResult, TurnState, Visibility, Wait, WaitBy, WakeClass, WakeOn, short_time,
 };
 use crate::provenance::{Born, Provenance, Told};
 
@@ -86,7 +86,7 @@ pub(super) fn outside_request(o: &Original) -> Option<&str> {
 }
 
 /// Whether nothing works on it, nor will by itself.
-fn rests(o: &Original) -> bool {
+pub(super) fn rests(o: &Original) -> bool {
     o.phase.is_terminal() || matches!(o.phase, Phase::Unanswered { .. })
 }
 
@@ -795,7 +795,7 @@ impl Core {
     fn unread_check(&self, conversation: &ConversationId, key: &str) -> bool {
         self.state
             .dedup
-            .get(&(conversation.clone(), key.to_string()))
+            .get(&(conversation.clone(), Producer::Own, key.to_string()))
             .and_then(|o| self.state.originals.get(o))
             .is_some_and(|o| !rests(o))
     }
@@ -2301,7 +2301,7 @@ fn number(id: &ConsultationId) -> &str {
 
 /// Whether the conversation opened it for the person: asked of nobody else,
 /// with no external work or wait behind it.
-fn for_person(c: &Consultation) -> bool {
+pub(super) fn for_person(c: &Consultation) -> bool {
     c.from == c.to && c.wait().is_none() && c.commission.is_some()
 }
 

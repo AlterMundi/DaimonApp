@@ -222,6 +222,10 @@ on stdin:
 {"scope":"opaque-authorized-receiving-scope","text":"The exact selected text."}
 ```
 
+With `--part` the text is a whole one (at most 4 MiB with its envelope) and comes
+with an `offset` in characters. The helper reads one part from there, and its
+output says where the next one begins (`next_offset`, `null` after the last).
+
 The input is bounded to 32 KiB and 1,800 text characters. The output is one small
 JSON object containing the private audio path, text/audio hashes, render identity,
 format and cache status. It always reports `playback: "not_observed"`.
@@ -241,7 +245,9 @@ and 120 seconds, validated before publication, then retained with a hash.
 A completed render is checked again on reuse, including after process restart.
 An interrupted intent, rejected request, uncertain transfer, corrupt artifact or
 orphaned audio is retained without automatic resynthesis. A renderer crash after
-provider acceptance cannot prove that repeating the request would be safe. A
+provider acceptance cannot prove that repeating the request would be safe. Only a
+`local-command` voice, which asks nobody outside, is made again when it is asked
+for again. A
 future explicit recovery operation must show that uncertainty rather than
 silently bypass it with a new identity. Provider error payloads and credentials
 are not reflected in errors. Cache state stores text hashes; audio still carries
@@ -938,3 +944,12 @@ The byte inventory opens speech receipts for potential audio payloads and
 active renders. It uses each existing render lock to confirm inactivity before
 skipping receipt-only jobs. Completed WAV and MP3 payloads, active reservations
 and uncertain effects keep their existing accounting and ownership checks.
+
+## A new voice, with the one of always behind it
+
+`scripts/speech_first.py CONFIG` is a command for a `local-command` route. It gives the request to `first` and, if
+that one fails, takes more than `seconds` or gives what the route would refuse (the same check, within the same 8 MiB),
+to `then`; the person hears one of them. Each time that the first one
+did not read is a line of `journal`, with why and without the words. `timeout_seconds` of the route has to be enough
+for both, and `digest_files` names CONFIG and the programs of the two. With what was tried and failed the cache keeps
+the sound of the second one: after repairing the first, change CONFIG or the route, and it is another voice for it.

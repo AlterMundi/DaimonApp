@@ -1259,7 +1259,7 @@ impl Store {
         if body.trim().is_empty() && !permits_file_only {
             bail!("Write a message after the selector");
         }
-        // What comes with something attached is content, as `web_control` reads
+        // What comes with something attached is content, as `daimon_engine_flag::control` reads
         // it, and so is a recording that had waited when it came in (#1788).
         let order = match &input.voice {
             Some(voice) => voice.late != Some(true),
@@ -1269,7 +1269,7 @@ impl Store {
             && crate::telegram::normalize_command(body, None)
                 .is_some_and(|(name, args)| name == "/interrupt" && args.is_empty());
         // Not taken here also as content: a harness reads its own commands in it.
-        if body.starts_with('/')
+        if daimon_engine_flag::for_a_harness(body)
             && !interrupt
             && !(route.is_some_and(|(engine, _, _)| {
                 engine == crate::interaction::ForegroundEngine::Claude
@@ -1300,7 +1300,10 @@ impl Store {
         }
         let inherited = selected_focus.filter(|f| !f.requests.is_empty());
         // A typed stop order for the selected topic is its scoped /interrupt.
-        if interrupt || order && crate::stop_phrase::is_stop_order(body) {
+        // Its beginning may name a conversation also where one was chosen: what it
+        // is, is of what comes after that.
+        let typed = daimon_engine_flag::Typed::read(&input.text, order);
+        if interrupt || typed.control == Some("stop") {
             input.phase = "interruption".into();
             input.routing = Some(ConversationRouting {
                 subscription_limit: None,

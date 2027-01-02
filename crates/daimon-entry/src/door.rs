@@ -31,7 +31,7 @@ use daimon_engine_flag::{ConversationKey, Engine, request_content};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Config, Flag, call, heard, ingress, now};
+use crate::{Config, Flag, call, heard, ingress, notice, now, submit};
 
 /// A request's text is at most 16,000 bytes in the old engine.
 const REQUEST_LIMIT: u64 = 256 * 1024;
@@ -177,6 +177,7 @@ fn exchange(
             .ok()
             .map(|c| c.uid.as_raw()),
     )?;
+    let who = submit::Peer::of(stream);
     let patience = Some(Duration::from_secs(10));
     let _ = stream.set_read_timeout(patience);
     let _ = stream.set_write_timeout(patience);
@@ -189,32 +190,61 @@ fn exchange(
         return Ok(json!({ "takes_work": takes }));
     }
     if let Ok(asked) = serde_json::from_str::<Beside>(&line) {
-        let (Beside::Rings(to)
-        | Beside::HeardAnswer { of: to, .. }
-        | Beside::HeardReceipt { of: to, .. }) = &asked;
-        if *to != config.conversation.id {
-            return Err("this is not that conversation".into());
-        }
+        let here = |to: &str| {
+            let is = to == config.conversation.id;
+            is.then_some(()).ok_or("this is not that conversation")
+        };
         return match asked {
-            Beside::Rings(_) => {
+            Beside::Rings(to) => {
+                here(&to)?;
                 bell.bump();
                 Ok(json!({ "rung": true }))
             }
-            Beside::HeardAnswer { of, asked } => heard::answer(handle, &of, &asked),
-            Beside::HeardReceipt { of, said } => heard::receipt(handle, &of, said),
+            Beside::HeardAnswer { of, asked } => {
+                here(&of)?;
+                heard::answer(handle, &of, &asked)
+            }
+            Beside::HeardReceipt { of, said } => {
+                here(&of)?;
+                heard::receipt(handle, &of, said)
+            }
+            Beside::Notice { of, dedup } => {
+                here(&of)?;
+                notice::went(handle, &dedup)
+            }
+            Beside::Submit(said) => {
+                let done = submit::take(config, flag, &said, &who?)?;
+                // Read at once. One that sleeps is woken by who opens it.
+                bell.bump();
+                Ok(done)
+            }
         };
     }
     let request = read(&line)?;
     take(handle, config, flag, &request).map(|original| json!({ "accepted": original }))
 }
 
-/// What `daimon-engine-flag` says here (`daimon_engine_flag::heard`).
+/// What is said here beside the requests: by `daimon-engine-flag`
+/// (`daimon_engine_flag::heard`), and by the door of the apps.
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Beside {
     Rings(String),
-    HeardAnswer { of: String, asked: heard::Asked },
-    HeardReceipt { of: String, said: heard::Receipt },
+    HeardAnswer {
+        of: String,
+        asked: heard::Asked,
+    },
+    HeardReceipt {
+        of: String,
+        said: heard::Receipt,
+    },
+    /// How a notice of a module went (notice.rs).
+    Notice {
+        of: String,
+        dedup: String,
+    },
+    /// What the person wrote in an app, of the door of this being.
+    Submit(Box<submit::Submission>),
 }
 
 /// The old engine asks, before it pays for something this conversation would

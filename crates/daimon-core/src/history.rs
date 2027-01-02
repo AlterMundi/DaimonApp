@@ -871,6 +871,9 @@ impl Fragment {
 
     fn sent(d: Delivery, turn: Option<TurnId>) -> Self {
         let who = match d.kind {
+            DeliveryKind::Notice if d.destination.surface == Surface::Matrix => {
+                "you, over Matrix".into()
+            }
             DeliveryKind::Notice => "the core, a notice".into(),
             DeliveryKind::Progress => format!("you, {ON_HARNESS}, while you worked"),
             DeliveryKind::Answer => format!("you, {ON_HARNESS}"),

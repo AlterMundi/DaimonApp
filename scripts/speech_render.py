@@ -35,6 +35,7 @@ import wave
 SCHEMA = 'telecodex.speech-route/v1'
 ENDPOINT = 'https://877104f7-e885-42b9-8de8-f6e4c6303969.invocation.api.nvcf.nvidia.com/v1/audio/synthesize'
 MAX_INPUT = 32768
+MAX_WHOLE = 4 * 1024 * 1024
 MAX_AUDIO = 8 * 1024 * 1024
 LOCAL_COMMAND_ENV = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8'}
 # Public GPT-Live models. New sessions default to gpt-live-1.1. OpenAI deprecated
@@ -137,6 +138,75 @@ def spoken_markdown(text, language, *, line_start=True):
     if not result:
         raise RenderError('empty-spoken-text')
     return re.match(r'^\s*', text).group() + result + re.search(r'\s*$', text).group()
+
+
+def speech_part(source, bound=None):
+    """Choose an exact canonical prefix; offsets remain Unicode character counts."""
+    # Question labels and their synthetic prefixes keep the existing reader contract.
+    if source.get('kind') == 'native_question':
+        return source
+    text = source['text']
+    bound = bound or (240 if source['offset'] == 0 else 640)
+    if len(text) <= bound:
+        return source
+    window = text[:bound]
+    boundaries = []
+    for m in re.finditer(r'[.!?](?:\s|$)|\n', window):
+        if m.group().startswith('.'):
+            line_begin = window.rfind('\n', 0, m.start()) + 1
+            at_line_start = line_begin > 0 or source.get('offset', 0) == 0 or source.get('line_start') is True
+            if at_line_start and re.fullmatch(r'[ \t]{0,3}\d{1,9}', window[line_begin:m.start()]):
+                continue
+        cut = m.end() - 1 if m.group().endswith('\n') else m.end()
+        if cut >= 60:
+            boundaries.append(cut)
+    end = boundaries[-1] if boundaries else window.rfind(' ')
+    if end < 60:
+        end = bound
+    # Keep ordinary links/code/emphasis together rather than feeding a TTS
+    # segment half a label or URL. This is a conservative boundary preference;
+    # Markdown interpretation itself belongs to the standard parser.
+    spans = r'!?\[[^\]\n]*\]\([^\n]*?\)|(`+)[^`]*\1|\*\*[^*]*\*\*|__[^_]*__'
+    for match in re.finditer(spans, text):
+        if match.start() < end < match.end():
+            end = match.start() if match.start() >= 60 else match.end()
+            break
+    if end >= len(text):
+        return source
+    return {**source, 'text':text[:end], 'next_offset':source['offset']+end}
+
+
+def part_request(scope, part):
+    """What the renderer is asked for one part, as it stands in its text."""
+    request = {'scope': scope, 'text': part['text']}
+    if part.get('offset', 0) > 0 and part.get('line_start') is not True:
+        request['line_start'] = False
+        # Known to continue a paragraph: its line break is a space inside the sentence.
+        if part.get('line_start') is False and re.match(r'[ \t]*\r?\n', part['text']):
+            request['text'] = ' ' + part['text'].lstrip()
+    return request
+
+
+def render_part(binding, asked):
+    """One part of a whole text, from an offset, and where the next one begins.
+
+    Who asks gives the text and keeps the offset; where a part ends is decided
+    here. A voice that gives the whole sound at once reads short parts, so that
+    it begins to be heard soon.
+    """
+    if (not isinstance(asked, dict) or set(asked) != {'scope', 'text', 'offset'}
+            or not isinstance(asked['scope'], str) or not isinstance(asked['text'], str)
+            or type(asked['offset']) is not int or not 0 <= asked['offset'] < len(asked['text'])):
+        raise RenderError('invalid-speech-request')
+    config = route(binding)
+    whole, offset = asked['text'], asked['offset']
+    text = whole[offset:offset + 1600]
+    end = offset + len(text)
+    part = speech_part({'text': text, 'offset': offset, 'line_start': opens_block(whole, offset),
+                        'next_offset': end if end < len(whole) else None},
+                       240 if config['provider'] in ('local-command', 'openai-live') else None)
+    request = part_request(sha(canonical([asked['scope'], offset])), part)
+    return {**render(config, request), 'next_offset': part['next_offset']}
 
 
 def qwen_text(spoken, config):
@@ -781,6 +851,13 @@ def _receipt(state, ident, request, config):
     return state
 
 
+def _may_repeat(state, ident, config):
+    """A voice of this computer that did not finish: nobody was asked for it outside, and with the
+    lock of its job nobody is at it now. So who asks again hears it, instead of never."""
+    return (config['provider'] == 'local-command' and isinstance(state, dict)
+            and state.get('identity_sha256') == ident and state.get('phase') in ('intent', 'unconfirmed'))
+
+
 def _read_rendered_wav(audio_file, state_file, state):
     data = private_bytes(audio_file, MAX_AUDIO)
     if sha(data) != state['audio_sha256'] or audio_info(data, provider=state.get('provider')) != state['format']:
@@ -803,7 +880,10 @@ def read_completed_wav(binding, request):
             if audio_file.exists() or audio_file.is_symlink():
                 raise RenderError('orphan-render-no-automatic-retry')
             return None
-        state = _receipt(json.loads(private_bytes(state_file, 32768)), ident, request, config)
+        state = json.loads(private_bytes(state_file, 32768))
+        if _may_repeat(state, ident, config):
+            return None
+        state = _receipt(state, ident, request, config)
         if state['phase'] == 'audio_expired':
             return None
         return _read_rendered_wav(audio_file, state_file, state)
@@ -816,7 +896,11 @@ def render(binding, request, *, cancel=None, allow_regenerate=True, on_pcm=None)
     with lock(job / '.lock'):
         generation = 1
         if state_file.exists() or state_file.is_symlink():
-            state = _receipt(json.loads(private_bytes(state_file, 32768)), ident, request, config)
+            state = json.loads(private_bytes(state_file, 32768))
+            if again := _may_repeat(state, ident, config):
+                audio_file.unlink(missing_ok=True)
+            else:
+                state = _receipt(state, ident, request, config)
             if state['phase'] == 'rendered':
                 data, receipt = _read_rendered_wav(audio_file, state_file, state)
                 if on_pcm:
@@ -825,7 +909,7 @@ def render(binding, request, *, cancel=None, allow_regenerate=True, on_pcm=None)
                             raise RenderError('cached-pcm-format-mismatch')
                         while part := cached.readframes(16384):on_pcm(part)
                 return receipt
-            if not allow_regenerate:raise RenderError('audition-preview-expired-no-automatic-regeneration')
+            if not allow_regenerate and not again:raise RenderError('audition-preview-expired-no-automatic-regeneration')
             # This is a known completed render whose disposable payload expired,
             # not an uncertain provider request. Only this new render call may
             # produce audio again; pruning itself never invokes a provider.
@@ -1228,16 +1312,18 @@ def main():
     selection.add_argument('--preview-route',action='store_true',help='Read an internal frozen Live preview route and request from stdin')
     parser.add_argument('--provider', help='Refuse the binding when its route names another provider')
     parser.add_argument('--stream', action='store_true', help='Emit bounded encoded audio frames from one durable SSE attempt')
+    parser.add_argument('--part', action='store_true', help='Read one part of a whole text, from an offset, and say where the next one begins')
     parser.add_argument('--prune', action='store_true', help='Expire completed cached audio without provider calls')
     args = parser.parse_args()
     os.umask(0o077)
     try:
-        if (args.preview_route or args.reading_route) and (args.stream or args.prune):raise RenderError('invalid-preview-mode')
+        if (args.preview_route or args.reading_route) and (args.stream or args.prune or args.part):raise RenderError('invalid-preview-mode')
         if args.prune:
             print(json.dumps(prune_audio(route(args.binding))))
             return 0
-        raw = sys.stdin.buffer.read(MAX_INPUT + 1)
-        if len(raw) > MAX_INPUT:
+        bound = MAX_WHOLE if args.part else MAX_INPUT
+        raw = sys.stdin.buffer.read(bound + 1)
+        if len(raw) > bound:
             raise RenderError('speech-request-bound')
         if args.binding:
             # One reading of the binding decides the provider, the cache lookup and the request.
@@ -1264,6 +1350,7 @@ def main():
             signal.signal(signal.SIGINT,lambda *_:cancelled.set())
             value=render(selected,body['request'],cancel=cancelled,
                          allow_regenerate=(args.reading_route and selected['provider']=='local-command'))
+        elif args.part:value = render_part(selected, json.loads(raw))
         else:value = render(selected, json.loads(raw))
         print(json.dumps(value))
         return 0

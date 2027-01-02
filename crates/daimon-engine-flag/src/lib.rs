@@ -30,15 +30,19 @@
 
 pub mod acceptance;
 mod aside;
+mod away;
 mod bot;
 mod commands;
 mod gateway;
+mod given;
 mod handover;
 pub mod heard;
 mod holds;
+pub mod installed;
 mod intent;
 mod journal;
 mod local_topics;
+pub mod notice;
 mod obligation;
 mod outbox;
 mod pauses;
@@ -46,26 +50,32 @@ mod pauses;
 // one source, compiled into both crates, so neither depends on the other.
 #[path = "../../daimon-core/src/declaration/result.rs"]
 mod result;
+mod stop_phrase;
 mod store;
+mod typed;
 
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
 pub use aside::READS_HEARD;
+pub use away::PutAway;
 pub use bot::BotBudget;
 pub use commands::{COMMAND_WAIT_MS, ClosedCommand, CommandAdmission};
 pub use gateway::{
     GatewayDelivery, GatewayFile, JournalOutcome, gateway_files, read_gateway_file,
     stage_gateway_file,
 };
+pub use given::{Gave, Given, Giving, Known, Way, identity};
 pub use handover::{Handover, Step, StopOutcome, WriterEvidence};
 pub use holds::{HoldRow, HoldSaid};
 pub use intent::WithdrawalIntent;
-pub use journal::{Admission, EntryPoint, IngressKind, JournalEntry, typed_command};
+pub use journal::{
+    Admission, EntryPoint, IngressKind, JournalEntry, explicit_selector, typed_command, was_read,
+};
 pub use obligation::{
-    Asked, EffectAdmission, OPENER, OVER_MATRIX, Obligation, ObligationEvent, Request, SWEPT,
-    TakenConsultation, request_content,
+    Asked, EffectAdmission, OPENER, OVER_MATRIX, Obligation, ObligationEvent, OnHeard, Request,
+    SWEPT, TakenConsultation, request_content,
 };
 pub use outbox::{OutItem, OutState};
 pub use pauses::{Pause, PauseAnswer, PauseAsk, PauseCame, PauseState, writer_lock};
@@ -77,7 +87,11 @@ pub use result::{
     Declaration, Disposition as EventKind, disposition as declared_disposition,
     rule as disposition, split as declaration,
 };
+pub use stop_phrase::is_stop_order;
 pub use store::{FlagStore, Held, canonical_key, explicit_key};
+pub use typed::{
+    Chosen, Is, OWN_COMMANDS, OfAll, Typed, called, control, for_a_harness, meant, of_all,
+};
 
 /// An engine that can own a conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -210,6 +224,9 @@ pub enum FlagError {
     /// The store failed.
     #[error("flag store")]
     Store(#[from] rusqlite::Error),
+    /// Who asks knows of another store than the one that is there.
+    #[error("another flag store is there")]
+    AnotherStore,
     /// A record could not be encoded or decoded.
     #[error("encoding")]
     Encoding(#[from] serde_json::Error),
@@ -281,4 +298,14 @@ pub enum FlagError {
         "{0} is not served by a release that knows what is `{1}`, so nothing was written. Give it again once `daimon-release status` has it on one that does: a conversation crosses at its first rest, and one that is closed when somebody writes there"
     )]
     NotRead(ConversationKey, &'static str),
+    /// It may come to a release that does not know what it is, or that is not
+    /// known ([`installed`]): what, and why, in words.
+    #[error("{0} is not taken yet, and nothing was written: {1}. Give it again once that is over")]
+    NotYet(&'static str, String),
+    /// Who holds a lock could not be read: it is not that nobody does.
+    #[error("whether a conversation is served now is not known: {0}")]
+    Locks(std::io::Error),
+    /// A request made on something heard is open, by its words.
+    #[error("{0} is open, and an earlier release would lose where it was heard")]
+    OpenOnHeard(String),
 }

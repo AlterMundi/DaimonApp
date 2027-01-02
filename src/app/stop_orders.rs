@@ -1,5 +1,5 @@
 //! A paired human's typed stop order interrupts only the running turn of the
-//! topic it was written in (see `crate::stop_phrase`).
+//! topic it was written in (see `daimon_engine_flag::is_stop_order`).
 //!
 //! It is the same scoped interruption as `/interrupt` in that topic, so every
 //! harness keeps its own supported cancel: the Claude console its native

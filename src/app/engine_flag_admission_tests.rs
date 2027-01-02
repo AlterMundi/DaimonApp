@@ -1976,6 +1976,31 @@ fn general_with_bee(b: Engine) -> (App, NamedTempFile, TempDir, FlagStore) {
     (app, db, dir, driver)
 }
 
+/// A general of the new core, the first of these, with the others beside it.
+fn with_conversations(all: &[(i64, &str)]) -> (App, NamedTempFile, TempDir, FlagStore) {
+    let (mut app, db, dir, mut driver) = general_on(Engine::New);
+    let of = |id: i64| SessionKey::new(100, Some(id));
+    let others = || all.iter().filter(|(id, _)| of(*id) != A);
+    let targets: Vec<_> = others()
+        .map(|(id, name)| json!({"name": name, "topic_id": id}))
+        .collect();
+    let profile =
+        json!({"human_id": 100, "chat_id": 100, "topic_id": A.thread_id, "targets": targets});
+    Arc::get_mut(&mut app.shared).unwrap().config.interaction =
+        Some(serde_json::from_value(profile).unwrap());
+    let store = &app.shared.store;
+    for (id, _) in others() {
+        store
+            .ensure_session(of(*id), 100, &app.shared.session_defaults)
+            .unwrap();
+        store
+            .set_session_codex_thread(of(*id), &format!("native-{id}"))
+            .unwrap();
+        driver.assign(&key(of(*id)), Engine::New, now()).unwrap();
+    }
+    (app, db, dir, driver)
+}
+
 fn page_binding(app: &App) -> Value {
     app.shared
         .store
@@ -3750,7 +3775,7 @@ fn polled(update: i64, text: &str, forwarded: bool) -> crate::telegram::Update {
 #[tokio::test]
 async fn a_forwarded_stop_never_aborts_a_move_nor_passes_what_waits() {
     for text in ["/stop", "/interrupt", "Detente"] {
-        assert!(text.starts_with('/') || crate::stop_phrase::is_stop_order(text));
+        assert!(text.starts_with('/') || daimon_engine_flag::is_stop_order(text));
         let (app, _db, _dir, mut driver) = flagged_app();
         let h = driver.begin(&key(A), Engine::New, now(), 60_000).unwrap();
         for update in [
@@ -4105,3 +4130,5 @@ fn what_this_engine_served_of_a_topic_is_its_history() {
 
 #[path = "app_only_tests.rs"]
 mod app_only;
+#[path = "typed_in_app_tests.rs"]
+mod typed_in_app;

@@ -7,9 +7,8 @@
 //! receives the text as an ordinary message. The order never reaches another
 //! topic and never starts a global Stop.
 //!
-//! The phrases are the data lexicon shared with the Claude console
-//! (`adapters/claude/steer_lexicon.json`, "stop" entries only); this module is
-//! language-neutral over it. A message is a stop order when, after fillers and a
+//! The phrases are data (`typed_lexicon.json`, which a console of the old engine
+//! reads too); this module takes its "stop" entries and is language-neutral. A message is a stop order when, after fillers and a
 //! separated vocative (a name), it is:
 //!
 //! - exactly one stop phrase ("pará", "Oliva, pará!", "frená por favor");
@@ -19,10 +18,10 @@
 //!
 //! Questions never are, and negated or prepositional uses ("no pares", "para
 //! mañana", "don't stop") stay ordinary messages.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-const LEXICON: &str = include_str!("../adapters/claude/steer_lexicon.json");
+const LEXICON: &str = include_str!("typed_lexicon.json");
 const MAX_STOP_WORDS: usize = 4;
 const MAX_STOP_CLAUSES: usize = 6;
 const QUESTION_MARKS: [char; 3] = ['?', '¿', '？'];
@@ -80,6 +79,11 @@ fn tokens(text: &str) -> Vec<String> {
         .collect()
 }
 
+#[derive(Default, serde::Deserialize)]
+struct Languages {
+    languages: HashMap<String, HashMap<String, Vec<String>>>,
+}
+
 struct Lexicon {
     stop: HashSet<String>,
     filler: HashSet<String>,
@@ -90,22 +94,12 @@ struct Lexicon {
 fn lexicon() -> &'static Lexicon {
     static CELL: OnceLock<Lexicon> = OnceLock::new();
     CELL.get_or_init(|| {
-        let data: serde_json::Value =
-            serde_json::from_str(LEXICON).expect("steer lexicon is valid JSON");
-        let mut sets: std::collections::HashMap<String, HashSet<String>> = Default::default();
-        for entries in data["languages"]
-            .as_object()
-            .expect("lexicon languages")
-            .values()
-        {
-            for (category, phrases) in entries.as_object().expect("lexicon language") {
-                let bucket = sets.entry(category.clone()).or_default();
-                for phrase in phrases.as_array().into_iter().flatten() {
-                    if let Some(phrase) = phrase.as_str() {
-                        bucket.insert(tokens(&fold(phrase)).join(" "));
-                    }
-                }
-            }
+        // It is compiled in, and the tests below fail where it is not read.
+        let data: Languages = serde_json::from_str(LEXICON).unwrap_or_default();
+        let mut sets: HashMap<String, HashSet<String>> = HashMap::new();
+        for (category, phrases) in data.languages.into_values().flatten() {
+            let phrases = phrases.iter().map(|phrase| tokens(&fold(phrase)).join(" "));
+            sets.entry(category).or_default().extend(phrases);
         }
         let words = sets
             .values()
@@ -221,7 +215,8 @@ fn emphasized_tail_stop(text: &str, lex: &Lexicon) -> bool {
 }
 
 /// Whether one typed human message is a stop order.
-pub(crate) fn is_stop_order(text: &str) -> bool {
+#[must_use]
+pub fn is_stop_order(text: &str) -> bool {
     let text = text.trim();
     if text.is_empty() || text.starts_with('/') || text.chars().count() > 300 {
         return false;
@@ -252,7 +247,8 @@ pub(crate) fn is_stop_order(text: &str) -> bool {
 mod tests {
     use super::is_stop_order;
 
-    // The typed stop cases of adapters/claude/steer_intent_test.py.
+    // The typed stop cases of the other reader of the lexicon, and the proof that
+    // it is read here.
     const STOP: &[&str] = &[
         "pará",
         "PARÁ!",

@@ -297,6 +297,19 @@ class Case(unittest.TestCase):
         host.stage('t60', at, NEW('100:60', 'Garden'))
         self.assertFalse(list(at.glob('projects.json*')))
 
+    def test_the_door_of_the_model_gives_to_a_new_topic_too_and_never_as_the_general_one(self):
+        theirs, at = self.model / 'core/reception.json', self.at()
+        theirs.parent.mkdir(exist_ok=True)
+        theirs.write_text('{"unit": "door.service", "general": true}')
+        host = self.host()
+        host.stage('t60', at, NEW('100:60', 'Garden'))
+        mine = at / 'core/reception.json'
+        self.assertEqual((json.loads(mine.read_text()), mine.stat().st_mode & 0o777), ({'unit': 'door.service'}, 0o600))
+        # It did not open, and the model has none now.
+        theirs.unlink()
+        host.stage('t60', at, NEW('100:60', 'Garden'))
+        self.assertFalse(mine.exists())
+
     def test_a_model_whose_files_name_it_in_another_way_opens_nothing(self):
         (self.model / 'mcp-servers.codex.json').write_text('{"mcpServers": {"x": {"env": {"TOPIC": "77001"}}}}')
         with self.assertRaises(open_topic.Refused):

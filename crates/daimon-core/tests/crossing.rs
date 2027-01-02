@@ -11,16 +11,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 mod place;
 
 use common::{Sim, c, caps, config, human};
-use daimon_core::contract::{AdapterEvent, ContinuationDecision, ContinuationRefusal, Request};
+use daimon_core::contract::{
+    AdapterEvent, ContinuationDecision, ContinuationRefusal, ControllerOp, Request,
+};
 use daimon_core::engine::NewConversation;
 use daimon_core::ids::{Order, RequestId, SessionId};
-use daimon_core::model::Embodiment;
+use daimon_core::model::{ConsultScope, Embodiment, Visibility};
 use daimon_core::{CoreConfig, Stands, Store, Successor};
 
 #[derive(Debug, Default)]
 struct Link {
     other: AtomicBool,
     reads: AtomicBool,
+    before_heard: AtomicBool,
 }
 
 impl Successor for Link {
@@ -36,12 +39,16 @@ impl Successor for Link {
     fn serves_projects(&self) -> Option<bool> {
         Some(true)
     }
+    fn knows_heard(&self) -> Option<bool> {
+        Some(!self.before_heard.load(Ordering::Relaxed))
+    }
 }
 
 fn sim() -> (Sim, SessionId, Arc<Link>) {
     let link = Arc::new(Link::default());
     let config = CoreConfig {
         successor: Some(link.clone()),
+        outside_consult: true,
         ..config()
     };
     let mut s = Sim::with(config, Store::memory().unwrap(), caps());
@@ -222,6 +229,55 @@ fn what_the_entry_reads_now_holds_the_crossing_and_no_message() {
     link.reads.store(false, Ordering::Relaxed);
     s.advance(10);
     assert_eq!(asked(&mut s), 1);
+}
+
+/// #2189: a request made on something heard, answered and not ended, holds the
+/// crossing to a release from before that, and no message; a person closes it
+/// where it does not end.
+#[test]
+fn what_was_asked_on_something_heard_ends_before_an_earlier_release_serves() {
+    for closes in [false, true] {
+        let (mut s, sid, link) = sim();
+        link.before_heard.store(true, Ordering::Relaxed);
+        s.hear("c1", "turn off the lights");
+        let (turn, _) = s.start(&sid);
+        let op = ControllerOp::Consult {
+            project: None,
+            to: c("c9"),
+            question: "turn them off".into(),
+            scope: ConsultScope::Conversation,
+            visibility: Visibility::Shared,
+        };
+        let (call, turn) = (RequestId::new("q"), Some(turn));
+        s.event(
+            &sid,
+            AdapterEvent::ControllerCall {
+                call,
+                turn: turn.clone(),
+                op,
+            },
+        );
+        let asked = s.obs().consultations[0].id.clone();
+        s.complete(&sid, &turn.unwrap(), "asked");
+        moves(&mut s, &link);
+        let waits = s.core.crossing_waits().unwrap();
+        assert!(waits.contains(&asked.0), "{waits}");
+        s.say("c1", "now");
+        s.serve(&sid, "answered here");
+        if closes {
+            let t = s.t();
+            let no = s.core.set_heard_aside(t).unwrap_err().to_string();
+            assert!(no.contains(&asked.0), "{no}");
+            let closed = s.core.close_projects(t, "it does not end").unwrap();
+            assert_eq!(closed.len(), 1, "{closed:?}");
+            s.core.set_heard_aside(t).unwrap();
+        } else {
+            link.before_heard.store(false, Ordering::Relaxed);
+        }
+        s.advance(10);
+        let waits = s.core.crossing_waits();
+        assert!(waits.is_none_or(|w| !w.contains(&asked.0)));
+    }
 }
 
 #[test]
