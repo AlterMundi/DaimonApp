@@ -59,6 +59,20 @@ impl Being {
         part: Option<&str>,
         links: &Value,
     ) {
+        self.told_by("core_originals", seq, kind, shown, words, part, links);
+    }
+
+    #[allow(clippy::too_many_arguments, reason = "each is a column of the row")]
+    fn told_by(
+        &mut self,
+        source: &str,
+        seq: i64,
+        kind: &str,
+        shown: &str,
+        words: Option<(&'static str, &str)>,
+        part: Option<&str>,
+        links: &Value,
+    ) {
         let words = words.map(|(doc, id)| Words {
             core: "1:8".into(),
             doc,
@@ -68,7 +82,7 @@ impl Being {
         let line = Line {
             seq,
             kind: kind.into(),
-            source: "core_originals".into(),
+            source: source.into(),
             key: format!("k{seq}"),
             at: "2027-01-01T00:00:00.000Z".into(),
             shown: Some(shown.into()),
@@ -348,6 +362,48 @@ fn what_went_out_in_parts_is_read_whole_and_a_part_with_its_own_row_alone() {
     assert_eq!(texts, ["One\ntwo three", "One\ntwo three", "One\n", "Mine"]);
     assert_eq!(door.text(1).unwrap().text, "One\ntwo three");
     assert_eq!(door.aloud(1).unwrap(), "One\ntwo three");
+}
+
+/// What was answered before there were cores is read aloud too, when it is asked
+/// for: not what was internal there, a notice or what was only published.
+#[tokio::test]
+async fn an_answer_of_before_the_cores_is_read_aloud() {
+    let mut being = Being::new();
+    being.keeps("delivery", &said("d-1", &human(), "Said before"));
+    for (seq, source, links, read) in [
+        (1, "turns", json!({"local_turn": 7}), true),
+        (
+            2,
+            "interaction_native_messages",
+            json!({"internal": false}),
+            true,
+        ),
+        (3, "interaction_results", json!({}), true),
+        (
+            4,
+            "interaction_native_messages",
+            json!({"internal": true}),
+            false,
+        ),
+        (5, "turns", json!({"kind": "notice"}), false),
+        (6, "topic_publications", json!({}), false),
+    ] {
+        being.told_by(
+            source,
+            seq,
+            "reply",
+            "1:8",
+            Some(("delivery", "d-1")),
+            None,
+            &links,
+        );
+        let said = being.door().aloud(seq);
+        assert_eq!(
+            said.is_ok_and(|t| t == "Said before"),
+            read,
+            "{source} {links}"
+        );
+    }
 }
 
 /// One of before, with no core: who made the index again says where it would be.

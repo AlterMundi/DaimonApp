@@ -427,7 +427,16 @@ impl Door {
         let row = self.row(seq)?;
         let links: Value = serde_json::from_str(&row.links).unwrap_or_default();
         let dialogue = ["answer", "progress", "original_notice"].map(Value::from);
-        if row.kind != "reply" || !dialogue.contains(&links["kind"]) {
+        // what the harness answered before there were cores has no kind
+        let before = [
+            "turns",
+            "interaction_native_messages",
+            "interaction_results",
+        ];
+        let answered = before.contains(&row.source.as_str())
+            && links["kind"].is_null()
+            && links["internal"] != true;
+        if row.kind != "reply" || !(answered || dialogue.contains(&links["kind"])) {
             return Err(Refusal::Invalid);
         }
         let known = self.known()?;
