@@ -241,10 +241,9 @@ pub(super) fn decorate_voice(
         input
             .voice_failure_cause
             .or_else(|| crate::voice::VoiceFailureCause::of_stage(failure.stage))
-            .unwrap_or(crate::voice::VoiceFailureCause {
-                class: crate::voice::VoiceFailureClass::Other,
-                exit_status: None,
-            })
+            .unwrap_or(crate::voice::VoiceFailureCause::of(
+                crate::voice::VoiceFailureClass::Other,
+            ))
     });
     value["voice_again"] = json!({"offered":why_not.is_none(),"why_not":why_not,
         "asked":asked.get(&input.id).copied().unwrap_or(0),"failure":failure});
@@ -2882,6 +2881,7 @@ async fn voice_submit(
             .completed_transcription_command
             .clone()
             .context("Completed-transcript recovery is not configured")?;
+        config.only_reads = true;
     }
     if Uuid::parse_str(&request.id)
         .ok()
@@ -3085,8 +3085,7 @@ async fn voice_submit(
                     .audio_sha256;
                 let transcribe = async |config| {
                     let id = Some(captured.id.as_str());
-                    crate::voice::transcribe_committed(config, &path, None, id, Some(expected))
-                        .await
+                    super::voice::write_down(&worker, config, &path, None, id, Some(expected)).await
                 };
                 let mut written = transcribe(&config).await;
                 if let (Some(file), Err(error)) = (&file, &written)
@@ -3171,7 +3170,8 @@ async fn voice_submit(
                 worker.shared.alerts_wakeup.notify_one();
                 tracing::warn!(stage=?diagnostic.stage, interrupted=diagnostic.interrupted,
                     class=?cause.map(|c| c.class), exit_status=?cause.and_then(|c| c.exit_status),
-                    "Committed conversation voice preparation unconfirmed; no automatic retry");
+                    provider_called=?cause.and_then(|c| c.provider_called), tries=?cause.and_then(|c| c.tries),
+                    "Committed conversation voice preparation unconfirmed; only the person asks for it again");
             }
         });
     } else if fresh && input.phase == "retained_unsent" {

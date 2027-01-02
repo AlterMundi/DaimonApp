@@ -176,7 +176,7 @@ pub(crate) fn run(
     gate: &StartGate,
     known: &Arc<Known>,
 ) {
-    let mut media = Media::new(handle, config);
+    let mut media = Media::new(handle, config, flag);
     let mut checks = commands::Checks::default();
     let mut read = None;
     let mut paused = pause::Seen::default();

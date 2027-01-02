@@ -399,13 +399,16 @@ is `not_configured`. Nothing does this for a clip of the Avatar, for the reader 
 completed transcripts, or by itself for one that failed before.
 
 `failure` is the last attempt's: `class` is `timeout`, `network`, `quota`,
-`refusal`, `silence`, `no_receipt` or `other`; `silence` is the same whether the Gateway or the
+`refusal`, `silence`, `no_receipt`, `not_started` or `other`; `silence` is the same whether the Gateway or the
 command found it, and is not offered again; `exit_status` is the command's own, or null when
 it did not end by itself. `failure: null` means nothing was recorded, as after a
 restart. `asked` counts the new transcriptions asked for. The Gateway ends a
 command at its limit as `timeout`; the other classes come from the command, which
 may answer a failure with `{"cause": CLASS}` on its output, as
-`scripts/interaction_asr.py` does. Nothing else of what it said is kept.
+`scripts/interaction_asr.py` does. Nothing else of what it said is kept, but
+`provider_called`, where the command says it. `not_started` is a
+[command that could not begin](interaction-voice.md#a-command-that-cannot-begin), and
+`tries` how many times the Gateway tried it, where that is more than one.
 
 One request takes the clip; a second one finds it `preparing`. The transcript is
 committed once and then delivered as that of any clip, to the engine that has the

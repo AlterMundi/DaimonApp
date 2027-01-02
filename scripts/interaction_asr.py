@@ -19,7 +19,7 @@ import sys
 import time
 import wave
 import uuid
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 
 from speech_render import (RenderError, atomic, canonical, directory, lock,
                            private_bytes, sync_directory)
@@ -55,6 +55,35 @@ class NoReceipt(RenderError):
     """The live session of this clip left no completed transcript at all."""
 
 
+class CannotBegin(RenderError):
+    """What this command needs to begin (a module, a program, its binding) is not there."""
+
+
+# Whether a provider may have been called for this clip: by this run, or by an
+# earlier or parallel one that it cannot rule out.
+provider_called = False
+
+
+def called(value):
+    global provider_called
+    provider_called = value
+
+
+@contextmanager
+def needed_to_begin():
+    try:
+        yield
+    except Exception as error:
+        raise CannotBegin(str(error)) from error
+
+
+def media_output(command):
+    try:
+        return subprocess.check_output(command, timeout=15, stderr=subprocess.DEVNULL)
+    except (FileNotFoundError, PermissionError) as error:
+        raise CannotBegin('asr-media-program-unavailable') from error
+
+
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -62,9 +91,8 @@ def digest(data):
 def probe_duration(source):
     # The reused helper prefers first-audio-stream duration, then the container.
     # Bound preparation before it can write PCM, not only after paid execution.
-    output = subprocess.check_output(['ffprobe', '-v', 'error', '-select_streams', 'a:0',
-        '-show_entries', 'stream=duration:format=duration', '-of', 'json', str(source)], timeout=15,
-        stderr=subprocess.DEVNULL)
+    output = media_output(['ffprobe', '-v', 'error', '-select_streams', 'a:0',
+        '-show_entries', 'stream=duration:format=duration', '-of', 'json', str(source)])
     if len(output) > 4096:
         raise RenderError('asr-duration-probe-bound')
     info = json.loads(output)
@@ -78,9 +106,8 @@ def probe_duration(source):
     # MediaRecorder emits streaming WebM without a declared duration. Decode at
     # most one second beyond our bound, then give the existing file helper a
     # finalized WAV. No provider is contacted and no disk payload is written yet.
-    pcm = subprocess.check_output(['ffmpeg', '-v', 'error', '-nostdin', '-i', str(source),
-        '-t', '121', '-vn', '-ac', '1', '-ar', '16000', '-f', 's16le', 'pipe:1'],
-        timeout=15, stderr=subprocess.DEVNULL)
+    pcm = media_output(['ffmpeg', '-v', 'error', '-nostdin', '-i', str(source),
+        '-t', '121', '-vn', '-ac', '1', '-ar', '16000', '-f', 's16le', 'pipe:1'])
     duration = len(pcm) / 32000
     if len(pcm) % 2 or not 0 < duration <= 120:
         raise RenderError('interaction-asr-duration-bound')
@@ -234,6 +261,8 @@ def failure_cause(error):
     """A fixed class for the caller; never a provider's words or a path."""
     if isinstance(error, NoReceipt):
         return 'no_receipt'
+    if isinstance(error, CannotBegin):
+        return 'not_started'
     seen = []
     while error is not None and error not in seen and len(seen) < 8:
         seen.append(error)
@@ -391,13 +420,16 @@ def retire_preparation(job, state):
 def openai_recognizer(key_file, languages=()):
     # Same custody reader and single-attempt HTTP implementation as Avatar.
     # Imports are deferred so the unchanged legacy CLI keeps its dependencies.
+    # live_transcription is what `transcribe` imports: a lack of it shows here.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from dashboard import live_transcription  # noqa: F401
     from dashboard.openai_live_transcription import OriginalTranscription
     return OriginalTranscription(key_file, languages=languages)
 
 
 def gemini_recognizer(key_file, languages=()):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from dashboard import live_transcription  # noqa: F401
     from dashboard.gemini_transcription import GeminiTranscription
     return GeminiTranscription(key_file, languages=languages)
 
@@ -410,18 +442,20 @@ def process_file(source, binding, binding_bytes, cfg, include_retention, complet
     root = directory(cfg['cache_root'])
     job = directory(root / digest(canonical(identity)))
     state_path = job / 'state.json'
+    called(True)
     with lock(job / '.lock'):
         state = retained_state(state_path, identity, new_attempt and not completed_only)
         if state is None:
+            called(False)
             if completed_only:
                 raise RenderError('no-completed-transcript-no-asr-attempted')
             select = openai_recognizer if cfg['provider'] == 'openai' else gemini_recognizer
-            recognizer = select(cfg['key_file'], cfg.get('languages', ()))
+            with needed_to_begin():
+                recognizer = select(cfg['key_file'], cfg.get('languages', ()))
             _, pcm = probe_duration(source)
             if pcm is None:
-                pcm = subprocess.check_output(['ffmpeg', '-v', 'error', '-nostdin', '-i', str(source),
-                    '-t', '121', '-vn', '-ac', '1', '-ar', '16000', '-f', 's16le', 'pipe:1'],
-                    timeout=15, stderr=subprocess.DEVNULL)
+                pcm = media_output(['ffmpeg', '-v', 'error', '-nostdin', '-i', str(source),
+                    '-t', '121', '-vn', '-ac', '1', '-ar', '16000', '-f', 's16le', 'pipe:1'])
             if not pcm or len(pcm) % 2 or len(pcm) > 120*32000:
                 raise RenderError('interaction-asr-duration-bound')
             output = io.BytesIO()
@@ -435,6 +469,7 @@ def process_file(source, binding, binding_bytes, cfg, include_retention, complet
                      **earlier_attempts(state_path)}
             reserve(root, job, state, cfg.get('max_cache_bytes', DEFAULT_BUDGET))
             started = time.monotonic()
+            called(True)
             try:
                 text = recognizer.transcribe(output.getvalue())
                 if (not isinstance(text, str) or not text.strip() or '\0' in text
@@ -481,8 +516,10 @@ def process_live_result(source, binding, binding_bytes, cfg, include_retention):
 
 
 def process(source, binding, include_retention=False, completed_only=False, new_attempt=False):
-    binding_bytes = private_bytes(binding, 16384)
-    cfg = config(binding, binding_bytes)
+    called(False)
+    with needed_to_begin():
+        binding_bytes = private_bytes(binding, 16384)
+        cfg = config(binding, binding_bytes)
     # Hot owner retirement preserves the same cache identity and source bytes.
     # It can only restrict the existing completed-only reader, never re-enable
     # a legacy recognizer through a caller flag or manufacture a missing result.
@@ -492,13 +529,14 @@ def process(source, binding, include_retention=False, completed_only=False, new_
     if cfg.get('provider') in FILE_MODELS:
         return process_file(source, binding, binding_bytes, cfg, include_retention, completed_only, new_attempt)
     source_hash = digest(private_bytes(source, MAX_SOURCE))
-    route_bytes = private_bytes(cfg['route_binding'], 16384)
-    selected_route = json.loads(route_bytes)
-    if selected_route.get('schema') != 'audio-transcription.route/v1':
-        raise RenderError('invalid-selected-foreground-route')
-    helper = Path(cfg['helper'])
-    # Helper source is public code, while bindings and media remain private.
-    helper_hash = digest(helper.read_bytes())
+    with needed_to_begin():
+        route_bytes = private_bytes(cfg['route_binding'], 16384)
+        selected_route = json.loads(route_bytes)
+        if selected_route.get('schema') != 'audio-transcription.route/v1':
+            raise RenderError('invalid-selected-foreground-route')
+        helper = Path(cfg['helper'])
+        # Helper source is public code, while bindings and media remain private.
+        helper_hash = digest(helper.read_bytes())
     identity = {'schema': 'telecodex.interaction-asr-result/v1',
                 'source_sha256': source_hash, 'route_sha256': digest(route_bytes),
                 'helper_sha256': helper_hash}
@@ -514,6 +552,7 @@ def process(source, binding, include_retention=False, completed_only=False, new_
         # Reuse the exact existing identity lock, including with an older helper
         # already running. A lock name needs no durability barrier; paid file-ASR
         # still establishes its namespace/intent durably in process_cached().
+        called(True)
         with lock(legacy_job / '.lock'):
             state_path = legacy_job / 'state.json'
             uncertain = False
@@ -553,9 +592,11 @@ def process_cached(source, cfg, identity, route_bytes, helper, include_retention
     root = directory(cfg['cache_root'])
     job = directory(root / digest(canonical(identity)))
     state_path = job / 'state.json'
+    called(True)
     with nullcontext() if locked else lock(job / '.lock'):
         state = retained_state(state_path, identity, new_attempt and not completed_only)
         if state is None:
+            called(False)
             prepared = streaming_result(cfg,source,source_hash)
             if prepared is not None:
                 state = {**identity, 'phase':'completed', 'preparation_kind':'streaming',
@@ -564,6 +605,11 @@ def process_cached(source, cfg, identity, route_bytes, helper, include_retention
             else:
                 if completed_only:
                     raise RenderError("no-completed-transcript-no-asr-attempted")
+                with needed_to_begin():
+                    sys.path.insert(0, str(helper.parent))
+                    spec = importlib.util.spec_from_file_location('selected_voice_note', helper)
+                    module = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(module)
                 _, pcm = probe_duration(source)
                 state = {**identity, 'phase': 'intent', **earlier_attempts(state_path)}
                 reserve(root, job, state, cfg.get('max_cache_bytes', DEFAULT_BUDGET))
@@ -587,11 +633,8 @@ def process_cached(source, cfg, identity, route_bytes, helper, include_retention
                 local_route = {**selected_route, 'cache_root': str(preparation)}
                 atomic(job / 'route.json', canonical(local_route))
                 # Same helper/provider behavior, isolated disposable preparation root.
-                sys.path.insert(0, str(helper.parent))
+                called(True)
                 try:
-                    spec = importlib.util.spec_from_file_location('selected_voice_note', helper)
-                    module = importlib.util.module_from_spec(spec)
-                    spec.loader.exec_module(module)
                     result = module.process(helper_source, job / 'route.json')
                     if (not isinstance(result.get('text'), str) or not result['text'].strip()
                             or len(result['text'].encode()) > 16000
@@ -635,8 +678,10 @@ def main():
         print(json.dumps(process(args.source, args.binding, include_retention=args.retention_receipt,
                                  completed_only=args.completed_only, new_attempt=os.environ.get(NEW_ATTEMPT) == '1'), ensure_ascii=False))
         return 0
-    except (OSError, ValueError, KeyError, TypeError, RenderError, subprocess.SubprocessError) as error:
-        print(json.dumps({'ok': False, 'error': 'interaction-asr-unavailable', 'cause': failure_cause(error), 'automatic_retry': False}))
+    except Exception as error:
+        # Always an answer: one that ends without it never began, for its caller.
+        print(json.dumps({'ok': False, 'error': 'interaction-asr-unavailable', 'cause': failure_cause(error),
+                          'provider_called': provider_called, 'automatic_retry': False}))
         return 1
 
 

@@ -52,6 +52,7 @@ mod pauses;
 mod result;
 mod stop_phrase;
 mod store;
+pub mod transcriber;
 mod typed;
 
 use std::fmt;

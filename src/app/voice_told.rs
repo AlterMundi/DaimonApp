@@ -117,6 +117,20 @@ fn text(
     } else {
         "was not written down: its transcription never began, and it did not reach you"
     };
+    let why = clip.voice_failure_cause.filter(|c| c.failed().not_started);
+    let why = why.map_or_else(String::new, |cause| {
+        let called = match cause.provider_called {
+            Some(false) => "No provider was called",
+            _ => "Whether a provider was called is not known",
+        };
+        let tries = cause.tries.unwrap_or(1);
+        let tries = if tries == 1 { "once".into() } else { format!("{tries} times") };
+        format!(
+            " The command that writes it down could not begin on this host: what it needs \
+             (a module, a program or its binding) is missing there. {called}; it was tried {tries}. \
+             Every later voice message fails the same way until the host is repaired."
+        )
+    });
     let way = if again {
         "ask for it again in the app (\"Transcribe again\") or write it"
     } else {
@@ -125,7 +139,7 @@ fn text(
     format!(
         "[Gateway alert: voice message not received]\n\
          A voice message that {human} sent you at {at}{client} {how}. \
-         What it says is not known.{kept}\n\
+         What it says is not known.{kept}{why}\n\
          In the app {human} sees that it was not sent, and can {way}.\n\
          This is a notice of the system, not something {human} said."
     )

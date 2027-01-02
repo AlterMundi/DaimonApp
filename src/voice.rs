@@ -1,5 +1,6 @@
 //! Committed voice preparation. No microphone, native writer or message admission.
 use anyhow::{Context, Result, bail};
+use daimon_engine_flag::transcriber::Failed;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -63,6 +64,8 @@ pub enum VoiceFailureClass {
     Silence,
     /// The live session of the clip left no completed transcript at all.
     NoReceipt,
+    /// The command could not begin: what it needs is not on this host.
+    NotStarted,
     #[serde(other)]
     Other,
 }
@@ -75,28 +78,66 @@ pub struct VoiceFailureCause {
     pub class: VoiceFailureClass,
     #[serde(default)]
     pub exit_status: Option<i32>,
+    /// Whether a provider may have been called, where the command says it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_called: Option<bool>,
+    /// How many times it was tried, where it was more than once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tries: Option<u32>,
 }
 impl std::fmt::Display for VoiceFailureCause {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Voice command failed: {:?}", self.class)?;
-        match self.exit_status {
-            Some(status) => write!(f, ", exit status {status}"),
+        if let Some(status) = self.exit_status {
+            write!(f, ", exit status {status}")?;
+        }
+        match self.provider_called {
+            Some(true) => write!(f, ", a provider may have been called")?,
+            Some(false) => write!(f, ", no provider was called")?,
+            None => {}
+        }
+        match self.tries {
+            Some(tries) => write!(f, ", {tries} tries"),
             None => Ok(()),
         }
     }
 }
 impl std::error::Error for VoiceFailureCause {}
 impl VoiceFailureCause {
-    /// A failed command may name its class in its JSON answer (`"cause"`), as
-    /// `scripts/interaction_asr.py` does. Only the class is read from it.
-    fn exited(status: std::process::ExitStatus, output: &[u8]) -> Self {
-        let class = serde_json::from_slice::<serde_json::Value>(output)
-            .ok()
-            .and_then(|answer| serde_json::from_value(answer.get("cause")?.clone()).ok())
-            .unwrap_or(VoiceFailureClass::Other);
+    pub fn of(class: VoiceFailureClass) -> Self {
         Self {
             class,
+            exit_status: None,
+            provider_called: None,
+            tries: None,
+        }
+    }
+
+    /// A failed command may name its class in its JSON answer (`"cause"`), and
+    /// whether the provider was called, as `scripts/interaction_asr.py` does.
+    /// Only those two are read from it.
+    fn exited(status: std::process::ExitStatus, output: &[u8]) -> Self {
+        let failed = Failed::of(output, status.code());
+        let class = if failed.not_started {
+            VoiceFailureClass::NotStarted
+        } else {
+            serde_json::from_slice::<serde_json::Value>(output)
+                .ok()
+                .and_then(|answer| serde_json::from_value(answer.get("cause")?.clone()).ok())
+                .unwrap_or(VoiceFailureClass::Other)
+        };
+        Self {
             exit_status: status.code(),
+            provider_called: failed.provider_called,
+            ..Self::of(class)
+        }
+    }
+
+    /// What is shared of it with the entries of the core.
+    pub fn failed(&self) -> Failed {
+        Failed {
+            not_started: self.class == VoiceFailureClass::NotStarted,
+            provider_called: self.provider_called,
         }
     }
 
@@ -109,10 +150,7 @@ impl VoiceFailureCause {
 
     /// The Gateway's own check: the clip carries no sound.
     pub fn of_stage(stage: VoiceFailureStage) -> Option<Self> {
-        (stage == VoiceFailureStage::AudioSignal).then_some(Self {
-            class: VoiceFailureClass::Silence,
-            exit_status: None,
-        })
+        (stage == VoiceFailureStage::AudioSignal).then_some(Self::of(VoiceFailureClass::Silence))
     }
 }
 
@@ -273,6 +311,10 @@ pub struct VoiceConfig {
     /// Not configuration: this one preparation was asked for again.
     #[serde(skip)]
     pub new_attempt: bool,
+    /// Not configuration: it only reads what is already written down, so its
+    /// words do not show that a clip can be written down here.
+    #[serde(skip)]
+    pub only_reads: bool,
 }
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -300,6 +342,7 @@ impl VoiceConfig {
         config.completed_transcription_command = selected.completed_transcription_command.clone();
         config.transcription_profiles.clear();
         config.default_transcription_profile = None;
+        config.only_reads = live_profile(Some(name));
         config.validate()?;
         Ok(config)
     }
@@ -396,7 +439,12 @@ impl Drop for OwnedCommandGroup {
 /// Own the complete command group until bounded completion, including converters.
 /// Stopping preparation affects only this group, never playback or native work.
 #[cfg(unix)]
-async fn bounded(mut command: Command, limit: usize, timeout: u64) -> Result<Vec<u8>> {
+async fn bounded(
+    mut command: Command,
+    limit: usize,
+    timeout: u64,
+    exited: fn(std::process::ExitStatus, &[u8]) -> VoiceFailureCause,
+) -> Result<Vec<u8>> {
     use std::os::unix::process::CommandExt;
     command.as_std_mut().process_group(0);
     command
@@ -404,7 +452,10 @@ async fn bounded(mut command: Command, limit: usize, timeout: u64) -> Result<Vec
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    let mut child = command.spawn().context("Voice command unavailable")?;
+    let mut child = command.spawn().map_err(|_| VoiceFailureCause {
+        provider_called: Failed::NO_PROGRAM.provider_called,
+        ..VoiceFailureCause::of(VoiceFailureClass::NotStarted)
+    })?;
     let id = child.id().context("Missing owned voice process")?;
     let group = OwnedCommandGroup(id);
     let mut stdout = child
@@ -420,7 +471,7 @@ async fn bounded(mut command: Command, limit: usize, timeout: u64) -> Result<Vec
         }
         let status = child.wait().await?;
         if !status.success() {
-            bail!(VoiceFailureCause::exited(status, &output));
+            bail!(exited(status, &output));
         }
         Ok(())
     })
@@ -430,25 +481,18 @@ async fn bounded(mut command: Command, limit: usize, timeout: u64) -> Result<Vec
     let _ = child.wait().await;
     match result {
         Ok(ended) => ended?,
-        Err(_) => bail!(VoiceFailureCause {
-            class: VoiceFailureClass::Timeout,
-            exit_status: None,
-        }),
+        Err(_) => bail!(VoiceFailureCause::of(VoiceFailureClass::Timeout)),
     }
     Ok(output)
 }
 #[cfg(not(unix))]
-async fn bounded(_command: Command, _limit: usize, _timeout: u64) -> Result<Vec<u8>> {
+async fn bounded(
+    _command: Command,
+    _limit: usize,
+    _timeout: u64,
+    _exited: fn(std::process::ExitStatus, &[u8]) -> VoiceFailureCause,
+) -> Result<Vec<u8>> {
     bail!("Voice unavailable on this platform")
-}
-
-pub async fn transcribe(
-    config: &VoiceConfig,
-    path: &Path,
-    file_id: &str,
-) -> Result<(String, TranscriptSource)> {
-    let selected = config.select_profile(config.default_transcription_profile.as_deref())?;
-    transcribe_committed(&selected, path, Some(file_id), None, None).await
 }
 
 pub async fn transcribe_committed(
@@ -478,7 +522,12 @@ pub async fn transcribe_committed(
         .args(["-v", "error", "-nostdin", "-i"])
         .arg(path)
         .args(["-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"]);
-    let pcm = bounded(decode, MAX_SECONDS * 16000 * 4, 15)
+    // A decoder says nothing of why: that it wrote no sound is of the clip.
+    let refused = |status: std::process::ExitStatus, _: &[u8]| VoiceFailureCause {
+        exit_status: status.code(),
+        ..VoiceFailureCause::of(VoiceFailureClass::Other)
+    };
+    let pcm = bounded(decode, MAX_SECONDS * 16000 * 4, 15, refused)
         .await
         .context(VoiceFailureStage::AudioDecode)?;
     if pcm.is_empty() || pcm.len() % 4 != 0 {
@@ -498,7 +547,8 @@ pub async fn transcribe_committed(
         command.env(NEW_ATTEMPT, "1");
     }
     let transcription_started = std::time::Instant::now();
-    let output = bounded(command, 64 * 1024, config.timeout_seconds)
+    let exited = VoiceFailureCause::exited;
+    let output = bounded(command, 64 * 1024, config.timeout_seconds, exited)
         .await
         .context(VoiceFailureStage::TranscriptionCommand)?;
     let transcription_millis = transcription_started.elapsed().as_millis() as u64;
@@ -1196,7 +1246,8 @@ mod failure_diagnostic_tests {
     async fn a_failed_command_leaves_its_exit_status_and_class_and_nothing_it_said() {
         use VoiceFailureClass as C;
         for (script, class, exit_status) in [
-            ("echo private >&2; exit 7", C::Other, Some(7)),
+            ("echo private; exit 7", C::Other, Some(7)),
+            ("echo private >&2; exit 7", C::NotStarted, Some(7)),
             (
                 r#"echo '{"cause":"network","detail":"private"}'; exit 1"#,
                 C::Network,
@@ -1211,11 +1262,11 @@ mod failure_diagnostic_tests {
             ),
             ("echo private; kill -9 $$", C::Other, None),
         ] {
-            assert_eq!(
-                failed(script, 20, false).await,
-                VoiceFailureCause { class, exit_status },
-                "{script}"
-            );
+            let expected = VoiceFailureCause {
+                exit_status,
+                ..VoiceFailureCause::of(class)
+            };
+            assert_eq!(failed(script, 20, false).await, expected, "{script}");
         }
         let expired = failed("sleep 30", 1, false).await;
         assert_eq!((expired.class, expired.exit_status), (C::Timeout, None));
