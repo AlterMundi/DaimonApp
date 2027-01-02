@@ -42,8 +42,14 @@ R8. an order is none of its words: what the Gateway makes of each thing that a
     door makes too, in the conversation that it says or in none. A stop phrase
     stops what works there. Each order is done or answered by who serves it, and
     no model reads it. The same recording many times at once is one.
+R9. (only with the programs of a release that has the door and does not write down a
+    recording that comes with words and files) one of those that waits when the home goes
+    back to it is given by it once, with the sound as a file, and is the same one after
+    this release comes again, which does not write it down. This one gives the next with
+    its sound as a file too if it cannot be written down, and says why.
 
-usage: j_reception.py <daimon-entry> <daimon-reference-adapter> <telecodex (release)> [<earlier programs>]
+usage: j_reception.py <daimon-entry> <daimon-reference-adapter> <telecodex (release)> [<earlier programs> [<programs of R9>]]
+With them R5 runs, and R9 with the last ones, and no other.
 (daimon-engine-flag, daimon-reception and daimon-stream are taken from beside daimon-entry)
 """
 import concurrent.futures
@@ -876,8 +882,57 @@ def with_the_earlier():
         assert (x.root / 'heard').read_text() == 'xx'
 
 
+
+def note_with_files_goes_back():
+    earlier = pathlib.Path(sys.argv[5]) / 'daimon-entry'
+    with Gateway() as g, rig(g) as x, Door(g, x) as door:
+        def stops():
+            x.entry.kill()
+            x.entry.wait(10)
+
+        def gives(text, n):
+            files = [door.leaves('voice', sound(n), 'audio/wav') | {'spoken': True}, door.leaves('a.txt', b'what is in it')]
+            id, code, said = door.give(text, files=files)
+            assert code == 200, said
+            return id
+
+        def those(id):
+            return [(o['text'], sorted(f['name'] for f in o['attachments'])) for o in x.observe()['originals'] if (o['dedup'] or '').endswith(id)]
+        # it waits to be written down, and the home goes back
+        (x.root / 'slow').touch()
+        text = 'Written [fixture:reply=Visto]'
+        id = gives(text, 7)
+        wait('it is being written down', (x.root / 'heard').exists)
+        assert not those(id)
+        stops()
+
+        def asks(program, *args):
+            p = subprocess.run([str(program), *args], capture_output=True, text=True, timeout=40)
+            return json.loads(p.stdout)
+        config = str(x.root / 'entry.json')
+        said = asks(BIN / 'daimon-entry', 'rollback-check', config, '--for', str(asks(earlier, 'takes-over', config)['state']))
+        assert said['ok'], said
+        x.start(earlier)
+        answered(door, x, id, 'Visto')
+        once = [(text, ['a.txt', 'voice'])]
+        assert those(id) == once, those(id)
+        # this one comes again, and serves what is written after it
+        stops()
+        (x.root / 'slow').unlink()
+        (x.root / 'deaf').touch()
+        x.start()
+        then = gives('After [fixture:reply=Leido]', 9)
+        answered(door, x, then, 'Leido')
+        assert those(id) == once and (x.root / 'heard').read_text() == 'xx', (those(id), (x.root / 'heard').read_text())
+        # and that one could not be written down: nothing of it is lost
+        [(text, names)] = those(then)
+        assert text.startswith('After ') and names == ['a.txt', 'voice'], (text, names)
+        wait('the person reads why', lambda: [e for e in door.stream() if 'No se pudo transcribir la grabación' in (e['text'] or '')])
+
+
 if __name__ == '__main__':
-    run([('R5 the earlier release serves beside the file that names the door, and this one goes on', with_the_earlier)] if len(sys.argv) > 4 else [
+    run([('R5 the earlier release serves beside the file that names the door, and this one goes on', with_the_earlier),
+         ('R9 a recording with words and files that waits is one message when the home goes back, and after', note_with_files_goes_back)][:len(sys.argv) - 4] if len(sys.argv) > 4 else [
         ('R1 what the person writes in the app is answered, once, and says how it came', from_the_app),
         ('R2 only the main process of the unit of the door gives it', only_the_door),
         ('R3 another version of the door, and back: the same device, and nothing twice', another_version),
