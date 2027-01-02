@@ -389,10 +389,7 @@ impl<'a> Record<'a> {
         }
         self.turns = turns;
         let of = all.len();
-        all.retain(|f| {
-            f.turn.as_ref().is_some_and(|t| named == Some(t))
-                || !reader.left_out.iter().any(|l| l.has(f.at))
-        });
+        all.retain(|f| f.turn.as_ref().is_some_and(|t| named == Some(t)) || !self.leaves_out(f.at));
         self.left = of - all.len();
         let alone = reader.alone.as_ref();
         self.dates = Began::of(all.iter().map(|f| f.at));
@@ -490,7 +487,10 @@ impl<'a> Record<'a> {
         // was: it is for the paired human alone.
         let seed = s.seed.filter(|t| !t.trim().is_empty());
         self.hidden += usize::from(seed.is_some() && !self.reader.paired);
-        if let Some(seed) = seed.filter(|_| self.reader.paired) {
+        // It says not what it quotes: with something left out, it may be that.
+        let quotes = !self.reader.left_out.is_empty();
+        self.left += usize::from(seed.is_some() && self.reader.paired && quotes);
+        if let Some(seed) = seed.filter(|_| self.reader.paired && !quotes) {
             let at = all.first().map_or(Timestamp(0), |f| f.at);
             let seed = Fragment {
                 at,
@@ -515,7 +515,11 @@ impl<'a> Record<'a> {
     fn page(&self, title: &str, all: &[Fragment], from: Offset) -> String {
         let mut out = format!("{HEAD}\n\n{title}\n");
         if all.is_empty() {
-            out.push_str("Nothing was said in it that is kept here.\n");
+            out.push_str(if self.left + self.hidden > 0 {
+                "Nothing of it is shown here.\n"
+            } else {
+                "Nothing was said in it that is kept here.\n"
+            });
         }
         let mut chars = from.chars;
         let mut next = None;
@@ -663,7 +667,10 @@ impl<'a> Record<'a> {
                 );
             }
             if let Some(seed) = s.seed.as_deref().filter(|t| !t.trim().is_empty()) {
-                let seed = if self.reader.paired {
+                let seed = if !self.reader.left_out.is_empty() {
+                    "it may quote a stretch that you were asked not to carry on, so it is not shown."
+                        .into()
+                } else if self.reader.paired {
                     let seed = crate::engine::continuity::trim(seed, AROUND);
                     margin::indented(&seed, "    ")
                 } else {
@@ -725,6 +732,11 @@ impl<'a> Record<'a> {
             let who = by.map_or_else(String::new, |by| {
                 format!(" by {}", written_by(&by, Surface::Internal, None, None))
             });
+            let reason = if self.leaves_out(event.at) {
+                NOT_SHOWN
+            } else {
+                &reason
+            };
             out.insert(
                 session,
                 format!("{what}{who}, {}. Reason: {reason}", when(event.at)),
@@ -753,9 +765,25 @@ impl<'a> Record<'a> {
             .filter(|d| since.is_none_or(|t| d.created_at >= t))
             .filter(|d| until.is_none_or(|t| d.created_at <= t))
             .find(|d| CHANGED.iter().any(|c| d.text.starts_with(c)))
-            .map(|d| format!("{}: {}", when(d.created_at), d.text))
+            .map(|d| {
+                let text = if self.leaves_out(d.created_at) {
+                    NOT_SHOWN
+                } else {
+                    &d.text
+                };
+                format!("{}: {text}", when(d.created_at))
+            })
+    }
+
+    /// Whether that moment is of a stretch that is not carried on.
+    fn leaves_out(&self, at: Timestamp) -> bool {
+        self.reader.left_out.iter().any(|l| l.has(at))
     }
 }
+
+/// In place of a reason that was given in a stretch that is not carried on.
+const NOT_SHOWN: &str =
+    "not shown, it is of a stretch of this conversation that you were asked not to carry on.";
 
 /// How the notices of a session change begin.
 const CHANGED: [&str; 3] = [

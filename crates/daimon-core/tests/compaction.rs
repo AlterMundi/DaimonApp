@@ -10,7 +10,9 @@ use common::{Sim, c, human};
 use daimon_core::contract::{AdapterEvent, ContinuationDecision, ControllerOp, Request, TurnInput};
 use daimon_core::engine::continuity::{EXCHANGES, HEAD, MAX_BYTES};
 use daimon_core::ids::{RequestId, SessionId, TurnId};
-use daimon_core::model::{DeliveryKind, Phase, RefusalReason, Surface, TurnResult};
+use daimon_core::model::{
+    Author, DeliveryKind, Handoff, LeftOut, Phase, RefusalReason, Surface, TurnResult,
+};
 
 /// The transport publishes every pending answer.
 fn publish(s: &mut Sim) {
@@ -224,9 +226,33 @@ fn a_stretch_that_is_not_carried_on_is_not_given_back() {
     exchange(&mut s, &sid, "the orchard is ours", "ours, yes");
     let from = s.t();
     exchange(&mut s, &sid, "we decided: it is forbidden", "forbidden");
-    let now = s.t();
-    let stretch = daimon_core::model::LeftOut { from, to: now };
-    s.core.leave_out(now, &c("t"), vec![stretch]).unwrap();
+    let to = s.t();
+    // Asked outside it, and answered inside another.
+    s.say("t", "and the pears?");
+    let (turn, inputs, _) = prepare(&mut s, &sid);
+    let late = s.t();
+    answer(&mut s, &sid, &turn, &inputs, "forbidden as well");
+    let until = s.t();
+    s.exit(&sid);
+    let t = s.t();
+    let handoff = Handoff {
+        seed: None,
+        left_out: vec![
+            LeftOut { from, to },
+            LeftOut {
+                from: late,
+                to: until,
+            },
+        ],
+    };
+    let by = Author::Module {
+        name: "operator".into(),
+    };
+    let sid = (s.core)
+        .renew_handing(t, &c("t"), by, "r".into(), handoff)
+        .unwrap();
+    s.drain();
+    s.boot(&sid);
     exchange(&mut s, &sid, "we plant today", "today");
     compacted(&mut s, &sid, None);
     s.say("t", "Where were we?");
@@ -236,6 +262,11 @@ fn a_stretch_that_is_not_carried_on_is_not_given_back() {
         "{block}"
     );
     assert!(!block.contains("forbidden"), "{block}");
+    let after = block.split_once("and the pears?").unwrap().1;
+    assert!(
+        after.starts_with("\n  You answered: [answered in a stretch"),
+        "{block}"
+    );
 }
 
 #[test]

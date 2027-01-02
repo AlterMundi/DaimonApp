@@ -31,6 +31,7 @@ import pathlib
 import sqlite3
 import sys
 import tempfile
+import time
 
 
 def clip(text, most):
@@ -52,9 +53,15 @@ def when(ms):
 
 
 def stretches(text):
-    """`FROM-TO`, or `FROM-` until now, comma-separated."""
-    pairs = [s.split('-') for s in text.split(',')]
-    return [(int(a), int(b) if b else None) for a, b in pairs]
+    """`FROM-TO`, or `FROM-` until now, comma-separated, as the entry takes
+    them (operator.rs): in the past, and in order."""
+    now, out = int(time.time() * 1000), []
+    for s in text.split(','):
+        a, dash, b = s.strip().partition('-')
+        if not (dash and a.isdecimal() and (b.isdecimal() or not b) and int(a) <= int(b or now) <= now):
+            raise argparse.ArgumentTypeError(f'{s!r} is not FROM-TO, or FROM-, in the past and in ms since 1970')
+        out.append((int(a), int(b) if b else None))
+    return out
 
 
 def left(args, ms):
@@ -128,6 +135,10 @@ def build(args):
     db, copy = snapshot(core_dir / 'core.sqlite')
     try:
         conv = next(c for c in docs(db, 'conversation') if c['id'] == home)
+        # What was left out before stays so.
+        args.leave_out = [*((l['from'], l['to']) for l in conv.get('left_out') or []), *args.leave_out]
+        if args.leave_out and (args.native_transcript or args.transcript_export):
+            sys.exit('a transcript has what is left out: give none where something is')
         sessions = {s['id']: s for s in docs(db, 'session')}
         session = sessions.get(conv.get('session')) or {}
         goals = [g for g in docs(db, 'goal') if g['conversation'] == home]
@@ -142,6 +153,7 @@ def build(args):
         # Its person asked not to carry these on: nothing of them is named here.
         turns = [t for t in turns if not left(args, t.get('started_at'))]
         originals = [o for o in originals if not left(args, (o.get('receipts') or {}).get('reception'))]
+        hidden = [d for d in deliveries if left(args, d.get('created_at'))]
         deliveries = [d for d in deliveries if not left(args, d.get('created_at'))]
         consultations = [c for c in consultations if not left(args, c.get('opened_at'))]
     finally:
@@ -149,8 +161,6 @@ def build(args):
         copy.unlink(missing_ok=True)
         copy.parent.rmdir()
 
-    if args.leave_out and (args.native_transcript or args.transcript_export):
-        sys.exit('a transcript has what is left out: give none with --leave-out')
     now = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
     out = []
     w = out.append
@@ -181,7 +191,8 @@ def build(args):
         w(f'This conversation moved from harness **{conv.get("harness")}** to **{args.to}**: a new native')
         w(f'session, with the same workspace, MCP servers and standing identity. Reason: {args.reason}')
     w(f'The previous native session ({session.get("native_session") or "unknown"}, core session')
-    w(f'{conv.get("session")}) is archived read-only: its full transcript is named under Pointers.\n')
+    w(f'{conv.get("session")}) is archived read-only'
+      + ('.\n' if args.leave_out else ': its full transcript is named under Pointers.\n'))
     if args.leave_out:
         w('Some of what was said here is not carried on, because your person asked so:')
         for a, b in args.leave_out:
@@ -200,7 +211,10 @@ def build(args):
         w('> Who you are and the work it describes still hold. What it says about your harness, model,')
         w('> account, tools, or how messages reach you is how it was then. The present is under')
         w('> "Your body now" above.\n')
-        text = pathlib.Path(seed_file).read_text(encoding='utf-8')
+        # One written since may quote what is left out: nothing in it says so.
+        since = args.leave_out and pathlib.Path(seed_file).stat().st_mtime * 1000 >= min(a for a, _ in args.leave_out)
+        text = pathlib.Path(seed_file).read_text(encoding='utf-8') if not since else (
+            '[Not given here: it was written after the beginning of what is not carried on.]')
         for title in args.drop_section:
             text = drop_section(text, title, seed_file)
         w(clip(text, args.identity_bytes))
@@ -242,7 +256,8 @@ def build(args):
 
     w('## The last turns, verbatim (from the core store)\n')
     w('Word for word, oldest first: what each turn was given and what this conversation said. Only')
-    w('the newest turns that fit are here; the transcript named under Pointers has every one.\n')
+    w('the newest turns that fit are here' + ('.\n' if args.leave_out else
+      '; the transcript named under Pointers has every one.\n'))
     by_id = {o['id']: o for o in originals}
     blocks = []
     used = 0
@@ -257,12 +272,15 @@ def build(args):
                 lines.append(quote((o.get('text') or '').strip()))
                 lines.append('')
         said = [d for d in deliveries if d.get('turn') == t['id'] and d.get('kind') in ('answer', 'progress')]
+        omitted = {d.get('turn') for d in hidden if d.get('kind') in ('answer', 'progress')}
         for d in said:
             label = 'Answer' if d['kind'] == 'answer' else 'Said while working'
             lines.append(f"**{label}** ({d['id']}, {when(d.get('created_at'))}):\n")
             lines.append(quote((d.get('text') or '').strip()))
             lines.append('')
-        if not said:
+        if t['id'] in omitted:
+            lines.append('*(what was said is of a stretch that is not carried on)*\n')
+        elif not said:
             lines.append('*(nothing said in this turn)*\n')
         block = '\n'.join(lines)
         size = len(block.encode())

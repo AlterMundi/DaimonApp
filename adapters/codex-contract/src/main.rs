@@ -315,31 +315,55 @@ fn skills(listed: Result<Value, Value>, plugins: bool) -> Value {
     json!({ "harness": "codex", "skills": given, "not_read": all("errors").len() })
 }
 
-/// The home Codex is started with.
-fn home_of(args: &Args) -> PathBuf {
+/// The home Codex is started with: its process has the given environment and
+/// no other.
+fn home_of(args: &Args) -> Option<PathBuf> {
     let given = |name: &str| {
         let own = args.env.iter().rev().find(|(k, _)| k == name);
-        own.map(|(_, v)| v.into())
-            .or_else(|| std::env::var_os(name))
-            .map(PathBuf::from)
+        own.map(|(_, v)| PathBuf::from(v))
     };
-    given("CODEX_HOME").unwrap_or_else(|| given("HOME").unwrap_or_default().join(".codex"))
+    given("CODEX_HOME").or_else(|| Some(given("HOME")?.join(".codex")))
 }
 
-/// The standing text without what Codex gives its sessions by itself: the
-/// `AGENTS.md` of its home, whole, unless an `AGENTS.override.md` is there in
-/// its place. A being keeps its own text in that file, and the entry gives it
-/// to every harness.
-fn given_once(standing: String, home: &Path) -> String {
-    if home.join("AGENTS.override.md").exists() {
-        return standing;
+/// The text of a file of that home that Codex takes, if it has one: a regular
+/// file, at most as long as what is asked for and some blanks. Nothing is
+/// waited for.
+fn taken(file: &Path, most: usize) -> Option<String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut open = std::fs::OpenOptions::new();
+    let flags = rustix::fs::OFlags::NONBLOCK.bits().cast_signed();
+    let file = open.read(true).custom_flags(flags).open(file).ok()?;
+    let most = most as u64 + 4096;
+    if !file
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.len() <= most)
+    {
+        return None;
     }
-    match std::fs::read_to_string(home.join("AGENTS.md")) {
-        Ok(own) if !own.trim().is_empty() => {
-            standing.replacen(&format!("\n\n{}", own.trim_end()), "", 1)
-        }
-        _ => standing,
+    let mut text = String::new();
+    file.take(most + 1).read_to_string(&mut text).ok()?;
+    Some(text)
+}
+
+/// Whether Codex gives its sessions this same text by itself: the `AGENTS.md`
+/// of its home, unless an `AGENTS.override.md` with something in it is there
+/// in its place. It reads it again at each start, of an earlier thread too
+/// (seen with 0.180.0), so what counts is the file as it is now.
+fn codex_gives(own: &str, home: &Path) -> bool {
+    let instead = home.join("AGENTS.override.md");
+    if instead.exists() && taken(&instead, 0).is_none_or(|t| !t.trim().is_empty()) {
+        return false;
     }
+    taken(&home.join("AGENTS.md"), own.len()).is_some_and(|t| t.trim() == own.trim())
+}
+
+/// The standing text without the being's own section, which Codex gives.
+fn without(mut standing: String, own: std::ops::Range<usize>) -> String {
+    // With the blank line before it.
+    let from = standing[..own.start].trim_end().len();
+    standing.replace_range(from..own.end, "");
+    standing
 }
 
 /// Places the standing text in a thread's parameters: as its base
@@ -1140,7 +1164,14 @@ impl Codex {
         let standing = kit
             .standing_for(&offer)
             .unwrap_or_else(|| req.identity.clone());
-        let standing = given_once(standing, &home_of(&kit.args));
+        // What Codex gives by itself is not in the base text too.
+        let home = home_of(&kit.args);
+        let given = kit.own_text().zip(home);
+        let given = given.filter(|((own, _), home)| codex_gives(own, home));
+        let standing = match given {
+            Some(((_, at), _)) => without(standing, at),
+            None => standing,
+        };
         self.placement =
             place_identity(&kit.args, &kit.version, &standing, &mut p).map_err(|e| json!(e))?;
         if let Some(o) = self.open_req.as_mut() {
@@ -1625,7 +1656,8 @@ mod tests {
         );
     }
 
-    /// What Codex reads by itself from its home is not in the base text too.
+    /// What Codex reads by itself from its home is not in the base text too;
+    /// only the being's own section is ever left out, and nothing is waited for.
     #[test]
     fn the_own_text_that_codex_reads_is_given_once() {
         let home = std::env::temp_dir().join(format!("codex-own-{}", std::process::id()));
@@ -1634,22 +1666,43 @@ mod tests {
         let put = |name: &str, text: &str| {
             std::fs::write(home.join(name), text).unwrap_or_else(|e| panic!("{e}"));
         };
-        let standing = "I am Kit.\n\nMy story.\n\nIts end.\n\n# This body".to_string();
-        let given = || given_once(standing.clone(), &home);
-        assert_eq!(given(), standing, "no file of its own there");
+        // The identity says the same words: they stay.
+        let own = "My story.\n\nIts end.";
+        let standing = format!("I am Kit.\n\nMy story.\n\nIts end.\n\n{own}\n\n# This body");
+        let from = standing.rfind(own).unwrap_or_default();
+        assert_eq!(
+            without(standing, from..from + own.len()),
+            "I am Kit.\n\nMy story.\n\nIts end.\n\n# This body"
+        );
+        assert!(!codex_gives(own, &home), "no file of its own there");
         put("AGENTS.md", "My story.\n\nIts end.\n");
-        assert_eq!(given(), "I am Kit.\n\n# This body");
-        put("AGENTS.md", "Another text.\n");
-        assert_eq!(given(), standing);
-        put("AGENTS.md", "My story.\n\nIts end.\n");
+        assert!(codex_gives(own, &home));
+        put("AGENTS.override.md", " \n");
+        assert!(codex_gives(own, &home), "Codex passes over an empty one");
         put("AGENTS.override.md", "x");
-        assert_eq!(given(), standing, "Codex reads the other one");
+        assert!(!codex_gives(own, &home), "Codex reads the other one");
+        let _ = std::fs::remove_file(home.join("AGENTS.override.md"));
+        put("AGENTS.md", "My story.\n");
+        assert!(!codex_gives(own, &home), "another revision");
+        put("AGENTS.md", &format!("{own}{}", "x".repeat(8192)));
+        assert!(!codex_gives(own, &home));
+        let _ = std::fs::remove_file(home.join("AGENTS.md"));
+        let pipe = std::process::Command::new("mkfifo")
+            .arg(home.join("AGENTS.md"))
+            .status();
+        assert!(pipe.is_ok_and(|s| s.success()) && !codex_gives(own, &home));
         let _ = std::fs::remove_dir_all(&home);
-        let args = Args {
-            env: vec![("CODEX_HOME".into(), "/a".into())],
+        let args = |env: &[(&str, &str)]| Args {
+            env: env
+                .iter()
+                .map(|(k, v)| ((*k).into(), (*v).into()))
+                .collect(),
             ..Args::default()
         };
-        assert_eq!(home_of(&args), PathBuf::from("/a"));
+        assert_eq!(home_of(&args(&[])), None, "nor the adapter's own");
+        assert_eq!(home_of(&args(&[("HOME", "/h")])), Some("/h/.codex".into()));
+        let both = args(&[("HOME", "/h"), ("CODEX_HOME", "/a")]);
+        assert_eq!(home_of(&both), Some("/a".into()));
     }
 
     /// Identity first: the standing text (identity, orientation, the block of

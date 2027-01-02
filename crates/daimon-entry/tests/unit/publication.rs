@@ -191,7 +191,7 @@ fn an_echo_that_was_not_read_is_given_later() {
 use daimon_core::Store;
 use daimon_core::host::{Host, Launcher};
 use daimon_core::ids::{HarnessName, SessionId, SystemClock, Timestamp};
-use daimon_core::model::Author;
+use daimon_core::model::{Author, Handoff};
 use daimon_engine_flag::{ConversationKey, Engine, EntryPoint, FlagStore, IngressKind};
 use std::cell::RefCell;
 
@@ -392,7 +392,7 @@ fn a_renewal_between_the_read_and_the_write_binds_the_new_session() {
         };
         ok(ok(handle
             .call(move |host: &mut daimon_core::host::Host| {
-                host.renew_session(&id, by, "between".into(), None)
+                host.renew_session(&id, by, "between".into(), Handoff::default())
             })
             .ok_or("host")));
     });

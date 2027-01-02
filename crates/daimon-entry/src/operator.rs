@@ -38,7 +38,7 @@ use std::time::Duration;
 use daimon_core::CoreError;
 use daimon_core::host::{Host, HostHandle};
 use daimon_core::ids::{ConversationId, SessionId, Timestamp};
-use daimon_core::model::{Author, LeftOut};
+use daimon_core::model::{Author, Handoff, LeftOut};
 use rustix::fs::OFlags;
 use serde_json::{Value, json};
 
@@ -258,10 +258,11 @@ fn renew(
             current.map_or_else(|| "none".into(), |s| s.0)
         )));
     }
-    let session = host.renew_session(conv, operator(), reason, seed)?;
-    if !leave_out.is_empty() {
-        host.core.leave_out(Timestamp::now(), conv, leave_out)?;
-    }
+    let handoff = Handoff {
+        seed,
+        left_out: leave_out,
+    };
+    let session = host.renew_session(conv, operator(), reason, handoff)?;
     Ok(json!({ "previous": current, "session": session }))
 }
 

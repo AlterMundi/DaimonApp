@@ -654,9 +654,8 @@ fn apply(
                 core.apply_once(now, &key, |core, now| {
                     let mut text =
                         status::text(core, now, &config, &known.reports, &known.settings.get());
-                    if let Some(why) = known.identity.as_ref().and_then(|i| i.invalid()) {
-                        let line = "Standing identity: a file of it is not valid. Reason:";
-                        text = format!("{text}\n{line} {why}");
+                    if let Some(line) = known.identity.as_ref().and_then(|i| i.told()) {
+                        text = format!("{text}\n{line}");
                     }
                     if let Some(waits) = own.then(|| pending::count(core, &conv)).flatten() {
                         // Under its title: the app shows how a long one begins.

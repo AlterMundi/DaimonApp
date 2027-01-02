@@ -21,10 +21,11 @@ use crate::ids::{
 use crate::model::{
     Author, AuthorEvidence, BindingState, BoundAfter, ConsultScope, Consultation,
     ConsultationState, Conversation, Delivery, DeliveryKind, DeliveryState, Embodiment,
-    FenceReason, Goal, GoalStatus, Hold, HoldScope, InputKind, InterruptCause, InterruptReason,
-    Obligation, ObligationState, Original, Phase, Producer, ProgressText, ProjectMark, Receipts,
-    RefusalReason, ResolveAction, ReturnAddress, Session, SessionState, Spend, StopRecord, Surface,
-    SurfaceEnvelope, Turn, TurnClock, TurnKind, TurnResult, TurnState, WakeClass,
+    FenceReason, Goal, GoalStatus, Handoff, Hold, HoldScope, InputKind, InterruptCause,
+    InterruptReason, Obligation, ObligationState, Original, Phase, Producer, ProgressText,
+    ProjectMark, Receipts, RefusalReason, ResolveAction, ReturnAddress, Session, SessionState,
+    Spend, StopRecord, Surface, SurfaceEnvelope, Turn, TurnClock, TurnKind, TurnResult, TurnState,
+    WakeClass,
 };
 
 /// What a goal waits for, from its stored turns (#1823, design §10.1).
@@ -227,10 +228,29 @@ impl Core {
         seed: Option<String>,
         send_again: Vec<OriginalId>,
     ) -> Result<SessionId, CoreError> {
+        let handoff = Handoff::with(seed);
+        self.switch_handing(now, conversation, harness, by, reason, handoff, send_again)
+    }
+
+    /// [`Core::switch_harness`] with all that the new session is handed: what
+    /// is not carried on is kept in this same operation, or nothing is.
+    #[allow(clippy::too_many_arguments)]
+    pub fn switch_handing(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+        harness: HarnessName,
+        by: Author,
+        reason: String,
+        handoff: Handoff,
+        send_again: Vec<OriginalId>,
+    ) -> Result<SessionId, CoreError> {
         self.run(now, |core| {
             let previous = core.check_switch(conversation, &harness, &reason, &send_again)?;
             core.previous_ended(&previous, "switched")?;
-            let conv = core.conversation(conversation)?;
+            let mut conv = core.conversation(conversation)?;
+            conv.leave_out(handoff.left_out);
+            let seed = handoff.seed;
             let from = conv.harness.clone().unwrap_or_else(|| HarnessName::new("none"));
             let notice = format!(
                 "Harness switched from {from} to {harness}: this conversation continues in a new native session; the previous one is archived read-only. Reason: {reason}"
@@ -254,22 +274,6 @@ impl Core {
                 sent_again: send_again,
             });
             Ok(sid)
-        })
-    }
-
-    /// Leaves out stretches of what was said: its person asked not to carry
-    /// them on. Nothing is deleted.
-    pub fn leave_out(
-        &mut self,
-        now: Timestamp,
-        conversation: &ConversationId,
-        stretches: Vec<crate::model::LeftOut>,
-    ) -> Result<(), CoreError> {
-        self.run(now, |core| {
-            let mut conv = core.conversation(conversation)?;
-            conv.left_out.extend(stretches);
-            core.put_conversation(conv);
-            Ok(())
         })
     }
 
@@ -419,8 +423,21 @@ impl Core {
         reason: String,
         seed: Option<String>,
     ) -> Result<SessionId, CoreError> {
+        self.renew_handing(now, conversation, by, reason, Handoff::with(seed))
+    }
+
+    /// [`Core::renew_session`] with all that the new session is handed: what
+    /// is not carried on is kept in this same operation, or nothing is.
+    pub fn renew_handing(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+        by: Author,
+        reason: String,
+        handoff: Handoff,
+    ) -> Result<SessionId, CoreError> {
         self.run(now, |core| {
-            core.renew_told(conversation, by, reason, seed, None)
+            core.renew_told(conversation, by, reason, handoff, None)
         })
     }
 
@@ -474,17 +491,18 @@ impl Core {
         conversation: &ConversationId,
         by: Author,
         reason: String,
-        seed: Option<String>,
+        handoff: Handoff,
         reply: Option<ReturnAddress>,
     ) -> Result<SessionId, CoreError> {
         let previous = self.check_renew(conversation, &reason)?;
         self.previous_ended(&previous, "renewed")?;
-        let conv = self.conversation(conversation)?;
+        let mut conv = self.conversation(conversation)?;
+        conv.leave_out(handoff.left_out);
         let harness = conv
             .harness
             .clone()
             .ok_or_else(|| CoreError::NoHarness(conversation.clone()))?;
-        let sid = self.open_session(conv, harness, seed, None);
+        let sid = self.open_session(conv, harness, handoff.seed, None);
         // What the previous session refused is offered to the new one now. A
         // quota is the harness's, and this is the same one: it waits on.
         self.offer_retained(conversation, |r| r != RefusalReason::Quota);
@@ -529,7 +547,13 @@ impl Core {
         reply.surface.admitted()?;
         let reason = human_renew_reason(reason);
         self.run(now, |core| {
-            match core.renew_told(conversation, by, reason, None, Some(reply.clone())) {
+            match core.renew_told(
+                conversation,
+                by,
+                reason,
+                Handoff::default(),
+                Some(reply.clone()),
+            ) {
                 Ok(_) => Ok(true),
                 Err(e) => core
                     .tell_not_renewed(now, conversation, reply, e)
@@ -3464,8 +3488,10 @@ impl Core {
 
     /// The owner's standing identity as it is now: a session takes it when
     /// its next worker opens it. One that is open is not disturbed (#1605).
-    pub fn set_standing_identity(&mut self, text: String) {
+    /// `own`: where the being's own text is in it, in bytes.
+    pub fn set_standing_identity(&mut self, text: String, own: Option<(usize, usize)>) {
         self.config.adapter.standing_identity = Some(text);
+        self.config.adapter.own_text = own;
     }
 
     /// Deliveries a surface should publish, oldest first. A late text of a

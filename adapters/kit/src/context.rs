@@ -394,6 +394,8 @@ fn keep_label(
 pub struct Composer {
     /// The identity, orientation, doctrine and duties, before the block.
     pub identity: String,
+    /// Where the being's own text is in it, as the entry says.
+    pub own: Option<(usize, usize)>,
     /// The owner's base context, its labels as the entry gave them.
     pub base: Option<BaseContext>,
     /// The harness's name.
@@ -885,6 +887,15 @@ impl crate::driver::Kit {
     #[must_use]
     pub fn standing_for(&mut self, offer: &crate::servers::Offer) -> Option<String> {
         self.composer.as_mut().map(|c| c.standing(offer))
+    }
+
+    /// The being's own text as the standing text has it, and where: the
+    /// section the entry names, never one that is looked for.
+    #[must_use]
+    pub fn own_text(&self) -> Option<(&str, std::ops::Range<usize>)> {
+        let c = self.composer.as_ref()?;
+        let (from, to) = c.own?;
+        Some((c.identity.trim_end().get(from..to)?, from..to))
     }
 
     /// The base context as the harness's latest start serves it: the label

@@ -1224,6 +1224,29 @@ def home_grants():
                     assert line[-4:] == ['--base', 'https://home.example.org', '--credential', str(grant)], line
 
 
+def codex_gives_it():
+    """The being's own text reaches Codex once: by the `AGENTS.md` of the home
+    its process is started with, or from the entry where that is not it."""
+    def given(put):
+        with tempfile.TemporaryDirectory(prefix='core-own-') as tmp:
+            home = pathlib.Path(tmp)
+            put(home / 'AGENTS.md')
+
+            def at(root):
+                return {'args': [*entry_adapter(BIN, 'codex')['args'], '--env', f'CODEX_HOME={home}']}
+            with topic('codex', at, standing_identity=standing) as x:
+                x.say('Work')
+                wait('the answer', lambda: settled(x, 'Work'))
+                [native] = [json.loads(p.read_text()) for p in (x.root / 'entry' / 'adapter').glob('native-*.json')]
+                assert x.health()['own_text_bytes'] == len(OWN)
+                return native['identity']
+    for put, times in ((lambda f: f.write_text(OWN + '\n'), 0), (lambda f: f.write_text('Another. ' + OWN), 1),
+                       (lambda f: None, 1), (os.mkfifo, 1)):
+        text = given(put)
+        assert text.startswith(f'{STANDING}\n\n' + OWN * times) and text.count(OWN) == times, text[:300]
+        assert '## Commissions' in text, text[:300]
+
+
 @contextlib.contextmanager
 def pooled(*keys):
     """A Claude topic paid by the seats of a pool, though `keys` offer another
@@ -2143,6 +2166,7 @@ if __name__ == '__main__':
          ('Y Codex: a memory writer its own configuration defines too signs nothing either while the body is not verified',
           lambda: body_unverified('codex', defined_too=True)),
          ('H Codex: a topic gets its own Home grant, another gets none', home_grants),
+         ("I Codex: the being's own text comes once, from its home or from the entry", codex_gives_it),
          ("P Claude: the pool's seat is the only way to pay, across a restart", seat),
          ("P Claude: a call of an owner's component is served by its pool, and the topic keeps its seat", owner_call),
          ('P Claude: a body with no login is lent a seat of its pool, and the topic keeps its own', lent_seat),

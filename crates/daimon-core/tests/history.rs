@@ -16,8 +16,9 @@ use daimon_core::ids::{
     HarnessName, HumanId, RequestId, SessionId, SystemClock, Timestamp, TurnId,
 };
 use daimon_core::model::{
-    Audience, Author, AuthorEvidence, DeliveryState, InputKind, InterruptCause, ResultPart,
-    ReturnAddress, Surface, SurfaceEnvelope, TRIBE_MEMBER, TurnResult, WakeClass, WordsOf,
+    Audience, Author, AuthorEvidence, DeliveryState, Handoff, InputKind, InterruptCause, LeftOut,
+    ResultPart, ReturnAddress, Surface, SurfaceEnvelope, TRIBE_MEMBER, TurnResult, WakeClass,
+    WordsOf,
 };
 use daimon_core::{Core, CoreConfig, Store};
 
@@ -188,19 +189,48 @@ fn a_stretch_that_is_not_carried_on_is_not_shown() {
     let from = s.t();
     s.say("c1", "the orchard is forbidden");
     let inside = s.serve(&first, "forbidden, I said");
+    // A change inside it, whose reason and text quote it.
+    s.exit(&first);
+    let by = || Author::Module {
+        name: "operator".into(),
+    };
+    let t = s.t();
+    let why = "what was forbidden".to_owned();
+    let seed = Some("you said: forbidden".to_owned());
+    let between = (s.core)
+        .renew_session(t, &c("c1"), by(), why, seed)
+        .unwrap();
+    s.drain();
+    s.boot(&between);
     let to = s.t();
-    let second = switch(&mut s, &first, "beta");
-    let now = s.t();
-    let stretch = daimon_core::model::LeftOut { from, to };
-    s.core.leave_out(now, &c("c1"), vec![stretch]).unwrap();
+    s.exit(&between);
+    let t = s.t();
+    let handoff = Handoff {
+        seed: Some("go on".into()),
+        left_out: vec![LeftOut { from, to }],
+    };
+    let second = (s.core)
+        .renew_handing(t, &c("c1"), by(), "it was asked".into(), handoff)
+        .unwrap();
+    s.drain();
+    s.boot(&second);
     s.say("c1", "what about the orchard?");
     let (turn, _) = s.start(&second);
     for ask in [find("orchard"), of_session(&first)] {
         let told = read(&mut s, &second, Some(&turn), ask).unwrap();
         assert!(told.contains("the orchard is ours"), "{told}");
         assert!(!told.contains("forbidden"), "{told}");
-        assert!(told.contains("2 more are of a stretch"), "{told}");
+        assert!(told.contains("more are of a stretch"), "{told}");
     }
+    // Nor in what each session began with and why.
+    let told = read(&mut s, &second, Some(&turn), HistoryAsk::default()).unwrap();
+    assert!(!told.contains("forbidden"), "{told}");
+    assert!(told.contains("Reason: it was asked"), "{told}");
+    assert!(told.contains("Reason: not shown"), "{told}");
+    assert!(told.contains("it may quote a stretch"), "{told}");
+    let told = read(&mut s, &second, Some(&turn), of_session(&between)).unwrap();
+    assert!(!told.contains("forbidden"), "{told}");
+    assert!(told.contains("Nothing of it is shown here"), "{told}");
     let told = read(&mut s, &second, Some(&turn), of_session(&first)).unwrap();
     assert!(told.contains("ours, yes"), "{told}");
     let told = read(&mut s, &second, Some(&turn), of_turn(&inside, None)).unwrap();

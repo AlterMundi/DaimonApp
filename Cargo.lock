@@ -345,6 +345,7 @@ version = "0.1.0"
 dependencies = [
  "daimon-adapter-kit",
  "daimon-core",
+ "rustix",
  "serde_json",
  "tempfile",
 ]

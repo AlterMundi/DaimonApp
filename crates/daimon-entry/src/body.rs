@@ -194,15 +194,6 @@ fn is_own_text(config: &Config, file: &Path) -> bool {
     own.is_some() && own == std::fs::canonicalize(file).ok()
 }
 
-/// The owner's files the being's own text is given with (identity.rs): those, and
-/// a role's own duties.
-pub(crate) fn beside(config: &Config) -> Vec<PathBuf> {
-    let duties = config.role.iter().filter_map(|r| r.duties.clone());
-    let files = owner_files(config).map(|(_, file)| file.clone());
-    let files = files.filter(|file| !is_own_text(config, file));
-    files.chain(duties).collect()
-}
-
 /// One of them as it is served now: the file, or its last valid revision.
 fn served(what: &str, file: &Path) -> Option<String> {
     match crate::identity::owned_file(file) {
@@ -226,20 +217,13 @@ fn served(what: &str, file: &Path) -> Option<String> {
     }
 }
 
-/// The standing identity followed by the body's orientation and the
-/// being's doctrine: the identity always first, and nothing without it.
-pub(crate) fn oriented(config: &Config, identity: Option<String>) -> Option<String> {
-    // No identity, none of what follows it: never composed as identity.
-    let identity = identity?;
-    let parts: Vec<String> = std::iter::once(identity)
-        .chain(
-            owner_files(config)
-                .filter(|(_, file)| !is_own_text(config, file))
-                .filter_map(|(what, file)| served(what, file)),
-        )
-        .map(|text| text.trim_end().to_string())
-        .collect();
-    (!parts.is_empty()).then(|| parts.join("\n\n"))
+/// The owner's texts that follow the standing identity and the being's own, as
+/// they are served now: the body's orientation and the being's doctrine.
+pub(crate) fn others(config: &Config) -> Vec<String> {
+    owner_files(config)
+        .filter(|(_, file)| !is_own_text(config, file))
+        .filter_map(|(what, file)| served(what, file))
+        .collect()
 }
 
 /// What the entry tells every adapter of the body.

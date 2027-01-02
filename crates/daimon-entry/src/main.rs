@@ -1311,7 +1311,7 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
     let standing = config
         .standing_identity
         .as_ref()
-        .map(|file| identity::Identity::new(file, &config.dir, body::beside(&config)))
+        .map(|file| identity::Identity::new(file, &config.dir))
         .map(Arc::new);
     // A role whose duties cannot be read refuses the start.
     if let Some(role) = &config.role {
@@ -1354,7 +1354,7 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
     // writer lock, and with the flag naming this engine the owner, its
     // identity episode is opened first (#1848); a blocked duplicate never
     // gets here.
-    let text = match standing.as_ref().map(|i| i.text()).transpose() {
+    let text = match role::compose(&config, standing.as_deref()) {
         Ok(text) => text,
         Err(e) => {
             if let Some(a) = config.alerts.as_ref().filter(|_| !held) {
@@ -1375,7 +1375,6 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
             return Err(e);
         }
     };
-    let text = role::compose(&config, text);
     // An earlier process of this entry is gone (the lock says so): its direct
     // admissions for this conversation stop holding anything. Another
     // conversation's admissions belong to its own entry.
@@ -1444,7 +1443,7 @@ fn run(mut config: Config, path: &Path) -> Result<(), String> {
         .ok_or("engine flag store poisoned")?
         .map_err(|e| e.to_string())?;
     if let Some(text) = text {
-        core.set_standing_identity(text);
+        core.set_standing_identity(text.text, text.own);
     }
     let seed = seed_text(&config)?;
     // It refuses, among others, another project than the one it has.

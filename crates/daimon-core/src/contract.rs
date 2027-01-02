@@ -29,7 +29,7 @@ pub struct ContractVersion {
 /// The contract version this core implements.
 pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 1,
-    minor: 33,
+    minor: 34,
 };
 
 impl ContractVersion {
@@ -206,6 +206,11 @@ pub struct AdapterConfig {
     /// this text. Absent: the name is all there is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub standing_identity: Option<String>,
+    /// Where the being's own text is in `standing_identity`, its first byte
+    /// and the one after its last (1.34). An adapter whose harness gives its
+    /// sessions that same text by itself leaves it out of what it adds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_text: Option<(usize, usize)>,
     /// What the entry knows of the body the session serves, for the base
     /// context the adapter gives the harness after the standing identity.
     /// Absent: the adapter gives the standing identity alone, as before.

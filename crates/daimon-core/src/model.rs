@@ -3018,6 +3018,37 @@ pub struct LeftOut {
     pub to: Timestamp,
 }
 
+impl Conversation {
+    /// Its person asked not to carry these on: nothing is deleted.
+    pub(crate) fn leave_out(&mut self, stretches: Vec<LeftOut>) {
+        for l in stretches {
+            if !self.left_out.contains(&l) {
+                self.left_out.push(l);
+            }
+        }
+    }
+}
+
+/// What a new session of a conversation is handed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Handoff {
+    /// The text it begins with; the core's own continuity seed without one.
+    pub seed: Option<String>,
+    /// What is not carried on from now.
+    pub left_out: Vec<LeftOut>,
+}
+
+impl Handoff {
+    /// A seed alone.
+    #[must_use]
+    pub fn with(seed: Option<String>) -> Self {
+        Self {
+            seed,
+            left_out: Vec::new(),
+        }
+    }
+}
+
 impl LeftOut {
     /// Whether that moment is in it.
     #[must_use]

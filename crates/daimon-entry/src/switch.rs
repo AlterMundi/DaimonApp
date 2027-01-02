@@ -55,8 +55,8 @@ use std::path::Path;
 
 use daimon_core::CoreError;
 use daimon_core::host::{Host, HostHandle};
-use daimon_core::ids::{ConversationId, HarnessName, OriginalId, SessionId, Timestamp};
-use daimon_core::model::{Author, LeftOut};
+use daimon_core::ids::{ConversationId, HarnessName, OriginalId, SessionId};
+use daimon_core::model::{Author, Handoff, LeftOut};
 use rustix::fs::OFlags;
 use serde_json::{Value, json};
 
@@ -269,12 +269,12 @@ fn switch(host: &mut Host, conv: &ConversationId, s: Switch) -> Result<Value, Co
         HarnessName::new(&s.harness),
         s.by.clone(),
         s.reason,
-        s.seed,
+        Handoff {
+            seed: s.seed,
+            left_out: s.leave_out,
+        },
         s.send_again.clone(),
     )?;
-    if !s.leave_out.is_empty() {
-        host.core.leave_out(Timestamp::now(), conv, s.leave_out)?;
-    }
     let queued: Vec<OriginalId> = host
         .core
         .observe()
@@ -427,8 +427,12 @@ mod tests {
             std::thread::spawn(move || {
                 let store =
                     Store::open(&config.dir.join("core.sqlite")).unwrap_or_else(|e| panic!("{e}"));
-                let mut core = Core::open(store, crate::core_config(&config), Timestamp::now())
-                    .unwrap_or_else(|e| panic!("{e}"));
+                let mut core = Core::open(
+                    store,
+                    crate::core_config(&config),
+                    daimon_core::ids::Timestamp::now(),
+                )
+                .unwrap_or_else(|e| panic!("{e}"));
                 crate::prepare(&mut core, &config, None).unwrap_or_else(|e| panic!("{e}"));
                 let mut host = Host::new(core, Box::new(NoHarness), Box::new(SystemClock));
                 let _ = tx.send(host.handle());
@@ -663,8 +667,12 @@ mod tests {
     #[test]
     fn without_a_control_secret_no_switch_is_served() {
         let store = Store::memory().unwrap_or_else(|e| panic!("{e}"));
-        let core = Core::open(store, daimon_core::CoreConfig::default(), Timestamp::now())
-            .unwrap_or_else(|e| panic!("{e}"));
+        let core = Core::open(
+            store,
+            daimon_core::CoreConfig::default(),
+            daimon_core::ids::Timestamp::now(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
         let host = Host::new(core, Box::new(NoHarness), Box::new(SystemClock));
         let switching = Switching {
             home: "100:8".into(),
