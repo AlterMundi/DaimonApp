@@ -159,7 +159,7 @@ impl Asks {
             if one.asked > now || one.asked + WAIT <= now {
                 std::fs::remove_file(&path).map_err(Unknown::from)?;
             } else if one.authority == authority.digest() {
-                // Whoever accepted it may have ended before it wrote it here.
+                // The dashboard lets them in too, and does not write it here.
                 let mut one = one;
                 if one.decided.is_none() && grants.has(&name) {
                     one.decided = Some(true);
@@ -339,12 +339,14 @@ impl Open<'_> {
     }
 
     /// It is a device now, by who says `approved`, or by its person. Its grant is
-    /// what gives it access; that nobody decides on it again is written after it.
+    /// what gives it access; that nobody decides on it again is written before it. So one
+    /// that was cut in between is told no and asks again, and one whose grant somebody
+    /// takes back does not wait again, also if who took it does not know this folder.
     fn accept(&mut self, name: &str, one: Waits, approved: Option<&Value>) -> Result<(), Not> {
-        (self.grants).accept(&self.authority, name, &one.label, &one.device, approved)?;
+        let (label, device) = (one.label.clone(), one.device.clone());
         let decided = Some(true);
         self.keep(name, Waits { decided, ..one })?;
-        Ok(())
+        Ok((self.grants).accept(&self.authority, name, &label, &device, approved)?)
     }
 
     /// One that nobody decided on.

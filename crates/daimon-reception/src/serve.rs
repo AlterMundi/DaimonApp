@@ -930,8 +930,12 @@ async fn speech(State(of): State<Serves>, headers: HeaderMap, body: Body) -> Res
     let asked: Aloud = serde_json::from_slice(&body).map_err(|_| CHANGED)?;
     let seq = asked.source.strip_prefix("stream:");
     let seq: i64 = seq.and_then(|s| s.parse().ok()).ok_or(CHANGED)?;
-    // one that cannot be read now does not leave them without a voice
-    let chosen = chosen(&of).await.unwrap_or_default();
+    // which one they chose is asked only where they do not say it now: another one than
+    // theirs is never taken because it cannot be read
+    let chosen = match asked.speech_provider {
+        Some(_) => None,
+        None => chosen(&of).await?,
+    };
     let voice = reads.named(asked.speech_provider.as_deref(), chosen.as_ref());
     let voice = voice.ok_or(NO_VOICE)?;
     let text = read(&of, &headers, Act::Listen, move |door| {
@@ -1063,8 +1067,13 @@ async fn chosen(of: &Serves) -> Result<Option<Chosen>, No> {
         let now = crate::grants::now();
         reads.noticed(state.as_deref(), now)
     });
-    let kept = kept.await;
-    Ok(kept.map_err(|_| LOST)??)
+    kept.await.map_err(|_| LOST)?.map_err(|why| {
+        eprintln!("daimon-reception: the voice that they chose: {why:?}");
+        No::Told(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Which voice reads is not known now; try again",
+        )
+    })
 }
 
 /// The voices that there are, and which one reads.
@@ -1109,7 +1118,7 @@ async fn voice_sample(
 ) -> Result<Response, No> {
     allowed(&of, &headers, Act::Listen).await?;
     let voice = which(&of, body).await?;
-    let text = reader(&of)?.sample.clone();
+    let text = reader(&of)?.sample().to_owned();
     let sound = makes(&of, &headers, &voice, ("voice:sample".into(), text, 0)).await?;
     sound.map(sounds).map_err(|why| {
         eprintln!(
@@ -1137,9 +1146,10 @@ async fn voice_choose(
         voice,
         by: device.label,
         at: crate::grants::now(),
+        web: None,
     };
     let reads = reader(&of)?.clone();
-    let kept = tokio::task::spawn_blocking(move || one.keep(&reads, &state).map(|()| one)).await;
+    let kept = tokio::task::spawn_blocking(move || one.keep(&reads, &state)).await;
     let one = kept.map_err(|_| LOST)??;
     told_voices(&of, Some(&one))
 }

@@ -48,9 +48,15 @@ R10. (only with the programs of a release that has the door and does not write d
     back to it is given by it once, with the sound as a file, and is the same one after
     this release comes again, which does not write it down. This one gives the next with
     its sound as a file too if it cannot be written down, and says why.
+R11. (only with the same programs, and what the web needs) the voice that the person
+    chooses by the door, with the voices said as the runbook says: the web that is there
+    reads, and so does one that starts again, with that voice if it is of the provider
+    that it reads with and with its own if it is not. The home goes back to the door of
+    that release, which opens with the same configuration and reads, and this one comes
+    again with the voice that they chose.
 
-usage: j_reception.py <daimon-entry> <daimon-reference-adapter> <telecodex (release)> [<earlier programs> [<programs of R10>]]
-With them R5 runs, and R10 with the last ones, and no other.
+usage: j_reception.py <daimon-entry> <daimon-reference-adapter> <telecodex (release)> [<earlier programs> [<programs of R10 and R11>]]
+With them R5 runs, and R10 and R11 with the last ones, and no other.
 (daimon-engine-flag, daimon-reception and daimon-stream are taken from beside daimon-entry)
 """
 import concurrent.futures
@@ -195,16 +201,16 @@ class Door:
         systemctl('kill', '--kill-whom=all', '--signal=KILL', self.unit)
         systemctl('stop', self.unit)
 
-    def version(self, name):
-        """The door, from a release of that name that `current` points to."""
+    def version(self, name, programs=BIN):
+        """The door, from a release of that name that `current` points to, with its programs."""
         if not (self.root / 'current').is_symlink():
             own_manager.guard()  # before the first one: later the door itself is a unit there
         systemctl('stop', self.unit)
         release, current = self.root / name, self.root / 'current'
         release.mkdir(exist_ok=True)
         if not (release / PROGRAM).exists():
-            (release / PROGRAM).hardlink_to(BIN / PROGRAM) if (BIN / PROGRAM).stat().st_dev == release.stat().st_dev else shutil.copy2(
-                BIN / PROGRAM, release / PROGRAM)
+            (release / PROGRAM).hardlink_to(programs / PROGRAM) if (programs / PROGRAM).stat().st_dev == release.stat().st_dev else shutil.copy2(
+                programs / PROGRAM, release / PROGRAM)
         new = self.root / 'next'
         new.symlink_to(name)
         new.replace(current)
@@ -942,11 +948,75 @@ def note_with_files_goes_back():
     RELEASES.retire('door')
 
 
+# Reads aloud: it says by which provider and with which voice.
+READS = """import hashlib,json,pathlib,sys
+json.loads(sys.stdin.read())
+made=json.loads(pathlib.Path(sys.argv[3]).read_text())
+out=pathlib.Path(sys.argv[3]+'.wav'); out.write_bytes(b'sound')
+print(json.dumps({'audio_path':str(out),'audio_sha256':hashlib.sha256(b'sound').hexdigest(),'provider':made['provider']+':'+made['voice'],'next_offset':None}))"""
+
+
+def a_voice_goes_back():
+    import dashboard_local_command_speech as web
+    earlier = pathlib.Path(sys.argv[5])
+    its = web.LocalCommandDashboard('test_streaming_output_and_false_incremental_rejected_for_local_command')
+    its.setUp()
+    try:
+        with Gateway() as g, rig(g) as x:
+            door = Door(g, x)
+            config, route = door.root / 'reception-config.json', its.local_binding
+            voices = {'deep': route.read_text(), 'high': json.dumps(json.loads(route.read_text()) | {'voice': 'high'}), 'openai': its.openai_binding.read_text()}
+            for name, made in voices.items():
+                (door.root / name).write_text(made)
+                (door.root / name).chmod(0o600)
+            reads = {'command': [sys.executable, '-c', READS], 'voices': {name: str(door.root / name) for name in voices}, 'voice': 'deep'}
+            config.write_text(json.dumps(json.loads(config.read_text()) | {'reads': reads}))
+            (door.root / 'voices.json').write_text(json.dumps({'route': str(route), 'sample': 'Hola', 'labels': {'high': 'Aguda'}}))
+            with door:
+                id, code, said = door.give('One [fixture:reply=Uno]')
+                assert code == 200, said
+                answered(door, x, id, 'Uno')
+                one = next(e for e in door.stream() if e['kind'] == 'reply' and 'Uno' in (e['text'] or ''))
+
+                def heard():
+                    body = json.dumps({'source': f"stream:{one['seq']}", 'revision': sha(one['text']), 'offset': 0}).encode()
+                    headers = {'authorization': f'Companion {SECRET}', 'x-dashboard-csrf': SECRET, 'x-client-understands': '1', 'content-type': 'application/json'}
+                    with urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{door.port}/api/gateway/v1/speech', body, headers), timeout=40) as r:
+                        return r.headers['x-speech-provider']
+
+                def by_the_web(client, headers):
+                    body = {'source': 'native:1', 'revision': its.provider.revision, 'offset': 0}
+                    said = client.post('/api/gateway/v1/speech', json=body, headers=headers)
+                    assert said.status_code == 200, said.text
+                    return said.headers['x-speech-provider'], json.loads(route.read_text())['voice']
+
+                _, *there = its.authenticated_client(its.base_config())
+                own, openai = 'local-command', 'openai-realtime:cedar'
+                for voice, here, there_too in (('openai', openai, 'profunda_octava'), ('high', f'{own}:high', 'high'), ('openai', openai, 'high'),
+                                               ('deep', f'{own}:profunda_octava', 'profunda_octava'), ('openai', openai, 'profunda_octava')):
+                    code, said = door.ask('/speech/voice', {'voice': voice})
+                    assert (code, said['voice'], heard()) == (200, voice, here), (voice, said)
+                    _, *again = its.authenticated_client(its.base_config())
+                    assert by_the_web(*there) == by_the_web(*again) == (own, there_too), voice
+                assert [v['label'] for v in said['voices']] == ['deep', 'Aguda', 'openai'], said
+                door.version('before', earlier)
+                assert 'voice.list' not in door.ask('')[1]['operations'] and door.ask('/topics')[0] == 200
+                assert heard() == f'{own}:profunda_octava'  # the one of the beginning: it knows of no other
+                door.version('first')
+                assert door.ask('/speech/voices')[1]['voice'] == 'openai' and heard() == openai
+    finally:
+        its.doCleanups()
+
+
 if __name__ == '__main__':
     RELEASES = Releases(new=BIN)
     EARLIER = pathlib.Path(sys.argv[4]).resolve() if len(sys.argv) > 4 else None
+    for which, needs in (('R5', 4), ('R10 R11', 5)):
+        if len(sys.argv) <= needs:
+            print(f'NOT RUN {which}: no programs of an earlier release were given', flush=True)
     run([('R5 nothing is given while an earlier release is installed, which is named, and going back to it leaves nothing aside', with_the_earlier),
-          ('R10 a recording with words and files that waits is one message when the home goes back, and after', note_with_files_goes_back)][:len(sys.argv) - 4] if EARLIER else [
+          ('R10 a recording with words and files that waits is one message when the home goes back, and after', note_with_files_goes_back),
+          ('R11 the voice that the person chooses leaves the web reading, and the door goes back and again with it', a_voice_goes_back)][:3 if len(sys.argv) > 5 else 1] if EARLIER else [
         ('R1 what the person writes in the app is answered, once, and says how it came', from_the_app),
         ('R2 only the main process of the unit of the door gives it', only_the_door),
         ('R3 another version of the door, and back: the same device, and nothing twice', another_version),

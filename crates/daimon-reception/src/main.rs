@@ -56,8 +56,7 @@ fn main() -> ExitCode {
 }
 
 fn read(path: &str) -> Result<Config, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-    serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))
+    Config::read(path.as_ref())
 }
 
 /// The configuration is whole, and the index opens and is the person's.
