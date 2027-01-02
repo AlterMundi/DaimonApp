@@ -5,7 +5,8 @@
 use std::sync::{Arc, Barrier};
 
 use daimon_engine_flag::{
-    ConversationKey, Engine, EntryPoint, FlagStore, Gave, Given, Giving, IngressKind, Way, identity,
+    ConversationKey, Engine, EntryPoint, FlagStore, Gave, Given, Giving, IngressKind, READS_NOTICE,
+    Way, identity,
 };
 use serde_json::{Value, json};
 
@@ -243,4 +244,92 @@ fn an_identity_is_forgotten_in_time() {
         r.get::<_, String>(0)
     });
     assert_eq!(left.unwrap(), "web:2,web:3");
+}
+
+/// Given by a door of the apps, as its entry writes it.
+fn by_door(s: &mut FlagStore, id: &str, way: Way, text: &str) -> Given {
+    let mut item = json!({"text": text, "author": 100, "client_id": id, "door": {"unit": "u"}});
+    if way == Way::Control {
+        item["op"] = text.into();
+    }
+    let dedup = identity(id);
+    let it = Giving {
+        way,
+        ..words(&dedup, gave("100:1", text), &item)
+    };
+    s.give(it, 5).unwrap()
+}
+
+/// An earlier release would give it again, under another name, if it was given and
+/// not confirmed. It finds none of those words, of before nor of meanwhile; what
+/// came by the web it has as always, and a Stop too.
+#[test]
+fn an_earlier_release_finds_no_words_of_a_door_and_none_are_lost() {
+    let (_dir, path) = store();
+    let (mut s, key) = (
+        FlagStore::open(&path).unwrap(),
+        ConversationKey::topic(100, 1),
+    );
+    let take = |s: &mut FlagStore| -> Vec<(u64, String)> {
+        let all = s.claim_conversation(Engine::New, &key, 6, 50).unwrap();
+        all.into_iter().map(|e| (e.seq, e.dedup)).collect()
+    };
+    let waits = |s: &FlagStore| -> Vec<(String, u64)> {
+        let all = s.waiting().unwrap().into_iter();
+        all.map(|w| (w.conversation.to_string(), w.items)).collect()
+    };
+    s.put_back(&key, READS_NOTICE).unwrap();
+    assert_eq!(by_door(&mut s, "had", Way::Words, "a"), Given::Taken);
+    let had = take(&mut s);
+    assert_eq!(had.len(), 1);
+    assert_eq!(by_door(&mut s, "before", Way::Words, "b"), Given::Taken);
+    assert_eq!(by_door(&mut s, "stop", Way::Control, "stop"), Given::Taken);
+    let (web, human) = (EntryPoint::Web, IngressKind::Human);
+    s.journal_for_owner(&key, web, human, "web:1", &item("c"), 5)
+        .unwrap();
+    assert_eq!(s.for_later(&key, READS_NOTICE - 1).unwrap(), 2);
+    assert_eq!(s.for_later(&key, READS_NOTICE).unwrap(), 0);
+
+    assert_eq!(s.set_aside(&key, READS_NOTICE - 1).unwrap(), 2);
+    assert_eq!(by_door(&mut s, "meanwhile", Way::Words, "d"), Given::Taken);
+    assert_eq!(by_door(&mut s, "meanwhile", Way::Words, "d"), Given::Again);
+    assert_eq!(by_door(&mut s, "had", Way::Words, "x"), Given::Other);
+    let other = s.unapplied_conversation(Engine::New, &key).unwrap();
+    assert!(other.is_empty(), "{other:?}");
+    let its = take(&mut s);
+    let names: Vec<_> = its.iter().map(|(_, dedup)| dedup.as_str()).collect();
+    assert_eq!(names, ["door:stop", "web:1"]);
+    for (seq, _) in &its {
+        s.ack(Engine::New, *seq).unwrap();
+    }
+    // They are there for who asks, and for who opens the conversations.
+    assert_eq!(s.for_later(&key, READS_NOTICE - 1).unwrap(), 3);
+    assert_eq!(s.with_identity("door:meanwhile").unwrap().len(), 1);
+    assert_eq!(waits(&s), [("100:1".to_owned(), 3)]);
+
+    assert_eq!(s.put_back(&key, READS_NOTICE).unwrap(), 3);
+    assert_eq!(waits(&s), [("100:1".to_owned(), 3)]);
+    // The one that it took first is that one, in its place.
+    let back = s.unapplied_conversation(Engine::New, &key).unwrap();
+    let first: Vec<_> = back.iter().map(|e| (e.seq, e.dedup.clone())).collect();
+    assert_eq!(first[0], had[0]);
+    let mut all: Vec<_> = first.into_iter().map(|(_, dedup)| dedup).collect();
+    all.extend(take(&mut s).into_iter().map(|(_, dedup)| dedup));
+    assert_eq!(all, ["door:had", "door:before", "door:meanwhile"]);
+}
+
+/// Nobody ever said what serves it: whoever opens it does.
+#[test]
+fn words_for_a_conversation_that_never_opened_wait_for_who_opens_it() {
+    let (_dir, path) = store();
+    let (mut s, key) = (
+        FlagStore::open(&path).unwrap(),
+        ConversationKey::topic(100, 1),
+    );
+    assert_eq!(by_door(&mut s, "a", Way::Words, "a"), Given::Taken);
+    assert!(s.journal(&key).unwrap().is_empty());
+    assert_eq!(s.waiting().unwrap().len(), 1);
+    assert_eq!(s.put_back(&key, READS_NOTICE).unwrap(), 1);
+    let all = s.claim_conversation(Engine::New, &key, 6, 50).unwrap();
+    assert_eq!(all.len(), 1);
 }

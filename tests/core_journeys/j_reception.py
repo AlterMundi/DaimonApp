@@ -21,8 +21,10 @@ R4. a conversation that sleeps: the general one leaves the words in its journal
     it by writing `#its name` first, to no conversation in particular.
 R5. (only with the earlier release's programs) the earlier entry starts and
     serves with the file that names the door, which it does not know; nothing is
-    given to it, and that is said. This release goes on after it. A recording
-    that was not written down yet when it came back is given by it as a file.
+    given to it, and that is said. What a door gave it before, and it did not
+    confirm, is no second message there nor after: it waits for this release, also
+    a recording that was not written down yet. What came by the web the earlier one
+    has as always. This release goes on after it.
 R6. beside the messages: where each one stands, for who gave it and never
     "it did not arrive" when it is not known; what the Gateway has under the same
     id of the app, which changes nothing of what the door says, and the other way;
@@ -208,7 +210,7 @@ class Door:
                 return r.status, json.loads(r.read())
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read())
-        except urllib.error.URLError:
+        except (urllib.error.URLError, ConnectionError):  # also one that ends while it is asked
             return 0, None
 
     def speak(self, sound):
@@ -761,44 +763,79 @@ def orders():
 def with_the_earlier():
     earlier = pathlib.Path(sys.argv[4]) / 'daimon-entry'
     with Gateway() as g, rig(g) as x, Door(g, x) as door:
+        config = str(x.root / 'entry.json')
+
+        def stops():
+            x.entry.kill()
+            x.entry.wait(10)
+
+        def asks(program, *args):
+            p = subprocess.run([str(program), *args], capture_output=True, text=True, timeout=40)
+            assert p.returncode in (0, 1), p.stderr
+            return json.loads(p.stdout)
+        number = str(asks(earlier, 'takes-over', config)['state'])
+
+        def goes_back():
+            """To the earlier one, as the launcher of a Topic does it."""
+            stops()
+            said = asks(BIN / 'daimon-entry', 'rollback-check', config, '--for', number)
+            assert said['ok'], said
+            x.start(earlier)
+            return ' '.join(said.get('notes', []))
+
+        def journal(sql, *args):
+            with closing(sqlite3.connect(x.root / 'flag.sqlite', timeout=10)) as flag, flag:
+                return flag.execute(sql, args).fetchall()
+
+        def words():
+            return [o['text'].split(' [')[0] for o in x.observe()['originals']]
         id, code, _ = door.give('Before [fixture:reply=Antes]')
         assert code == 200
         answered(door, x, id, 'Antes')
-        x.entry.kill()
-        x.entry.wait(10)
+        # the entry ended before it confirmed what it was given, and one came by the web
+        stops()
+        [(of_web,)] = journal("SELECT payload FROM journal WHERE dedup = ?", f'door:{id}')
+        journal("UPDATE journal SET applied = 0 WHERE dedup = ?", f'door:{id}')
+        of_web = {k: v for k, v in json.loads(of_web).items() if k != 'door'} | {'client_id': str(uuid.uuid4()), 'text': 'By the web [fixture:reply=De la web]'}
+        journal("INSERT INTO journal(conversation, entry, kind, dedup, payload, at) VALUES(?, 'web', 'human', ?, ?, ?)",
+                x.key, f"web:{of_web['client_id']}", json.dumps(of_web), int(time.time() * 1000))
         # it does not know what was put away, and goes on beside it
-        with sqlite3.connect(x.root / 'flag.sqlite') as flag:
-            flag.execute("INSERT INTO put_away VALUES('1:2',1,1,'phone')")
-        x.start(earlier)
+        journal("INSERT INTO put_away VALUES('1:2',1,1,'phone')")
+        told = goes_back()
+        wait('the earlier one has what came by the web', lambda: x.texts('De la web'))
         x.say('With the earlier [fixture:reply=Con la anterior]')
         wait('the earlier one answers', lambda: x.texts('Con la anterior'))
+        assert words() == ['Before', 'By the web', 'With the earlier'], words()
+        assert '1 of what the person wrote' in told, told
+        assert door.ask(f'/originals/{id}')[1]['phase'] == 'answered'
         lost, code, said = door.give('Given to the earlier [fixture:reply=Despues]')
         assert code in (409, 503), said
         assert not originals(x, 'Given to the earlier')
-        x.entry.kill()
-        x.entry.wait(10)
+        stops()
         x.start()
         _, code, _ = door.give('Given to the earlier [fixture:reply=Despues]', lost)
         assert code == 200
         answered(door, x, lost, 'Despues')
         _, code, _ = door.give('Before [fixture:reply=Antes]', id)
         assert code == 200
-        # one that was not written down yet: the earlier one does not know how, and it is not lost
+        was = ['Before', 'By the web', 'With the earlier', 'Given to the earlier']
+        assert words() == was and not journal('SELECT seq FROM journal_aside'), words()
+        # one that was not written down yet waits for this one
         (x.root / 'slow').touch()
         said = door.speak(sound())
         wait('it is being written down', (x.root / 'heard').exists)
-        x.entry.kill()
-        x.entry.wait(10)
-        x.start(earlier)
-        wait('the earlier one gives it as a file', lambda: [
-            b for (b,) in core_sql(x, "SELECT body FROM docs WHERE kind='original'") if said in b and 'voice.wav' in b])
+        assert '1 of what the person wrote' in goes_back()
+        x.say('With the earlier again [fixture:reply=Otra vez]')
+        wait('the earlier one answers', lambda: x.texts('Otra vez'))
         code, here = door.ask(f'/originals/{said}')
-        assert code == 200 and here['phase'] != 'journaled', here
-        x.entry.kill()
-        x.entry.wait(10)
+        assert (code, here['phase']) == (200, 'journaled') and words() == [*was, 'With the earlier again'], (here, words())
+        # the earlier one forgot that it was asked: it is written down again, and is one message
+        stops()
+        (x.root / 'slow').unlink()
         x.start()
-        time.sleep(1)
-        assert [o['text'].split(' [')[0] for o in x.observe()['originals']][:3] == ['Before', 'With the earlier', 'Given to the earlier'], x.observe()['originals']
+        answered(door, x, said, 'Oido')
+        assert words() == [*was, 'With the earlier again', 'Hablado'] and not journal('SELECT seq FROM journal_aside'), words()
+        assert (x.root / 'heard').read_text() == 'xx'
 
 
 if __name__ == '__main__':

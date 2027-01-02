@@ -179,12 +179,16 @@ pub fn was_read(payload: &serde_json::Value) -> bool {
 
 /// A text typed in the app read as the Gateway reads every command
 /// (`normalize_command`): its name in any case, without the bot it may name,
-/// its arguments trimmed.
+/// its arguments trimmed. The path of a file (`/a/b.txt`) begins like one and is
+/// none: no command has another `/` in its name.
 #[must_use]
 pub fn typed_command(text: &str) -> Option<(String, &str)> {
     let text = text.trim();
     let (name, args) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
     let name = name.strip_prefix('/')?.trim_start_matches('/');
+    if name.contains('/') {
+        return None;
+    }
     let name = name.split_once('@').map_or(name, |(name, _)| name);
     Some((format!("/{}", name.to_lowercase()), args.trim()))
 }

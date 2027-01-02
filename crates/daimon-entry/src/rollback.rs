@@ -75,7 +75,10 @@ const NEW_SETTINGS: [&str; 14] = [
 ///    message, past its limit, and lose where it was heard. What waits is set
 ///    aside ([`leave`]); what a turn has is a blocker;
 /// 7. what a module tells the person (`notice`, #1787): it would begin a turn with
-///    one that waits in the journal. It is set aside too, and blocks nothing.
+///    one that waits in the journal. And what the person wrote by a door of their
+///    apps (#2197): it would give again one that was given and not confirmed, under
+///    another name. Both are set aside too, and block nothing; the second is told
+///    ([`kept`]).
 ///
 /// The first release that writes a message or a delivery of a client that the
 /// core does not name (`Surface::Client`, #1787) takes the next number: one from
@@ -119,11 +122,14 @@ pub(crate) fn cli(args: &[String]) -> i32 {
         return 0;
     }
     let path = Path::new(path);
-    // What is told besides is of the store and the alerts: a release that
+    // The rest of what is told besides is of the store and the alerts: a release that
     // serves projects is asked of the memory alone, which needs neither.
-    let told = || match reads {
-        PROJECTS.. => Ok(Vec::new()),
-        _ => notes(path),
+    let told = || {
+        let mut told = Vec::from_iter(kept(path, reads)?);
+        if reads < PROJECTS {
+            told.extend(notes(path)?);
+        }
+        Ok::<_, String>(told)
     };
     let found = check(path, reads, only_looks).and_then(|f| Ok((f, told()?)));
     match found {
@@ -342,6 +348,23 @@ fn configuration(path: &Path) -> Result<(Value, Config), String> {
     let body = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let raw = serde_json::from_slice(&body).map_err(|e| format!("bad config: {e}"))?;
     Ok((raw, Config::read(path)?))
+}
+
+/// What the person wrote in their app and no release that says `reads` of itself
+/// answers: it waits in this conversation for one that does.
+fn kept(path: &Path, reads: u32) -> Result<Option<String>, String> {
+    let (_, config) = configuration(path)?;
+    if !there(&config.flag_store)? {
+        return Ok(None);
+    }
+    let key = ConversationKey::new(&config.conversation.id);
+    let flag = FlagStore::read_only(&config.flag_store).map_err(|e| e.to_string())?;
+    let n = flag.for_later(&key, reads).map_err(|e| e.to_string())?;
+    Ok((n > 0).then(|| {
+        format!(
+            "{n} of what the person wrote in the app is kept, and not given to that release: the next one that says {STATE} or more takes it, once"
+        )
+    }))
 }
 
 /// What does not block, and is to be known: the alerts still owed that an

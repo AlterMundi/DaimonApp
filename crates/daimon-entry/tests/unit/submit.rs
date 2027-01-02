@@ -27,6 +27,11 @@ fn here() -> Here {
     let mut store = FlagStore::open(&config.flag_store).unwrap();
     let key = ConversationKey::new("100:8");
     store.assign(&key, Engine::New, 1).unwrap();
+    // as the entry that serves each one says when it starts
+    for id in ["100:8", "100:9"] {
+        let key = ConversationKey::new(id);
+        store.put_back(&key, crate::rollback::STATE).unwrap();
+    }
     Here {
         _dir: dir,
         config,

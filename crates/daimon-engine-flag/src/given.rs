@@ -11,14 +11,19 @@
 //! may have given the same thing by the web before, under the same id, and neither
 //! way knows the other's (#2197). That it is not given twice is of the app, which
 //! changes of way with nothing in doubt.
+//!
+//! Nor does an earlier release know it: words for a conversation that one serves
+//! wait beside its journal until a later one does ([`crate::aside`]).
 
 use rusqlite::{Connection, OptionalExtension as _, params};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use crate::commands::admit_command_in;
-use crate::store::{FlagStore, i, journal_in, stop_first_in};
-use crate::{Admission, CommandAdmission, ConversationKey, EntryPoint, FlagError, IngressKind};
+use crate::store::{FlagStore, i, journal_in, owner_in, stop_first_in};
+use crate::{
+    Admission, CommandAdmission, ConversationKey, Engine, EntryPoint, FlagError, IngressKind, aside,
+};
 
 /// The table, created with the store.
 pub(crate) const GIVEN: &str = "CREATE TABLE IF NOT EXISTS given(
@@ -200,6 +205,13 @@ impl FlagStore {
             let Admission::Journaled { .. } = taken else {
                 return Ok(Given::Refused("nobody takes what is for it"));
             };
+            if it.way == Way::Words
+                && crate::was_read(it.item)
+                && owner_in(&tx, &key)?.engine == Some(Engine::New)
+                && !aside::knows(&tx, &key, aside::DOOR)?
+            {
+                aside::apart(&tx, &key, it.dedup)?;
+            }
         }
         tx.execute(
             "INSERT INTO given(dedup, conversation, person, content, at) VALUES(?1, ?2, ?3, ?4, ?5)",

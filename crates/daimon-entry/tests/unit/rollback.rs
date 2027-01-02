@@ -565,3 +565,57 @@ fn what_was_heard_is_set_aside_in_the_core_and_in_the_journal() {
     assert_eq!(check(&path, HEARD, false), Ok(Found::default()));
     assert_eq!((waiting(&open()), waits(&flag)), (1, 2));
 }
+
+/// What the person wrote by a door of their apps is kept from an earlier entry,
+/// and whoever asks is told how many: before, and once it was set aside.
+#[test]
+fn what_the_person_wrote_by_a_door_is_kept_and_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("flag.sqlite");
+    let path = dir.path().join("entry.json");
+    let config = json!({
+        "dir": dir.path().join("entry"), "adapter": {"program": "a", "profile": "p"},
+        "conversation": {"id": "100:8", "name": "n", "harness": "h"},
+        "flag_store": store, "telegram": "http://127.0.0.1:1/bot", "status": "127.0.0.1:0",
+        "ready_file": dir.path().join("r"), "human": "100", "being": "b", "embodiment": "e"
+    });
+    std::fs::write(&path, config.to_string()).unwrap();
+    assert_eq!(kept(&path, HEARD), Ok(None));
+    let (key, mut flag) = (
+        ConversationKey::new("100:8"),
+        FlagStore::open(&store).unwrap(),
+    );
+    flag.assign(&key, Engine::New, 1).unwrap();
+    flag.put_back(&key, STATE).unwrap();
+    assert_eq!(kept(&path, HEARD), Ok(None));
+    let item = json!({"text": "Hello", "author": 100, "door": {"unit": "u"}});
+    let gave = daimon_engine_flag::Gave {
+        person: "100",
+        to: key.as_str(),
+        chosen: None,
+        text: "Hello",
+        typed: None,
+        recording: None,
+        files: &[],
+    };
+    let it = daimon_engine_flag::Giving {
+        dedup: "door:1",
+        gave,
+        way: daimon_engine_flag::Way::Words,
+        item: &item,
+        refused: None,
+    };
+    flag.give(it, 2).unwrap();
+    let told = |n: u32| {
+        kept(&path, n)
+            .unwrap()
+            .is_some_and(|t| t.starts_with("1 of"))
+    };
+    for only_looks in [true, false, false] {
+        assert!(told(HEARD) && told(0) && !told(STATE));
+        assert_eq!(check(&path, HEARD, only_looks), Ok(Found::default()));
+        let waits = flag.waiting_conversation(Engine::New, &key).unwrap().len();
+        assert_eq!(waits, usize::from(only_looks));
+    }
+    assert!(told(HEARD));
+}

@@ -124,8 +124,11 @@ on its way or in doubt. Only the app knows what it has in doubt, so it is the ap
 - **The door alone**: `systemctl --user disable --now daimon-reception`. Without the
   `reception.json` no entry takes anything from it.
 - **The release**: the one before does not have the program. Change the address first: the
-  unit has nothing to start. Its entries serve with `reception.json` there, which they do not read. A recording that
-  was taken and not written down yet, the one before gives to the conversation as a file.
+  unit has nothing to start. Its entries serve with `reception.json` there, which they do not read. What the person
+  wrote by the door and is not confirmed yet, also a recording that is not written down, is not
+  given to them: they would give it a second time. It is kept beside the journal, `rollback-check`
+  says how many there are, and this release takes them, once, when it serves again. An order
+  (`/stop`) goes to the one that serves.
 - **What does not come back by itself**: a conversation that was put away stays so in the
   store, and the web shows it in the list as the others; a recording that the door kept
   is in its folder, not in that of the web.

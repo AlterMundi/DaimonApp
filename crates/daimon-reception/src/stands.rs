@@ -61,10 +61,14 @@ pub(crate) fn stands(
     }
     let read = || {
         let journal = FlagStore::read_only(journal)?;
-        Ok((journal.known(&dedup)?, journal.with_identity(&dedup)?))
+        // Of one that no door gave nothing else is looked at.
+        let Some(given) = journal.known(&dedup)? else {
+            return Ok(None);
+        };
+        Ok(Some((given, journal.with_identity(&dedup)?)))
     };
-    let (given, items) = read().map_err(|e: FlagError| unknown(e.to_string()))?;
-    let Some(given) = given else {
+    let read = read().map_err(|e: FlagError| unknown(e.to_string()))?;
+    let Some((given, items)) = read else {
         return Ok(Stands::NotKnown);
     };
     if given.person != config.person {

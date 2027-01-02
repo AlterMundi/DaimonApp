@@ -51,7 +51,7 @@ impl Being {
 
     /// As a door gives it.
     fn gives(&mut self, to: &str, person: &str) {
-        let item = json!({"text": "Hello", "author": person});
+        let item = json!({"text": "Hello", "author": person, "door": {"unit": "u"}});
         let gave = Gave {
             person,
             to,

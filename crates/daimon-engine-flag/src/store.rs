@@ -1326,14 +1326,18 @@ impl FlagStore {
             .collect()
     }
 
-    /// The conversations of the new engine with journal items not applied.
+    /// The conversations of the new engine with journal items not applied, or set
+    /// aside while an earlier release served them, which this one puts back.
     /// Only counts, the moment of the oldest and whether the conversation was
     /// born there (never moved): what each says stays in the store.
     pub fn waiting(&self) -> Result<Vec<Waiting>, FlagError> {
         let mut stmt = self.conn.prepare(
             "SELECT o.conversation, o.revision, COUNT(*), MIN(j.at),
                     (SELECT name FROM conversations c WHERE c.id = o.conversation)
-             FROM owners o JOIN journal j ON j.conversation = o.conversation AND j.applied = 0
+             FROM owners o JOIN (SELECT conversation, at FROM journal WHERE applied = 0
+                UNION ALL SELECT conversation, at FROM journal_aside a WHERE applied = 0 AND NOT EXISTS(
+                    SELECT 1 FROM journal k WHERE k.conversation = a.conversation AND k.dedup = a.dedup)
+             ) j ON j.conversation = o.conversation
              WHERE o.engine = 'new' GROUP BY o.conversation ORDER BY 4",
         )?;
         let rows = stmt
@@ -2076,12 +2080,12 @@ impl FlagStore {
     }
 
     /// What came under an identity, in whatever conversation:
-    /// what waits or was applied, the commands, and what its person was told that
-    /// nobody takes. Each one that there is, the first first.
+    /// what waits or was applied, what waits for a later release, the commands, and
+    /// what its person was told that nobody takes. Each one that there is, the first first.
     pub fn with_identity(&self, dedup: &str) -> Result<Vec<JournalEntry>, FlagError> {
         let of = |table: &str| format!("SELECT {ENTRY_COLUMNS} FROM {table} WHERE dedup = ?1");
         let mut all = Vec::new();
-        for table in ["journal", "told", "commands"] {
+        for table in ["journal", "journal_aside", "told", "commands"] {
             all.extend(entries(&self.conn, &of(table), &[&dedup])?);
         }
         all.sort_by_key(|e| e.seq);
