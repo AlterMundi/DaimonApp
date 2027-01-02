@@ -578,7 +578,8 @@ Every harness gets one standing text, composed in the kit
    folder: what it writes of itself, up to 80 KiB, and 96 KiB with all that the entry gives, as it is served, usually
    a link to the file it keeps; no setting names it, and one that is not valid
    is an `identity` incident, the being reads so in its context, and no turn is held;
-   `/v1/health` says `own_text_bytes`; the same file as `doctrine` is given once, and
+   `/v1/health` says `own_text_bytes`, what is given of it; a copy of the standing
+   identity in that file is not given again; the same file as `doctrine` is given once, and
    the Codex adapter leaves that section out where the `AGENTS.md` of the home it starts
    Codex with is the same text, which Codex gives by itself), then (only with one: a `body_orientation` or
    `doctrine` without `standing_identity` refuses the start, and never stands in

@@ -1244,7 +1244,7 @@ def codex_gives_it():
                 [native] = [json.loads(p.read_text()) for p in (x.root / 'entry' / 'adapter').glob('native-*.json')]
                 assert x.health()['own_text_bytes'] == len(OWN)
                 return native['identity']
-    for put, times in ((lambda f: f.write_text(OWN + '\n'), 0), (lambda f: f.write_text('Another. ' + OWN), 1),
+    for put, times in ((lambda f: f.write_text(OWN + '\n'), 0), (lambda f: f.write_text(f'{STANDING}\n\n{OWN}\n'), 0), (lambda f: f.write_text('Another. ' + OWN), 1),
                        (lambda f: None, 1), (os.mkfifo, 1)):
         text = given(put)
         assert text.startswith(f'{STANDING}\n\n' + OWN * times) and text.count(OWN) == times, text[:300]

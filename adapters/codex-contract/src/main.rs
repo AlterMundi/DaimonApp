@@ -349,13 +349,16 @@ fn taken(file: &Path, most: usize) -> Option<String> {
 /// Whether Codex gives its sessions this same text by itself: the `AGENTS.md`
 /// of its home, unless an `AGENTS.override.md` with something in it is there
 /// in its place. It reads it again at each start, of an earlier thread too
-/// (seen with 0.180.0), so what counts is the file as it is now.
-fn codex_gives(own: &str, home: &Path) -> bool {
+/// (seen with 0.180.0), so what counts is the file as it is now. The file may
+/// have a copy of the `identity` too, which the entry leaves out of `own`.
+fn codex_gives(own: &str, identity: &str, home: &Path) -> bool {
     let instead = home.join("AGENTS.override.md");
     if instead.exists() && taken(&instead, 0).is_none_or(|t| !t.trim().is_empty()) {
         return false;
     }
-    taken(&home.join("AGENTS.md"), own.len()).is_some_and(|t| t.trim() == own.trim())
+    let same = |t: &str| t.trim() == own.trim();
+    taken(&home.join("AGENTS.md"), own.len() + identity.len())
+        .is_some_and(|t| same(&t) || same(&t.replacen(identity.trim(), "", 1)))
 }
 
 /// The standing text without the being's own section, which Codex gives.
@@ -1167,7 +1170,10 @@ impl Codex {
         // What Codex gives by itself is not in the base text too.
         let home = home_of(&kit.args);
         let given = kit.own_text().zip(home);
-        let given = given.filter(|((own, _), home)| codex_gives(own, home));
+        let given = given.filter(|((own, at), home)| {
+            let identity = standing.get(..at.start).unwrap_or_default();
+            codex_gives(own, identity, home)
+        });
         let standing = match given {
             Some(((_, at), _)) => without(standing, at),
             None => standing,
@@ -1674,23 +1680,35 @@ mod tests {
             without(standing, from..from + own.len()),
             "I am Kit.\n\nMy story.\n\nIts end.\n\n# This body"
         );
-        assert!(!codex_gives(own, &home), "no file of its own there");
+        assert!(
+            !codex_gives(own, "I am Kit.", &home),
+            "no file of its own there"
+        );
         put("AGENTS.md", "My story.\n\nIts end.\n");
-        assert!(codex_gives(own, &home));
+        assert!(codex_gives(own, "I am Kit.", &home));
+        put("AGENTS.md", "I am Kit.\n\nMy story.\n\nIts end.\n");
+        assert!(codex_gives(own, "I am Kit.", &home), "with the identity");
+        assert!(!codex_gives(own, "I am Kat.", &home), "with another one");
         put("AGENTS.override.md", " \n");
-        assert!(codex_gives(own, &home), "Codex passes over an empty one");
+        assert!(
+            codex_gives(own, "I am Kit.", &home),
+            "Codex passes over an empty one"
+        );
         put("AGENTS.override.md", "x");
-        assert!(!codex_gives(own, &home), "Codex reads the other one");
+        assert!(
+            !codex_gives(own, "I am Kit.", &home),
+            "Codex reads the other one"
+        );
         let _ = std::fs::remove_file(home.join("AGENTS.override.md"));
         put("AGENTS.md", "My story.\n");
-        assert!(!codex_gives(own, &home), "another revision");
+        assert!(!codex_gives(own, "I am Kit.", &home), "another revision");
         put("AGENTS.md", &format!("{own}{}", "x".repeat(8192)));
-        assert!(!codex_gives(own, &home));
+        assert!(!codex_gives(own, "I am Kit.", &home));
         let _ = std::fs::remove_file(home.join("AGENTS.md"));
         let pipe = std::process::Command::new("mkfifo")
             .arg(home.join("AGENTS.md"))
             .status();
-        assert!(pipe.is_ok_and(|s| s.success()) && !codex_gives(own, &home));
+        assert!(pipe.is_ok_and(|s| s.success()) && !codex_gives(own, "I am Kit.", &home));
         let _ = std::fs::remove_dir_all(&home);
         let args = |env: &[(&str, &str)]| Args {
             env: env

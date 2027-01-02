@@ -79,7 +79,11 @@ impl Identity {
                 text.push_str(more.trim_end());
                 (from, text.len())
             };
-            let own_at = own.map(&mut add);
+            // The own text's file often begins with a copy of the identity, for
+            // a harness that reads it by itself: here it is given already.
+            let once = own.map(|own| own.replacen(head.trim(), "", 1));
+            let once = once.as_deref().map(str::trim_start);
+            let own_at = once.filter(|own| !own.is_empty()).map(&mut add);
             // One of the owner's may be this same text.
             let others = others.iter().map(String::as_str);
             let others = others.filter(|o| own.is_none_or(|own| own.trim() != o.trim()));
@@ -412,6 +416,21 @@ mod tests {
         assert!(i.told().is_none() && i.health() == "valid");
         put(&agents, b"My story goes on.");
         let goes_on = "I am Kit.\n\nMy story goes on.";
+        assert_eq!(text(&i, &[]), goes_on);
+
+        // A copy of the identity in it is not given again; another text is.
+        put(&agents, b"I am Kit.\n\nMy story goes on.\n");
+        assert_eq!(text(&i, &[]), goes_on);
+        assert_eq!(i.own_text_bytes(), Some("My story goes on.".len()));
+        put(&agents, b"I am Kit.\n");
+        assert_eq!(text(&i, &[]), "I am Kit.");
+        assert!(i.own_text_bytes().is_none() && i.told().is_none());
+        put(&agents, b"I am Kat.\n\nMy story goes on.");
+        assert_eq!(
+            text(&i, &[]),
+            format!("I am Kit.\n\nI am Kat.{}", &goes_on[9..])
+        );
+        put(&agents, b"My story goes on.");
         assert_eq!(text(&i, &[]), goes_on);
 
         // Too long, not its own, or gone: the last valid one, also for an
