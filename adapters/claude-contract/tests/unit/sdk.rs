@@ -876,9 +876,9 @@ fn what_was_announced_goes_with_its_text() {
 /// words to the person, beside the answer, and the second is never told.
 #[test]
 fn a_note_between_tool_calls_is_words_and_the_reasoning_is_not() {
-    let said = |content: serde_json::Value| -> Vec<String> {
+    let shown = |display: Option<&str>, content: serde_json::Value| -> Vec<String> {
         let mut sdk = Sdk::default();
-        let v = json!({ "type": "assistant", "parent_tool_use_id": null,
+        let v = json!({ "type": "assistant", "parent_tool_use_id": null, "thinking_display": display,
             "message": { "id": "m1", "model": "fixture", "content": content } });
         (sdk.frame(&v, None).into_iter())
             .filter_map(|n| match n {
@@ -888,7 +888,18 @@ fn a_note_between_tool_calls_is_words_and_the_reasoning_is_not() {
             })
             .collect()
     };
+    let said = |content| shown(Some("updates"), content);
     let block = |t: &str| json!({ "type": "thinking", "thinking": t, "signature": "s" });
+    // What may be a summary of the reasoning is not told, nor what nobody says.
+    for display in [
+        None,
+        Some("summarized"),
+        Some("omitted"),
+        Some("highlights"),
+    ] {
+        let both = json!([block("I look."), { "type": "text", "text": "Done." }]);
+        assert_eq!(shown(display, both), ["part: Done."], "{display:?}");
+    }
     assert_eq!(said(json!([block("")])), Vec::<String>::new());
     assert_eq!(
         said(json!([block("Not yet: it comes next.\n\n")])),

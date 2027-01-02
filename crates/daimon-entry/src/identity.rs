@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
+use daimon_core::contract::after_identity;
 use daimon_core::host::HostHandle;
 use rustix::fs::OFlags;
 
@@ -81,9 +82,8 @@ impl Identity {
             };
             // The own text's file often begins with a copy of the identity, for
             // a harness that reads it by itself: here it is given already.
-            let once = own.map(|own| own.replacen(head.trim(), "", 1));
-            let once = once.as_deref().map(str::trim_start);
-            let own_at = once.filter(|own| !own.is_empty()).map(&mut add);
+            let once = own.map(|own| after_identity(own, &head));
+            let own_at = once.filter(|own| !own.trim().is_empty()).map(&mut add);
             // One of the owner's may be this same text.
             let others = others.iter().map(String::as_str);
             let others = others.filter(|o| own.is_none_or(|own| own.trim() != o.trim()));
@@ -425,6 +425,19 @@ mod tests {
         put(&agents, b"I am Kit.\n");
         assert_eq!(text(&i, &[]), "I am Kit.");
         assert!(i.own_text_bytes().is_none() && i.told().is_none());
+        // Only a whole copy at its start is one: what quotes it stays as it is
+        // written, and so does what begins with more of the same line.
+        for own in [
+            "Do not say \"I am Kit.\" to a stranger.",
+            "I am Kit. And more.",
+            "I am Kit.\nAnd more.",
+            "  My story.\n\nI am Kit.\n\nIt goes on.",
+        ] {
+            put(&agents, own.as_bytes());
+            assert_eq!(text(&i, &[]), format!("I am Kit.\n\n{own}"));
+        }
+        put(&agents, b"I am Kit.\n\n  - My story.");
+        assert_eq!(text(&i, &[]), "I am Kit.\n\n  - My story.");
         put(&agents, b"I am Kat.\n\nMy story goes on.");
         assert_eq!(
             text(&i, &[]),

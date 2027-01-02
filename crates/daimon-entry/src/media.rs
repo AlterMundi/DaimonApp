@@ -1411,20 +1411,22 @@ impl Reader {
         self.reached(&Step::AskedWith(file.clone()))?;
         let wait = Duration::from_secs(voice.timeout_seconds);
         for tries in 1.. {
-            let mut command = tied(program);
-            command.args(args).arg(path);
-            let Some((out, status)) = ran(command, 64 * 1024, wait, &self.stopped) else {
-                break;
-            };
-            if status.success() {
-                let said = said(&out).ok_or(NOT_WRITTEN)?;
-                self.transcriber_works(true);
-                return Ok(said);
-            }
-            let failed = if out.is_empty() && !there(program) {
-                Failed::NO_PROGRAM
-            } else {
+            // Asked before, and then it is not run: that it is missing after it
+            // ran does not say that it called nobody.
+            let failed = if there(program) {
+                let mut command = tied(program);
+                command.args(args).arg(path);
+                let Some((out, status)) = ran(command, 64 * 1024, wait, &self.stopped) else {
+                    break;
+                };
+                if status.success() {
+                    let said = said(&out).ok_or(NOT_WRITTEN)?;
+                    self.transcriber_works(true);
+                    return Ok(said);
+                }
                 Failed::of(&out, status.code())
+            } else {
+                Failed::NO_PROGRAM
             };
             let again = failed.again_after(tries);
             eprintln!(

@@ -72,6 +72,11 @@ class VoiceCheck(unittest.TestCase):
         code, said = self.check()
         self.assertEqual((code, said['ok']), (1, False))
 
+    def test_only_what_is_taken_as_a_transcript_is_words(self):
+        for text, good in (('a' * 16_000, True), ('a' * 16_001, False), (True, False), (' ', False)):
+            (self.root / 'command.py').write_text(f"import json; print(json.dumps({{'text': {text!r}}}))")
+            self.assertEqual(self.check()[1]['ok'], good, str(text)[:5])
+
     def test_a_binding_without_languages_is_refused_and_nothing_is_called(self):
         for languages in ([], None):
             self.binding['languages'] = languages

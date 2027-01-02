@@ -1297,9 +1297,11 @@ def j18(route):
         assert did[0]['refusals'] == 0 and not told, (did, told)
 
         # Claude's notes between tool calls come as `thinking` blocks with text:
-        # they are words as well, and nothing is refused or told for them.
+        # they are words as well, and nothing is refused or told for them. A
+        # summary of the reasoning, which comes the same way, reaches nobody.
         if route.startswith('claude'):
             m, did, words, told = ask('Note it', 'note')
+            assert not seen('The reasoning, in short'), seen('The reasoning, in short')
             assert len(words) == 1 and words[0]['reply_parameters']['message_id'] == m, words
             assert did and words[0]['t'] + clock < did[0]['t'], (words, did)
             assert did[0]['refusals'] == 0 and not told, (did, told)

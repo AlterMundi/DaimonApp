@@ -358,7 +358,7 @@ fn codex_gives(own: &str, identity: &str, home: &Path) -> bool {
     }
     let same = |t: &str| t.trim() == own.trim();
     taken(&home.join("AGENTS.md"), own.len() + identity.len())
-        .is_some_and(|t| same(&t) || same(&t.replacen(identity.trim(), "", 1)))
+        .is_some_and(|t| same(&t) || same(daimon_core::contract::after_identity(&t, identity)))
 }
 
 /// The standing text without the being's own section, which Codex gives.
@@ -1689,6 +1689,9 @@ mod tests {
         put("AGENTS.md", "I am Kit.\n\nMy story.\n\nIts end.\n");
         assert!(codex_gives(own, "I am Kit.", &home), "with the identity");
         assert!(!codex_gives(own, "I am Kat.", &home), "with another one");
+        put("AGENTS.md", "My story.\n\nI am Kit.\n\nIts end.\n");
+        assert!(!codex_gives(own, "I am Kit.", &home), "it is part of it");
+        put("AGENTS.md", "My story.\n\nIts end.\n");
         put("AGENTS.override.md", " \n");
         assert!(
             codex_gives(own, "I am Kit.", &home),

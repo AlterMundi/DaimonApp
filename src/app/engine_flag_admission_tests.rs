@@ -2567,7 +2567,7 @@ impl FailedClip {
         // The reader of a live session's receipt: none, or one that is wrong.
         let live = format!(
             r#"[ -e '{}' ] && {{ {words}; exit; }}
-[ -e '{}' ] && exit 1
+[ -e '{}' ] && {{ echo '{{"cause":"other"}}'; exit 1; }}
 echo '{{"cause":"no_receipt"}}'; exit 1"#,
             at("receipt"),
             at("wrong")

@@ -55,11 +55,17 @@ const CUT_NOTE: &str = "This part of the response was interrupted before it fini
 /// What the model wrote between its tool calls. Since Opus 5.5 and Fable 5 the
 /// API returns it as a `thinking` block with text and no longer as `text`
 /// (`thinking.display: "updates"`, which Claude Code asks for by itself); the
-/// reasoning comes in blocks of the same type, always empty. It is so only
-/// while nobody asks for summaries of the reasoning, which no argument of ours
-/// does (`no_argument_shows_the_reasoning`).
-pub fn note(content: &Value) -> String {
-    let blocks = content.as_array().map_or(&[][..], Vec::as_slice);
+/// reasoning comes in blocks of the same type, always empty. With another
+/// display, which a setting of the person's can ask for
+/// (`showThinkingSummaries`), the same field has a summary of the reasoning.
+/// Claude Code says beside each message which one it has (`thinking_display`,
+/// seen in 2.1.354): without that word nothing of it is told.
+pub fn note(frame: &Value) -> String {
+    if frame["thinking_display"] != "updates" {
+        return String::new();
+    }
+    let content = frame["message"]["content"].as_array();
+    let blocks = content.map_or(&[][..], Vec::as_slice);
     let notes: Vec<_> = blocks
         .iter()
         .filter(|b| b["type"] == "thinking")

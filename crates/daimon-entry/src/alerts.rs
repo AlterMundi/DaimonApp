@@ -1251,7 +1251,8 @@ fn transcriber(a: &AlertsConfig, id: &str, flag: &Flag, open: bool) -> Option<St
     if a.general.as_deref().is_some_and(|general| general != id) {
         return None;
     }
-    let broken = match flag.with(|s| s.transcriber_told_by("general"))? {
+    // By its own name: with no general named, each entry may be the one.
+    let broken = match flag.with(|s| s.transcriber_told_by(id))? {
         Ok(since) => since.is_some(),
         Err(e) => {
             eprintln!("daimon-entry: whether voice can be written down is not read: {e}");

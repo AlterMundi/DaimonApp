@@ -43,13 +43,16 @@ def commands(path):
 
 
 def check_languages(command):
-    if '--binding' not in command[:-1]:
+    given = [part.partition('=')[2] for part in command if part.startswith('--binding=')]
+    given += [command[command.index('--binding') + 1]] if '--binding' in command[:-1] else []
+    if not given:
         return  # not this repository's adapter: it has no binding to read
     try:
-        binding = read_binding(Path(command[command.index('--binding') + 1]))
+        binding = read_binding(Path(given[0]))
     except (OSError, ValueError, RenderError):
         raise NotGood('the transcription binding cannot be read') from None
-    if binding.get('provider') != 'live-result' and not binding.get('languages'):
+    # The others, a live result and a helper of before, take none.
+    if binding.get('provider') not in (None, 'live-result') and not binding.get('languages'):
         raise NotGood('the transcription binding names no languages, for example "languages": ["es"]')
 
 
@@ -89,7 +92,10 @@ def write_down(command, clip, seconds):
         cause = answer.get('cause')
         known = ('not_started', 'timeout', 'network', 'quota', 'refusal', 'no_receipt')
         raise NotGood('the transcription command failed: ' + (cause if cause in known else 'other' if output else 'not_started'))
-    if not str(answer.get('text') or '').strip() or answer.get('final') is False or answer.get('partial') is True:
+    text = answer.get('text')
+    # What the entry and the Gateway take as a transcript.
+    whole = isinstance(text, str) and 1 <= len(text.strip().encode()) <= 16_000
+    if not whole or answer.get('final') is False or answer.get('partial') is True:
         raise NotGood('the transcription command gave no words for a clip that has them')
 
 

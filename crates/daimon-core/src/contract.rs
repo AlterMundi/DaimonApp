@@ -218,6 +218,38 @@ pub struct AdapterConfig {
     pub base_context: Option<BaseContext>,
 }
 
+/// A being's own text without the copy of its standing identity that its file
+/// may begin with, for a harness that reads that file by itself. Only a whole
+/// copy at its start, with a blank line after it, is one.
+#[must_use]
+pub fn after_identity<'a>(own: &'a str, identity: &str) -> &'a str {
+    let identity = identity.trim();
+    let rest = own.trim_start().strip_prefix(identity);
+    match rest.filter(|_| !identity.is_empty()) {
+        Some(rest) if rest.trim().is_empty() => "",
+        Some(rest) => match rest
+            .trim_start_matches(['\r', ' ', '\t'])
+            .strip_prefix('\n')
+        {
+            Some(after) if blank_line(after).is_some() => {
+                let mut after = after;
+                while let Some(next) = blank_line(after) {
+                    after = next;
+                }
+                after
+            }
+            _ => own,
+        },
+        None => own,
+    }
+}
+
+/// What follows the first line, if that line is blank.
+fn blank_line(text: &str) -> Option<&str> {
+    let (line, rest) = text.split_once('\n')?;
+    line.trim().is_empty().then_some(rest)
+}
+
 /// What the entry tells the adapter of the body a session serves, beside
 /// what the adapter knows itself (its harness, model and workspace and the
 /// conversation it opens). The adapter composes from it a short block after

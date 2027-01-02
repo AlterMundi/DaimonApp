@@ -849,6 +849,13 @@ def cannot_begin():
         x.say('and a text after it')
         wait('the answer', lambda: x.texts('and a text after it'))
         assert (x.root / 'runs').read_text() == 'run\n'
+        # One that ran and is gone afterwards may have called too.
+        program.write_text(f'#!/bin/sh\necho gone >>"{x.root}/runs"\nmv "$0" "{aside}"\nexit 1\n')
+        x.send('v3', b'it ran and is gone')
+        wait('the second is told', lambda: [o for o in x.originals() if why in o['text'] and kept_bytes(o) == b'it ran and is gone'])
+        aside.rename(program)
+        time.sleep(4)  # the first new try would come 3 s later
+        assert (x.root / 'runs').read_text() == 'run\ngone\n'
 
 
 if __name__ == '__main__':

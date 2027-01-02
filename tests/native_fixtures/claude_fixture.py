@@ -673,9 +673,10 @@ class Sdk(Harness):
 
     def note(self, text):
         """The reasoning comes empty, and what is said between tool calls in a
-        block of the same type with text (`thinking.display: "updates"`)."""
-        for said in ('', f'{text}\n\n'):
-            self.emit({'type': 'assistant', 'parent_tool_use_id': None, 'session_id': self.session,
+        block of the same type with text (`thinking.display: "updates"`). With
+        another display that text is a summary of the reasoning."""
+        for shown, said in (('updates', ''), ('summarized', 'The reasoning, in short.'), ('updates', f'{text}\n\n')):
+            self.emit({'type': 'assistant', 'parent_tool_use_id': None, 'session_id': self.session, 'thinking_display': shown,
                        'message': {'model': 'fixture', 'content': [{'type': 'thinking', 'thinking': said, 'signature': 'fixture'}],
                                    'usage': {'input_tokens': 10, 'output_tokens': 5}}})
 

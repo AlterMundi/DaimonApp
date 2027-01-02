@@ -118,8 +118,9 @@ for before an unknown outcome is reported or called again, and the record of tha
 outcome is kept. An unknown outcome is called once
 more only under `DAIMON_VOICE_NEW_ATTEMPT=1`, set by the Gateway for a new
 transcription the person asked for; a failed run answers a fixed `cause` and
-`provider_called`, which is `false` only when neither this run nor an earlier or
-parallel one it knows of may have called. Cleanup interrupted after the
+`provider_called`, which is `false` only when this run called nobody and no earlier
+or parallel one it knows of may have called; in a new attempt that the person asked
+for, it is of that attempt alone. Cleanup interrupted after the
 completed receipt can finish on the same lookup. Changed bytes, unsafe paths and
 unconfirmed operations cannot become disposable audio or automatic provider
 retries. The adapter does not recursively clear the generic transcription cache

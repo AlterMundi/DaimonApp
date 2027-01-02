@@ -1618,7 +1618,7 @@ impl Sdk {
                         out.extend(tools.into_iter().map(Native::ToolStart));
                     }
                     // Words to the person, beside the answer.
-                    let note = transcript::note(content);
+                    let note = transcript::note(v);
                     out.extend((!note.is_empty()).then_some(Native::Aside(note)));
                     let t = transcript::text(content);
                     if !t.trim().is_empty() {
